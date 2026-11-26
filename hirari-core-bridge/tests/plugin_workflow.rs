@@ -208,11 +208,18 @@ fn built_in_plugin_parameter_names_answer_from_the_chain() {
     let core = HirariCore::new().expect("core must initialize");
     let track_id = core.add_track(0);
     assert_eq!(core.get_plugin_parameter_name(track_id, 0, 0), "");
+
+    // Catalog type 0 is the limiter; type 1 is the compressor.
     assert!(core.add_plugin(track_id, 0));
     assert_eq!(core.get_plugin_parameter_name(track_id, 0, 0), "Threshold");
-    assert_eq!(core.get_plugin_parameter_name(track_id, 0, 1), "Ratio");
-    assert_eq!(core.get_plugin_parameter_name(track_id, 0, 7), "");
-    assert_eq!(core.get_plugin_parameter_name(track_id, 1, 0), "");
+    assert_eq!(core.get_plugin_parameter_name(track_id, 0, 1), "Ceiling");
+    assert_eq!(core.get_plugin_parameter_name(track_id, 0, 4), "");
+
+    assert!(core.add_plugin(track_id, 1));
+    assert_eq!(core.get_plugin_parameter_name(track_id, 1, 0), "Threshold");
+    assert_eq!(core.get_plugin_parameter_name(track_id, 1, 1), "Ratio");
+    assert_eq!(core.get_plugin_parameter_name(track_id, 1, 7), "");
+    assert_eq!(core.get_plugin_parameter_name(track_id, 2, 0), "");
     assert_eq!(core.get_plugin_parameter_name(track_id + 9999, 0, 0), "");
 }
 
