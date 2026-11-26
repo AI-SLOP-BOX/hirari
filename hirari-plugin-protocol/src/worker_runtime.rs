@@ -45,44 +45,82 @@ const RLIMIT_AS: i32 = 9;
 #[cfg(target_os = "macos")]
 const RLIMIT_AS: i32 = 5;
 
+/// Applies the worker's process limits through injected syscalls so the
+/// fail-closed behavior can be tested without changing the test process.
+#[cfg(unix)]
+fn apply_limits_with<G, S>(mut get: G, mut set: S) -> bool
+where
+    G: FnMut(i32, &mut WorkerRLimit) -> i32,
+    S: FnMut(i32, &WorkerRLimit) -> i32,
+{
+    if set(
+        RLIMIT_CORE,
+        &WorkerRLimit {
+            current: 0,
+            maximum: 0,
+        },
+    ) != 0
+    {
+        return false;
+    }
+
+    let mut files = WorkerRLimit {
+        current: 0,
+        maximum: 0,
+    };
+    if get(RLIMIT_NOFILE, &mut files) != 0 {
+        return false;
+    }
+    if files.current > 64
+        && set(
+            RLIMIT_NOFILE,
+            &WorkerRLimit {
+                current: 64,
+                maximum: files.maximum,
+            },
+        ) != 0
+    {
+        return false;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut memory = WorkerRLimit {
+            current: 0,
+            maximum: 0,
+        };
+        let cap = 2u64 * 1024 * 1024 * 1024;
+        if get(RLIMIT_AS, &mut memory) != 0 {
+            return false;
+        }
+        if memory.current > cap
+            && set(
+                RLIMIT_AS,
+                &WorkerRLimit {
+                    current: cap,
+                    maximum: memory.maximum,
+                },
+            ) != 0
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Apply the worker's existing process limits before loading untrusted plugin
-/// code. The generous address-space cap remains Linux/macOS-only.
+/// code. The generous address-space cap remains Linux/macOS-only. Any failed
+/// read or write fails closed so the worker never loads a plugin without the
+/// requested limits in place.
 #[no_mangle]
 pub extern "C" fn hirari_plugin_worker_apply_limits() -> bool {
     #[cfg(unix)]
-    unsafe {
-        let no_core = WorkerRLimit {
-            current: 0,
-            maximum: 0,
-        };
-        let _ = setrlimit(RLIMIT_CORE, &no_core);
-        let mut files = WorkerRLimit {
-            current: 0,
-            maximum: 0,
-        };
-        if getrlimit(RLIMIT_NOFILE, &mut files) == 0 && files.current > 64 {
-            let limited = WorkerRLimit {
-                current: 64,
-                maximum: files.maximum,
-            };
-            let _ = setrlimit(RLIMIT_NOFILE, &limited);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let mut memory = WorkerRLimit {
-                current: 0,
-                maximum: 0,
-            };
-            let cap = 2u64 * 1024 * 1024 * 1024;
-            if getrlimit(RLIMIT_AS, &mut memory) == 0 && memory.current > cap {
-                let limited = WorkerRLimit {
-                    current: cap,
-                    maximum: memory.maximum,
-                };
-                let _ = setrlimit(RLIMIT_AS, &limited);
-            }
-        }
-        true
+    {
+        let mut get =
+            |resource: i32, limit: &mut WorkerRLimit| unsafe { getrlimit(resource, limit) };
+        let mut set = |resource: i32, limit: &WorkerRLimit| unsafe { setrlimit(resource, limit) };
+        apply_limits_with(&mut get, &mut set)
     }
     #[cfg(not(unix))]
     {

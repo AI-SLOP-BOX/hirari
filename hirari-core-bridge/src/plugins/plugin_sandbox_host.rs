@@ -21,10 +21,10 @@ use hirari_plugin_protocol::{
     MAX_STATE_BYTES, RING_STORAGE_BYTES, STATE_ERROR_NONE, STATE_PROTOCOL_VERSION,
 };
 
+pub use hirari_plugin_protocol::mailbox::AUDIO_BLOCK_PROTOCOL_VERSION;
 pub use hirari_plugin_protocol::mailbox::{
     MAX_CHANNELS, MAX_FRAMES, MAX_MIDI_EVENTS, MAX_MIDI_PAYLOAD_BYTES, MAX_PARAMETER_CHANGES,
 };
-pub use hirari_plugin_protocol::mailbox::AUDIO_BLOCK_PROTOCOL_VERSION;
 
 pub const FAILURE_NONE: u8 = 0;
 pub const FAILURE_MISSING_HELPER: u8 = 1;
@@ -54,9 +54,7 @@ pub const STATE_ERROR_TIMEOUT: u8 = 7;
 // The mailbox layout has exactly one owner: `hirari_plugin_protocol::mailbox`.
 // The host and the isolated worker map the same shm object, so a second
 // definition here could drift silently and corrupt the protocol.
-pub use hirari_plugin_protocol::mailbox::{
-    SharedAudioBlock, WireMidiEvent, WireParameterChange,
-};
+pub use hirari_plugin_protocol::mailbox::{SharedAudioBlock, WireMidiEvent, WireParameterChange};
 
 #[derive(Clone, Copy)]
 struct Generation {
@@ -255,11 +253,13 @@ impl SandboxHost {
             configured_channels: AtomicU32::new(channels.clamp(1, MAX_CHANNELS as u32)),
             audio: UnsafeCell::new(AudioState::zeroed()),
             parameters: ParameterQueue {
-                slots: UnsafeCell::new([WireParameterChange {
-                    parameter_id: 0,
-                    sample_offset: 0,
-                    value: 0.0,
-                }; MAX_PARAMETER_CHANGES]),
+                slots: UnsafeCell::new(
+                    [WireParameterChange {
+                        parameter_id: 0,
+                        sample_offset: 0,
+                        value: 0.0,
+                    }; MAX_PARAMETER_CHANGES],
+                ),
                 write: AtomicU64::new(0),
                 read: AtomicU64::new(0),
             },
@@ -425,10 +425,44 @@ fn wait_for_child(child: i32, reaped: &mut bool) -> Option<bool> {
 }
 
 #[cfg(unix)]
+fn plugin_worker_environment_key_allowed(key: &std::ffi::OsStr) -> bool {
+    let Some(key) = key.to_str() else {
+        return false;
+    };
+    matches!(
+        key,
+        "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "PATH"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "LANG"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TZ"
+            | "XDG_CONFIG_HOME"
+            | "XDG_CACHE_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_RUNTIME_DIR"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
+            | "HIRARI_PLUGIN_KIND"
+            | "HIRARI_PLUGIN_DEBUG"
+            | "HIRARI_PLUGIN_TEST_FAULTS"
+            | "HIRARI_PLUGIN_WORKER_CRASH_AFTER_BLOCKS"
+            | "HIRARI_PLUGIN_WORKER_DELAY_MS"
+    )
+}
+
+#[cfg(unix)]
 fn spawn_environment() -> (Vec<CString>, Vec<*mut c_char>) {
     use std::os::unix::ffi::OsStrExt;
     let mut owned: Vec<CString> = Vec::new();
-    for (key, value) in std::env::vars_os() {
+    for (key, value) in
+        std::env::vars_os().filter(|(key, _)| plugin_worker_environment_key_allowed(key))
+    {
         let mut entry = Vec::new();
         entry.extend_from_slice(key.as_os_str().as_bytes());
         entry.push(b'=');
@@ -504,14 +538,12 @@ const MAX_SANDBOX_PLUGIN_PATH_BYTES: usize = 4096;
 /// Byte-level counterpart of `format_for_path` for engine callers: the path
 /// may be non-UTF-8, so acceptance only compares ASCII prefixes/suffixes.
 fn supported_bundle_path(bytes: &[u8]) -> bool {
-    if bytes.is_empty()
-        || bytes.len() > MAX_SANDBOX_PLUGIN_PATH_BYTES
-        || bytes.contains(&0)
-    {
+    if bytes.is_empty() || bytes.len() > MAX_SANDBOX_PLUGIN_PATH_BYTES || bytes.contains(&0) {
         return false;
     }
     let ends_with = |suffix: &[u8]| {
-        bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
     };
     (bytes.len() >= b"builtin://".len()
         && bytes[..b"builtin://".len()].eq_ignore_ascii_case(b"builtin://"))
@@ -539,7 +571,6 @@ pub unsafe extern "C" fn hirari_plugin_sandbox_path_supported(
 #[path = "plugin_sandbox_host_path_policy_tests.rs"]
 mod plugin_sandbox_host_path_policy_tests;
 
-
 /// Parses one `--params` probe document into validated parameter records.
 /// Malformed entries are skipped; the probe stays fail-open (an empty list
 /// just means "no discovery", never a load failure).
@@ -549,7 +580,10 @@ pub(crate) fn parse_discovered_parameters(
     let Ok(document) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
     };
-    let Some(parameters) = document.get("parameters").and_then(|value| value.as_array()) else {
+    let Some(parameters) = document
+        .get("parameters")
+        .and_then(|value| value.as_array())
+    else {
         return Vec::new();
     };
     parameters

@@ -1616,9 +1616,6 @@ impl App for HirariAmeApp {
                 let geometry = self.piano_geometry;
                 let track_id = self.piano_track.get();
                 let selected = self.selected_note.get();
-                const PITCH_NAMES: [&str; 12] = [
-                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-                ];
                 self.piano_notes
                     .get()
                     .iter()
@@ -1627,9 +1624,8 @@ impl App for HirariAmeApp {
                     .take(MAX_ITEMS)
                     .map(|(index, note)| CanvasAccessibilityItem {
                         label: format!(
-                            "Note {}{} velocity {}",
-                            PITCH_NAMES[(note.pitch % 12) as usize],
-                            note.pitch / 12 - 1,
+                            "Note {} velocity {}",
+                            midi_pitch_label(note.pitch),
                             note.velocity
                         ),
                         role: CanvasItemRole::Button,

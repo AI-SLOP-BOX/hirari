@@ -50,9 +50,6 @@ impl HirariAmeApp {
                 &Line::new((x, y0), (x, y0 + height)),
             );
         }
-        const PITCH_NAMES: [&str; 12] = [
-            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-        ];
         for pitch in geometry.bottom_pitch..=geometry.top_pitch {
             let y = y0 + f64::from(geometry.y_for_pitch(pitch));
             let stronger = pitch % 12 == 0;
@@ -78,7 +75,7 @@ impl HirariAmeApp {
                     None,
                 );
             } else if stronger {
-                let label = format!("{}{}", PITCH_NAMES[(pitch % 12) as usize], pitch / 12 - 1);
+                let label = midi_pitch_label(pitch);
                 context.draw_text(
                     scene,
                     &bounds,

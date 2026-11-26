@@ -85,6 +85,14 @@ fn midi_spans_sort_unordered_input() {
 }
 
 #[test]
+fn midi_pitch_labels_cover_the_full_range_without_underflow() {
+    assert_eq!(midi_pitch_label(0), "C-1");
+    assert_eq!(midi_pitch_label(60), "C4");
+    assert_eq!(midi_pitch_label(127), "G9");
+    assert_eq!(midi_pitch_label(255), "G9");
+}
+
+#[test]
 fn parses_tracks_and_regions_from_layout_json() {
     let json = r#"[{"id":7,"name":"Drums","type":"Audio","volume":0.5,"pan":-0.25,"mute":true,"solo":true,"record_armed":true,"expression_map":[{"articulation_id":1,"name":"Short","keyswitch_pitch":36}],"plugin_types":[0,7],"plugin_bypass":[false,true],"regions":[
             {"id":1,"name":"Kick","start":0,"len":48000,"sync_group":3,"fade_in_samples":12000,"fade_out_samples":6000,"clip_gain":1.5},

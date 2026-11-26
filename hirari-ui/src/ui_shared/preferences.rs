@@ -1,8 +1,13 @@
 //! Minimal user preference toggles shared by the AmeUI surface and any tooling. Reads/writes
 //! the same `hirari-ui/project-path.json` settings file the rest of Hirari uses.
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Preferences {
@@ -33,23 +38,24 @@ fn load() -> Preferences {
 }
 
 fn store(preferences: &Preferences) -> std::io::Result<()> {
-    let Some(path) = settings_path() else {
-        return Err(std::io::Error::new(
+    let path = settings_path().ok_or_else(|| {
+        std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "Hirari configuration directory is unavailable",
-        ));
-    };
-    let Some(parent) = path.parent() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid settings path",
-        ));
-    };
+        )
+    })?;
+    store_at(&path, preferences)
+}
+
+fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid settings path")
+    })?;
     fs::create_dir_all(parent)?;
-    // Read-modify-write preserves every other key in the file (project)
+    // Read-modify-write preserves every other key in the file (project
     // paths, recents, audio library path) for the legacy surface.
     let mut merged =
-        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap_or_default())
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path).unwrap_or_default())
             .unwrap_or_else(|_| serde_json::json!({}));
     let object = merged.as_object_mut().ok_or_else(|| {
         std::io::Error::new(
@@ -61,8 +67,33 @@ fn store(preferences: &Preferences) -> std::io::Result<()> {
         "focus_mode".to_owned(),
         serde_json::Value::Bool(preferences.focus_mode),
     );
-    fs::write(&path, serde_json::to_vec(&merged)?)?;
-    Ok(())
+    let serialized = serde_json::to_vec(&merged).map_err(std::io::Error::other)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".project-path-{}-{nonce}-{temp_id}.tmp",
+        std::process::id()
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&serialized)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 pub(crate) fn load_focus_mode() -> bool {
@@ -72,4 +103,68 @@ pub(crate) fn load_focus_mode() -> bool {
 pub(crate) fn store_focus_mode(focus_mode: bool) -> std::io::Result<()> {
     let preferences = Preferences { focus_mode };
     store(&preferences)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_directory(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "hirari-preferences-{label}-{}-{nonce}-{temp_id}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn store_at_preserves_unrelated_keys_and_leaves_no_temporary_file() {
+        let root = test_directory("preserve");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::json!({
+                "recent_project_paths": ["/tmp/example.hirari"],
+                "audio_library_path": "/tmp/audio",
+                "custom": { "keep": true }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        store_at(&path, &Preferences { focus_mode: true }).unwrap();
+
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["focus_mode"], true);
+        assert_eq!(stored["recent_project_paths"][0], "/tmp/example.hirari");
+        assert_eq!(stored["audio_library_path"], "/tmp/audio");
+        assert_eq!(stored["custom"]["keep"], true);
+        assert!(!fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".project-path-")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn store_at_rejects_non_object_settings_without_replacing_them() {
+        let root = test_directory("invalid");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "[]").unwrap();
+
+        let error = store_at(&path, &Preferences { focus_mode: true }).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

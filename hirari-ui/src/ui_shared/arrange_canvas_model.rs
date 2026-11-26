@@ -269,6 +269,20 @@ pub struct PianoNote {
     pub repeat_count: u16,
 }
 
+/// Formats a MIDI pitch without underflowing at note 0 (`C-1`). Values above
+/// the MIDI range are clamped so malformed authoring data stays printable.
+pub fn midi_pitch_label(pitch: u8) -> String {
+    const PITCH_NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let pitch = pitch.min(127);
+    format!(
+        "{}{}",
+        PITCH_NAMES[(pitch % 12) as usize],
+        i16::from(pitch) / 12 - 1
+    )
+}
+
 /// Parses the engine's canonical `midi_notes_json` into notes, sanitized
 /// like the piano roll (`sanitize_notes`): pitches and velocities
 /// clamped, lengths floored, sorted by track/start/pitch. Malformed
