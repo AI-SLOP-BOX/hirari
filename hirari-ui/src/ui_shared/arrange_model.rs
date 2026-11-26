@@ -132,6 +132,14 @@ pub struct ArrangeTrack {
     pub pan_automation: Vec<AutomationPoint>,
 }
 
+/// Reduces an engine track snapshot to the arrangement lanes, preserving
+/// their draw order. The mixer keeps the full snapshot; every arrangement
+/// lookup and hit target must use this same list so lane indices agree.
+pub fn visible_arrange_tracks(mut tracks: Vec<ArrangeTrack>) -> Vec<ArrangeTrack> {
+    tracks.retain(|track| !matches!(track.kind.trim(), "Bus" | "Aux"));
+    tracks
+}
+
 /// One automation point in beat space (curve weights are edit-time
 /// detail and are not needed for the read-only lanes).
 #[derive(Debug, Clone, Copy, PartialEq)]

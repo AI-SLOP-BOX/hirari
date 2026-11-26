@@ -135,6 +135,31 @@ fn malformed_layout_json_yields_no_tracks() {
 }
 
 #[test]
+fn visible_arrange_lanes_match_clip_hit_tests() {
+    let json = r#"[
+        {"id":1,"name":"Lead","type":"MIDI","volume":1.0,"pan":0.0,"mute":false,
+         "regions":[{"id":11,"name":"Lead notes","start":0,"len":192000}]},
+        {"id":2,"name":"Bus","type":"Bus","volume":1.0,"pan":0.0,"mute":false,
+         "regions":[{"id":21,"name":"Bus region","start":0,"len":192000}]},
+        {"id":3,"name":"Chords","type":"MIDI","volume":1.0,"pan":0.0,"mute":false,
+         "regions":[{"id":31,"name":"Chord notes","start":0,"len":192000}]},
+        {"id":4,"name":"Room Verb","type":" Aux ","volume":1.0,"pan":0.0,"mute":false,
+         "regions":[{"id":41,"name":"Return","start":0,"len":192000}]}
+    ]"#;
+    let tracks = visible_arrange_tracks(parse_arrange_tracks(json, |samples| {
+        samples as f64 / 48000.0
+    }));
+    assert_eq!(
+        tracks.iter().map(|track| track.id).collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+    let geometry = arrange_canvas_geometry(640.0, 224.0, 128.0, tracks.len(), 1.0, 0.0);
+    assert_eq!(clip_at(&tracks, &geometry, 141.90625, 74.0), Some((1, 11)));
+    // Lane 1 is Chords, not the hidden Bus between Lead and Chords.
+    assert_eq!(clip_at(&tracks, &geometry, 141.90625, 174.0), Some((3, 31)));
+}
+
+#[test]
 fn markers_parse_sorted_and_drop_invalid() {
     let json = r##"[{"id":2,"label":"B","beat":8.0,"color":"#ff0000"},{"id":0,"label":"bad","beat":1.0},
             {"id":1,"label":"A","beat":4.0,"color":"not-a-color"}]"##;

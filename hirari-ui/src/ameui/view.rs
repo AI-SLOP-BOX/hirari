@@ -1527,7 +1527,7 @@ impl App for HirariAmeApp {
                     return None;
                 }
                 let lane = ((y as f32 - geometry.ruler_height) / geometry.lane_height) as usize;
-                let tracks = self.tracks.get();
+                let tracks = visible_arrange_tracks(self.tracks.get());
                 let track = tracks.get(lane)?.clone();
                 let hit = clip_at(&tracks, &geometry, x as f32, y as f32);
                 let Some((_, clip_id)) = hit else {
@@ -1575,7 +1575,7 @@ impl App for HirariAmeApp {
             "notation" => Vec::new(),
             "arrange" => {
                 let geometry = self.arrange_geometry;
-                let tracks = self.tracks.get();
+                let tracks = visible_arrange_tracks(self.tracks.get());
                 let selected = self.selected_clip.get();
                 let mut items = Vec::new();
                 for (index, track) in tracks.iter().enumerate() {

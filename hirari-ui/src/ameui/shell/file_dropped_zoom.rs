@@ -11,7 +11,7 @@ impl HirariAmeApp {
         };
         let (bounds_x, bounds_y, _, _) = self.arrange_bounds;
         let geometry = self.arrange_geometry;
-        let tracks = self.tracks.get();
+        let tracks = visible_arrange_tracks(self.tracks.get());
         let (track_id, beat) = match (x, y) {
             (Some(drop_x), Some(drop_y)) => {
                 let local_x = drop_x as f32 - bounds_x;

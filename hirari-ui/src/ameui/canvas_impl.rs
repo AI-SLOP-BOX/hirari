@@ -1,5 +1,6 @@
 //! Canvas interaction + drawing helpers for the AmeUI shell.
 use crate::ameui::*;
+use hirari_core_bridge::midi_note_edit::MidiNoteUpsertResult;
 
 impl HirariAmeApp {
     pub(in crate::ameui) fn canvas_pointer_event_impl(
@@ -151,7 +152,7 @@ impl HirariAmeApp {
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width
                     {
-                        let tracks = self.tracks.get();
+                        let tracks = visible_arrange_tracks(self.tracks.get());
                         if let Some((track_id, clip_id)) = clip_at(
                             &tracks,
                             &self.arrange_geometry,
@@ -179,7 +180,7 @@ impl HirariAmeApp {
                         if self.arrange_locked.get() {
                             return true;
                         }
-                        let tracks = self.tracks.get();
+                        let tracks = visible_arrange_tracks(self.tracks.get());
                         let lane_index = ((event.y as f32 - self.arrange_geometry.ruler_height)
                             / self.arrange_geometry.lane_height.max(1.0))
                         .floor() as usize;
@@ -206,11 +207,30 @@ impl HirariAmeApp {
                         let pitch = (84.0 - lane_fraction * 36.0).round().clamp(48.0, 84.0) as u8;
                         let start = core.beats_to_samples(f64::from(beat));
                         let end = core.beats_to_samples(f64::from(beat) + note_length);
-                        core.set_midi_note(track.id, pitch, 96, start, end.saturating_sub(start));
+                        let result = core.set_midi_note_checked(
+                            track.id,
+                            pitch,
+                            96,
+                            start,
+                            end.saturating_sub(start),
+                        );
+                        match result {
+                            MidiNoteUpsertResult::Accepted => {
+                                self.status
+                                    .set(format!("MIDI NOTE ADDED · {pitch} · {beat:.2}"));
+                            }
+                            MidiNoteUpsertResult::Unchanged => {
+                                self.status
+                                    .set(format!("MIDI NOTE UNCHANGED · {pitch} · {beat:.2}"));
+                            }
+                            MidiNoteUpsertResult::Rejected => {
+                                self.status
+                                    .set(format!("MIDI NOTE REJECTED · {pitch} · {beat:.2}"));
+                                return true;
+                            }
+                        }
                         self.piano_track.set(track.id);
                         self.selected_clip.set(None);
-                        self.status
-                            .set(format!("MIDI NOTE ADDED · {pitch} · {beat:.2}"));
                         self.refresh_arrange_state(&core);
                         return true;
                     }
@@ -218,7 +238,7 @@ impl HirariAmeApp {
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width
                     {
-                        let tracks = self.tracks.get();
+                        let tracks = visible_arrange_tracks(self.tracks.get());
                         let Some((track_id, clip_id)) = clip_at(
                             &tracks,
                             &self.arrange_geometry,
@@ -297,7 +317,7 @@ impl HirariAmeApp {
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width
                     {
-                        let tracks = self.tracks.get();
+                        let tracks = visible_arrange_tracks(self.tracks.get());
                         if let Some((track_id, clip_id)) = clip_at(
                             &tracks,
                             &self.arrange_geometry,
@@ -326,7 +346,7 @@ impl HirariAmeApp {
                         let lane = ((event.y as f32 - self.arrange_geometry.ruler_height)
                             / self.arrange_geometry.lane_height)
                             .floor() as usize;
-                        let tracks = self.tracks.get();
+                        let tracks = visible_arrange_tracks(self.tracks.get());
                         if let Some(track) = tracks.get(lane) {
                             let header = f64::from(self.arrange_geometry.header_width);
                             let button_size = 19.0_f64;
@@ -378,7 +398,7 @@ impl HirariAmeApp {
                         if self.arrange_locked.get() {
                             return true;
                         }
-                        let tracks = self.tracks.get();
+                        let tracks = visible_arrange_tracks(self.tracks.get());
                         let lane_index = ((event.y as f32 - self.arrange_geometry.ruler_height)
                             / self.arrange_geometry.lane_height)
                             as usize;
@@ -458,7 +478,7 @@ impl HirariAmeApp {
                         self.seeking = true;
                         self.down_x = event.x;
                         self.down_y = event.y;
-                        let tracks = self.tracks.get();
+                        let tracks = visible_arrange_tracks(self.tracks.get());
                         self.down_clip = clip_at(
                             &tracks,
                             &self.arrange_geometry,

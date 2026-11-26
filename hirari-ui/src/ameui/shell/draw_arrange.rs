@@ -149,8 +149,7 @@ impl HirariAmeApp {
             return;
         }
         self.arrange_bounds = (bounds.x, bounds.y, bounds.width, bounds.height);
-        let mut tracks = self.tracks.get();
-        tracks.retain(|track| track.kind != "Bus" && track.kind != "Aux");
+        let tracks = visible_arrange_tracks(self.tracks.get());
         let selected_clip = self.selected_clip.get();
         let inspector_track_id = self.piano_track.get();
         let peaks = self.clip_peaks.get();
