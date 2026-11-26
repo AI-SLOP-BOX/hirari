@@ -54,7 +54,7 @@ release metadata ZIP verification.
 
 - Release bundle license notices: 成功（`LICENSE`、`THIRD_PARTY_NOTICES.md`、`LICENSE-COMBINED-DISTRIBUTION.md`をResourcesへ同梱し、bundle verifierで必須検査）
 - Release debug-hook exclusion: 成功（本番バイナリに`HIRARI_UI_SMOKE`文字列なし）
-- Distribution signing boundary: `scripts/sign_and_notarize_release.sh`を追加。Developer ID未設定時は失敗し、公証プロファイル指定時はsubmit／staple／validateを必須化する。
+- Distribution signing boundary: `scripts/run_release_smoke.sh`の`HIRARI_RELEASE_MODE=1`経路は、クリーンなワークツリー、Developer ID、期待アーキテクチャ、公証プロファイルを必須とする。`scripts/sign_and_notarize_release.sh`はsubmit／staple／validateを常に実行し、最終バンドルを再検証してからメタデータを記録する。
 - Session XML persistence: 属性エスケープ／復号、保存前のID・有限値検証、flush／POSIX fsync後のatomic renameを実装し、特殊文字・不正入力・保存途中クラッシュに対する回帰契約を通過。
 
 ### Strict gate rerun (2026-09-05)

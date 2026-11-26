@@ -4,9 +4,25 @@ set -eu
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 output_dir=${1:-"$repository_root/release-metadata"}
 artifact=${2:-}
+case "$output_dir" in
+    /*) : ;;
+    *) output_dir="$repository_root/$output_dir" ;;
+esac
+if [ -n "$artifact" ]; then
+    case "$artifact" in
+        /*) : ;;
+        *) artifact="$repository_root/$artifact" ;;
+    esac
+fi
 
-mkdir -p "$output_dir"
 cd "$repository_root"
+if [ "${HIRARI_RELEASE_MODE:-0}" = "1" ] && [ -n "$(git status --porcelain)" ]; then
+    echo "distribution release metadata requires a clean source worktree" >&2
+    git status --short >&2
+    exit 1
+fi
+mkdir -p "$output_dir"
+output_dir=$(CDPATH= cd -- "$output_dir" && pwd -P)
 
 if ! command -v cargo-cyclonedx >/dev/null 2>&1; then
     echo "error: cargo-cyclonedx is required (cargo install --locked cargo-cyclonedx)" >&2
@@ -53,8 +69,25 @@ if [ -n "$artifact" ]; then
             exit 1
         fi
         checksum_target=$archive
+    elif [ -f "$artifact" ]; then
+        # Keep the metadata directory self-contained so verification never
+        # depends on the original artifact's location.
+        checksum_target="$output_dir/$(basename "$artifact")"
+        if [ "$artifact" != "$checksum_target" ]; then
+            cp "$artifact" "$checksum_target"
+        fi
+    else
+        echo "error: release artifact is not a regular file or directory: $artifact" >&2
+        exit 1
     fi
-    shasum -a 256 "$checksum_target" > "$output_dir/SHA256SUMS"
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$checksum_target" > "$output_dir/SHA256SUMS"
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$checksum_target" > "$output_dir/SHA256SUMS"
+    else
+        echo "error: shasum or sha256sum is required" >&2
+        exit 1
+    fi
 fi
 
 git rev-parse HEAD > "$output_dir/commit.txt"

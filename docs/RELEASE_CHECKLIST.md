@@ -3,8 +3,8 @@
 | Requirement | Automated evidence | Current state |
 | --- | --- | --- |
 | Reproducible Rust setup | `scripts/setup_dev.sh`, pinned `rust-toolchain.toml`, tracked `Cargo.lock` | PASS locally and in CI |
-| Workspace build and tests | `.github/workflows/ci.yml`, serialized `cargo test --workspace --all-targets --locked` | PASS |
-| App package and launch | `scripts/run_release_smoke.sh`, `scripts/run_app_launch_smoke.sh` | PASS on current macOS host |
+| Workspace build and tests | `scripts/run_clean_build.sh`; `.github/workflows/ci.yml` for engine/worker crates | Internal Linux clean gate; public CI is engine-only |
+| App package and launch | `scripts/run_release_smoke.sh`, `scripts/run_app_launch_smoke.sh` | Local macOS smoke; strict distribution mode requires signing/notary credentials |
 | Bundle integrity | `codesign`, `scripts/verify_release_metadata.sh` | Ad-hoc signature PASS; notarization pending credentials |
 | Dependency security | `cargo audit`, `cargo deny`, `.github/workflows/security.yml` | PASS; unmaintained warnings tracked |
 | Audio formats and waveform contracts | workspace audio tests and FFmpeg contract | PASS for covered fixtures |

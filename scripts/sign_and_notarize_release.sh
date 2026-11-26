@@ -1,9 +1,10 @@
 #!/bin/sh
 set -eu
 
-# Sign the already-verified app bundle for distribution.  build_app.sh uses an
-# ad-hoc signature so local UI smoke can launch; this script is the explicit
-# production boundary and refuses to silently ship that preview signature.
+# Sign and notarize the already-verified app bundle for distribution.
+# build_app.sh uses an ad-hoc signature for local preview; this script is the
+# explicit production boundary and requires both a Developer ID identity and a
+# notarization keychain profile.
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 APP_DIR=${1:-"$ROOT_DIR/packaging/Hirari DAW.app"}
 case "$APP_DIR" in
@@ -16,8 +17,12 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 1
 fi
 command -v codesign >/dev/null 2>&1 || { echo "codesign is required" >&2; exit 1; }
+command -v xcrun >/dev/null 2>&1 || { echo "xcrun is required for notarization" >&2; exit 1; }
+command -v ditto >/dev/null 2>&1 || { echo "ditto is required for notarization" >&2; exit 1; }
 test -d "$APP_DIR" || { echo "application bundle not found: $APP_DIR" >&2; exit 1; }
+APP_DIR=$(CDPATH= cd -- "$APP_DIR" && pwd -P)
 : "${HIRARI_CODESIGN_IDENTITY:?set HIRARI_CODESIGN_IDENTITY to a Developer ID Application identity}"
+: "${HIRARI_NOTARY_PROFILE:?set HIRARI_NOTARY_PROFILE to a notarytool keychain profile}"
 
 # Ensure the bundle passed to signing is structurally complete before mutating
 # its signature.  This also catches stale/hand-assembled bundles.
@@ -35,18 +40,17 @@ case "$DETAILS" in
     *) echo "bundle is not signed by a Developer ID Application identity" >&2; exit 1 ;;
 esac
 
-# Notarization is optional only for local signing.  If a profile is supplied,
-# require the complete wait/staple/validate sequence and fail closed on any
-# missing tool or rejected submission.
-if [ -n "${HIRARI_NOTARY_PROFILE:-}" ]; then
-    command -v xcrun >/dev/null 2>&1 || { echo "xcrun is required for notarization" >&2; exit 1; }
-    ARCHIVE=$(mktemp "${TMPDIR:-/tmp}/hirari-notary.XXXXXX.zip")
-    rm -f "$ARCHIVE"
-    ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ARCHIVE"
-    xcrun notarytool submit "$ARCHIVE" --keychain-profile "$HIRARI_NOTARY_PROFILE" --wait
-    xcrun stapler staple "$APP_DIR"
-    xcrun stapler validate "$APP_DIR"
-    rm -f "$ARCHIVE"
-fi
+# Require the complete wait/staple/validate sequence and fail closed on any
+# missing tool or rejected submission. Keep the archive in a private temporary
+# directory so every exit path removes it.
+ARCHIVE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hirari-notary.XXXXXX")
+cleanup() { rm -rf "$ARCHIVE_DIR"; }
+trap cleanup EXIT INT TERM
+ARCHIVE="$ARCHIVE_DIR/$(basename "$APP_DIR").zip"
+ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ARCHIVE"
+xcrun notarytool submit "$ARCHIVE" --keychain-profile "$HIRARI_NOTARY_PROFILE" --wait
+xcrun stapler staple "$APP_DIR"
+xcrun stapler validate "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
-echo "Release signing verified: $APP_DIR"
+echo "Release signing and notarization verified: $APP_DIR"

@@ -12,8 +12,8 @@ jobs:
   engine:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.98.0
       # The ame-ui path dependency is a private, unpublished crate; GitHub
@@ -25,8 +25,34 @@ jobs:
         run: ./scripts/ensure_ameui_stub.sh
       - name: Verify formatting
         run: cargo fmt --all -- --check
+      - name: Check release shell syntax
+        run: |
+          for script in \
+            scripts/build_app.sh \
+            scripts/build_plugin_worker.sh \
+            scripts/test_release_build_scripts.sh \
+            scripts/run_clean_build.sh \
+            scripts/run_release_smoke.sh \
+            scripts/sign_and_notarize_release.sh \
+            scripts/generate_release_metadata.sh \
+            scripts/verify_release_metadata.sh \
+            scripts/verify_release_bundle.sh
+          do
+            sh -n "$script"
+          done
+      - name: Test release build script contracts
+        run: ./scripts/test_release_build_scripts.sh
       - name: Compile the engine crates
-        run: cargo check -p hirari-core-bridge -p hirari-moufu-adapter -p hirari-plugin-protocol --locked
+        run: cargo check -p hirari-core-bridge -p hirari-moufu-adapter -p hirari-plugin-protocol --all-targets --locked
+      - name: Run engine and plugin protocol tests
+        run: >-
+          cargo test -p hirari-core-bridge -p hirari-moufu-adapter
+          -p hirari-plugin-protocol --all-targets --locked
+          -- --test-threads=1
+      - name: Exercise the plugin worker runtime
+        run: >-
+          cargo test -p hirari-plugin-protocol --features worker-runtime
+          --all-targets --locked -- --test-threads=1
       - name: Compare Rust DSP output with frozen C++ references
         run: >-
           cargo test -p hirari-core-bridge --lib --locked

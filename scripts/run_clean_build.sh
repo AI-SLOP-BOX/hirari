@@ -22,9 +22,36 @@ if [ "${AVAILABLE_KIB:-0}" -lt 8388608 ]; then
   exit 1
 fi
 
+for required in \
+  Cargo.lock rust-toolchain.toml \
+  hirari-ui/resources/demo_audio/drums_short.wav \
+  hirari-ui/resources/demo_audio/drums.wav \
+  hirari-ui/resources/demo_audio/bass.wav \
+  hirari-ui/resources/demo_audio/sub.wav \
+  hirari-ui/resources/demo_audio/chords.wav \
+  hirari-ui/resources/demo_audio/lead.wav \
+  hirari-ui/resources/demo_audio/pads_short.wav \
+  hirari-ui/resources/demo_audio/pads.wav \
+  hirari-ui/resources/demo_audio/guitar_l.wav \
+  hirari-ui/resources/demo_audio/guitar_r.wav \
+  hirari-ui/resources/demo_audio/vocals.wav \
+  hirari-ui/resources/demo_audio/bgv.wav \
+  hirari-ui/resources/demo_audio/fx.wav
+do
+  git ls-files --error-unmatch "$required" >/dev/null 2>&1 || {
+    echo "clean build requires tracked input: $required" >&2
+    exit 1
+  }
+done
+
 export CARGO_TARGET_DIR="$CLEAN_TARGET"
 export CARGO_INCREMENTAL=0
 cargo fetch --locked
-cargo check --workspace --locked
+cargo check --workspace --all-targets --locked
 cargo test --workspace --all-targets --locked -- --test-threads=1
+cargo test -p hirari-plugin-protocol --features worker-runtime --all-targets --locked -- --test-threads=1
+if [ "${HIRARI_CLEAN_BUILD_APP:-0}" = "1" ]; then
+  "$ROOT_DIR/scripts/build_app.sh"
+  "$ROOT_DIR/scripts/verify_release_bundle.sh" "$ROOT_DIR/packaging/Hirari DAW.app"
+fi
 printf 'clean build verification passed: %s\n' "$CLEAN_TARGET"

@@ -280,9 +280,12 @@ Public capability claims and the strict release gate are documented in
 [docs/RELEASE_READINESS.md](./docs/RELEASE_READINESS.md).
 
 Local preview bundles use an ad-hoc signature for launch testing. Before
-commercial distribution, run `scripts/sign_and_notarize_release.sh` with
-`HIRARI_CODESIGN_IDENTITY` set to a Developer ID Application identity; set
-`HIRARI_NOTARY_PROFILE` to require notarization, stapling, and validation.
+commercial distribution, run `scripts/run_release_smoke.sh` with
+`HIRARI_RELEASE_MODE=1`, `HIRARI_CODESIGN_IDENTITY` set to a Developer ID
+Application identity, `HIRARI_EXPECTED_ARCH` set to the release architecture,
+and `HIRARI_NOTARY_PROFILE` set to a notarytool keychain profile. The strict
+path requires a clean worktree and does not finish until notarization,
+stapling, validation, and final metadata verification all pass.
 
 ---
 Copyright (c) 2024-2026 Hirari DAW Project.

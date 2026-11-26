@@ -2,6 +2,11 @@
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT_DIR/target}
+case "$TARGET_DIR" in
+    /*) : ;;
+    *) TARGET_DIR="$ROOT_DIR/$TARGET_DIR" ;;
+esac
 if [ "${HIRARI_RELEASE_MODE:-0}" = "1" ]; then
     : "${HIRARI_EXPECTED_ARCH:?HIRARI_EXPECTED_ARCH is required in release mode}"
     HIRARI_REQUIRE_ARCH=1
@@ -217,8 +222,9 @@ if [ "${HIRARI_REQUIRE_PLUGIN_SMOKE:-0}" = "1" ] && [ ! -f "$FIXTURE" ]; then
     exit 1
 fi
 if [ -f "$FIXTURE" ] && command -v cargo >/dev/null 2>&1; then
-    cargo test -p hirari-core-bridge --test plugin_sandbox_workflow --no-run --quiet
-    PLUGIN_TEST_BIN=$(find "$ROOT_DIR/target/debug/deps" -type f -perm -111 \
+    cargo test --locked --target-dir "$TARGET_DIR" -p hirari-core-bridge \
+        --test plugin_sandbox_workflow --no-run --quiet
+    PLUGIN_TEST_BIN=$(find "$TARGET_DIR/debug/deps" -type f -perm -111 \
         -name 'plugin_sandbox_workflow-*' -print0 | xargs -0 ls -t 2>/dev/null | head -n 1)
     test -x "$PLUGIN_TEST_BIN"
     run_packaged_plugin_test() {

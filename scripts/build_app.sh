@@ -8,11 +8,51 @@ SIGNING_IDENTITY="-"
 if [ "${HIRARI_RELEASE_MODE:-0}" = "1" ]; then
     : "${HIRARI_CODESIGN_IDENTITY:?HIRARI_CODESIGN_IDENTITY is required in release mode}"
     SIGNING_IDENTITY="$HIRARI_CODESIGN_IDENTITY"
+    if [ "$SIGNING_IDENTITY" = "-" ]; then
+        echo "release mode requires a non-ad-hoc signing identity" >&2
+        exit 1
+    fi
+    command -v codesign >/dev/null 2>&1 || { echo "codesign is required in release mode" >&2; exit 1; }
     # A signed artifact must not be produced from a checkout that still
     # tracks local fixture clones.  Keep ordinary developer builds usable,
     # but fail closed for the release path.
     HIRARI_STRICT_SOURCE_HYGIENE=1 "$ROOT_DIR/scripts/audit_repository_hygiene.sh"
 fi
+TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT_DIR/target}
+case "$TARGET_DIR" in
+    /*) : ;;
+    *) TARGET_DIR="$ROOT_DIR/$TARGET_DIR" ;;
+esac
+export CARGO_TARGET_DIR="$TARGET_DIR"
+WORKER_OUTPUT=${HIRARI_PLUGIN_WORKER_OUTPUT:-$ROOT_DIR/build-tools/hirari-plugin-host-worker}
+case "$WORKER_OUTPUT" in
+    /*) : ;;
+    *) WORKER_OUTPUT="$ROOT_DIR/$WORKER_OUTPUT" ;;
+esac
+export HIRARI_PLUGIN_WORKER_OUTPUT="$WORKER_OUTPUT"
+
+# Fail before a long compile when a clean checkout is missing an input that is
+# embedded in the executable or copied into the bundle.
+for asset in \
+    drums_short.wav drums.wav bass.wav sub.wav chords.wav lead.wav \
+    pads_short.wav pads.wav guitar_l.wav guitar_r.wav vocals.wav bgv.wav fx.wav
+do
+    if [ ! -s "$ROOT_DIR/hirari-ui/resources/demo_audio/$asset" ]; then
+        echo "Missing required starter audio asset: $asset" >&2
+        exit 1
+    fi
+done
+for notice in LICENSE THIRD_PARTY_NOTICES.md LICENSE-COMBINED-DISTRIBUTION.md; do
+    if [ ! -s "$ROOT_DIR/$notice" ]; then
+        echo "Missing required distribution notice: $ROOT_DIR/$notice" >&2
+        exit 1
+    fi
+done
+test -s "$ROOT_DIR/packaging/macos/Info.plist" || {
+    echo "Missing required Info.plist" >&2
+    exit 1
+}
+
 STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hirari-app-stage.XXXXXX")
 STAGED_APP="$STAGE_DIR/Hirari DAW.app"
 cleanup() { rm -rf "$STAGE_DIR"; }
@@ -22,15 +62,16 @@ APP_DIR="$STAGED_APP"
 CONTENTS_DIR="$APP_DIR/Contents"
 BIN_DIR="$CONTENTS_DIR/MacOS"
 
-cargo build --release -p hirari-ui --manifest-path "$ROOT_DIR/Cargo.toml"
+cargo build --locked --target-dir "$TARGET_DIR" --release -p hirari-ui \
+    --manifest-path "$ROOT_DIR/Cargo.toml"
 
-# Build the isolated plugin worker from the same source revision as the app.
-# This prevents stale or missing worker binaries from making a packaged app
-# report every external plugin as unavailable.
+# Build the isolated plugin worker from the same source revision and target
+# directory as the app. This prevents stale or missing worker binaries from
+# making a packaged app report every external plugin as unavailable.
 "$ROOT_DIR/scripts/build_plugin_worker.sh"
 
 mkdir -p "$BIN_DIR" "$CONTENTS_DIR/Resources"
-install -m 755 "$ROOT_DIR/target/release/hirari-ui" "$BIN_DIR/Hirari DAW"
+install -m 755 "$TARGET_DIR/release/hirari-ui" "$BIN_DIR/Hirari DAW"
 install -m 644 "$ROOT_DIR/packaging/macos/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 # Every packaged build carries an explicit resource manifest.  The runtime
@@ -64,11 +105,11 @@ done
 # The isolated plug-in worker is part of the application runtime.  Omitting it
 # makes every third-party plug-in appear to fail with MissingHelper when the
 # packaged app is launched outside the repository.
-if [ ! -x "$ROOT_DIR/build-tools/hirari-plugin-host-worker" ]; then
-    echo "Missing sandbox worker: $ROOT_DIR/build-tools/hirari-plugin-host-worker" >&2
+if [ ! -x "$WORKER_OUTPUT" ]; then
+    echo "Missing sandbox worker: $WORKER_OUTPUT" >&2
     exit 1
 fi
-install -m 755 "$ROOT_DIR/build-tools/hirari-plugin-host-worker" "$BIN_DIR/hirari-plugin-host-worker"
+install -m 755 "$WORKER_OUTPUT" "$BIN_DIR/hirari-plugin-host-worker"
 
 # Record the exact executable pair shipped in this bundle.  This catches a
 # stale worker copied from a different build even when both files are valid
@@ -128,6 +169,7 @@ fi
 } > "$BUILD_MANIFEST"
 if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign "$SIGNING_IDENTITY" "$APP_DIR" >/dev/null
+    codesign --verify --deep --strict "$APP_DIR" >/dev/null
 fi
 
 # Publish atomically only after the complete bundle has been built and signed.
