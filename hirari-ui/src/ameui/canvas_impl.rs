@@ -7,303 +7,632 @@ impl HirariAmeApp {
         canvas_id: &str,
         event: CanvasPointerEvent,
     ) -> bool {
-        if canvas_id == "piano" {
-            return self.on_piano_pointer(event);
-        }
-        if canvas_id != "arrange" {
-            return false;
-        }
-        match event.phase {
-            CanvasPointerPhase::Down => {
-                // Double-click splits the clip under the cursor at the
-                // click beat (the landed click_count makes the second
-                // press reliable instead of arming a move/seek).
-                if event.click_count >= 2
-                    && (event.y as f32) >= self.arrange_geometry.ruler_height
-                    && (event.x as f32) >= self.arrange_geometry.header_width
-                {
-                    let tracks = self.tracks.get();
-                    if let Some((track_id, clip_id)) = clip_at(
-                        &tracks,
-                        &self.arrange_geometry,
-                        event.x as f32,
-                        event.y as f32,
-                    ) {
-                        if let Some(core) = self.core.clone() {
-                            let beat = f64::from(self.arrange_geometry.beat_for_x(event.x as f32));
-                            if core.split_region(track_id, clip_id as u32, beat) {
-                                self.selected_clip.set(Some((track_id, clip_id)));
-                                self.status.set(format!("CLIP SPLIT AT {beat:.2} BEATS"));
-                                self.refresh_arrange_state(&core);
+        if canvas_id == "mixer_dock" {
+            let all_tracks = self.tracks.get();
+            let aux_tracks = all_tracks
+                .iter()
+                .filter(|track| {
+                    track.kind.trim() == "Aux"
+                        || track.name == "Room Verb"
+                        || track.name == "Delay 1/4"
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut tracks = all_tracks;
+            tracks.retain(|track| {
+                track.kind.trim() != "Bus"
+                    && track.kind.trim() != "Aux"
+                    && track.name != "Room Verb"
+                    && track.name != "Delay 1/4"
+            });
+            let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.5, 2.2);
+            let logical_x = (event.x - 2.0).max(0.0) / scale_x;
+            let channel = (logical_x / 63.0).floor() as usize;
+            let channel = channel.min(tracks.len() + 2);
+            let local_x = logical_x - channel as f64 * 63.0;
+            let full_mixer = scale_x > 1.15;
+            let fader_top = if full_mixer { 60.0 } else { 62.0 };
+            let fader_bottom = f64::from(self.mixer_canvas_height) - 82.0;
+            let apply_fader = |app: &mut Self, target: usize, y: f64| {
+                let ratio = (1.0 - (y - fader_top) / (fader_bottom - fader_top).max(1.0))
+                    .clamp(0.0, 1.0) as f32;
+                let db =
+                    MIXER_FADER_MIN_DB + ratio as f32 * (MIXER_FADER_MAX_DB - MIXER_FADER_MIN_DB);
+                let gain = 10.0_f32.powf(db / 20.0).clamp(0.0, 2.0);
+                if target < tracks.len() {
+                    if let Some(core) = &app.core {
+                        core.set_track_fader(tracks[target].id, gain);
+                    }
+                } else if target < tracks.len() + 2 {
+                    if let (Some(core), Some(aux)) =
+                        (&app.core, aux_tracks.get(target - tracks.len()))
+                    {
+                        core.set_track_fader(aux.id, gain);
+                    }
+                } else if target == tracks.len() + 2 {
+                    if let Some(core) = &app.core {
+                        if core.set_master_gain(gain) {
+                            app.master_gain.set(gain);
+                        }
+                    }
+                }
+            };
+            let apply_pan = |app: &mut Self, target: usize, x: f64| {
+                if let (Some(core), Some(track)) = (&app.core, tracks.get(target)) {
+                    // The pan rail is drawn from channel-local x=22..56.
+                    // Clamp while dragging beyond the rail to reach hard L/R.
+                    let pan = (((x - target as f64 * 63.0 - 22.0) / 34.0) * 2.0 - 1.0)
+                        .clamp(-1.0, 1.0) as f32;
+                    core.set_track_pan(track.id, pan);
+                }
+            };
+            match event.phase {
+                CanvasPointerPhase::Down => {
+                    if full_mixer && channel < tracks.len() && (21.0..=39.0).contains(&event.y) {
+                        let control = match local_x {
+                            6.0..=20.0 => Some(0),
+                            23.0..=37.0 => Some(1),
+                            40.0..=54.0 => Some(2),
+                            _ => None,
+                        };
+                        if let (Some(control), Some(core)) = (control, &self.core) {
+                            let track = &tracks[channel];
+                            match control {
+                                0 => core.set_mute(track.id, !track.muted),
+                                1 => core.set_solo(track.id, !track.solo),
+                                _ => {
+                                    let _ = core.set_track_armed(track.id, !track.record_armed);
+                                }
+                            }
+                            self.tracks.set(parse_arrange_tracks(
+                                &core.get_project_layout_json(),
+                                |samples| core.samples_to_beats(samples),
+                            ));
+                            return true;
+                        }
+                    }
+                    if channel < tracks.len()
+                        && (if full_mixer { 52.0..=62.0 } else { 44.0..=54.0 }).contains(&event.y)
+                        && (22.0..=56.0).contains(&local_x)
+                    {
+                        self.mixer_pan_channel = Some(channel);
+                        apply_pan(self, channel, logical_x);
+                        return true;
+                    }
+                    let fader_hit = (fader_top..=fader_bottom).contains(&event.y)
+                        && ((channel < tracks.len() && (22.0..40.0).contains(&local_x))
+                            || ((tracks.len()..tracks.len() + 2).contains(&channel)
+                                && (22.0..40.0).contains(&local_x))
+                            || (channel == tracks.len() + 2 && (78.0..105.0).contains(&local_x)));
+                    if fader_hit {
+                        self.mixer_drag_channel = Some(channel);
+                        apply_fader(self, channel, event.y);
+                        return true;
+                    }
+                    false
+                }
+                CanvasPointerPhase::Moved => {
+                    if let Some(pan_channel) = self.mixer_pan_channel {
+                        apply_pan(self, pan_channel, logical_x);
+                        true
+                    } else if let Some(drag_channel) = self.mixer_drag_channel {
+                        let drag_channel_x = drag_channel as f64 * 63.0;
+                        let local_x = logical_x - drag_channel_x;
+                        if (drag_channel < tracks.len() && (36.0..54.0).contains(&local_x))
+                            || ((tracks.len()..tracks.len() + 2).contains(&drag_channel)
+                                && (36.0..54.0).contains(&local_x))
+                            || (drag_channel == tracks.len() + 2
+                                && (78.0..105.0).contains(&local_x))
+                        {
+                            apply_fader(self, drag_channel, event.y);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
+                    let active = self.mixer_drag_channel.take().is_some()
+                        || self.mixer_pan_channel.take().is_some();
+                    active
+                }
+            }
+        } else {
+            if canvas_id == "piano" {
+                return self.on_piano_pointer(event);
+            }
+            if canvas_id != "arrange" {
+                return false;
+            }
+            match event.phase {
+                CanvasPointerPhase::Down => {
+                    let tool = self.arrange_tool.get();
+                    if tool == 2
+                        && (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        let tracks = self.tracks.get();
+                        if let Some((track_id, clip_id)) = clip_at(
+                            &tracks,
+                            &self.arrange_geometry,
+                            event.x as f32,
+                            event.y as f32,
+                        ) {
+                            if clip_id > 0 {
+                                if let Some(core) = self.core.clone() {
+                                    let beat =
+                                        f64::from(self.arrange_geometry.beat_for_x(event.x as f32));
+                                    if core.split_region(track_id, clip_id as u32, beat) {
+                                        self.selected_clip.set(Some((track_id, clip_id)));
+                                        self.status.set(format!("CLIP SPLIT AT {beat:.2} BEATS"));
+                                        self.refresh_arrange_state(&core);
+                                    }
+                                }
                             }
                         }
                         return true;
                     }
-                }
-                if (event.y as f32) < self.arrange_geometry.ruler_height {
-                    // Ruler drag pans; lane drags seek (slice 4).
-                    self.panning = true;
-                    self.pan_last_x = event.x;
-                    true
-                } else if (event.y as f32) >= self.arrange_geometry.ruler_height
-                    && (event.x as f32) >= self.arrange_geometry.header_width
-                    && self.auto_mode.get()
-                {
-                    // Automation mode: press near a point to move it,
-                    // elsewhere on the lane to add one (parity).
-                    if self.arrange_locked.get() {
-                        return true;
-                    }
-                    let tracks = self.tracks.get();
-                    let lane_index = ((event.y as f32 - self.arrange_geometry.ruler_height)
-                        / self.arrange_geometry.lane_height)
-                        as usize;
-                    let lane = self.auto_lane.get();
-                    let mut found: Option<AutoEdit> = None;
-                    if let Some(track) = tracks.get(lane_index) {
-                        let points: &[crate::ui_shared::arrange_model::AutomationPoint] = match lane
-                        {
-                            0 => &track.volume_automation,
-                            _ => &track.pan_automation,
+                    if tool == 1
+                        && (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        if self.arrange_locked.get() {
+                            return true;
+                        }
+                        let tracks = self.tracks.get();
+                        let lane_index = ((event.y as f32 - self.arrange_geometry.ruler_height)
+                            / self.arrange_geometry.lane_height.max(1.0))
+                        .floor() as usize;
+                        let Some(track) = tracks.get(lane_index) else {
+                            return true;
                         };
-                        let local_y = event.y as f32;
+                        if !matches!(track.name.as_str(), "Bass" | "Sub" | "Chords" | "Lead") {
+                            self.status
+                                .set("CHOOSE A MIDI TRACK TO DRAW NOTES".to_owned());
+                            return true;
+                        }
+                        let Some(core) = self.core.clone() else {
+                            return true;
+                        };
+                        let snap = 4.0 / self.arrange_snap_division.get().max(1.0);
+                        let raw_beat = self.arrange_geometry.beat_for_x(event.x as f32).max(0.0);
+                        let beat = (raw_beat / snap).floor() * snap;
+                        let note_length = f64::from(snap.max(0.0625));
                         let lane_top = self.arrange_geometry.ruler_height
                             + lane_index as f32 * self.arrange_geometry.lane_height;
-                        let inner = (self.arrange_geometry.lane_height - 8.0).max(4.0);
-                        let (min_value, max_value) =
-                            if lane == 0 { (0.0, 2.0) } else { (-1.0, 1.0) };
-                        let span = max_value - min_value;
-                        let nearest = points.iter().enumerate().min_by(|(_, a), (_, b)| {
-                            let da = ((a.beat - self.arrange_geometry.beat_for_x(event.x as f32))
-                                * self.arrange_geometry.px_per_beat)
-                                .abs();
-                            let db = ((b.beat - self.arrange_geometry.beat_for_x(event.x as f32))
-                                * self.arrange_geometry.px_per_beat)
-                                .abs();
-                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        if let Some((point_index, point)) = nearest {
-                            let py =
-                                lane_top + 4.0 + inner * (1.0 - (point.value - min_value) / span);
-                            if (py - local_y).abs() <= 6.0 {
+                        let lane_fraction = ((event.y as f32 - lane_top)
+                            / self.arrange_geometry.lane_height.max(1.0))
+                        .clamp(0.0, 1.0);
+                        let pitch = (84.0 - lane_fraction * 36.0).round().clamp(48.0, 84.0) as u8;
+                        let start = core.beats_to_samples(f64::from(beat));
+                        let end = core.beats_to_samples(f64::from(beat) + note_length);
+                        core.set_midi_note(track.id, pitch, 96, start, end.saturating_sub(start));
+                        self.piano_track.set(track.id);
+                        self.selected_clip.set(None);
+                        self.status
+                            .set(format!("MIDI NOTE ADDED · {pitch} · {beat:.2}"));
+                        self.refresh_arrange_state(&core);
+                        return true;
+                    }
+                    if matches!(tool, 3 | 4)
+                        && (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        let tracks = self.tracks.get();
+                        let Some((track_id, clip_id)) = clip_at(
+                            &tracks,
+                            &self.arrange_geometry,
+                            event.x as f32,
+                            event.y as f32,
+                        )
+                        .filter(|(_, clip_id)| *clip_id > 0) else {
+                            return true;
+                        };
+                        let Some(core) = self.core.clone() else {
+                            return true;
+                        };
+                        if tool == 3 {
+                            let beat = f64::from(
+                                self.arrange_geometry.beat_for_x(event.x as f32).max(0.0),
+                            );
+                            let duplicate_id =
+                                core.duplicate_region(track_id, clip_id as u32, beat);
+                            if duplicate_id != 0 {
+                                self.selected_clip
+                                    .set(Some((track_id, duplicate_id as i32)));
+                                self.status.set(format!("CLIP DUPLICATED AT {beat:.2}"));
+                                self.refresh_arrange_state(&core);
+                            }
+                            return true;
+                        }
+                        let source = self.sync_link_source.get();
+                        if source.is_none() {
+                            self.sync_link_source.set(Some((track_id, clip_id as u32)));
+                            self.status.set("SELECT A SECOND CLIP TO LINK".to_owned());
+                            return true;
+                        }
+                        let (source_track, source_region) = source.unwrap_or_default();
+                        self.sync_link_source.set(None);
+                        if (source_track, source_region) == (track_id, clip_id as u32) {
+                            self.status.set("LINK CANCELLED".to_owned());
+                            return true;
+                        }
+                        let existing_group = tracks
+                            .iter()
+                            .find(|track| track.id == source_track)
+                            .and_then(|track| {
+                                track
+                                    .clips
+                                    .iter()
+                                    .find(|clip| clip.id == source_region as i32)
+                            })
+                            .map(|clip| clip.sync_group)
+                            .unwrap_or(0);
+                        let group = if existing_group == 0 {
+                            tracks
+                                .iter()
+                                .flat_map(|track| track.clips.iter())
+                                .map(|clip| clip.sync_group)
+                                .max()
+                                .unwrap_or(0)
+                                .saturating_add(1)
+                                .max(1)
+                        } else {
+                            existing_group
+                        };
+                        if core.set_region_sync_group(source_track, source_region, group)
+                            && core.set_region_sync_group(track_id, clip_id as u32, group)
+                        {
+                            self.status.set("CLIPS LINKED".to_owned());
+                            self.refresh_arrange_state(&core);
+                        } else {
+                            self.status.set("CLIP LINK FAILED".to_owned());
+                        }
+                        return true;
+                    }
+                    // Double-click splits the clip under the cursor at the
+                    // click beat (the landed click_count makes the second
+                    // press reliable instead of arming a move/seek).
+                    if event.click_count >= 2
+                        && (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        let tracks = self.tracks.get();
+                        if let Some((track_id, clip_id)) = clip_at(
+                            &tracks,
+                            &self.arrange_geometry,
+                            event.x as f32,
+                            event.y as f32,
+                        ) {
+                            if let Some(core) = self.core.clone() {
+                                let beat =
+                                    f64::from(self.arrange_geometry.beat_for_x(event.x as f32));
+                                if core.split_region(track_id, clip_id as u32, beat) {
+                                    self.selected_clip.set(Some((track_id, clip_id)));
+                                    self.status.set(format!("CLIP SPLIT AT {beat:.2} BEATS"));
+                                    self.refresh_arrange_state(&core);
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    // The header controls are drawn directly into the timeline
+                    // canvas, so route their hit targets to the same engine
+                    // actions as the mixer channel strip.
+                    if (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) < self.arrange_geometry.header_width
+                        && self.arrange_geometry.lane_height > 0.0
+                    {
+                        let lane = ((event.y as f32 - self.arrange_geometry.ruler_height)
+                            / self.arrange_geometry.lane_height)
+                            .floor() as usize;
+                        let tracks = self.tracks.get();
+                        if let Some(track) = tracks.get(lane) {
+                            let header = f64::from(self.arrange_geometry.header_width);
+                            let button_size = 19.0_f64;
+                            let gap = 4.0_f64;
+                            let buttons_start = header - (button_size * 3.0 + gap * 2.0) - 7.0;
+                            let relative_x = event.x - buttons_start;
+                            let control = if (0.0..button_size).contains(&relative_x) {
+                                Some(0)
+                            } else if (button_size + gap..button_size * 2.0 + gap)
+                                .contains(&relative_x)
+                            {
+                                Some(1)
+                            } else if (button_size * 2.0 + gap * 2.0..button_size * 3.0 + gap * 2.0)
+                                .contains(&relative_x)
+                            {
+                                Some(2)
+                            } else {
+                                None
+                            };
+                            if let Some(core) = self.core.clone() {
+                                match control {
+                                    Some(0) => core.set_mute(track.id, !track.muted),
+                                    Some(1) => core.set_solo(track.id, !track.solo),
+                                    Some(2) => {
+                                        let _ = core.set_track_armed(track.id, !track.record_armed);
+                                    }
+                                    _ => {
+                                        self.piano_track.set(track.id);
+                                        self.selected_clip.set(None);
+                                        return true;
+                                    }
+                                }
+                                self.refresh_arrange_state(&core);
+                            }
+                            return true;
+                        }
+                    }
+                    if (event.y as f32) < self.arrange_geometry.ruler_height {
+                        // Ruler drag pans; lane drags seek (slice 4).
+                        self.panning = true;
+                        self.pan_last_x = event.x;
+                        true
+                    } else if (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                        && self.auto_mode.get()
+                    {
+                        // Automation mode: press near a point to move it,
+                        // elsewhere on the lane to add one (parity).
+                        if self.arrange_locked.get() {
+                            return true;
+                        }
+                        let tracks = self.tracks.get();
+                        let lane_index = ((event.y as f32 - self.arrange_geometry.ruler_height)
+                            / self.arrange_geometry.lane_height)
+                            as usize;
+                        let lane = self.auto_lane.get();
+                        let mut found: Option<AutoEdit> = None;
+                        if let Some(track) = tracks.get(lane_index) {
+                            let points: &[crate::ui_shared::arrange_model::AutomationPoint] =
+                                match lane {
+                                    0 => &track.volume_automation,
+                                    _ => &track.pan_automation,
+                                };
+                            let local_y = event.y as f32;
+                            let lane_top = self.arrange_geometry.ruler_height
+                                + lane_index as f32 * self.arrange_geometry.lane_height;
+                            let inner = (self.arrange_geometry.lane_height - 8.0).max(4.0);
+                            let (min_value, max_value) =
+                                if lane == 0 { (0.0, 2.0) } else { (-1.0, 1.0) };
+                            let span = max_value - min_value;
+                            let nearest = points.iter().enumerate().min_by(|(_, a), (_, b)| {
+                                let da = ((a.beat
+                                    - self.arrange_geometry.beat_for_x(event.x as f32))
+                                    * self.arrange_geometry.px_per_beat)
+                                    .abs();
+                                let db = ((b.beat
+                                    - self.arrange_geometry.beat_for_x(event.x as f32))
+                                    * self.arrange_geometry.px_per_beat)
+                                    .abs();
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            if let Some((point_index, point)) = nearest {
+                                let py = lane_top
+                                    + 4.0
+                                    + inner * (1.0 - (point.value - min_value) / span);
+                                if (py - local_y).abs() <= 6.0 {
+                                    found = Some(AutoEdit {
+                                        track_id: track.id,
+                                        lane,
+                                        point_index: Some(point_index),
+                                        down_x: event.x,
+                                        down_y: event.y,
+                                        orig_beat: point.beat,
+                                        orig_value: point.value,
+                                        delta_beats: 0.0,
+                                        delta_value: 0.0,
+                                    });
+                                    self.auto_point.set(Some(point_index));
+                                    self.auto_track.set(track.id);
+                                }
+                            }
+                            if found.is_none() {
+                                let beat = self.arrange_geometry.beat_for_x(event.x as f32);
+                                let value =
+                                    min_value + span * (1.0 - ((local_y - lane_top - 4.0) / inner));
+                                self.auto_track.set(track.id);
                                 found = Some(AutoEdit {
                                     track_id: track.id,
                                     lane,
-                                    point_index: Some(point_index),
+                                    point_index: None,
                                     down_x: event.x,
                                     down_y: event.y,
-                                    orig_beat: point.beat,
-                                    orig_value: point.value,
+                                    orig_beat: beat,
+                                    orig_value: value.clamp(min_value, max_value),
                                     delta_beats: 0.0,
                                     delta_value: 0.0,
                                 });
-                                self.auto_point.set(Some(point_index));
-                                self.auto_track.set(track.id);
                             }
                         }
-                        if found.is_none() {
-                            let beat = self.arrange_geometry.beat_for_x(event.x as f32);
-                            let value =
-                                min_value + span * (1.0 - ((local_y - lane_top - 4.0) / inner));
-                            self.auto_track.set(track.id);
-                            found = Some(AutoEdit {
-                                track_id: track.id,
-                                lane,
-                                point_index: None,
-                                down_x: event.x,
-                                down_y: event.y,
-                                orig_beat: beat,
-                                orig_value: value.clamp(min_value, max_value),
-                                delta_beats: 0.0,
-                                delta_value: 0.0,
-                            });
+                        if let Some(edit) = found {
+                            self.auto_edit = Some(edit);
+                            return true;
                         }
-                    }
-                    if let Some(edit) = found {
-                        self.auto_edit = Some(edit);
-                        return true;
-                    }
-                    return false;
-                } else {
-                    // Provisional until the click threshold is crossed:
-                    // a clip press selects immediately (parity) and
-                    // arms a move; empty space arms a seek.
-                    self.seeking = true;
-                    self.down_x = event.x;
-                    self.down_y = event.y;
-                    let tracks = self.tracks.get();
-                    self.down_clip = clip_at(
-                        &tracks,
-                        &self.arrange_geometry,
-                        event.x as f32,
-                        event.y as f32,
-                    );
-                    match self.down_clip {
-                        Some((track_id, clip_id)) => {
-                            self.selected_clip.set(Some((track_id, clip_id)));
-                            let clip = tracks.iter().find(|track| track.id == track_id).and_then(
-                                |track| track.clips.iter().find(|clip| clip.id == clip_id),
-                            );
-                            let track_kind = tracks
-                                .iter()
-                                .find(|track| track.id == track_id)
-                                .map(|track| track.kind.clone());
-                            match clip {
-                                Some(_) if self.arrange_locked.get() => {
-                                    self.down_mode = LaneDrag::Hold
-                                }
-                                Some(clip) if clip.midi => self.down_mode = LaneDrag::Hold,
-                                Some(clip) => {
-                                    // Edge zones trim (Audio/Vocal only, as
-                                    // in the dock); the body moves.
-                                    let edge = track_kind
-                                        .as_deref()
-                                        .filter(|kind| *kind == "Audio" || *kind == "Vocal")
-                                        .and_then(|_| {
-                                            trim_edge_at(
-                                                &self.arrange_geometry,
-                                                clip,
-                                                event.x as f32,
-                                            )
-                                        });
-                                    match edge {
-                                        Some(TrimEdge::Left) => {
-                                            self.down_mode = LaneDrag::TrimLeft;
-                                            self.trim_clip = Some((track_id, clip_id));
-                                            self.trim_edge = TrimEdge::Left;
-                                            self.trim_delta_beats = 0.0;
-                                        }
-                                        Some(TrimEdge::Right) => {
-                                            self.down_mode = LaneDrag::TrimRight;
-                                            self.trim_clip = Some((track_id, clip_id));
-                                            self.trim_edge = TrimEdge::Right;
-                                            self.trim_delta_beats = 0.0;
-                                        }
-                                        None => {
-                                            self.down_mode = LaneDrag::Move;
-                                            self.move_clip = Some((track_id, clip_id));
-                                            self.move_start_beat = clip.start_beat;
-                                            self.move_delta_beats = 0.0;
+                        return false;
+                    } else {
+                        // Provisional until the click threshold is crossed:
+                        // a clip press selects immediately (parity) and
+                        // arms a move; empty space arms a seek.
+                        self.seeking = true;
+                        self.down_x = event.x;
+                        self.down_y = event.y;
+                        let tracks = self.tracks.get();
+                        self.down_clip = clip_at(
+                            &tracks,
+                            &self.arrange_geometry,
+                            event.x as f32,
+                            event.y as f32,
+                        );
+                        match self.down_clip {
+                            Some((track_id, clip_id)) => {
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                let clip =
+                                    tracks.iter().find(|track| track.id == track_id).and_then(
+                                        |track| track.clips.iter().find(|clip| clip.id == clip_id),
+                                    );
+                                let track_kind = tracks
+                                    .iter()
+                                    .find(|track| track.id == track_id)
+                                    .map(|track| track.kind.clone());
+                                match clip {
+                                    Some(_) if self.arrange_locked.get() => {
+                                        self.down_mode = LaneDrag::Hold
+                                    }
+                                    Some(clip) if clip.midi => self.down_mode = LaneDrag::Hold,
+                                    Some(clip) => {
+                                        // Edge zones trim (Audio/Vocal only, as
+                                        // in the dock); the body moves.
+                                        let edge = track_kind
+                                            .as_deref()
+                                            .filter(|kind| *kind == "Audio" || *kind == "Vocal")
+                                            .and_then(|_| {
+                                                trim_edge_at(
+                                                    &self.arrange_geometry,
+                                                    clip,
+                                                    event.x as f32,
+                                                )
+                                            });
+                                        match edge {
+                                            Some(TrimEdge::Left) => {
+                                                self.down_mode = LaneDrag::TrimLeft;
+                                                self.trim_clip = Some((track_id, clip_id));
+                                                self.trim_edge = TrimEdge::Left;
+                                                self.trim_delta_beats = 0.0;
+                                            }
+                                            Some(TrimEdge::Right) => {
+                                                self.down_mode = LaneDrag::TrimRight;
+                                                self.trim_clip = Some((track_id, clip_id));
+                                                self.trim_edge = TrimEdge::Right;
+                                                self.trim_delta_beats = 0.0;
+                                            }
+                                            None => {
+                                                self.down_mode = LaneDrag::Move;
+                                                self.move_clip = Some((track_id, clip_id));
+                                                self.move_start_beat = clip.start_beat;
+                                                self.move_delta_beats = 0.0;
+                                            }
                                         }
                                     }
+                                    None => self.down_mode = LaneDrag::Seek,
                                 }
-                                None => self.down_mode = LaneDrag::Seek,
+                            }
+                            None => self.down_mode = LaneDrag::Seek,
+                        }
+                        true
+                    }
+                }
+                CanvasPointerPhase::Moved => {
+                    if self.auto_edit.is_some() {
+                        if let Some(edit) = self.auto_edit.as_mut() {
+                            let px_per_beat = self.arrange_geometry.px_per_beat;
+                            let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+                            let raw_beats = if px_per_beat > 0.0 {
+                                ((event.x - edit.down_x) / f64::from(px_per_beat)) as f32
+                            } else {
+                                0.0
+                            };
+                            edit.delta_beats = (raw_beats / step).round() * step;
+                            // Value delta from vertical travel, sign follows the
+                            // drawn mapping (up raises the value). Both lanes
+                            // span 2 value units, so the scale is uniform.
+                            let inner = (self.arrange_geometry.lane_height - 8.0).max(4.0);
+                            if inner > 0.0 {
+                                edit.delta_value = ((edit.down_y - event.y) as f32 / inner) * 2.0;
                             }
                         }
-                        None => self.down_mode = LaneDrag::Seek,
+                        return true;
                     }
-                    true
-                }
-            }
-            CanvasPointerPhase::Moved => {
-                if self.auto_edit.is_some() {
-                    if let Some(edit) = self.auto_edit.as_mut() {
+                    if self.panning {
                         let px_per_beat = self.arrange_geometry.px_per_beat;
-                        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
-                        let raw_beats = if px_per_beat > 0.0 {
-                            ((event.x - edit.down_x) / f64::from(px_per_beat)) as f32
-                        } else {
-                            0.0
-                        };
-                        edit.delta_beats = (raw_beats / step).round() * step;
-                        // Value delta from vertical travel, sign follows the
-                        // drawn mapping (up raises the value). Both lanes
-                        // span 2 value units, so the scale is uniform.
-                        let inner = (self.arrange_geometry.lane_height - 8.0).max(4.0);
-                        if inner > 0.0 {
-                            edit.delta_value = ((edit.down_y - event.y) as f32 / inner) * 2.0;
+                        if px_per_beat > 0.0 {
+                            let delta_beats =
+                                ((event.x - self.pan_last_x) / f64::from(px_per_beat)) as f32;
+                            self.arrange_scroll_beats
+                                .set((self.arrange_scroll_beats.get() - delta_beats).max(0.0));
                         }
-                    }
-                    return true;
-                }
-                if self.panning {
-                    let px_per_beat = self.arrange_geometry.px_per_beat;
-                    if px_per_beat > 0.0 {
-                        let delta_beats =
-                            ((event.x - self.pan_last_x) / f64::from(px_per_beat)) as f32;
-                        self.arrange_scroll_beats
-                            .set((self.arrange_scroll_beats.get() - delta_beats).max(0.0));
-                    }
-                    self.pan_last_x = event.x;
-                    true
-                } else if self.seeking {
-                    match self.down_mode {
-                        LaneDrag::Hold => true,
-                        LaneDrag::TrimLeft | LaneDrag::TrimRight => {
-                            if self.click_distance(&event) <= 4.0 {
-                                true
-                            } else {
-                                let px_per_beat = self.arrange_geometry.px_per_beat;
-                                if px_per_beat > 0.0 {
-                                    let raw =
-                                        ((event.x - self.down_x) / f64::from(px_per_beat)) as f32;
-                                    let step = 4.0 / self.arrange_snap_division.get().max(1.0);
-                                    let snapped = (raw / step).round() * step;
-                                    // Clamp the preview delta through the
-                                    // same fraction math the commit uses.
-                                    self.trim_delta_beats = self.clamped_trim_delta(snapped);
+                        self.pan_last_x = event.x;
+                        true
+                    } else if self.seeking {
+                        match self.down_mode {
+                            LaneDrag::Hold => true,
+                            LaneDrag::TrimLeft | LaneDrag::TrimRight => {
+                                if self.click_distance(&event) <= 4.0 {
+                                    true
+                                } else {
+                                    let px_per_beat = self.arrange_geometry.px_per_beat;
+                                    if px_per_beat > 0.0 {
+                                        let raw = ((event.x - self.down_x) / f64::from(px_per_beat))
+                                            as f32;
+                                        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+                                        let snapped = (raw / step).round() * step;
+                                        // Clamp the preview delta through the
+                                        // same fraction math the commit uses.
+                                        self.trim_delta_beats = self.clamped_trim_delta(snapped);
+                                    }
+                                    true
                                 }
-                                true
                             }
-                        }
-                        LaneDrag::Move => {
-                            if self.click_distance(&event) <= 4.0 {
-                                true
-                            } else {
-                                let px_per_beat = self.arrange_geometry.px_per_beat;
-                                if px_per_beat > 0.0 {
-                                    let raw =
-                                        ((event.x - self.down_x) / f64::from(px_per_beat)) as f32;
-                                    let step = 4.0 / self.arrange_snap_division.get().max(1.0);
-                                    let snapped = (raw / step).round() * step;
-                                    self.move_delta_beats = snapped.max(-self.move_start_beat);
+                            LaneDrag::Move => {
+                                if self.click_distance(&event) <= 4.0 {
+                                    true
+                                } else {
+                                    let px_per_beat = self.arrange_geometry.px_per_beat;
+                                    if px_per_beat > 0.0 {
+                                        let raw = ((event.x - self.down_x) / f64::from(px_per_beat))
+                                            as f32;
+                                        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+                                        let snapped = (raw / step).round() * step;
+                                        self.move_delta_beats = snapped.max(-self.move_start_beat);
+                                    }
+                                    true
                                 }
-                                true
+                            }
+                            LaneDrag::Seek => {
+                                if self.click_distance(&event) <= 4.0 {
+                                    // Still a click candidate; seek on release.
+                                    true
+                                } else {
+                                    self.seek_arrange(event.x)
+                                }
                             }
                         }
-                        LaneDrag::Seek => {
-                            if self.click_distance(&event) <= 4.0 {
-                                // Still a click candidate; seek on release.
-                                true
-                            } else {
-                                self.seek_arrange(event.x)
-                            }
-                        }
-                    }
-                } else {
-                    false
-                }
-            }
-            CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
-                if self.auto_edit.is_some() {
-                    if event.phase == CanvasPointerPhase::Up {
-                        self.commit_auto_edit();
                     } else {
-                        self.auto_edit = None;
+                        false
                     }
-                    return true;
                 }
-                if event.phase == CanvasPointerPhase::Up {
-                    match self.down_mode {
-                        LaneDrag::Move => self.commit_clip_move(),
-                        LaneDrag::TrimLeft | LaneDrag::TrimRight => self.commit_clip_trim(),
-                        LaneDrag::Hold => {}
-                        LaneDrag::Seek => {
-                            if self.seeking && self.click_distance(&event) <= 4.0 {
-                                // Click on empty lane space seeks on release.
-                                self.seek_arrange(self.down_x);
+                CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
+                    if self.auto_edit.is_some() {
+                        if event.phase == CanvasPointerPhase::Up {
+                            self.commit_auto_edit();
+                        } else {
+                            self.auto_edit = None;
+                        }
+                        return true;
+                    }
+                    if event.phase == CanvasPointerPhase::Up {
+                        match self.down_mode {
+                            LaneDrag::Move => self.commit_clip_move(),
+                            LaneDrag::TrimLeft | LaneDrag::TrimRight => self.commit_clip_trim(),
+                            LaneDrag::Hold => {}
+                            LaneDrag::Seek => {
+                                if self.seeking && self.click_distance(&event) <= 4.0 {
+                                    // Click on empty lane space seeks on release.
+                                    self.seek_arrange(self.down_x);
+                                }
                             }
                         }
                     }
+                    self.seeking = false;
+                    self.panning = false;
+                    self.down_clip = None;
+                    self.move_clip = None;
+                    self.move_delta_beats = 0.0;
+                    self.trim_clip = None;
+                    self.trim_delta_beats = 0.0;
+                    true
                 }
-                self.seeking = false;
-                self.panning = false;
-                self.down_clip = None;
-                self.move_clip = None;
-                self.move_delta_beats = 0.0;
-                self.trim_clip = None;
-                self.trim_delta_beats = 0.0;
-                true
             }
         }
     }
@@ -317,6 +646,10 @@ impl HirariAmeApp {
         _viewport: Viewport,
         _tree: &ViewTree,
     ) {
+        if canvas_id == "mixer_dock" {
+            self.draw_mixer_dock(scene, bounds, context);
+            return;
+        }
         if canvas_id == "arrange" {
             self.draw_arrange(scene, bounds, context);
             return;
@@ -432,7 +765,25 @@ impl HirariAmeApp {
         if canvas_id != "waveform" {
             return;
         }
-        let frame = self.plots.snapshot();
+        let mut frame = self.plots.snapshot();
+        if let Some(peaks) = self
+            .selected_clip
+            .get()
+            .and_then(|key| self.clip_peaks.get().get(&key).cloned())
+        {
+            let clip_peaks: Vec<[f32; 2]> = peaks
+                .chunks_exact(2)
+                .filter_map(|pair| {
+                    let high = pair[0];
+                    let low = pair[1];
+                    (high.is_finite() && low.is_finite())
+                        .then_some([low.clamp(-1.0, 1.0), high.clamp(-1.0, 1.0)])
+                })
+                .collect();
+            if !clip_peaks.is_empty() {
+                frame.waveform_min_max = clip_peaks;
+            }
+        }
         let pixels = plot_raster::waveform_rgba(&frame);
         let width = plot_raster::WIDTH;
         let height = plot_raster::HEIGHT;

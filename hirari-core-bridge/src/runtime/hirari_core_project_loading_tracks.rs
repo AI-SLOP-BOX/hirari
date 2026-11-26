@@ -192,7 +192,10 @@ impl HirariCore {
                         }
                     }
                 } else {
-                    if plugin_type > 10 || !engine.add_plugin(native_id, plugin_type) {
+                    if plugin_type
+                        > crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE
+                        || !engine.add_plugin(native_id, plugin_type)
+                    {
                         return Err(rollback_error(anyhow::anyhow!(
                             "native engine failed to restore unsupported plugin {plugin_index} on track {}",
                             track.id

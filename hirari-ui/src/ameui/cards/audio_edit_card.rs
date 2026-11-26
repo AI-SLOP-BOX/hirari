@@ -195,6 +195,7 @@ impl HirariAmeApp {
                     ));
                 });
             View::Card(vec![View::HStack(vec![
+                icon("audio"),
                 View::Text("AUDIO EDIT".to_owned()),
                 View::Caption(pitch_label),
                 reverse_button.into(),

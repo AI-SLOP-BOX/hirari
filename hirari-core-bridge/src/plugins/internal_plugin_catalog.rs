@@ -4,9 +4,7 @@
 
 use std::ffi::{c_char, CStr};
 
-pub const MAX_INTERNAL_PLUGIN_TYPE: u32 = 10;
-
-const TRACK_PATHS: [&CStr; 11] = [
+const TRACK_PATHS: &[&CStr] = &[
     c"Hirari/Limiter",
     c"Hirari/Compressor",
     c"Hirari/Gate",
@@ -18,7 +16,12 @@ const TRACK_PATHS: [&CStr; 11] = [
     c"Hirari/DynamicEQ",
     c"Hirari/MidSide",
     c"Hirari/Width",
+    c"Hirari/EQ",
 ];
+
+pub const INTERNAL_PLUGIN_TYPE_COUNT: u32 = TRACK_PATHS.len() as u32;
+pub const MAX_INTERNAL_PLUGIN_TYPE: u32 = INTERNAL_PLUGIN_TYPE_COUNT - 1;
+pub const PARAMETRIC_EQ_PLUGIN_TYPE: u32 = 11;
 
 const BUS_LIMITER_PATH: &CStr = c"Hirari/BusLimiter";
 
@@ -61,7 +64,13 @@ mod tests {
         for plugin_type in 0..=MAX_INTERNAL_PLUGIN_TYPE {
             let path = internal_plugin_path(plugin_type, false).expect("known type");
             assert!(path.to_str().is_ok());
-            assert_eq!(internal_plugin_type(path.to_str().unwrap()), Some(plugin_type));
+            if plugin_type == PARAMETRIC_EQ_PLUGIN_TYPE {
+                assert_eq!(path.to_str().unwrap(), "Hirari/EQ");
+            }
+            assert_eq!(
+                internal_plugin_type(path.to_str().unwrap()),
+                Some(plugin_type)
+            );
         }
     }
 
@@ -93,7 +102,10 @@ mod tests {
     fn ffi_returns_a_static_c_string_or_null() {
         let limiter = hirari_internal_plugin_path(0, false);
         assert!(!limiter.is_null());
-        assert_eq!(unsafe { CStr::from_ptr(limiter) }.to_str().unwrap(), "Hirari/Limiter");
-        assert!(hirari_internal_plugin_path(11, false).is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(limiter) }.to_str().unwrap(),
+            "Hirari/Limiter"
+        );
+        assert!(hirari_internal_plugin_path(INTERNAL_PLUGIN_TYPE_COUNT, false).is_null());
     }
 }

@@ -18,8 +18,12 @@ impl HirariAmeApp {
             });
         let comp_takes = self.comping_takes.get();
         let mut comp_rows: Vec<View> = Vec::with_capacity(comp_takes.len() + 2);
-        comp_rows.push(View::Text("COMPING".to_owned()));
         comp_rows.push(View::HStack(vec![
+            icon("comping"),
+            View::Text("COMPING".to_owned()),
+        ]));
+        comp_rows.push(View::HStack(vec![
+            icon("waveform"),
             View::Caption("CROSSFADE".to_owned()),
             comp_crossfade_slider.into(),
         ]));

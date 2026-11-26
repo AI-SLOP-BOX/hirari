@@ -76,7 +76,7 @@ fn read_pcm_wav(path: &str) -> Result<Vec<f32>, String> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: hirari capabilities | hirari audit-log <ledger-path> | hirari project init <project> [name] [sample-rate] | hirari project inspect <project> | hirari project manifest <project> | hirari project production init <project> [fps] | hirari project production inspect <project> | hirari project production revision <project> <message> [author] [--audio-hash HASH] [--vfx-hash HASH] | hirari track add <project> <name> [type] | hirari track rename <project> <track-id> <name> | hirari track delete <project> <track-id> | hirari plugin insert <project> <track-id> <plugin-type: name|0..=10> | hirari mix analyze <left.wav> <right.wav> | hirari render mix <project> <output.wav> [wav|wav-pcm24|wave64|wav-f32] | hirari render stems <project> <output-dir> [wav|wav-pcm24|wave64|wav-f32] | hirari render piano <notes.json> <audio.wav> <output.mp4> [sample-rate] [channels] | hirari ci verify <audio.wav> [max-peak] [min-rms] | hirari diff | hirari validate | hirari exec < requests.jsonl"
+        "usage: hirari capabilities | hirari audit-log <ledger-path> | hirari project init <project> [name] [sample-rate] | hirari project inspect <project> | hirari project manifest <project> | hirari project production init <project> [fps] | hirari project production inspect <project> | hirari project production revision <project> <message> [author] [--audio-hash HASH] [--vfx-hash HASH] | hirari track add <project> <name> [type] | hirari track rename <project> <track-id> <name> | hirari track delete <project> <track-id> | hirari plugin insert <project> <track-id> <plugin-type: name|0..=11> | hirari mix analyze <left.wav> <right.wav> | hirari render mix <project> <output.wav> [wav|wav-pcm24|wave64|wav-f32] | hirari render stems <project> <output-dir> [wav|wav-pcm24|wave64|wav-f32] | hirari render piano <notes.json> <audio.wav> <output.mp4> [sample-rate] [channels] | hirari ci verify <audio.wav> [max-peak] [min-rms] | hirari diff | hirari validate | hirari exec < requests.jsonl"
     );
     std::process::exit(2);
 }
@@ -87,7 +87,8 @@ fn usage() -> ! {
 /// separators removed so "De-Esser", "deesser" and "DEESSER" all resolve.
 fn parse_plugin_type(raw: &str) -> Option<u32> {
     if let Ok(code) = raw.parse::<u32>() {
-        return (code <= 10).then_some(code);
+        return (code <= hirari_core_bridge::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE)
+            .then_some(code);
     }
     let normalized: String = raw
         .chars()
@@ -106,6 +107,9 @@ fn parse_plugin_type(raw: &str) -> Option<u32> {
         "dynamiceq" => 8,
         "midside" => 9,
         "width" => 10,
+        "eq" | "parametriceq" => {
+            hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE
+        }
         _ => return None,
     })
 }
@@ -369,7 +373,7 @@ fn main() {
             };
             let Some(plugin_type) = args.next().and_then(|value| parse_plugin_type(&value)) else {
                 eprintln!(
-                    "{{\"ok\":false,\"error\":\"unknown plugin type; expected a name (Limiter, Compressor, Gate, Saturation, Transient, De-Esser, Delay, Reverb, Dynamic EQ, Mid/Side, Width) or a code in 0..=10\"}}"
+                    "{{\"ok\":false,\"error\":\"unknown plugin type; expected a name (Limiter, Compressor, Gate, Saturation, Transient, De-Esser, Delay, Reverb, Dynamic EQ, Mid/Side, Width, EQ) or a code in 0..=11\"}}"
                 );
                 std::process::exit(1);
             };

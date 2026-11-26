@@ -146,7 +146,7 @@ impl HirariAmeApp {
                         }
                     });
                 View::Card(vec![View::VStack(vec![
-                    View::Text("FLEX & PITCH".to_owned()),
+                    View::HStack(vec![icon("pitch"), View::Text("FLEX & PITCH".to_owned())]),
                     View::HStack(vec![
                         View::Caption("MODE".to_owned()),
                         preserve_button.into(),

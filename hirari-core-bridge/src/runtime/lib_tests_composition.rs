@@ -195,6 +195,11 @@
         assert!(engine_ref.set_plugin_parameter(track_id, 8, 0, 0.75));
         assert!(engine_ref.add_plugin(track_id, 10));
         assert!(engine_ref.set_plugin_parameter(track_id, 9, 0, 0.8));
+        assert!(engine_ref.add_plugin(
+            track_id,
+            crate::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE,
+        ));
+        assert!(engine_ref.set_plugin_parameter(track_id, 10, 4, 0.75));
         assert!(!engine_ref.set_plugin_parameter(track_id, 0, 0, f32::NAN));
         assert!(engine_ref.set_plugin_parameter(track_id, 0, 0, 0.5));
         assert!(engine_ref.set_plugin_bypass(track_id, 0, true));

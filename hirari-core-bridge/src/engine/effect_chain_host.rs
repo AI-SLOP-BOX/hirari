@@ -48,8 +48,9 @@ pub struct TimedParameterEvent {
 const PARALLEL_CHANNELS: u32 = 2;
 const PARALLEL_FRAMES: u32 = 4096;
 
-/// The plugin types the built-in catalog resolves.
-const MAX_BUILTIN_TYPE: u32 = 10;
+/// The plugin types the built-in catalog resolves. Kept in lockstep with
+/// `internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE`.
+const MAX_BUILTIN_TYPE: u32 = crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE;
 
 /// Reason text for the last sandbox edit a control caller may read. Every
 /// entry is a static NUL-terminated string, so a published pointer stays valid

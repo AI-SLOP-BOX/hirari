@@ -116,6 +116,7 @@ impl HirariAmeApp {
                 }
             });
         let audio_card = View::Card(vec![View::HStack(vec![
+            icon("audio"),
             View::Text("AUDIO".to_owned()),
             device_button.into(),
             use_button.into(),

@@ -155,6 +155,9 @@ pub fn plugin_name(plugin_type: u32, index: usize) -> String {
         8 => "Hirari Dynamic EQ".to_owned(),
         9 => "Hirari Mid/Side".to_owned(),
         10 => "Hirari Width".to_owned(),
+        hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE => {
+            "Hirari EQ".to_owned()
+        }
         _ => format!("Plugin {}", index + 1),
     }
 }
@@ -173,13 +176,20 @@ pub struct ArrangeMarker {
 /// The rotating lane palette shared with the track-sync path so a project
 /// keeps its colors across the backend migration.
 pub fn track_color(index: usize) -> [u8; 3] {
-    match index % 5 {
-        0 => [120, 130, 143], // Slate
-        1 => [127, 165, 138], // Sage
-        2 => [169, 104, 104], // Oxide
-        3 => [177, 154, 104], // Brass
-        _ => [130, 148, 154], // Steel
-    }
+    const COLORS: [[u8; 3]; 11] = [
+        [246, 130, 73],  // Drums
+        [245, 94, 144],  // Bass
+        [236, 74, 147],  // Sub
+        [166, 111, 245], // Chords
+        [71, 169, 242],  // Lead
+        [65, 211, 218],  // Pads
+        [106, 226, 115], // Guitar L
+        [85, 206, 119],  // Guitar R
+        [252, 194, 80],  // Vocals
+        [247, 208, 58],  // BGV
+        [168, 131, 232], // FX
+    ];
+    COLORS[index % COLORS.len()]
 }
 
 /// Validates and deduplicates the flat `[beat, numerator, denominator, ...]`
@@ -491,11 +501,14 @@ pub fn parse_arrange_tracks(
                 .into_iter()
                 .filter(|region| region.id != 0 && region.len != 0)
                 .map(|region| {
+                    let name = display_region_name(&region.name);
                     let start_beat = samples_to_beats(region.start);
-                    let end_beat = samples_to_beats(region.start.saturating_add(region.len));
+                    let loop_count = region.loop_count.max(1);
+                    let total_length = region.len.saturating_mul(u64::from(loop_count));
+                    let end_beat = samples_to_beats(region.start.saturating_add(total_length));
                     ArrangeClip {
                         id: region.id as i32,
-                        name: region.name,
+                        name,
                         start_beat: start_beat.max(0.0) as f32,
                         length_beats: (end_beat - start_beat).max(0.0) as f32,
                         midi: false,
@@ -538,7 +551,7 @@ pub fn parse_arrange_tracks(
                         pitch_semitones: region.pitch_semitones,
                         warp_ratio: region.warp_ratio,
                         pitch_preserve_warp: region.pitch_preserve_warp,
-                        loop_count: region.loop_count,
+                        loop_count,
                         gain: region.clip_gain.clamp(0.0, 2.0),
                     }
                 })
@@ -562,6 +575,22 @@ pub fn parse_arrange_tracks(
             }
         })
         .collect()
+}
+
+/// Region snapshots often use the source path as their default label. Keep
+/// user-authored names intact, but turn path-derived labels into compact clip
+/// names so the arrange lane shows the media identity instead of directories.
+fn display_region_name(name: &str) -> String {
+    if !name.contains('/') && !name.contains('\\') {
+        return name.to_owned();
+    }
+    let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    std::path::Path::new(file_name)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(file_name)
+        .to_owned()
 }
 
 /// Parses the engine marker snapshot, dropping invalid rows. A missing or

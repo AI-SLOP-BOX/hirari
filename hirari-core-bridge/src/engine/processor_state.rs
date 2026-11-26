@@ -1,6 +1,7 @@
 use std::slice;
 
-const STATE_SIZE: usize = 16;
+pub const PROCESSOR_STATE_ENVELOPE_LEN: usize = 16;
+const STATE_SIZE: usize = PROCESSOR_STATE_ENVELOPE_LEN;
 const STATE_MAGIC: u32 = 0x4155_5241;
 const STATE_VERSION: u16 = 1;
 

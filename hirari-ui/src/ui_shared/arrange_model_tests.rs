@@ -143,16 +143,16 @@ fn markers_parse_sorted_and_drop_invalid() {
 
 #[test]
 fn canvas_geometry_fits_timeline_to_width() {
-    // 128 beats across the 536px after the 104px header is 4.1875
-    // px/beat; two lanes split the area below the 24px ruler.
+    // 128 beats across the 506px after the responsive 134px header is
+    // 3.953125 px/beat; two lanes split the area below the 24px ruler.
     let geometry = arrange_canvas_geometry(640.0, 224.0, 128.0, 2, 1.0, 0.0);
-    assert_eq!(geometry.header_width, 104.0);
-    assert_eq!(geometry.px_per_beat, 4.1875);
+    assert_eq!(geometry.header_width, 134.0);
+    assert_eq!(geometry.px_per_beat, 3.953125);
     assert_eq!(geometry.ruler_height, 24.0);
     assert_eq!(geometry.lane_height, 100.0);
-    assert_eq!(geometry.x_for_beat(10.0), 145.875);
-    assert_eq!(geometry.x_for_beat(-1.0), 99.8125);
-    assert_eq!(geometry.beat_for_x(145.875), 10.0);
+    assert_eq!(geometry.x_for_beat(10.0), 173.53125);
+    assert_eq!(geometry.x_for_beat(-1.0), 130.046875);
+    assert_eq!(geometry.beat_for_x(173.53125), 10.0);
     assert_eq!(geometry.beat_for_x(-5.0), 0.0);
     assert_eq!(
         arrange_canvas_geometry(0.0, 0.0, 128.0, 0, 1.0, 0.0).beat_for_x(50.0),
@@ -180,7 +180,7 @@ fn canvas_grid_step_adapts_to_zoom() {
         arrange_canvas_geometry(2560.0, 100.0, 128.0, 1, 1.0, 0.0).beat_step,
         1.0
     );
-    // 128 beats in the 128px timeline after the 104px header is
+    // 128 beats in the 142px timeline after the 90px minimum header is
     // 1 px/beat, so the step is 4 beats.
     assert_eq!(
         arrange_canvas_geometry(232.0, 100.0, 128.0, 1, 1.0, 0.0).beat_step,
@@ -190,26 +190,26 @@ fn canvas_grid_step_adapts_to_zoom() {
 
 #[test]
 fn canvas_zoom_scales_and_scroll_shifts() {
-    // Fit is 4.1875 px/beat; zoom 2 doubles it and scroll 10 moves
+    // Fit is 3.953125 px/beat; zoom 2 doubles it and scroll 10 moves
     // the window so beat 10 sits at the header edge and beat 20 at
-    // header + 83.75.
+    // header + 79.0625.
     let geometry = arrange_canvas_geometry(640.0, 224.0, 128.0, 2, 2.0, 10.0);
-    assert_eq!(geometry.px_per_beat, 8.375);
+    assert_eq!(geometry.px_per_beat, 7.90625);
     assert_eq!(geometry.scroll_beats, 10.0);
-    assert_eq!(geometry.x_for_beat(10.0), 104.0);
-    assert_eq!(geometry.x_for_beat(20.0), 187.75);
-    assert_eq!(geometry.beat_for_x(187.75), 20.0);
+    assert_eq!(geometry.x_for_beat(10.0), 134.0);
+    assert_eq!(geometry.x_for_beat(20.0), 213.0625);
+    assert_eq!(geometry.beat_for_x(213.0625), 20.0);
 }
 
 #[test]
 fn canvas_zoom_and_scroll_are_clamped() {
-    // Zoom clamps to [1, 8]; at zoom 8 the 536px timeline shows 16
+    // Zoom clamps to [1, 8]; at zoom 8 the 506px timeline shows 16
     // beats, so scroll clamps to 128 - 16 = 112.
     let geometry = arrange_canvas_geometry(640.0, 224.0, 128.0, 2, 100.0, 999.0);
-    assert_eq!(geometry.px_per_beat, 33.5);
+    assert_eq!(geometry.px_per_beat, 31.625);
     assert_eq!(geometry.scroll_beats, 112.0);
     let geometry = arrange_canvas_geometry(640.0, 224.0, 128.0, 2, 0.1, -5.0);
-    assert_eq!(geometry.px_per_beat, 4.1875);
+    assert_eq!(geometry.px_per_beat, 3.953125);
     assert_eq!(geometry.scroll_beats, 0.0);
     // At fit zoom there is nothing to scroll.
     let geometry = arrange_canvas_geometry(640.0, 224.0, 128.0, 2, 1.0, 50.0);
@@ -276,14 +276,14 @@ fn clip_at_finds_clip_under_point() {
             },
         ],
     }];
-    // 536px / 128 beats = 4.1875 px/beat after the 104px header,
-    // ruler 24, lane 100. Beat 2 is at x=112.375, beat 9 at 141.6875.
+    // 506px / 128 beats = 3.953125 px/beat after the 134px header,
+    // ruler 24, lane 100. Beat 2 is at x=141.90625, beat 9 at 169.578125.
     let geometry = arrange_canvas_geometry(640.0, 124.0, 128.0, 1, 1.0, 0.0);
-    assert_eq!(clip_at(&tracks, &geometry, 112.375, 50.0), Some((7, 1)));
-    assert_eq!(clip_at(&tracks, &geometry, 141.6875, 50.0), Some((7, 2)));
+    assert_eq!(clip_at(&tracks, &geometry, 141.90625, 50.0), Some((7, 1)));
+    assert_eq!(clip_at(&tracks, &geometry, 169.578125, 50.0), Some((7, 2)));
     // Empty lane space, ruler band and below the lane miss. Beat 6
-    // (x=129.125) is the gap between the clips.
-    assert_eq!(clip_at(&tracks, &geometry, 129.125, 50.0), None);
+    // (x=157.71875) is the gap between the clips.
+    assert_eq!(clip_at(&tracks, &geometry, 157.71875, 50.0), None);
     assert_eq!(clip_at(&tracks, &geometry, 10.0, 10.0), None);
     assert_eq!(clip_at(&tracks, &geometry, 10.0, 200.0), None);
     // Zoom 2 (8.375 px/beat) scrolled 8: clip b (8..12) starts at
@@ -464,6 +464,7 @@ fn note_at_hits_pitch_and_beat() {
 fn plugin_names_follow_the_builtin_chain() {
     assert_eq!(plugin_name(0, 0), "Hirari Limiter");
     assert_eq!(plugin_name(3, 0), "Tube Saturation");
+    assert_eq!(plugin_name(11, 0), "Hirari EQ");
     assert_eq!(plugin_name(99, 4), "Plugin 5");
 }
 

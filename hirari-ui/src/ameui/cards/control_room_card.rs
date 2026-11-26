@@ -112,7 +112,10 @@ impl HirariAmeApp {
                     }
                     remove_rows.set(current);
                 });
-            let mut speaker_views = vec![View::Text("CTRL ROOM".to_owned())];
+            let mut speaker_views = vec![View::HStack(vec![
+                icon("headphones"),
+                View::Text("CTRL ROOM".to_owned()),
+            ])];
             speaker_views.push(View::HStack(vec![
                 dim_checkbox.into(),
                 View::Caption("dB".to_owned()),

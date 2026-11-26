@@ -5,7 +5,7 @@ impl HirariAmeApp {
         let tracks = self.tracks.get();
         // Piano roll (read-only for now): track picker + note canvas.
         let piano_track = self.piano_track.get();
-        let mut piano_buttons: Vec<View> = vec![View::Text("PIANO ROLL".to_owned())];
+        let mut track_buttons: Vec<View> = vec![icon("piano"), View::Text("PIANO ROLL".to_owned())];
         for track in &tracks {
             let selector_track = self.piano_track.clone();
             let track_id = track.id;
@@ -17,9 +17,11 @@ impl HirariAmeApp {
             } else {
                 button.secondary()
             };
-            piano_buttons.push(button.into());
+            track_buttons.push(button.into());
         }
         let delete_core = self.core.clone();
+        let mut piano_tool_buttons: Vec<View> = Vec::new();
+
         let delete_notes = self.piano_notes.clone();
         let delete_selected = self.selected_note.clone();
         let delete_button = ButtonView::new("DELETE")
@@ -41,7 +43,7 @@ impl HirariAmeApp {
                 }
                 delete_selected.set(None);
             });
-        piano_buttons.push(delete_button.into());
+        piano_tool_buttons.push(delete_button.into());
         let drum_state = self.drum_mode.clone();
         let drum_on = self.drum_mode.get();
         let drum_button = ButtonView::new(if drum_on { "PIANO" } else { "DRUM" })
@@ -50,7 +52,7 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 drum_state.set(!drum_on);
             });
-        piano_buttons.push(drum_button.into());
+        piano_tool_buttons.push(drum_button.into());
         let quantize_core = self.core.clone();
         let quantize_notes = self.piano_notes.clone();
         let quantize_track = self.piano_track.clone();
@@ -79,7 +81,7 @@ impl HirariAmeApp {
                     replace_notes(core, &quantize_notes, notes);
                 }
             });
-        piano_buttons.push(quantize_button.into());
+        piano_tool_buttons.push(quantize_button.into());
         for (label, delta) in [("VEL-", -1), ("VEL+", 1)] {
             let velocity_core = self.core.clone();
             let velocity_notes = self.piano_notes.clone();
@@ -103,7 +105,7 @@ impl HirariAmeApp {
                     note.velocity = (i32::from(note.velocity) + delta).clamp(1, 127) as u8;
                     replace_notes(core, &velocity_notes, notes);
                 });
-            piano_buttons.push(button.into());
+            piano_tool_buttons.push(button.into());
         }
         // Chord controls (piano roll): root/quality/length/inversion
         // steppers plus the insert action at the playhead.
@@ -270,9 +272,10 @@ impl HirariAmeApp {
                     .collect();
                 replace_notes(core, &clear_notes, notes);
             });
-        piano_buttons.extend([
+        piano_tool_buttons.extend([
             root_down.into(),
-            View::Text(format!("ROOT{}", chord_root_state.get())),
+            View::Center(vec![View::Text(format!("ROOT{}", chord_root_state.get()))])
+                .frame(Some(64), Some(34)),
             root_up.into(),
             quality_button.into(),
             length_button.into(),
@@ -384,8 +387,8 @@ impl HirariAmeApp {
                 }
                 replace_notes(core, &prog_notes, notes);
             });
-        piano_buttons.push(preset_button.into());
-        piano_buttons.push(prog_button.into());
+        piano_tool_buttons.push(preset_button.into());
+        piano_tool_buttons.push(prog_button.into());
         // Articulation map: MAP cycles the
         // articulation id; KS steps the keyswitch pitch (off, 60, down).
         let map_state = self.map_articulation_id.clone();
@@ -396,7 +399,7 @@ impl HirariAmeApp {
                 let next = map_state.get() + 1;
                 map_state.set(if next > 255 { 1 } else { next });
             });
-        piano_buttons.push(map_button.into());
+        piano_tool_buttons.push(map_button.into());
         let ks_core = self.core.clone();
         let ks_tracks = self.tracks.clone();
         let ks_track = self.piano_track.clone();
@@ -494,7 +497,7 @@ impl HirariAmeApp {
                     ));
                 }
             });
-        piano_buttons.push(ks_button.into());
+        piano_tool_buttons.push(ks_button.into());
         // Articulation name field for the MAP id.
         let name_core = self.core.clone();
         let name_tracks = self.tracks.clone();
@@ -563,7 +566,7 @@ impl HirariAmeApp {
                     ));
                 }
             });
-        piano_buttons.push(name_field.into());
+        piano_tool_buttons.push(name_field.into());
         // Lyric editor for the selected note; commits on submit, like the
         // Lyric field. The text buffer is shared between the change
         // and submit closures so Enter commits the typed value.
@@ -609,7 +612,7 @@ impl HirariAmeApp {
                 note.lyric = lyric;
                 replace_notes(core, &lyric_notes, notes);
             });
-        piano_buttons.push(lyric_field.into());
+        piano_tool_buttons.push(lyric_field.into());
         // Articulation stepper for the selected note.
         for (label, delta) in [("ART-", -1), ("ART+", 1)] {
             let art_core = self.core.clone();
@@ -634,9 +637,19 @@ impl HirariAmeApp {
                     note.articulation = (i32::from(note.articulation) + delta).clamp(0, 127) as u8;
                     replace_notes(core, &art_notes, notes);
                 });
-            piano_buttons.push(button.into());
+            piano_tool_buttons.push(button.into());
         }
-        let piano_selector = View::Card(vec![View::HStack(piano_buttons)]);
+        let picker_width = self.viewport_width.get().saturating_sub(48).max(480);
+        let piano_selector = View::Card(vec![View::VStack(vec![
+            View::HorizontalScrollView {
+                width: picker_width,
+                children: vec![View::HStack(track_buttons)],
+            },
+            View::HorizontalScrollView {
+                width: picker_width,
+                children: vec![View::HStack(piano_tool_buttons)],
+            },
+        ])]);
 
         piano_selector
     }

@@ -118,15 +118,21 @@ impl HirariAmeApp {
                     cancel_status.set(message.to_owned());
                 }
             });
-        let export_card = View::Card(vec![View::HStack(vec![
-            View::Text("EXPORT".to_owned()),
-            export_format_button.into(),
-            export_tail_button.into(),
-            render_button.into(),
-            stems_button.into(),
-            midi_button.into(),
-            musicxml_button.into(),
-            cancel_button.into(),
+        let export_card = View::Card(vec![View::VStack(vec![
+            View::HStack(vec![icon("export"), View::Text("EXPORT".to_owned())]),
+            View::grid(
+                2,
+                8,
+                vec![
+                    export_format_button.into(),
+                    export_tail_button.into(),
+                    render_button.into(),
+                    stems_button.into(),
+                    midi_button.into(),
+                    musicxml_button.into(),
+                    cancel_button.into(),
+                ],
+            ),
             View::Caption(self.render_caption.get()),
         ])]);
 

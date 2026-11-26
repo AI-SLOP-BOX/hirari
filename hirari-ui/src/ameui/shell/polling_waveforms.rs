@@ -48,6 +48,21 @@ impl HirariAmeApp {
             }
             self.waveform_requests.remove(&request);
         }
+        let mut demo_peaks = self.clip_peaks.get();
+        for track in &tracks {
+            for clip in &track.clips {
+                if demo_peaks.contains_key(&(track.id, clip.id)) {
+                    continue;
+                }
+                if let Some(waveform) = crate::ui_shared::template_starter::bundled_demo_waveform(
+                    &track.name,
+                    &clip.name,
+                ) {
+                    demo_peaks.insert((track.id, clip.id), waveform);
+                }
+            }
+        }
+        self.clip_peaks.set(demo_peaks);
         self.failed_waveforms
             .retain(|(gen, _, _)| *gen == generation);
         'queue: for track in &tracks {

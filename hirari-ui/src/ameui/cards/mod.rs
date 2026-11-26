@@ -10,7 +10,6 @@ mod export_card;
 mod flex_card;
 mod markers_card;
 mod master_card;
-mod meter;
 mod midi_learn_card;
 mod mixer_strips;
 mod moufu_card;

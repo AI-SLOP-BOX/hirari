@@ -372,7 +372,8 @@ pub fn plugin_parameter_name(
     if kind == crate::effect_chain_nodes::SANDBOX_KIND {
         return effect_chain_host::sandbox_parameter_name(chain, plugin_index, parameter_id);
     }
-    let name = crate::builtin_effect_names::hirari_builtin_effect_parameter_name(kind, parameter_id);
+    let name =
+        crate::builtin_effect_names::internal_plugin_parameter_name(kind, parameter_id);
     if name.is_null() {
         return String::new();
     }

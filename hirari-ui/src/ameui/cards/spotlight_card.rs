@@ -119,7 +119,11 @@ impl HirariAmeApp {
                 buttons.push(button.into());
             }
             View::Card(vec![
-                View::Text("CMD+K · QUICK".to_owned()),
+                View::HStack(vec![
+                    icon("command"),
+                    icon("focus"),
+                    View::Text("CMD+K · QUICK".to_owned()),
+                ]),
                 query_field.into(),
                 View::HStack(buttons),
             ])

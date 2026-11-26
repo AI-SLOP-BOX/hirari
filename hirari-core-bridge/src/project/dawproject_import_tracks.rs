@@ -82,7 +82,10 @@ pub(in crate::dawproject) fn build_tracks(
                     .or_else(|| device.attribute("id"))
                     .and_then(|id| id.strip_prefix("builtin:"))
                     .and_then(|value| value.parse::<u32>().ok())
-                    .filter(|plugin_type| *plugin_type <= 10);
+                    .filter(|plugin_type| {
+                        *plugin_type
+                            <= crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE
+                    });
                 let Some(plugin_type) = plugin_type else {
                     continue;
                 };

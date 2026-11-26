@@ -30,7 +30,10 @@ impl HirariAmeApp {
                 add_marker_refresh.set(parse_markers(&core.markers_json()));
             });
         let mut marker_rows: Vec<View> = Vec::new();
-        marker_rows.push(View::Text(format!("MARKERS · {}", sorted_for_card.len())));
+        marker_rows.push(View::HStack(vec![
+            icon("marker"),
+            View::Text(format!("MARKERS · {}", sorted_for_card.len())),
+        ]));
         marker_rows.push(View::HStack(vec![add_marker_button.into()]));
         for marker in sorted_for_card {
             let id = marker.id;

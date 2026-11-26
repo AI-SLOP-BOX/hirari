@@ -7,6 +7,8 @@ impl HirariAmeApp {
         let open_score_source = self.openutau_source.clone();
         let open_score_caption = self.openutau_caption.clone();
         let open_score_button = ButtonView::new("OPEN USTX")
+            .content(icon("open"))
+            .tooltip("Open vocal score")
             .action_id("openutau.open")
             .secondary()
             .on_press(move |_| {
@@ -30,6 +32,8 @@ impl HirariAmeApp {
         let open_score_source = self.openutau_source.clone();
         let open_score_caption = self.openutau_caption.clone();
         let launch_openutau = ButtonView::new("LAUNCH OPENUTAU")
+            .content(icon("vocal"))
+            .tooltip("Launch OpenUtau")
             .action_id("openutau.launch")
             .secondary()
             .on_press(move |_| {
@@ -70,13 +74,17 @@ impl HirariAmeApp {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    open_score_caption
-                        .set("OPENUTAU LAUNCH IS MAC-ONLY · RENDER MUST BE LINKED BY HAND".into());
+                    open_score_caption.set(
+                        "OPENUTAU AUTO-LAUNCH IS UNAVAILABLE ON THIS PLATFORM · PICK RENDER TO CONTINUE"
+                            .into(),
+                    );
                 }
             });
         let open_render_source = self.openutau_render.clone();
         let open_render_caption = self.openutau_caption.clone();
         let pick_render_button = ButtonView::new("PICK RENDER")
+            .content(icon("folder"))
+            .tooltip("Choose vocal render")
             .action_id("openutau.pick_render")
             .secondary()
             .on_press(move |_| {
@@ -102,6 +110,8 @@ impl HirariAmeApp {
         let import_pending = self.pending_openutau.clone();
         let import_caption = self.openutau_caption.clone();
         let import_button = ButtonView::new("IMPORT VOCAL")
+            .content(icon("import"))
+            .tooltip("Import rendered vocal audio")
             .action_id("openutau.import")
             .primary()
             .on_press(move |_| {
@@ -156,6 +166,8 @@ impl HirariAmeApp {
         let apply_consonants = self.openutau_consonants.clone();
         let apply_caption = self.openutau_caption.clone();
         let apply_button = ButtonView::new("APPLY TUNING")
+            .content(icon("check"))
+            .tooltip("Apply vocal tuning")
             .action_id("openutau.apply_tuning")
             .primary()
             .on_press(move |_| {
@@ -186,6 +198,7 @@ impl HirariAmeApp {
             });
         let openutau_card = View::Card(vec![View::VStack(vec![
             View::HStack(vec![
+                icon("vocal"),
                 View::Text("VOCAL SCORE".to_owned()),
                 open_score_button.into(),
                 launch_openutau.into(),

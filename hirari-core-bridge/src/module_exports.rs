@@ -552,3 +552,6 @@ pub mod versioning;
 pub mod workspace;
 #[path = "dsp/wsola.rs"]
 pub mod wsola;
+
+#[path = "dsp/parametric_eq.rs"]
+pub mod parametric_eq;

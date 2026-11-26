@@ -10,7 +10,7 @@ impl HirariAmeApp {
             let source_count = tracks_for_sends.len() as u32;
             let bus_count = tracks_for_sends
                 .iter()
-                .filter(|track| track.kind == "Bus")
+                .filter(|track| track.kind == "Bus" || track.kind == "Aux")
                 .count() as u32;
             let source_index = if source_count == 0 {
                 0
@@ -32,7 +32,7 @@ impl HirariAmeApp {
                 .unwrap_or(0);
             let dest_track = tracks_for_sends
                 .iter()
-                .filter(|track| track.kind == "Bus")
+                .filter(|track| track.kind == "Bus" || track.kind == "Aux")
                 .nth(dest_index);
             let dest_label = dest_track
                 .map(|track| track.name.clone())
@@ -127,8 +127,11 @@ impl HirariAmeApp {
                 }
             });
             View::Card(vec![View::HStack(vec![
+                icon("send"),
                 View::Text("SENDS".to_owned()),
+                icon("speaker"),
                 send_source_button.into(),
+                icon("route"),
                 send_dest_button.into(),
                 View::Caption("GAIN".to_owned()),
                 gain_slider.into(),

@@ -1,5 +1,6 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
+use crate::ui_shared::arrange_model::{group_midi_spans, ArrangeClip};
 
 impl HirariAmeApp {
     /// Republishes lanes, markers, ruler and timeline end from the engine.
@@ -9,7 +10,7 @@ impl HirariAmeApp {
         // The neutral arrange model is the one layout parser for both
         // surfaces, so this shell and the arranger reduce the
         // same native layout to the same lanes, ruler and timeline.
-        let tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+        let mut tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
             core.samples_to_beats(samples)
         });
         let raw_time_signatures = core.get_time_signature_events();
@@ -28,6 +29,45 @@ impl HirariAmeApp {
         let notes = parse_midi_notes(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         });
+        for track in &mut tracks {
+            let spans = notes
+                .iter()
+                .filter(|note| note.track_id == track.id)
+                .map(|note| {
+                    (
+                        f64::from(note.start_beat),
+                        f64::from(note.start_beat + note.length_beats),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if spans.is_empty() {
+                continue;
+            }
+            // Regionless MIDI notes form visible note clips. This keeps the
+            // arranger useful for tracks that hold sequenced notes without
+            // manufacturing audio-region identities for them.
+            track.clips.clear();
+            for (index, (start, end)) in group_midi_spans(spans).into_iter().enumerate() {
+                track.clips.push(ArrangeClip {
+                    id: -(index as i32) - 1,
+                    name: String::new(),
+                    start_beat: start as f32,
+                    length_beats: (end - start).max(0.25) as f32,
+                    midi: true,
+                    sync_group: 0,
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                    reverse: false,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    warp_ratio: 1.0,
+                    pitch_preserve_warp: false,
+                    gain: 1.0,
+                    pitch_semitones: 0.0,
+                    loop_count: 1,
+                });
+            }
+        }
         if self.piano_track.get() == 0 {
             let default = notes
                 .first()

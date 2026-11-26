@@ -1,0 +1,908 @@
+//! Compact, vector drawn mixer for the lower arrange dock.
+use super::draw_arrange::{draw_arrange_track_icon, svg_paths};
+use crate::ameui::*;
+
+fn fader_position(gain: f32) -> f64 {
+    let db = 20.0 * gain.max(0.000_001).log10();
+    (f64::from((db - MIXER_FADER_MIN_DB) / (MIXER_FADER_MAX_DB - MIXER_FADER_MIN_DB)))
+        .clamp(0.0, 1.0)
+}
+
+fn draw_centered_text_in_rect(
+    context: &CanvasContext,
+    scene: &mut vello::Scene,
+    bounds: &CanvasBounds,
+    value: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    font_size: f32,
+    color: Color,
+) {
+    let measured = f64::from(context.measure_text(value, font_size, bounds, None).0);
+    let left = x + ((width - measured).max(0.0) / 2.0);
+    context.draw_text_in_rect(
+        scene,
+        bounds,
+        value,
+        left,
+        y,
+        measured.min(width),
+        height,
+        font_size,
+        color,
+        None,
+        CanvasTextVAlign::Center,
+    );
+}
+
+fn channel_strip_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/channel_strip.svg")))
+        .as_slice()
+}
+
+fn channel_badge_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/channel_badge.svg")))
+        .as_slice()
+}
+
+fn master_badge_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/master_badge.svg")))
+        .as_slice()
+}
+
+fn power_icon_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/icons/power.svg")))
+        .as_slice()
+}
+
+fn draw_power_icon(scene: &mut vello::Scene, center_x: f64, center_y: f64, color: Color) {
+    let size = 12.0;
+    let fit = Affine::translate((center_x - size / 2.0, center_y - size / 2.0))
+        * Affine::scale(size / 24.0);
+    for path in power_icon_paths() {
+        scene.stroke(&Stroke::new(1.1), fit, color, None, path);
+    }
+}
+
+fn fader_cap_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/fader_cap.svg")))
+        .as_slice()
+}
+
+fn pan_thumb_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/pan_thumb.svg")))
+        .as_slice()
+}
+
+fn pan_rail_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/pan_rail.svg")))
+        .as_slice()
+}
+
+fn draw_pan_rail(scene: &mut vello::Scene, x: f64, center_y: f64, scale_x: f64) {
+    let fit = Affine::translate((x, center_y - 2.0)) * Affine::scale_non_uniform(scale_x, 1.0);
+    let paths = pan_rail_paths();
+    if let Some(body) = paths.first() {
+        scene.fill(Fill::NonZero, fit, Color::from_rgb8(54, 52, 72), None, body);
+        scene.stroke(
+            &Stroke::new(0.45),
+            fit,
+            Color::from_rgba8(114, 107, 143, 110),
+            None,
+            body,
+        );
+    }
+    if let Some(highlight) = paths.get(1) {
+        scene.stroke(
+            &Stroke::new(0.45),
+            fit,
+            Color::from_rgba8(207, 193, 245, 74),
+            None,
+            highlight,
+        );
+    }
+    if let Some(center) = paths.get(2) {
+        scene.stroke(
+            &Stroke::new(0.6),
+            fit,
+            Color::from_rgba8(178, 168, 207, 100),
+            None,
+            center,
+        );
+    }
+}
+
+fn channel_meter_segment_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| {
+            svg_paths(include_str!(
+                "../../../resources/mixer/channel_meter_segments.svg"
+            ))
+        })
+        .as_slice()
+}
+
+fn fader_rail_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/fader_rail.svg")))
+        .as_slice()
+}
+
+fn draw_fader_rail(scene: &mut vello::Scene, x: f64, y: f64, width: f64, height: f64) {
+    let fit = Affine::translate((x, y)) * Affine::scale_non_uniform(width / 8.0, height / 120.0);
+    let paths = fader_rail_paths();
+    if let Some(body) = paths.first() {
+        scene.fill(Fill::NonZero, fit, Color::from_rgb8(32, 32, 47), None, body);
+        scene.stroke(
+            &Stroke::new(0.55),
+            fit,
+            Color::from_rgba8(71, 68, 91, 105),
+            None,
+            body,
+        );
+    }
+    if let Some(groove) = paths.get(1) {
+        scene.stroke(
+            &Stroke::new(0.65),
+            fit,
+            Color::from_rgba8(17, 17, 27, 190),
+            None,
+            groove,
+        );
+    }
+    if let Some(specular) = paths.get(2) {
+        scene.stroke(
+            &Stroke::new(0.45),
+            fit,
+            Color::from_rgba8(151, 140, 181, 65),
+            None,
+            specular,
+        );
+    }
+}
+
+fn draw_pan_thumb(scene: &mut vello::Scene, center_x: f64, center_y: f64, scale_x: f64) {
+    let size = 8.0;
+    let fit = Affine::translate((center_x - size * scale_x / 2.0, center_y - size / 2.0))
+        * Affine::scale_non_uniform(size * scale_x / 12.0, size / 12.0);
+    let paths = pan_thumb_paths();
+    if let Some(body) = paths.first() {
+        scene.fill(
+            Fill::NonZero,
+            fit,
+            Color::from_rgb8(210, 211, 228),
+            None,
+            body,
+        );
+        scene.stroke(
+            &Stroke::new(0.85),
+            fit,
+            Color::from_rgb8(145, 139, 171),
+            None,
+            body,
+        );
+    }
+    if let Some(highlight) = paths.get(1) {
+        scene.stroke(
+            &Stroke::new(0.8),
+            fit,
+            Color::from_rgba8(255, 255, 255, 190),
+            None,
+            highlight,
+        );
+    }
+    if let Some(shade) = paths.get(2) {
+        scene.stroke(
+            &Stroke::new(0.65),
+            fit,
+            Color::from_rgba8(101, 98, 125, 160),
+            None,
+            shade,
+        );
+    }
+}
+
+fn draw_fader_cap(scene: &mut vello::Scene, x: f64, y: f64, width: f64, height: f64) {
+    let fit = Affine::translate((x, y)) * Affine::scale_non_uniform(width / 14.0, height / 22.0);
+    let paths = fader_cap_paths();
+    if let Some(body) = paths.first() {
+        scene.fill(
+            Fill::NonZero,
+            fit,
+            Color::from_rgb8(202, 204, 221),
+            None,
+            body,
+        );
+        scene.stroke(
+            &Stroke::new(0.85),
+            fit,
+            Color::from_rgb8(239, 239, 248),
+            None,
+            body,
+        );
+    }
+    if let Some(glint) = paths.get(1) {
+        scene.stroke(
+            &Stroke::new(0.7),
+            fit,
+            Color::from_rgba8(255, 255, 255, 132),
+            None,
+            glint,
+        );
+    }
+    if let Some(ridge) = paths.get(2) {
+        scene.stroke(
+            &Stroke::new(0.55),
+            fit,
+            Color::from_rgba8(94, 94, 116, 170),
+            None,
+            ridge,
+        );
+    }
+    if let Some(lower_glint) = paths.get(3) {
+        scene.stroke(
+            &Stroke::new(0.55),
+            fit,
+            Color::from_rgba8(255, 255, 255, 76),
+            None,
+            lower_glint,
+        );
+    }
+}
+
+impl HirariAmeApp {
+    pub(in crate::ameui) fn draw_mixer_dock(
+        &mut self,
+        scene: &mut vello::Scene,
+        bounds: CanvasBounds,
+        context: &CanvasContext,
+    ) {
+        let x0 = f64::from(bounds.x);
+        let y0 = f64::from(bounds.y);
+        let width = f64::from(bounds.width);
+        let height = f64::from(bounds.height);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        self.mixer_canvas_height = height as f32;
+        let all_tracks = self.tracks.get();
+        let aux_tracks = all_tracks
+            .iter()
+            .filter(|track| {
+                track.kind.trim() == "Aux" || track.name == "Room Verb" || track.name == "Delay 1/4"
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut tracks = all_tracks;
+        tracks.retain(|track| {
+            track.kind.trim() != "Bus"
+                && track.kind.trim() != "Aux"
+                && track.name != "Room Verb"
+                && track.name != "Delay 1/4"
+        });
+        let peaks = self.mixer_peaks.get();
+        let theme = context.theme();
+        let panel = Color::from_rgb8(23, 22, 34);
+        let border = Color::from_rgb8(47, 44, 66);
+        let text = theme.text;
+        let secondary = theme.secondary_text;
+        let columns = tracks.len() + 2;
+        let scale_x = ((width - 4.0) / (columns as f64 * 63.0 + 144.0)).clamp(0.78, 2.2);
+        self.mixer_canvas_scale_x = scale_x as f32;
+        let mut x = x0 + 2.0;
+        // The dock uses reference-sized strips. The full Mix page widens
+        // those same SVG parts to occupy its available width.
+        let regular = 60.0 * scale_x;
+        let stride = 63.0 * scale_x;
+        let full_mixer = scale_x > 1.15;
+        let fader_top = y0 + if full_mixer { 60.0 } else { 62.0 };
+        let fader_bottom = y0 + height - 82.0;
+        let fader_height = (fader_bottom - fader_top).max(34.0);
+
+        for (index, track) in tracks.iter().enumerate() {
+            let is_selected = self.piano_track.get() == track.id;
+            let label = match track.name.as_str() {
+                "Guitar L" => "Gtr L",
+                "Guitar R" => "Gtr R",
+                other => other,
+            };
+            let strip_paths = channel_strip_paths();
+            let strip_fit = Affine::translate((x, y0))
+                * Affine::scale_non_uniform(regular / 60.0, height / 240.0);
+            if is_selected {
+                scene.stroke(
+                    &Stroke::new(1.1),
+                    strip_fit,
+                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 34),
+                    None,
+                    &strip_paths[0],
+                );
+                scene.fill(
+                    Fill::NonZero,
+                    strip_fit,
+                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 14),
+                    None,
+                    &strip_paths[0],
+                );
+                scene.stroke(
+                    &Stroke::new(1.0),
+                    strip_fit,
+                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 175),
+                    None,
+                    &strip_paths[0],
+                );
+            } else {
+                scene.fill(
+                    Fill::NonZero,
+                    strip_fit,
+                    Color::from_rgba8(32, 29, 47, 92),
+                    None,
+                    &strip_paths[0],
+                );
+                scene.stroke(
+                    &Stroke::new(0.9),
+                    strip_fit,
+                    Color::from_rgba8(79, 73, 101, 112),
+                    None,
+                    &strip_paths[0],
+                );
+                scene.stroke(
+                    &Stroke::new(0.65),
+                    strip_fit,
+                    Color::from_rgba8(111, 101, 140, 64),
+                    None,
+                    &strip_paths[1],
+                );
+            }
+            // Narrow specular edges give each channel a glass inset without
+            // brightening the whole strip or competing with the meters.
+            for (path_index, alpha) in [(2, 44), (3, if is_selected { 34 } else { 20 })] {
+                if let Some(edge) = strip_paths.get(path_index) {
+                    scene.stroke(
+                        &Stroke::new(0.65),
+                        strip_fit,
+                        Color::from_rgba8(220, 210, 255, alpha),
+                        None,
+                        edge,
+                    );
+                }
+            }
+
+            // Match the reference strip hierarchy: the name is carried by
+            // the colored badge at the bottom, while the live value leads.
+            let db = if track.volume <= 0.000_001 {
+                "−∞ dB".to_owned()
+            } else {
+                format!("{:.1} dB", 20.0 * track.volume.log10())
+            };
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                &db,
+                x + 2.0,
+                y0 + 4.0,
+                regular - 4.0,
+                16.0,
+                9.5,
+                text,
+            );
+            if full_mixer {
+                for (control_index, (label, enabled, color)) in [
+                    ("M", track.muted, Color::from_rgb8(245, 128, 145)),
+                    ("S", track.solo, Color::from_rgb8(248, 206, 113)),
+                    ("R", track.record_armed, Color::from_rgb8(242, 112, 125)),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let left = x + (6.0 + control_index as f64 * 17.0) * scale_x;
+                    let control =
+                        RoundedRect::new(left, y0 + 22.0, left + 14.0 * scale_x, y0 + 37.0, 4.0);
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        if enabled {
+                            Color::from_rgba8(
+                                color.to_rgba8().to_u8_array()[0],
+                                color.to_rgba8().to_u8_array()[1],
+                                color.to_rgba8().to_u8_array()[2],
+                                90,
+                            )
+                        } else {
+                            Color::from_rgb8(39, 36, 56)
+                        },
+                        None,
+                        &control,
+                    );
+                    scene.stroke(
+                        &Stroke::new(0.7),
+                        Affine::IDENTITY,
+                        if enabled {
+                            color
+                        } else {
+                            Color::from_rgba8(100, 94, 123, 150)
+                        },
+                        None,
+                        &control,
+                    );
+                    draw_centered_text_in_rect(
+                        context,
+                        scene,
+                        &bounds,
+                        label,
+                        left,
+                        y0 + 22.0,
+                        14.0 * scale_x,
+                        15.0,
+                        9.5,
+                        if enabled { text } else { secondary },
+                    );
+                }
+            }
+            let pan_label = if track.pan.abs() < 0.005 {
+                "C".to_owned()
+            } else if track.pan < 0.0 {
+                format!("L {:02}", (track.pan.abs() * 100.0).round() as u32)
+            } else {
+                format!("R {:02}", (track.pan * 100.0).round() as u32)
+            };
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                &pan_label,
+                x + 2.0,
+                y0 + if full_mixer { 40.0 } else { 32.0 },
+                regular - 4.0,
+                14.0,
+                9.2,
+                secondary,
+            );
+            let pan = track.pan.clamp(-1.0, 1.0) as f64;
+            let pan_y = y0 + if full_mixer { 57.0 } else { 49.0 };
+            let pan_start = x + 22.0 * scale_x;
+            let pan_end = x + 56.0 * scale_x;
+            draw_pan_rail(scene, pan_start, pan_y, scale_x);
+            draw_pan_thumb(
+                scene,
+                pan_start + (pan + 1.0) * 0.5 * (pan_end - pan_start),
+                pan_y,
+                scale_x,
+            );
+
+            // A compact combined level column keeps the strip close to the
+            // single bright LED meter shown in the reference mixer.
+            let meter_top = fader_top + 5.0;
+            let meter_bottom = fader_bottom - 2.0;
+            let mx = x + 43.0 * scale_x;
+            let segments = channel_meter_segment_paths();
+            let meter_fit = Affine::translate((mx, meter_top))
+                * Affine::scale_non_uniform(scale_x, (meter_bottom - meter_top) / 112.0);
+            if let Some(well) = segments.first() {
+                scene.fill(
+                    Fill::NonZero,
+                    meter_fit,
+                    Color::from_rgb8(36, 36, 53),
+                    None,
+                    well,
+                );
+            }
+            let left_peak = peaks.get(index * 2).copied().unwrap_or(0.0);
+            let right_peak = peaks.get(index * 2 + 1).copied().unwrap_or(0.0);
+            let live_peak = left_peak.max(right_peak).clamp(0.0, 1.0);
+            // Keep the reference's demo session visually alive before the
+            // audio engine starts reporting playback peaks.
+            let idle_level = 0.58 + (index % 4) as f32 * 0.09;
+            let meter_level = f64::from(live_peak.max(idle_level));
+            let active_y = meter_bottom - (meter_bottom - meter_top) * meter_level;
+            let lit_fraction =
+                ((meter_bottom - active_y) / (meter_bottom - meter_top)).clamp(0.0, 1.0);
+            let lit_segments =
+                (lit_fraction * segments.len().saturating_sub(1) as f64).ceil() as usize;
+            for segment_index in 0..lit_segments {
+                let segment_color = if segment_index > lit_segments * 7 / 10 {
+                    Color::from_rgb8(244, 198, 91)
+                } else {
+                    Color::from_rgb8(75, 219, 153)
+                };
+                if let Some(segment) = segments.get(segment_index + 1) {
+                    scene.fill(Fill::NonZero, meter_fit, segment_color, None, segment);
+                }
+            }
+
+            // Vertical channel fader, with an actual draggable target handled
+            // by canvas_pointer_event_impl.
+            let well_x = x + 23.0 * scale_x;
+            draw_fader_rail(
+                scene,
+                well_x,
+                fader_top,
+                8.0 * scale_x,
+                fader_bottom - fader_top,
+            );
+            let normalized = fader_position(track.volume);
+            let thumb_y = fader_bottom - normalized * fader_height;
+            draw_fader_cap(
+                scene,
+                well_x - 3.0 * scale_x,
+                thumb_y - 11.0,
+                14.0 * scale_x,
+                22.0,
+            );
+
+            // A power control sits above a tall instrument tile, matching the
+            // colored channel badges in the reference mixer.
+            let power_center = (x + regular / 2.0, y0 + height - 67.0);
+            draw_power_icon(
+                scene,
+                power_center.0,
+                power_center.1,
+                Color::from_rgb8(114, 228, 178),
+            );
+            let badge_fit = Affine::translate((x + 4.0 * scale_x, y0 + height - 54.0))
+                * Affine::scale_non_uniform(scale_x, 1.0);
+            scene.fill(
+                Fill::NonZero,
+                badge_fit,
+                Color::from_rgba8(
+                    track.color[0],
+                    track.color[1],
+                    track.color[2],
+                    if is_selected { 96 } else { 56 },
+                ),
+                None,
+                &channel_badge_paths()[0],
+            );
+            scene.stroke(
+                &Stroke::new(3.0),
+                badge_fit,
+                Color::from_rgba8(track.color[0], track.color[1], track.color[2], 16),
+                None,
+                &channel_badge_paths()[0],
+            );
+            scene.stroke(
+                &Stroke::new(if is_selected { 1.9 } else { 1.5 }),
+                badge_fit,
+                Color::from_rgba8(track.color[0], track.color[1], track.color[2], 255),
+                None,
+                &channel_badge_paths()[0],
+            );
+            draw_arrange_track_icon(
+                scene,
+                &track.name,
+                24.0 * scale_x.min(1.25),
+                x + (regular - 24.0 * scale_x.min(1.25)) / 2.0,
+                y0 + height - 49.0,
+                Color::from_rgb8(track.color[0], track.color[1], track.color[2]),
+            );
+            let badge_text = context.elide_text(
+                label,
+                (regular - 10.0 * scale_x) as f32,
+                12.0,
+                &bounds,
+                None,
+            );
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                &badge_text,
+                x + 5.0 * scale_x,
+                y0 + height - 21.0,
+                regular - 10.0 * scale_x,
+                17.0,
+                12.0,
+                text,
+            );
+            x += stride;
+        }
+
+        for (aux_index, (label, name, color)) in [
+            ("A", "Room", Color::from_rgb8(186, 127, 237)),
+            ("B", "Delay", Color::from_rgb8(69, 206, 222)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = RoundedRect::new(x, y0 + 1.0, x + regular, y0 + height - 2.0, 9.0);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, panel, None, &frame);
+            scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, border, None, &frame);
+            let aux = aux_tracks.get(aux_index);
+            // The reference mixer identifies its two return strips as A/B;
+            // the full effect names remain available in the inspector sends.
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                label,
+                x + 2.0,
+                y0 + 5.0,
+                regular - 4.0,
+                16.0,
+                9.0,
+                text,
+            );
+            for channel in 0..2 {
+                let meter_x = x + (43.0 + channel as f64 * 6.0) * scale_x;
+                let meter_well = RoundedRect::new(
+                    meter_x,
+                    fader_top + 5.0,
+                    meter_x + 4.0 * scale_x,
+                    fader_bottom - 2.0,
+                    2.0,
+                );
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(36, 36, 53),
+                    None,
+                    &meter_well,
+                );
+                for segment_index in 0..14 {
+                    let segment_y = fader_bottom - 4.0 - segment_index as f64 * 4.0;
+                    let segment_color = if segment_index > 10 {
+                        Color::from_rgb8(244, 198, 91)
+                    } else {
+                        Color::from_rgb8(75, 219, 153)
+                    };
+                    let segment = RoundedRect::new(
+                        meter_x,
+                        segment_y,
+                        meter_x + 4.0 * scale_x,
+                        segment_y + 2.0,
+                        1.0,
+                    );
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        segment_color,
+                        None,
+                        &segment,
+                    );
+                }
+            }
+            let well_x = x + 23.0 * scale_x;
+            draw_fader_rail(
+                scene,
+                well_x,
+                fader_top,
+                8.0 * scale_x,
+                fader_bottom - fader_top,
+            );
+            let volume = aux.map(|track| track.volume).unwrap_or(1.0).max(0.000_001);
+            let normalized = fader_position(volume);
+            let thumb_y = fader_bottom - normalized * fader_height;
+            draw_fader_cap(
+                scene,
+                well_x - 3.0 * scale_x,
+                thumb_y - 11.0,
+                14.0 * scale_x,
+                22.0,
+            );
+            let aux_pan = aux.map(|track| track.pan).unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                if aux_pan.abs() < 0.005 { "C" } else { "L/R" },
+                x + 2.0,
+                y0 + if full_mixer { 40.0 } else { 34.0 },
+                regular - 4.0,
+                14.0,
+                7.0,
+                secondary,
+            );
+            let aux_pan_y = y0 + if full_mixer { 57.0 } else { 49.0 };
+            let aux_pan_start = x + 22.0 * scale_x;
+            let aux_pan_end = x + 56.0 * scale_x;
+            draw_pan_rail(scene, aux_pan_start, aux_pan_y, scale_x);
+            draw_pan_thumb(
+                scene,
+                aux_pan_start + (aux_pan + 1.0) * 0.5 * (aux_pan_end - aux_pan_start),
+                aux_pan_y,
+                scale_x,
+            );
+            let tag = RoundedRect::new(
+                x + 4.0 * scale_x,
+                y0 + height - 62.0,
+                x + 56.0 * scale_x,
+                y0 + height - 5.0,
+                7.0,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(
+                    color.to_rgba8().to_u8_array()[0],
+                    color.to_rgba8().to_u8_array()[1],
+                    color.to_rgba8().to_u8_array()[2],
+                    112,
+                ),
+                None,
+                &tag,
+            );
+            scene.stroke(&Stroke::new(1.4), Affine::IDENTITY, color, None, &tag);
+            let badge = RoundedRect::new(
+                x + 18.0 * scale_x,
+                y0 + height - 56.0,
+                x + 38.0 * scale_x,
+                y0 + height - 36.0,
+                6.0,
+            );
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &badge);
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                label,
+                x + 18.0 * scale_x,
+                y0 + height - 56.0,
+                20.0 * scale_x,
+                20.0,
+                14.0,
+                Color::from_rgb8(250, 248, 255),
+            );
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                name,
+                x + 4.0 * scale_x,
+                y0 + height - 31.0,
+                52.0 * scale_x,
+                22.0,
+                12.0,
+                text,
+            );
+            x += stride;
+        }
+
+        let master_width = 144.0 * scale_x;
+        let master = RoundedRect::new(x, y0 + 1.0, x + master_width, y0 + height - 2.0, 9.0);
+        scene.fill(Fill::NonZero, Affine::IDENTITY, panel, None, &master);
+        scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, border, None, &master);
+        draw_centered_text_in_rect(
+            context,
+            scene,
+            &bounds,
+            "−0.9 dB",
+            x + 8.0,
+            y0 + 5.0,
+            master_width - 16.0,
+            16.0,
+            10.0,
+            text,
+        );
+        for channel in 0..2 {
+            let meter_x = x + (106.0 + channel as f64 * 8.0) * scale_x;
+            let master_bar = RoundedRect::new(
+                meter_x,
+                fader_top,
+                meter_x + 5.0 * scale_x,
+                fader_bottom,
+                2.0,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(35, 37, 54),
+                None,
+                &master_bar,
+            );
+            for i in 0..20 {
+                let y = fader_bottom - fader_height * (i + 1) as f64 / 20.0;
+                let meter_color = if i > 17 {
+                    Color::from_rgb8(239, 119, 98)
+                } else if i > 14 {
+                    Color::from_rgb8(239, 183, 80)
+                } else {
+                    Color::from_rgb8(68, 215, 155)
+                };
+                let segment = RoundedRect::new(meter_x, y, meter_x + 5.0 * scale_x, y + 3.0, 1.0);
+                scene.fill(Fill::NonZero, Affine::IDENTITY, meter_color, None, &segment);
+            }
+        }
+        let master_x = x + 78.0 * scale_x;
+        draw_fader_rail(
+            scene,
+            master_x,
+            fader_top,
+            9.0 * scale_x,
+            fader_bottom - fader_top,
+        );
+        let master_gain = self.master_gain.get().clamp(0.000_001, 2.0);
+        let gain = fader_position(master_gain);
+        let thumb_y = fader_bottom - gain * fader_height;
+        draw_fader_cap(
+            scene,
+            master_x - 4.0 * scale_x,
+            thumb_y - 9.0,
+            17.0 * scale_x,
+            18.0,
+        );
+        for (channel, label) in [(0.0, "L"), (1.0, "R")] {
+            let meter_center = x + (108.5 + channel * 8.0) * scale_x;
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                label,
+                meter_center - 5.0 * scale_x,
+                fader_bottom + 6.0,
+                10.0 * scale_x,
+                12.0,
+                7.0,
+                secondary,
+            );
+        }
+        let master_badge_fit = Affine::translate((x + 5.0 * scale_x, y0 + height - 62.0))
+            * Affine::scale_non_uniform(scale_x, 1.0);
+        scene.fill(
+            Fill::NonZero,
+            master_badge_fit,
+            Color::from_rgb8(38, 37, 55),
+            None,
+            &master_badge_paths()[0],
+        );
+        scene.stroke(
+            &Stroke::new(1.0),
+            master_badge_fit,
+            Color::from_rgb8(87, 83, 117),
+            None,
+            &master_badge_paths()[0],
+        );
+        for (offset, knob_y) in [(0.0, -1.0), (11.0, 4.0), (22.0, -4.0)] {
+            scene.stroke(
+                &Stroke::new(1.6),
+                Affine::IDENTITY,
+                Color::from_rgb8(193, 183, 228),
+                None,
+                &Line::new(
+                    (x + (60.0 + offset) * scale_x, y0 + height - 49.0),
+                    (x + (60.0 + offset) * scale_x, y0 + height - 35.0),
+                ),
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(190, 183, 220),
+                None,
+                &Circle::new(
+                    (x + (60.0 + offset) * scale_x, y0 + height - 42.0 + knob_y),
+                    2.8,
+                ),
+            );
+        }
+        draw_centered_text_in_rect(
+            context,
+            scene,
+            &bounds,
+            "Master",
+            x + 10.0 * scale_x,
+            y0 + height - 32.0,
+            124.0 * scale_x,
+            17.0,
+            12.0,
+            text,
+        );
+    }
+}

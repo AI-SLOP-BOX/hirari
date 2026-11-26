@@ -189,7 +189,7 @@ impl HirariAmeApp {
                     }
                 });
             View::Card(vec![
-                View::Text("MOUFU HUB".to_owned()),
+                View::HStack(vec![icon("project"), View::Text("MOUFU HUB".to_owned())]),
                 View::HStack(vec![
                     address_field.into(),
                     connect_button.into(),

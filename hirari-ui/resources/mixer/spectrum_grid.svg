@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" fill="none">
+  <defs>
+    <linearGradient id="spectrum-floor" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#9A7EFF" stop-opacity=".11"/>
+      <stop offset="1" stop-color="#9A7EFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path d="M0 24H960M0 72H960M0 120H960M0 168H960M0 216H960M0 264H960M0 312H960M0 360H960M0 408H960M0 444H960" stroke="#82799B" stroke-opacity=".22" stroke-width="1"/>
+  <path d="M0 0V444M127 0V444M224 0V444M321 0V444M447 0V444M544 0V444M640 0V444M767 0V444M864 0V444M959 0V444" stroke="#82799B" stroke-opacity=".19" stroke-width="1"/>
+  <path d="M0 444H960V480H0Z" fill="url(#spectrum-floor)"/>
+  <path d="M0 444H960" stroke="#B8A9DF" stroke-opacity=".52" stroke-width="1.2"/>
+  <g fill="#AAA6BE" font-family="sans-serif" font-size="13" text-anchor="middle">
+    <text x="5" y="469" text-anchor="start">20</text>
+    <text x="127" y="469">50</text>
+    <text x="224" y="469">100</text>
+    <text x="321" y="469">200</text>
+    <text x="447" y="469">500</text>
+    <text x="544" y="469">1k</text>
+    <text x="640" y="469">2k</text>
+    <text x="767" y="469">5k</text>
+    <text x="864" y="469">10k</text>
+    <text x="955" y="469" text-anchor="end">20k</text>
+  </g>
+</svg>

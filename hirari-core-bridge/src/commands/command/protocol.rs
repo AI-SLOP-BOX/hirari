@@ -91,7 +91,7 @@ pub fn capabilities() -> serde_json::Value {
         "command_action_operations_scope": "validated_project_actions",
         "mix_assistant_operations": ["analyze_dynamics", "apply_gain_staging", "analyze_mix"],
         "standard_effect_operations": ["set_eq"],
-        "dynamics_effect_operations": ["add_plugin", "Hirari/Limiter", "Hirari/Compressor", "Hirari/Gate", "Hirari/Saturation", "Hirari/Transient", "Hirari/DeEsser", "Hirari/Delay", "Hirari/Reverb", "Hirari/DynamicEQ", "Hirari/MidSide", "Hirari/Width"],
+        "dynamics_effect_operations": ["add_plugin", "Hirari/Limiter", "Hirari/Compressor", "Hirari/Gate", "Hirari/Saturation", "Hirari/Transient", "Hirari/DeEsser", "Hirari/Delay", "Hirari/Reverb", "Hirari/DynamicEQ", "Hirari/MidSide", "Hirari/Width", "Hirari/EQ"],
         "comping_operations": ["select_recording_take", "register_comp_take", "select_comp_take", "remove_comp_take", "set_comp_segments"],
         "plugin_operations": ["plugin_catalog", "plugin_search", "set_plugin_favorite", "cache_invalidation_by_binary_hash"],
         "vca_operations": ["add_vca_group", "assign_track_to_vca", "set_vca_group_gain"],

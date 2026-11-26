@@ -39,9 +39,12 @@ install -m 644 "$ROOT_DIR/packaging/macos/Info.plist" "$CONTENTS_DIR/Info.plist"
 # exist.  Concrete Metal/UI assets can be added to the manifest as they are
 # introduced without changing the bundle contract.
 RESOURCE_MANIFEST="$CONTENTS_DIR/Resources/hirari-resources.manifest"
+mkdir -p "$CONTENTS_DIR/Resources/demo_audio"
+cp -R "$ROOT_DIR/hirari-ui/resources/demo_audio/." "$CONTENTS_DIR/Resources/demo_audio/"
 printf '%s\n' \
     'hirari.resources.v1' \
     'ui=ameui' \
+    'demo_audio=original_loops' \
     'metal=optional' \
     'status=generated' > "$RESOURCE_MANIFEST"
 chmod 644 "$RESOURCE_MANIFEST"

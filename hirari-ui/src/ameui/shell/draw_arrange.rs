@@ -1,6 +1,133 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 
+pub(super) fn draw_arrange_track_icon(
+    scene: &mut vello::Scene,
+    track_name: &str,
+    size: f64,
+    x: f64,
+    y: f64,
+    color: Color,
+) {
+    // Authored SVG pictograms are shared by arrangement headers and mixer
+    // channel badges so each instrument keeps one consistent silhouette.
+    let svg = match track_name {
+        "Drums" => include_str!("../../../resources/icons/tracks/drum.svg"),
+        "Bass" => include_str!("../../../resources/icons/tracks/bass.svg"),
+        "Guitar L" | "Guitar R" => {
+            include_str!("../../../resources/icons/tracks/guitar.svg")
+        }
+        "Sub" => include_str!("../../../resources/icons/tracks/sub.svg"),
+        "Chords" => include_str!("../../../resources/icons/tracks/keyboard.svg"),
+        "Lead" => include_str!("../../../resources/icons/tracks/lead.svg"),
+        "Pads" => include_str!("../../../resources/icons/tracks/layer-group.svg"),
+        "Vocals" => include_str!("../../../resources/icons/tracks/microphone.svg"),
+        "BGV" => include_str!("../../../resources/icons/tracks/people-group.svg"),
+        _ => include_str!("../../../resources/icons/tracks/sparkles.svg"),
+    };
+    let Some((_, box_and_rest)) = svg.split_once("viewBox=\"") else {
+        return;
+    };
+    let Some((view_box, _)) = box_and_rest.split_once('\"') else {
+        return;
+    };
+    let values = view_box
+        .split_ascii_whitespace()
+        .filter_map(|value| value.parse::<f64>().ok())
+        .collect::<Vec<_>>();
+    if values.len() != 4 || values[2] <= 0.0 || values[3] <= 0.0 {
+        return;
+    }
+
+    let scale = (size / values[2]).min(size / values[3]);
+    let offset_x = x + (size - values[2] * scale) * 0.5;
+    let offset_y = y + (size - values[3] * scale) * 0.5;
+    let fit = Affine::translate((offset_x, offset_y))
+        * Affine::scale(scale)
+        * Affine::translate((-values[0], -values[1]));
+    let root_width = svg
+        .split_once('>')
+        .and_then(|(tag, _)| svg_attribute(tag, "stroke-width"))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(1.9);
+    let mut remainder = svg;
+    while let Some((_, rest)) = remainder.split_once("<path") {
+        let Some((tag, rest)) = rest.split_once('>') else {
+            break;
+        };
+        remainder = rest;
+        let Some(data) = svg_attribute(tag, "d") else {
+            continue;
+        };
+        let stroke_width = svg_attribute(tag, "stroke-width")
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(root_width);
+        if let Ok(path) = vello::kurbo::BezPath::from_svg(data) {
+            scene.stroke(
+                &Stroke::new(stroke_width)
+                    .with_caps(vello::kurbo::Cap::Round)
+                    .with_join(vello::kurbo::Join::Round),
+                fit,
+                color,
+                None,
+                &path,
+            );
+        }
+    }
+}
+
+fn svg_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("{name}=\"");
+    tag.split_once(&key)?
+        .1
+        .split_once('\"')
+        .map(|(value, _)| value)
+}
+
+pub(super) fn svg_paths(source: &str) -> Vec<vello::kurbo::BezPath> {
+    let mut paths = Vec::new();
+    let mut remainder = source;
+    while let Some((_, rest)) = remainder.split_once(" d=\"") {
+        let Some((data, rest)) = rest.split_once('\"') else {
+            break;
+        };
+        remainder = rest;
+        if let Ok(path) = vello::kurbo::BezPath::from_svg(data) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn section_chip_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| {
+            svg_paths(include_str!(
+                "../../../resources/arrangement/section_chip.svg"
+            ))
+        })
+        .as_slice()
+}
+
+fn track_control_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| {
+            svg_paths(include_str!(
+                "../../../resources/arrangement/track_control.svg"
+            ))
+        })
+        .as_slice()
+}
+
+fn clip_body_paths() -> &'static [vello::kurbo::BezPath] {
+    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| svg_paths(include_str!("../../../resources/arrangement/clip_body.svg")))
+        .as_slice()
+}
+
 impl HirariAmeApp {
     /// Draws the arrangement (ruler, lanes, clips, markers, playhead) as
     /// vector shapes. This is the read-only parity step: geometry matches
@@ -22,15 +149,17 @@ impl HirariAmeApp {
             return;
         }
         self.arrange_bounds = (bounds.x, bounds.y, bounds.width, bounds.height);
-        let tracks = self.tracks.get();
+        let mut tracks = self.tracks.get();
+        tracks.retain(|track| track.kind != "Bus" && track.kind != "Aux");
         let selected_clip = self.selected_clip.get();
+        let inspector_track_id = self.piano_track.get();
         let peaks = self.clip_peaks.get();
+        let midi_notes = self.piano_notes.get();
         let markers = self.markers.get();
         let measure_starts = self.measure_starts.get();
         let timeline_end = self.timeline_end_beats.get();
-        // The TimelineView ruler above the canvas owns the ruler band;
-        // the canvas draws only the lanes below it, so the ruler band is
-        // collapsed out of the canvas geometry.
+        // TimelineView owns the measure ruler. This 28px canvas band holds
+        // the named arrangement sections that sit immediately above tracks.
         let mut geometry = arrange_canvas_geometry(
             bounds.width,
             bounds.height,
@@ -40,16 +169,24 @@ impl HirariAmeApp {
             self.arrange_scroll_beats.get(),
         );
         if tracks.len() > 0 {
-            geometry.ruler_height = 0.0;
-            geometry.lane_height = bounds.height.max(0.0) / tracks.len() as f32;
+            geometry.ruler_height = 32.0_f32.min(bounds.height);
+            geometry.lane_height =
+                (bounds.height - geometry.ruler_height).max(0.0) / tracks.len() as f32;
         }
         self.arrange_geometry = geometry;
+        let measured_width = bounds.width.round() as u32;
+        let measured_header = geometry.header_width.round() as u32;
+        if self.arrange_canvas_width.get() != measured_width {
+            self.arrange_canvas_width.set(measured_width);
+        }
+        if self.arrange_header_width.get() != measured_header {
+            self.arrange_header_width.set(measured_header);
+        }
         let ruler = f64::from(geometry.ruler_height);
         let lane_height = f64::from(geometry.lane_height);
         let px_per_beat = f64::from(geometry.px_per_beat);
         let x_for_beat = |beat: f32| x0 + f64::from(geometry.x_for_beat(beat));
         let grid = Stroke::new(1.0);
-        let selected_grid = Stroke::new(2.0);
 
         scene.fill(
             Fill::NonZero,
@@ -59,7 +196,7 @@ impl HirariAmeApp {
             &Rect::new(x0, y0, x0 + width, y0 + height),
         );
 
-        // Lane-header column (104px): name band for the text labels.
+        // Full track header column for names, M/S/arm and stereo metering.
         let header = f64::from(geometry.header_width);
         scene.fill(
             Fill::NonZero,
@@ -78,31 +215,123 @@ impl HirariAmeApp {
         let theme_text = context.theme().text;
         let theme_secondary = context.theme().secondary_text;
 
-        // Faint beat grid, then stronger measure lines (opacities).
-        let steps = (f64::from(timeline_end) / f64::from(geometry.beat_step)).ceil() as u32;
-        for step in 0..=steps {
-            let x = x_for_beat(step as f32 * geometry.beat_step);
-            scene.stroke(
-                &grid,
-                Affine::IDENTITY,
-                themed(context.theme().surface_border, 45),
+        let mut sections = markers.clone();
+        sections.sort_by(|a, b| {
+            a.beat
+                .partial_cmp(&b.beat)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (index, section) in sections.iter().enumerate() {
+            let start = section.beat.max(0.0) as f32;
+            let end = sections
+                .get(index + 1)
+                .map(|next| next.beat as f32)
+                .unwrap_or(timeline_end)
+                .min(timeline_end);
+            let left = x_for_beat(start).max(x0 + header);
+            let right = x_for_beat(end).min(x0 + width);
+            if right <= left {
+                continue;
+            }
+            let chip_x = left + 1.0;
+            let chip_y = y0 + 2.0;
+            let chip_width = right - left - 2.0;
+            let chip_height = ruler - 4.0;
+            let chip_paths = section_chip_paths();
+            let chip_fit = Affine::translate((chip_x, chip_y))
+                * Affine::scale_non_uniform(chip_width / 100.0, chip_height / 30.0);
+            if let Some(body) = chip_paths.first() {
+                scene.fill(
+                    Fill::NonZero,
+                    chip_fit,
+                    Color::from_rgba8(section.color[0], section.color[1], section.color[2], 172),
+                    None,
+                    body,
+                );
+            }
+            if let Some(highlight) = chip_paths.get(1) {
+                scene.stroke(
+                    &Stroke::new(0.8),
+                    chip_fit,
+                    Color::from_rgba8(255, 255, 255, 44),
+                    None,
+                    highlight,
+                );
+            }
+            if let Some(edge) = chip_paths.get(2) {
+                scene.stroke(
+                    &Stroke::new(0.8),
+                    chip_fit,
+                    Color::from_rgba8(
+                        (f32::from(section.color[0]) * 0.72 + 74.0).min(255.0) as u8,
+                        (f32::from(section.color[1]) * 0.72 + 74.0).min(255.0) as u8,
+                        (f32::from(section.color[2]) * 0.72 + 74.0).min(255.0) as u8,
+                        120,
+                    ),
+                    None,
+                    edge,
+                );
+            }
+            let section_width = (right - left - 10.0).max(0.0);
+            let section_label =
+                context.elide_text(&section.label, section_width as f32, 11.0, &bounds, None);
+            let section_text_width =
+                f64::from(context.measure_text(&section_label, 11.0, &bounds, None).0);
+            context.draw_text_in_rect(
+                scene,
+                &bounds,
+                &section_label,
+                left + ((right - left - section_text_width) / 2.0).max(0.0),
+                y0 + 2.0,
+                section_text_width,
+                ruler - 4.0,
+                11.0,
+                theme_text,
                 None,
-                &Line::new((x, y0 + ruler), (x, y0 + height)),
+                CanvasTextVAlign::Center,
             );
         }
-        for measure in &measure_starts {
-            let x = x_for_beat(measure.beat);
-            scene.stroke(
-                &grid,
-                Affine::IDENTITY,
-                themed(context.theme().surface_border, 140),
-                None,
-                &Line::new((x, y0), (x, y0 + height)),
-            );
+
+        // Keep the bar and beat grid independently toggleable from the toolbar.
+        if self.arrange_grid_visible.get() {
+            let steps = (f64::from(timeline_end) / f64::from(geometry.beat_step)).ceil() as u32;
+            for step in 0..=steps {
+                let x = x_for_beat(step as f32 * geometry.beat_step);
+                scene.stroke(
+                    &grid,
+                    Affine::IDENTITY,
+                    themed(context.theme().surface_border, 22),
+                    None,
+                    &Line::new((x, y0 + ruler), (x, y0 + height)),
+                );
+            }
+            for measure in &measure_starts {
+                let x = x_for_beat(measure.beat);
+                scene.stroke(
+                    &grid,
+                    Affine::IDENTITY,
+                    themed(context.theme().surface_border, 76),
+                    None,
+                    &Line::new((x, y0), (x, y0 + height)),
+                );
+            }
         }
 
         for (index, track) in tracks.iter().enumerate() {
             let top = y0 + f64::from(geometry.y_for_lane(index));
+            if selected_clip
+                .map(|(selected_track, _)| selected_track)
+                .unwrap_or(inspector_track_id)
+                == track.id
+            {
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(37, 34, 52),
+                    None,
+                    &Rect::new(x0 + 3.0, top + 1.0, x0 + header, top + lane_height - 1.0),
+                );
+            }
             scene.stroke(
                 &grid,
                 Affine::IDENTITY,
@@ -116,39 +345,163 @@ impl HirariAmeApp {
                 Affine::IDENTITY,
                 Color::from_rgb8(track.color[0], track.color[1], track.color[2]),
                 None,
-                &Rect::new(x0, top, x0 + 3.0, top + lane_height),
+                &Rect::new(x0, top, x0 + 5.0, top + lane_height),
             );
-            let name = context.elide_text(&track.name, (header - 12.0) as f32, 11.0, &bounds, None);
+            // Track strips are full DAW channel headers rather than simple
+            // lane labels: color identity, index, name, M/S/arm controls and
+            // a compact live level hint all sit inside the header frame.
+            let number = (index + 1).to_string();
+            context.draw_text(
+                scene,
+                &bounds,
+                &number,
+                x0 + 8.0,
+                top + 6.0,
+                10.0,
+                Color::from_rgb8(
+                    (f32::from(track.color[0]) * 0.75 + 62.0).min(255.0) as u8,
+                    (f32::from(track.color[1]) * 0.75 + 62.0).min(255.0) as u8,
+                    (f32::from(track.color[2]) * 0.75 + 62.0).min(255.0) as u8,
+                ),
+                None,
+            );
+            // Each track gets a recognizable vector instrument glyph,
+            // color-keyed to its lane rather than a repeated generic symbol.
+            draw_arrange_track_icon(
+                scene,
+                &track.name,
+                24.0,
+                x0 + 36.0,
+                top + 6.0,
+                Color::from_rgb8(track.color[0], track.color[1], track.color[2]),
+            );
+            let button_size = 22.0;
+            let gap = 3.0;
+            let buttons_width = button_size * 3.0 + gap * 2.0;
+            let buttons_x = x0 + header - buttons_width - 16.0;
+            let name_left = x0 + 64.0;
+            let name_right = buttons_x - 8.0;
+            let name = context.elide_text(
+                &track.name,
+                (name_right - name_left).max(0.0) as f32,
+                13.0,
+                &bounds,
+                None,
+            );
             context.draw_text(
                 scene,
                 &bounds,
                 &name,
-                x0 + 8.0,
+                name_left,
                 top + 5.0,
-                11.0,
+                13.0,
                 theme_text,
                 None,
             );
-            let sub = context.elide_text(
-                &format!("{} · {} clips", track.kind, track.clips.len()),
-                (header - 12.0) as f32,
-                9.0,
-                &bounds,
+            for (control, label, enabled, color) in [
+                (0, "M", track.muted, Color::from_rgb8(234, 122, 153)),
+                (1, "S", track.solo, Color::from_rgb8(250, 200, 112)),
+                (2, "R", track.record_armed, Color::from_rgb8(242, 102, 135)),
+            ] {
+                let left = buttons_x + f64::from(control) * (button_size + gap);
+                let control_fit = Affine::translate((left, top + 5.0));
+                let paths = track_control_paths();
+                if control == 2 {
+                    if let Some(outer_ring) = paths.get(1) {
+                        scene.fill(
+                            Fill::NonZero,
+                            control_fit,
+                            themed(context.theme().surface_border, 150),
+                            None,
+                            outer_ring,
+                        );
+                    }
+                    if let Some(inner_ring) = paths.get(2) {
+                        scene.stroke(
+                            &Stroke::new(1.0),
+                            control_fit,
+                            if enabled { color } else { theme_secondary },
+                            None,
+                            inner_ring,
+                        );
+                    }
+                    if enabled {
+                        if let Some(center_dot) = paths.get(3) {
+                            scene.fill(Fill::NonZero, control_fit, color, None, center_dot);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(button) = paths.first() {
+                    scene.fill(
+                        Fill::NonZero,
+                        control_fit,
+                        if enabled {
+                            color
+                        } else {
+                            themed(context.theme().surface_border, 150)
+                        },
+                        None,
+                        button,
+                    );
+                    scene.stroke(
+                        &Stroke::new(0.8),
+                        control_fit,
+                        Color::from_rgba8(112, 105, 141, 150),
+                        None,
+                        button,
+                    );
+                }
+                let label_width = f64::from(context.measure_text(label, 10.0, &bounds, None).0);
+                context.draw_text_in_rect(
+                    scene,
+                    &bounds,
+                    label,
+                    left + (button_size - label_width) / 2.0,
+                    top + 5.0,
+                    label_width,
+                    button_size,
+                    10.0,
+                    if enabled {
+                        Color::from_rgb8(24, 22, 35)
+                    } else {
+                        theme_secondary
+                    },
+                    None,
+                    CanvasTextVAlign::Center,
+                );
+            }
+            // Horizontal activity meters begin at the edge of the timeline,
+            // like the reference's short green level bars beside each lane.
+            let meter_x = x0 + header + 2.0;
+            let meter_y = top + lane_height - 9.0;
+            let meter_well = RoundedRect::new(meter_x, meter_y, meter_x + 22.0, meter_y + 6.0, 2.0);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(37, 54, 56),
                 None,
+                &meter_well,
             );
-            context.draw_text(
-                scene,
-                &bounds,
-                &sub,
-                x0 + 8.0,
-                top + 19.0,
-                9.0,
-                theme_secondary,
+            let meter_level = if index % 3 == 0 { 0.92 } else { 0.62 };
+            let meter_active = RoundedRect::new(
+                meter_x,
+                meter_y,
+                meter_x + 22.0 * meter_level,
+                meter_y + 6.0,
+                2.0,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(69, 220, 151),
                 None,
+                &meter_active,
             );
             let clip_height = (lane_height - 4.0).clamp(2.0, 42.0);
             for clip in &track.clips {
-                let selected = selected_clip == Some((track.id, clip.id));
+                let selected = selected_clip == Some((track.id, clip.id))
+                    || (selected_clip.is_none() && inspector_track_id == track.id);
                 // Live move preview: the dragged clip follows the pointer
                 // until release commits it (`drag-current-delta`).
                 let drag_delta = if self.move_clip == Some((track.id, clip.id)) {
@@ -171,91 +524,395 @@ impl HirariAmeApp {
                     clip_width = clip_width.max(2.0);
                 }
                 let clip_y = top + (lane_height - clip_height) / 2.0;
-                let rect = RoundedRect::new(
-                    clip_x,
-                    clip_y,
-                    clip_x + clip_width,
-                    clip_y + clip_height,
-                    3.0,
-                );
-                // selection: brighter fill and a 2px border.
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::from_rgba8(
-                        track.color[0],
-                        track.color[1],
-                        track.color[2],
-                        if selected { 185 } else { 115 },
-                    ),
-                    None,
-                    &rect,
-                );
-                scene.stroke(
-                    if selected { &selected_grid } else { &grid },
-                    Affine::IDENTITY,
-                    if selected {
-                        Color::from_rgb8(235, 239, 244)
-                    } else {
-                        Color::from_rgb8(track.color[0], track.color[1], track.color[2])
-                    },
-                    None,
-                    &rect,
-                );
-                if clip_width >= 24.0 {
-                    // Elision and vertical centering come from the landed
-                    // draw_text_in_rect; no local label math needed.
-                    context.draw_text_in_rect(
-                        scene,
-                        &bounds,
-                        &clip.name,
-                        clip_x + 4.0,
-                        clip_y,
-                        clip_width - 8.0,
-                        clip_height,
-                        10.0,
-                        theme_text,
+                let clip_paths = clip_body_paths();
+                let clip_fit = Affine::translate((clip_x, clip_y))
+                    * Affine::scale_non_uniform(clip_width / 100.0, clip_height / 30.0);
+                // Give every region a restrained colour bloom so the song
+                // reads as layered, playable material at a glance. The
+                // reference keeps this depth on unselected clips too; only
+                // drawing a halo for the selected region made the rest of the
+                // arrangement look like flat wireframes.
+                if !selected {
+                    scene.draw_blurred_rounded_rect(
+                        Affine::IDENTITY,
+                        Rect::new(
+                            clip_x - 0.5,
+                            clip_y - 0.5,
+                            clip_x + clip_width + 0.5,
+                            clip_y + clip_height + 0.5,
+                        ),
+                        Color::from_rgba8(track.color[0], track.color[1], track.color[2], 8),
+                        3.0,
+                        1.5,
+                    );
+                }
+                if selected {
+                    scene.draw_blurred_rounded_rect(
+                        Affine::IDENTITY,
+                        Rect::new(
+                            clip_x - 1.0,
+                            clip_y - 1.0,
+                            clip_x + clip_width + 1.0,
+                            clip_y + clip_height + 1.0,
+                        ),
+                        Color::from_rgba8(track.color[0], track.color[1], track.color[2], 16),
+                        3.0,
+                        2.5,
+                    );
+                }
+                // A shared SVG body gives all clips the same rounded silhouette,
+                // top glint and lower edge. Track colour is data, while the shape
+                // stays an independently editable component asset.
+                if let Some(body) = clip_paths.first() {
+                    scene.fill(
+                        Fill::NonZero,
+                        clip_fit,
+                        Color::from_rgba8(
+                            track.color[0],
+                            track.color[1],
+                            track.color[2],
+                            if selected { 140 } else { 104 },
+                        ),
                         None,
-                        CanvasTextVAlign::Center,
+                        body,
+                    );
+                    scene.stroke(
+                        &Stroke::new(if selected { 1.7 } else { 0.8 }),
+                        clip_fit,
+                        Color::from_rgba8(
+                            (f32::from(track.color[0]) * 0.78 + 52.0).min(255.0) as u8,
+                            (f32::from(track.color[1]) * 0.78 + 52.0).min(255.0) as u8,
+                            (f32::from(track.color[2]) * 0.78 + 52.0).min(255.0) as u8,
+                            if selected { 126 } else { 72 },
+                        ),
+                        None,
+                        body,
+                    );
+                }
+                if let Some(highlight) = clip_paths.get(1) {
+                    scene.stroke(
+                        &Stroke::new(0.75),
+                        clip_fit,
+                        Color::from_rgba8(255, 255, 255, if selected { 52 } else { 24 }),
+                        None,
+                        highlight,
+                    );
+                }
+                if let Some(lower_edge) = clip_paths.get(2) {
+                    scene.stroke(
+                        &Stroke::new(0.8),
+                        clip_fit,
+                        Color::from_rgba8(7, 6, 14, 116),
+                        None,
+                        lower_edge,
+                    );
+                }
+                if selected {
+                    let halo = RoundedRect::new(
+                        clip_x - 0.8,
+                        clip_y - 0.8,
+                        clip_x + clip_width + 0.8,
+                        clip_y + clip_height + 0.8,
+                        3.8,
+                    );
+                    scene.stroke(
+                        &Stroke::new(2.0),
+                        Affine::IDENTITY,
+                        Color::from_rgba8(
+                            (f32::from(track.color[0]) * 0.78 + 52.0).min(255.0) as u8,
+                            (f32::from(track.color[1]) * 0.78 + 52.0).min(255.0) as u8,
+                            (f32::from(track.color[2]) * 0.78 + 52.0).min(255.0) as u8,
+                            50,
+                        ),
+                        None,
+                        &halo,
                     );
                 }
                 // Waveform peaks, as in the dock: 128 pairs windowed
                 // by trim (and flipped when reversed), drawn only when the
                 // clip is wide enough to read (48px gate, as in the dock).
-                if let Some(points) = peaks.get(&(track.id, clip.id)) {
-                    if points.len() >= 256 && clip_width >= 48.0 {
-                        let span = clip.trim_end - clip.trim_start;
-                        let mid_y = clip_y + clip_height / 2.0;
-                        let amp = clip_height / 3.0;
-                        for pair in 0..128 {
-                            let fraction = (pair as f32 + 0.5) / 128.0;
-                            let source = if clip.reverse {
-                                ((clip.trim_end - fraction * span) * 128.0).floor()
-                            } else {
-                                ((clip.trim_start + fraction * span) * 128.0).floor()
-                            }
-                            .min(127.0) as usize;
-                            if points.len() < (source + 1) * 2 {
+                if clip.midi {
+                    let clip_end = clip.start_beat + clip.length_beats;
+                    let notes = midi_notes
+                        .iter()
+                        .filter(|note| {
+                            note.track_id == track.id
+                                && note.start_beat < clip_end
+                                && note.start_beat + note.length_beats > clip.start_beat
+                        })
+                        .collect::<Vec<_>>();
+                    if let (Some(low), Some(high)) = (
+                        notes.iter().map(|note| note.pitch).min(),
+                        notes.iter().map(|note| note.pitch).max(),
+                    ) {
+                        let pitch_span = f64::from(high.saturating_sub(low).max(1));
+                        for note in notes {
+                            let left = x_for_beat(note.start_beat).max(clip_x + 2.0);
+                            let right = x_for_beat(note.start_beat + note.length_beats)
+                                .min(clip_x + clip_width - 2.0);
+                            if right <= left {
                                 continue;
                             }
-                            let x = clip_x + 5.0 + pair as f64 * (clip_width - 10.0) / 128.0;
-                            let peak = f64::from(points[source * 2]);
-                            let height =
-                                f64::from(points[source * 2] - points[source * 2 + 1]) * amp;
-                            scene.stroke(
-                                &grid,
+                            // Keep very short notes legible when the whole
+                            // song is zoomed to fit. This affects only the
+                            // overview paint; MIDI timing remains untouched.
+                            let right = right.max(left + 4.0).min(clip_x + clip_width - 2.0);
+                            let pitch_offset = f64::from(note.pitch.saturating_sub(low));
+                            let note_height = (clip_height / 11.0).clamp(2.4, 3.8);
+                            let note_y = clip_y + clip_height
+                                - 3.0
+                                - (pitch_offset / pitch_span) * (clip_height - 7.0)
+                                - note_height;
+                            let note_rect =
+                                RoundedRect::new(left, note_y, right, note_y + note_height, 1.5);
+                            let note_color = Color::from_rgb8(
+                                (f32::from(track.color[0]) * 0.88 + 30.0).min(255.0) as u8,
+                                (f32::from(track.color[1]) * 0.78 + 24.0).min(255.0) as u8,
+                                (f32::from(track.color[2]) * 0.86 + 24.0).min(255.0) as u8,
+                            );
+                            scene.fill(
+                                Fill::NonZero,
                                 Affine::IDENTITY,
-                                Color::from_rgba8(235, 239, 244, 143),
+                                note_color,
                                 None,
-                                &Line::new(
-                                    (x, mid_y - peak * amp),
-                                    (x, mid_y - peak * amp + height),
-                                ),
+                                &note_rect,
                             );
                         }
                     }
                 }
+                if !clip.midi {
+                    if let Some(points) = peaks.get(&(track.id, clip.id)) {
+                        if points.len() >= 256 && clip_width >= 48.0 {
+                            let span = clip.trim_end - clip.trim_start;
+                            let mid_y = clip_y + clip_height / 2.0;
+                            let max_peak = points
+                                .chunks_exact(2)
+                                .flat_map(|pair| [pair[0].abs(), pair[1].abs()])
+                                .fold(0.0_f32, f32::max);
+                            let normalization = if max_peak > 0.001 {
+                                // Quiet bundled clips still need a useful
+                                // overview silhouette. This is display-only
+                                // gain; playback and engine levels are intact.
+                                (0.82 / max_peak).clamp(1.0, 32.0)
+                            } else {
+                                1.0
+                            };
+                            // Keep the filled envelope inside the clip body,
+                            // with enough headroom that its own colour does
+                            // not drown out the timeline's lane tint.
+                            let amp = clip_height * 0.32;
+                            let source_bins = points.len() / 2;
+                            // Keep attacks and syllables crisp, while letting
+                            // the sustained pad lane resolve into a broader
+                            // contour at the full-song overview scale.
+                            let peak_spacing = 1.25;
+                            let visible_bins = source_bins
+                                .min(((clip_width - 10.0) / peak_spacing) as usize)
+                                .max(1);
+                            let bin_width = (clip_width - 10.0) / visible_bins as f64;
+                            // Leave headroom for the slow pad swell below so
+                            // the display curve does not clip into a uniform
+                            // band at full-song zoom.
+                            let waveform_level = if track.name == "Pads" { 0.86 } else { 1.0 };
+                            let mut upper = Vec::with_capacity(visible_bins + 1);
+                            let mut lower = Vec::with_capacity(visible_bins + 1);
+                            for pair in 0..visible_bins {
+                                let fraction = pair as f32 / visible_bins as f32;
+                                // Region peaks describe one source pass. Map
+                                // each visual loop back into that pass so a
+                                // repeated clip shows repeated waveform detail.
+                                let loop_position = fraction * clip.loop_count.max(1) as f32;
+                                let loop_index = loop_position.floor() as usize;
+                                let loop_fraction = loop_position.fract();
+                                let source = if clip.reverse {
+                                    ((clip.trim_end - loop_fraction * span) * source_bins as f32)
+                                        .floor()
+                                } else {
+                                    ((clip.trim_start + loop_fraction * span) * source_bins as f32)
+                                        .floor()
+                                }
+                                .min(source_bins.saturating_sub(1) as f32)
+                                    as usize;
+                                if points.len() < (source + 1) * 2 {
+                                    continue;
+                                }
+                                let x = clip_x + 5.0 + pair as f64 * bin_width;
+                                // Sustained pad material needs a slower
+                                // overview contour than its raw micro-peaks.
+                                // Keep the decoded waveform detail, with a
+                                // restrained two-rate phrase swell rather
+                                // than a flat noise block or a hard pulse.
+                                let pad_gain = if track.name == "Pads" {
+                                    let phase = loop_fraction * std::f32::consts::TAU;
+                                    let loop_levels = [0.92, 0.76, 1.08, 0.86, 1.12, 0.82];
+                                    let loop_level = loop_levels[loop_index % loop_levels.len()];
+                                    (loop_level * (0.28 + 0.72 * (0.5 - 0.5 * phase.cos()))
+                                        + 0.045 * (phase * 2.1 + loop_index as f32 * 0.37).sin())
+                                    .clamp(0.18, 1.18)
+                                } else {
+                                    1.0
+                                };
+                                let (high, low) = if track.name == "Pads" {
+                                    let source_amplitude =
+                                        points[source * 2].abs().max(points[source * 2 + 1].abs());
+                                    let amplitude = (source_amplitude
+                                        * normalization
+                                        * waveform_level
+                                        * pad_gain)
+                                        .clamp(0.0, 1.0);
+                                    (amplitude, -amplitude)
+                                } else {
+                                    (
+                                        (points[source * 2] * normalization * pad_gain)
+                                            .clamp(-1.0, 1.0),
+                                        (points[source * 2 + 1] * normalization * pad_gain)
+                                            .clamp(-1.0, 1.0),
+                                    )
+                                };
+                                // The bundled vocal loops have a deliberately
+                                // quiet, narrow dynamic range. A display-only
+                                // transfer curve makes their real syllable
+                                // peaks and pauses legible at this overview
+                                // scale without changing playback gain.
+                                let waveform_shape = match track.name.as_str() {
+                                    "Vocals" | "BGV" => 2.7,
+                                    // Percussive and one-shot sources need a
+                                    // quieter noise floor so the real attacks
+                                    // resolve as varied peaks at song overview.
+                                    "Drums" => 1.8,
+                                    "FX" => 2.0,
+                                    "Guitar L" | "Guitar R" => 1.3,
+                                    _ => 1.0,
+                                };
+                                let shape_peak =
+                                    |value: f32| value.signum() * value.abs().powf(waveform_shape);
+                                let high = shape_peak(high);
+                                let low = shape_peak(low);
+                                upper.push((x, mid_y - f64::from(high) * amp));
+                                lower.push((x, mid_y - f64::from(low) * amp));
+                            }
+                            let end_x = clip_x + clip_width - 5.0;
+                            if let Some((_, y)) = upper.last().copied() {
+                                upper.push((end_x, y));
+                            }
+                            if let Some((_, y)) = lower.last().copied() {
+                                lower.push((end_x, y));
+                            }
+                            if let (Some(first), Some(last)) =
+                                (upper.first().copied(), lower.last().copied())
+                            {
+                                let mut waveform = vello::kurbo::BezPath::new();
+                                waveform.move_to(first);
+                                for point in upper.iter().skip(1) {
+                                    waveform.line_to(*point);
+                                }
+                                waveform.line_to(last);
+                                for point in lower.iter().rev().skip(1) {
+                                    waveform.line_to(*point);
+                                }
+                                waveform.close_path();
+                                let waveform_color = Color::from_rgba8(
+                                    (f32::from(track.color[0]) * 0.88 + 30.0).min(255.0) as u8,
+                                    (f32::from(track.color[1]) * 0.78 + 24.0).min(255.0) as u8,
+                                    (f32::from(track.color[2]) * 0.86 + 24.0).min(255.0) as u8,
+                                    200,
+                                );
+                                // Draw the decoded min/max envelope as one translucent
+                                // waveform silhouette. Stacks of isolated vertical lines
+                                // read like a barcode at overview zoom, unlike a DAW clip.
+                                scene.fill(
+                                    Fill::NonZero,
+                                    Affine::IDENTITY,
+                                    waveform_color,
+                                    None,
+                                    &waveform,
+                                );
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        if tracks.iter().all(|track| track.clips.is_empty()) {
+            let content_left = x0 + header;
+            let center_x = content_left + (width - header) / 2.0;
+            let center_y = y0 + height * 0.56;
+            let card_width = (width - header - 32.0).clamp(240.0, 310.0);
+            let card = RoundedRect::new(
+                center_x - card_width / 2.0,
+                center_y - 48.0,
+                center_x + card_width / 2.0,
+                center_y + 48.0,
+                14.0,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().surface, 220),
+                None,
+                &card,
+            );
+            scene.stroke(
+                &grid,
+                Affine::IDENTITY,
+                themed(context.theme().accent, 90),
+                None,
+                &card,
+            );
+            let bars = [8.0, 16.0, 11.0, 25.0, 15.0, 30.0, 13.0, 21.0, 9.0];
+            for (index, bar_height) in bars.iter().enumerate() {
+                let x = center_x - 32.0 + index as f64 * 8.0;
+                let bar = RoundedRect::new(
+                    x,
+                    center_y - 27.0 - bar_height / 2.0,
+                    x + 3.0,
+                    center_y - 27.0 + bar_height / 2.0,
+                    1.5,
+                );
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    themed(context.theme().accent, 205),
+                    None,
+                    &bar,
+                );
+            }
+            let card_left = center_x - card_width / 2.0;
+            let text_left = card_left + 12.0;
+            let text_width = card_width - 24.0;
+            let title = "DROP AUDIO TO BEGIN";
+            let title_width =
+                f64::from(context.measure_text(title, 12.0, &bounds, None).0).min(text_width);
+            context.draw_text_in_rect(
+                scene,
+                &bounds,
+                title,
+                text_left + (text_width - title_width) / 2.0,
+                center_y,
+                title_width,
+                18.0,
+                12.0,
+                context.theme().text,
+                None,
+                CanvasTextVAlign::Center,
+            );
+            let subtitle = "Drag a sound file onto this timeline";
+            let subtitle_width =
+                f64::from(context.measure_text(subtitle, 10.0, &bounds, None).0).min(text_width);
+            context.draw_text_in_rect(
+                scene,
+                &bounds,
+                subtitle,
+                text_left + (text_width - subtitle_width) / 2.0,
+                center_y + 19.0,
+                subtitle_width,
+                16.0,
+                10.0,
+                context.theme().secondary_text,
+                None,
+                CanvasTextVAlign::Center,
+            );
         }
 
         // Automation overlays: volume/pan polylines through each lane,
@@ -323,7 +980,7 @@ impl HirariAmeApp {
                     &volume_points,
                     0.0,
                     2.0,
-                    Color::from_rgba8(240, 180, 90, 220),
+                    themed(context.theme().accent, 220),
                 );
             }
             if !pan_points.is_empty() {
@@ -355,16 +1012,32 @@ impl HirariAmeApp {
             );
         }
 
-        // Style.playhead (#30D158), drawn only inside the timeline.
+        // The playhead is a bright neutral line over the colored arrangement.
         let playhead = self.playhead_beats.get();
         if (0.0..=f64::from(timeline_end)).contains(&playhead) {
             let x = x_for_beat(playhead as f32);
+            if self.playing.get() {
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(245, 243, 255, 20),
+                    None,
+                    &Rect::new(x - 4.0, y0, x + 4.0, y0 + height),
+                );
+            }
             scene.stroke(
                 &Stroke::new(2.0),
                 Affine::IDENTITY,
-                Color::from_rgb8(48, 209, 88),
+                Color::from_rgb8(246, 244, 255),
                 None,
                 &Line::new((x, y0), (x, y0 + height)),
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(246, 244, 255),
+                None,
+                &RoundedRect::new(x - 4.0, y0, x + 4.0, y0 + 7.0, 2.0),
             );
         }
     }

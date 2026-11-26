@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 60">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#FFB279"/><stop offset=".45" stop-color="#EB708E"/><stop offset="1" stop-color="#6D3D81"/></linearGradient>
+    <linearGradient id="ridge" x2="0" y2="1"><stop stop-color="#FFD3B1"/><stop offset="1" stop-color="#C77AB3"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#FFF5D8" stop-opacity=".95"/><stop offset=".3" stop-color="#FFD1A8" stop-opacity=".56"/><stop offset="1" stop-color="#FFC58C" stop-opacity="0"/></radialGradient>
+    <filter id="blur"><feGaussianBlur stdDeviation="3"/></filter>
+  </defs>
+  <rect width="88" height="60" rx="10" fill="url(#sky)"/>
+  <circle cx="61" cy="17" r="20" fill="url(#glow)"/>
+  <circle cx="61" cy="17" r="4" fill="#FFF4DA"/>
+  <path d="M0 39Q17 30 31 39T58 36T88 40V60H0Z" fill="#604079" fill-opacity=".72"/>
+  <path d="M0 45Q15 37 30 46T58 43T88 46V60H0Z" fill="url(#ridge)"/>
+  <path d="M0 51Q17 43 31 51T61 48T88 51V60H0Z" fill="#FFD5B5" fill-opacity=".7"/>
+  <path d="M0 55Q18 49 37 54T69 52T88 55V60H0Z" fill="#FFE8D4" fill-opacity=".52"/>
+  <path d="M11 30Q26 18 43 27T73 25" fill="none" stroke="#FFE4CC" stroke-opacity=".82" stroke-width="1.2"/>
+  <path d="M7 39Q25 32 39 39T72 37" fill="none" stroke="#FFEDDA" stroke-opacity=".45" stroke-width=".7"/>
+  <g fill="#FFF8ED" fill-opacity=".8"><circle cx="18" cy="12" r=".7"/><circle cx="40" cy="8" r=".65"/><circle cx="78" cy="11" r=".7"/></g>
+  <rect x=".7" y=".7" width="86.6" height="58.6" rx="9.3" fill="none" stroke="#FFF" stroke-opacity=".3"/>
+</svg>

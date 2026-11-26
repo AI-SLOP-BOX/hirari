@@ -27,6 +27,7 @@ use crate::native_builtin_dsp::{
 /// and the dirty mask is sized to match.
 const MAX_PARAMS: usize = 128;
 const MASK_WORDS: usize = MAX_PARAMS / 64;
+pub(crate) const MAX_NATIVE_PLUGIN_STATE_BYTES: usize = 1024;
 
 pub struct NativePluginHost {
     kind: i32,
@@ -227,7 +228,7 @@ pub unsafe extern "C" fn hirari_native_plugin_host_state_save(
     capacity: usize,
 ) -> usize {
     let Some(host) = (unsafe { host(state) }) else { return 0 };
-    let mut scratch = [0u8; 32];
+    let mut scratch = [0u8; MAX_NATIVE_PLUGIN_STATE_BYTES];
     let written = unsafe {
         hirari_native_processor_state_save(
             host.kind,
@@ -239,12 +240,11 @@ pub unsafe extern "C" fn hirari_native_plugin_host_state_save(
             scratch.len(),
         )
     };
-    if written > scratch.len() || (written > 0 && output.is_null()) {
+    if written > scratch.len() || written > capacity || (written > 0 && output.is_null()) {
         return 0;
     }
     if written > 0 {
-        let copy = written.min(capacity);
-        unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), output, copy) };
+        unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), output, written) };
     }
     written
 }

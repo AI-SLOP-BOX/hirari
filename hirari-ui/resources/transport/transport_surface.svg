@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 672 56" fill="none">
+  <defs>
+    <linearGradient id="surface" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#211D31" stop-opacity=".96"/>
+      <stop offset=".48" stop-color="#171522" stop-opacity=".98"/>
+      <stop offset="1" stop-color="#12111D"/>
+    </linearGradient>
+    <linearGradient id="controlGlass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#29243C" stop-opacity=".92"/>
+      <stop offset="1" stop-color="#1B1929" stop-opacity=".84"/>
+    </linearGradient>
+  </defs>
+  <rect x=".75" y=".75" width="670.5" height="54.5" rx="14" fill="url(#surface)" stroke="#514968" stroke-opacity=".9" stroke-width="1.5"/>
+  <path d="M15 1.5H657" stroke="#D9C9FF" stroke-opacity=".085"/>
+  <rect x="7" y="5" width="234" height="46" rx="12" fill="url(#controlGlass)" stroke="#514968" stroke-opacity=".72"/>
+  <rect x="254" y="5" width="411" height="46" rx="12" fill="url(#controlGlass)" stroke="#514968" stroke-opacity=".72"/>
+  <path d="M392 9V47M456 9V47M534 9V47M570 9V47M616 10V46" stroke="#645B79" stroke-opacity=".52"/>
+</svg>

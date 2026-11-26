@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 60">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#F078C4"/><stop offset=".48" stop-color="#6549B7"/><stop offset="1" stop-color="#211D54"/></linearGradient>
+    <linearGradient id="ridge" x2="0" y2="1"><stop stop-color="#F4A8E8"/><stop offset="1" stop-color="#9C6DDF"/></linearGradient>
+    <linearGradient id="snow" x2="0" y2="1"><stop stop-color="#FFE8FF"/><stop offset="1" stop-color="#F39BDD"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#FFF2FD" stop-opacity=".95"/><stop offset=".28" stop-color="#FFB4EE" stop-opacity=".5"/><stop offset="1" stop-color="#E88BEA" stop-opacity="0"/></radialGradient>
+    <filter id="blur"><feGaussianBlur stdDeviation="3"/></filter>
+  </defs>
+  <rect width="88" height="60" rx="10" fill="url(#sky)"/>
+  <circle cx="60" cy="17" r="19" fill="url(#glow)"/>
+  <circle cx="60" cy="17" r="4" fill="#FFF0F6"/>
+  <path d="M0 43 18 23 29 34 48 12 68 35 80 25 88 31V60H0Z" fill="#403B79" fill-opacity=".72"/>
+  <path d="m37 27 11-15 12 15-7-3-5 4-5-5Z" fill="url(#snow)"/>
+  <path d="M0 46 17 31 29 40 45 25 60 40 75 28 88 39V60H0Z" fill="url(#ridge)"/>
+  <path d="M0 50Q15 39 28 46T54 43T88 45V60H0Z" fill="#F7C8EB" fill-opacity=".72"/>
+  <path d="M0 54Q16 48 30 52T60 50T88 53V60H0Z" fill="#F9E1F5" fill-opacity=".52"/>
+  <g fill="#FFF6F4" fill-opacity=".85"><circle cx="14" cy="11" r=".8"/><circle cx="32" cy="8" r=".65"/><circle cx="77" cy="10" r=".7"/></g>
+  <rect x=".7" y=".7" width="86.6" height="58.6" rx="9.3" fill="none" stroke="#FFF" stroke-opacity=".3"/>
+</svg>

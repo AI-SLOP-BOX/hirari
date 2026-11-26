@@ -1,10 +1,10 @@
-//! CoreMIDI polling and CC-learn bindings for the AmeUI MIDI LEARN card.
+//! MIDI polling and CC-learn bindings for the AmeUI MIDI LEARN card.
 //!
-//! The engine owns the actual device connection (macOS CoreMIDI via the
-//! bridge's `start_midi_input` / `poll_midi_input_json`); this module owns
-//! the packet decoding, the running-status table, the 30-second retrospective
-//! buffer and the learn flow. It is the AmeUI counterpart of the old
-//! Slint `ui/midi_input.rs` and renders identically on every macOS host.
+//! The engine owns the platform-specific device connection behind the
+//! bridge's `start_midi_input` / `poll_midi_input_json`; this module owns the
+//! packet decoding, running-status table, 30-second retrospective buffer and
+//! learn flow. It is the AmeUI counterpart of the old Slint
+//! `ui/midi_input.rs` and uses the shared UI on every supported platform.
 
 use hirari_core_bridge::{project_contracts::MidiNoteContract, HirariCore};
 use serde::Deserialize;

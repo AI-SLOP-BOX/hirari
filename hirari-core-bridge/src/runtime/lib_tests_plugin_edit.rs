@@ -370,9 +370,12 @@ fn unknown_builtin_types_are_refused_before_anything_is_recorded() {
     let fixture = PluginEditEngine::new();
     let track = fixture.audio_track;
 
-    // The catalog ends at type 10; an unknown type must never insert an inert
+    // The catalog ends at type 11; an unknown type must never insert an inert
     // processor.
-    assert!(!fixture.engine().add_plugin(track, 11));
+    assert!(!fixture.engine().add_plugin(
+        track,
+        crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE + 1
+    ));
     assert!(!fixture.engine().add_plugin(track, u32::MAX));
     assert_eq!(fixture.kinds(track), Vec::<u32>::new());
     assert_eq!(fixture.engine().get_undo_count(), 0);

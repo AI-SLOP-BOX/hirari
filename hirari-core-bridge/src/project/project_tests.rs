@@ -17,7 +17,7 @@ mod tests {
 
     #[test]
     fn builtin_plugin_insert_accepts_every_type_the_engine_instantiates() {
-        // `Track::addPlugin` builds a processor for 0..=10 and treats 0 as its
+        // `Track::addPlugin` builds a processor for 0..=11 and treats 0 as its
         // default "Hirari/Limiter", and the UI catalogue names those same
         // codes. The document path used to reject 0 outright, making the one
         // insertion the engine calls operational impossible to request, while
@@ -27,7 +27,7 @@ mod tests {
             ProjectDocument::from_layout_json("Plugins", 120.0, 48_000.0, "[]").expect("layout");
         let track = project.add_track("Lead", "Audio").expect("track is added");
 
-        for plugin_type in 0..=10u32 {
+        for plugin_type in 0..=crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE {
             let slot = project
                 .insert_builtin_plugin(track, plugin_type)
                 .unwrap_or_else(|error| panic!("type {plugin_type} must be insertable: {error}"));
@@ -35,20 +35,23 @@ mod tests {
         }
         assert_eq!(
             project.tracks[0].plugin_types.len(),
-            11,
+            crate::internal_plugin_catalog::INTERNAL_PLUGIN_TYPE_COUNT as usize,
             "every accepted type is recorded on the track"
         );
 
         // A code the engine cannot build must be rejected at the document
         // boundary rather than persisted as a phantom insert.
-        let rejected = project.insert_builtin_plugin(track, 11);
+        let rejected = project.insert_builtin_plugin(
+            track,
+            crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE + 1,
+        );
         assert!(
             rejected.is_err(),
-            "a type outside 0..=10 must not be accepted, got {rejected:?}"
+            "a type outside the catalog must not be accepted, got {rejected:?}"
         );
         assert_eq!(
             project.tracks[0].plugin_types.len(),
-            11,
+            crate::internal_plugin_catalog::INTERNAL_PLUGIN_TYPE_COUNT as usize,
             "a rejected insert must not mutate the track"
         );
     }

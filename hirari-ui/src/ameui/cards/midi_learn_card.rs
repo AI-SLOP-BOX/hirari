@@ -52,6 +52,7 @@ impl HirariAmeApp {
                 }
             });
         let midi_learn_card = View::Card(vec![
+            icon("midi"),
             View::Text("MIDI LEARN".to_owned()),
             View::HStack(midi_arm_buttons),
             View::HStack(vec![insert_button.into()]),

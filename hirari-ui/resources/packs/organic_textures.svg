@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 60">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#FFA3A0"/><stop offset=".48" stop-color="#E878A0"/><stop offset="1" stop-color="#604075"/></linearGradient>
+    <linearGradient id="ridge" x2="0" y2="1"><stop stop-color="#FFD0B0"/><stop offset="1" stop-color="#B37BD3"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#FFF1D8" stop-opacity=".9"/><stop offset=".32" stop-color="#FFC48C" stop-opacity=".5"/><stop offset="1" stop-color="#F2A17F" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="88" height="60" rx="10" fill="url(#sky)"/>
+  <circle cx="60" cy="17" r="20" fill="url(#glow)"/>
+  <circle cx="60" cy="17" r="4" fill="#FFF0D7"/>
+  <path d="M0 39Q14 28 27 39T53 36T88 38V60H0Z" fill="#5E3B70" fill-opacity=".72"/>
+  <path d="M0 45Q17 36 31 46T60 41T88 44V60H0Z" fill="url(#ridge)"/>
+  <path d="M0 51Q14 44 29 51T58 48T88 50V60H0Z" fill="#FFE0C2" fill-opacity=".72"/>
+  <path d="M0 55Q17 50 33 55T63 53T88 55V60H0Z" fill="#FFF1E6" fill-opacity=".5"/>
+  <path d="M4 55Q19 49 34 54T62 52T84 54" fill="none" stroke="#FFF0E7" stroke-opacity=".75" stroke-width="1.2"/>
+  <path d="M10 34Q23 27 36 33T64 31T79 34" fill="none" stroke="#FFD7C5" stroke-opacity=".56" stroke-width=".8"/>
+  <g fill="#FFF7E9" fill-opacity=".82"><circle cx="14" cy="11" r=".7"/><circle cx="33" cy="8" r=".65"/><circle cx="76" cy="10" r=".7"/></g>
+  <rect x=".7" y=".7" width="86.6" height="58.6" rx="9.3" fill="none" stroke="#FFF" stroke-opacity=".3"/>
+</svg>

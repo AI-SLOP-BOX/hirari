@@ -1,6 +1,76 @@
 //! View composition for the AmeUI shell.
 use super::*;
 
+fn frosted_glass(radius: f32) -> ame_ui::view::MaterialSpec {
+    ame_ui::view::MaterialSpec {
+        kind: ame_ui::view::MaterialKind::Iridescent,
+        tint: Some([0.34, 0.30, 0.48, 0.12]),
+        specular_border: 24.0,
+        iridescence: 0.20,
+        intensity: 0.82,
+        radius,
+        light_angle: 305.0,
+        roughness: 0.64,
+        border_width: 0.8,
+        ..Default::default()
+    }
+}
+
+fn frosted_frame(
+    children: Vec<View>,
+    background: &str,
+    border: &str,
+    radius: f32,
+    padding: u32,
+    spacing: u32,
+    blur: u32,
+) -> View {
+    let panel = View::CardStyled {
+        children,
+        padding: Some(padding),
+        spacing: Some(spacing),
+        hover_color: Some("#211F31".to_owned()),
+        hover_border_color: Some("#5A516F".to_owned()),
+        hover_duration_ms: Some(220),
+        hover_easing: Some(ame_ui::view::Easing::EaseOutCubic),
+        hover_elevation: Some(4.0),
+        hover_strength: Some(0.10),
+        hover_scale: None,
+        background_color: Some(background.to_owned()),
+        border_color: Some(border.to_owned()),
+        radius: Some(radius),
+        border: Some(true),
+        corner_smoothing: Some(0.35),
+        shadows: Some(ame_ui::view::ShadowEffects {
+            inner: None,
+            soft: Some(ame_ui::view::SoftShadowSpec::new(
+                [0.0, 2.0],
+                4.0,
+                12,
+                10.0,
+                7,
+            )),
+        }),
+    };
+    View::backdrop_blur(blur, panel).material(frosted_glass(radius))
+}
+
+fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: State<bool>) -> View {
+    let button = ButtonView::new(label)
+        .content(View::HStack(vec![
+            icon(glyph).frame(Some(16), Some(16)),
+            View::Text(label.to_owned()).font_size(11),
+        ]))
+        .tooltip(label)
+        .action_id(action)
+        .on_press(move |_| state.set(!state.get()));
+    if active {
+        button.primary().into()
+    } else {
+        button.secondary().into()
+    }
+}
+
 impl HirariAmeApp {
     fn describe(&mut self) -> View {
         let project_bar = self.project_bar_view();
@@ -14,6 +84,7 @@ impl HirariAmeApp {
             ] {
                 let template_core = self.core.clone();
                 let template_selected = self.selected_clip.clone();
+                let template_track = self.piano_track.clone();
                 let template_status = self.status.clone();
                 let template_show = self.show_genesis.clone();
                 let template_name = template.to_string();
@@ -25,6 +96,17 @@ impl HirariAmeApp {
                         match create_template_project(core, &template_name) {
                             Ok(()) => {
                                 template_selected.set(None);
+                                if template_name == "ELECTRONIC" {
+                                    if let Some(track) = parse_arrange_tracks(
+                                        &core.get_project_layout_json(),
+                                        |samples| core.samples_to_beats(samples),
+                                    )
+                                    .into_iter()
+                                    .find(|track| track.name == "Vocals")
+                                    {
+                                        template_track.set(track.id);
+                                    }
+                                }
                                 template_show.set(false);
                                 template_status.set(format!("STARTED {template_name}"));
                             }
@@ -71,7 +153,13 @@ impl HirariAmeApp {
                 recent_buttons.push(button.into());
             }
             let genesis = View::Card(vec![
-                View::Text("HIRARI".to_owned()),
+                View::HStack(vec![
+                    brand_mark(),
+                    View::VStack(vec![
+                        View::Text("HIRARI".to_owned()),
+                        View::Caption("AUDIO · MIDI · VIDEO · PRODUCTION".to_owned()),
+                    ]),
+                ]),
                 View::Caption("Pick a starting point or open a recent project".to_owned()),
                 View::HStack(template_buttons),
                 View::Caption("RECENT PROJECTS".to_owned()),
@@ -95,94 +183,518 @@ impl HirariAmeApp {
         let flex_card = self.flex_card_view();
         let stacks_card = self.stacks_card_view();
         let comping_card = self.comping_card_view();
-        let transport = self.transport_view();
-        let meter = self.meter_view();
+        let (transport, transport_accessories) = self.transport_view();
         let master_card = self.master_card_view();
         let audio_card = self.audio_settings_view();
         let arrange_toolbar = self.arrange_toolbar_view();
-        let inspector = self.clip_inspector_view();
+        let mut inspector = self.clip_inspector_view();
         let plugin_strip = self.plugin_strip_view();
-        let track_list = self.mixer_strips_view();
         let piano_selector = self.piano_selector_view();
         let arrange_timeline = self.timeline_view();
         let markers_card = self.markers_card_view();
         let spotlight_card = self.spotlight_card_view();
 
-        let mut views = vec![project_bar];
-        if self.show_diagnostics.get() {
-            views.push(diagnostics_card);
+        // Each major DAW area gets its own page so secondary tools do not
+        // stretch the arrangement into one endless dashboard.
+        let active_screen = self.workspace_screen.get();
+        let viewport_height = self.viewport_height.get().max(480);
+        let arrange_page_height = viewport_height.saturating_sub(132).max(535);
+        let mixer_dock_height = viewport_height
+            .saturating_mul(248)
+            .checked_div(1000)
+            .unwrap_or(208)
+            .clamp(215, 323);
+        let upper_height = arrange_page_height
+            .saturating_sub(mixer_dock_height.saturating_add(9))
+            .max(323);
+        let mixer_card_height = mixer_dock_height.saturating_sub(20).max(160);
+        let mut tabs = Vec::new();
+        for (screen, label, glyph) in [
+            ("ARRANGE", "Arrange", "arrangement"),
+            ("MIXER", "Mix", "mixer"),
+            ("MIDI", "Edit", "piano"),
+            ("AUDIO", "Sound", "waveform"),
+            ("PLUGINS", "Browse", "library"),
+        ] {
+            let is_active = active_screen == screen;
+            let content = if !label.is_empty() {
+                View::HStack(vec![
+                    icon(glyph).frame(Some(20), Some(20)),
+                    View::Text(label.to_owned()).font_size(14),
+                ])
+            } else {
+                icon(glyph)
+            };
+            let button = ButtonView::new(if label.is_empty() { screen } else { label })
+                .content(content)
+                .small()
+                .tooltip(if label.is_empty() { screen } else { label })
+                .action_id(format!("workspace.{}", screen.to_ascii_lowercase()));
+            let button = if is_active {
+                button.primary()
+            } else {
+                let page = self.workspace_screen.clone();
+                let screen = screen.to_owned();
+                button
+                    .secondary()
+                    .on_press(move |_| page.set(screen.clone()))
+            };
+            let button: View = button.into();
+            tabs.push(button.frame(None, Some(38)).grow(1));
         }
-        if self.show_moufu.get() {
-            views.push(moufu_card);
+        let (screen_title, screen_summary, screen_icon) = match active_screen.as_str() {
+            "MIXER" => (
+                "MIXER",
+                "Balance tracks, routing and monitor levels",
+                "mixer",
+            ),
+            "MIDI" => (
+                "MIDI EDITOR",
+                "Shape notes, rhythm and performance",
+                "piano",
+            ),
+            "AUDIO" => (
+                "AUDIO EDITOR",
+                "Inspect waveforms, edit clips and browse sounds",
+                "waveform",
+            ),
+            "PLUGINS" => (
+                "INSTRUMENTS & EFFECTS",
+                "Build the sound at the source",
+                "effects",
+            ),
+            "MASTER" => (
+                "MASTER & MONITORING",
+                "Check loudness, peaks and listening paths",
+                "meter",
+            ),
+            "PROJECT" => (
+                "SESSION",
+                "Manage tempo, media, exports and system state",
+                "project",
+            ),
+            _ => (
+                "ARRANGEMENT",
+                "Compose and edit the complete timeline",
+                "arrangement",
+            ),
+        };
+        let transport_width = (self.viewport_width.get().saturating_mul(42) / 100).clamp(650, 820);
+        let transport_surface = View::Svg {
+            source: include_str!("../../resources/transport/transport_surface.svg").to_owned(),
+            width: transport_width,
+            height: 56,
+            fit: ame_ui::view::ImageFit::Fill,
+            primary: None,
+            secondary: None,
         }
-        if self.show_control_room.get() {
-            views.push(control_room_card);
-        }
-        if self.show_chords.get() {
-            views.push(chord_lane_card);
-        }
-        if self.show_midi.get() {
-            views.push(midi_learn_card);
-        }
-        if self.show_step_seq.get() {
-            views.push(step_seq_card);
-        }
-        if self.show_sends.get() {
-            views.push(sends_card);
-        }
-        views.push(synth_card);
-        views.push(openutau_card);
-        views.push(audio_edit_card);
-        if self.show_spotlight.get() {
-            views.insert(1, spotlight_card);
-        }
-        if self.focus_mode.get() {
-            views.extend([
-                transport,
-                meter,
-                View::canvas("waveform").frame(None, Some(168)),
-                arrange_timeline,
-                View::canvas("arrange").grow(3),
-            ]);
+        .frame(Some(transport_width), Some(56));
+        let transport_content = View::Padding {
+            insets: ame_ui::view::EdgeInsets {
+                top: 3,
+                right: 14,
+                bottom: 3,
+                left: 14,
+            },
+            child: Box::new(transport),
+        };
+        let transport_frame = View::ZStack(vec![transport_surface, transport_content])
+            .frame(Some(transport_width), Some(56));
+        let nav_width = self
+            .viewport_width
+            .get()
+            .saturating_mul(26)
+            .checked_div(100)
+            .unwrap_or(313)
+            .clamp(313, 410);
+        let workspace_frame = frosted_frame(
+            vec![View::HStack(tabs)],
+            "#191624E8",
+            "#45405D",
+            14.0,
+            0,
+            0,
+            14,
+        )
+        .frame(Some(nav_width), Some(40));
+        let link_button = ButtonView::new("LINK")
+            .content(icon("link").frame(Some(18), Some(18)))
+            .small()
+            .secondary();
+        let output_width = (self.viewport_width.get().saturating_mul(16) / 100).clamp(240, 280);
+        let master_page = self.workspace_screen.clone();
+        let master_button = ButtonView::new("MASTER")
+            .content(View::Svg {
+                source: include_str!("../../resources/icons/master_knob.svg").to_owned(),
+                width: 44,
+                height: 44,
+                fit: ame_ui::view::ImageFit::Contain,
+                primary: None,
+                secondary: None,
+            })
+            .tooltip("Open master and monitoring")
+            .secondary()
+            .on_press(move |_| master_page.set("MASTER".to_owned()));
+        let output_meter = View::HStack(vec![
+            View::Svg {
+                source: include_str!("../../resources/icons/output_meter.svg").to_owned(),
+                width: 180,
+                height: 28,
+                fit: ame_ui::view::ImageFit::Contain,
+                primary: None,
+                secondary: None,
+            },
+            master_button.into(),
+        ])
+        .frame(Some(output_width), Some(48));
+        let top_controls = View::HStack(vec![
+            View::Padding {
+                insets: ame_ui::view::EdgeInsets {
+                    top: 10,
+                    right: 0,
+                    bottom: 0,
+                    left: 14,
+                },
+                child: Box::new(workspace_frame),
+            },
+            View::Spacer.frame(Some(24), None),
+            View::Padding {
+                insets: ame_ui::view::EdgeInsets {
+                    top: 10,
+                    right: 0,
+                    bottom: 0,
+                    left: 0,
+                },
+                child: Box::new(link_button.into()),
+            },
+            View::Spacer.frame(Some(19), None),
+            transport_frame,
+            View::Padding {
+                insets: ame_ui::view::EdgeInsets {
+                    top: 10,
+                    right: 0,
+                    bottom: 0,
+                    left: 8,
+                },
+                child: Box::new(transport_accessories),
+            },
+            View::Spacer,
+            View::Padding {
+                insets: ame_ui::view::EdgeInsets {
+                    top: 10,
+                    right: 0,
+                    bottom: 0,
+                    left: 0,
+                },
+                child: Box::new(output_meter),
+            },
+        ])
+        .frame(None, Some(58));
+        let project_frame =
+            frosted_frame(vec![project_bar], "#1B1728E8", "#45405D", 14.0, 5, 8, 18)
+                .frame(None, Some(40));
+        let mut shell_views = vec![
+            project_frame,
+            View::Spacer.frame(None, Some(7)),
+            top_controls,
+            View::Spacer.frame(None, Some(11)),
+        ];
+        let page_heading = View::Card(vec![View::HStack(vec![
+            icon(screen_icon),
+            View::VStack(vec![
+                View::Text(screen_title.to_owned()).font_size(23),
+                View::Caption(screen_summary.to_owned()),
+            ]),
+            View::Spacer,
+            View::Caption(format!("{} TRACKS", self.tracks.get().len())),
+        ])]);
+        let mut page_views = vec![page_heading];
+
+        let add_track_core = self.core.clone();
+        let add_track_tracks = self.tracks.clone();
+        let add_track_selection = self.piano_track.clone();
+        let add_track_clip = self.selected_clip.clone();
+        let add_track_status = self.status.clone();
+        let add_track_locked = self.arrange_locked.get();
+        let add_track_button = ButtonView::new("")
+            .content(icon("add").frame(Some(16), Some(16)))
+            .small()
+            .ghost()
+            .tooltip(if add_track_locked {
+                "Unlock arrangement to add a track"
+            } else {
+                "Add audio track"
+            })
+            .action_id("arrange.add_track")
+            .on_press(move |_| {
+                if add_track_locked {
+                    return;
+                }
+                let Some(core) = &add_track_core else { return };
+                let track_id = core.add_track(0);
+                if track_id == 0 {
+                    return;
+                }
+                add_track_tracks.set(parse_arrange_tracks(
+                    &core.get_project_layout_json(),
+                    |samples| core.samples_to_beats(samples),
+                ));
+                add_track_selection.set(track_id);
+                add_track_clip.set(None);
+                add_track_status.set("TRACK ADDED".to_owned());
+            });
+        let add_track_header_width = if self.arrange_geometry.header_width > 0.0 {
+            self.arrange_geometry.header_width.round() as u32
         } else {
-            views.extend([
-                export_card,
-                tempo_card,
-                flex_card,
-                stacks_card,
-                comping_card,
-                transport,
-                meter,
-                master_card,
-                markers_card,
-                audio_card,
-                video_card,
-                arrange_toolbar,
-                View::canvas("waveform").frame(None, Some(168)),
-                if self.show_spectrum.get() {
-                    View::canvas("spectrum").frame(None, Some(100))
-                } else {
-                    View::Caption(String::new())
-                },
-                if self.show_notation.get() {
-                    View::canvas("notation").frame(None, Some(240))
-                } else {
-                    View::Caption(String::new())
-                },
-                if self.show_video.get() {
-                    View::canvas("video").frame(None, Some(200))
-                } else {
-                    View::Caption(String::new())
-                },
+            230
+        };
+        let add_track_footer = View::HStack(vec![
+            View::HStack(vec![View::Spacer, add_track_button.into(), View::Spacer])
+                .frame(Some(add_track_header_width), Some(28)),
+            View::Spacer,
+        ])
+        .frame(None, Some(28));
+        let arrange_workspace = View::Stack {
+            axis: ame_ui::view::StackAxis::Vertical,
+            spacing: 2,
+            children: vec![
                 arrange_timeline,
-                View::canvas("arrange").grow(3),
-            ]);
+                View::canvas("arrange").frame(
+                    None,
+                    Some(if viewport_height > 800 {
+                        upper_height.saturating_sub(117).max(300)
+                    } else if self.compact_layout.get() {
+                        if self.narrow_layout.get() {
+                            152
+                        } else {
+                            212
+                        }
+                    } else {
+                        282
+                    }),
+                ),
+                add_track_footer,
+            ],
+        };
+        let waveform_card = View::Card(vec![View::VStack(vec![
+            View::HStack(vec![
+                icon("waveform"),
+                View::Text("AUDIO WAVEFORM".to_owned()),
+            ]),
+            View::canvas("waveform").frame(None, Some(100)),
+        ])]);
+        let piano_card = View::Card(vec![View::VStack(vec![
+            piano_selector,
+            View::canvas("piano").frame(
+                None,
+                Some(if self.compact_layout.get() { 260 } else { 420 }),
+            ),
+        ])]);
+        match active_screen.as_str() {
+            "MIXER" => {
+                page_views.push(View::HStack(vec![
+                    panel_toggle(
+                        "SENDS",
+                        "send",
+                        "sends.toggle",
+                        self.show_sends.get(),
+                        self.show_sends.clone(),
+                    ),
+                    panel_toggle(
+                        "CONTROL ROOM",
+                        "headphones",
+                        "control_room.toggle",
+                        self.show_control_room.get(),
+                        self.show_control_room.clone(),
+                    ),
+                ]));
+                // The full mixer is the same editable vector desk used by
+                // the arrange dock, expanded to use the entire page height
+                // and width. On narrow windows keep the native scrollable
+                // controls so every fader remains comfortably targetable.
+                if self.narrow_layout.get() {
+                    page_views.push(self.mixer_strips_view());
+                    page_views.push(master_card);
+                } else {
+                    let mixer_height = viewport_height.saturating_sub(288).max(360);
+                    page_views.push(View::canvas("mixer_dock").frame(None, Some(mixer_height)));
+                }
+                if self.show_sends.get() {
+                    page_views.push(sends_card);
+                }
+                if self.show_control_room.get() {
+                    page_views.push(control_room_card);
+                }
+            }
+            "MIDI" => {
+                page_views.push(View::HStack(vec![
+                    panel_toggle(
+                        "CHORDS",
+                        "chord",
+                        "chords.toggle",
+                        self.show_chords.get(),
+                        self.show_chords.clone(),
+                    ),
+                    panel_toggle(
+                        "STEP SEQ",
+                        "drum",
+                        "step_seq.toggle",
+                        self.show_step_seq.get(),
+                        self.show_step_seq.clone(),
+                    ),
+                    panel_toggle(
+                        "MIDI LEARN",
+                        "midi",
+                        "midi.toggle",
+                        self.show_midi.get(),
+                        self.show_midi.clone(),
+                    ),
+                    panel_toggle(
+                        "NOTATION",
+                        "note",
+                        "notation.toggle",
+                        self.show_notation.get(),
+                        self.show_notation.clone(),
+                    ),
+                ]));
+                page_views.push(piano_card);
+                if self.show_chords.get() {
+                    page_views.push(chord_lane_card);
+                }
+                if self.show_step_seq.get() {
+                    page_views.push(step_seq_card);
+                }
+                if self.show_midi.get() {
+                    page_views.push(midi_learn_card);
+                }
+                if self.show_notation.get() {
+                    page_views.push(View::Card(vec![View::VStack(vec![
+                        View::HStack(vec![icon("note"), View::Text("MIDI NOTATION".to_owned())]),
+                        View::canvas("notation").frame(None, Some(260)),
+                    ])]));
+                }
+            }
+            "AUDIO" => {
+                page_views.extend([waveform_card, audio_edit_card, flex_card, comping_card]);
+                page_views.push(openutau_card);
+            }
+            "PLUGINS" => {
+                if let Some(plugin_strip) = plugin_strip {
+                    page_views.push(View::HStack(vec![synth_card.grow(1), plugin_strip.grow(1)]));
+                } else {
+                    page_views.push(synth_card);
+                }
+            }
+            "MASTER" => {
+                page_views.push(View::HStack(vec![
+                    panel_toggle(
+                        "SPECTRUM",
+                        "spectrum",
+                        "spectrum.toggle",
+                        self.show_spectrum.get(),
+                        self.show_spectrum.clone(),
+                    ),
+                    panel_toggle(
+                        "CONTROL ROOM",
+                        "headphones",
+                        "control_room.toggle",
+                        self.show_control_room.get(),
+                        self.show_control_room.clone(),
+                    ),
+                ]));
+                page_views.push(master_card);
+                if self.show_spectrum.get() {
+                    let panel_height = viewport_height.saturating_sub(360).max(280);
+                    let chart_height = panel_height.saturating_sub(82).max(180);
+                    let chart_width = self.viewport_width.get().saturating_sub(40).max(640);
+                    let grid = View::Svg {
+                        source: include_str!("../../resources/mixer/spectrum_grid.svg").to_owned(),
+                        width: chart_width,
+                        height: chart_height,
+                        fit: ame_ui::view::ImageFit::Fill,
+                        primary: None,
+                        secondary: None,
+                    };
+                    let spectrum = View::Positioned {
+                        top: Some(0),
+                        right: Some(0),
+                        bottom: Some(26),
+                        left: Some(0),
+                        child: Box::new(View::canvas("spectrum")),
+                    };
+                    let chart = View::ZStack(vec![grid, spectrum])
+                        .frame(Some(chart_width), Some(chart_height));
+                    let frequency_labels = [
+                        "20 Hz", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k Hz",
+                    ]
+                    .into_iter()
+                    .map(|label| {
+                        View::Center(vec![View::Text(label.to_owned()).font_size(10)])
+                            .frame(Some(chart_width / 10), Some(18))
+                    })
+                    .collect::<Vec<_>>();
+                    let panel = frosted_frame(
+                        vec![View::VStack(vec![
+                            View::HStack(vec![
+                                icon("spectrum"),
+                                View::Text("SPECTRUM ANALYZER".to_owned()),
+                            ]),
+                            chart,
+                            View::HStack(frequency_labels),
+                        ])],
+                        "#171522E8",
+                        "#4B4465",
+                        16.0,
+                        10,
+                        8,
+                        18,
+                    )
+                    .frame(None, Some(panel_height));
+                    page_views.push(panel);
+                }
+                if self.show_control_room.get() {
+                    page_views.push(control_room_card);
+                }
+            }
+            "PROJECT" => {
+                page_views.push(View::HStack(vec![
+                    panel_toggle(
+                        "SYSTEMS",
+                        "cpu",
+                        "diagnostics.toggle",
+                        self.show_diagnostics.get(),
+                        self.show_diagnostics.clone(),
+                    ),
+                    panel_toggle(
+                        "MOUFU HUB",
+                        "plugin",
+                        "moufu.toggle",
+                        self.show_moufu.get(),
+                        self.show_moufu.clone(),
+                    ),
+                ]));
+                page_views.extend([
+                    View::grid(2, 12, vec![tempo_card, markers_card]),
+                    View::grid(2, 12, vec![export_card, stacks_card]),
+                    View::grid(2, 12, vec![audio_card, video_card]),
+                ]);
+                if self.show_diagnostics.get() {
+                    page_views.push(diagnostics_card);
+                }
+                if self.show_moufu.get() {
+                    page_views.push(moufu_card);
+                }
+                if self.show_video.get() {
+                    page_views.push(View::canvas("video").frame(None, Some(220)));
+                }
+            }
+            _ => {
+                // ARRANGE is composed into the full editing desk below,
+                // alongside the browser, inspector and mixer dock.
+            }
         }
-        if let Some(inspector) = inspector {
-            views.push(inspector);
-        }
-        if let Some(plugin_strip) = plugin_strip {
-            views.push(plugin_strip);
+        if self.show_spotlight.get() && !self.focus_mode.get() {
+            page_views.push(spotlight_card);
         }
         let tracks = self.tracks.get();
         // Plugin parameter strip for the selected plugin of the selected
@@ -201,13 +713,14 @@ impl HirariAmeApp {
                         .min(32);
                     if count > 0 {
                         let param_locked = self.arrange_locked.get();
-                        let mut param_rows: Vec<View> = vec![View::Text(format!(
-                            "PARAMS · {}",
+                        let param_title = format!(
+                            "PARAMETERS · {}",
                             plugin_name(
                                 track.plugin_types[plugin_index as usize],
                                 plugin_index as usize
                             )
-                        ))];
+                        );
+                        let mut param_rows: Vec<View> = Vec::new();
                         for parameter_id in 0..count {
                             let name = core.get_plugin_parameter_name(
                                 params_track_id,
@@ -222,31 +735,112 @@ impl HirariAmeApp {
                             let value = core
                                 .get_plugin_parameter(params_track_id, plugin_index, parameter_id)
                                 .clamp(0.0, 1.0);
+                            let is_eq = track.plugin_types[plugin_index as usize]
+                                == hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
+                            let is_eq_toggle = is_eq && matches!(parameter_id, 0 | 18);
+                            let label = if is_eq {
+                                let raw =
+                                    hirari_core_bridge::parametric_eq::from_normalized_parameter(
+                                        parameter_id as usize,
+                                        value,
+                                    )
+                                    .unwrap_or_default();
+                                match parameter_id {
+                                    1 | 3 | 7 | 11 | 15 | 19 => {
+                                        format!("{label} · {raw:.0} Hz")
+                                    }
+                                    4 | 8 | 12 | 16 => format!("{label} · {raw:+.1} dB"),
+                                    5 | 9 | 13 | 17 => format!("{label} · Q {raw:.2}"),
+                                    _ => label,
+                                }
+                            } else {
+                                label
+                            };
                             let param_core = self.core.clone();
-                            let slider = SliderView::new(value, 0.0, 1.0)
-                                .action_id(format!("plugin.param.{plugin_index}.{parameter_id}"))
+                            let action_id = format!("plugin.param.{plugin_index}.{parameter_id}");
+                            if is_eq_toggle {
+                                let checkbox = CheckboxView::new(label, value >= 0.5)
+                                    .action_id(action_id)
+                                    .disabled(param_locked)
+                                    .on_toggle(move |enabled| {
+                                        if !param_locked {
+                                            if let Some(core) = &param_core {
+                                                let _ = core.set_plugin_parameter(
+                                                    params_track_id,
+                                                    plugin_index,
+                                                    parameter_id,
+                                                    if enabled { 1.0 } else { 0.0 },
+                                                );
+                                            }
+                                        }
+                                    });
+                                param_rows.push(checkbox.into());
+                            } else if is_eq
+                                && hirari_core_bridge::parametric_eq::is_band_type_parameter(
+                                    parameter_id as usize,
+                                )
+                            {
+                                let selected_type = (value * 3.0).round() as u32;
+                                let selector = SelectView::new(
+                                    selected_type.to_string(),
+                                    [
+                                        SelectOption::new("0", "Peak"),
+                                        SelectOption::new("1", "Low Shelf"),
+                                        SelectOption::new("2", "High Shelf"),
+                                        SelectOption::new("3", "Notch"),
+                                    ],
+                                )
+                                .action_id(action_id)
                                 .disabled(param_locked)
-                                .on_change(move |new_value| {
+                                .on_change(move |selected| {
                                     if param_locked {
                                         return;
                                     }
-                                    if let Some(core) = &param_core {
-                                        let _ = core.set_plugin_parameter(
-                                            params_track_id,
-                                            plugin_index,
-                                            parameter_id,
-                                            new_value.clamp(0.0, 1.0),
-                                        );
+                                    let Ok(selected) = selected.parse::<u32>() else {
+                                        return;
+                                    };
+                                    if selected <= 3 {
+                                        if let Some(core) = &param_core {
+                                            let _ = core.set_plugin_parameter(
+                                                params_track_id,
+                                                plugin_index,
+                                                parameter_id,
+                                                selected as f32 / 3.0,
+                                            );
+                                        }
                                     }
                                 });
-                            param_rows
-                                .push(View::HStack(vec![View::Caption(label), slider.into()]));
+                                param_rows.push(View::HStack(vec![
+                                    View::Caption(label),
+                                    selector.into(),
+                                ]));
+                            } else {
+                                let slider = SliderView::new(value, 0.0, 1.0)
+                                    .action_id(action_id)
+                                    .disabled(param_locked)
+                                    .on_change(move |new_value| {
+                                        if param_locked {
+                                            return;
+                                        }
+                                        if let Some(core) = &param_core {
+                                            let _ = core.set_plugin_parameter(
+                                                params_track_id,
+                                                plugin_index,
+                                                parameter_id,
+                                                new_value.clamp(0.0, 1.0),
+                                            );
+                                        }
+                                    });
+                                param_rows
+                                    .push(View::HStack(vec![View::Caption(label), slider.into()]));
+                            }
                         }
                         // Preset save/load for this plugin
                         // on_save_preset/on_load_preset via native dialogs).
                         let preset_pending = self.pending_preset.clone();
                         let preset_track = params_track_id;
                         let preset_plugin = plugin_index;
+                        let mut preset_buttons = Vec::new();
                         for (label, is_save) in [("SAVE PRESET", true), ("LOAD PRESET", false)] {
                             let pending = preset_pending.clone();
                             let preset_button = ButtonView::new(label)
@@ -287,15 +881,23 @@ impl HirariAmeApp {
                                         });
                                     }
                                 });
-                            param_rows.push(preset_button.into());
+                            preset_buttons.push(preset_button.into());
                         }
-                        views.push(View::Card(vec![View::VStack(param_rows)]));
+                        if active_screen == "PLUGINS" {
+                            page_views.push(View::Card(vec![View::VStack(vec![
+                                View::HStack(vec![
+                                    icon("tuning"),
+                                    View::Text(param_title),
+                                    View::Spacer,
+                                    View::HStack(preset_buttons),
+                                ]),
+                                View::grid(2, 10, param_rows),
+                            ])]));
+                        }
                     }
                 }
             }
         }
-        views.extend([piano_selector, View::canvas("piano").grow(2), track_list]);
-
         // Audio library: folder scan, search
         // filter, per-asset preview and import to the piano track.
         let library_assets = self.library_assets.get();
@@ -369,6 +971,7 @@ impl HirariAmeApp {
             library_rows.push((
                 ame_ui::view::StableKey::from(asset.id),
                 View::HStack(vec![
+                    icon("library"),
                     View::Text(asset.name.clone()),
                     View::Caption(format!(
                         "{} Hz · {} bytes",
@@ -379,8 +982,9 @@ impl HirariAmeApp {
                 ]),
             ));
         }
-        views.push(View::Card(vec![
+        let library_card = View::Card(vec![
             View::HStack(vec![
+                icon("library"),
                 View::Text("AUDIO LIBRARY".to_owned()),
                 scan_button.into(),
                 library_search.into(),
@@ -388,8 +992,338 @@ impl HirariAmeApp {
             // Variable-height virtual list: large sound folders stay
             // scrollable without laying out every row up front.
             View::virtual_list_variable_height(140, 32, 4, library_rows),
-        ]));
-        View::VStack(views)
+        ]);
+        if active_screen == "AUDIO" {
+            page_views.push(library_card);
+        }
+        if active_screen == "ARRANGE" {
+            let route_button = |label: &'static str, screen: &'static str, glyph: &'static str| {
+                let page = self.workspace_screen.clone();
+                let button = ButtonView::new(label)
+                    .content(View::HStack(vec![
+                        icon(glyph).frame(Some(16), Some(16)),
+                        View::Text(label.to_owned()),
+                    ]))
+                    .small()
+                    .on_press(move |_| page.set(screen.to_owned()))
+                    .ghost();
+                let button: View = if label == "Library" {
+                    View::CardStyled {
+                        children: vec![button.ghost().into()],
+                        padding: Some(1),
+                        spacing: Some(0),
+                        hover_color: Some("#3B354E".to_owned()),
+                        hover_border_color: Some("#514768".to_owned()),
+                        hover_duration_ms: Some(180),
+                        hover_easing: Some(ame_ui::view::Easing::EaseOutCubic),
+                        hover_elevation: Some(2.0),
+                        hover_strength: Some(0.12),
+                        hover_scale: None,
+                        background_color: Some("#302B40".to_owned()),
+                        border_color: Some("#48405D".to_owned()),
+                        radius: Some(7.0),
+                        border: Some(true),
+                        corner_smoothing: Some(0.4),
+                        shadows: None,
+                    }
+                    .into()
+                } else {
+                    button.into()
+                };
+                button.frame(None, Some(24))
+            };
+            let browser_search_state = self.library_query.clone();
+            let browser_search =
+                TextFieldView::new(
+                    self.library_query.get(),
+                    "\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}Search Sounds & Devices…",
+                )
+                    .change_action_id("browser.search")
+                    .submit_action_id("browser.search")
+                    .on_change(move |value| browser_search_state.set(value));
+            let search_input: View = browser_search.into();
+            let mut search_layers = vec![search_input];
+            if self.library_query.get().is_empty() {
+                search_layers.push(View::Positioned {
+                    top: Some(7),
+                    right: None,
+                    bottom: None,
+                    left: Some(8),
+                    child: Box::new(icon("search").frame(Some(15), Some(15))),
+                });
+            }
+            let browser_search_row = View::ZStack(search_layers).frame(None, Some(30));
+            let browser_nav = [
+                ("Library", "library"),
+                ("Favorites", "favorite"),
+                ("Recent", "recent"),
+                ("Projects", "project"),
+            ]
+            .into_iter()
+            .filter(|(label, _)| {
+                library_filter.is_empty() || label.to_ascii_lowercase().contains(&library_filter)
+            })
+            .map(|(label, glyph)| {
+                route_button(
+                    label,
+                    if label == "Projects" {
+                        "PROJECT"
+                    } else {
+                        "AUDIO"
+                    },
+                    glyph,
+                )
+            })
+            .collect::<Vec<_>>();
+            let browser_row = |label: &str, glyph: &str, indent: bool| {
+                View::HStack(vec![
+                    View::Spacer.frame(Some(if indent { 11 } else { 0 }), None),
+                    icon(glyph).frame(Some(16), Some(16)),
+                    View::Text(label.to_owned()).font_size(12),
+                ])
+                .frame(None, Some(21))
+            };
+            let browser_group = |label: &str, glyph: &str| {
+                View::HStack(vec![
+                    icon(glyph).frame(Some(15), Some(15)),
+                    View::Text(label.to_owned()).font_size(10),
+                    View::Spacer,
+                    View::Text("⌄".to_owned()).font_size(12),
+                ])
+                .frame(None, Some(23))
+            };
+            let mut browser_items = vec![
+                browser_search_row,
+                View::Stack {
+                    axis: ame_ui::view::StackAxis::Vertical,
+                    spacing: 1,
+                    children: browser_nav,
+                },
+                // The reference library leaves a deliberate breathing band
+                // before its sound categories instead of packing every row
+                // into the search and navigation stack.
+                View::Spacer.frame(None, Some(16)),
+                ame_ui::view::Divider(),
+                browser_group("Sounds", "audio"),
+            ];
+            for label in [
+                "Drums",
+                "Bass",
+                "Keys",
+                "Synths",
+                "Guitars",
+                "Vocals",
+                "Orchestral",
+                "FX",
+                "Sound Design",
+            ] {
+                if library_filter.is_empty() || label.to_ascii_lowercase().contains(&library_filter)
+                {
+                    browser_items.push(browser_row(label, "folder", true));
+                }
+            }
+            browser_items.push(ame_ui::view::Divider());
+            browser_items.push(browser_group("Devices", "synth"));
+            for (label, glyph) in [
+                ("Instruments", "synth"),
+                ("Audio FX", "effects"),
+                ("MIDI FX", "midi"),
+                ("Modulators", "settings"),
+                ("Utilities", "settings"),
+            ] {
+                if library_filter.is_empty() || label.to_ascii_lowercase().contains(&library_filter)
+                {
+                    browser_items.push(browser_row(label, glyph, false));
+                }
+            }
+            browser_items.push(ame_ui::view::Divider());
+            browser_items.push(browser_group("Packs", "library"));
+            browser_items.push(View::Spacer.frame(None, Some(8)));
+            for (name, art) in [
+                (
+                    "Luminé Core",
+                    include_str!("../../resources/packs/lumine_core.svg"),
+                ),
+                (
+                    "Velvet Keys",
+                    include_str!("../../resources/packs/velvet_keys.svg"),
+                ),
+                (
+                    "Midnight Beats",
+                    include_str!("../../resources/packs/midnight_beats.svg"),
+                ),
+                (
+                    "Organic Textures",
+                    include_str!("../../resources/packs/organic_textures.svg"),
+                ),
+            ] {
+                if !library_filter.is_empty()
+                    && !name.to_ascii_lowercase().contains(&library_filter)
+                {
+                    continue;
+                }
+                browser_items.push(
+                    View::HStack(vec![
+                        View::Svg {
+                            source: art.to_owned(),
+                            width: 44,
+                            height: 30,
+                            fit: ame_ui::view::ImageFit::Contain,
+                            primary: None,
+                            secondary: None,
+                        },
+                        View::Text(name.to_owned()).font_size(12),
+                    ])
+                    .frame(None, Some(44)),
+                );
+            }
+            let browser_footer = View::HStack(vec![
+                ButtonView::new("+").small().ghost().into(),
+                ButtonView::new("•••").small().ghost().into(),
+            ])
+            .frame(None, Some(28));
+            let browser_content = View::Stack {
+                axis: ame_ui::view::StackAxis::Vertical,
+                spacing: 3,
+                children: browser_items,
+            };
+            let browser_width = self
+                .viewport_width
+                .get()
+                .saturating_mul(143)
+                .checked_div(1000)
+                .unwrap_or(152)
+                .clamp(148, 224);
+            let browser_scroll = View::ScrollView {
+                height: arrange_page_height.saturating_sub(44),
+                follow_bottom: false,
+                scroll_to: None,
+                children: vec![browser_content],
+            };
+            let browser_layout = View::Stack {
+                axis: ame_ui::view::StackAxis::Vertical,
+                spacing: 4,
+                children: vec![browser_scroll, browser_footer],
+            };
+            let browser =
+                frosted_frame(vec![browser_layout], "#1B1828E6", "#49435F", 16.0, 6, 4, 22)
+                    .frame(Some(browser_width), Some(arrange_page_height));
+            let inspector_panel = inspector
+                .take()
+                .unwrap_or_else(|| self.arrange_track_inspector_view(upper_height));
+            let inspector_width = self.viewport_width.get().saturating_mul(14) / 100;
+            let inspector_width = inspector_width.clamp(209, 260);
+            let inspector_panel = frosted_frame(
+                vec![inspector_panel],
+                "#151522E8",
+                "#45405D",
+                16.0,
+                7,
+                4,
+                18,
+            )
+            .frame(Some(inspector_width), Some(upper_height));
+            let center = View::Stack {
+                axis: ame_ui::view::StackAxis::Vertical,
+                spacing: 0,
+                children: vec![
+                    frosted_frame(
+                        vec![arrange_toolbar],
+                        "#201A31E8",
+                        "#49435F",
+                        12.0,
+                        6,
+                        6,
+                        14,
+                    )
+                    .frame(None, Some(44)),
+                    frosted_frame(
+                        vec![View::Padding {
+                            insets: ame_ui::view::EdgeInsets {
+                                top: 2,
+                                right: 14,
+                                bottom: 4,
+                                left: 6,
+                            },
+                            child: Box::new(arrange_workspace),
+                        }],
+                        "#171522E8",
+                        "#4B4465",
+                        18.0,
+                        0,
+                        8,
+                        18,
+                    )
+                    .frame(None, Some(upper_height.saturating_sub(44))),
+                ],
+            }
+            .grow(1);
+            let upper_desk = View::HStack(vec![
+                center,
+                inspector_panel,
+                View::Spacer.frame(Some(6), Some(upper_height)),
+            ])
+            .frame(None, Some(upper_height));
+            let mixer_empty_width = if self.narrow_layout.get() {
+                160
+            } else {
+                (self.viewport_width.get().saturating_mul(223) / 1000).clamp(320, 380)
+            };
+            let mixer_width = self.viewport_width.get().saturating_sub(browser_width + 8);
+            let mixer_channel_width = mixer_width.saturating_sub(mixer_empty_width + 43).max(420);
+            let mixer_body = View::Stack {
+                axis: ame_ui::view::StackAxis::Horizontal,
+                spacing: 7,
+                children: vec![
+                    self.eq_dock_view(mixer_empty_width, mixer_card_height)
+                        .frame(Some(mixer_empty_width), Some(mixer_card_height)),
+                    self.mixer_dock_view(mixer_channel_width, mixer_card_height),
+                ],
+            }
+            .frame(
+                Some(mixer_width.saturating_sub(36)),
+                Some(mixer_card_height),
+            );
+            let mixer_dock =
+                frosted_frame(vec![mixer_body], "#241E35E4", "#49415F", 16.0, 10, 18, 22).frame(
+                    Some(mixer_width.saturating_sub(16)),
+                    Some(mixer_dock_height),
+                );
+            let right_desk = View::Stack {
+                axis: ame_ui::view::StackAxis::Vertical,
+                spacing: 6,
+                children: vec![upper_desk, mixer_dock],
+            }
+            .frame(Some(mixer_width), Some(arrange_page_height));
+            page_views = vec![View::Stack {
+                axis: ame_ui::view::StackAxis::Horizontal,
+                spacing: 8,
+                children: vec![browser, right_desk],
+            }];
+        }
+        let page_height = if active_screen == "ARRANGE" {
+            arrange_page_height
+        } else {
+            viewport_height
+                .saturating_sub(if self.focus_mode.get() { 100 } else { 110 })
+                .max(360)
+        };
+        let page = View::ScrollView {
+            height: page_height,
+            follow_bottom: false,
+            scroll_to: None,
+            children: vec![View::VStack(page_views)],
+        };
+        // Keep the fixed shell shared; each workspace page owns its scroll state.
+        shell_views.push(View::keyed_zstack(vec![(
+            ame_ui::view::StableKey::from(format!("hirari.workspace.{active_screen}")),
+            page,
+        )]));
+        View::Stack {
+            axis: ame_ui::view::StackAxis::Vertical,
+            spacing: 0,
+            children: shell_views,
+        }
     }
 }
 
@@ -397,12 +1331,17 @@ impl App for HirariAmeApp {
     fn window_config(&self) -> WindowConfig {
         WindowConfig {
             title: "Hirari (AmeUI)".to_owned(),
-            width: 1280.0,
-            height: 800.0,
+            width: 1600.0,
+            height: 1000.0,
             min_width: 900.0,
             min_height: 600.0,
+            titlebar_hidden: cfg!(target_os = "linux"),
             ..WindowConfig::default()
         }
+    }
+
+    fn exit_requested(&self) -> bool {
+        self.exit_requested.get()
     }
 
     fn full_bleed_layout(&self) -> bool {
@@ -414,7 +1353,33 @@ impl App for HirariAmeApp {
     }
 
     fn theme(&self) -> Theme {
-        Theme::dark()
+        let mut theme = Theme::dark().with_accent(Color::from_rgb8(153, 133, 245));
+        // Sampled from the generated DAW reference's exposed top-level
+        // background pixels (RGB 18, 16, 28); this is the base layer only.
+        theme.background = Color::from_rgb8(18, 16, 28);
+        // Sampled from the generated reference's mixer-channel surface.
+        theme.surface = Color::from_rgb8(25, 24, 38);
+        // Sampled from the muted violet edge used around the reference's major panels.
+        theme.surface_border = Color::from_rgb8(43, 39, 59);
+        theme.text = Color::from_rgb8(241, 239, 251);
+        theme.secondary_text = Color::from_rgb8(165, 162, 190);
+        theme.placeholder_text = Color::from_rgb8(112, 109, 141);
+        // Match the compact reference labels and keep browser search text
+        // from crowding its leading SVG icon.
+        theme.body_font_size = 12.0;
+        theme.secondary_button = Color::from_rgb8(35, 34, 57);
+        theme.secondary_button_hover = Color::from_rgb8(49, 47, 76);
+        theme.secondary_button_pressed = Color::from_rgb8(60, 57, 91);
+        theme.secondary_button_text = Color::from_rgb8(232, 229, 246);
+        theme.input_background = Color::from_rgb8(17, 17, 32);
+        // Sampled from the reference browser's search-field enclosure.
+        theme.input_border = Color::from_rgb8(39, 36, 54);
+        theme.panel_radius = 16.0;
+        theme.control_radius = 9.0;
+        theme.input_radius = 10.0;
+        theme.panel_padding_x = 20.0;
+        theme.panel_padding_y = 15.0;
+        theme
     }
 
     fn on_event_loop_ready(&mut self, sender: AppEventSender) {
@@ -436,6 +1401,16 @@ impl App for HirariAmeApp {
             }
             AmeEvent::FileDropped { path, x, y } => {
                 self.on_file_dropped(path, *x, *y);
+            }
+            AmeEvent::Resized { width, height } => {
+                let compact = *height <= 640;
+                let narrow = *width <= 1024;
+                self.viewport_height.set((*height).max(480));
+                self.viewport_width.set((*width).max(900));
+                if compact != self.compact_layout.get() || narrow != self.narrow_layout.get() {
+                    self.compact_layout.set(compact);
+                    self.narrow_layout.set(narrow);
+                }
             }
             _ => {}
         }
@@ -490,7 +1465,7 @@ impl App for HirariAmeApp {
             // Plain wheel scrolls the timeline (DAW convention), matching
             // the timeline ruler's scroll direction and units.
             let timeline_end = self.timeline_end_beats.get();
-            let slot_width = (self.arrange_bounds.2 - 104.0).max(0.0);
+            let slot_width = (self.arrange_bounds.2 - geometry.header_width).max(0.0);
             let visible = if geometry.px_per_beat > 0.0 {
                 f64::from(slot_width / geometry.px_per_beat)
             } else {

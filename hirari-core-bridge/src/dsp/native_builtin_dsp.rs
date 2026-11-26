@@ -93,6 +93,7 @@ const KIND_DYNAMIC_EQ: i32 = 8;
 const KIND_MID_SIDE: i32 = 9;
 const KIND_STEREO_WIDTH: i32 = 10;
 const KIND_SATURATION: i32 = 11;
+const KIND_EQ: i32 = 12;
 
 #[path = "native_builtin_nodes.rs"]
 mod nodes;
@@ -119,6 +120,7 @@ pub unsafe extern "C" fn hirari_native_processor_kind_for_path(
         b"Hirari/MidSide" => KIND_MID_SIDE,
         b"Hirari/Width" => KIND_STEREO_WIDTH,
         b"Hirari/Saturation" => KIND_SATURATION,
+        b"Hirari/EQ" => KIND_EQ,
         _ => -1,
     }
 }
@@ -138,6 +140,7 @@ pub extern "C" fn hirari_native_processor_create(kind: i32) -> *mut c_void {
         KIND_MID_SIDE => hirari_native_mid_side_create(),
         KIND_STEREO_WIDTH => hirari_native_stereo_width_create(),
         KIND_SATURATION => crate::tube_saturation::hirari_tube_saturation_create(),
+        KIND_EQ => crate::parametric_eq::hirari_parametric_eq_create(44_100.0),
         _ => std::ptr::null_mut(),
     }
 }
@@ -146,9 +149,7 @@ pub extern "C" fn hirari_native_processor_create(kind: i32) -> *mut c_void {
 pub unsafe extern "C" fn hirari_native_processor_destroy(kind: i32, state: *mut c_void) {
     match kind {
         KIND_LIMITER => unsafe { crate::pro_limiter::hirari_pro_limiter_destroy(state) },
-        KIND_COMPRESSOR => unsafe {
-            crate::compressor::hirari_dynamic_compressor_destroy(state)
-        },
+        KIND_COMPRESSOR => unsafe { crate::compressor::hirari_dynamic_compressor_destroy(state) },
         KIND_GATE => unsafe { hirari_native_noise_gate_destroy(state) },
         KIND_SUB_BASS => unsafe { crate::sub_bass_generator::hirari_sub_bass_destroy(state) },
         KIND_TRANSIENT => unsafe { hirari_native_transient_shaper_destroy(state) },
@@ -158,9 +159,8 @@ pub unsafe extern "C" fn hirari_native_processor_destroy(kind: i32, state: *mut 
         KIND_DYNAMIC_EQ => unsafe { hirari_native_dynamic_eq_destroy(state) },
         KIND_MID_SIDE => unsafe { hirari_native_mid_side_destroy(state) },
         KIND_STEREO_WIDTH => unsafe { hirari_native_stereo_width_destroy(state) },
-        KIND_SATURATION => unsafe {
-            crate::tube_saturation::hirari_tube_saturation_destroy(state)
-        },
+        KIND_SATURATION => unsafe { crate::tube_saturation::hirari_tube_saturation_destroy(state) },
+        KIND_EQ => crate::parametric_eq::hirari_parametric_eq_destroy(state),
         _ => {}
     }
 }
@@ -189,6 +189,15 @@ pub unsafe extern "C" fn hirari_native_processor_prepare(
         KIND_SATURATION => unsafe {
             crate::tube_saturation::hirari_tube_saturation_reset(state.cast_mut())
         },
+        KIND_EQ => {
+            if let Some(state) = unsafe {
+                state
+                    .cast::<crate::parametric_eq::ParametricEqState>()
+                    .as_ref()
+            } {
+                state.prepare(sample_rate);
+            }
+        }
         _ => {}
     }
 }
@@ -201,7 +210,9 @@ pub unsafe extern "C" fn hirari_native_processor_reset(kind: i32, state: *const 
             crate::compressor::hirari_dynamic_compressor_reset(state.cast_mut())
         },
         KIND_GATE => unsafe { hirari_native_noise_gate_reset(state) },
-        KIND_SUB_BASS => unsafe { crate::sub_bass_generator::hirari_sub_bass_reset(state.cast_mut()) },
+        KIND_SUB_BASS => unsafe {
+            crate::sub_bass_generator::hirari_sub_bass_reset(state.cast_mut())
+        },
         KIND_TRANSIENT => unsafe { hirari_native_transient_shaper_reset(state) },
         KIND_DEESSER => unsafe { hirari_native_deesser_reset(state) },
         KIND_DELAY => unsafe { hirari_native_delay_reset(state) },
@@ -210,6 +221,15 @@ pub unsafe extern "C" fn hirari_native_processor_reset(kind: i32, state: *const 
         KIND_SATURATION => unsafe {
             crate::tube_saturation::hirari_tube_saturation_reset(state.cast_mut())
         },
+        KIND_EQ => {
+            if let Some(state) = unsafe {
+                state
+                    .cast::<crate::parametric_eq::ParametricEqState>()
+                    .as_ref()
+            } {
+                state.reset();
+            }
+        }
         _ => {}
     }
 }
@@ -297,6 +317,14 @@ pub unsafe extern "C" fn hirari_native_processor_process(
         KIND_STEREO_WIDTH => unsafe {
             hirari_native_stereo_width_process(state, channels, channel_count, frames)
         },
+        KIND_EQ => unsafe {
+            crate::parametric_eq::hirari_parametric_eq_process(
+                state,
+                channels,
+                channel_count,
+                frames,
+            )
+        },
         _ => {}
     }
 }
@@ -332,6 +360,19 @@ pub unsafe extern "C" fn hirari_native_processor_set_parameter(
         KIND_DYNAMIC_EQ => unsafe { hirari_native_dynamic_eq_set_amount(state, value) },
         KIND_MID_SIDE => unsafe { hirari_native_mid_side_set(state, value) },
         KIND_STEREO_WIDTH => unsafe { hirari_native_stereo_width_set(state, value) },
+        KIND_EQ => {
+            if let Some(state) = unsafe {
+                state
+                    .cast::<crate::parametric_eq::ParametricEqState>()
+                    .as_ref()
+            } {
+                if let Some(raw) =
+                    crate::parametric_eq::from_normalized_parameter(id as usize, value)
+                {
+                    state.set_parameter(id as usize, raw);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -346,9 +387,7 @@ pub unsafe extern "C" fn hirari_native_processor_get_parameter(
         return 0.0;
     }
     match kind {
-        KIND_LIMITER => unsafe {
-            crate::pro_limiter::hirari_pro_limiter_get_parameter(state, id)
-        },
+        KIND_LIMITER => unsafe { crate::pro_limiter::hirari_pro_limiter_get_parameter(state, id) },
         KIND_COMPRESSOR => unsafe {
             crate::compressor::hirari_dynamic_compressor_get_parameter(state, id)
         },
@@ -366,6 +405,18 @@ pub unsafe extern "C" fn hirari_native_processor_get_parameter(
         KIND_DYNAMIC_EQ => unsafe { hirari_native_dynamic_eq_get_amount(state) },
         KIND_MID_SIDE => unsafe { hirari_native_mid_side_get(state) },
         KIND_STEREO_WIDTH => unsafe { hirari_native_stereo_width_get(state) },
+        KIND_EQ => unsafe {
+            state
+                .cast::<crate::parametric_eq::ParametricEqState>()
+                .as_ref()
+        }
+        .and_then(|state| {
+            crate::parametric_eq::to_normalized_parameter(
+                id as usize,
+                state.get_parameter(id as usize),
+            )
+        })
+        .unwrap_or(0.0),
         _ => 0.0,
     }
 }
@@ -375,8 +426,9 @@ pub extern "C" fn hirari_native_processor_parameter_count(kind: i32) -> u32 {
     match kind {
         KIND_COMPRESSOR => 7,
         KIND_SATURATION => 3,
-        KIND_LIMITER | KIND_GATE | KIND_SUB_BASS | KIND_TRANSIENT | KIND_DEESSER
-        | KIND_DELAY | KIND_REVERB | KIND_DYNAMIC_EQ | KIND_MID_SIDE | KIND_STEREO_WIDTH => 1,
+        KIND_LIMITER | KIND_GATE | KIND_SUB_BASS | KIND_TRANSIENT | KIND_DEESSER | KIND_DELAY
+        | KIND_REVERB | KIND_DYNAMIC_EQ | KIND_MID_SIDE | KIND_STEREO_WIDTH => 1,
+        KIND_EQ => crate::parametric_eq::PARAM_COUNT as u32,
         _ => 0,
     }
 }
@@ -404,15 +456,12 @@ pub unsafe extern "C" fn hirari_native_processor_latency_samples(
         // Matches ProLimiterEngine::LOOKAHEAD; the plugin class reported it
         // without consulting the engine, so the constant stays here.
         KIND_LIMITER => 480,
-        KIND_COMPRESSOR => unsafe {
-            crate::compressor::hirari_dynamic_compressor_latency(state)
-        },
+        KIND_COMPRESSOR => unsafe { crate::compressor::hirari_dynamic_compressor_latency(state) },
         _ => 0,
     }
 }
 
-/// Parameter display name. Only the five effect tables that shipped names in
-/// the C++ facades have entries; everything else reports an empty string.
+/// Parameter display name from the shared built-in effect tables.
 #[no_mangle]
 pub extern "C" fn hirari_native_processor_parameter_name(
     kind: i32,
@@ -421,8 +470,17 @@ pub extern "C" fn hirari_native_processor_parameter_name(
     let table = match kind {
         KIND_LIMITER => 2,
         KIND_COMPRESSOR => 0,
+        KIND_GATE => 7,
         KIND_SUB_BASS => 4,
+        KIND_TRANSIENT => 8,
+        KIND_DEESSER => 9,
+        KIND_DELAY => 10,
+        KIND_REVERB => 11,
+        KIND_DYNAMIC_EQ => 12,
+        KIND_MID_SIDE => 13,
+        KIND_STEREO_WIDTH => 14,
         KIND_SATURATION => 3,
+        KIND_EQ => 6,
         _ => return c"".as_ptr(),
     };
     crate::builtin_effect_names::hirari_builtin_effect_parameter_name(table, id)
@@ -443,6 +501,7 @@ pub extern "C" fn hirari_native_processor_name(kind: i32) -> *const std::ffi::c_
         KIND_DYNAMIC_EQ => c"Hirari Dynamic EQ",
         KIND_MID_SIDE => c"Hirari Mid/Side",
         KIND_STEREO_WIDTH => c"Hirari Stereo Width",
+        KIND_EQ => c"Hirari EQ",
         _ => return std::ptr::null(),
     };
     name.as_ptr()
@@ -466,22 +525,15 @@ pub unsafe extern "C" fn hirari_native_processor_state_save(
             if state.is_null() || output.is_null() || capacity < 4 {
                 return 0;
             }
-            let threshold = unsafe { crate::pro_limiter::hirari_pro_limiter_threshold_linear(state) };
+            let threshold =
+                unsafe { crate::pro_limiter::hirari_pro_limiter_threshold_linear(state) };
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    threshold.to_ne_bytes().as_ptr(),
-                    output,
-                    4,
-                );
+                std::ptr::copy_nonoverlapping(threshold.to_ne_bytes().as_ptr(), output, 4);
             }
             4
         }
         KIND_COMPRESSOR => unsafe {
-            crate::compressor::hirari_dynamic_compressor_save_state(
-                state,
-                output,
-                capacity,
-            )
+            crate::compressor::hirari_dynamic_compressor_save_state(state, output, capacity)
         },
         KIND_SATURATION => unsafe {
             crate::tube_saturation::hirari_tube_saturation_save_state(
@@ -493,6 +545,38 @@ pub unsafe extern "C" fn hirari_native_processor_state_save(
                 capacity,
             )
         },
+        KIND_EQ => {
+            let Some(state) = (unsafe {
+                state
+                    .cast::<crate::parametric_eq::ParametricEqState>()
+                    .as_ref()
+            }) else {
+                return 0;
+            };
+            const ENVELOPE_LEN: usize = crate::processor_state::PROCESSOR_STATE_ENVELOPE_LEN;
+            let total = crate::parametric_eq::BLOB_LEN + ENVELOPE_LEN;
+            if output.is_null() || capacity < total {
+                return 0;
+            }
+            let written = state.save_state(output, capacity);
+            if written != crate::parametric_eq::BLOB_LEN {
+                return 0;
+            }
+            let envelope = unsafe { output.add(written) };
+            if unsafe {
+                crate::processor_state::hirari_processor_state_encode(
+                    bypassed != 0,
+                    mix,
+                    sidechain_bus_id,
+                    envelope,
+                    ENVELOPE_LEN,
+                )
+            } {
+                total
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
 }
@@ -546,6 +630,46 @@ pub unsafe extern "C" fn hirari_native_processor_state_restore(
                 sidechain_bus_id,
             )
         },
+        KIND_EQ => {
+            const ENVELOPE_LEN: usize = crate::processor_state::PROCESSOR_STATE_ENVELOPE_LEN;
+            let Some(state) = (unsafe {
+                state
+                    .cast::<crate::parametric_eq::ParametricEqState>()
+                    .as_ref()
+            }) else {
+                return false;
+            };
+            if size != crate::parametric_eq::BLOB_LEN + ENVELOPE_LEN
+                || bytes.is_null()
+                || bypassed.is_null()
+                || mix.is_null()
+                || sidechain_bus_id.is_null()
+            {
+                return false;
+            }
+            let envelope = unsafe { bytes.add(crate::parametric_eq::BLOB_LEN) };
+            let mut restored_bypassed = 0;
+            let mut restored_mix = 0.0;
+            let mut restored_sidechain = 0;
+            if !unsafe {
+                crate::processor_state::hirari_processor_state_decode(
+                    envelope,
+                    ENVELOPE_LEN,
+                    &mut restored_bypassed,
+                    &mut restored_mix,
+                    &mut restored_sidechain,
+                )
+            } || !state.restore_state(bytes, crate::parametric_eq::BLOB_LEN)
+            {
+                return false;
+            }
+            unsafe {
+                *bypassed = restored_bypassed;
+                *mix = restored_mix;
+                *sidechain_bus_id = restored_sidechain;
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -559,7 +683,12 @@ mod processor_dispatch_tests {
         (b"Hirari/Compressor", KIND_COMPRESSOR, "Processor", 7),
         (b"Hirari/Gate", KIND_GATE, "Hirari Gate", 1),
         (b"Hirari/SubBass", KIND_SUB_BASS, "Processor", 1),
-        (b"Hirari/Transient", KIND_TRANSIENT, "Hirari Transient Shaper", 1),
+        (
+            b"Hirari/Transient",
+            KIND_TRANSIENT,
+            "Hirari Transient Shaper",
+            1,
+        ),
         (b"Hirari/DeEsser", KIND_DEESSER, "Hirari De-Esser", 1),
         (b"Hirari/Delay", KIND_DELAY, "Hirari Delay", 1),
         (b"Hirari/Reverb", KIND_REVERB, "Hirari Reverb", 1),
@@ -567,6 +696,12 @@ mod processor_dispatch_tests {
         (b"Hirari/MidSide", KIND_MID_SIDE, "Hirari Mid/Side", 1),
         (b"Hirari/Width", KIND_STEREO_WIDTH, "Hirari Stereo Width", 1),
         (b"Hirari/Saturation", KIND_SATURATION, "Tube Saturation", 3),
+        (
+            b"Hirari/EQ",
+            KIND_EQ,
+            "Hirari EQ",
+            crate::parametric_eq::PARAM_COUNT as u32,
+        ),
     ];
 
     #[test]
@@ -594,7 +729,10 @@ mod processor_dispatch_tests {
             assert_eq!(hirari_native_processor_parameter_count(kind), parameters);
             let reported = hirari_native_processor_name(kind);
             assert!(!reported.is_null());
-            assert_eq!(unsafe { std::ffi::CStr::from_ptr(reported) }.to_str(), Ok(name));
+            assert_eq!(
+                unsafe { std::ffi::CStr::from_ptr(reported) }.to_str(),
+                Ok(name)
+            );
             let state = hirari_native_processor_create(kind);
             assert!(!state.is_null());
             unsafe {
@@ -644,19 +782,20 @@ mod processor_dispatch_tests {
         assert_eq!(name(KIND_LIMITER, 0), "Threshold");
         assert_eq!(name(KIND_SATURATION, 2), "Dry/Wet");
         assert_eq!(name(KIND_SUB_BASS, 0), "Sub Amount");
+        assert_eq!(name(KIND_EQ, 19), "LPF Freq");
         assert_eq!(name(KIND_COMPRESSOR, 7), "");
         assert_eq!(name(KIND_GATE, 0), "");
     }
 
     #[test]
     fn dispatch_state_round_trips_each_persisted_format() {
-        for &kind in &[KIND_LIMITER, KIND_COMPRESSOR, KIND_SATURATION] {
+        for &kind in &[KIND_LIMITER, KIND_COMPRESSOR, KIND_SATURATION, KIND_EQ] {
             let source = hirari_native_processor_create(kind);
             let target = hirari_native_processor_create(kind);
             assert!(!source.is_null() && !target.is_null());
             unsafe {
                 hirari_native_processor_set_parameter(kind, source, 0, 0.25);
-                let mut buffer = vec![0u8; 64];
+                let mut buffer = vec![0u8; 1024];
                 let written = hirari_native_processor_state_save(
                     kind,
                     source,
@@ -669,6 +808,10 @@ mod processor_dispatch_tests {
                 let expected = match kind {
                     KIND_LIMITER => 4,
                     KIND_COMPRESSOR => 28,
+                    KIND_EQ => {
+                        crate::parametric_eq::BLOB_LEN
+                            + crate::processor_state::PROCESSOR_STATE_ENVELOPE_LEN
+                    }
                     _ => 32,
                 };
                 assert_eq!(written, expected);
@@ -688,7 +831,7 @@ mod processor_dispatch_tests {
                     hirari_native_processor_get_parameter(kind, target, 0),
                     hirari_native_processor_get_parameter(kind, source, 0)
                 );
-                if kind == KIND_SATURATION {
+                if matches!(kind, KIND_SATURATION | KIND_EQ) {
                     assert_eq!((bypassed, mix, sidechain), (1, 0.5, 7));
                 }
                 // Kinds without their own serializer fall back to the shared envelope.
@@ -717,10 +860,16 @@ mod processor_dispatch_tests {
         unsafe {
             hirari_native_processor_prepare(KIND_GATE, state, 48_000.0);
             hirari_native_processor_set_parameter(KIND_GATE, state, 0, 0.25);
-            assert_eq!(hirari_native_processor_get_parameter(KIND_GATE, state, 0), 0.25);
+            assert_eq!(
+                hirari_native_processor_get_parameter(KIND_GATE, state, 0),
+                0.25
+            );
             // Ids beyond the first are ignored, matching the per-effect classes.
             hirari_native_processor_set_parameter(KIND_GATE, state, 1, 0.9);
-            assert_eq!(hirari_native_processor_get_parameter(KIND_GATE, state, 1), 0.0);
+            assert_eq!(
+                hirari_native_processor_get_parameter(KIND_GATE, state, 1),
+                0.0
+            );
             let mut left = vec![0.5_f32; 16];
             let mut right = vec![0.5_f32; 16];
             let mut channels = [left.as_mut_ptr(), right.as_mut_ptr()];

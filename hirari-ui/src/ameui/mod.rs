@@ -55,12 +55,12 @@ use ame_ui::app::{
 use ame_ui::event::{AmeEvent, KeyModifiers};
 use ame_ui::theme::Theme;
 use ame_ui::view::{
-    ButtonView, CheckboxView, SliderView, TextFieldView, TimelineMarker, TimelineView, View,
-    ViewTree,
+    ButtonView as NativeButtonView, CheckboxView, SelectOption, SelectView, SliderView,
+    TextFieldView, TimelineView, View, ViewTree,
 };
 use ame_ui::CanvasTexture;
 use hirari_core_bridge::HirariCore;
-use vello::kurbo::{Affine, Line, Rect, RoundedRect, Stroke};
+use vello::kurbo::{Affine, Circle, Line, Rect, RoundedRect, Stroke};
 use vello::peniko::{Color, Fill};
 use vello::wgpu;
 
@@ -68,9 +68,9 @@ use crate::ui_shared::arrange_model::{
     arrange_canvas_geometry, arrangement_measure_starts, arrangement_timeline_end, clip_at,
     last_clip_end, note_at, parse_arrange_tracks, parse_audio_devices, parse_comping_takes,
     parse_markers, parse_midi_notes, parse_preview_catalog, parse_track_stacks,
-    piano_roll_geometry, plugin_name, trim_edge_at, valid_time_signatures, ArrangeCanvasGeometry,
-    ArrangeMarker, ArrangeTrack, AudioDevice, CompTake, LibraryAsset, MeasureStart, PianoNote,
-    PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
+    piano_roll_geometry, plugin_name, time_signature_at, trim_edge_at, valid_time_signatures,
+    ArrangeCanvasGeometry, ArrangeMarker, ArrangeTrack, AudioDevice, CompTake, LibraryAsset,
+    MeasureStart, PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
 };
 use crate::ui_shared::gpu_canvas::PlotFrameStore;
 use crate::ui_shared::moufu_connection::{load_moufu_address, save_moufu_address};
@@ -89,11 +89,31 @@ use hirari_moufu_adapter::{
 };
 use std::sync::atomic::Ordering;
 
+pub(super) const MIXER_FADER_MIN_DB: f32 = -18.0;
+pub(super) const MIXER_FADER_MAX_DB: f32 = 0.0;
+
 mod canvas_impl;
 mod cards;
+mod icons;
+pub(crate) use icons::{brand_mark, icon, tinted_icon};
 mod midi_learn;
 mod shell;
 mod view;
+
+/// Every conventional action button gets SVG artwork by default. The original
+/// label remains the accessible name and tooltip; dynamic values remain text.
+pub(crate) struct ButtonView;
+
+impl ButtonView {
+    pub(crate) fn new(label: impl Into<String>) -> NativeButtonView {
+        let label = label.into();
+        let button = NativeButtonView::new(label.clone());
+        match icons::button_icon(&label) {
+            Some(glyph) => button.content(icons::icon(glyph)).tooltip(label),
+            None => button,
+        }
+    }
+}
 
 enum SpotlightCommand {
     TogglePlay,
@@ -233,6 +253,7 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
 pub struct HirariAmeApp {
     core: Option<Rc<HirariCore>>,
     show_genesis: State<bool>,
+    exit_requested: State<bool>,
     plots: PlotFrameStore,
     playing: State<bool>,
     loop_enabled: State<bool>,
@@ -247,6 +268,7 @@ pub struct HirariAmeApp {
     audio_devices: State<Vec<AudioDevice>>,
     device_index: State<u32>,
     master_peak: State<f32>,
+    mixer_peaks: State<Vec<f32>>,
     master_gain: State<f32>,
     tracks: State<Vec<ArrangeTrack>>,
     markers: State<Vec<ArrangeMarker>>,
@@ -254,6 +276,11 @@ pub struct HirariAmeApp {
     timeline_end_beats: State<f32>,
     arrange_zoom: State<f32>,
     arrange_scroll_beats: State<f32>,
+    arrange_grid_visible: State<bool>,
+    /// Active arrangement tool: select, draw, split, duplicate, or link clips.
+    arrange_tool: State<u32>,
+    /// First region awaiting a second click in the link tool.
+    sync_link_source: State<Option<(u32, u32)>>,
     /// Snap division denominator (default 16); step is 4/division.
     arrange_snap_division: State<f32>,
     /// Edit lock (`is_locked`): while on, clip drags select only and
@@ -344,12 +371,28 @@ pub struct HirariAmeApp {
     synth_engine: State<u32>,
     /// Local echo of the 8 engine macro values (no engine getter exists).
     synth_macros: State<[f32; 8]>,
-    /// Focus mode toggle: hide everything except transport, meter and the
+    /// Focus mode toggle: hide the editor dock and utilities, keeping the
     /// arrange surface. Mirrors the focus setting exactly.
     /// Spotlight palette: toggled with Cmd/Ctrl+K or the project-bar button.
     show_spotlight: State<bool>,
     spotlight_query: State<String>,
+    /// Active workspace page shown below the global transport.
+    workspace_screen: State<String>,
+    /// Current logical window height used to size the page scroller.
+    viewport_height: State<u32>,
+    /// Current logical window width used to size the arrange dock viewport.
+    viewport_width: State<u32>,
+    /// Measured arrange canvas dimensions shared with the separate timeline
+    /// ruler so its zoom and left indent match the canvas after first layout.
+    arrange_canvas_width: State<u32>,
+    arrange_header_width: State<u32>,
+    /// Monitor mode shown in the selected track inspector (track id, mode).
+    monitor_mode: State<(u32, u32)>,
     focus_mode: State<bool>,
+    /// Compact workspace sizing for shorter viewports.
+    compact_layout: State<bool>,
+    /// Narrow workspace sizing for transport/master controls.
+    narrow_layout: State<bool>,
     /// System diagnostics panel toggle (diagnostics page).
     show_diagnostics: State<bool>,
     /// Accumulated AU watchdog trips (engine polls since connect).
@@ -410,7 +453,7 @@ pub struct HirariAmeApp {
     progression_preset: State<u32>,
     /// Articulation-map id being edited (1..255).
     map_articulation_id: State<u32>,
-    /// Plugin type the ADD button installs (built-in chain 0..=10).
+    /// Plugin type the ADD button installs (built-in chain 0..=11).
     add_plugin_type: State<u32>,
     /// Plugin whose parameters are shown (index into the chain).
     selected_plugin: State<u32>,
@@ -453,6 +496,10 @@ pub struct HirariAmeApp {
     show_video: State<bool>,
     /// Last drawn arrange layout, used to map pointer x back to a beat.
     arrange_geometry: ArrangeCanvasGeometry,
+    mixer_drag_channel: Option<usize>,
+    mixer_pan_channel: Option<usize>,
+    mixer_canvas_height: f32,
+    mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
     piano_edit: Option<PianoEdit>,
     auto_edit: Option<AutoEdit>,
@@ -540,6 +587,11 @@ fn core_for_headless() -> Option<Rc<HirariCore>> {
 /// Build the app on the event-loop (main) thread, where the engine must live.
 /// In unit test builds this never opens a physical audio device.
 pub fn create_app(context: &StateContext) -> HirariAmeApp {
+    let preview_screen = std::env::var("HIRARI_PREVIEW_SCREEN").unwrap_or_default();
+    let preview_screen = match preview_screen.as_str() {
+        "ARRANGE" | "MIXER" | "MIDI" | "AUDIO" | "PLUGINS" | "MASTER" | "PROJECT" => preview_screen,
+        _ => "ARRANGE".to_owned(),
+    };
     #[cfg(test)]
     let (core, status) = match core_for_headless() {
         Some(core) => (Some(core), String::from("ENGINE READY")),
@@ -550,7 +602,7 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
         Ok(core) => (Some(Rc::new(core)), String::from("ENGINE READY")),
         Err(error) => (None, format!("ENGINE INIT FAILED: {error}")),
     };
-    HirariAmeApp {
+    let app = HirariAmeApp {
         core,
         plots: PlotFrameStore::default(),
         playing: context.state(false),
@@ -566,14 +618,19 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
         audio_devices: context.state(Vec::<AudioDevice>::new()),
         device_index: context.state(0u32),
         master_peak: context.state(0.0f32),
+        mixer_peaks: context.state(Vec::new()),
         master_gain: context.state(1.0f32),
         show_genesis: context.state(true),
+        exit_requested: context.state(false),
         tracks: context.state(Vec::<ArrangeTrack>::new()),
         markers: context.state(Vec::<ArrangeMarker>::new()),
         measure_starts: context.state(Vec::<MeasureStart>::new()),
         timeline_end_beats: context.state(128.0f32),
         arrange_zoom: context.state(1.0f32),
         arrange_scroll_beats: context.state(0.0f32),
+        arrange_grid_visible: context.state(true),
+        arrange_tool: context.state(0u32),
+        sync_link_source: context.state(None),
         arrange_snap_division: context.state(16.0f32),
         arrange_locked: context.state(false),
         auto_mode: context.state(false),
@@ -599,7 +656,15 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
         midi_status: context.state("MIDI INPUT OFF".to_owned()),
         show_spotlight: context.state(false),
         spotlight_query: context.state(String::new()),
+        workspace_screen: context.state(preview_screen.clone()),
+        viewport_height: context.state(800u32),
+        viewport_width: context.state(1440u32),
+        arrange_canvas_width: context.state(0u32),
+        arrange_header_width: context.state(0u32),
+        monitor_mode: context.state((0u32, 0u32)),
         focus_mode: context.state(crate::ui_shared::preferences::load_focus_mode()),
+        compact_layout: context.state(false),
+        narrow_layout: context.state(false),
         openutau_scoop: context.state(0.35f32),
         openutau_vibrato: context.state(0.45f32),
         openutau_dynamics: context.state(0.60f32),
@@ -674,7 +739,7 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
         waveform_reusable: None,
         spectrum_image: None,
         spectrum_reusable: None,
-        show_spectrum: context.state(false),
+        show_spectrum: context.state(true),
         video_image: None,
         video_reusable: None,
         video_frame: None,
@@ -693,6 +758,10 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
         send_enabled: context.state(false),
         show_video: context.state(false),
         arrange_geometry: arrange_canvas_geometry(0.0, 0.0, 128.0, 0, 1.0, 0.0),
+        mixer_drag_channel: None,
+        mixer_pan_channel: None,
+        mixer_canvas_height: 0.0,
+        mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),
         piano_edit: None,
         auto_edit: None,
@@ -738,7 +807,41 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
         midi_retrospective: Rc::new(std::cell::RefCell::new(VecDeque::new())),
         midi_insert_pending: Rc::new(std::cell::RefCell::new(None)),
         tick: 0,
+    };
+    // A bundled starter arrangement can be opened directly for visual review
+    // without changing the normal first-run Genesis flow.
+    if let Ok(template) = std::env::var("HIRARI_PREVIEW_TEMPLATE") {
+        if let Some(core) = app.core.as_ref() {
+            match create_template_project(core, template.trim()) {
+                Ok(()) => {
+                    let tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+                        core.samples_to_beats(samples)
+                    });
+                    if template.trim() == "ELECTRONIC" {
+                        let preview_track = if preview_screen == "MIDI" {
+                            "Chords"
+                        } else {
+                            "Vocals"
+                        };
+                        if let Some(track) = tracks.iter().find(|track| track.name == preview_track)
+                        {
+                            app.piano_track.set(track.id);
+                            if preview_screen == "AUDIO" {
+                                if let Some(clip) = track.clips.iter().find(|clip| !clip.midi) {
+                                    app.selected_clip.set(Some((track.id, clip.id)));
+                                }
+                            }
+                        }
+                    }
+                    app.tracks.set(tracks);
+                    app.show_genesis.set(false);
+                    app.status.set(format!("{} PREVIEW", template.trim()));
+                }
+                Err(error) => eprintln!("Hirari preview template failed: {error}"),
+            }
+        }
     }
+    app
 }
 
 /// Run the AmeUI shell. Called from `main` under the `ameui` feature.

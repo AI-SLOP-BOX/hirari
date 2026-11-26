@@ -28,8 +28,6 @@ pub const METRIC_WATCHDOG_TRIPS: u32 = 0;
 pub const METRIC_NON_FINITE_SAMPLES: u32 = 1;
 pub const METRIC_TAIL_SAMPLES: u32 = 2;
 
-const BYTES_PER_STATE_ENVELOPE: usize = 16;
-
 /// One writable audio block: a channel pointer table plus its own dimensions.
 #[derive(Clone, Copy)]
 pub struct BlockAudio {
@@ -287,7 +285,7 @@ impl ChainNode {
 
     /// Host state envelope for a built-in with no serializer of its own.
     fn envelope(&self) -> Vec<u8> {
-        let mut state = vec![0_u8; BYTES_PER_STATE_ENVELOPE];
+        let mut state = vec![0_u8; crate::processor_state::PROCESSOR_STATE_ENVELOPE_LEN];
         unsafe {
             hirari_processor_state_encode(
                 self.restored_bypassed.load(Ordering::Relaxed),
@@ -325,7 +323,7 @@ impl ChainNode {
         match &self.kind {
             NodeKind::Sandbox(node) => node.state(),
             NodeKind::Internal(host) => {
-                let mut buffer = vec![0_u8; 32];
+                let mut buffer = vec![0_u8; crate::native_plugin_host::MAX_NATIVE_PLUGIN_STATE_BYTES];
                 let written = unsafe {
                     hirari_native_plugin_host_state_save(
                         *host,

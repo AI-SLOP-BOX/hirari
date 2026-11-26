@@ -88,12 +88,14 @@ impl HirariAmeApp {
                 )
             };
             View::Card(vec![View::HStack(vec![
+                icon("project"),
                 View::Text("TRACK STACKS".to_owned()),
                 create_button.into(),
                 add_button.into(),
                 View::Caption(caption),
                 gain_slider.into(),
                 collapse_button.into(),
+                icon("delete"),
                 delete_button.into(),
             ])])
         };

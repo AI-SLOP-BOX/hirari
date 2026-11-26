@@ -104,7 +104,7 @@ impl HirariAmeApp {
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
-                Color::from_rgba8(139, 124, 255, alpha as u8),
+                themed(context.theme().accent, alpha as u8),
                 None,
                 &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
             );
@@ -143,6 +143,74 @@ impl HirariAmeApp {
                     100,
                 );
             }
+        }
+        if visible.is_empty() {
+            let center_x = x0 + width * 0.56;
+            let center_y = y0 + height * 0.54;
+            let card = RoundedRect::new(
+                center_x - 165.0,
+                center_y - 43.0,
+                center_x + 165.0,
+                center_y + 43.0,
+                14.0,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().surface, 220),
+                None,
+                &card,
+            );
+            scene.stroke(
+                &grid,
+                Affine::IDENTITY,
+                themed(context.theme().accent, 90),
+                None,
+                &card,
+            );
+            for (index, (x, y, note_width)) in [
+                (-33.0, -23.0, 18.0),
+                (-11.0, -14.0, 26.0),
+                (19.0, -28.0, 18.0),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let note = RoundedRect::new(
+                    center_x + x,
+                    center_y + y,
+                    center_x + x + note_width,
+                    center_y + y + 7.0,
+                    3.0,
+                );
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    themed(context.theme().accent, 190 + index as u8 * 20),
+                    None,
+                    &note,
+                );
+            }
+            context.draw_text(
+                scene,
+                &bounds,
+                "WRITE THE FIRST NOTES",
+                center_x - 81.0,
+                center_y + 1.0,
+                12.0,
+                context.theme().text,
+                None,
+            );
+            context.draw_text(
+                scene,
+                &bounds,
+                "Click and drag to draw · drag a note to move it",
+                center_x - 130.0,
+                center_y + 22.0,
+                10.0,
+                context.theme().secondary_text,
+                None,
+            );
         }
         let playhead = self.playhead_beats.get();
         if (0.0..=f64::from(timeline_end)).contains(&playhead) {

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="28" viewBox="0 0 180 28">
+  <defs>
+    <linearGradient id="meterGlow" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#8BFFD0"/>
+      <stop offset="1" stop-color="#32D99A"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <rect x="0" y="8" width="5" height="12" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="7" y="5" width="5" height="15" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="14" y="3" width="5" height="17" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="21" y="6" width="5" height="14" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="28" y="2" width="5" height="18" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="35" y="5" width="5" height="15" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="42" y="8" width="5" height="12" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="49" y="4" width="5" height="16" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="56" y="2" width="5" height="18" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="63" y="6" width="5" height="14" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="70" y="3" width="5" height="17" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="77" y="7" width="5" height="13" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="84" y="4" width="5" height="16" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="91" y="2" width="5" height="18" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="98" y="5" width="5" height="15" rx="1.5" fill="url(#meterGlow)"/>
+    <rect x="105" y="8" width="5" height="12" rx="1.5" fill="#DDF66B"/>
+    <rect x="112" y="4" width="5" height="16" rx="1.5" fill="#DDF66B"/>
+    <rect x="119" y="2" width="5" height="18" rx="1.5" fill="#DDF66B"/>
+    <rect x="126" y="5" width="5" height="15" rx="1.5" fill="#F2CE57"/>
+    <rect x="133" y="7" width="5" height="13" rx="1.5" fill="#F2CE57"/>
+    <rect x="140" y="3" width="5" height="17" rx="1.5" fill="#F2A94E"/>
+    <rect x="147" y="6" width="5" height="14" rx="1.5" fill="#F2A94E"/>
+    <rect x="154" y="2" width="5" height="18" rx="1.5" fill="#EB765F"/>
+    <rect x="161" y="7" width="5" height="13" rx="1.5" fill="#EB765F"/>
+    <rect x="168" y="4" width="5" height="16" rx="1.5" fill="#EB765F"/>
+  </g>
+</svg>

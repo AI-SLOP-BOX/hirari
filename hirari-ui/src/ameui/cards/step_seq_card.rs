@@ -331,6 +331,7 @@ impl HirariAmeApp {
                 let gate_pct = format!("{}%", self.step_gate.get() as u8);
                 let mut rows: Vec<View> = Vec::with_capacity(lane_rows.len() + 5);
                 rows.push(View::HStack(vec![
+                    icon("midi"),
                     View::Text(format!("STEP SEQ · {track_name}")),
                     resolution_button.into(),
                     feel_button.into(),
@@ -340,6 +341,8 @@ impl HirariAmeApp {
                 ]));
                 rows.extend(lane_rows);
                 rows.push(View::HStack(vec![
+                    icon("drum"),
+                    icon("velocity"),
                     View::Caption("GATE".to_owned()),
                     gate_slider.into(),
                     View::Caption(gate_pct),
@@ -350,14 +353,11 @@ impl HirariAmeApp {
                     prob_slider.into(),
                     View::Caption(probability_pct),
                 ]));
-                rows.push(View::Caption(
-                    "Tap a cell to toggle that step's note on the selected track (Undoable)."
-                        .to_owned(),
-                ));
+                rows.push(View::Caption("Tap a step to toggle its note".to_owned()));
                 View::Card(vec![View::VStack(rows)])
             } else {
                 View::Card(vec![
-                    View::Text("STEP SEQ".to_owned()),
+                    View::HStack(vec![icon("drum"), View::Text("STEP SEQ".to_owned())]),
                     View::Caption(
                         "Select a MIDI or Instrument track in the track list to edit its step pattern."
                             .to_owned(),

@@ -33,6 +33,7 @@ impl HirariAmeApp {
             });
 
         let video_card = View::Card(vec![View::HStack(vec![
+            icon("video"),
             View::Text("VIDEO".to_owned()),
             video_load.into(),
             video_toggle.into(),

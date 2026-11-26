@@ -166,22 +166,34 @@ impl HirariAmeApp {
                     let _ = core.remove_tempo_event(beat);
                 }
             });
-        let tempo_card = View::Card(vec![
+        let tempo_card = View::Card(vec![View::VStack(vec![
             View::HStack(vec![
+                icon("meter"),
                 View::Text("TEMPO".to_owned()),
-                tempo_down.into(),
-                tempo_up.into(),
-                tempo_tap.into(),
-                signature_button.into(),
-                event_prev.into(),
-                View::Caption(event_summary),
-                event_next.into(),
-                event_ramp.into(),
-                event_add.into(),
-                event_del_button.into(),
+                View::Spacer,
+                View::Caption(format!("{:.1} BPM", self.tempo.get())),
             ]),
-            View::Caption(format!("BPM {:.1}", self.tempo.get())),
-        ]);
+            View::grid(
+                3,
+                8,
+                vec![tempo_down.into(), tempo_up.into(), tempo_tap.into()],
+            ),
+            View::grid(
+                3,
+                8,
+                vec![
+                    signature_button.into(),
+                    event_prev.into(),
+                    event_next.into(),
+                ],
+            ),
+            View::Caption(event_summary),
+            View::grid(
+                3,
+                8,
+                vec![event_ramp.into(), event_add.into(), event_del_button.into()],
+            ),
+        ])]);
 
         tempo_card
     }

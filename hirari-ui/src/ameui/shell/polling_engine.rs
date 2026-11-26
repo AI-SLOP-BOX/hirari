@@ -53,13 +53,17 @@ impl HirariAmeApp {
         self.playhead_beats
             .set(core.samples_to_beats(core.get_playhead()));
 
+        self.mixer_peaks.set(core.get_mixer_levels_v());
         let loudness = core.get_master_loudness();
         self.integrated_lufs.set(loudness.integrated);
         self.true_peak_l.set(loudness.true_peak_l);
         self.true_peak_r.set(loudness.true_peak_r);
-        let peak = 10.0f32
-            .powf(loudness.true_peak_l / 20.0)
-            .max(10.0f32.powf(loudness.true_peak_r / 20.0))
+        // The core meter publishes true peaks as linear amplitude. Convert
+        // only for the dBTP label; the meter fill itself remains 0..1 linear.
+        let peak = loudness
+            .true_peak_l
+            .abs()
+            .max(loudness.true_peak_r.abs())
             .clamp(0.0, 1.0);
         self.master_peak.set(peak);
         self.master_gain.set(core.master_gain());
@@ -98,7 +102,7 @@ impl HirariAmeApp {
                         .tracks
                         .get()
                         .iter()
-                        .filter(|t| t.kind == "Bus")
+                        .filter(|t| t.kind == "Bus" || t.kind == "Aux")
                         .nth(self.send_dest.get() as usize)
                         .map(|t| t.id)
                         .unwrap_or(0);

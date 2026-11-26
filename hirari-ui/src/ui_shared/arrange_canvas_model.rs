@@ -17,7 +17,7 @@ pub struct ArrangeCanvasGeometry {
     pub beat_step: f32,
     /// Left edge of the visible window, in beats (clamped).
     pub scroll_beats: f32,
-    /// Width of the lane-header column at the left (104px).
+    /// Width of the lane-header column, scaled with the canvas up to 230px.
     pub header_width: f32,
 }
 
@@ -79,7 +79,7 @@ pub fn arrange_canvas_geometry(
         1.0
     };
     // The timeline area starts after the lane-header column.
-    let header_width = 104.0_f32.min(width);
+    let header_width = (width * 0.21).round().clamp(90.0, 230.0).min(width);
     let timeline_width = (width - header_width).max(0.0);
     let px_per_beat = timeline_width / timeline_end * zoom;
     let visible_beats = if px_per_beat > 0.0 {

@@ -13,6 +13,11 @@ impl HirariAmeApp {
         };
         let synth_engine_core = self.core.clone();
         let synth_engine_button = ButtonView::new(format!("ENGINE: {engine_label}"))
+            .content(View::HStack(vec![
+                icon("synth"),
+                View::Text(format!("ENGINE · {engine_label}")),
+            ]))
+            .tooltip("Choose instrument engine")
             .action_id("synth.engine_cycle")
             .secondary()
             .on_press(move |_| {
@@ -22,7 +27,7 @@ impl HirariAmeApp {
                     let _ = core.set_preview_synth_engine(next);
                 }
             });
-        let mut synth_macros: Vec<View> = vec![synth_engine_button.into()];
+        let mut macro_controls: Vec<View> = Vec::with_capacity(8);
         for index in 0..8u32 {
             let macros_state = self.synth_macros.clone();
             let macro_core = self.core.clone();
@@ -37,12 +42,18 @@ impl HirariAmeApp {
                         let _ = core.set_macro_value(index, value.clamp(0.0, 1.0));
                     }
                 });
-            synth_macros.push(View::HStack(vec![
-                View::Caption(format!("M{}", index + 1)),
+            macro_controls.push(View::VStack(vec![
+                View::HStack(vec![
+                    icon("synth_filter"),
+                    View::Caption(format!("M{}", index + 1)),
+                ]),
                 slider.into(),
             ]));
         }
-        let synth_card = View::Card(vec![View::VStack(synth_macros)]);
+        let synth_card = View::Card(vec![View::VStack(vec![
+            View::HStack(vec![synth_engine_button.into()]),
+            View::grid(4, 10, macro_controls),
+        ])]);
 
         synth_card
     }

@@ -36,7 +36,11 @@ impl HirariAmeApp {
                 "RANGE OK"
             };
             let mut rows = vec![
-                View::Text(format!("SYSTEM · {state}")),
+                View::HStack(vec![
+                    icon("cpu"),
+                    icon("latency"),
+                    View::Text(format!("SYSTEM · {state}")),
+                ]),
                 View::HStack(vec![
                     View::Caption(format!("CPU {cpu:.0}%")),
                     View::Caption(format!("DROP {drops}")),
@@ -56,7 +60,10 @@ impl HirariAmeApp {
             }
             View::Card(rows)
         } else {
-            View::Card(vec![View::Text("SYSTEM · no engine".to_owned())])
+            View::Card(vec![View::HStack(vec![
+                icon("cpu"),
+                View::Text("SYSTEM · no engine".to_owned()),
+            ])])
         };
 
         diagnostics_card

@@ -3,10 +3,32 @@ use crate::ameui::*;
 impl HirariAmeApp {
     pub(crate) fn timeline_view(&self) -> View {
         // Timeline ruler above the arrange canvas: same zoom/scroll as the
-        // canvas (px/beat units in beats-domain mode), 104px lane-header
+        // canvas (px/beat units in beats-domain mode), matching lane-header
         // indent, markers synced to the engine, scrub seeks the engine
         // playhead. The canvas keeps drawing lanes/clips below it.
-        let last_timeline_width = (self.arrange_bounds.2 - 104.0).max(1.0);
+        // `describe()` builds this view before the arrange canvas is painted,
+        // so `arrange_geometry` and `arrange_bounds` are still zero on the
+        // first frame. Derive the same canvas width from the surrounding
+        // layout instead of freezing the fallback header indent into the
+        // TimelineView's state for the lifetime of the window.
+        let viewport_width = self.viewport_width.get() as f32;
+        let browser_width = (viewport_width * 0.143).clamp(148.0, 224.0);
+        let inspector_width = (viewport_width * 0.14).clamp(209.0, 260.0);
+        let estimated_canvas_width =
+            (viewport_width - browser_width - 8.0 - inspector_width - 6.0 - 20.0).max(1.0);
+        let measured_canvas_width = self.arrange_canvas_width.get();
+        let measured_header_width = self.arrange_header_width.get();
+        let canvas_width = if measured_canvas_width > 0 {
+            measured_canvas_width as f32
+        } else {
+            estimated_canvas_width
+        };
+        let header_indent = if measured_header_width > 0 {
+            measured_header_width as f32
+        } else {
+            (estimated_canvas_width * 0.21).round().clamp(90.0, 230.0)
+        };
+        let last_timeline_width = (canvas_width - header_indent).max(1.0);
         let timeline_end_beats = self.timeline_end_beats.get();
         let arrange_zoom = self.arrange_zoom.get();
         let base_px_per_beat = if timeline_end_beats > 0.0 {
@@ -14,7 +36,10 @@ impl HirariAmeApp {
         } else {
             60.0
         };
-        let zoom_px_per_beat = base_px_per_beat * f64::from(arrange_zoom);
+        // AmeUI validates the zoom before the first arrange-canvas layout has
+        // measured its width. Keep the initial fallback inside the public
+        // TimelineView range so the first project frame can render.
+        let zoom_px_per_beat = (base_px_per_beat * f64::from(arrange_zoom)).clamp(0.1, 20_000.0);
         let marker_list = self.markers.get();
         let mut sorted_markers = marker_list.clone();
         sorted_markers.sort_by(|a, b| {
@@ -38,18 +63,13 @@ impl HirariAmeApp {
         let arrange_timeline = TimelineView::new(
             self.playhead_beats.get(),
             f64::from(timeline_end_beats.max(1.0)),
-            24,
+            36,
         )
-        .ruler_height(16)
-        .header_indent(104)
+        .ruler_height(36)
+        .header_indent(header_indent as u32)
         .beats_domain(4, 4)
         .zoom_if(Some(zoom_px_per_beat as f32))
         .offset_if(Some(f64::from(self.arrange_scroll_beats.get())))
-        .markers(
-            sorted_markers
-                .iter()
-                .map(|marker| TimelineMarker::new(marker.beat, marker.label.clone())),
-        )
         .on_scrub(move |beat| {
             if (beat - timeline_playhead.get()).abs() < f64::EPSILON {
                 return;

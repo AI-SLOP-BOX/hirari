@@ -17,6 +17,7 @@ impl HirariAmeApp {
                 });
             let mut rows: Vec<View> = Vec::new();
             rows.push(View::HStack(vec![
+                icon("chord"),
                 View::Text("CHORD LANE".to_owned()),
                 clear_button.into(),
             ]));
