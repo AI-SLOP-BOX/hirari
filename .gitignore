@@ -61,6 +61,9 @@ target/
 *.vst3/
 *.component/
 *.wav
+# The starter project embeds these original loops at compile time; they are
+# required source assets rather than local user media.
+!hirari-ui/resources/demo_audio/*.wav
 *.aiff
 *.flac
 *.ust
