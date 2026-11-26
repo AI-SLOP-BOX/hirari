@@ -784,7 +784,7 @@ mod processor_dispatch_tests {
         assert_eq!(name(KIND_SUB_BASS, 0), "Sub Amount");
         assert_eq!(name(KIND_EQ, 19), "LPF Freq");
         assert_eq!(name(KIND_COMPRESSOR, 7), "");
-        assert_eq!(name(KIND_GATE, 0), "");
+        assert_eq!(name(KIND_GATE, 0), "Threshold");
     }
 
     #[test]

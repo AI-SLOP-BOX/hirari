@@ -709,8 +709,10 @@ mod tests {
 
     #[test]
     fn low_shelf_boosts_the_bass() {
-        let state = eq(&[(2, BAND_LOW_SHELF), (3, 100.0), (4, 9.0), (5, 0.7)]);
-        let input = sine(50.0, SR, 16_384, 0.4);
+        // Keep the test tone well below the shelf knee, and use four exact
+        // cycles in the measurement window so partial-cycle RMS cannot bias it.
+        let state = eq(&[(2, BAND_LOW_SHELF), (3, 200.0), (4, 9.0), (5, 0.7)]);
+        let input = sine(SR / 1_024.0, SR, 16_384, 0.4);
         let mut rig = Rig::filled(&input);
         rig.run(&state);
         let gain = measure_gain_db(rig.tail(), 0.4 / 2.0_f32.sqrt());
@@ -782,15 +784,7 @@ mod tests {
         let state = ParametricEqState::new(SR);
         apply(&state, &[(2, BAND_PEAK), (3, 500.0), (4, 24.0), (5, 0.7)]);
         let frames = BLOCK as usize * 16;
-        let mut rig = Rig::empty(frames);
-        let mut phase = 0.0f64;
-        for frame in rig.left.iter_mut() {
-            *frame = 0.3 * (2.0 * std::f64::consts::PI * 500.0 * phase / SR) as f32;
-            phase += 1.0;
-        }
-        rig.right.copy_from_slice(&rig.left);
-        rig.pointers[0] = rig.left.as_mut_ptr();
-        rig.pointers[1] = rig.right.as_mut_ptr();
+        let mut rig = Rig::filled(&sine(500.0, SR, frames, 0.3));
         for block in 0..16 {
             if block % 2 == 1 {
                 state.set_parameter(4, -24.0);
