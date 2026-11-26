@@ -281,14 +281,14 @@ mod tests {
         unsafe {
             hirari_preview_sampler_set(sampler, short.as_ptr(), short.len(), 44_100.0);
             let first = live.published.load(Ordering::Acquire);
-            assert_eq!(unsafe { &*first }.samples.len(), short.len());
-            assert_eq!(unsafe { &*first }.source_rate, 44_100.0);
+            assert_eq!((&*first).samples.len(), short.len());
+            assert_eq!((&*first).source_rate, 44_100.0);
 
             hirari_preview_sampler_set(sampler, long.as_ptr(), long.len(), 96_000.0);
             let second = live.published.load(Ordering::Acquire);
             assert_ne!(first, second);
-            assert_eq!(unsafe { &*second }.samples.len(), long.len());
-            assert_eq!(unsafe { &*second }.source_rate, 96_000.0);
+            assert_eq!((&*second).samples.len(), long.len());
+            assert_eq!((&*second).source_rate, 96_000.0);
 
             hirari_preview_sampler_reclaim(sampler);
         }
@@ -332,10 +332,16 @@ mod tests {
         let owned = live.owned.lock().expect("preview ownership lock");
         let published = live.published.load(Ordering::Acquire);
         assert!(!published.is_null());
+        assert!(owned
+            .iter()
+            .any(|buffer| std::ptr::eq(buffer.as_ref() as *const PreviewBuffer, published)));
+        drop(owned);
+        unsafe { hirari_preview_sampler_reclaim(sampler) };
+        let owned = live.owned.lock().expect("preview ownership lock");
         assert_eq!(owned.len(), 1);
         assert!(std::ptr::eq(
             owned[0].as_ref() as *const PreviewBuffer,
-            published
+            live.published.load(Ordering::Acquire)
         ));
         drop(owned);
         unsafe {
