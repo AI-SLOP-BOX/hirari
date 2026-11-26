@@ -116,16 +116,21 @@ pub fn arrange_canvas_geometry(
 }
 
 /// The clip under a canvas point, as `(track_id, clip_id)`. Returns `None`
-/// in the ruler band, below the last lane, or on empty lane space, so a
-/// click there keeps its seek meaning. This is the hit-test half of clip
-/// selection; the drag/trim mutations still belong to a later slice.
+/// in the lane header, ruler band, below the last lane, on empty lane space,
+/// or for non-finite coordinates. This is the hit-test half of clip selection;
+/// the drag/trim mutations still belong to a later slice.
 pub fn clip_at(
     tracks: &[ArrangeTrack],
     geometry: &ArrangeCanvasGeometry,
     x: f32,
     y: f32,
 ) -> Option<(u32, i32)> {
-    if geometry.lane_height <= 0.0 || y < geometry.ruler_height {
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < geometry.header_width
+        || geometry.lane_height <= 0.0
+        || y < geometry.ruler_height
+    {
         return None;
     }
     let lane = ((y - geometry.ruler_height) / geometry.lane_height) as usize;

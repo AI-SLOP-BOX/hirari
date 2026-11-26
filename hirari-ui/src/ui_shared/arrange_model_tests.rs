@@ -294,10 +294,13 @@ fn clip_at_finds_clip_under_point() {
     assert_eq!(clip_at(&tracks, &geometry, 157.71875, 50.0), None);
     assert_eq!(clip_at(&tracks, &geometry, 10.0, 10.0), None);
     assert_eq!(clip_at(&tracks, &geometry, 10.0, 200.0), None);
-    // Zoom 2 (8.375 px/beat) scrolled 8: clip b (8..12) starts at
-    // the header edge; beat 8.5 is at x=108.1875.
+    assert_eq!(clip_at(&tracks, &geometry, 133.0, 50.0), None);
+    assert_eq!(clip_at(&tracks, &geometry, f32::NAN, 50.0), None);
+    assert_eq!(clip_at(&tracks, &geometry, 141.90625, f32::INFINITY), None);
+    // Zoom 2 (7.90625 px/beat) scrolled 8: clip b (8..12) starts at
+    // the header edge; beat 8.5 is at x=138.953125.
     let geometry = arrange_canvas_geometry(640.0, 124.0, 128.0, 1, 2.0, 8.0);
-    assert_eq!(clip_at(&tracks, &geometry, 108.1875, 50.0), Some((7, 2)));
+    assert_eq!(clip_at(&tracks, &geometry, 138.953125, 50.0), Some((7, 2)));
 }
 
 #[test]
@@ -313,8 +316,8 @@ fn parses_trim_window_from_layout() {
 
 #[test]
 fn trim_edge_only_on_wide_clip_edges() {
-    // 4.1875 px/beat: clip 0..4 beats spans the header edge x=104
-    // to x=120.75, edges within 6px of either side.
+    // 3.953125 px/beat: clip 0..4 beats spans the header edge x=134
+    // to x=149.8125, with 6px handles on either side.
     let geometry = arrange_canvas_geometry(640.0, 124.0, 128.0, 1, 1.0, 0.0);
     let clip = ArrangeClip {
         id: 1,
@@ -334,15 +337,18 @@ fn trim_edge_only_on_wide_clip_edges() {
         loop_count: 1,
         gain: 1.0,
     };
-    assert_eq!(trim_edge_at(&geometry, &clip, 107.0), Some(TrimEdge::Left));
-    assert_eq!(trim_edge_at(&geometry, &clip, 118.0), Some(TrimEdge::Right));
-    assert_eq!(trim_edge_at(&geometry, &clip, 112.0), None);
+    assert_eq!(trim_edge_at(&geometry, &clip, 137.0), Some(TrimEdge::Left));
+    assert_eq!(trim_edge_at(&geometry, &clip, 147.0), Some(TrimEdge::Right));
+    assert_eq!(trim_edge_at(&geometry, &clip, 142.0), None);
     // A 1-beat clip is narrower than both zones: no trim.
     let narrow = ArrangeClip {
         length_beats: 1.0,
         ..clip
     };
-    assert_eq!(trim_edge_at(&geometry, &narrow, 2.0), None);
+    assert_eq!(
+        trim_edge_at(&geometry, &narrow, geometry.x_for_beat(0.5)),
+        None
+    );
 }
 
 #[test]
