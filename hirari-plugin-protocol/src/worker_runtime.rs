@@ -10,6 +10,10 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::thread;
 use std::time::Duration;
 
+#[path = "worker_descriptor_policy.rs"]
+mod worker_descriptor_policy;
+pub(crate) use worker_descriptor_policy::hirari_plugin_worker_close_unexpected_fds;
+
 #[cfg(unix)]
 #[repr(C)]
 struct WorkerRLimit {
@@ -22,6 +26,7 @@ unsafe extern "C" {
     fn getrlimit(resource: i32, limit: *mut WorkerRLimit) -> i32;
     fn setrlimit(resource: i32, limit: *const WorkerRLimit) -> i32;
     fn close(fd: i32) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn shm_open(name: *const c_char, flags: i32, mode: u32) -> i32;
     fn mmap(
         address: *mut c_void,
@@ -42,8 +47,30 @@ const RLIMIT_NOFILE: i32 = 8;
 const RLIMIT_CORE: i32 = 4;
 #[cfg(target_os = "linux")]
 const RLIMIT_AS: i32 = 9;
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 const RLIMIT_AS: i32 = 5;
+
+/// Lower both sides of a resource limit to the policy cap. Lowering only the
+/// soft limit leaves the inherited hard maximum available to untrusted code.
+#[cfg(unix)]
+fn apply_capped_limit<G, S>(get: &mut G, set: &mut S, resource: i32, cap: u64) -> bool
+where
+    G: FnMut(i32, &mut WorkerRLimit) -> i32,
+    S: FnMut(i32, &WorkerRLimit) -> i32,
+{
+    let mut inherited = WorkerRLimit {
+        current: 0,
+        maximum: 0,
+    };
+    if get(resource, &mut inherited) != 0 {
+        return false;
+    }
+    let limited = WorkerRLimit {
+        current: inherited.current.min(cap),
+        maximum: inherited.maximum.min(cap),
+    };
+    set(resource, &limited) == 0
+}
 
 /// Applies the worker's process limits through injected syscalls so the
 /// fail-closed behavior can be tested without changing the test process.
@@ -64,55 +91,24 @@ where
         return false;
     }
 
-    let mut files = WorkerRLimit {
-        current: 0,
-        maximum: 0,
-    };
-    if get(RLIMIT_NOFILE, &mut files) != 0 {
-        return false;
-    }
-    if files.current > 64
-        && set(
-            RLIMIT_NOFILE,
-            &WorkerRLimit {
-                current: 64,
-                maximum: files.maximum,
-            },
-        ) != 0
-    {
+    if !apply_capped_limit(&mut get, &mut set, RLIMIT_NOFILE, 64) {
         return false;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let mut memory = WorkerRLimit {
-            current: 0,
-            maximum: 0,
-        };
-        let cap = 2u64 * 1024 * 1024 * 1024;
-        if get(RLIMIT_AS, &mut memory) != 0 {
-            return false;
-        }
-        if memory.current > cap
-            && set(
-                RLIMIT_AS,
-                &WorkerRLimit {
-                    current: cap,
-                    maximum: memory.maximum,
-                },
-            ) != 0
-        {
-            return false;
-        }
+    // Darwin exposes RLIMIT_AS but rejects writes with EINVAL. Requiring that
+    // unsupported limit would prevent every macOS worker from starting.
+    #[cfg(target_os = "linux")]
+    if !apply_capped_limit(&mut get, &mut set, RLIMIT_AS, 2u64 * 1024 * 1024 * 1024) {
+        return false;
     }
 
     true
 }
 
 /// Apply the worker's existing process limits before loading untrusted plugin
-/// code. The generous address-space cap remains Linux/macOS-only. Any failed
-/// read or write fails closed so the worker never loads a plugin without the
-/// requested limits in place.
+/// code. Any failed read or write for a supported limit fails closed. Linux
+/// also receives an address-space cap; Darwin rejects RLIMIT_AS writes, so the
+/// macOS worker must not treat that unsupported limit as a startup requirement.
 #[no_mangle]
 pub extern "C" fn hirari_plugin_worker_apply_limits() -> bool {
     #[cfg(unix)]
@@ -126,6 +122,23 @@ pub extern "C" fn hirari_plugin_worker_apply_limits() -> bool {
     {
         false
     }
+}
+
+/// Open the named mailbox fallback without relying on `shm_open` supporting
+/// `O_CLOEXEC` (Darwin rejects that flag). Startup is single-threaded, so the
+/// descriptor cannot race another exec before FD_CLOEXEC is installed.
+#[cfg(unix)]
+unsafe fn open_named_shared_memory(name: *const c_char) -> i32 {
+    let fd = unsafe { shm_open(name, libc::O_RDWR, 0) };
+    if fd < 0 {
+        return fd;
+    }
+    let flags = unsafe { fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != 0 {
+        unsafe { close(fd) };
+        return -1;
+    }
+    fd
 }
 
 /// Validate and map the shared audio block, falling back to its named shared
@@ -152,7 +165,7 @@ pub unsafe extern "C" fn hirari_plugin_worker_map_shared(
             mapped = mmap(core::ptr::null_mut(), minimum_size, 1 | 2, 1, fd, 0);
         }
         if mapped as isize == -1 && !name.is_null() {
-            let named_fd = shm_open(name, 2, 0);
+            let named_fd = open_named_shared_memory(name);
             if named_fd >= 0 {
                 attempted = true;
                 fallback_fd = named_fd;

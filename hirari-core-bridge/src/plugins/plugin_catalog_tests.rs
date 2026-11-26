@@ -81,6 +81,146 @@ mod tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod parameter_probe_process_tests {
+    use super::run_parameter_probe;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn run_script(body: &str, timeout: Duration, maximum_bytes: usize) -> Option<String> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let script = std::env::temp_dir().join(format!(
+            "hirari-parameter-probe-{}-{nonce}.sh",
+            std::process::id()
+        ));
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result =
+            run_parameter_probe(Path::new(&script), "fixture.clap", timeout, maximum_bytes);
+        let _ = std::fs::remove_file(script);
+        result
+    }
+
+    #[test]
+    fn parameter_probe_reads_bounded_json_and_clears_the_environment() {
+        const SENTINEL: &str = "HIRARI_PARAMETER_PROBE_PRIVATE_SENTINEL";
+        let previous = std::env::var_os(SENTINEL);
+        std::env::set_var(SENTINEL, "must-not-reach-plugin");
+        let output = run_script(
+            "test -z \"${HIRARI_PARAMETER_PROBE_PRIVATE_SENTINEL+x}\" || exit 9\nprintf '{\"parameters\":[]}\\n'",
+            Duration::from_secs(2),
+            1024,
+        );
+        match previous {
+            Some(value) => std::env::set_var(SENTINEL, value),
+            None => std::env::remove_var(SENTINEL),
+        }
+        assert_eq!(output.as_deref(), Some("{\"parameters\":[]}"));
+    }
+
+    #[test]
+    fn parameter_probe_kills_a_worker_that_exceeds_its_deadline() {
+        let started = Instant::now();
+        assert!(run_script(
+            "sleep 5\nprintf '{\"parameters\":[]}\\n'",
+            Duration::from_millis(50),
+            1024,
+        )
+        .is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn parameter_probe_rejects_oversized_output() {
+        assert!(run_script(
+            "dd if=/dev/zero bs=4096 count=1 2>/dev/null",
+            Duration::from_secs(2),
+            1024,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parameter_probe_kills_descendants_that_outlive_the_worker() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!(
+            "hirari-parameter-probe-descendant-{}-{nonce}",
+            std::process::id()
+        ));
+        let body = format!(
+            "(sleep 0.3; printf survived > '{}') & wait",
+            marker.display()
+        );
+        assert!(run_script(&body, Duration::from_millis(50), 1024).is_none());
+        std::thread::sleep(Duration::from_millis(400));
+        let survived = marker.exists();
+        let _ = std::fs::remove_file(marker);
+        assert!(!survived, "probe descendant outlived its process group");
+    }
+
+    #[test]
+    fn successful_parameter_probe_also_kills_detached_output_descendants() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!(
+            "hirari-parameter-probe-success-descendant-{}-{nonce}",
+            std::process::id()
+        ));
+        let body = format!(
+            "(sleep 0.3; printf survived > '{}') >/dev/null 2>&1 & printf '{{\"parameters\":[]}}'",
+            marker.display()
+        );
+        assert_eq!(
+            run_script(&body, Duration::from_secs(2), 1024).as_deref(),
+            Some("{\"parameters\":[]}")
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        let survived = marker.exists();
+        let _ = std::fs::remove_file(marker);
+        assert!(!survived, "successful probe left a descendant running");
+    }
+
+    #[test]
+    fn exit_observation_keeps_the_worker_reapable() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let state = loop {
+            let state = super::observe_probe_child(child.id());
+            if state != super::ProbeChildState::Running {
+                break state;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(state, super::ProbeChildState::Exited { succeeded: true });
+        assert!(child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn parameter_probe_rejects_failure_and_malformed_output() {
+        assert!(run_script("exit 7", Duration::from_secs(2), 1024).is_none());
+        assert!(run_script("printf 'not-json\\n'", Duration::from_secs(2), 1024).is_none());
+    }
+}
+
 #[cfg(test)]
 mod collection_tests {
     use super::{PluginCollectionManager, DEFAULT_PLUGIN_COLLECTION_ID};

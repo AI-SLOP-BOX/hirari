@@ -41,6 +41,9 @@ fn plugin_worker_environment_is_allowlisted() {
         "HIRARI_PLUGIN_TEST_FAULTS",
         "HIRARI_PLUGIN_WORKER_CRASH_AFTER_BLOCKS",
         "HIRARI_PLUGIN_WORKER_DELAY_MS",
+        "HIRARI_CLAP_FIXTURE_CRASH",
+        "HIRARI_CLAP_FIXTURE_DELAY_MS",
+        "HIRARI_CLAP_FIXTURE_STATE_DELAY_MS",
     ] {
         assert!(
             plugin_worker_environment_key_allowed(OsStr::new(key)),

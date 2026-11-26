@@ -338,8 +338,19 @@ impl SandboxHost {
     }
 }
 
+#[cfg(unix)]
+#[path = "plugin_sandbox_supervision.rs"]
+mod supervision;
+#[cfg(unix)]
+use supervision::{
+    configure_spawn_attributes, configure_spawn_file_actions, create_cloexec_pipe, wait_for_child,
+    ChildWait,
+};
 #[path = "plugin_sandbox_lifecycle.rs"]
 mod lifecycle;
+#[cfg(all(test, unix))]
+#[path = "plugin_sandbox_lifecycle_tests.rs"]
+mod lifecycle_tests;
 #[path = "plugin_sandbox_process.rs"]
 mod process;
 
@@ -381,6 +392,13 @@ impl Drop for TransitionGuard<'_> {
     }
 }
 
+/// Lifecycle diagnostics are opt-in so normal host runs stay quiet.
+fn debug_log(message: impl AsRef<str>) {
+    if std::env::var_os("HIRARI_PLUGIN_DEBUG").is_some() {
+        eprintln!("[hirari-plugin-host] {}", message.as_ref());
+    }
+}
+
 #[cfg(unix)]
 fn usleep(microseconds: u32) {
     unsafe {
@@ -406,26 +424,7 @@ fn duplicate_spawn_source(descriptor: i32) -> i32 {
 }
 
 #[cfg(unix)]
-fn wait_for_child(child: i32, reaped: &mut bool) -> Option<bool> {
-    let mut status = 0;
-    let result = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
-    if result == child {
-        *reaped = true;
-        return Some(true);
-    }
-    if result == 0 {
-        return Some(false);
-    }
-    let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    if error == libc::EINTR || error == libc::ECHILD {
-        None
-    } else {
-        Some(false)
-    }
-}
-
-#[cfg(unix)]
-fn plugin_worker_environment_key_allowed(key: &std::ffi::OsStr) -> bool {
+pub(crate) fn plugin_worker_environment_key_allowed(key: &std::ffi::OsStr) -> bool {
     let Some(key) = key.to_str() else {
         return false;
     };
@@ -453,7 +452,20 @@ fn plugin_worker_environment_key_allowed(key: &std::ffi::OsStr) -> bool {
             | "HIRARI_PLUGIN_TEST_FAULTS"
             | "HIRARI_PLUGIN_WORKER_CRASH_AFTER_BLOCKS"
             | "HIRARI_PLUGIN_WORKER_DELAY_MS"
+            | "HIRARI_CLAP_FIXTURE_CRASH"
+            | "HIRARI_CLAP_FIXTURE_DELAY_MS"
+            | "HIRARI_CLAP_FIXTURE_STATE_DELAY_MS"
     )
+}
+
+#[cfg(unix)]
+pub(crate) fn configure_worker_command(command: &mut std::process::Command) {
+    command.env_clear();
+    for (key, value) in std::env::vars_os() {
+        if plugin_worker_environment_key_allowed(&key) {
+            command.env(key, value);
+        }
+    }
 }
 
 #[cfg(unix)]

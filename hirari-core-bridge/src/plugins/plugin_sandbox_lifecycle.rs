@@ -45,10 +45,7 @@ impl SandboxHost {
                 "clap" | "CLAP" => "CLAP",
                 _ => "",
             };
-            if !crate::plugin_admission::safe_candidate(
-                Path::new(&control.plugin_path),
-                expected,
-            ) {
+            if !crate::plugin_admission::safe_candidate(Path::new(&control.plugin_path), expected) {
                 self.failure
                     .store(FAILURE_INVALID_PLUGIN_PATH, Ordering::Release);
                 return false;
@@ -66,21 +63,22 @@ impl SandboxHost {
         if !self.create_shared_memory(control) {
             self.release_shared(control);
             self.close_ipc_fds(control);
-            self.failure
-                .store(FAILURE_SPAWN_FAILED, Ordering::Release);
+            self.failure.store(FAILURE_SPAWN_FAILED, Ordering::Release);
             return false;
         }
 
         let mut parent_to_child = [-1i32; 2];
         let mut child_to_parent = [-1i32; 2];
-        if unsafe { libc::pipe(parent_to_child.as_mut_ptr()) } != 0
-            || unsafe { libc::pipe(child_to_parent.as_mut_ptr()) } != 0
+        if !create_cloexec_pipe(&mut parent_to_child) || !create_cloexec_pipe(&mut child_to_parent)
         {
+            debug_log(format!(
+                "IPC pipe setup failed: {}",
+                std::io::Error::last_os_error()
+            ));
             self.close_pipes(&mut parent_to_child, &mut child_to_parent);
             self.release_shared(control);
             self.close_ipc_fds(control);
-            self.failure
-                .store(FAILURE_SPAWN_FAILED, Ordering::Release);
+            self.failure.store(FAILURE_SPAWN_FAILED, Ordering::Release);
             return false;
         }
 
@@ -90,14 +88,17 @@ impl SandboxHost {
         let spawn_status_fd = duplicate_spawn_source(child_to_parent[1]);
         let spawn_shared_fd = duplicate_spawn_source(control.shared_fd);
         if spawn_control_fd < 0 || spawn_status_fd < 0 || spawn_shared_fd < 0 {
+            debug_log(format!(
+                "spawn descriptor duplication failed: control={spawn_control_fd} status={spawn_status_fd} shared={spawn_shared_fd}: {}",
+                std::io::Error::last_os_error()
+            ));
             close_fd(spawn_control_fd);
             close_fd(spawn_status_fd);
             close_fd(spawn_shared_fd);
             self.close_pipes(&mut parent_to_child, &mut child_to_parent);
             self.release_shared(control);
             self.close_ipc_fds(control);
-            self.failure
-                .store(FAILURE_SPAWN_FAILED, Ordering::Release);
+            self.failure.store(FAILURE_SPAWN_FAILED, Ordering::Release);
             return false;
         }
 
@@ -105,17 +106,23 @@ impl SandboxHost {
         const STATUS_FD: i32 = 11;
         const SHARED_FD: i32 = 12;
         let mut actions = std::mem::MaybeUninit::<libc::posix_spawn_file_actions_t>::uninit();
-        let mut actions_ok =
+        let actions_initialized =
             unsafe { libc::posix_spawn_file_actions_init(actions.as_mut_ptr()) } == 0;
-        if actions_ok {
-            let actions = unsafe { actions.assume_init_mut() };
-            actions_ok = unsafe {
-                libc::posix_spawn_file_actions_adddup2(actions, spawn_control_fd, CONTROL_FD) == 0
-                    && libc::posix_spawn_file_actions_adddup2(actions, spawn_status_fd, STATUS_FD)
-                        == 0
-                    && libc::posix_spawn_file_actions_adddup2(actions, spawn_shared_fd, SHARED_FD)
-                        == 0
-            };
+        let mut actions_ready = actions_initialized;
+        if actions_ready {
+            actions_ready = configure_spawn_file_actions(
+                actions.as_mut_ptr(),
+                spawn_control_fd,
+                spawn_status_fd,
+                spawn_shared_fd,
+            );
+        }
+        let mut attributes = std::mem::MaybeUninit::<libc::posix_spawnattr_t>::uninit();
+        let attributes_initialized =
+            actions_ready && unsafe { libc::posix_spawnattr_init(attributes.as_mut_ptr()) } == 0;
+        let mut attributes_ready = attributes_initialized;
+        if attributes_ready {
+            attributes_ready = configure_spawn_attributes(attributes.as_mut_ptr());
         }
 
         let format = worker_format(&control.plugin_path, &control.requested_format);
@@ -156,13 +163,13 @@ impl SandboxHost {
 
         let mut child: libc::pid_t = -1;
         let helper_c = CString::new(helper_path).unwrap_or_default();
-        let spawn_result = if actions_ok {
+        let spawn_result = if actions_ready && attributes_ready {
             unsafe {
                 libc::posix_spawn(
                     &mut child,
                     helper_c.as_ptr(),
                     actions.as_ptr(),
-                    std::ptr::null(),
+                    attributes.as_ptr(),
                     argv.as_mut_ptr(),
                     environment.as_ptr(),
                 )
@@ -171,7 +178,15 @@ impl SandboxHost {
             libc::EINVAL
         };
         drop(environment_owned);
-        if actions_ok {
+        debug_log(format!(
+            "posix_spawn result={spawn_result} child={child} actions_ready={actions_ready} attributes_ready={attributes_ready}"
+        ));
+        if attributes_initialized {
+            unsafe {
+                libc::posix_spawnattr_destroy(attributes.assume_init_mut());
+            }
+        }
+        if actions_initialized {
             unsafe {
                 libc::posix_spawn_file_actions_destroy(actions.assume_init_mut());
             }
@@ -184,8 +199,7 @@ impl SandboxHost {
             self.close_pipes(&mut parent_to_child, &mut child_to_parent);
             self.release_shared(control);
             self.close_ipc_fds(control);
-            self.failure
-                .store(FAILURE_SPAWN_FAILED, Ordering::Release);
+            self.failure.store(FAILURE_SPAWN_FAILED, Ordering::Release);
             return false;
         }
 
@@ -231,14 +245,13 @@ impl SandboxHost {
     #[cfg(unix)]
     pub(crate) fn create_shared_memory(&self, control: &mut Control) -> bool {
         let counter = SHARED_NAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-        control.shared_name = format!(
-            "/hirari_plugin_{}_{}",
-            std::process::id(),
-            counter
-        );
+        control.shared_name = format!("/hirari_plugin_{}_{}", std::process::id(), counter);
         let Ok(name) = CString::new(control.shared_name.clone()) else {
+            debug_log("shared-memory name is invalid");
             return false;
         };
+        // Darwin's shm_open rejects O_CLOEXEC even though open(2) accepts it.
+        // Set FD_CLOEXEC immediately after creation, before any spawn can run.
         let fd = unsafe {
             libc::shm_open(
                 name.as_ptr(),
@@ -247,11 +260,28 @@ impl SandboxHost {
             )
         };
         if fd < 0 {
+            debug_log(format!(
+                "shm_open({}) failed: {}",
+                control.shared_name,
+                std::io::Error::last_os_error()
+            ));
             return false;
         }
         control.shared_fd = fd;
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != 0 {
+            debug_log(format!(
+                "shared-memory FD_CLOEXEC setup failed: {}",
+                std::io::Error::last_os_error()
+            ));
+            return false;
+        }
         let length = std::mem::size_of::<SharedAudioBlock>();
         if unsafe { libc::ftruncate(fd, length as libc::off_t) } != 0 {
+            debug_log(format!(
+                "ftruncate({length}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
             return false;
         }
         let mapped = unsafe {
@@ -265,6 +295,10 @@ impl SandboxHost {
             )
         };
         if mapped == libc::MAP_FAILED {
+            debug_log(format!(
+                "mmap({length}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
             return false;
         }
         let mapped = mapped.cast::<SharedAudioBlock>();
@@ -318,36 +352,43 @@ impl SandboxHost {
             return;
         }
         let child = control.pid;
-        unsafe {
-            libc::kill(child, libc::SIGTERM);
-        }
-        let mut reaped = false;
-        for _ in 0..100 {
-            if let Some(finished) = wait_for_child(child, &mut reaped) {
-                if finished {
-                    reaped = true;
-                    break;
-                }
-            }
-            usleep(5000);
-        }
-        if !reaped {
+        let mut last_wait = wait_for_child(child);
+        if matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
             unsafe {
-                libc::kill(child, libc::SIGKILL);
+                libc::kill(child, libc::SIGTERM);
             }
             for _ in 0..100 {
-                if let Some(finished) = wait_for_child(child, &mut reaped) {
-                    if finished {
-                        reaped = true;
-                        break;
-                    }
+                last_wait = wait_for_child(child);
+                if !matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
+                    break;
                 }
                 usleep(5000);
             }
         }
+        let mut reaped = matches!(last_wait, ChildWait::Exited | ChildWait::Absent);
+        if matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
+            // Only signal while waitpid still proves this is our live child.
+            // ECHILD or an unexpected wait error must never turn a stale PID
+            // into a signal aimed at an unrelated process.
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+            }
+            for _ in 0..100 {
+                last_wait = wait_for_child(child);
+                if !matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
+                    break;
+                }
+                usleep(5000);
+            }
+            reaped = matches!(last_wait, ChildWait::Exited | ChildWait::Absent);
+        }
         if !reaped && self.failure() == FAILURE_NONE {
-            self.failure
-                .store(FAILURE_PROCESS_EXITED, Ordering::Release);
+            let failure = if last_wait == ChildWait::Failed {
+                FAILURE_PROCESS_FAILED
+            } else {
+                FAILURE_PROCESS_EXITED
+            };
+            self.failure.store(failure, Ordering::Release);
         }
         control.pid = -1;
         self.process_alive.store(false, Ordering::SeqCst);
@@ -364,7 +405,11 @@ impl SandboxHost {
     }
 
     #[cfg(unix)]
-    pub(crate) fn close_pipes(&self, parent_to_child: &mut [i32; 2], child_to_parent: &mut [i32; 2]) {
+    pub(crate) fn close_pipes(
+        &self,
+        parent_to_child: &mut [i32; 2],
+        child_to_parent: &mut [i32; 2],
+    ) {
         close_fd(parent_to_child[0]);
         close_fd(parent_to_child[1]);
         close_fd(child_to_parent[0]);
@@ -404,15 +449,30 @@ impl SandboxHost {
             events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
             revents: 0,
         };
-        let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+        let result = loop {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32;
+            let result = unsafe { libc::poll(&mut descriptor, 1, remaining) };
+            if result < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                && Instant::now() < deadline
+            {
+                continue;
+            }
+            break result;
+        };
+        debug_log(format!(
+            "readiness poll result={result} revents={:#x} pid={}",
+            descriptor.revents, control.pid
+        ));
         if result <= 0 {
             return false;
         }
         if descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-            let mut status = 0;
-            if control.pid > 0 && unsafe { libc::waitpid(control.pid, &mut status, libc::WNOHANG) }
-                == control.pid
-            {
+            if control.pid > 0 && wait_for_child(control.pid) == ChildWait::Exited {
                 self.failure
                     .store(FAILURE_PROCESS_EXITED, Ordering::Release);
             }
@@ -422,7 +482,16 @@ impl SandboxHost {
             return false;
         }
         let mut response = 0u8;
-        let read = unsafe { libc::read(control.status_fd, (&mut response as *mut u8).cast(), 1) };
+        let read = loop {
+            let read =
+                unsafe { libc::read(control.status_fd, (&mut response as *mut u8).cast(), 1) };
+            if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            break read;
+        };
+        debug_log(format!("readiness read={read} response={response:#x}"));
         if read != 1 {
             return false;
         }
@@ -462,35 +531,36 @@ impl SandboxHost {
         if !self.is_alive() || child <= 0 {
             return false;
         }
-        let mut status = 0;
-        let result = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
-        if result == 0 {
-            let shared = self.shared();
-            if !shared.is_null() {
-                let shared = unsafe { &*shared };
-                let heartbeat = shared.heartbeat.load(Ordering::Acquire);
-                if heartbeat != control.last_heartbeat {
-                    control.last_heartbeat = heartbeat;
-                    control.last_heartbeat_time = Instant::now();
+        let failure = match wait_for_child(child) {
+            ChildWait::Running => {
+                let shared = self.shared();
+                if !shared.is_null() {
+                    let shared = unsafe { &*shared };
+                    let heartbeat = shared.heartbeat.load(Ordering::Acquire);
+                    if heartbeat != control.last_heartbeat {
+                        control.last_heartbeat = heartbeat;
+                        control.last_heartbeat_time = Instant::now();
+                    }
+                    let requested = shared.request_sequence.load(Ordering::Acquire);
+                    let completed = shared.completed_sequence.load(Ordering::Acquire);
+                    if completed != control.last_completed_sequence {
+                        control.last_completed_sequence = completed;
+                        control.last_progress_time = Instant::now();
+                    } else if requested != completed
+                        && control.last_progress_time.elapsed() > Duration::from_millis(250)
+                    {
+                        self.failure.store(FAILURE_PROCESS_HUNG, Ordering::Release);
+                        self.stop_locked(control);
+                        return false;
+                    }
                 }
-                let requested = shared.request_sequence.load(Ordering::Acquire);
-                let completed = shared.completed_sequence.load(Ordering::Acquire);
-                if completed != control.last_completed_sequence {
-                    control.last_completed_sequence = completed;
-                    control.last_progress_time = Instant::now();
-                } else if requested != completed
-                    && control.last_progress_time.elapsed() > Duration::from_millis(250)
-                {
-                    self.failure
-                        .store(FAILURE_PROCESS_HUNG, Ordering::Release);
-                    self.stop_locked(control);
-                    return false;
-                }
+                return true;
             }
-            return true;
-        }
-        self.failure
-            .store(FAILURE_PROCESS_EXITED, Ordering::Release);
+            ChildWait::Interrupted => return true,
+            ChildWait::Exited => FAILURE_PROCESS_EXITED,
+            ChildWait::Absent | ChildWait::Failed => FAILURE_PROCESS_FAILED,
+        };
+        self.failure.store(failure, Ordering::Release);
         control.pid = -1;
         self.process_alive.store(false, Ordering::SeqCst);
         while self.process_calls.load(Ordering::SeqCst) != 0
@@ -701,7 +771,12 @@ impl SandboxHost {
     /// failed worker latches the processor, and a dead mailbox invalidates the
     /// input MIDI so it cannot leak into the recovery block.
 
-        pub(in crate::plugin_sandbox_host) fn observe_block(&self, deadline_missed: bool, completed_late: bool, produced: bool) -> u32 {
+    pub(in crate::plugin_sandbox_host) fn observe_block(
+        &self,
+        deadline_missed: bool,
+        completed_late: bool,
+        produced: bool,
+    ) -> u32 {
         if deadline_missed || completed_late {
             self.consecutive_overruns.fetch_add(1, Ordering::AcqRel);
         } else if produced {

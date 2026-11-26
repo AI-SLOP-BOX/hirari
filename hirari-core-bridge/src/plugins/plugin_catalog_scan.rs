@@ -1,7 +1,185 @@
+const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_PROBE_TIMEOUT_MS: u64 = 30_000;
+
+fn probe_timeout() -> std::time::Duration {
+    let milliseconds = std::env::var("HIRARI_PLUGIN_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS)
+        .clamp(100, 120_000);
+    std::time::Duration::from_millis(milliseconds)
+}
+
+#[cfg(unix)]
+fn drain_probe_stdout<R: std::io::Read>(
+    stdout: &mut R,
+    output: &mut Vec<u8>,
+    maximum_bytes: usize,
+    deadline: std::time::Instant,
+) -> bool {
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        let mut chunk = [0_u8; 16 * 1024];
+        match stdout.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(count) => {
+                if output.len().saturating_add(count) > maximum_bytes {
+                    return false;
+                }
+                output.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeChildState {
+    Unobserved,
+    Running,
+    Exited { succeeded: bool },
+    Absent,
+    Failed,
+}
+
+/// Observe exit without reaping the worker. Keeping its PID reserved until the
+/// process-group cleanup runs prevents a stale PID/PGID from targeting an
+/// unrelated process after `Child::try_wait` has already reaped the leader.
+#[cfg(unix)]
+fn observe_probe_child(child: u32) -> ProbeChildState {
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child as libc::id_t,
+                information.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            let information = unsafe { information.assume_init() };
+            return if information.si_pid == 0 {
+                ProbeChildState::Running
+            } else {
+                ProbeChildState::Exited {
+                    succeeded: information.si_code == libc::CLD_EXITED
+                        && information.si_status == 0,
+                }
+            };
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return match error.raw_os_error() {
+            Some(libc::ECHILD) => ProbeChildState::Absent,
+            _ => ProbeChildState::Failed,
+        };
+    }
+}
+
+#[cfg(unix)]
+fn finish_probe_child(child: &mut std::process::Child, state: ProbeChildState) {
+    if state != ProbeChildState::Absent {
+        // The worker is the group leader. Signal the group before reaping it so
+        // descendants cannot outlive a successful or rejected probe. An
+        // observed zombie still reserves its PID/PGID, making this signal safe.
+        let process_group = -(child.id() as libc::pid_t);
+        unsafe {
+            libc::kill(process_group, libc::SIGKILL);
+        }
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn run_parameter_probe(
+    candidate: &std::path::Path,
+    path: &str,
+    timeout: std::time::Duration,
+    maximum_bytes: usize,
+) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(candidate);
+    command
+        .arg("--params")
+        .arg(path)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::plugin_sandbox_host::configure_worker_command(&mut command);
+    let mut child = command.spawn().ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        finish_probe_child(&mut child, ProbeChildState::Unobserved);
+        return None;
+    };
+    let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0
+    {
+        finish_probe_child(&mut child, ProbeChildState::Unobserved);
+        return None;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut output = Vec::new();
+    let state = loop {
+        if !drain_probe_stdout(&mut stdout, &mut output, maximum_bytes, deadline) {
+            finish_probe_child(&mut child, ProbeChildState::Unobserved);
+            return None;
+        }
+        let state = observe_probe_child(child.id());
+        if state == ProbeChildState::Running {
+            if std::time::Instant::now() >= deadline {
+                finish_probe_child(&mut child, state);
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        break state;
+    };
+    // Clean up the whole group even after a clean worker exit. A plugin may
+    // have redirected a descendant's stdout and left it running independently.
+    finish_probe_child(&mut child, state);
+    // A descendant can inherit the pipe even after the worker exits. Keep the
+    // final drain bounded instead of waiting indefinitely for EOF.
+    let final_drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    if !drain_probe_stdout(
+        &mut stdout,
+        &mut output,
+        maximum_bytes,
+        final_drain_deadline,
+    ) {
+        return None;
+    }
+    if state != (ProbeChildState::Exited { succeeded: true }) {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&output).ok()?;
+    if value
+        .get("parameters")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
 /// One-shot parameter discovery through the packaged worker's `--params`
 /// probe. Returns the worker's JSON line when it exits cleanly with a
-/// parseable document; `None` covers missing workers, load failures and
-/// malformed output alike.
+/// parseable document; `None` covers missing workers, load failures,
+/// timeouts, oversized output and malformed output alike.
 pub(crate) fn probe_worker_parameters(path: &str) -> Option<String> {
     if path.trim().is_empty() {
         return None;
@@ -28,26 +206,16 @@ pub(crate) fn probe_worker_parameters(path: &str) -> Option<String> {
         if !seen.insert(candidate.clone()) {
             continue;
         }
-        let Ok(output) = std::process::Command::new(candidate)
-            .arg("--params")
-            .arg(path)
-            .output()
-        else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-            continue;
-        };
-        if value.get("parameters").is_some_and(serde_json::Value::is_array) {
-            return Some(value.to_string());
+        #[cfg(unix)]
+        let output = run_parameter_probe(&candidate, path, probe_timeout(), MAX_PROBE_OUTPUT_BYTES);
+        #[cfg(not(unix))]
+        let output: Option<String> = None;
+        if let Some(output) = output {
+            return Some(output);
         }
     }
     None
 }
-
 
 fn quarantine_file() -> PathBuf {
     if let Some(path) = std::env::var_os("HIRARI_PLUGIN_QUARANTINE_FILE") {

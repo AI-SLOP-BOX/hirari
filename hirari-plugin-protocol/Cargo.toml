@@ -21,6 +21,9 @@ required-features = ["worker-runtime"]
 [features]
 worker-runtime = []
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # AudioUnit v2 hosting for sandboxed AU packages is owned by this crate's
 # worker runtime; the raw AudioToolbox/CoreFoundation surface comes from

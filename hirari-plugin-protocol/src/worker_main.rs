@@ -60,11 +60,11 @@ use crate::clap_loader::{
     hirari_plugin_resolve_image_path, hirari_plugin_resolved_image_free,
 };
 use crate::worker_runtime::{
-    hirari_plugin_worker_apply_limits, hirari_plugin_worker_load_failure,
-    hirari_plugin_worker_map_shared, hirari_plugin_worker_parse_args,
-    hirari_plugin_worker_parse_error_text, hirari_plugin_worker_run,
-    hirari_plugin_worker_unmap_shared, WorkerBackend, WorkerFaultConfig, WorkerLaunchOptions,
-    WORKER_FORMAT_UNSUPPORTED,
+    hirari_plugin_worker_apply_limits, hirari_plugin_worker_close_unexpected_fds,
+    hirari_plugin_worker_load_failure, hirari_plugin_worker_map_shared,
+    hirari_plugin_worker_parse_args, hirari_plugin_worker_parse_error_text,
+    hirari_plugin_worker_run, hirari_plugin_worker_unmap_shared, WorkerBackend, WorkerFaultConfig,
+    WorkerLaunchOptions, WORKER_FORMAT_UNSUPPORTED,
 };
 
 const STATUS_READY: u8 = 0xA1;
@@ -102,8 +102,24 @@ fn debug_log(message: &str) {
     }
 }
 
+unsafe fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let written = unsafe { write(fd, bytes.as_ptr().cast::<c_void>(), bytes.len()) };
+        if written > 0 {
+            bytes = &bytes[written as usize..];
+        } else if written < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe fn send_status(fd: i32, byte: u8) -> bool {
-    unsafe { write(fd, (&byte as *const u8).cast::<c_void>(), 1) == 1 }
+    unsafe { write_all(fd, &[byte]) }
 }
 
 fn capabilities_json() -> &'static str {
@@ -325,7 +341,7 @@ fn json_escape(bytes: &[u8]) -> String {
     out
 }
 
-fn probe_print(parameters: &[crate::mailbox::PluginParameterInfo]) {
+fn probe_print(parameters: &[crate::mailbox::PluginParameterInfo]) -> bool {
     let mut line = String::from("{\"parameters\":[");
     for (index, info) in parameters.iter().enumerate() {
         if index > 0 {
@@ -353,9 +369,7 @@ fn probe_print(parameters: &[crate::mailbox::PluginParameterInfo]) {
         ));
     }
     line.push_str("]}\n");
-    unsafe {
-        write(1, line.as_ptr().cast::<c_void>(), line.len());
-    }
+    unsafe { write_all(1, line.as_bytes()) }
 }
 
 /// `--params` probe body. Returns the process exit status.
@@ -437,8 +451,11 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     } else {
         return 2;
     }
-    probe_print(&parameters);
-    0
+    if probe_print(&parameters) {
+        0
+    } else {
+        3
+    }
 }
 
 unsafe fn resolve_plugin_image(plugin_path: *const c_char) -> Option<CString> {
@@ -453,35 +470,53 @@ unsafe fn resolve_plugin_image(plugin_path: *const c_char) -> Option<CString> {
 
 /// Worker entry point. Returns the process exit status the launcher observes.
 pub unsafe fn worker_entry(argc: i32, argv: *const *const c_char) -> i32 {
-    if argc == 2 && !argv.is_null() {
-        let argument = unsafe { *argv.add(1) };
-        if !argument.is_null()
-            && unsafe { CStr::from_ptr(argument) }.to_bytes() == b"--capabilities"
-        {
-            let capabilities = capabilities_json();
-            unsafe {
-                write(
-                    1,
-                    capabilities.as_ptr().cast::<c_void>(),
-                    capabilities.len(),
-                )
-            };
-            return 0;
-        }
+    if argc < 1 || argv.is_null() {
+        return 2;
+    }
+    let first_argument = if argc >= 2 {
+        unsafe { *argv.add(1) }
+    } else {
+        core::ptr::null()
+    };
+    let first_argument = if first_argument.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(first_argument) }.to_bytes())
+    };
+    let capabilities_probe = first_argument == Some(b"--capabilities".as_slice());
+    let params_probe = first_argument == Some(b"--params".as_slice());
+    let preserved_ipc = [10_i32, 11, 12];
+    let (preserved, preserved_count) = if capabilities_probe || params_probe {
+        (&[][..], 0)
+    } else {
+        (&preserved_ipc[..], preserved_ipc.len())
+    };
+    // The launcher closes inherited descriptors too, but the worker verifies
+    // its own boundary before any untrusted plugin code is entered.
+    if !unsafe { hirari_plugin_worker_close_unexpected_fds(preserved.as_ptr(), preserved_count) } {
+        return 11;
+    }
+    if capabilities_probe && argc == 2 {
+        return if unsafe { write_all(1, capabilities_json().as_bytes()) } {
+            0
+        } else {
+            3
+        };
     }
     // One-shot parameter discovery probe: `--params <plugin-path>` loads
     // the plugin, enumerates its parameters and prints one JSON line, then
     // exits. It never maps the shared mailbox, so control-plane callers can
-    // run it synchronously without realtime constraints.
-    if argc >= 3 && !argv.is_null() {
-        let mode = unsafe { *argv.add(1) };
-        if !mode.is_null() && unsafe { CStr::from_ptr(mode) }.to_bytes() == b"--params" {
-            let path = unsafe { *argv.add(2) };
-            if path.is_null() {
-                return 2;
-            }
-            return unsafe { run_params_probe(CStr::from_ptr(path).to_str().unwrap_or("")) };
+    // run it synchronously without realtime constraints. It is still
+    // untrusted plugin execution and must pass the same hard limits.
+    if params_probe && argc >= 3 {
+        let path = unsafe { *argv.add(2) };
+        if path.is_null() || !hirari_plugin_worker_apply_limits() {
+            return 11;
         }
+        let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+            return 2;
+        };
+        return unsafe { run_params_probe(path) };
     }
     let mut options: WorkerLaunchOptions = unsafe { core::mem::zeroed() };
     let mut parse_error = 0_u32;
