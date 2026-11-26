@@ -7,11 +7,11 @@
 use crate::audio_driver_host;
 use crate::engine_block_host::{self, hirari_engine_block_track_table};
 use crate::engine_track_table;
-use crate::AudioEngine;
-use crate::HirariUnifiedEngine;
 use crate::realtime_vca_manager::hirari_vca_assign_track;
 use crate::region_store;
 use crate::track_session::{self, TrackSession};
+use crate::AudioEngine;
+use crate::HirariUnifiedEngine;
 use std::ffi::c_void;
 
 fn block(core: &HirariUnifiedEngine) -> *mut c_void {
@@ -46,7 +46,9 @@ pub fn set_playhead(core: &HirariUnifiedEngine, pos: u64) {
 }
 
 pub fn loop_enabled(core: &HirariUnifiedEngine) -> bool {
-    unsafe { engine_block_host::hirari_engine_block_loop_enabled(block(core) as *const c_void) != 0 }
+    unsafe {
+        engine_block_host::hirari_engine_block_loop_enabled(block(core) as *const c_void) != 0
+    }
 }
 
 pub fn set_loop(core: &HirariUnifiedEngine, enabled: bool) {
@@ -98,6 +100,13 @@ fn trim_retired_regions(core: &HirariUnifiedEngine) {
 }
 
 fn trim_retired_regions_at_host(host: *mut c_void) {
+    // Preview generations follow the same quiescence rule as retired regions:
+    // transport stop joins the audio callback before reaching this trim.
+    let preview =
+        crate::engine_session::handle_of_host(host, crate::engine_session::H_PREVIEW_SAMPLER);
+    if !preview.is_null() {
+        unsafe { crate::preview_sampler::hirari_preview_sampler_reclaim(preview) };
+    }
     let _guard = match track_session::GraphLock::acquire(host) {
         Some(guard) => guard,
         None => return,
@@ -115,7 +124,9 @@ fn trim_retired_regions_at_host(host: *mut c_void) {
     // SAFETY: the table's buffer holds `count` entries while its lock is held.
     for &track in unsafe { std::slice::from_raw_parts(pointers, count) } {
         if !track.is_null() {
-            { region_store::hirari_region_store_trim_retired(track) };
+            {
+                region_store::hirari_region_store_trim_retired(track)
+            };
         }
     }
 }
@@ -197,6 +208,7 @@ pub fn assign_track_to_vca(core: &HirariUnifiedEngine, track_id: u32, group_id: 
     if track_id == 0 || group_id == 0 {
         return false;
     }
-    TrackSession::open(address(core), track_id).is_some()
-        && { hirari_vca_assign_track(track_id, group_id) }
+    TrackSession::open(address(core), track_id).is_some() && {
+        hirari_vca_assign_track(track_id, group_id)
+    }
 }
