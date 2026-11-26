@@ -372,16 +372,9 @@ pub(super) fn execute_action(
                     *ticks_per_beat,
                 )
                 .map_err(|error| BridgeError::new("openutau_midi_conversion_failed", error))?;
-                let note_count = notes.len();
-                for note in notes {
-                    core.set_midi_note(
-                        note.track_id,
-                        note.pitch,
-                        note.velocity,
-                        note.start_sample,
-                        note.length_samples,
-                    );
-                }
+                let note_count = core
+                    .merge_midi_note_contracts(notes)
+                    .map_err(|code| BridgeError::new(code, "OpenUtau MIDI import was rejected"))?;
                 Ok(json!({
                     "ok": true,
                     "operation": "openutau_import_midi",
@@ -663,14 +656,18 @@ pub(super) fn execute_action(
             CommandAction::SetAutomation { track_id, parameter_id, points } => native_result(core.set_automation_data_diagnostic_json(*track_id, *parameter_id, points.clone())),
             CommandAction::SetTrackDelayAutomation { track_id, points } => native_result(core.set_track_delay_automation_diagnostic_json(*track_id, points.clone())),
             CommandAction::SetMidiNote { track_id, pitch, velocity, start_sample, length_samples, lyric, phoneme, pitch_curve_cents, vibrato_depth_cents, portamento_samples } => {
-                let result = native_result(core.set_midi_note_lyric_diagnostic_json(
-                    *track_id, *pitch, *velocity, *start_sample, *length_samples, lyric,
-                ));
-                if result.is_ok() && (!phoneme.is_empty() || !pitch_curve_cents.is_empty() || *vibrato_depth_cents != 0 || *portamento_samples != 0)
-                    && !core.set_midi_note_articulation(*track_id, *pitch, *start_sample, phoneme, pitch_curve_cents, *vibrato_depth_cents, *portamento_samples) {
-                    return Err(BridgeError::new("midi_articulation_rejected", "vocal note articulation was rejected"));
-                }
-                result
+                native_result(core.set_midi_note_authoring_diagnostic_json(
+                    *track_id,
+                    *pitch,
+                    *velocity,
+                    *start_sample,
+                    *length_samples,
+                    lyric,
+                    phoneme,
+                    pitch_curve_cents,
+                    *vibrato_depth_cents,
+                    *portamento_samples,
+                ))
             }
             CommandAction::ClearMidiNotes => native_result(core.clear_midi_notes_diagnostic_json()),
             CommandAction::RemoveMidiNotesRange { track_id, start_sample, end_sample } => native_result(core.remove_midi_notes_range_diagnostic_json(*track_id, *start_sample, *end_sample)),

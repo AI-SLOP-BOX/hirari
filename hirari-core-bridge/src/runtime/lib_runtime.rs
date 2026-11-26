@@ -242,7 +242,9 @@ pub struct HirariCore {
 
 #[derive(Clone)]
 pub(crate) struct MidiLyricHistoryEntry {
-    pub depth_after: u32,
+    /// Stable native history identity; depth repeats after eviction and redo
+    /// invalidation, so it cannot safely identify an authoring sidecar.
+    pub native_entry_id: u64,
     pub before: Vec<MidiNoteContract>,
     pub after: Vec<MidiNoteContract>,
     pub before_vibrato_rates: HashMap<(u32, u32, u8, u64), u16>,

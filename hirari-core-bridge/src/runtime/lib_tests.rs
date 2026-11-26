@@ -9,6 +9,7 @@ use crate::true_peak_limiter::TruePeakLimiterEngine;
 use crate::virtuoso_space::VirtuosoSpaceEngine;
 
 include!("lib_tests_sandbox.rs");
+include!("lib_tests_midi_history.rs");
 include!("lib_tests_composition.rs");
 include!("lib_tests_rendering.rs");
 include!("lib_tests_render_assertions.rs");

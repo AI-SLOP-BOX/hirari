@@ -129,6 +129,66 @@ pub unsafe extern "C" fn hirari_midi_scheduled_note_end(note: *const ScheduledMi
 const UNCHANGED: i64 = -1;
 const INVALID: i64 = -2;
 
+/// Observable outcome of a checked native note upsert. `Unchanged` still lets
+/// the authoring layer apply a metadata-only edit and record its own history.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MidiNoteUpsertResult {
+    Rejected = 0,
+    Accepted = 1,
+    Unchanged = 2,
+}
+
+fn valid_upsert_fields(pitch: u8, velocity: u8, start_sample: u64, length_samples: u64) -> bool {
+    pitch <= 127
+        && (1..=127).contains(&velocity)
+        && length_samples != 0
+        && start_sample.checked_add(length_samples).is_some()
+}
+
+fn upsert_note(
+    notes: &mut Vec<ScheduledMidiNoteFfi>,
+    track_id: u32,
+    pitch: u8,
+    velocity: u8,
+    start_sample: u64,
+    length_samples: u64,
+) -> MidiNoteUpsertResult {
+    if notes.len() > 100_000 || !valid_upsert_fields(pitch, velocity, start_sample, length_samples)
+    {
+        return MidiNoteUpsertResult::Rejected;
+    }
+    if let Some(note) = notes.iter_mut().find(|note| {
+        note.track_id == track_id
+            && note.pitch == pitch
+            && note.midi_channel == 0
+            && note.start_sample == start_sample
+            && note.region_id == 0
+    }) {
+        if note.velocity == velocity && note.length_samples == length_samples {
+            return MidiNoteUpsertResult::Unchanged;
+        }
+        note.velocity = velocity;
+        note.length_samples = length_samples;
+        return MidiNoteUpsertResult::Accepted;
+    }
+    if notes.len() == 100_000 {
+        return MidiNoteUpsertResult::Rejected;
+    }
+    notes.push(ScheduledMidiNoteFfi {
+        track_id,
+        pitch,
+        velocity,
+        midi_channel: 0,
+        articulation_id: 0,
+        start_sample,
+        length_samples,
+        probability: 100,
+        region_id: 0,
+    });
+    MidiNoteUpsertResult::Accepted
+}
+
 /// Validates and builds both playback orderings for the immutable scheduled
 /// note snapshot. Rust owns the stable ordering policy; native code keeps the
 /// snapshot buffers because its real-time callback dispatches to Track objects.
@@ -152,6 +212,7 @@ pub unsafe extern "C" fn hirari_midi_snapshot_build(
     if notes.iter().any(|note| {
         note.pitch > 127
             || note.velocity == 0
+            || note.velocity > 127
             || note.midi_channel > 15
             || note.probability > 100
             || note.length_samples == 0
@@ -187,11 +248,9 @@ pub unsafe extern "C" fn hirari_midi_note_upsert(
 ) -> i64 {
     if notes.is_null()
         || count > 100_000
-        || capacity <= count
-        || pitch > 127
-        || velocity == 0
-        || length_samples == 0
-        || start_sample.checked_add(length_samples).is_none()
+        || capacity < count
+        || capacity > 100_000
+        || !valid_upsert_fields(pitch, velocity, start_sample, length_samples)
     {
         return INVALID;
     }
@@ -476,7 +535,11 @@ pub unsafe extern "C" fn hirari_midi_notes_snapshot_take_free(
     if notes.is_null() {
         return;
     }
-    unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(notes, count))) };
+    unsafe {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+            notes, count,
+        )))
+    };
 }
 
 /// Replaces the scheduled note list, rejecting a null store or more than
@@ -557,29 +620,60 @@ pub unsafe extern "C" fn hirari_midi_notes_upsert(
     undo: *mut c_void,
     log: *const c_void,
 ) {
-    let Some(store) = (unsafe { store_ref(store) }) else {
-        return;
-    };
-    let mut next = store.snapshot_notes();
-    let count = next.len();
-    next.push(ScheduledMidiNoteFfi::default());
-    let edited = unsafe {
-        hirari_midi_note_upsert(
-            next.as_mut_ptr(),
-            count,
-            next.len(),
+    let _ = unsafe {
+        hirari_midi_notes_upsert_checked(
+            store,
             track_id,
             pitch,
             velocity,
             start_sample,
             length_samples,
+            undo,
+            log,
         )
     };
-    if edited < 0 {
-        return;
+}
+
+/// Checked store-level upsert used by the Rust control plane. Rejection occurs
+/// before publication or history; an existing note can still be updated when
+/// the store is at its 100,000-note capacity.
+///
+/// # Safety
+/// `store` must be null or a live handle returned by
+/// `hirari_midi_snapshot_store_create`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_midi_notes_upsert_checked(
+    store: *mut c_void,
+    track_id: u32,
+    pitch: u8,
+    velocity: u8,
+    start_sample: u64,
+    length_samples: u64,
+    undo: *mut c_void,
+    log: *const c_void,
+) -> MidiNoteUpsertResult {
+    let Some(store) = (unsafe { store_ref(store) }) else {
+        return MidiNoteUpsertResult::Rejected;
+    };
+    if !valid_upsert_fields(pitch, velocity, start_sample, length_samples) {
+        return MidiNoteUpsertResult::Rejected;
     }
-    next.truncate(edited as usize);
-    replace_notes(store, next, true, undo, log);
+    let mut next = store.snapshot_notes();
+    let result = upsert_note(
+        &mut next,
+        track_id,
+        pitch,
+        velocity,
+        start_sample,
+        length_samples,
+    );
+    if result == MidiNoteUpsertResult::Unchanged {
+        return result;
+    }
+    if result == MidiNoteUpsertResult::Rejected || !replace_notes(store, next, true, undo, log) {
+        return MidiNoteUpsertResult::Rejected;
+    }
+    MidiNoteUpsertResult::Accepted
 }
 
 #[path = "midi_note_edit_packed.rs"]
@@ -590,134 +684,6 @@ pub use packed::*;
 #[path = "midi_note_edit_packed_note_tests.rs"]
 mod packed_note_tests;
 
-
 #[cfg(test)]
-mod edit_host_tests {
-    use super::*;
-    use crate::undo_transaction::{
-        hirari_undo_manager_apply_and_invoke, hirari_undo_manager_create,
-        hirari_undo_manager_destroy, hirari_undo_manager_undo_count,
-    };
-
-    fn note(track_id: u32, pitch: u8, start_sample: u64) -> ScheduledMidiNoteFfi {
-        ScheduledMidiNoteFfi {
-            track_id,
-            pitch,
-            velocity: 100,
-            midi_channel: 0,
-            articulation_id: 0,
-            start_sample,
-            length_samples: 480,
-            probability: 100,
-            region_id: 0,
-        }
-    }
-
-    fn published(store: *mut c_void) -> Vec<ScheduledMidiNoteFfi> {
-        let count = unsafe { hirari_midi_notes_snapshot_copy(store, std::ptr::null_mut(), 0) };
-        let mut notes = vec![ScheduledMidiNoteFfi::default(); count];
-        let copied =
-            unsafe { hirari_midi_notes_snapshot_copy(store, notes.as_mut_ptr(), notes.len()) };
-        notes.truncate(copied);
-        notes
-    }
-
-    #[test]
-    fn snapshot_take_hands_the_published_list_over_once() {
-        let store = hirari_midi_snapshot_store_create();
-        let notes = [note(1, 60, 0), note(2, 64, 960)];
-        unsafe {
-            assert!(hirari_midi_notes_replace(
-                store,
-                notes.as_ptr(),
-                notes.len(),
-                false,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ));
-        }
-        let mut count = 0usize;
-        let taken = unsafe { hirari_midi_notes_snapshot_take(store, &mut count) };
-        assert!(!taken.is_null());
-        assert_eq!(count, 2);
-        assert_eq!(unsafe { std::slice::from_raw_parts(taken, count) }, &notes);
-        unsafe { hirari_midi_notes_snapshot_take_free(taken, count) };
-        let mut again = 9usize;
-        assert!(unsafe { hirari_midi_notes_snapshot_take(std::ptr::null(), &mut again) }.is_null());
-        assert_eq!(again, 0);
-        unsafe { hirari_midi_snapshot_store_destroy(store) };
-    }
-
-    #[test]
-    fn replace_publishes_and_undo_replays_the_previous_list() {
-        let store = hirari_midi_snapshot_store_create();
-        let undo = hirari_undo_manager_create(8, 300);
-        let first = [note(1, 60, 0), note(1, 64, 480)];
-        let second = [note(1, 60, 0), note(1, 64, 480), note(2, 67, 960)];
-        unsafe {
-            assert!(hirari_midi_notes_replace(
-                store,
-                first.as_ptr(),
-                first.len(),
-                false,
-                std::ptr::null_mut(),
-                std::ptr::null()
-            ));
-            assert_eq!(published(store), first);
-            assert!(hirari_midi_notes_replace(
-                store,
-                second.as_ptr(),
-                second.len(),
-                true,
-                undo,
-                std::ptr::null()
-            ));
-            assert_eq!(published(store), second);
-            assert!(hirari_undo_manager_apply_and_invoke(undo, false));
-            assert_eq!(published(store), first);
-            assert!(hirari_undo_manager_apply_and_invoke(undo, true));
-            assert_eq!(published(store), second);
-            hirari_undo_manager_destroy(undo);
-            hirari_midi_snapshot_store_destroy(store);
-        }
-    }
-
-    #[test]
-    fn range_removal_and_upsert_each_publish_one_history_entry() {
-        let store = hirari_midi_snapshot_store_create();
-        let undo = hirari_undo_manager_create(8, 300);
-        let base = [note(1, 60, 0), note(1, 62, 1000), note(2, 64, 2000)];
-        unsafe {
-            assert!(hirari_midi_notes_replace(
-                store,
-                base.as_ptr(),
-                base.len(),
-                true,
-                undo,
-                std::ptr::null()
-            ));
-            assert!(hirari_midi_notes_edit_range(
-                store,
-                1,
-                0,
-                500,
-                0,
-                0,
-                undo,
-                std::ptr::null()
-            ));
-            assert_eq!(published(store), [note(1, 62, 1000), note(2, 64, 2000)]);
-            hirari_midi_notes_upsert(store, 1, 72, 100, 4000, 480, undo, std::ptr::null());
-            assert_eq!(published(store).len(), 3);
-            // An identical upsert leaves both the list and the history alone.
-            hirari_midi_notes_upsert(store, 1, 72, 100, 4000, 480, undo, std::ptr::null());
-            assert_eq!(hirari_undo_manager_undo_count(undo), 3);
-            assert!(hirari_undo_manager_apply_and_invoke(undo, false));
-            assert_eq!(published(store).len(), 2);
-            assert!(hirari_undo_manager_apply_and_invoke(undo, false));
-            assert_eq!(published(store), base);
-            hirari_undo_manager_destroy(undo);
-            hirari_midi_snapshot_store_destroy(store);
-        }
-    }
-}
+#[path = "midi_note_edit_host_tests.rs"]
+mod edit_host_tests;

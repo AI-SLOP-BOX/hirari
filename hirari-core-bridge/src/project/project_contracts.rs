@@ -308,6 +308,7 @@ impl MidiNoteContract {
         if self.pitch > 127
             || self.midi_channel >= 16
             || self.velocity == 0
+            || self.velocity > 127
             || self.length_samples == 0
         {
             bail!("invalid MIDI note fields");

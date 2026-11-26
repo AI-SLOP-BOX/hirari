@@ -465,6 +465,266 @@ fn measured_hrtf_provider_payload_is_validated_and_installed() {
     );
 }
 
+fn midi_contract(
+    track_id: u32,
+    pitch: u8,
+    start_sample: u64,
+    lyric: &str,
+) -> crate::project_contracts::MidiNoteContract {
+    crate::project_contracts::MidiNoteContract {
+        track_id,
+        region_id: 0,
+        pitch,
+        midi_channel: 0,
+        articulation: 0,
+        velocity: 100,
+        start_sample,
+        length_samples: 480,
+        lyric: lyric.to_owned(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+    }
+}
+
+#[test]
+fn checked_legacy_midi_upsert_reports_acceptance_without_false_success() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    use crate::midi_note_edit::MidiNoteUpsertResult;
+
+    assert_eq!(
+        core.set_midi_note_checked(1, 60, 100, 0, 480),
+        MidiNoteUpsertResult::Accepted
+    );
+    assert_eq!(
+        core.set_midi_note_checked(1, 60, 100, 0, 480),
+        MidiNoteUpsertResult::Unchanged
+    );
+    let before = core.midi_notes_json();
+    assert_eq!(
+        core.set_midi_note_checked(1, 60, 128, 0, 480),
+        MidiNoteUpsertResult::Rejected
+    );
+    assert_eq!(
+        core.set_midi_note_checked(1, 60, 100, u64::MAX, 1),
+        MidiNoteUpsertResult::Rejected
+    );
+    assert_eq!(core.midi_notes_json(), before);
+}
+
+#[test]
+fn midi_range_edits_preserve_authoring_state_through_undo_redo() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let mut low = midi_contract(1, 60, 0, "low");
+    low.phoneme = "a".to_owned();
+    low.pitch_curve_cents = vec![-25, 0, 25];
+    low.vibrato_depth_cents = 35;
+    low.vibrato_rate_millihz = 6_500;
+    low.portamento_samples = 120;
+    let mut high = midi_contract(1, 64, 960, "high");
+    high.articulation = 3;
+    assert!(core.replace_midi_note_contracts(vec![low, high], false));
+    let before = core.midi_notes_json();
+
+    let moved_result: serde_json::Value =
+        serde_json::from_str(&core.move_midi_notes_range_diagnostic_json(1, 0, 1_920, 480))
+            .expect("move diagnostic must be JSON");
+    assert_eq!(moved_result["ok"], true);
+    let moved = core.midi_notes_json();
+    let moved_notes: serde_json::Value = serde_json::from_str(&moved).expect("valid MIDI JSON");
+    assert_eq!(moved_notes[0]["lyric"], "low");
+    assert_eq!(moved_notes[0]["start_sample"], 480);
+    assert_eq!(moved_notes[0]["phoneme"], "a");
+    assert_eq!(moved_notes[0]["vibrato_rate_millihz"], 6_500);
+    assert_eq!(moved_notes[1]["lyric"], "high");
+    assert_eq!(moved_notes[1]["start_sample"], 1_440);
+    assert_eq!(moved_notes[1]["articulation"], 3);
+    core.undo();
+    assert_eq!(core.midi_notes_json(), before);
+    core.redo();
+    assert_eq!(core.midi_notes_json(), moved);
+
+    let transposed_result: serde_json::Value = serde_json::from_str(
+        &core.transpose_midi_notes_range_diagnostic_json(1, 480, 1_920, 12),
+    )
+    .expect("transpose diagnostic must be JSON");
+    assert_eq!(transposed_result["ok"], true);
+    let transposed = core.midi_notes_json();
+    let transposed_notes: serde_json::Value =
+        serde_json::from_str(&transposed).expect("valid MIDI JSON");
+    assert_eq!(transposed_notes[0]["pitch"], 72);
+    assert_eq!(transposed_notes[0]["lyric"], "low");
+    assert_eq!(transposed_notes[1]["pitch"], 76);
+    assert_eq!(transposed_notes[1]["lyric"], "high");
+    core.undo();
+    assert_eq!(core.midi_notes_json(), moved);
+    core.redo();
+    assert_eq!(core.midi_notes_json(), transposed);
+
+    let rejected: serde_json::Value = serde_json::from_str(
+        &core.transpose_midi_notes_range_diagnostic_json(1, 480, 1_920, 100),
+    )
+    .expect("rejected transpose must be JSON");
+    assert_eq!(rejected["code"], "midi_transpose_out_of_range");
+    assert_eq!(core.midi_notes_json(), transposed);
+    let underflow: serde_json::Value =
+        serde_json::from_str(&core.move_midi_notes_range_diagnostic_json(1, 480, 1_920, -481))
+            .expect("underflow move must be JSON");
+    assert_eq!(underflow["code"], "midi_move_before_zero");
+    assert_eq!(core.midi_notes_json(), transposed);
+
+    let removed_result: serde_json::Value =
+        serde_json::from_str(&core.remove_midi_notes_range_diagnostic_json(1, 480, 1_920))
+            .expect("remove diagnostic must be JSON");
+    assert_eq!(removed_result["ok"], true);
+    assert_eq!(core.midi_notes_json(), "[]");
+    core.undo();
+    assert_eq!(core.midi_notes_json(), transposed);
+    core.redo();
+    assert_eq!(core.midi_notes_json(), "[]");
+}
+
+#[test]
+fn midi_capacity_rejection_does_not_create_authoring_ghosts() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let notes = (0..100_000)
+        .map(|index| midi_contract(1, 60, index * 480, ""))
+        .collect::<Vec<_>>();
+    assert!(core.replace_midi_note_contracts(notes, false));
+    let before = core.midi_notes_json();
+    assert!(!core.set_midi_note_lyric(1, 61, 100, 100_000 * 480, 480, "ghost"));
+    assert_eq!(core.midi_notes_json(), before);
+    assert_eq!(core.midi_notes_snapshot().len(), 100_000 * 9);
+
+    // Updating an existing note remains valid at capacity, including a
+    // metadata-only lyric change on an otherwise unchanged native note.
+    assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "la"));
+    let notes: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("MIDI JSON must be valid");
+    assert_eq!(notes.as_array().expect("note array").len(), 100_000);
+    assert_eq!(notes[0]["lyric"], "la");
+}
+
+#[test]
+fn lyric_only_upsert_and_transaction_are_undoable() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "first"));
+    let native = core.midi_notes_snapshot();
+    assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "second"));
+    assert_eq!(core.midi_notes_snapshot(), native);
+    core.undo();
+    let notes: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("MIDI JSON must be valid");
+    assert_eq!(notes[0]["lyric"], "first");
+    core.redo();
+    let notes: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("MIDI JSON must be valid");
+    assert_eq!(notes[0]["lyric"], "second");
+
+    core.begin_undo_transaction("Edit MIDI Notes");
+    assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "third"));
+    assert!(core.end_undo_transaction());
+    core.undo();
+    let notes: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("MIDI JSON must be valid");
+    assert_eq!(notes[0]["lyric"], "second");
+}
+
+#[test]
+fn clear_midi_notes_restores_complete_authoring_state_on_undo() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "la"));
+    assert!(core.set_midi_note_articulation(1, 60, 0, "a", &[-25, 0, 25], 800, 120,));
+    assert!(core.set_midi_note_vibrato_rate_without_undo(1, 60, 0, 7_500));
+    let before = core.midi_notes_json();
+    assert!(core.clear_midi_notes_checked());
+    assert_eq!(core.midi_notes_json(), "[]");
+    assert!(core.midi_notes_snapshot().is_empty());
+    let depth = core.undo_depth();
+    assert!(core.clear_midi_notes_checked());
+    assert_eq!(core.undo_depth(), depth);
+    core.undo();
+    assert_eq!(core.midi_notes_json(), before);
+    assert_eq!(core.midi_notes_snapshot().len(), 9);
+    core.redo();
+    assert_eq!(core.midi_notes_json(), "[]");
+}
+
+#[test]
+fn rejected_authoring_edit_leaves_lyric_and_native_note_untouched() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "before"));
+    let before = core.midi_notes_json();
+    let native = core.midi_notes_snapshot();
+    let curve = vec![0; 257];
+    let result: serde_json::Value = serde_json::from_str(
+        &core
+            .set_midi_note_authoring_diagnostic_json(1, 60, 90, 0, 960, "after", "a", &curve, 0, 0),
+    )
+    .expect("diagnostic must be JSON");
+    assert_eq!(result["ok"], false);
+    assert_eq!(core.midi_notes_json(), before);
+    assert_eq!(core.midi_notes_snapshot(), native);
+}
+
+#[test]
+fn merged_midi_import_preserves_lyrics_and_rejects_overflow_atomically() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.replace_midi_note_contracts(vec![midi_contract(1, 60, 0, "keep")], false));
+    let imported = vec![
+        midi_contract(1, 64, 480, "la"),
+        midi_contract(1, 67, 960, "lu"),
+    ];
+    assert_eq!(core.merge_midi_note_contracts(imported).expect("merge"), 2);
+    let notes: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("MIDI JSON must be valid");
+    assert_eq!(notes.as_array().expect("note array").len(), 3);
+    assert!(notes
+        .as_array()
+        .expect("note array")
+        .iter()
+        .any(|note| { note["pitch"] == 64 && note["lyric"] == "la" }));
+    let depth = core.undo_depth();
+    let unchanged = core.midi_notes_json();
+    assert_eq!(
+        core.merge_midi_note_contracts(vec![
+            midi_contract(1, 64, 480, "la"),
+            midi_contract(1, 67, 960, "lu"),
+        ]),
+        Ok(2)
+    );
+    assert_eq!(core.undo_depth(), depth);
+    assert_eq!(core.midi_notes_json(), unchanged);
+    core.undo();
+    let notes: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("MIDI JSON must be valid");
+    assert_eq!(notes.as_array().expect("note array").len(), 1);
+    assert_eq!(notes[0]["lyric"], "keep");
+
+    let full = (0..100_000)
+        .map(|index| midi_contract(2, 60, index * 480, ""))
+        .collect::<Vec<_>>();
+    assert!(core.replace_midi_note_contracts(full, false));
+    let before = core.midi_notes_json();
+    assert_eq!(
+        core.merge_midi_note_contracts(vec![midi_contract(2, 61, 100_000 * 480, "overflow")]),
+        Err("midi_note_capacity_exceeded")
+    );
+    assert_eq!(core.midi_notes_json(), before);
+    assert_eq!(core.midi_notes_snapshot().len(), 100_000 * 9);
+}
+
 #[test]
 fn chord_track_roundtrips_through_json_and_undo_redo() {
     let core = crate::HirariCore::new().expect("core must initialize");

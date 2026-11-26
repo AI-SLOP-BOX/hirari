@@ -15,8 +15,8 @@ use crate::undo_transaction::{
     hirari_undo_manager_abort_and_invoke, hirari_undo_manager_apply_and_invoke,
     hirari_undo_manager_begin_transaction, hirari_undo_manager_clear,
     hirari_undo_manager_end_transaction, hirari_undo_manager_redo_count,
-    hirari_undo_manager_top_name, hirari_undo_manager_transaction_active,
-    hirari_undo_manager_undo_count,
+    hirari_undo_manager_top_entry_id, hirari_undo_manager_top_name,
+    hirari_undo_manager_transaction_active, hirari_undo_manager_undo_count,
 };
 
 const HISTORY_COMPONENT: u32 = 0xA001;
@@ -163,6 +163,13 @@ pub unsafe extern "C" fn hirari_undo_edit_undo_count(undo: *const c_void) -> u32
 /// # Safety
 /// `undo` must be the history address the engine owns.
 #[no_mangle]
+pub unsafe extern "C" fn hirari_undo_edit_top_entry_id(undo: *const c_void, redo: bool) -> u64 {
+    unsafe { hirari_undo_manager_top_entry_id(undo, redo) }
+}
+
+/// # Safety
+/// `undo` must be the history address the engine owns.
+#[no_mangle]
 pub unsafe extern "C" fn hirari_undo_edit_redo_count(undo: *const c_void) -> u32 {
     unsafe { hirari_undo_manager_redo_count(undo) }.min(u32::MAX as usize) as u32
 }
@@ -171,8 +178,10 @@ pub unsafe extern "C" fn hirari_undo_edit_redo_count(undo: *const c_void) -> u32
 mod tests {
     use super::*;
     use crate::undo_transaction::{
-        hirari_undo_manager_create, hirari_undo_manager_destroy, hirari_undo_manager_record,
-        hirari_undo_manager_register_native_callback,
+        hirari_undo_manager_apply_history, hirari_undo_manager_begin_transaction,
+        hirari_undo_manager_clear, hirari_undo_manager_create, hirari_undo_manager_destroy,
+        hirari_undo_manager_end_transaction, hirari_undo_manager_record,
+        hirari_undo_manager_register_native_callback, hirari_undo_manager_undo_count,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -220,6 +229,90 @@ mod tests {
 
             assert_eq!(ABORTED.load(Ordering::SeqCst), 1);
             assert!(hirari_undo_manager_transaction_active(state));
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn stable_entry_ids_survive_coalescing_and_stack_moves() {
+        unsafe {
+            let state = hirari_undo_manager_create(8, 300);
+            assert!(hirari_undo_manager_record(
+                state,
+                b"gain".as_ptr(),
+                4,
+                1,
+                2,
+                1_000,
+                true,
+            ));
+            let first = hirari_undo_edit_top_entry_id(state, false);
+            assert_ne!(first, 0);
+            assert!(hirari_undo_manager_record(
+                state,
+                b"gain".as_ptr(),
+                4,
+                3,
+                4,
+                1_100,
+                true,
+            ));
+            assert_eq!(hirari_undo_edit_top_entry_id(state, false), first);
+
+            let mut callbacks = [0u64; 2];
+            assert_eq!(
+                hirari_undo_manager_apply_history(state, false, callbacks.as_mut_ptr(), 2),
+                1
+            );
+            assert_eq!(hirari_undo_edit_top_entry_id(state, false), 0);
+            assert_eq!(hirari_undo_edit_top_entry_id(state, true), first);
+            assert_eq!(
+                hirari_undo_manager_apply_history(state, true, callbacks.as_mut_ptr(), 2),
+                1
+            );
+            assert_eq!(hirari_undo_edit_top_entry_id(state, false), first);
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn entry_ids_are_not_reused_after_invalidation_eviction_or_clear() {
+        unsafe {
+            let state = hirari_undo_manager_create(1, 0);
+            assert!(hirari_undo_manager_record(state, b"a".as_ptr(), 1, 1, 2, 10, false));
+            let first = hirari_undo_edit_top_entry_id(state, false);
+            assert!(hirari_undo_manager_record(state, b"b".as_ptr(), 1, 3, 4, 20, false));
+            let second = hirari_undo_edit_top_entry_id(state, false);
+            assert_ne!(first, second);
+            assert_eq!(hirari_undo_manager_undo_count(state), 1);
+
+            let mut callbacks = [0u64; 1];
+            assert_eq!(
+                hirari_undo_manager_apply_history(state, false, callbacks.as_mut_ptr(), 1),
+                1
+            );
+            assert!(hirari_undo_manager_record(state, b"c".as_ptr(), 1, 5, 6, 30, false));
+            let third = hirari_undo_edit_top_entry_id(state, false);
+            assert!(third != first && third != second);
+            assert_eq!(hirari_undo_edit_top_entry_id(state, true), 0);
+
+            hirari_undo_manager_clear(state);
+            assert!(hirari_undo_manager_record(state, b"d".as_ptr(), 1, 7, 8, 40, false));
+            let fourth = hirari_undo_edit_top_entry_id(state, false);
+            assert!(fourth != first && fourth != second && fourth != third);
+
+            let before_empty_transaction = hirari_undo_edit_top_entry_id(state, false);
+            assert!(hirari_undo_manager_begin_transaction(
+                state,
+                b"empty".as_ptr(),
+                5,
+            ));
+            assert!(hirari_undo_manager_end_transaction(state));
+            assert_eq!(
+                hirari_undo_edit_top_entry_id(state, false),
+                before_empty_transaction
+            );
+            assert_eq!(hirari_undo_manager_undo_count(state), 1);
             hirari_undo_manager_destroy(state);
         }
     }

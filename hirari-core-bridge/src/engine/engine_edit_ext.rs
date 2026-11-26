@@ -85,6 +85,7 @@ pub trait TrackEditExt {
     fn abort_undo_transaction(&self) -> bool;
     fn get_undo_count(&self) -> u32;
     fn get_redo_count(&self) -> u32;
+    fn undo_top_entry_id(&self, redo: bool) -> u64;
 }
 
 impl TrackEditExt for crate::AudioEngine {
@@ -404,5 +405,11 @@ impl TrackEditExt for crate::AudioEngine {
 
     fn get_redo_count(&self) -> u32 {
         unsafe { undo_edit_host::hirari_undo_edit_redo_count(self.undo_state() as *const c_void) }
+    }
+
+    fn undo_top_entry_id(&self, redo: bool) -> u64 {
+        unsafe {
+            undo_edit_host::hirari_undo_edit_top_entry_id(self.undo_state() as *const c_void, redo)
+        }
     }
 }

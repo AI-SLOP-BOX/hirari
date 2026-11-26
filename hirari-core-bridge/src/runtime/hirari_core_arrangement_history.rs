@@ -1,8 +1,40 @@
 impl HirariCore {
+    fn restore_midi_history_at(&self, native_entry_id: u64, redo: bool) -> bool {
+        if native_entry_id == 0 {
+            return false;
+        }
+        let target = self.midi_lyric_history.lock().ok().and_then(|history| {
+            history
+                .iter()
+                .find(|entry| entry.native_entry_id == native_entry_id)
+                .cloned()
+        });
+        let Some(entry) = target else {
+            return false;
+        };
+        let (notes, rates) = if redo {
+            (entry.after, entry.after_vibrato_rates)
+        } else {
+            (entry.before, entry.before_vibrato_rates)
+        };
+        let Ok(mut current_notes) = self.scheduled_midi_notes.lock() else {
+            return false;
+        };
+        let Ok(mut current_rates) = self.midi_vibrato_rates.lock() else {
+            return false;
+        };
+        *current_notes = notes;
+        *current_rates = rates;
+        true
+    }
+
     fn undo_comping_history_at_native_depth(&self, depth: u32) -> bool {
         let mut group = Vec::new();
         if let Ok(mut history) = self.comping_history.lock() {
-            while history.last().is_some_and(|entry| entry.native_undo_depth == Some(depth)) {
+            while history
+                .last()
+                .is_some_and(|entry| entry.native_undo_depth == Some(depth))
+            {
                 if let Some(entry) = history.pop() {
                     group.push(entry);
                 }
@@ -11,10 +43,12 @@ impl HirariCore {
         if group.is_empty() {
             return true;
         }
-        let target = &group.last().expect("non-empty comping history group").before;
-        let restored = self.restore_comping_snapshot_json(
-            &serde_json::to_string(target).unwrap_or_default(),
-        );
+        let target = &group
+            .last()
+            .expect("non-empty comping history group")
+            .before;
+        let restored =
+            self.restore_comping_snapshot_json(&serde_json::to_string(target).unwrap_or_default());
         if !restored {
             if let Ok(mut history) = self.comping_history.lock() {
                 history.extend(group.into_iter().rev());
@@ -30,7 +64,10 @@ impl HirariCore {
     fn redo_comping_history_at_native_depth(&self, depth: u32) -> bool {
         let mut group = Vec::new();
         if let Ok(mut redo) = self.comping_redo_history.lock() {
-            while redo.last().is_some_and(|entry| entry.native_undo_depth == Some(depth)) {
+            while redo
+                .last()
+                .is_some_and(|entry| entry.native_undo_depth == Some(depth))
+            {
                 if let Some(entry) = redo.pop() {
                     group.push(entry);
                 }
@@ -40,9 +77,8 @@ impl HirariCore {
             return true;
         }
         let target = &group.last().expect("non-empty comping redo group").after;
-        let restored = self.restore_comping_snapshot_json(
-            &serde_json::to_string(target).unwrap_or_default(),
-        );
+        let restored =
+            self.restore_comping_snapshot_json(&serde_json::to_string(target).unwrap_or_default());
         if !restored {
             if let Ok(mut redo) = self.comping_redo_history.lock() {
                 redo.extend(group.into_iter().rev());
@@ -69,9 +105,10 @@ impl HirariCore {
                     }
                 }
                 if let Ok(mut history) = self.comping_history.lock() {
-                    if history.last().is_some_and(|entry| {
-                        entry.native_undo_depth.is_none_or(|depth| depth == 0)
-                    }) {
+                    if history
+                        .last()
+                        .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
+                    {
                         if let Some(entry) = history.pop() {
                             let _ = self.restore_comping_snapshot_json(
                                 &serde_json::to_string(&entry.before).unwrap_or_default(),
@@ -85,6 +122,7 @@ impl HirariCore {
                 return;
             }
             let depth_before = e.get_undo_count();
+            let native_entry_id = e.undo_top_entry_id(false);
             e.undo();
             self.sync_midi_note_metadata_from_engine();
             let _ = self.undo_comping_history_at_native_depth(depth_before);
@@ -98,97 +136,107 @@ impl HirariCore {
                     }
                 }
             }
-            if let Ok(history) = self.midi_lyric_history.lock() {
-                if let Some(entry) = history
-                    .iter()
-                    .find(|entry| entry.depth_after == depth_before)
-                {
-                    if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
-                        *notes = entry.before.clone();
-                    }
-                    if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
-                        *rates = entry.before_vibrato_rates.clone();
-                    }
-                }
-            }
+            let _ = self.restore_midi_history_at(native_entry_id, false);
         }
     }
 
     pub fn begin_undo_transaction(&self, name: &str) {
-        if let Some(e) = self.engine_opt() {
-            if matches!(
-                name,
-                "Edit MIDI Notes"
-                    | "Import MIDI"
-                    | "Import MusicXML Score"
-                    | "Split Region"
-                    | "Split Selected Clips"
-                    | "Split Clips With Crossfade"
-                    | "Split Regions At Silence"
-                    | "Move Region"
-                    | "Move Region Sync Group"
-                    | "Move Selected Clips"
-                    | "Duplicate Region"
-                    | "Duplicate Selected Clips"
-                    | "Paste Clips"
-                    | "Remove Region"
-                    | "Remove Selected Clips"
-            ) {
-                let depth_before = e.get_undo_count();
-                let notes = self
-                    .scheduled_midi_notes
-                    .lock()
-                    .map(|notes| notes.clone())
-                    .unwrap_or_default();
-                let rates = self
-                    .midi_vibrato_rates
-                    .lock()
-                    .map(|rates| rates.clone())
-                    .unwrap_or_default();
-                if let Ok(mut pending) = self.midi_note_transaction_before.lock() {
-                    *pending = Some((depth_before, notes, rates));
-                }
-            }
-            e.begin_undo_transaction(name);
+        let Some(engine) = self.engine_opt() else {
+            return;
+        };
+        let tracks_midi_metadata = matches!(
+            name,
+            "Edit MIDI Notes"
+                | "Import MIDI"
+                | "Import MusicXML Score"
+                | "Split Region"
+                | "Split Selected Clips"
+                | "Split Clips With Crossfade"
+                | "Split Regions At Silence"
+                | "Move Region"
+                | "Move Region Sync Group"
+                | "Move Selected Clips"
+                | "Duplicate Region"
+                | "Duplicate Selected Clips"
+                | "Paste Clips"
+                | "Remove Region"
+                | "Remove Selected Clips"
+        );
+        if tracks_midi_metadata {
+            // Keep the same pending -> notes -> rates -> history order used by
+            // MIDI mutations. A failed capture must not start a native
+            // transaction whose authoring state cannot later be restored.
+            let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+                return;
+            };
+            let Ok(notes) = self.scheduled_midi_notes.lock() else {
+                return;
+            };
+            let Ok(rates) = self.midi_vibrato_rates.lock() else {
+                return;
+            };
+            *pending = Some((engine.get_undo_count(), notes.clone(), rates.clone()));
         }
+        engine.begin_undo_transaction(name);
     }
 
     pub fn end_undo_transaction(&self) -> bool {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
+        let Some((_, before, before_rates)) = pending.clone() else {
+            return engine.end_undo_transaction();
+        };
+        let Ok(notes) = self.scheduled_midi_notes.lock() else {
+            return false;
+        };
+        let Ok(rates) = self.midi_vibrato_rates.lock() else {
+            return false;
+        };
+        let Ok(mut history) = self.midi_lyric_history.lock() else {
+            return false;
+        };
+        let after = notes.clone();
+        let after_rates = rates.clone();
+        if before != after || before_rates != after_rates {
+            // A metadata-only transaction has no native callback to make it
+            // undoable. Replay the current realtime snapshot before closing
+            // the group; this does not add another user-visible undo step.
+            let Some(snapshot) = engine.midi_notes_snapshot_checked() else {
+                drop(history);
+                drop(rates);
+                drop(notes);
+                drop(pending);
+                let _ = self.abort_undo_transaction();
+                return false;
+            };
+            if !engine.replace_midi_notes(snapshot, true) {
+                drop(history);
+                drop(rates);
+                drop(notes);
+                drop(pending);
+                let _ = self.abort_undo_transaction();
+                return false;
+            }
+        }
+        let native_entry_id_before = engine.undo_top_entry_id(false);
         let ended = engine.end_undo_transaction();
-        let pending = self
-            .midi_note_transaction_before
-            .lock()
-            .ok()
-            .and_then(|mut pending| pending.take());
-        let Some((depth_before, before, before_vibrato_rates)) = pending else {
+        let native_entry_id = engine.undo_top_entry_id(false);
+        let Some((_, _, _)) = pending.take() else {
             return ended;
         };
-        let depth_after = engine.get_undo_count();
-        if !ended || depth_after <= depth_before {
-            return ended;
-        }
-        let after = self
-            .scheduled_midi_notes
-            .lock()
-            .map(|notes| notes.clone())
-            .unwrap_or_default();
-        let after_vibrato_rates = self
-            .midi_vibrato_rates
-            .lock()
-            .map(|rates| rates.clone())
-            .unwrap_or_default();
-        if let Ok(mut history) = self.midi_lyric_history.lock() {
-            history.retain(|entry| entry.depth_after <= depth_before);
-            history.push(crate::MidiLyricHistoryEntry {
-                depth_after,
+        if ended && native_entry_id != 0 && native_entry_id != native_entry_id_before {
+            push_midi_history_entry(
+                &mut history,
+                native_entry_id,
                 before,
                 after,
-                before_vibrato_rates,
-                after_vibrato_rates,
-            });
+                before_rates,
+                after_rates,
+            );
         }
         ended
     }
@@ -241,9 +289,10 @@ impl HirariCore {
                 }
             }
             if let Ok(mut history) = self.comping_history.lock() {
-                if history.last().is_some_and(|entry| {
-                    entry.native_undo_depth.is_none_or(|depth| depth == 0)
-                }) {
+                if history
+                    .last()
+                    .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
+                {
                     if let Some(entry) = history.pop() {
                         let _ = self.restore_comping_snapshot_json(
                             &serde_json::to_string(&entry.before).unwrap_or_default(),
@@ -263,6 +312,7 @@ impl HirariCore {
             })
             .to_string();
         }
+        let native_entry_id = engine.undo_top_entry_id(false);
         engine.undo();
         self.sync_midi_note_metadata_from_engine();
         if !self.undo_comping_history_at_native_depth(before) {
@@ -271,7 +321,8 @@ impl HirariCore {
                 "code": "comping_undo_restore_failed",
                 "retryable": true,
                 "undo_depth": engine.get_undo_count(),
-            }).to_string();
+            })
+            .to_string();
         }
         if let Ok(history) = self.chord_history.lock() {
             if let Some(entry) = history.iter().find(|entry| entry.depth_after == before) {
@@ -280,16 +331,7 @@ impl HirariCore {
                 }
             }
         }
-        if let Ok(history) = self.midi_lyric_history.lock() {
-            if let Some(entry) = history.iter().find(|entry| entry.depth_after == before) {
-                if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
-                    *notes = entry.before.clone();
-                }
-                if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
-                    *rates = entry.before_vibrato_rates.clone();
-                }
-            }
-        }
+        let _ = self.restore_midi_history_at(native_entry_id, false);
         if engine.get_undo_count() < before {
             return serde_json::json!({"ok": true, "operation": "undo"}).to_string();
         }
@@ -316,9 +358,10 @@ impl HirariCore {
                     }
                 }
                 if let Ok(mut redo) = self.comping_redo_history.lock() {
-                    if redo.last().is_some_and(|entry| {
-                        entry.native_undo_depth.is_none_or(|depth| depth == 0)
-                    }) {
+                    if redo
+                        .last()
+                        .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
+                    {
                         if let Some(entry) = redo.pop() {
                             let _ = self.restore_comping_snapshot_json(
                                 &serde_json::to_string(&entry.after).unwrap_or_default(),
@@ -331,6 +374,7 @@ impl HirariCore {
                 }
                 return;
             }
+            let native_entry_id = e.undo_top_entry_id(true);
             e.redo();
             self.sync_midi_note_metadata_from_engine();
             let depth_after = e.get_undo_count();
@@ -345,19 +389,7 @@ impl HirariCore {
                     }
                 }
             }
-            if let Ok(history) = self.midi_lyric_history.lock() {
-                if let Some(entry) = history
-                    .iter()
-                    .find(|entry| entry.depth_after == depth_after)
-                {
-                    if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
-                        *notes = entry.after.clone();
-                    }
-                    if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
-                        *rates = entry.after_vibrato_rates.clone();
-                    }
-                }
-            }
+            let _ = self.restore_midi_history_at(native_entry_id, true);
         }
     }
 
@@ -379,9 +411,10 @@ impl HirariCore {
                 }
             }
             if let Ok(mut redo) = self.comping_redo_history.lock() {
-                if redo.last().is_some_and(|entry| {
-                    entry.native_undo_depth.is_none_or(|depth| depth == 0)
-                }) {
+                if redo
+                    .last()
+                    .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
+                {
                     if let Some(entry) = redo.pop() {
                         let _ = self.restore_comping_snapshot_json(
                             &serde_json::to_string(&entry.after).unwrap_or_default(),
@@ -401,6 +434,7 @@ impl HirariCore {
             })
             .to_string();
         }
+        let native_entry_id = engine.undo_top_entry_id(true);
         engine.redo();
         self.sync_midi_note_metadata_from_engine();
         let depth_after_native = engine.get_undo_count();
@@ -410,7 +444,8 @@ impl HirariCore {
                 "code": "comping_redo_restore_failed",
                 "retryable": true,
                 "undo_depth": depth_after_native,
-            }).to_string();
+            })
+            .to_string();
         }
         if let Ok(history) = self.chord_history.lock() {
             let depth_after = engine.get_undo_count();
@@ -423,20 +458,7 @@ impl HirariCore {
                 }
             }
         }
-        if let Ok(history) = self.midi_lyric_history.lock() {
-            let depth_after = engine.get_undo_count();
-            if let Some(entry) = history
-                .iter()
-                .find(|entry| entry.depth_after == depth_after)
-            {
-                if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
-                    *notes = entry.after.clone();
-                }
-                if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
-                    *rates = entry.after_vibrato_rates.clone();
-                }
-            }
-        }
+        let _ = self.restore_midi_history_at(native_entry_id, true);
         if engine.get_redo_count() < before {
             return serde_json::json!({"ok": true, "operation": "redo"}).to_string();
         }

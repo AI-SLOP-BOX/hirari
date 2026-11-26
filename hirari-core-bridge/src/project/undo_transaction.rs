@@ -29,21 +29,27 @@ struct ActionRecord {
 }
 
 enum HistoryEntry {
-    Action(ActionRecord),
-    Transaction { name: String, actions: Vec<ActionRecord> },
+    Action { id: u64, action: ActionRecord },
+    Transaction { id: u64, name: String, actions: Vec<ActionRecord> },
 }
 
 impl HistoryEntry {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Action { id, .. } | Self::Transaction { id, .. } => *id,
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
-            Self::Action(action) => &action.name,
+            Self::Action { action, .. } => &action.name,
             Self::Transaction { name, .. } => name,
         }
     }
 
     fn callback_ids(&self, redo: bool, output: &mut Vec<u64>) {
         match self {
-            Self::Action(action) => {
+            Self::Action { action, .. } => {
                 output.push(if redo { action.redo_callback } else { action.undo_callback });
             }
             Self::Transaction { actions, .. } => {
@@ -58,7 +64,7 @@ impl HistoryEntry {
 
     fn visit_callback_ids(&self, output: &mut Vec<u64>) {
         match self {
-            Self::Action(action) => {
+            Self::Action { action, .. } => {
                 output.push(action.undo_callback);
                 output.push(action.redo_callback);
             }
@@ -81,6 +87,7 @@ struct UndoHistoryState {
     native_callbacks: HashMap<u64, Arc<NativeCallback>>,
     pending_callbacks: HashSet<u64>,
     next_callback_id: u64,
+    next_entry_id: u64,
 }
 
 impl UndoHistoryState {
@@ -94,6 +101,17 @@ impl UndoHistoryState {
             native_callbacks: HashMap::new(),
             pending_callbacks: HashSet::new(),
             next_callback_id: 1,
+            next_entry_id: 1,
+        }
+    }
+
+    fn allocate_entry_id(&mut self) -> u64 {
+        loop {
+            let id = self.next_entry_id;
+            self.next_entry_id = self.next_entry_id.wrapping_add(1);
+            if id != 0 {
+                return id;
+            }
         }
     }
 
@@ -124,7 +142,7 @@ impl UndoHistoryState {
         }
 
         if coalesce {
-            if let Some(HistoryEntry::Action(previous)) = self.undo.back_mut() {
+            if let Some(HistoryEntry::Action { action: previous, .. }) = self.undo.back_mut() {
                 if previous.name == action.name
                     && action.timestamp_ms >= previous.timestamp_ms
                     && action.timestamp_ms - previous.timestamp_ms <= self.coalesce_window_ms
@@ -137,7 +155,8 @@ impl UndoHistoryState {
             }
         }
 
-        self.undo.push_back(HistoryEntry::Action(action));
+        let id = self.allocate_entry_id();
+        self.undo.push_back(HistoryEntry::Action { id, action });
         self.trim_undo();
         self.redo.clear();
     }
@@ -162,7 +181,8 @@ impl UndoHistoryState {
         if actions.is_empty() {
             return true;
         }
-        self.undo.push_back(HistoryEntry::Transaction { name, actions });
+        let id = self.allocate_entry_id();
+        self.undo.push_back(HistoryEntry::Transaction { id, name, actions });
         self.trim_undo();
         self.redo.clear();
         true
@@ -172,7 +192,7 @@ impl UndoHistoryState {
         let stack = if redo { &self.redo } else { &self.undo };
         let Some(entry) = stack.back() else { return 0; };
         match entry {
-            HistoryEntry::Action(_) => 1,
+            HistoryEntry::Action { .. } => 1,
             HistoryEntry::Transaction { actions, .. } => actions.len(),
         }
     }
@@ -443,6 +463,19 @@ pub unsafe extern "C" fn hirari_undo_manager_undo_count(
 ) -> usize {
     let Some(state) = (unsafe { undo_state(state) }) else { return 0; };
     state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).undo.len()
+}
+
+/// Stable identity of the next undo/redo entry, or zero for an empty stack.
+/// Unlike depth, this does not repeat after redo invalidation or ring eviction.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_undo_manager_top_entry_id(
+    state: *const std::ffi::c_void,
+    redo: bool,
+) -> u64 {
+    let Some(state) = (unsafe { undo_state(state) }) else { return 0 };
+    let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stack = if redo { &state.redo } else { &state.undo };
+    stack.back().map(HistoryEntry::id).unwrap_or(0)
 }
 
 #[no_mangle]
