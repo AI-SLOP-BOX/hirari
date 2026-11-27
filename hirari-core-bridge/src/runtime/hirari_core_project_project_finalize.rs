@@ -412,10 +412,15 @@ impl HirariCore {
             .map_err(|_| rollback_error(anyhow::anyhow!("comping redo history lock poisoned")))? =
             Vec::new();
 
+        // Validation accepts bus labels case-insensitively; the Control Room
+        // Cue bus check must match so a validly-cased document cannot fail.
         let native_bus_track_ids = document
             .tracks
             .iter()
-            .filter(|track| matches!(track.track_type.as_str(), "Bus" | "Aux"))
+            .filter(|track| {
+                track.track_type.eq_ignore_ascii_case("Bus")
+                    || track.track_type.eq_ignore_ascii_case("Aux")
+            })
             .filter_map(|track| native_track_ids.get(&track.id).copied())
             .collect();
         let (control_room_runtime, control_room_mirror) =

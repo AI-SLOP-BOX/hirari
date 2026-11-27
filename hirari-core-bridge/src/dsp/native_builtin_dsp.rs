@@ -558,7 +558,7 @@ pub unsafe extern "C" fn hirari_native_processor_state_save(
             if output.is_null() || capacity < total {
                 return 0;
             }
-            let written = state.save_state(output, capacity);
+            let written = unsafe { state.save_state(output, capacity) };
             if written != crate::parametric_eq::BLOB_LEN {
                 return 0;
             }
@@ -659,7 +659,7 @@ pub unsafe extern "C" fn hirari_native_processor_state_restore(
                     &mut restored_mix,
                     &mut restored_sidechain,
                 )
-            } || !state.restore_state(bytes, crate::parametric_eq::BLOB_LEN)
+            } || !unsafe { state.restore_state(bytes, crate::parametric_eq::BLOB_LEN) }
             {
                 return false;
             }

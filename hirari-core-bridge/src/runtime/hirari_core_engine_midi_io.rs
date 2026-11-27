@@ -98,9 +98,9 @@ impl HirariCore {
         if !transform(&mut updated) {
             return false;
         }
-        if updated == *metadata {
-            return true;
-        }
+        // Do not short-circuit when the authoring mirror is unchanged: publish
+        // owns the "no-op is safe only when both representations match" check,
+        // so it also repairs native state that a lower-level API diverged.
         Self::publish_midi_note_contracts(
             engine,
             updated,

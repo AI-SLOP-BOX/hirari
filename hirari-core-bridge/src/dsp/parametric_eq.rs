@@ -349,9 +349,11 @@ impl ParametricEqState {
         }
     }
 
+    /// The runtime is only reached from the audio render path and the quiesced
+    /// prepare/reset paths, matching the other built-ins. Those paths never
+    /// overlap, so mutable access through `&self` is sound by design.
+    #[allow(clippy::mut_from_ref)] // audio-thread-only interior state by design
     fn runtime(&self) -> &mut EqRuntime {
-        // SAFETY: the runtime is only reached from the audio render path and
-        // the quiesced prepare/reset paths, matching the other built-ins.
         unsafe { &mut *self.runtime.get() }
     }
 
@@ -395,7 +397,11 @@ impl ParametricEqState {
     }
 
     /// Serialized parameters; the shared host envelope keeps bypass/mix.
-    pub fn save_state(&self, output: *mut u8, capacity: usize) -> usize {
+    ///
+    /// # Safety
+    ///
+    /// `output` must be valid for writes of `capacity` bytes.
+    pub unsafe fn save_state(&self, output: *mut u8, capacity: usize) -> usize {
         if output.is_null() || capacity < BLOB_LEN {
             return 0;
         }
@@ -410,7 +416,11 @@ impl ParametricEqState {
 
     /// Restores parameters from a blob this engine wrote. Invalid blobs are
     /// rejected before any parameter is changed.
-    pub fn restore_state(&self, bytes: *const u8, size: usize) -> bool {
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be valid for reads of `size` bytes.
+    pub unsafe fn restore_state(&self, bytes: *const u8, size: usize) -> bool {
         if bytes.is_null() || size != BLOB_LEN {
             return false;
         }
@@ -750,11 +760,11 @@ mod tests {
         ];
         let state = eq(&values);
         let mut blob = [0u8; BLOB_LEN];
-        let written = state.save_state(blob.as_mut_ptr(), blob.len());
+        let written = unsafe { state.save_state(blob.as_mut_ptr(), blob.len()) };
         assert_eq!(written, BLOB_LEN);
 
         let restored = ParametricEqState::new(SR);
-        assert!(restored.restore_state(blob.as_ptr(), blob.len()));
+        assert!(unsafe { restored.restore_state(blob.as_ptr(), blob.len()) });
         for id in 0..PARAM_COUNT {
             assert_eq!(
                 restored.get_parameter(id),
@@ -768,12 +778,12 @@ mod tests {
     fn state_blob_rejects_foreign_or_truncated_input() {
         let state = ParametricEqState::new(SR);
         let mut blob = [0u8; BLOB_LEN];
-        let written = state.save_state(blob.as_mut_ptr(), blob.len());
+        let written = unsafe { state.save_state(blob.as_mut_ptr(), blob.len()) };
         assert_eq!(written, BLOB_LEN);
         blob[0] = b'X';
-        assert!(!state.restore_state(blob.as_ptr(), blob.len()));
-        assert!(!state.restore_state(blob.as_ptr(), blob.len() - 1));
-        assert!(!state.restore_state(std::ptr::null(), blob.len()));
+        assert!(!unsafe { state.restore_state(blob.as_ptr(), blob.len()) });
+        assert!(!unsafe { state.restore_state(blob.as_ptr(), blob.len() - 1) });
+        assert!(!unsafe { state.restore_state(std::ptr::null(), blob.len()) });
     }
 
     #[test]

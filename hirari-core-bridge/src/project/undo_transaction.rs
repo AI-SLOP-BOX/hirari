@@ -1067,10 +1067,14 @@ mod tests {
             assert_eq!(invocations, 2);
             drop(gate);
 
-            assert!(hirari_undo_manager_end_transaction(state));
-            assert_eq!(hirari_undo_manager_undo_count(state), 1);
+            // The restored redo entry is still replayable until a new history
+            // entry commits; committing the restored transaction then behaves
+            // like any fresh edit and invalidates that redo branch.
             assert!(hirari_undo_manager_apply(state, true));
             assert_eq!(invocations, 3);
+            assert!(hirari_undo_manager_end_transaction(state));
+            assert_eq!(hirari_undo_manager_undo_count(state), 2);
+            assert!(!hirari_undo_manager_apply(state, true));
             assert!(hirari_undo_manager_apply(state, false));
             assert_eq!(invocations, 4);
             assert!(hirari_undo_manager_apply(state, false));
