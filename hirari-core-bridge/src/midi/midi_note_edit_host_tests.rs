@@ -1,6 +1,7 @@
 use super::*;
 use crate::undo_transaction::{
-    hirari_undo_manager_apply_and_invoke, hirari_undo_manager_create, hirari_undo_manager_destroy,
+    hirari_undo_manager_apply_and_invoke, hirari_undo_manager_commit, hirari_undo_manager_create,
+    hirari_undo_manager_destroy, hirari_undo_manager_register_native_callback,
     hirari_undo_manager_undo_count,
 };
 
@@ -87,6 +88,62 @@ fn replace_publishes_and_undo_replays_the_previous_list() {
 }
 
 #[test]
+fn failed_history_registration_rolls_back_the_published_snapshot() {
+    let store = hirari_midi_snapshot_store_create();
+    let first = [note(1, 60, 0)];
+    let second = [note(1, 64, 0)];
+    unsafe {
+        assert!(hirari_midi_notes_replace(
+            store,
+            first.as_ptr(),
+            first.len(),
+            false,
+            std::ptr::null_mut(),
+            std::ptr::null()
+        ));
+        assert!(!hirari_midi_notes_replace(
+            store,
+            second.as_ptr(),
+            second.len(),
+            true,
+            std::ptr::null_mut(),
+            std::ptr::null()
+        ));
+        assert_eq!(published(store), first);
+        hirari_midi_snapshot_store_destroy(store);
+    }
+}
+
+#[test]
+fn identical_reordered_replacement_does_not_create_undo_history() {
+    let store = hirari_midi_snapshot_store_create();
+    let undo = hirari_undo_manager_create(8, 0);
+    let notes = [note(1, 64, 960), note(1, 60, 0)];
+    unsafe {
+        assert!(hirari_midi_notes_replace(
+            store,
+            notes.as_ptr(),
+            notes.len(),
+            false,
+            std::ptr::null_mut(),
+            std::ptr::null()
+        ));
+        assert!(hirari_midi_notes_replace(
+            store,
+            notes.as_ptr(),
+            notes.len(),
+            true,
+            undo,
+            std::ptr::null()
+        ));
+        assert_eq!(hirari_undo_manager_undo_count(undo), 0);
+        assert_eq!(published(store), [note(1, 60, 0), note(1, 64, 960)]);
+        hirari_undo_manager_destroy(undo);
+        hirari_midi_snapshot_store_destroy(store);
+    }
+}
+
+#[test]
 fn range_removal_and_upsert_each_publish_one_history_entry() {
     let store = hirari_midi_snapshot_store_create();
     let undo = hirari_undo_manager_create(8, 300);
@@ -151,6 +208,242 @@ fn raw_upsert_updates_at_full_capacity_and_rejects_invalid_velocity() {
         INVALID
     );
     assert_eq!(notes[0].velocity, 100);
+}
+
+struct BlockingUndoContext {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+unsafe extern "C" fn blocking_undo_callback(context: *mut std::ffi::c_void) {
+    let context = unsafe { &*(context as *const BlockingUndoContext) };
+    context.entered.send(()).unwrap();
+    context.release.recv().unwrap();
+}
+
+unsafe extern "C" fn noop_native_callback(_: *mut std::ffi::c_void) {}
+
+#[test]
+fn undo_callback_holds_the_midi_gate_until_replay_finishes() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let store = hirari_midi_snapshot_store_create();
+    let undo = hirari_undo_manager_create(8, 0);
+    let first = [note(1, 60, 0)];
+    unsafe {
+        assert!(hirari_midi_notes_replace(
+            store,
+            first.as_ptr(),
+            first.len(),
+            false,
+            std::ptr::null_mut(),
+            std::ptr::null()
+        ));
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let context = Box::into_raw(Box::new(BlockingUndoContext {
+        entered: entered_tx,
+        release: release_rx,
+    }));
+    let undo_callback = unsafe {
+        hirari_undo_manager_register_native_callback(
+            undo,
+            context.cast(),
+            Some(blocking_undo_callback),
+            Some(noop_native_callback),
+        )
+    };
+    let redo_callback = unsafe {
+        hirari_undo_manager_register_native_callback(
+            undo,
+            std::ptr::null_mut(),
+            Some(noop_native_callback),
+            Some(noop_native_callback),
+        )
+    };
+    unsafe {
+        assert!(hirari_undo_manager_commit(
+            undo,
+            b"blocking replay".as_ptr(),
+            15,
+            undo_callback,
+            redo_callback,
+            false,
+            false
+        ));
+    }
+
+    let undo_address = undo as usize;
+    let undo_worker = std::thread::spawn(move || {
+        unsafe { hirari_undo_manager_apply_and_invoke(undo_address as *mut std::ffi::c_void, false) }
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("undo callback must start");
+
+    let store_address = store as usize;
+    let undo_address = undo as usize;
+    let (writer_tx, writer_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let result = unsafe {
+            hirari_midi_notes_upsert_checked(
+                store_address as *mut std::ffi::c_void,
+                1,
+                64,
+                100,
+                480,
+                480,
+                undo_address as *mut std::ffi::c_void,
+                std::ptr::null(),
+            )
+        };
+        writer_tx.send(result).unwrap();
+    });
+    assert!(
+        writer_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "MIDI writer must wait for the undo callback"
+    );
+
+    release_tx.send(()).unwrap();
+    assert!(undo_worker.join().unwrap());
+    assert_eq!(writer.join().unwrap(), ());
+    assert_eq!(writer_rx.recv().unwrap(), MidiNoteUpsertResult::Accepted);
+    unsafe {
+        assert_eq!(published(store).len(), 2);
+        assert_eq!(hirari_undo_manager_undo_count(undo), 1);
+        hirari_undo_manager_destroy(undo);
+        hirari_midi_snapshot_store_destroy(store);
+        drop(Box::from_raw(context));
+    }
+}
+
+#[test]
+fn locked_project_reset_excludes_writers_until_the_authoring_mirror_is_cleared() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let store = hirari_midi_snapshot_store_create();
+    let old = [note(1, 60, 0)];
+    unsafe {
+        assert!(hirari_midi_notes_replace(
+            store,
+            old.as_ptr(),
+            old.len(),
+            false,
+            std::ptr::null_mut(),
+            std::ptr::null()
+        ));
+    }
+
+    let gate = MidiEditGateGuard::lock();
+    unsafe {
+        assert!(hirari_midi_notes_reset_project_state_locked(
+            store,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            &gate,
+        ));
+    }
+    assert!(published(store).is_empty());
+
+    // Model the Core-owned mirror update that follows the native reset. A
+    // publisher must not observe the reset without also observing this update.
+    let authoring_cleared = Arc::new(AtomicBool::new(false));
+    let store_address = store as usize;
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let writer = std::thread::spawn({
+        let authoring_cleared = Arc::clone(&authoring_cleared);
+        move || {
+            let candidate = [note(1, 64, 480)];
+            started_tx.send(()).unwrap();
+            let published = unsafe {
+                hirari_midi_snapshot_store_publish(
+                    store_address as *mut std::ffi::c_void,
+                    candidate.as_ptr(),
+                    candidate.len(),
+                )
+            };
+            finished_tx
+                .send((published, authoring_cleared.load(Ordering::Acquire)))
+                .unwrap();
+        }
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("MIDI writer must start");
+    assert!(
+        finished_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "MIDI writer must wait for the project reset gate"
+    );
+
+    authoring_cleared.store(true, Ordering::Release);
+    drop(gate);
+    let (publish_ok, observed_authoring_cleared) = finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("MIDI writer must finish after the reset gate is released");
+    assert!(publish_ok);
+    assert!(observed_authoring_cleared);
+    writer.join().unwrap();
+    assert_eq!(published(store), [note(1, 64, 480)]);
+    unsafe { hirari_midi_snapshot_store_destroy(store) };
+}
+
+#[test]
+fn concurrent_checked_upserts_preserve_every_note_and_history_entry() {
+    const WRITERS: usize = 8;
+    const NOTES_PER_WRITER: usize = 16;
+    let store = hirari_midi_snapshot_store_create();
+    let undo = hirari_undo_manager_create(WRITERS * NOTES_PER_WRITER + 1, 0);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
+    let store_address = store as usize;
+    let undo_address = undo as usize;
+    let mut workers = Vec::with_capacity(WRITERS);
+    for writer in 0..WRITERS {
+        let barrier = std::sync::Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            let store = store_address as *mut std::ffi::c_void;
+            let undo = undo_address as *mut std::ffi::c_void;
+            barrier.wait();
+            for index in 0..NOTES_PER_WRITER {
+                let pitch = (writer * NOTES_PER_WRITER + index) as u8;
+                let result = unsafe {
+                    hirari_midi_notes_upsert_checked(
+                        store,
+                        1,
+                        pitch,
+                        100,
+                        (index as u64) * 480,
+                        480,
+                        undo,
+                        std::ptr::null(),
+                    )
+                };
+                assert_eq!(result, MidiNoteUpsertResult::Accepted);
+            }
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    unsafe {
+        assert_eq!(published(store).len(), WRITERS * NOTES_PER_WRITER);
+        assert_eq!(
+            hirari_undo_manager_undo_count(undo),
+            WRITERS * NOTES_PER_WRITER
+        );
+        for remaining in (0..WRITERS * NOTES_PER_WRITER).rev() {
+            assert!(hirari_undo_manager_apply_and_invoke(undo, false));
+            assert_eq!(published(store).len(), remaining);
+        }
+        hirari_undo_manager_destroy(undo);
+        hirari_midi_snapshot_store_destroy(store);
+    }
 }
 
 #[test]

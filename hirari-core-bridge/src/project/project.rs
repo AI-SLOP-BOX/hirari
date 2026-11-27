@@ -7,8 +7,8 @@ use crate::project_contracts::{
     CompTakeContract, FeedbackRouteContract, FreezeArtifactContract, MacroMappingContract,
     MarkerContract, MidiLearnMappingContract, MidiNoteContract, OpenUtauVocalContract,
     PluginFormat, PluginInstanceContract, RenderTargetContract, SidechainRouteContract,
-    TempoEventContract, TimeSignatureEventContract, TrackStackContract, VcaGroupContract,
-    WarpMarkerContract, PROJECT_CONTRACT_VERSION,
+    TempoEventContract, TimeSignatureEventContract, TrackStackBaseVolumeContract,
+    TrackStackContract, VcaGroupContract, WarpMarkerContract, PROJECT_CONTRACT_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,10 @@ pub struct ProjectDocument {
     pub time_signature_events: Vec<TimeSignatureEventContract>,
     #[serde(default)]
     pub macro_mappings: Vec<MacroMappingContract>,
+    /// Normalized native Macro control values. Empty legacy vectors hydrate as
+    /// all-zero; new documents persist all 128 slots to avoid project-switch loss.
+    #[serde(default)]
+    pub macro_values: Vec<f32>,
     #[serde(default)]
     pub warp_markers: Vec<WarpMarkerContract>,
     #[serde(default)]
@@ -147,6 +151,10 @@ pub struct ProjectDocument {
     pub comp_segments: Vec<CompSegmentContract>,
     #[serde(default)]
     pub track_stacks: Vec<TrackStackContract>,
+    /// Unscaled fader values before Track Stack gain. Empty means a legacy
+    /// document, which falls back to deriving values from post-stack faders.
+    #[serde(default)]
+    pub track_stack_base_volumes: Vec<TrackStackBaseVolumeContract>,
     #[serde(default)]
     pub markers: Vec<MarkerContract>,
     #[serde(default)]

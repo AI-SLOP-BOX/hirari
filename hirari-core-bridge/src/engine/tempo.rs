@@ -705,7 +705,11 @@ pub(crate) use recalc::*;
 
 fn safe_native_sample_offset(base: u64, offset: f64) -> u64 {
     if offset.is_finite() && offset > 0.0 {
-        base.saturating_add(offset as u64)
+        // Project documents persist beat positions, while the native map is
+        // sample-accurate. Truncating a value that is only a few ULPs below an
+        // integer moves the event one sample earlier on every save/load cycle.
+        // Nearest-sample quantization makes beat -> sample -> beat stable.
+        base.saturating_add(offset.round() as u64)
     } else {
         base
     }

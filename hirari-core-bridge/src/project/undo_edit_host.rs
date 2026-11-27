@@ -11,12 +11,14 @@
 use std::ffi::c_void;
 
 use crate::log_buffer::hirari_log_buffer_post;
+use crate::midi_note_edit::MidiEditGateGuard;
 use crate::undo_transaction::{
-    hirari_undo_manager_abort_and_invoke, hirari_undo_manager_apply_and_invoke,
+    hirari_undo_manager_abort_and_invoke_locked, hirari_undo_manager_apply_and_invoke_locked,
     hirari_undo_manager_begin_transaction, hirari_undo_manager_clear,
-    hirari_undo_manager_end_transaction, hirari_undo_manager_redo_count,
-    hirari_undo_manager_top_entry_id, hirari_undo_manager_top_name,
-    hirari_undo_manager_transaction_active, hirari_undo_manager_undo_count,
+    hirari_undo_manager_end_transaction_with_entry_id, hirari_undo_manager_live_entry_ids_copy,
+    hirari_undo_manager_redo_count, hirari_undo_manager_top_entry_id,
+    hirari_undo_manager_top_name, hirari_undo_manager_transaction_active,
+    hirari_undo_manager_undo_count,
 };
 
 const HISTORY_COMPONENT: u32 = 0xA001;
@@ -56,8 +58,24 @@ pub unsafe extern "C" fn hirari_undo_edit_undo(
     log: *const c_void,
     host: *mut c_void,
 ) {
+    let gate = MidiEditGateGuard::lock();
+    unsafe { hirari_undo_edit_undo_locked(undo, log, host, &gate) };
+}
+
+/// Replay undo while the caller keeps MIDI publication and authoring mirrors
+/// excluded through callback replay and structural graph synchronization.
+///
+/// # Safety
+/// `undo`, `log`, and `host` must be the engine-owned handles, and the caller
+/// must hold `gate` until this function returns.
+pub(crate) unsafe fn hirari_undo_edit_undo_locked(
+    undo: *mut c_void,
+    log: *const c_void,
+    host: *mut c_void,
+    gate: &MidiEditGateGuard,
+) -> bool {
     let name = top_name(undo, false);
-    if !unsafe { hirari_undo_manager_apply_and_invoke(undo, false) } {
+    if !unsafe { hirari_undo_manager_apply_and_invoke_locked(undo, false, gate) } {
         let message = b"UNDO | STACK_EMPTY";
         unsafe {
             hirari_log_buffer_post(
@@ -68,10 +86,11 @@ pub unsafe extern "C" fn hirari_undo_edit_undo(
                 message.len(),
             )
         };
-        return;
+        return false;
     }
     post_history_log(log, b"UNDO | UNDONE | ", &name);
     unsafe { hirari_engine_sync_structural_changes(host) };
+    true
 }
 
 /// # Safety
@@ -82,8 +101,22 @@ pub unsafe extern "C" fn hirari_undo_edit_redo(
     log: *const c_void,
     host: *mut c_void,
 ) {
+    let gate = MidiEditGateGuard::lock();
+    unsafe { hirari_undo_edit_redo_locked(undo, log, host, &gate) };
+}
+
+/// Gate-held redo counterpart to [`hirari_undo_edit_undo_locked`].
+///
+/// # Safety
+/// Same handle contract as [`hirari_undo_edit_undo_locked`].
+pub(crate) unsafe fn hirari_undo_edit_redo_locked(
+    undo: *mut c_void,
+    log: *const c_void,
+    host: *mut c_void,
+    gate: &MidiEditGateGuard,
+) -> bool {
     let name = top_name(undo, true);
-    if !unsafe { hirari_undo_manager_apply_and_invoke(undo, true) } {
+    if !unsafe { hirari_undo_manager_apply_and_invoke_locked(undo, true, gate) } {
         let message = b"UNDO | REDO_STACK_EMPTY";
         unsafe {
             hirari_log_buffer_post(
@@ -94,10 +127,11 @@ pub unsafe extern "C" fn hirari_undo_edit_redo(
                 message.len(),
             )
         };
-        return;
+        return false;
     }
     post_history_log(log, b"UNDO | REDONE | ", &name);
     unsafe { hirari_engine_sync_structural_changes(host) };
+    true
 }
 
 /// # Safety
@@ -117,9 +151,11 @@ pub unsafe extern "C" fn hirari_undo_edit_begin_transaction(
     name_len: usize,
 ) {
     // Starting a new transaction rolls back an unfinished one, exactly as the
-    // facade's manager did before replacing it.
+    // facade's manager did before replacing it. Keep replay and replacement in
+    // one gate interval so a MIDI writer cannot publish between them.
+    let gate = MidiEditGateGuard::lock();
     if unsafe { hirari_undo_manager_transaction_active(undo) } {
-        let _ = unsafe { hirari_undo_manager_abort_and_invoke(undo) };
+        let _ = unsafe { hirari_undo_manager_abort_and_invoke_locked(undo, &gate) };
     }
     unsafe { hirari_undo_manager_begin_transaction(undo, name, name_len) };
 }
@@ -128,7 +164,18 @@ pub unsafe extern "C" fn hirari_undo_edit_begin_transaction(
 /// `undo` must be the history address the engine owns.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_undo_edit_end_transaction(undo: *mut c_void) -> bool {
-    unsafe { hirari_undo_manager_end_transaction(undo) }
+    unsafe { hirari_undo_manager_end_transaction_with_entry_id(undo, std::ptr::null_mut()) }
+}
+
+/// # Safety
+/// `undo` must be the history address the engine owns; `entry_id` must be null
+/// or writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_undo_edit_end_transaction_with_entry_id(
+    undo: *mut c_void,
+    entry_id: *mut u64,
+) -> bool {
+    unsafe { hirari_undo_manager_end_transaction_with_entry_id(undo, entry_id) }
 }
 
 /// # Safety
@@ -139,7 +186,21 @@ pub unsafe extern "C" fn hirari_undo_edit_abort_transaction(
     undo: *mut c_void,
     host: *mut c_void,
 ) -> bool {
-    if !unsafe { hirari_undo_manager_abort_and_invoke(undo) } {
+    let gate = MidiEditGateGuard::lock();
+    unsafe { hirari_undo_edit_abort_transaction_locked(undo, host, &gate) }
+}
+
+/// Gate-held transaction abort used by Core when authoring baselines must be
+/// restored in the same critical section as native rollback callbacks.
+///
+/// # Safety
+/// Same handle contract as [`hirari_undo_edit_undo_locked`].
+pub(crate) unsafe fn hirari_undo_edit_abort_transaction_locked(
+    undo: *mut c_void,
+    host: *mut c_void,
+    gate: &MidiEditGateGuard,
+) -> bool {
+    if !unsafe { hirari_undo_manager_abort_and_invoke_locked(undo, gate) } {
         return false;
     }
     unsafe { hirari_engine_sync_structural_changes(host) };
@@ -168,6 +229,18 @@ pub unsafe extern "C" fn hirari_undo_edit_top_entry_id(undo: *const c_void, redo
 }
 
 /// # Safety
+/// `undo` must be the history address the engine owns. When non-null, `output`
+/// must be valid for `capacity` `u64` values.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_undo_edit_live_entry_ids(
+    undo: *const c_void,
+    output: *mut u64,
+    capacity: usize,
+) -> usize {
+    unsafe { hirari_undo_manager_live_entry_ids_copy(undo, output, capacity) }
+}
+
+/// # Safety
 /// `undo` must be the history address the engine owns.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_undo_edit_redo_count(undo: *const c_void) -> u32 {
@@ -180,8 +253,9 @@ mod tests {
     use crate::undo_transaction::{
         hirari_undo_manager_apply_history, hirari_undo_manager_begin_transaction,
         hirari_undo_manager_clear, hirari_undo_manager_create, hirari_undo_manager_destroy,
-        hirari_undo_manager_end_transaction, hirari_undo_manager_record,
-        hirari_undo_manager_register_native_callback, hirari_undo_manager_undo_count,
+        hirari_undo_manager_end_transaction, hirari_undo_manager_live_entry_ids_copy,
+        hirari_undo_manager_record, hirari_undo_manager_register_native_callback,
+        hirari_undo_manager_undo_count,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -271,6 +345,44 @@ mod tests {
                 1
             );
             assert_eq!(hirari_undo_edit_top_entry_id(state, false), first);
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn live_entry_ids_include_both_stacks_and_report_required_capacity() {
+        unsafe {
+            let state = hirari_undo_manager_create(8, 0);
+            assert!(hirari_undo_manager_record(state, b"a".as_ptr(), 1, 1, 2, 10, false));
+            let first = hirari_undo_edit_top_entry_id(state, false);
+            assert!(hirari_undo_manager_record(state, b"b".as_ptr(), 1, 3, 4, 20, false));
+            let second = hirari_undo_edit_top_entry_id(state, false);
+            let mut callbacks = [0u64; 1];
+            assert_eq!(
+                hirari_undo_manager_apply_history(state, false, callbacks.as_mut_ptr(), 1),
+                1
+            );
+
+            assert_eq!(
+                hirari_undo_manager_live_entry_ids_copy(state, std::ptr::null_mut(), 0),
+                2
+            );
+            let mut too_small = [0u64; 1];
+            assert_eq!(
+                hirari_undo_manager_live_entry_ids_copy(
+                    state,
+                    too_small.as_mut_ptr(),
+                    too_small.len(),
+                ),
+                2
+            );
+            assert_eq!(too_small, [0]);
+            let mut ids = [0u64; 2];
+            assert_eq!(
+                hirari_undo_manager_live_entry_ids_copy(state, ids.as_mut_ptr(), ids.len()),
+                2
+            );
+            assert_eq!(ids, [first, second]);
             hirari_undo_manager_destroy(state);
         }
     }

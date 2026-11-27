@@ -17,6 +17,14 @@ impl HirariCore {
         let canonical_project_parent = std::fs::canonicalize(project_parent)
             .map_err(|error| anyhow::anyhow!("failed to resolve project directory: {error}"))?;
         let mut document = document;
+        // Hardware inserts require a live device graph and latency compensation
+        // plan. The portable project hydrator has no such runtime, so accepting
+        // one would silently discard audible external routing.
+        if !document.hardware_inserts.is_empty() {
+            return Err(anyhow::anyhow!(
+                "project hardware inserts require an active hardware routing session"
+            ));
+        }
         // Validate the sidecar before mutating native state. A malformed
         // monitor graph must never leave the currently loaded project
         // partially hydrated or make rollback impossible.
@@ -227,55 +235,70 @@ impl HirariCore {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or_default()
         ));
-        let rollback_path_string = rollback_path.to_string_lossy().into_owned();
-        let midi_events_before = self
-            .midi_events
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MIDI event lock poisoned"))?
-            .clone();
-        if !engine.save_project(&rollback_path_string) {
-            return Err(anyhow::anyhow!(
-                "failed to snapshot current native project before hydration"
-            ));
-        }
-        let rollback = || -> anyhow::Result<()> {
-            let restored = engine.load_project(&rollback_path_string);
-            // Hydration may have recorded normal-looking edits before an
-            // asset/plugin failure. Those actions refer to the discarded
-            // candidate graph and must never leak into the next project
-            // interaction, even if the native rollback itself fails.
-            engine.clear_undo_history();
-            let _ = std::fs::remove_file(&rollback_path);
-            if !restored {
-                return Err(anyhow::anyhow!("native project rollback failed"));
-            }
-            if let Ok(mut events) = self.midi_events.lock() {
-                *events = midi_events_before.clone();
-            }
-            Ok(())
-        };
+        let rollback = self.capture_project_load_rollback(engine, rollback_path.clone())?;
         let rollback_error = |error: anyhow::Error| -> anyhow::Error {
-            match rollback() {
+            match self.restore_project_load_rollback(&rollback) {
                 Ok(()) => error,
                 Err(restore_error) => {
-                    anyhow::anyhow!("{error}; native rollback failed: {restore_error}")
+                    anyhow::anyhow!("{error}; project rollback failed: {restore_error}")
                 }
             }
         };
 
         crate::engine_transport::set_playing(engine, engine.get_core(), false);
-        engine.new_project();
+        // Candidate hydration is a native reset, not a Core new-project command:
+        // keep the old mirrors out of the way, but do not run Core's broad mirror
+        // reset until every candidate field has been validated. Authoring locks
+        // precede the MIDI gate so realtime publication and metadata replacement
+        // still happen in one critical section.
+        let reset_result = (|| -> anyhow::Result<()> {
+            let mut pending = self
+                .midi_note_transaction_before
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MIDI transaction lock poisoned"))?;
+            let mut notes = self
+                .scheduled_midi_notes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MIDI note lock poisoned"))?;
+            let mut rates = self
+                .midi_vibrato_rates
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MIDI vibrato-rate lock poisoned"))?;
+            let mut history = self
+                .midi_lyric_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MIDI history lock poisoned"))?;
+            let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+            let mut reset_ok = false;
+            engine.get_core().new_project_with_midi_reset_under_gate(&gate, || {
+                reset_ok = engine.reset_midi_project_state_locked(Vec::new(), &gate);
+                if reset_ok {
+                    pending.take();
+                    notes.clear();
+                    rates.clear();
+                    history.clear();
+                }
+                reset_ok
+            });
+            if reset_ok { Ok(()) } else { Err(anyhow::anyhow!("candidate MIDI project reset failed")) }
+        })();
+        if let Err(error) = reset_result {
+            return Err(rollback_error(error));
+        }
         // new_project creates a starter track for an empty UI. Remove it so
         // the persisted track list is reproduced exactly. Track ID 1 is the
         // reserved bootstrap ID; zero is the invalid/stale-ID sentinel and
         // must never be used as a real removal target.
         engine.remove_track(1);
         engine.apply_config(document.metadata.bpm, sample_rate, block_size);
-        // Root and scale are Core-owned now, so the document restores them
-        // through the Core setter rather than the native engine. The failure
-        // contract is unchanged: an out-of-range scale in the file still
-        // rolls the whole load back.
-        if !self.set_tonal_scale(document.metadata.key_root, document.metadata.scale_type) {
+        // Keep the Core composition mirror and native musical scale in sync.
+        // Both are project state even though only the Core copy is persisted.
+        if !self.set_tonal_scale(document.metadata.key_root, document.metadata.scale_type)
+            || !engine.set_project_scale(
+                document.metadata.key_root,
+                document.metadata.scale_type as i32,
+            )
+        {
             return Err(rollback_error(anyhow::anyhow!(
                 "project contains an unsupported tonal scale"
             )));
@@ -301,7 +324,23 @@ impl HirariCore {
             &document, engine, sample_rate, &rollback_error,
         )?;
 
-        let aux_ids_json = serde_json::to_string(&document.aux_track_ids)
+        let mut native_aux_ids = Vec::with_capacity(document.aux_track_ids.len());
+        for persisted_id in &document.aux_track_ids {
+            let Some(native_id) = native_track_ids.get(persisted_id).copied() else {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded Aux metadata references an unknown track"
+                )));
+            };
+            if !engine.bus_track_exists(native_id) {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded Aux metadata references a non-bus track"
+                )));
+            }
+            native_aux_ids.push(native_id);
+        }
+        native_aux_ids.sort_unstable();
+        native_aux_ids.dedup();
+        let aux_ids_json = serde_json::to_string(&native_aux_ids)
             .map_err(|_| rollback_error(anyhow::anyhow!("Aux track metadata is malformed")))?;
         if !self.restore_aux_track_ids_json(&aux_ids_json) {
             return Err(rollback_error(anyhow::anyhow!(
@@ -309,7 +348,7 @@ impl HirariCore {
             )));
         }
 
-        self.restore_project_elements(
+        let native_region_ids = self.restore_project_elements(
             &document, engine, sample_rate, &resolved_region_paths, &native_track_ids, &project_parent, &rollback_error,
         )?;
 
@@ -317,6 +356,7 @@ impl HirariCore {
             &document,
             engine,
             &native_track_ids,
+            &native_region_ids,
             &rollback_path,
             persisted_control_room,
             &rollback_error,

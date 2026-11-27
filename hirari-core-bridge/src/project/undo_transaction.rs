@@ -28,6 +28,7 @@ struct ActionRecord {
     timestamp_ms: u64,
 }
 
+#[derive(Clone)]
 enum HistoryEntry {
     Action { id: u64, action: ActionRecord },
     Transaction { id: u64, name: String, actions: Vec<ActionRecord> },
@@ -90,6 +91,21 @@ struct UndoHistoryState {
     next_entry_id: u64,
 }
 
+/// In-memory checkpoint used by project-load rollback. Callback contexts stay
+/// owned by the same engine session; cloning their `Arc`s keeps them alive while
+/// candidate hydration clears and rebuilds the live history.
+pub(crate) struct UndoHistorySnapshot {
+    undo: VecDeque<HistoryEntry>,
+    redo: VecDeque<HistoryEntry>,
+    transaction: Option<(String, Vec<ActionRecord>)>,
+    max_depth: usize,
+    coalesce_window_ms: u64,
+    native_callbacks: HashMap<u64, Arc<NativeCallback>>,
+    pending_callbacks: HashSet<u64>,
+    next_callback_id: u64,
+    next_entry_id: u64,
+}
+
 impl UndoHistoryState {
     fn new(max_depth: usize, coalesce_window_ms: u64) -> Self {
         Self {
@@ -103,6 +119,32 @@ impl UndoHistoryState {
             next_callback_id: 1,
             next_entry_id: 1,
         }
+    }
+
+    fn snapshot(&self) -> UndoHistorySnapshot {
+        UndoHistorySnapshot {
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+            transaction: self.transaction.clone(),
+            max_depth: self.max_depth,
+            coalesce_window_ms: self.coalesce_window_ms,
+            native_callbacks: self.native_callbacks.clone(),
+            pending_callbacks: self.pending_callbacks.clone(),
+            next_callback_id: self.next_callback_id,
+            next_entry_id: self.next_entry_id,
+        }
+    }
+
+    fn restore(&mut self, snapshot: &UndoHistorySnapshot) {
+        self.undo = snapshot.undo.clone();
+        self.redo = snapshot.redo.clone();
+        self.transaction = snapshot.transaction.clone();
+        self.max_depth = snapshot.max_depth;
+        self.coalesce_window_ms = snapshot.coalesce_window_ms;
+        self.native_callbacks = snapshot.native_callbacks.clone();
+        self.pending_callbacks = snapshot.pending_callbacks.clone();
+        self.next_callback_id = snapshot.next_callback_id;
+        self.next_entry_id = snapshot.next_entry_id;
     }
 
     fn allocate_entry_id(&mut self) -> u64 {
@@ -135,14 +177,16 @@ impl UndoHistoryState {
         }
     }
 
-    fn record(&mut self, action: ActionRecord, coalesce: bool) {
+    /// Returns the exact standalone entry identity. Actions collected by an
+    /// open transaction have no identity until `end_transaction` commits it.
+    fn record(&mut self, action: ActionRecord, coalesce: bool) -> Option<u64> {
         if let Some((_, actions)) = &mut self.transaction {
             actions.push(action);
-            return;
+            return None;
         }
 
         if coalesce {
-            if let Some(HistoryEntry::Action { action: previous, .. }) = self.undo.back_mut() {
+            if let Some(HistoryEntry::Action { id, action: previous, .. }) = self.undo.back_mut() {
                 if previous.name == action.name
                     && action.timestamp_ms >= previous.timestamp_ms
                     && action.timestamp_ms - previous.timestamp_ms <= self.coalesce_window_ms
@@ -150,7 +194,7 @@ impl UndoHistoryState {
                     previous.redo_callback = action.redo_callback;
                     previous.timestamp_ms = action.timestamp_ms;
                     self.redo.clear();
-                    return;
+                    return Some(*id);
                 }
             }
         }
@@ -159,6 +203,7 @@ impl UndoHistoryState {
         self.undo.push_back(HistoryEntry::Action { id, action });
         self.trim_undo();
         self.redo.clear();
+        Some(id)
     }
 
     fn trim_undo(&mut self) {
@@ -174,18 +219,20 @@ impl UndoHistoryState {
         ));
     }
 
-    fn end_transaction(&mut self) -> bool {
+    /// Returns `(ended, entry_id)`. An empty transaction ended successfully but
+    /// deliberately has no history identity; an inactive transaction is false.
+    fn end_transaction(&mut self) -> (bool, Option<u64>) {
         let Some((name, actions)) = self.transaction.take() else {
-            return false;
+            return (false, None);
         };
         if actions.is_empty() {
-            return true;
+            return (true, None);
         }
         let id = self.allocate_entry_id();
         self.undo.push_back(HistoryEntry::Transaction { id, name, actions });
         self.trim_undo();
         self.redo.clear();
-        true
+        (true, Some(id))
     }
 
     fn next_callback_count(&self, redo: bool) -> usize {
@@ -241,6 +288,17 @@ impl UndoHistoryState {
         output.sort_unstable();
         output.dedup();
         output
+    }
+
+    fn live_entry_ids(&self) -> Vec<u64> {
+        let mut ids = self
+            .undo
+            .iter()
+            .chain(self.redo.iter())
+            .map(HistoryEntry::id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
     }
 
     fn cleanup_native_callbacks(&mut self) {
@@ -314,6 +372,40 @@ unsafe fn undo_state<'a>(state: *const std::ffi::c_void) -> Option<&'a Mutex<Und
     }
 }
 
+/// Captures both history stacks, an open transaction, callback ownership, and
+/// the monotonic identity allocators without dropping any native context.
+///
+/// # Safety
+/// `state` must be a live undo-manager handle. Project rollback calls this while
+/// holding the MIDI edit gate so native history mutation cannot interleave.
+pub(crate) unsafe fn hirari_undo_manager_snapshot(
+    state: *const std::ffi::c_void,
+) -> Option<UndoHistorySnapshot> {
+    let state = unsafe { undo_state(state) }?;
+    let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(state.snapshot())
+}
+
+/// Replaces live history with a checkpoint captured from the same session.
+/// Cloning the checkpoint's callback `Arc`s revives contexts that candidate
+/// hydration may already have released from the live registry.
+///
+/// # Safety
+/// `state` must be a live undo-manager handle and the caller must hold a
+/// [`crate::midi_note_edit::MidiEditGateGuard`] until this function returns.
+pub(crate) unsafe fn hirari_undo_manager_restore(
+    state: *mut std::ffi::c_void,
+    snapshot: &UndoHistorySnapshot,
+    _gate: &crate::midi_note_edit::MidiEditGateGuard,
+) -> bool {
+    let Some(state) = (unsafe { undo_state(state) }) else {
+        return false;
+    };
+    let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.restore(snapshot);
+    true
+}
+
 fn read_name(name: *const u8, name_len: usize) -> Option<String> {
     if name_len == 0 {
         return Some(String::new());
@@ -334,16 +426,55 @@ pub unsafe extern "C" fn hirari_undo_manager_record(
     timestamp_ms: u64,
     coalesce: bool,
 ) -> bool {
+    unsafe {
+        hirari_undo_manager_record_with_entry_id(
+            state,
+            name,
+            name_len,
+            undo_callback,
+            redo_callback,
+            timestamp_ms,
+            coalesce,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+/// Record variant that reports the exact standalone entry created or coalesced
+/// by this call. Zero means the action was collected by an open transaction.
+///
+/// # Safety
+/// `entry_id` must be null or writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_undo_manager_record_with_entry_id(
+    state: *mut std::ffi::c_void,
+    name: *const u8,
+    name_len: usize,
+    undo_callback: u64,
+    redo_callback: u64,
+    timestamp_ms: u64,
+    coalesce: bool,
+    entry_id: *mut u64,
+) -> bool {
+    if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+        *entry_id = 0;
+    }
     let Some(state) = (unsafe { undo_state(state) }) else { return false; };
     let Some(name) = read_name(name, name_len) else { return false; };
     if undo_callback == 0 || redo_callback == 0 {
         return false;
     }
     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.record(ActionRecord { name, undo_callback, redo_callback, timestamp_ms }, coalesce);
+    let recorded_id = state.record(
+        ActionRecord { name, undo_callback, redo_callback, timestamp_ms },
+        coalesce,
+    );
     state.pending_callbacks.remove(&undo_callback);
     state.pending_callbacks.remove(&redo_callback);
     state.cleanup_native_callbacks();
+    if let (Some(entry_id), Some(recorded_id)) = (unsafe { entry_id.as_mut() }, recorded_id) {
+        *entry_id = recorded_id;
+    }
     true
 }
 
@@ -385,6 +516,20 @@ pub unsafe extern "C" fn hirari_undo_manager_apply_and_invoke(
     state: *mut std::ffi::c_void,
     redo: bool,
 ) -> bool {
+    let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+    unsafe { hirari_undo_manager_apply_and_invoke_locked(state, redo, &gate) }
+}
+
+/// Replay one history entry without reacquiring the MIDI edit gate.
+///
+/// # Safety
+/// `state` must be a live undo-manager handle and the caller must hold a
+/// [`crate::midi_note_edit::MidiEditGateGuard`] until this function returns.
+pub(crate) unsafe fn hirari_undo_manager_apply_and_invoke_locked(
+    state: *mut std::ffi::c_void,
+    redo: bool,
+    _gate: &crate::midi_note_edit::MidiEditGateGuard,
+) -> bool {
     let Some(state_mutex) = (unsafe { undo_state(state) }) else { return false; };
     let callback_ids = {
         let mut state = state_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -409,6 +554,19 @@ pub unsafe extern "C" fn hirari_undo_manager_apply_and_invoke(
 #[no_mangle]
 pub unsafe extern "C" fn hirari_undo_manager_abort_and_invoke(
     state: *mut std::ffi::c_void,
+) -> bool {
+    let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+    unsafe { hirari_undo_manager_abort_and_invoke_locked(state, &gate) }
+}
+
+/// Abort a transaction without reacquiring the MIDI edit gate.
+///
+/// # Safety
+/// `state` must be a live undo-manager handle and the caller must hold a
+/// [`crate::midi_note_edit::MidiEditGateGuard`] until this function returns.
+pub(crate) unsafe fn hirari_undo_manager_abort_and_invoke_locked(
+    state: *mut std::ffi::c_void,
+    _gate: &crate::midi_note_edit::MidiEditGateGuard,
 ) -> bool {
     let Some(state_mutex) = (unsafe { undo_state(state) }) else { return false; };
     let callbacks = {
@@ -442,10 +600,30 @@ pub unsafe extern "C" fn hirari_undo_manager_begin_transaction(
 pub unsafe extern "C" fn hirari_undo_manager_end_transaction(
     state: *mut std::ffi::c_void,
 ) -> bool {
+    let mut entry_id = 0;
+    unsafe { hirari_undo_manager_end_transaction_with_entry_id(state, &mut entry_id) }
+}
+
+/// Ends a transaction and reports the exact committed entry identity. Zero
+/// means either no transaction was active or it contained no actions.
+///
+/// # Safety
+/// `entry_id` must be null or writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_undo_manager_end_transaction_with_entry_id(
+    state: *mut std::ffi::c_void,
+    entry_id: *mut u64,
+) -> bool {
+    if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+        *entry_id = 0;
+    }
     let Some(state) = (unsafe { undo_state(state) }) else { return false; };
     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ended = state.end_transaction();
+    let (ended, recorded_id) = state.end_transaction();
     state.cleanup_native_callbacks();
+    if let (Some(entry_id), Some(recorded_id)) = (unsafe { entry_id.as_mut() }, recorded_id) {
+        *entry_id = recorded_id;
+    }
     ended
 }
 
@@ -476,6 +654,26 @@ pub unsafe extern "C" fn hirari_undo_manager_top_entry_id(
     let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let stack = if redo { &state.redo } else { &state.undo };
     stack.back().map(HistoryEntry::id).unwrap_or(0)
+}
+
+/// Copies the stable identities of every entry still reachable from either
+/// stack. The return value is the required capacity, including when `output`
+/// is null; no entries are written when the supplied buffer is too small.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_undo_manager_live_entry_ids_copy(
+    state: *const std::ffi::c_void,
+    output: *mut u64,
+    capacity: usize,
+) -> usize {
+    let Some(state) = (unsafe { undo_state(state) }) else {
+        return 0;
+    };
+    let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ids = state.live_entry_ids();
+    if !output.is_null() && capacity >= ids.len() {
+        unsafe { std::slice::from_raw_parts_mut(output, ids.len()).copy_from_slice(&ids) };
+    }
+    ids.len()
 }
 
 #[no_mangle]
@@ -633,6 +831,16 @@ pub unsafe extern "C" fn hirari_undo_manager_live_callback_count(
 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_undo_manager_clear(state: *mut std::ffi::c_void) {
+    let _gate = crate::midi_note_edit::MIDI_EDIT_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    unsafe { hirari_undo_manager_clear_locked(state) };
+}
+
+/// Clears history without taking the MIDI gate. The caller must hold
+/// `MIDI_EDIT_GATE`, which lets project reset clear history and realtime notes
+/// as one indivisible control-plane operation.
+pub(crate) unsafe fn hirari_undo_manager_clear_locked(state: *mut std::ffi::c_void) {
     let Some(state) = (unsafe { undo_state(state) }) else { return; };
     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     state.undo.clear();
@@ -648,10 +856,13 @@ mod tests {
     use super::{
         hirari_undo_manager_abort_transaction, hirari_undo_manager_apply,
         hirari_undo_manager_apply_history, hirari_undo_manager_begin_transaction,
-        hirari_undo_manager_commit, hirari_undo_manager_create,
+        hirari_undo_manager_clear, hirari_undo_manager_commit, hirari_undo_manager_create,
         hirari_undo_manager_destroy, hirari_undo_manager_end_transaction,
-        hirari_undo_manager_live_callback_count, hirari_undo_manager_record,
-        hirari_undo_manager_register_native_callback, hirari_undo_manager_undo_count,
+        hirari_undo_manager_end_transaction_with_entry_id, hirari_undo_manager_invoke_native_callback,
+        hirari_undo_manager_live_callback_count, hirari_undo_manager_live_entry_ids_copy, hirari_undo_manager_record,
+        hirari_undo_manager_record_with_entry_id, hirari_undo_manager_register_native_callback,
+        hirari_undo_manager_restore, hirari_undo_manager_snapshot, hirari_undo_manager_top_entry_id,
+        hirari_undo_manager_transaction_active, hirari_undo_manager_undo_count,
     };
 
     unsafe extern "C" fn count_callback(context: *mut std::ffi::c_void) {
@@ -726,6 +937,74 @@ mod tests {
     }
 
     #[test]
+    fn exact_entry_ids_survive_coalescing_stack_moves_and_eviction() {
+        unsafe {
+            let state = hirari_undo_manager_create(2, 300);
+            let mut first = 0u64;
+            assert!(hirari_undo_manager_record_with_entry_id(
+                state, b"gain".as_ptr(), 4, 1, 2, 1_000, true, &mut first
+            ));
+            assert_ne!(first, 0);
+            let mut coalesced = 0u64;
+            assert!(hirari_undo_manager_record_with_entry_id(
+                state, b"gain".as_ptr(), 4, 3, 4, 1_100, true, &mut coalesced
+            ));
+            assert_eq!(coalesced, first);
+
+            hirari_undo_manager_begin_transaction(state, b"compound".as_ptr(), 8);
+            let mut collected = u64::MAX;
+            assert!(hirari_undo_manager_record_with_entry_id(
+                state, b"one".as_ptr(), 3, 10, 11, 1_200, false, &mut collected
+            ));
+            assert_eq!(collected, 0);
+            let mut transaction = 0u64;
+            assert!(hirari_undo_manager_end_transaction_with_entry_id(state, &mut transaction));
+            assert_ne!(transaction, 0);
+            assert_ne!(transaction, first);
+            assert_eq!(hirari_undo_manager_top_entry_id(state, false), transaction);
+
+            let mut applied = [0u64; 1];
+            assert_eq!(
+                hirari_undo_manager_apply_history(state, false, applied.as_mut_ptr(), 1),
+                1
+            );
+            assert_eq!(hirari_undo_manager_top_entry_id(state, true), transaction);
+            let mut live = [0u64; 4];
+            assert_eq!(hirari_undo_manager_live_entry_ids_copy(state, live.as_mut_ptr(), 4), 2);
+            assert!(live[..2].contains(&first));
+            assert!(live[..2].contains(&transaction));
+
+            // A new branch invalidates the redo entry, then ring eviction drops
+            // the old standalone entry. Neither path may recycle either ID.
+            let mut branch = 0u64;
+            assert!(hirari_undo_manager_record_with_entry_id(
+                state, b"pan".as_ptr(), 3, 20, 21, 1_300, false, &mut branch
+            ));
+            assert!(!live[..2].contains(&branch));
+            let mut evicted = 0u64;
+            assert!(hirari_undo_manager_record_with_entry_id(
+                state, b"pan".as_ptr(), 3, 22, 23, 1_400, false, &mut evicted
+            ));
+            assert_ne!(evicted, branch);
+            assert_ne!(evicted, first);
+            assert_ne!(evicted, transaction);
+            assert_eq!(hirari_undo_manager_undo_count(state), 2);
+
+            hirari_undo_manager_clear(state);
+            let mut after_clear = 0u64;
+            assert!(hirari_undo_manager_record_with_entry_id(
+                state, b"pan".as_ptr(), 3, 30, 31, 1_500, false, &mut after_clear
+            ));
+            assert_ne!(after_clear, 0);
+            assert_ne!(after_clear, first);
+            assert_ne!(after_clear, transaction);
+            assert_ne!(after_clear, branch);
+            assert_ne!(after_clear, evicted);
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
     fn abort_rolls_back_and_depth_eviction_releases_callbacks() {
         unsafe {
             let state = hirari_undo_manager_create(1, 300);
@@ -739,6 +1018,64 @@ mod tests {
             record(state, "two", 7, 8, 30, false);
             assert_eq!(hirari_undo_manager_undo_count(state), 1);
             assert_eq!(hirari_undo_manager_live_callback_count(state), 2);
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn checkpoint_restores_stacks_callbacks_and_an_open_transaction() {
+        unsafe {
+            let state = hirari_undo_manager_create(8, 300);
+            let mut invocations = 0i32;
+            let context = &mut invocations as *mut i32 as *mut std::ffi::c_void;
+            let register = || {
+                hirari_undo_manager_register_native_callback(
+                    state,
+                    context,
+                    Some(count_callback),
+                    Some(drop_callback),
+                )
+            };
+            let old_undo = register();
+            let old_redo = register();
+            record(state, "committed", old_undo, old_redo, 10, false);
+            assert!(hirari_undo_manager_apply(state, false));
+            let old_redo_entry = hirari_undo_manager_top_entry_id(state, true);
+
+            // A callback not yet attached to an entry and an unfinished
+            // transaction are session state too; neither may disappear when a
+            // candidate project clears the live manager.
+            let pending_callback = register();
+            hirari_undo_manager_begin_transaction(state, b"unfinished".as_ptr(), 10);
+            let transaction_undo = register();
+            let transaction_redo = register();
+            record(state, "inside", transaction_undo, transaction_redo, 11, false);
+            let checkpoint = hirari_undo_manager_snapshot(state).unwrap();
+
+            hirari_undo_manager_clear(state);
+            let candidate_callback = register();
+            record(state, "candidate", candidate_callback, candidate_callback, 12, false);
+            assert!(!hirari_undo_manager_transaction_active(state));
+
+            let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+            assert!(hirari_undo_manager_restore(state, &checkpoint, &gate));
+            assert_eq!(invocations, 1);
+            assert_eq!(hirari_undo_manager_undo_count(state), 0);
+            assert_eq!(hirari_undo_manager_top_entry_id(state, true), old_redo_entry);
+            assert!(hirari_undo_manager_transaction_active(state));
+            assert!(hirari_undo_manager_invoke_native_callback(state, pending_callback));
+            assert_eq!(invocations, 2);
+            drop(gate);
+
+            assert!(hirari_undo_manager_end_transaction(state));
+            assert_eq!(hirari_undo_manager_undo_count(state), 1);
+            assert!(hirari_undo_manager_apply(state, true));
+            assert_eq!(invocations, 3);
+            assert!(hirari_undo_manager_apply(state, false));
+            assert_eq!(invocations, 4);
+            assert!(hirari_undo_manager_apply(state, false));
+            assert_eq!(invocations, 5);
+            assert!(!hirari_undo_manager_transaction_active(state));
             hirari_undo_manager_destroy(state);
         }
     }

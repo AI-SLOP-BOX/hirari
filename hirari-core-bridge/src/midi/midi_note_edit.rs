@@ -15,12 +15,84 @@ pub struct ScheduledMidiNoteFfi {
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
+
+/// Serializes native MIDI publication/history registration with undo callback
+/// replay and project/history resets. Acquisition order is always this gate
+/// before `MidiSnapshotStore::edit`, then the undo manager.
+pub(crate) static MIDI_EDIT_GATE: Mutex<()> = Mutex::new(());
+
+/// Proof that the caller currently owns [`MIDI_EDIT_GATE`]. Project-reset
+/// helpers take this guard instead of locking recursively, which lets native
+/// and authoring state be replaced in one uninterrupted critical section.
+pub(crate) struct MidiEditGateGuard {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl MidiEditGateGuard {
+    pub(crate) fn lock() -> Self {
+        Self {
+            _guard: MIDI_EDIT_GATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        }
+    }
+}
 
 #[path = "midi_note_edit_store.rs"]
 mod store_;
 pub(crate) use store_::*;
+
+/// Publishes and records one replacement while the caller holds `store.edit`.
+/// Keeping history registration inside the edit critical section makes callback
+/// order match snapshot publication order for concurrent control-plane edits.
+fn replace_notes_locked(
+    store: &MidiSnapshotStore,
+    mut notes: Vec<ScheduledMidiNoteFfi>,
+    record_undo: bool,
+    force_undo: bool,
+    undo: *mut c_void,
+    log: *const c_void,
+    entry_id: &mut u64,
+) -> bool {
+    *entry_id = 0;
+    if notes.len() > 100_000 {
+        return false;
+    }
+    // Match the canonical playback ordering before deciding whether an undo
+    // entry is needed; callers may provide the same notes in a different order.
+    notes.sort_by_key(|note| note.start_sample);
+    let before = store.snapshot_notes();
+    if record_undo && !force_undo && before == notes {
+        return true;
+    }
+    if !publish_snapshot(store, &notes) {
+        return false;
+    }
+    if record_undo {
+        let callback_store = store as *const MidiSnapshotStore;
+        let undo_before = before.clone();
+        let after = notes;
+        match crate::record_external_action_entry_id(
+            undo,
+            log,
+            "Replace MIDI Notes",
+            move || replay_snapshot(callback_store, &undo_before),
+            move || replay_snapshot(callback_store, &after),
+        ) {
+            Ok(id) => *entry_id = id.unwrap_or(0),
+            Err(()) => {
+                // Publishing an edit without a reachable undo callback would make
+                // the operation permanently non-undoable while reporting success.
+                // Restore the prior immutable snapshot before surfacing failure.
+                let _ = publish_snapshot(store, &before);
+                return false;
+            }
+        }
+    }
+    true
+}
 
 fn replace_notes(
     store: &MidiSnapshotStore,
@@ -28,30 +100,10 @@ fn replace_notes(
     record_undo: bool,
     undo: *mut c_void,
     log: *const c_void,
+    entry_id: &mut u64,
 ) -> bool {
-    if notes.len() > 100_000 {
-        return false;
-    }
-    let before = {
-        let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
-        let before = store.snapshot_notes();
-        if !publish_snapshot(store, &notes) {
-            return false;
-        }
-        before
-    };
-    if record_undo {
-        let store = store as *const MidiSnapshotStore;
-        let after = notes;
-        crate::record_external_action(
-            undo,
-            log,
-            "Replace MIDI Notes",
-            move || replay_snapshot(store, &before),
-            move || replay_snapshot(store, &after),
-        );
-    }
-    true
+    let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
+    replace_notes_locked(store, notes, record_undo, false, undo, log, entry_id)
 }
 
 #[no_mangle]
@@ -72,6 +124,7 @@ pub unsafe extern "C" fn hirari_midi_snapshot_store_publish(
     notes: *const ScheduledMidiNoteFfi,
     count: usize,
 ) -> bool {
+    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store.cast::<MidiSnapshotStore>().as_ref() }) else {
         return false;
     };
@@ -542,6 +595,55 @@ pub unsafe extern "C" fn hirari_midi_notes_snapshot_take_free(
     };
 }
 
+/// Clears project history and publishes a project-scoped realtime snapshot as
+/// one gated operation. Used by new-project and failed-load rollback so an
+/// in-flight writer cannot leave an old-project history entry behind.
+///
+/// # Safety
+/// `notes` must be readable for `count` entries; `undo` must be null or the
+/// engine's live undo manager.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_midi_notes_reset_project_state(
+    store: *mut c_void,
+    notes: *const ScheduledMidiNoteFfi,
+    count: usize,
+    undo: *mut c_void,
+) -> bool {
+    let gate = MidiEditGateGuard::lock();
+    unsafe { hirari_midi_notes_reset_project_state_locked(store, notes, count, undo, &gate) }
+}
+
+/// Reset native history and realtime notes without reacquiring the edit gate.
+/// The guard keeps the caller's critical section alive while it updates any
+/// Core-owned authoring mirrors after this function returns.
+///
+/// # Safety
+/// `notes` must be readable for `count` entries; `undo` must be null or the
+/// engine's live undo manager.
+pub(crate) unsafe fn hirari_midi_notes_reset_project_state_locked(
+    store: *mut c_void,
+    notes: *const ScheduledMidiNoteFfi,
+    count: usize,
+    undo: *mut c_void,
+    _gate: &MidiEditGateGuard,
+) -> bool {
+    let Some(store) = (unsafe { store_ref(store) }) else {
+        unsafe { crate::undo_transaction::hirari_undo_manager_clear_locked(undo) };
+        return false;
+    };
+    if count > 100_000 || (count > 0 && notes.is_null()) {
+        return false;
+    }
+    let notes = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(notes, count) }.to_vec()
+    };
+    let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
+    unsafe { crate::undo_transaction::hirari_undo_manager_clear_locked(undo) };
+    publish_snapshot(store, &notes)
+}
+
 /// Replaces the scheduled note list, rejecting a null store or more than
 /// 100,000 notes, and records the "Replace MIDI Notes" history entry when
 /// asked.
@@ -557,6 +659,42 @@ pub unsafe extern "C" fn hirari_midi_notes_replace(
     undo: *mut c_void,
     log: *const c_void,
 ) -> bool {
+    let mut entry_id = 0;
+    unsafe {
+        hirari_midi_notes_replace_with_entry_id(
+            store,
+            notes,
+            count,
+            record_undo,
+            undo,
+            log,
+            &mut entry_id,
+        )
+    }
+}
+
+/// Replace variant that returns the exact history entry created or coalesced
+/// by this publication. Zero means a no-op or an entry still inside a
+/// transaction. Keeping identity in the registration critical section prevents
+/// a concurrent unrelated edit from stealing the authoring sidecar.
+///
+/// # Safety
+/// `notes` must be readable for `count` entries; `entry_id` must be null or
+/// writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_midi_notes_replace_with_entry_id(
+    store: *mut c_void,
+    notes: *const ScheduledMidiNoteFfi,
+    count: usize,
+    record_undo: bool,
+    undo: *mut c_void,
+    log: *const c_void,
+    entry_id: *mut u64,
+) -> bool {
+    if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+        *entry_id = 0;
+    }
+    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store_ref(store) }) else {
         return false;
     };
@@ -568,7 +706,86 @@ pub unsafe extern "C" fn hirari_midi_notes_replace(
     } else {
         unsafe { std::slice::from_raw_parts(notes, count) }.to_vec()
     };
-    replace_notes(store, notes, record_undo, undo, log)
+    let mut published_entry_id = 0;
+    let published = replace_notes(store, notes, record_undo, undo, log, &mut published_entry_id);
+    if published {
+        if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+            *entry_id = published_entry_id;
+        }
+    }
+    published
+}
+
+/// Republishes an unchanged native snapshot as an explicit undo anchor. The
+/// authoring layer uses this for lyric/articulation-only edits whose meaningful
+/// before/after state lives in its metadata sidecar rather than packed notes.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_midi_notes_replace_force_undo(
+    store: *mut c_void,
+    notes: *const ScheduledMidiNoteFfi,
+    count: usize,
+    undo: *mut c_void,
+    log: *const c_void,
+) -> bool {
+    let mut entry_id = 0;
+    unsafe {
+        hirari_midi_notes_replace_force_undo_with_entry_id(
+            store,
+            notes,
+            count,
+            undo,
+            log,
+            &mut entry_id,
+        )
+    }
+}
+
+/// Force-undo variant returning the exact registered history identity.
+///
+/// # Safety
+/// `notes` must be readable for `count` entries; `entry_id` must be null or
+/// writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_midi_notes_replace_force_undo_with_entry_id(
+    store: *mut c_void,
+    notes: *const ScheduledMidiNoteFfi,
+    count: usize,
+    undo: *mut c_void,
+    log: *const c_void,
+    entry_id: *mut u64,
+) -> bool {
+    if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+        *entry_id = 0;
+    }
+    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(store) = (unsafe { store_ref(store) }) else {
+        return false;
+    };
+    if count > 100_000 || (count > 0 && notes.is_null()) {
+        return false;
+    }
+    let notes = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(notes, count) }.to_vec()
+    };
+    let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
+    let mut published_entry_id = 0;
+    let published = replace_notes_locked(
+        store,
+        notes,
+        true,
+        true,
+        undo,
+        log,
+        &mut published_entry_id,
+    );
+    if published {
+        if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+            *entry_id = published_entry_id;
+        }
+    }
+    published
 }
 
 /// Applies a range edit (0=remove, 1=transpose, 2=move) to the published list
@@ -585,9 +802,46 @@ pub unsafe extern "C" fn hirari_midi_notes_edit_range(
     undo: *mut c_void,
     log: *const c_void,
 ) -> bool {
+    let mut entry_id = 0;
+    unsafe {
+        hirari_midi_notes_edit_range_with_entry_id(
+            store,
+            track_id,
+            start_sample,
+            end_sample,
+            operation,
+            amount,
+            undo,
+            log,
+            &mut entry_id,
+        )
+    }
+}
+
+/// Range-edit variant returning the exact registered history identity.
+///
+/// # Safety
+/// `entry_id` must be null or writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_midi_notes_edit_range_with_entry_id(
+    store: *mut c_void,
+    track_id: u32,
+    start_sample: u64,
+    end_sample: u64,
+    operation: u32,
+    amount: i64,
+    undo: *mut c_void,
+    log: *const c_void,
+    entry_id: *mut u64,
+) -> bool {
+    if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+        *entry_id = 0;
+    }
+    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store_ref(store) }) else {
         return false;
     };
+    let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
     let mut next = store.snapshot_notes();
     let edited = unsafe {
         hirari_midi_edit_range(
@@ -604,7 +858,22 @@ pub unsafe extern "C" fn hirari_midi_notes_edit_range(
         return false;
     }
     next.truncate(edited as usize);
-    replace_notes(store, next, true, undo, log)
+    let mut published_entry_id = 0;
+    let published = replace_notes_locked(
+        store,
+        next,
+        true,
+        false,
+        undo,
+        log,
+        &mut published_entry_id,
+    );
+    if published {
+        if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+            *entry_id = published_entry_id;
+        }
+    }
+    published
 }
 
 /// Inserts or updates a legacy track-scoped note and republishes the list with
@@ -652,12 +921,50 @@ pub unsafe extern "C" fn hirari_midi_notes_upsert_checked(
     undo: *mut c_void,
     log: *const c_void,
 ) -> MidiNoteUpsertResult {
+    let mut entry_id = 0;
+    unsafe {
+        hirari_midi_notes_upsert_checked_with_entry_id(
+            store,
+            track_id,
+            pitch,
+            velocity,
+            start_sample,
+            length_samples,
+            undo,
+            log,
+            &mut entry_id,
+        )
+    }
+}
+
+/// Checked upsert variant returning the exact registered history identity.
+/// Unchanged and rejected upserts always report zero.
+///
+/// # Safety
+/// `entry_id` must be null or writable for one `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_midi_notes_upsert_checked_with_entry_id(
+    store: *mut c_void,
+    track_id: u32,
+    pitch: u8,
+    velocity: u8,
+    start_sample: u64,
+    length_samples: u64,
+    undo: *mut c_void,
+    log: *const c_void,
+    entry_id: *mut u64,
+) -> MidiNoteUpsertResult {
+    if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+        *entry_id = 0;
+    }
+    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store_ref(store) }) else {
         return MidiNoteUpsertResult::Rejected;
     };
     if !valid_upsert_fields(pitch, velocity, start_sample, length_samples) {
         return MidiNoteUpsertResult::Rejected;
     }
+    let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
     let mut next = store.snapshot_notes();
     let result = upsert_note(
         &mut next,
@@ -670,8 +977,22 @@ pub unsafe extern "C" fn hirari_midi_notes_upsert_checked(
     if result == MidiNoteUpsertResult::Unchanged {
         return result;
     }
-    if result == MidiNoteUpsertResult::Rejected || !replace_notes(store, next, true, undo, log) {
+    let mut published_entry_id = 0;
+    if result == MidiNoteUpsertResult::Rejected
+        || !replace_notes_locked(
+            store,
+            next,
+            true,
+            false,
+            undo,
+            log,
+            &mut published_entry_id,
+        )
+    {
         return MidiNoteUpsertResult::Rejected;
+    }
+    if let Some(entry_id) = unsafe { entry_id.as_mut() } {
+        *entry_id = published_entry_id;
     }
     MidiNoteUpsertResult::Accepted
 }

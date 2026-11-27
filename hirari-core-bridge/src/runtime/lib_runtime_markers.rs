@@ -184,15 +184,12 @@ impl HirariCore {
         }
     }
 
-    pub fn restore_track_stacks_json(&self, snapshot: &str) -> bool {
-        let Ok(candidate) = serde_json::from_str::<Vec<TrackStackContract>>(snapshot) else {
-            return false;
-        };
+    fn valid_track_stacks(candidate: &[TrackStackContract]) -> bool {
         if candidate.len() > 65_536 {
             return false;
         }
         let mut ids = HashSet::new();
-        if candidate.iter().any(|stack| {
+        !candidate.iter().any(|stack| {
             stack.id == 0
                 || !ids.insert(stack.id)
                 || stack.name.trim().is_empty()
@@ -208,7 +205,14 @@ impl HirariCore {
                         .iter()
                         .any(|id| *id == 0 || !members.insert(*id))
                 }
-        }) {
+        })
+    }
+
+    pub fn restore_track_stacks_json(&self, snapshot: &str) -> bool {
+        let Ok(candidate) = serde_json::from_str::<Vec<TrackStackContract>>(snapshot) else {
+            return false;
+        };
+        if !Self::valid_track_stacks(&candidate) {
             return false;
         }
         let Ok(mut current) = self.track_stacks.lock() else {
@@ -220,6 +224,72 @@ impl HirariCore {
             bases.clear();
         }
         self.apply_track_stack_gains()
+    }
+
+    /// Restores hydrated stack topology without multiplying the native faders
+    /// a second time. New documents carry the unscaled baselines explicitly;
+    /// legacy documents fall back to deriving them from post-stack faders.
+    pub(crate) fn restore_project_track_stacks(
+        &self,
+        candidate: Vec<TrackStackContract>,
+        persisted_bases: Vec<crate::project_contracts::TrackStackBaseVolumeContract>,
+    ) -> bool {
+        if !Self::valid_track_stacks(&candidate) {
+            return false;
+        }
+        let mut multipliers = HashMap::<u32, f32>::new();
+        for stack in &candidate {
+            for track_id in &stack.member_track_ids {
+                multipliers
+                    .entry(*track_id)
+                    .and_modify(|value| *value *= stack.master_gain)
+                    .or_insert(stack.master_gain);
+            }
+        }
+        let mut bases = HashMap::with_capacity(multipliers.len());
+        if persisted_bases.is_empty() {
+            let Some(engine) = self.engine_opt() else {
+                return false;
+            };
+            for (track_id, multiplier) in multipliers {
+                let actual = engine.get_track_volume(track_id);
+                if !actual.is_finite() || !(0.0..=2.0).contains(&actual) {
+                    return false;
+                }
+                bases.insert(
+                    track_id,
+                    if multiplier > f32::EPSILON {
+                        (actual / multiplier).clamp(0.0, 2.0)
+                    } else {
+                        actual
+                    },
+                );
+            }
+        } else {
+            for base in persisted_bases {
+                if base.track_id == 0
+                    || !multipliers.contains_key(&base.track_id)
+                    || bases.contains_key(&base.track_id)
+                    || !base.base_volume.is_finite()
+                    || !(0.0..=2.0).contains(&base.base_volume)
+                {
+                    return false;
+                }
+                bases.insert(base.track_id, base.base_volume);
+            }
+            if bases.len() != multipliers.len() {
+                return false;
+            }
+        }
+        let Ok(mut current) = self.track_stacks.lock() else {
+            return false;
+        };
+        let Ok(mut current_bases) = self.track_stack_base_volumes.lock() else {
+            return false;
+        };
+        *current = candidate;
+        *current_bases = bases;
+        true
     }
 
     /// Recomputes native member faders from their unscaled project values.
@@ -235,6 +305,11 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
+        let active_members = stacks
+            .iter()
+            .flat_map(|stack| stack.member_track_ids.iter().copied())
+            .collect::<HashSet<_>>();
+        bases.retain(|track_id, _| active_members.contains(track_id));
         let mut multipliers = bases
             .keys()
             .copied()

@@ -1,5 +1,6 @@
 //! Rust-owned Control Room model and realtime publication state.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -23,6 +24,7 @@ struct CueMix {
     click_enabled: bool,
 }
 
+#[derive(Clone)]
 struct Model {
     speakers: Vec<SpeakerSet>,
     cues: Vec<CueMix>,
@@ -50,6 +52,118 @@ impl Model {
             dim: false,
             talkback: false,
         }
+    }
+}
+
+/// Owned checkpoint of the realtime Control Room graph. Derived publication
+/// atomics are rebuilt on restore; the selection and talkback atomics are
+/// captured with the model under its mutex.
+#[derive(Clone)]
+pub(crate) struct ControlRoomRuntimeSnapshot {
+    model: Model,
+    active_cue_id: u32,
+    talkback_input_channel: u32,
+    talkback_gain_bits: u32,
+    talkback_enabled: bool,
+}
+
+impl ControlRoomRuntimeSnapshot {
+    pub(crate) fn default() -> Self {
+        Self {
+            model: Model::new(),
+            active_cue_id: 0,
+            talkback_input_channel: 0,
+            talkback_gain_bits: 1.0_f32.to_bits(),
+            talkback_enabled: false,
+        }
+    }
+
+    /// Builds the exact runtime model for a persisted document, translating
+    /// stable project bus IDs into the freshly allocated native track IDs.
+    /// The returned Core mirror uses those same native IDs.
+    pub(crate) fn from_state(
+        state: &crate::control_room::ControlRoomState,
+        native_track_ids: &HashMap<u32, u32>,
+        native_bus_track_ids: &std::collections::HashSet<u32>,
+    ) -> anyhow::Result<(Self, crate::control_room::ControlRoomState)> {
+        if !state.validate() {
+            anyhow::bail!("invalid control room state");
+        }
+        let speakers = state
+            .monitor_outputs
+            .iter()
+            .enumerate()
+            .map(|(index, name)| SpeakerSet {
+                name: name.as_bytes().to_vec(),
+                gain: state.monitor_output_gains[index],
+                enabled: state.monitor_output_enabled[index],
+            })
+            .collect();
+        let mut mapped_state = state.clone();
+        let mut cues = Vec::with_capacity(state.cues.len());
+        for (cue, mapped_cue) in state.cues.iter().zip(mapped_state.cues.iter_mut()) {
+            let bus_track_id = match cue.bus_track_id {
+                Some(persisted_id) => {
+                    let native_id = *native_track_ids.get(&persisted_id).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Control Room Cue bus {} references an unknown track {persisted_id}",
+                            cue.id
+                        )
+                    })?;
+                    if native_id == 0 || !native_bus_track_ids.contains(&native_id) {
+                        anyhow::bail!(
+                            "Control Room Cue bus {} references a non-bus track {persisted_id}",
+                            cue.id
+                        );
+                    }
+                    native_id
+                }
+                None => 0,
+            };
+            if bus_track_id != 0
+                && cues
+                    .iter()
+                    .any(|existing: &CueMix| existing.bus_track_id == bus_track_id)
+            {
+                anyhow::bail!("Control Room Cue {} reuses a native bus", cue.id);
+            }
+            mapped_cue.bus_track_id = (bus_track_id != 0).then_some(bus_track_id);
+            cues.push(CueMix {
+                id: cue.id,
+                gain: cue.gain,
+                enabled: cue.enabled,
+                bus_track_id,
+                output_channel: cue.output_channel.unwrap_or(0),
+                click_enabled: cue.click_enabled,
+            });
+        }
+        let active_cue_id = state.active_cue.unwrap_or(0);
+        if active_cue_id != 0
+            && !cues.iter().any(|cue| {
+                cue.id == active_cue_id && cue.enabled && cue.bus_track_id != 0
+            })
+        {
+            anyhow::bail!("active Control Room Cue is not routable");
+        }
+        Ok((
+            Self {
+                model: Model {
+                    speakers,
+                    cues,
+                    active_speaker: state.active_output,
+                    dim_db: state.dim_db,
+                    dim_gain: 10.0_f32.powf(state.dim_db / 20.0),
+                    talkback_gain: state.talkback_gain,
+                    dim: state.dim,
+                    talkback: state.talkback,
+                },
+                active_cue_id,
+                talkback_input_channel: state.talkback_input_channel,
+                talkback_gain_bits: state.talkback_gain.to_bits(),
+                talkback_enabled: state.talkback,
+            },
+            mapped_state,
+        ))
     }
 }
 
@@ -94,6 +208,31 @@ impl ControlRoomRuntime {
         self.model
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> ControlRoomRuntimeSnapshot {
+        let model = self.lock_model();
+        ControlRoomRuntimeSnapshot {
+            model: model.clone(),
+            active_cue_id: self.active_cue_id.load(Ordering::Acquire),
+            talkback_input_channel: self.talkback_input_channel.load(Ordering::Acquire),
+            talkback_gain_bits: self.talkback_gain.load(Ordering::Acquire),
+            talkback_enabled: self.talkback_enabled.load(Ordering::Acquire),
+        }
+    }
+
+    fn restore(&self, snapshot: &ControlRoomRuntimeSnapshot) {
+        let mut model = self.lock_model();
+        *model = snapshot.model.clone();
+        self.active_cue_id.store(snapshot.active_cue_id, Ordering::Release);
+        self.talkback_input_channel
+            .store(snapshot.talkback_input_channel, Ordering::Release);
+        self.talkback_gain
+            .store(snapshot.talkback_gain_bits, Ordering::Release);
+        self.talkback_enabled
+            .store(snapshot.talkback_enabled, Ordering::Release);
+        self.publish_cue_state(&model);
+        self.publish_monitor_gain(&model);
     }
 
     fn publish_monitor_gain(&self, model: &Model) {
@@ -164,6 +303,27 @@ unsafe fn state(handle: *mut c_void) -> Option<&'static ControlRoomRuntime> {
     } else {
         Some(unsafe { &*handle.cast::<ControlRoomRuntime>() })
     }
+}
+
+/// # Safety
+/// `handle` must be a live Control Room runtime handle.
+pub(crate) unsafe fn hirari_control_room_snapshot(
+    handle: *mut c_void,
+) -> Option<ControlRoomRuntimeSnapshot> {
+    unsafe { state(handle) }.map(ControlRoomRuntime::snapshot)
+}
+
+/// # Safety
+/// `handle` must be a live Control Room runtime handle.
+pub(crate) unsafe fn hirari_control_room_restore(
+    handle: *mut c_void,
+    snapshot: &ControlRoomRuntimeSnapshot,
+) -> bool {
+    let Some(state) = (unsafe { state(handle) }) else {
+        return false;
+    };
+    state.restore(snapshot);
+    true
 }
 
 fn valid_gain(gain: f32) -> bool {

@@ -23,7 +23,7 @@ use crate::tempo::{
 };
 use crate::undo_transaction::{
     hirari_undo_manager_discard_native_callback, hirari_undo_manager_invoke_native_callback,
-    hirari_undo_manager_record, hirari_undo_manager_register_native_callback,
+    hirari_undo_manager_record_with_entry_id, hirari_undo_manager_register_native_callback,
     hirari_undo_manager_timestamp_ms,
 };
 
@@ -263,8 +263,19 @@ fn discard_callback(h: EditHandles, id: u64) {
 }
 
 fn record(h: EditHandles, name: &str, undo_id: u64, redo_id: u64, coalesce: bool) -> bool {
+    record_with_entry_id(h, name, undo_id, redo_id, coalesce, std::ptr::null_mut())
+}
+
+fn record_with_entry_id(
+    h: EditHandles,
+    name: &str,
+    undo_id: u64,
+    redo_id: u64,
+    coalesce: bool,
+    entry_id: *mut u64,
+) -> bool {
     unsafe {
-        hirari_undo_manager_record(
+        hirari_undo_manager_record_with_entry_id(
             h.undo,
             name.as_ptr(),
             name.len(),
@@ -272,6 +283,7 @@ fn record(h: EditHandles, name: &str, undo_id: u64, redo_id: u64, coalesce: bool
             redo_id,
             hirari_undo_manager_timestamp_ms(),
             coalesce,
+            entry_id,
         )
     }
 }
@@ -309,15 +321,32 @@ fn record_applied_action(
     undo: impl Fn() + 'static,
     redo: impl Fn() + 'static,
     coalesce: bool,
-) {
+) -> bool {
+    record_applied_action_with_entry_id(h, name, undo, redo, coalesce).is_ok()
+}
+
+fn record_applied_action_with_entry_id(
+    h: EditHandles,
+    name: String,
+    undo: impl Fn() + 'static,
+    redo: impl Fn() + 'static,
+    coalesce: bool,
+) -> Result<Option<u64>, ()> {
     let undo_id = register_callback(h, undo);
     let redo_id = register_callback(h, redo);
-    if undo_id == 0 || redo_id == 0 || !record(h, &name, undo_id, redo_id, coalesce) {
+    if undo_id == 0 || redo_id == 0 {
         discard_callback(h, undo_id);
         discard_callback(h, redo_id);
-        return;
+        return Err(());
+    }
+    let mut entry_id = 0;
+    if !record_with_entry_id(h, &name, undo_id, redo_id, coalesce, &mut entry_id) {
+        discard_callback(h, undo_id);
+        discard_callback(h, redo_id);
+        return Err(());
     }
     post_action_log(h, "UNDO | RECORDED | ", &name);
+    Ok((entry_id != 0).then_some(entry_id))
 }
 
 /// The facade's `postActionLog`: prefix and name, clipped to the ring's
@@ -341,8 +370,28 @@ pub(crate) fn record_external_action(
     name: &str,
     undo_callback: impl Fn() + 'static,
     redo_callback: impl Fn() + 'static,
-) {
-    record_external_action_with(undo, log, name, undo_callback, redo_callback, false);
+) -> bool {
+    record_external_action_entry_id(undo, log, name, undo_callback, redo_callback).is_ok()
+}
+
+/// Registers an already-applied external edit and returns the exact standalone
+/// history identity from the same critical section. `Ok(None)` means an open
+/// transaction collected the action and will assign its identity when committed.
+pub(crate) fn record_external_action_entry_id(
+    undo: *mut std::ffi::c_void,
+    log: *const std::ffi::c_void,
+    name: &str,
+    undo_callback: impl Fn() + 'static,
+    redo_callback: impl Fn() + 'static,
+) -> Result<Option<u64>, ()> {
+    record_external_action_with_entry_id(
+        undo,
+        log,
+        name,
+        undo_callback,
+        redo_callback,
+        false,
+    )
 }
 
 /// The same entry as `record_external_action`, for edits whose native call
@@ -354,8 +403,8 @@ pub(crate) fn record_external_action_coalesced(
     name: &str,
     undo_callback: impl Fn() + 'static,
     redo_callback: impl Fn() + 'static,
-) {
-    record_external_action_with(undo, log, name, undo_callback, redo_callback, true);
+) -> bool {
+    record_external_action_with(undo, log, name, undo_callback, redo_callback, true)
 }
 
 fn record_external_action_with(
@@ -365,8 +414,27 @@ fn record_external_action_with(
     undo_callback: impl Fn() + 'static,
     redo_callback: impl Fn() + 'static,
     coalesce: bool,
-) {
-    record_applied_action(
+) -> bool {
+    record_external_action_with_entry_id(
+        undo,
+        log,
+        name,
+        undo_callback,
+        redo_callback,
+        coalesce,
+    )
+    .is_ok()
+}
+
+fn record_external_action_with_entry_id(
+    undo: *mut std::ffi::c_void,
+    log: *const std::ffi::c_void,
+    name: &str,
+    undo_callback: impl Fn() + 'static,
+    redo_callback: impl Fn() + 'static,
+    coalesce: bool,
+) -> Result<Option<u64>, ()> {
+    record_applied_action_with_entry_id(
         EditHandles {
             tempo: std::ptr::null_mut(),
             undo,
@@ -377,7 +445,7 @@ fn record_external_action_with(
         undo_callback,
         redo_callback,
         coalesce,
-    );
+    )
 }
 
 /// The whole of the C++ `set_tempo`: clamp the control, write an event at the

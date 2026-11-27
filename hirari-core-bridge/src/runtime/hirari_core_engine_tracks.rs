@@ -310,6 +310,13 @@ impl HirariCore {
         .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
     }
     pub fn remove_track(&self, id: u32) -> bool {
+        // Input-assignment setters validate against this same graph while
+        // holding the project transaction. Serialize removal so a route cannot
+        // be published for a track that disappears between validation and commit.
+        let _project_transaction = self
+            .project_transaction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let removed = self.engine_opt().is_some_and(|e| e.remove_track(id));
         if !removed {
             return false;
@@ -352,6 +359,9 @@ impl HirariCore {
                     engine.mark_project_layout_changed();
                 }
             }
+        }
+        if let Ok(mut assignments) = self.audio_input_assignments.lock() {
+            assignments.retain(|assignment| assignment.track_id != id);
         }
         if let Ok(mut stacks) = self.track_stacks.lock() {
             for stack in stacks.iter_mut() {
@@ -427,7 +437,47 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(e) = self.engine_opt() {
-            e.new_project();
+            // Authoring locks always precede the edit gate. Keep all four
+            // mirrors locked until the complete native reset is finished so no
+            // writer can survive between realtime and metadata replacement.
+            let mut pending = self
+                .midi_note_transaction_before
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut notes = self
+                .scheduled_midi_notes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut rates = self
+                .midi_vibrato_rates
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut history = self
+                .midi_lyric_history
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+            e.get_core().new_project_with_midi_reset_under_gate(&gate, || {
+                let reset = e.reset_midi_project_state_locked(Vec::new(), &gate);
+                if reset {
+                    pending.take();
+                    notes.clear();
+                    rates.clear();
+                    history.clear();
+                }
+                reset
+            });
+        } else {
+            self.reset_midi_authoring_transaction();
+            if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
+                notes.clear();
+            }
+            if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
+                rates.clear();
+            }
+            if let Ok(mut history) = self.midi_lyric_history.lock() {
+                history.clear();
+            }
         }
         // The native `new_project()` used to reset its own `TonalSync` member
         // to (root 0, Major). Now that the tonality lives here, this Core
@@ -452,14 +502,8 @@ impl HirariCore {
         if let Ok(mut events) = self.midi_events.lock() {
             events.clear();
         }
-        if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
-            notes.clear();
-        }
         if let Ok(mut session) = self.recording_session.lock() {
             *session = None;
-        }
-        if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
-            rates.clear();
         }
         if let Ok(mut chords) = self.chord_track.lock() {
             chords.clear();
@@ -469,9 +513,6 @@ impl HirariCore {
         }
         if let Ok(mut redo) = self.chord_redo_history.lock() {
             redo.clear();
-        }
-        if let Ok(mut history) = self.midi_lyric_history.lock() {
-            history.clear();
         }
         if let Ok(mut history) = self.comping_history.lock() {
             history.clear();
@@ -484,6 +525,12 @@ impl HirariCore {
         }
         if let Ok(mut vocals) = self.openutau_vocals.lock() {
             vocals.clear();
+        }
+        if let Ok(mut assignments) = self.audio_input_assignments.lock() {
+            assignments.clear();
+        }
+        if let Ok(mut patterns) = self.step_sequencer_patterns.lock() {
+            patterns.clear();
         }
         if let Ok(mut stacks) = self.track_stacks.lock() {
             stacks.clear();

@@ -2,6 +2,77 @@
 use super::*;
 
 impl HirariCore {
+    /// Applies the typed articulation graph shared by candidate hydration and
+    /// rollback. The native binary checkpoint deliberately does not own this
+    /// state, so both paths must use the same packing rules.
+    pub(super) fn restore_project_track_expression_map(
+        &self,
+        engine: &crate::AudioEngine,
+        native_track_id: u32,
+        track: &crate::project::ProjectTrack,
+        rollback_error: &dyn Fn(anyhow::Error) -> anyhow::Error,
+    ) -> anyhow::Result<()> {
+        let mut effective_expression_map = track.expression_map.clone();
+        for entry in &mut effective_expression_map {
+            if entry.name.trim().is_empty() {
+                entry.name = format!("Articulation {}", entry.articulation_id);
+            }
+            if entry.outputs.is_empty() {
+                if let Some(note) = entry.keyswitch_pitch {
+                    entry.outputs.push(crate::project_contracts::ExpressionMapOutput::KeySwitch {
+                        note, velocity: 127, length_ticks: 0,
+                    });
+                }
+            }
+        }
+        let mut expression_map = Vec::new();
+        for entry in &effective_expression_map {
+            for (output, off_phase) in entry.outputs.iter().map(|output| (output, false))
+                .chain(entry.off_outputs.iter().map(|output| (output, true)))
+            {
+                use crate::project_contracts::ExpressionMapOutput as Output;
+                let (base_kind, a, b, c) = match output {
+                    Output::KeySwitch { note, velocity, length_ticks } => (
+                        1, *note as u32, *velocity as u32, *length_ticks,
+                    ),
+                    Output::ProgramChange { bank_msb, bank_lsb, program } => (
+                        2, *program as u32, bank_msb.unwrap_or(255) as u32, bank_lsb.unwrap_or(255) as u32,
+                    ),
+                    Output::ControlChange { controller, value } => (3, *controller as u32, *value as u32, 0),
+                    Output::ChannelPressure { value } => (4, *value as u32, 0, 0),
+                    Output::PitchBend { value } => {
+                        let bend = (*value as i32 + 8192) as u32;
+                        (5, bend & 0x7f, (bend >> 7) & 0x7f, 0)
+                    }
+                };
+                let kind = base_kind + if off_phase { 5 } else { 0 };
+                expression_map.extend([entry.articulation_id as u32, entry.channel as u32, kind, a, b, c]);
+            }
+        }
+        let expression_map_json = serde_json::to_string(&effective_expression_map)
+            .map_err(|error| rollback_error(anyhow::anyhow!(error)))?;
+        if !engine.set_expression_map(native_track_id, expression_map, expression_map_json, 0) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "native engine failed to apply the expression map for track {}",
+                track.id
+            )));
+        }
+        let expression_map_pro_json = track
+            .expression_map_pro
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| rollback_error(anyhow::anyhow!(error)))?
+            .unwrap_or_else(|| "null".to_owned());
+        if !engine.set_expression_map_pro(native_track_id, expression_map_pro_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "native engine failed to apply the rich expression map for track {}",
+                track.id
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_project_track_index(
         &self,
         document: &ProjectDocument,
@@ -37,59 +108,12 @@ impl HirariCore {
                     track.id
                 )));
             }
-            let mut effective_expression_map = track.expression_map.clone();
-            for entry in &mut effective_expression_map {
-                if entry.name.trim().is_empty() {
-                    entry.name = format!("Articulation {}", entry.articulation_id);
-                }
-                if entry.outputs.is_empty() {
-                    if let Some(note) = entry.keyswitch_pitch {
-                            entry.outputs.push(crate::project_contracts::ExpressionMapOutput::KeySwitch {
-                                note, velocity: 127, length_ticks: 0,
-                        });
-                    }
-                }
-            }
-            let mut expression_map = Vec::new();
-            for entry in &effective_expression_map {
-                for (output, off_phase) in entry.outputs.iter().map(|output| (output, false))
-                    .chain(entry.off_outputs.iter().map(|output| (output, true))) {
-                    use crate::project_contracts::ExpressionMapOutput as Output;
-                    let (base_kind, a, b, c) = match output {
-                        Output::KeySwitch { note, velocity, length_ticks } => (
-                            1, *note as u32, *velocity as u32, *length_ticks,
-                        ),
-                        Output::ProgramChange { bank_msb, bank_lsb, program } => (
-                            2, *program as u32, bank_msb.unwrap_or(255) as u32, bank_lsb.unwrap_or(255) as u32,
-                        ),
-                        Output::ControlChange { controller, value } => (3, *controller as u32, *value as u32, 0),
-                        Output::ChannelPressure { value } => (4, *value as u32, 0, 0),
-                        Output::PitchBend { value } => {
-                            let bend = (*value as i32 + 8192) as u32;
-                            (5, bend & 0x7f, (bend >> 7) & 0x7f, 0)
-                        }
-                    };
-                    let kind = base_kind + if off_phase { 5 } else { 0 };
-                    expression_map.extend([entry.articulation_id as u32, entry.channel as u32, kind, a, b, c]);
-                }
-            }
-            let expression_map_json = serde_json::to_string(&effective_expression_map)?;
-            if !engine.set_expression_map(native_id, expression_map, expression_map_json, 0) {
-                return Err(rollback_error(anyhow::anyhow!(
-                    "native engine failed to apply the expression map for track {}",
-                    track.id
-                )));
-            }
-            let expression_map_pro_json = track.expression_map_pro.as_ref()
-                .map(serde_json::to_string)
-                .transpose()?
-                .unwrap_or_else(|| "null".to_owned());
-            if !engine.set_expression_map_pro(native_id, expression_map_pro_json) {
-                return Err(rollback_error(anyhow::anyhow!(
-                    "native engine failed to apply the rich expression map for track {}",
-                    track.id
-                )));
-            }
+            self.restore_project_track_expression_map(
+                engine,
+                native_id,
+                track,
+                rollback_error,
+            )?;
             // Project loading is a control-thread state transition, not an
             // audio callback command. Applying these values immediately
             // prevents stale queued commands from overwriting later edits

@@ -18,6 +18,27 @@ fn host(engine: &crate::AudioEngine) -> *mut c_void {
     core as *mut c_void
 }
 
+/// Copy a live history-ID snapshot, retrying if a concurrent edit grows the
+/// stacks between the capacity query and the copy. The FFI reports the required
+/// capacity without writing when the supplied buffer is too small.
+fn copy_live_entry_ids_with_retry(
+    mut copy: impl FnMut(*mut u64, usize) -> usize,
+) -> Vec<u64> {
+    let mut capacity = copy(std::ptr::null_mut(), 0);
+    if capacity == 0 {
+        return Vec::new();
+    }
+    loop {
+        let mut ids = vec![0; capacity];
+        let required = copy(ids.as_mut_ptr(), ids.len());
+        if required <= ids.len() {
+            ids.truncate(required);
+            return ids;
+        }
+        capacity = required;
+    }
+}
+
 pub trait TrackEditExt {
     fn set_track_volume(&self, tid: u32, value: f32) -> bool;
     fn set_track_pan(&self, tid: u32, value: f32) -> bool;
@@ -82,10 +103,12 @@ pub trait TrackEditExt {
     fn is_undo_transaction_active(&self) -> bool;
     fn begin_undo_transaction(&self, name: &str);
     fn end_undo_transaction(&self) -> bool;
+    fn end_undo_transaction_with_entry_id(&self) -> (bool, u64);
     fn abort_undo_transaction(&self) -> bool;
     fn get_undo_count(&self) -> u32;
     fn get_redo_count(&self) -> u32;
     fn undo_top_entry_id(&self, redo: bool) -> u64;
+    fn undo_live_entry_ids(&self) -> Vec<u64>;
 }
 
 impl TrackEditExt for crate::AudioEngine {
@@ -387,7 +410,18 @@ impl TrackEditExt for crate::AudioEngine {
     }
 
     fn end_undo_transaction(&self) -> bool {
-        unsafe { undo_edit_host::hirari_undo_edit_end_transaction(self.undo_state() as *mut c_void) }
+        self.end_undo_transaction_with_entry_id().0
+    }
+
+    fn end_undo_transaction_with_entry_id(&self) -> (bool, u64) {
+        let mut entry_id = 0;
+        let ended = unsafe {
+            undo_edit_host::hirari_undo_edit_end_transaction_with_entry_id(
+                self.undo_state() as *mut c_void,
+                &mut entry_id,
+            )
+        };
+        (ended, entry_id)
     }
 
     fn abort_undo_transaction(&self) -> bool {
@@ -411,5 +445,48 @@ impl TrackEditExt for crate::AudioEngine {
         unsafe {
             undo_edit_host::hirari_undo_edit_top_entry_id(self.undo_state() as *const c_void, redo)
         }
+    }
+
+    fn undo_live_entry_ids(&self) -> Vec<u64> {
+        let undo = self.undo_state() as *const c_void;
+        copy_live_entry_ids_with_retry(|output, capacity| unsafe {
+            undo_edit_host::hirari_undo_edit_live_entry_ids(undo, output, capacity)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_live_entry_ids_with_retry;
+
+    #[test]
+    fn live_entry_id_copy_retries_after_concurrent_stack_growth() {
+        let mut calls = 0;
+        let ids = copy_live_entry_ids_with_retry(|output, capacity| {
+            calls += 1;
+            match calls {
+                1 => 1,
+                2 => {
+                    assert_eq!(capacity, 1);
+                    assert_eq!(unsafe { *output }, 0);
+                    2
+                }
+                3 => {
+                    assert_eq!(capacity, 2);
+                    let snapshot = [11_u64, 22];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            snapshot.as_ptr(),
+                            output,
+                            snapshot.len(),
+                        );
+                    }
+                    2
+                }
+                _ => panic!("copy retried more than expected"),
+            }
+        });
+        assert_eq!(ids, [11, 22]);
+        assert_eq!(calls, 3);
     }
 }

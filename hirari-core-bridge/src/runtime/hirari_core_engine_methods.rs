@@ -72,3 +72,4 @@ include!("hirari_core_engine_automation.rs");
 include!("hirari_core_engine_preview.rs");
 include!("hirari_core_engine_position.rs");
 include!("hirari_core_engine_tracks.rs");
+include!("hirari_core_audio_inputs.rs");

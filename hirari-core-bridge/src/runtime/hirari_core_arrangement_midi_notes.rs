@@ -63,11 +63,9 @@ impl HirariCore {
         if matches!(operation, MidiRangeOperation::Transpose) && !(-127..=127).contains(&amount) {
             return Err(MidiRangeEditError::InvalidTranspose);
         }
-        let pending = self
-            .midi_note_transaction_before
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let inside_transaction = pending.is_some();
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return Err(MidiRangeEditError::StateUnavailable);
+        };
         let Ok(mut metadata) = self.scheduled_midi_notes.lock() else {
             return Err(MidiRangeEditError::StateUnavailable);
         };
@@ -77,6 +75,8 @@ impl HirariCore {
         let Ok(mut history) = self.midi_lyric_history.lock() else {
             return Err(MidiRangeEditError::StateUnavailable);
         };
+        crate::ensure_midi_transaction_baseline(engine, &mut pending, &metadata, &rates);
+        let inside_transaction = pending.is_some();
 
         let overlaps = |note: &crate::project_contracts::MidiNoteContract| {
             note.track_id == track_id

@@ -35,6 +35,16 @@ fn default_legacy_note(
     }
 }
 
+/// Retains only sidecars whose native entry is still reachable from undo or
+/// redo. An insertion-count cap is insufficient: many branch operations can
+/// evict recent sidecars while the native ring still holds their entries.
+pub(crate) fn prune_midi_history_entries(
+    history: &mut Vec<crate::MidiLyricHistoryEntry>,
+    live_native_entry_ids: &[u64],
+) {
+    history.retain(|entry| live_native_entry_ids.binary_search(&entry.native_entry_id).is_ok());
+}
+
 /// Keeps one metadata entry per stable native history identity. Numeric depth
 /// repeats after redo invalidation and ring eviction, so it cannot safely
 /// identify an authoring sidecar.
@@ -45,6 +55,7 @@ pub(crate) fn push_midi_history_entry(
     after: Vec<MidiNoteContract>,
     before_vibrato_rates: MidiVibratoRates,
     after_vibrato_rates: MidiVibratoRates,
+    live_native_entry_ids: &[u64],
 ) {
     if native_entry_id == 0 {
         return;
@@ -57,14 +68,7 @@ pub(crate) fn push_midi_history_entry(
         before_vibrato_rates,
         after_vibrato_rates,
     });
-    // The native ring keeps 128 entries. Older sidecars can never be selected
-    // again, and bounding this mirror prevents invalidated redo branches from
-    // retaining authoring snapshots forever.
-    const MAX_MIDI_HISTORY_ENTRIES: usize = 128;
-    let excess = history.len().saturating_sub(MAX_MIDI_HISTORY_ENTRIES);
-    if excess > 0 {
-        history.drain(..excess);
-    }
+    prune_midi_history_entries(history, live_native_entry_ids);
 }
 
 impl HirariCore {
@@ -83,11 +87,12 @@ impl HirariCore {
         build_contract: impl FnOnce(Option<&MidiNoteContract>) -> MidiNoteContract,
     ) -> Result<MidiNoteUpsertResult, ()> {
         let engine = self.engine_opt().ok_or(())?;
-        let pending = self.midi_note_transaction_before.lock().map_err(|_| ())?;
-        let inside_transaction = pending.is_some();
+        let mut pending = self.midi_note_transaction_before.lock().map_err(|_| ())?;
         let mut notes = self.scheduled_midi_notes.lock().map_err(|_| ())?;
         let mut rates = self.midi_vibrato_rates.lock().map_err(|_| ())?;
         let mut history = self.midi_lyric_history.lock().map_err(|_| ())?;
+        crate::ensure_midi_transaction_baseline(engine, &mut pending, &notes, &rates);
+        let inside_transaction = pending.is_some();
 
         let previous = notes
             .iter()
@@ -129,13 +134,13 @@ impl HirariCore {
         after_rates.insert(key, desired.vibrato_rate_millihz);
         let metadata_changed = before_metadata != after_metadata || before_rates != after_rates;
 
-        let native_entry_id_before = if record_undo && !inside_transaction {
-            engine.undo_top_entry_id(false)
-        } else {
-            0
-        };
-        let native_result =
-            engine.set_midi_note_checked(track_id, pitch, velocity, start_sample, length_samples);
+        let (native_result, mut native_entry_id) = engine.set_midi_note_checked_with_entry_id(
+            track_id,
+            pitch,
+            velocity,
+            start_sample,
+            length_samples,
+        );
         if native_result == MidiNoteUpsertResult::Rejected {
             return Ok(MidiNoteUpsertResult::Rejected);
         }
@@ -152,25 +157,25 @@ impl HirariCore {
             && !inside_transaction
         {
             let snapshot = engine.midi_notes_snapshot_checked().ok_or(())?;
-            if !engine.replace_midi_notes(snapshot, true) {
-                return Err(());
-            }
+            native_entry_id = engine
+                .replace_midi_notes_force_undo_with_entry_id(snapshot)
+                .map_err(|_| ())?
+                .unwrap_or(0);
         }
 
         *notes = after_metadata;
         *rates = after_rates;
-        if record_undo && !inside_transaction {
-            let native_entry_id = engine.undo_top_entry_id(false);
-            if native_entry_id != 0 && native_entry_id != native_entry_id_before {
-                push_midi_history_entry(
-                    &mut history,
-                    native_entry_id,
-                    before_metadata,
-                    notes.clone(),
-                    before_rates,
-                    rates.clone(),
-                );
-            }
+        if record_undo && !inside_transaction && native_entry_id != 0 {
+            let live_native_entry_ids = engine.undo_live_entry_ids();
+            push_midi_history_entry(
+                &mut history,
+                native_entry_id,
+                before_metadata,
+                notes.clone(),
+                before_rates,
+                rates.clone(),
+                &live_native_entry_ids,
+            );
         }
         Ok(MidiNoteUpsertResult::Accepted)
     }
@@ -190,11 +195,10 @@ impl HirariCore {
         }
         let imported_count = imported.len();
         let engine = self.engine_opt().ok_or("midi_state_unavailable")?;
-        let pending = self
+        let mut pending = self
             .midi_note_transaction_before
             .lock()
             .map_err(|_| "midi_state_unavailable")?;
-        let inside_transaction = pending.is_some();
         let mut metadata = self
             .scheduled_midi_notes
             .lock()
@@ -207,6 +211,8 @@ impl HirariCore {
             .midi_lyric_history
             .lock()
             .map_err(|_| "midi_state_unavailable")?;
+        crate::ensure_midi_transaction_baseline(engine, &mut pending, &metadata, &rates);
+        let inside_transaction = pending.is_some();
         let mut merged = metadata.clone();
         for note in imported {
             let identity = |existing: &MidiNoteContract| {
@@ -248,11 +254,9 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
-        let pending = self
-            .midi_note_transaction_before
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let inside_transaction = pending.is_some();
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
         let Ok(mut notes) = self.scheduled_midi_notes.lock() else {
             return false;
         };
@@ -262,6 +266,7 @@ impl HirariCore {
         let Ok(mut history) = self.midi_lyric_history.lock() else {
             return false;
         };
+        crate::ensure_midi_transaction_baseline(engine, &mut pending, &notes, &rates);
         let Some(native_snapshot) = engine.midi_notes_snapshot_checked() else {
             return false;
         };
@@ -271,28 +276,23 @@ impl HirariCore {
 
         let before_metadata = notes.clone();
         let before_rates = rates.clone();
-        let native_entry_id_before = if !inside_transaction {
-            engine.undo_top_entry_id(false)
-        } else {
-            0
+        let native_entry_id = match engine.clear_midi_notes_checked_with_entry_id() {
+            Ok(entry_id) => entry_id,
+            Err(()) => return false,
         };
-        if !engine.clear_midi_notes_checked() {
-            return false;
-        }
         notes.clear();
         rates.clear();
-        if !inside_transaction {
-            let native_entry_id = engine.undo_top_entry_id(false);
-            if native_entry_id != 0 && native_entry_id != native_entry_id_before {
-                push_midi_history_entry(
-                    &mut history,
-                    native_entry_id,
-                    before_metadata,
-                    Vec::new(),
-                    before_rates,
-                    HashMap::new(),
-                );
-            }
+        if let Some(native_entry_id) = native_entry_id {
+            let live_native_entry_ids = engine.undo_live_entry_ids();
+            push_midi_history_entry(
+                &mut history,
+                native_entry_id,
+                before_metadata,
+                Vec::new(),
+                before_rates,
+                HashMap::new(),
+                &live_native_entry_ids,
+            );
         }
         true
     }

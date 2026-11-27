@@ -521,9 +521,19 @@ impl HirariCore {
         if track == 0 || !(500..=20_000).contains(&rate) {
             return false;
         }
+        let Ok(mut _pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
         let Ok(mut notes) = self.scheduled_midi_notes.lock() else {
             return false;
         };
+        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
+            return false;
+        };
+        let Ok(_history) = self.midi_lyric_history.lock() else {
+            return false;
+        };
+        let _gate = crate::midi_note_edit::MidiEditGateGuard::lock();
         let Some(note) = notes.iter_mut().find(|note| {
             note.track_id == track
                 && note.region_id == region_id
@@ -533,10 +543,6 @@ impl HirariCore {
             return false;
         };
         note.vibrato_rate_millihz = rate;
-        drop(notes);
-        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
-            return false;
-        };
         rates.insert((track, region_id, pitch, start), rate);
         true
     }

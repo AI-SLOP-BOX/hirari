@@ -57,6 +57,55 @@ mod tests {
     }
 
     #[test]
+    fn track_stack_baselines_require_complete_valid_member_coverage() {
+        let mut project =
+            ProjectDocument::from_layout_json("Stacks", 120.0, 48_000.0, "[]").expect("layout");
+        let first = project.add_track("First", "Audio").unwrap();
+        let second = project.add_track("Second", "Audio").unwrap();
+        project.track_stacks.push(crate::project_contracts::TrackStackContract {
+            id: 1,
+            name: "Stack".into(),
+            member_track_ids: vec![first, second],
+            master_gain: 0.0,
+            collapsed: false,
+        });
+        assert!(project.validate().is_ok(), "legacy documents may omit baselines");
+        project
+            .track_stack_base_volumes
+            .push(crate::project_contracts::TrackStackBaseVolumeContract {
+                track_id: first,
+                base_volume: 1.5,
+            });
+        assert!(project.validate().is_err(), "partial baselines must be rejected");
+        project
+            .track_stack_base_volumes
+            .push(crate::project_contracts::TrackStackBaseVolumeContract {
+                track_id: second,
+                base_volume: 1.25,
+            });
+        assert!(project.validate().is_ok());
+        project.track_stack_base_volumes[1].base_volume = f32::NAN;
+        assert!(project.validate().is_err());
+        project.track_stack_base_volumes[1].base_volume = 1.25;
+        project.track_stacks.push(crate::project_contracts::TrackStackContract {
+            id: 2,
+            name: "Overlapping Stack".into(),
+            member_track_ids: vec![first, second],
+            master_gain: 0.75,
+            collapsed: false,
+        });
+        assert!(
+            project.validate().is_ok(),
+            "a track may be a member of multiple Stacks"
+        );
+        project.track_stacks[1].member_track_ids.push(first);
+        assert!(
+            project.validate().is_err(),
+            "duplicates within one Stack remain invalid"
+        );
+    }
+
+    #[test]
     fn layout_round_trips_all_project_state() {
         // region start must be >= the warped trim length: source_offset 256 at
         // warp_ratio 1.25 needs 205 timeline samples, so a start of 128 was
@@ -434,6 +483,7 @@ mod tests {
             tempo_events: Vec::new(),
             time_signature_events: Vec::new(),
             macro_mappings: Vec::new(),
+            macro_values: Vec::new(),
             warp_markers: Vec::new(),
             render_targets: Vec::new(),
             freeze_artifacts: Vec::new(),
@@ -444,6 +494,7 @@ mod tests {
             step_sequencer_patterns: Vec::new(),
             openutau_vocals: Vec::new(),
             track_stacks: Vec::new(),
+            track_stack_base_volumes: Vec::new(),
             markers: Vec::new(),
             vca_groups: Vec::new(),
             hardware_inserts: Vec::new(),
@@ -581,6 +632,7 @@ mod tests {
             tempo_events: Vec::new(),
             time_signature_events: Vec::new(),
             macro_mappings: Vec::new(),
+            macro_values: Vec::new(),
             warp_markers: Vec::new(),
             render_targets: Vec::new(),
             freeze_artifacts: Vec::new(),
@@ -591,6 +643,7 @@ mod tests {
             step_sequencer_patterns: Vec::new(),
             openutau_vocals: Vec::new(),
             track_stacks: Vec::new(),
+            track_stack_base_volumes: Vec::new(),
             markers: Vec::new(),
             vca_groups: Vec::new(),
             hardware_inserts: Vec::new(),

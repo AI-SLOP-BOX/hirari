@@ -467,9 +467,9 @@ impl HirariCore {
                 .strip_prefix("macro:")
                 .and_then(|value| value.parse::<u32>().ok())
             {
-                // Macro pickup needs a readable current macro value. Until that
-                // getter exists, only apply mappings that explicitly disable pickup.
-                if mapping.target_parameter_id != "value" || mapping.pickup || macro_index >= 8 {
+                if mapping.target_parameter_id != "value"
+                    || macro_index >= crate::macro_mapping::MAX_MACROS as u32
+                {
                     continue;
                 }
                 let shaped = if mapping.curve.abs() < f32::EPSILON {
@@ -481,9 +481,32 @@ impl HirariCore {
                 };
                 let mapped =
                     mapping.min + shaped.clamp(0.0, 1.0) * (mapping.max - mapping.min);
-                if let Some(engine) = self.engine_opt() {
-                    engine.set_macro_value(macro_index, mapped);
+                if mapping.pickup
+                    && pickup_acquired
+                        .as_ref()
+                        .is_some_and(|acquired| !acquired.contains(&mapping.mapping_id))
+                {
+                    let Some(engine) = self.engine_opt() else {
+                        continue;
+                    };
+                    let current = unsafe {
+                        crate::macro_mapping::hirari_macro_control_get_value(
+                            engine.get_core().macro_control_state() as *const std::ffi::c_void,
+                            macro_index,
+                        )
+                    };
+                    let span = (mapping.max - mapping.min).abs().max(0.0001);
+                    let target = mapping.min + span * normalized;
+                    if !current.is_finite() || (current - target).abs() > span * 0.02 {
+                        continue;
+                    }
+                    if let Some(acquired) = pickup_acquired.as_mut() {
+                        acquired.insert(mapping.mapping_id.clone());
+                    }
                 }
+                // Core owns macro fan-out. Writing only the native target leaves
+                // restored MIDI-learn → macro → plugin mappings visibly dead.
+                self.set_macro_value(macro_index, mapped);
                 continue;
             }
             let Some((track_id, plugin_index)) =

@@ -1,7 +1,7 @@
 //! Lock-free realtime MIDI controller mappings targeting Rust-owned macro state.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -22,6 +22,7 @@ struct MidiLearnState {
     current: AtomicPtr<Vec<Mapping>>,
     readers: AtomicUsize,
     snapshots: Mutex<SnapshotStore>,
+    revision: AtomicU64,
 }
 
 struct SnapshotStore {
@@ -49,6 +50,7 @@ impl MidiLearnState {
         let mut next = Box::new(mappings);
         let pointer = next.as_mut() as *mut Vec<Mapping>;
         let previous = std::mem::replace(&mut store.active, next);
+        self.revision.fetch_add(1, Ordering::Relaxed);
         self.current.store(pointer, Ordering::SeqCst);
         store.retired.push(previous);
         // Reclaim only on the control thread. Sequential consistency orders
@@ -56,6 +58,28 @@ impl MidiLearnState {
         if self.readers.load(Ordering::SeqCst) == 0 {
             store.retired.clear();
         }
+    }
+
+    fn snapshot(&self) -> MidiLearnSnapshot {
+        let store = self.snapshots.lock().unwrap_or_else(|error| error.into_inner());
+        MidiLearnSnapshot(
+            store
+                .active
+                .iter()
+                .map(|mapping| {
+                    let mut captured = mapping.clone();
+                    captured.picked_up = Arc::new(AtomicBool::new(
+                        mapping.picked_up.load(Ordering::Relaxed),
+                    ));
+                    captured
+                })
+                .collect(),
+        )
+    }
+
+    fn restore(&self, snapshot: &MidiLearnSnapshot) {
+        let mut store = self.snapshots.lock().unwrap_or_else(|error| error.into_inner());
+        self.publish(&mut store, snapshot.0.clone());
     }
 
     fn add_mapping(
@@ -157,6 +181,48 @@ impl MidiLearnState {
     }
 }
 
+/// Immutable control-plane copy of the lock-free mapping vector. Pickup
+/// latches are copied by value so later controller traffic cannot mutate the
+/// rollback checkpoint before it is restored.
+pub(crate) struct MidiLearnSnapshot(Vec<Mapping>);
+
+#[cfg(test)]
+impl MidiLearnSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+pub(crate) unsafe fn hirari_midi_learn_revision(state: *const c_void) -> u64 {
+    unsafe { state.cast::<MidiLearnState>().as_ref() }
+        .map_or(0, |state| state.revision.load(Ordering::Relaxed))
+}
+
+pub(crate) unsafe fn hirari_midi_learn_snapshot(
+    state: *const c_void,
+) -> Option<MidiLearnSnapshot> {
+    unsafe { state.cast::<MidiLearnState>().as_ref() }.map(MidiLearnState::snapshot)
+}
+
+pub(crate) unsafe fn hirari_midi_learn_restore(
+    state: *mut c_void,
+    snapshot: &MidiLearnSnapshot,
+) -> bool {
+    let Some(state) = (unsafe { state.cast::<MidiLearnState>().as_ref() }) else {
+        return false;
+    };
+    state.restore(snapshot);
+    true
+}
+
+pub(crate) unsafe fn hirari_midi_learn_reset(state: *mut c_void) -> bool {
+    let Some(state) = (unsafe { state.cast::<MidiLearnState>().as_ref() }) else {
+        return false;
+    };
+    state.restore(&MidiLearnSnapshot(Vec::new()));
+    true
+}
+
 #[no_mangle]
 pub extern "C" fn hirari_midi_learn_create() -> *mut c_void {
     let mut initial = Box::new(Vec::new());
@@ -168,6 +234,7 @@ pub extern "C" fn hirari_midi_learn_create() -> *mut c_void {
             active: initial,
             retired: Vec::new(),
         }),
+        revision: AtomicU64::new(0),
     }))
     .cast()
 }

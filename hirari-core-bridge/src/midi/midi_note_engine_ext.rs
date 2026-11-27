@@ -6,10 +6,12 @@
 use std::ffi::c_void;
 
 use crate::midi_note_edit::{
-    hirari_midi_notes_edit_range, hirari_midi_notes_pack, hirari_midi_notes_replace,
+    hirari_midi_notes_edit_range, hirari_midi_notes_pack,
+    hirari_midi_notes_replace_force_undo_with_entry_id, hirari_midi_notes_replace_with_entry_id,
+    hirari_midi_notes_reset_project_state, hirari_midi_notes_reset_project_state_locked,
     hirari_midi_notes_snapshot_take, hirari_midi_notes_snapshot_take_free,
-    hirari_midi_notes_unpack, hirari_midi_notes_upsert_checked, MidiNoteUpsertResult,
-    ScheduledMidiNoteFfi,
+    hirari_midi_notes_unpack, hirari_midi_notes_upsert_checked_with_entry_id, MidiEditGateGuard,
+    MidiNoteUpsertResult, ScheduledMidiNoteFfi,
 };
 
 fn store(engine: &crate::AudioEngine) -> *mut c_void {
@@ -17,10 +19,104 @@ fn store(engine: &crate::AudioEngine) -> *mut c_void {
     unsafe { (*core).midi_snapshot_store() as *mut c_void }
 }
 
+fn unpack_notes(packed: &[u64]) -> Result<Vec<ScheduledMidiNoteFfi>, ()> {
+    let count = unsafe {
+        hirari_midi_notes_unpack(packed.as_ptr(), packed.len(), std::ptr::null_mut(), 0)
+    };
+    if count == usize::MAX {
+        return Err(());
+    }
+    let mut notes = vec![ScheduledMidiNoteFfi::default(); count];
+    if count > 0
+        && unsafe {
+            hirari_midi_notes_unpack(packed.as_ptr(), packed.len(), notes.as_mut_ptr(), count)
+        } != count
+    {
+        return Err(());
+    }
+    Ok(notes)
+}
+
+impl crate::AudioEngine {
+    /// Reset native MIDI state while the caller owns [`MidiEditGateGuard`].
+    /// Core keeps its authoring locks and this guard alive across the following
+    /// mirror updates, making project replacement atomic to MIDI writers.
+    pub(crate) fn reset_midi_project_state_locked(
+        &self,
+        packed: Vec<u64>,
+        gate: &MidiEditGateGuard,
+    ) -> bool {
+        let Ok(notes) = unpack_notes(&packed) else {
+            return false;
+        };
+        unsafe {
+            hirari_midi_notes_reset_project_state_locked(
+                store(self),
+                notes.as_ptr(),
+                notes.len(),
+                self.undo_state() as *mut c_void,
+                gate,
+            )
+        }
+    }
+
+    /// Replay native undo without reacquiring the MIDI edit gate. Structural
+    /// synchronization remains inside the caller's gate interval.
+    pub(crate) fn undo_with_midi_gate(&self, gate: &MidiEditGateGuard) -> bool {
+        let core: *const crate::HirariUnifiedEngine = crate::get_unified_engine(self);
+        unsafe {
+            crate::undo_edit_host::hirari_undo_edit_undo_locked(
+                self.undo_state() as *mut c_void,
+                self.log_state() as *const c_void,
+                core as *mut c_void,
+                gate,
+            )
+        }
+    }
+
+    /// Gate-held native redo counterpart to [`Self::undo_with_midi_gate`].
+    pub(crate) fn redo_with_midi_gate(&self, gate: &MidiEditGateGuard) -> bool {
+        let core: *const crate::HirariUnifiedEngine = crate::get_unified_engine(self);
+        unsafe {
+            crate::undo_edit_host::hirari_undo_edit_redo_locked(
+                self.undo_state() as *mut c_void,
+                self.log_state() as *const c_void,
+                core as *mut c_void,
+                gate,
+            )
+        }
+    }
+
+    /// Abort native transaction callbacks while the caller retains the MIDI
+    /// edit gate, allowing Core to restore its baseline before writers resume.
+    pub(crate) fn abort_undo_transaction_with_midi_gate(&self, gate: &MidiEditGateGuard) -> bool {
+        let core: *const crate::HirariUnifiedEngine = crate::get_unified_engine(self);
+        unsafe {
+            crate::undo_edit_host::hirari_undo_edit_abort_transaction_locked(
+                self.undo_state() as *mut c_void,
+                core as *mut c_void,
+                gate,
+            )
+        }
+    }
+}
+
 pub trait MidiNoteEngineExt {
     fn clear_midi_notes(&self);
     fn clear_midi_notes_checked(&self) -> bool;
+    fn clear_midi_notes_checked_with_entry_id(&self) -> Result<Option<u64>, ()>;
     fn replace_midi_notes(&self, packed: Vec<u64>, record_undo: bool) -> bool;
+    fn replace_midi_notes_with_entry_id(
+        &self,
+        packed: Vec<u64>,
+        record_undo: bool,
+    ) -> Result<Option<u64>, ()>;
+    fn replace_midi_notes_force_undo(&self, packed: Vec<u64>) -> bool;
+    fn replace_midi_notes_force_undo_with_entry_id(
+        &self,
+        packed: Vec<u64>,
+    ) -> Result<Option<u64>, ()>;
+    fn reset_midi_project_state(&self, packed: Vec<u64>) -> bool;
     fn midi_notes_snapshot(&self) -> Vec<u64>;
     fn midi_notes_snapshot_checked(&self) -> Option<Vec<u64>>;
     fn remove_midi_notes_range(&self, track_id: u32, start_sample: u64, end_sample: u64) -> bool;
@@ -54,6 +150,14 @@ pub trait MidiNoteEngineExt {
         start_sample: u64,
         length_samples: u64,
     ) -> MidiNoteUpsertResult;
+    fn set_midi_note_checked_with_entry_id(
+        &self,
+        track_id: u32,
+        pitch: u8,
+        velocity: u8,
+        start_sample: u64,
+        length_samples: u64,
+    ) -> (MidiNoteUpsertResult, u64);
 }
 
 impl MidiNoteEngineExt for crate::AudioEngine {
@@ -62,32 +166,77 @@ impl MidiNoteEngineExt for crate::AudioEngine {
     }
 
     fn clear_midi_notes_checked(&self) -> bool {
-        self.replace_midi_notes(Vec::new(), true)
+        self.clear_midi_notes_checked_with_entry_id().is_ok()
+    }
+
+    fn clear_midi_notes_checked_with_entry_id(&self) -> Result<Option<u64>, ()> {
+        self.replace_midi_notes_with_entry_id(Vec::new(), true)
     }
 
     fn replace_midi_notes(&self, packed: Vec<u64>, record_undo: bool) -> bool {
-        let count = unsafe {
-            hirari_midi_notes_unpack(packed.as_ptr(), packed.len(), std::ptr::null_mut(), 0)
-        };
-        if count == usize::MAX {
-            return false;
-        }
-        let mut notes = vec![ScheduledMidiNoteFfi::default(); count];
-        if count > 0
-            && unsafe {
-                hirari_midi_notes_unpack(packed.as_ptr(), packed.len(), notes.as_mut_ptr(), count)
-            } != count
-        {
-            return false;
-        }
-        unsafe {
-            hirari_midi_notes_replace(
+        self.replace_midi_notes_with_entry_id(packed, record_undo).is_ok()
+    }
+
+    fn replace_midi_notes_with_entry_id(
+        &self,
+        packed: Vec<u64>,
+        record_undo: bool,
+    ) -> Result<Option<u64>, ()> {
+        let notes = unpack_notes(&packed)?;
+        let mut entry_id = 0;
+        let published = unsafe {
+            hirari_midi_notes_replace_with_entry_id(
                 store(self),
                 notes.as_ptr(),
-                count,
+                notes.len(),
                 record_undo,
                 self.undo_state() as *mut c_void,
                 self.log_state() as *const c_void,
+                &mut entry_id,
+            )
+        };
+        if !published {
+            return Err(());
+        }
+        Ok((entry_id != 0).then_some(entry_id))
+    }
+
+    fn replace_midi_notes_force_undo(&self, packed: Vec<u64>) -> bool {
+        self.replace_midi_notes_force_undo_with_entry_id(packed).is_ok()
+    }
+
+    fn replace_midi_notes_force_undo_with_entry_id(
+        &self,
+        packed: Vec<u64>,
+    ) -> Result<Option<u64>, ()> {
+        let notes = unpack_notes(&packed)?;
+        let mut entry_id = 0;
+        let published = unsafe {
+            hirari_midi_notes_replace_force_undo_with_entry_id(
+                store(self),
+                notes.as_ptr(),
+                notes.len(),
+                self.undo_state() as *mut c_void,
+                self.log_state() as *const c_void,
+                &mut entry_id,
+            )
+        };
+        if !published {
+            return Err(());
+        }
+        Ok((entry_id != 0).then_some(entry_id))
+    }
+
+    fn reset_midi_project_state(&self, packed: Vec<u64>) -> bool {
+        let Ok(notes) = unpack_notes(&packed) else {
+            return false;
+        };
+        unsafe {
+            hirari_midi_notes_reset_project_state(
+                store(self),
+                notes.as_ptr(),
+                notes.len(),
+                self.undo_state() as *mut c_void,
             )
         }
     }
@@ -162,8 +311,27 @@ impl MidiNoteEngineExt for crate::AudioEngine {
         start_sample: u64,
         length_samples: u64,
     ) -> MidiNoteUpsertResult {
-        unsafe {
-            hirari_midi_notes_upsert_checked(
+        self.set_midi_note_checked_with_entry_id(
+            track_id,
+            pitch,
+            velocity,
+            start_sample,
+            length_samples,
+        )
+        .0
+    }
+
+    fn set_midi_note_checked_with_entry_id(
+        &self,
+        track_id: u32,
+        pitch: u8,
+        velocity: u8,
+        start_sample: u64,
+        length_samples: u64,
+    ) -> (MidiNoteUpsertResult, u64) {
+        let mut entry_id = 0;
+        let result = unsafe {
+            hirari_midi_notes_upsert_checked_with_entry_id(
                 store(self),
                 track_id,
                 pitch,
@@ -172,8 +340,10 @@ impl MidiNoteEngineExt for crate::AudioEngine {
                 length_samples,
                 self.undo_state() as *mut c_void,
                 self.log_state() as *const c_void,
+                &mut entry_id,
             )
-        }
+        };
+        (result, entry_id)
     }
 }
 

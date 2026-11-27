@@ -70,56 +70,67 @@ impl HirariCore {
         result && self.apply_swing_scheduled_midi(subdivision_beats, amount)
     }
 
+    /// Runs one scheduled-note transform against the locked authoring snapshot
+    /// and publishes full contracts once. This keeps lyrics, phonemes, curves,
+    /// vibrato rates, and native undo history aligned when positions change.
+    fn transform_scheduled_midi_notes(
+        &self,
+        transform: impl FnOnce(&mut Vec<crate::project_contracts::MidiNoteContract>) -> bool,
+    ) -> bool {
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
+        let Ok(mut metadata) = self.scheduled_midi_notes.lock() else {
+            return false;
+        };
+        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
+            return false;
+        };
+        let Ok(mut history) = self.midi_lyric_history.lock() else {
+            return false;
+        };
+        crate::ensure_midi_transaction_baseline(engine, &mut pending, &metadata, &rates);
+        let inside_transaction = pending.is_some();
+        let mut updated = metadata.clone();
+        if !transform(&mut updated) {
+            return false;
+        }
+        if updated == *metadata {
+            return true;
+        }
+        Self::publish_midi_note_contracts(
+            engine,
+            updated,
+            true,
+            inside_transaction,
+            &mut metadata,
+            &mut rates,
+            &mut history,
+        )
+    }
+
     fn apply_swing_scheduled_midi(&self, subdivision_beats: f32, amount: f32) -> bool {
         let subdivision = self.beats_to_samples(subdivision_beats as f64);
         if subdivision == 0 {
             return false;
         }
-        let Ok(current) = self.scheduled_midi_notes.lock() else {
-            return false;
-        };
-        if current.is_empty() {
-            return true;
-        }
-        let mut updated = current.clone();
-        for note in &mut updated {
-            let cell = note.start_sample / subdivision;
-            if !cell.is_multiple_of(2) {
-                let offset = (subdivision as f64 * 0.5 * amount as f64).round();
-                let next = note.start_sample as f64 + offset;
-                if !next.is_finite() || next < 0.0 || next > u64::MAX as f64 {
-                    return false;
+        self.transform_scheduled_midi_notes(|notes| {
+            for note in notes {
+                let cell = note.start_sample / subdivision;
+                if !cell.is_multiple_of(2) {
+                    let offset = (subdivision as f64 * 0.5 * amount as f64).round();
+                    let next = note.start_sample as f64 + offset;
+                    if !next.is_finite() || next < 0.0 || next > u64::MAX as f64 {
+                        return false;
+                    }
+                    note.start_sample = next as u64;
                 }
-                note.start_sample = next as u64;
             }
-        }
-        drop(current);
-        let packed = updated
-            .iter()
-            .flat_map(|note| {
-                [
-                    note.track_id as u64,
-                    note.pitch as u64,
-                    note.velocity as u64,
-                    note.midi_channel as u64,
-                    note.start_sample,
-                    note.length_samples,
-                    u64::from(note.probability),
-                    u64::from(note.region_id),
-                    u64::from(note.articulation),
-                ]
-            })
-            .collect();
-        let Some(engine) = self.engine_opt() else {
-            return false;
-        };
-        if !engine.replace_midi_notes(packed, true) {
-            return false;
-        }
-        if let Ok(mut current) = self.scheduled_midi_notes.lock() {
-            *current = updated;
-        }
-        true
+            true
+        })
     }
 
     pub fn apply_midi_swing_diagnostic_json(&self, subdivision_beats: f32, amount: f32) -> String {
@@ -163,50 +174,19 @@ impl HirariCore {
         if grid_samples == 0 {
             return false;
         }
-        let Ok(current) = self.scheduled_midi_notes.lock() else {
-            return false;
-        };
-        if current.is_empty() {
-            return true;
-        }
-        let mut updated = current.clone();
-        for note in &mut updated {
-            let target = ((note.start_sample as f64 / grid_samples as f64).round()
-                * grid_samples as f64) as u64;
-            let position = note.start_sample as f64
-                + (target as f64 - note.start_sample as f64) * strength as f64;
-            if !position.is_finite() || position < 0.0 || position > u64::MAX as f64 {
-                return false;
+        self.transform_scheduled_midi_notes(|notes| {
+            for note in notes {
+                let target = ((note.start_sample as f64 / grid_samples as f64).round()
+                    * grid_samples as f64) as u64;
+                let position = note.start_sample as f64
+                    + (target as f64 - note.start_sample as f64) * strength as f64;
+                if !position.is_finite() || position < 0.0 || position > u64::MAX as f64 {
+                    return false;
+                }
+                note.start_sample = position.round() as u64;
             }
-            note.start_sample = position.round() as u64;
-        }
-        drop(current);
-        let packed = updated
-            .iter()
-            .flat_map(|note| {
-                [
-                    note.track_id as u64,
-                    note.pitch as u64,
-                    note.velocity as u64,
-                    note.midi_channel as u64,
-                    note.start_sample,
-                    note.length_samples,
-                    u64::from(note.probability),
-                    u64::from(note.region_id),
-                    u64::from(note.articulation),
-                ]
-            })
-            .collect();
-        let Some(engine) = self.engine_opt() else {
-            return false;
-        };
-        if !engine.replace_midi_notes(packed, true) {
-            return false;
-        }
-        if let Ok(mut current) = self.scheduled_midi_notes.lock() {
-            *current = updated;
-        }
-        true
+            true
+        })
     }
 
     pub fn quantize_midi(&self, grid_beats: f32, strength: f32) -> bool {
@@ -278,58 +258,27 @@ impl HirariCore {
 
     fn humanize_scheduled_midi(&self, timing_beats: f32, velocity: i16, mut seed: u64) -> bool {
         let max_offset = self.beats_to_samples(timing_beats.abs() as f64);
-        let Ok(current) = self.scheduled_midi_notes.lock() else {
-            return false;
-        };
-        if current.is_empty() {
-            return true;
-        }
-        let mut updated = current.clone();
-        for note in &mut updated {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let unit = ((seed >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
-            let delta = (unit * max_offset as f64).round() as i128;
-            let next = note.start_sample as i128 + delta;
-            if next < 0 || next > u64::MAX as i128 {
-                return false;
+        self.transform_scheduled_midi_notes(|notes| {
+            for note in notes {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let unit = ((seed >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+                let delta = (unit * max_offset as f64).round() as i128;
+                let next = note.start_sample as i128 + delta;
+                if next < 0 || next > u64::MAX as i128 {
+                    return false;
+                }
+                note.start_sample = next as u64;
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let velocity_delta = ((seed >> 33) % (velocity.unsigned_abs() as u64 + 1)) as i16;
+                let signed_delta = if seed & 1 == 0 {
+                    velocity_delta
+                } else {
+                    -velocity_delta
+                };
+                note.velocity = (note.velocity as i16 + signed_delta).clamp(1, 127) as u8;
             }
-            note.start_sample = next as u64;
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let velocity_delta = ((seed >> 33) % (velocity.unsigned_abs() as u64 + 1)) as i16;
-            let signed_delta = if seed & 1 == 0 {
-                velocity_delta
-            } else {
-                -velocity_delta
-            };
-            note.velocity = (note.velocity as i16 + signed_delta).clamp(1, 127) as u8;
-        }
-        drop(current);
-        let packed = updated
-            .iter()
-            .flat_map(|note| {
-                [
-                    note.track_id as u64,
-                    note.pitch as u64,
-                    note.velocity as u64,
-                    note.midi_channel as u64,
-                    note.start_sample,
-                    note.length_samples,
-                    u64::from(note.probability),
-                    u64::from(note.region_id),
-                    u64::from(note.articulation),
-                ]
-            })
-            .collect();
-        let Some(engine) = self.engine_opt() else {
-            return false;
-        };
-        if !engine.replace_midi_notes(packed, true) {
-            return false;
-        }
-        if let Ok(mut current) = self.scheduled_midi_notes.lock() {
-            *current = updated;
-        }
-        true
+            true
+        })
     }
 
     pub fn humanize_midi_diagnostic_json(

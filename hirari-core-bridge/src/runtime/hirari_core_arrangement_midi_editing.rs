@@ -1,5 +1,138 @@
 use crate::midi_note_edit::MidiNoteUpsertResult;
 
+fn pack_midi_note_contracts(notes: &[MidiNoteContract]) -> Vec<u64> {
+    let mut order = (0..notes.len()).collect::<Vec<_>>();
+    // Match the native store's stable start-sample ordering, including ties.
+    order.sort_by_key(|&index| notes[index].start_sample);
+    order
+        .into_iter()
+        .flat_map(|index| {
+            let note = &notes[index];
+            [
+                u64::from(note.track_id),
+                u64::from(note.pitch),
+                u64::from(note.velocity),
+                u64::from(note.midi_channel),
+                note.start_sample,
+                note.length_samples,
+                u64::from(note.probability),
+                u64::from(note.region_id),
+                u64::from(note.articulation),
+            ]
+        })
+        .collect()
+}
+
+fn midi_contracts_from_packed(
+    packed: &[u64],
+    previous: &[MidiNoteContract],
+) -> Option<Vec<MidiNoteContract>> {
+    if packed.len() % 9 != 0 {
+        return None;
+    }
+    let mut synced = Vec::with_capacity(packed.len() / 9);
+    for chunk in packed.chunks_exact(9) {
+        let previous = previous
+            .iter()
+            .find(|note| {
+                note.track_id as u64 == chunk[0]
+                    && note.region_id as u64 == chunk[7]
+                    && note.pitch as u64 == chunk[1]
+                    && note.velocity as u64 == chunk[2]
+                    && note.midi_channel as u64 == chunk[3]
+                    && note.start_sample == chunk[4]
+                    && note.length_samples == chunk[5]
+            })
+            .or_else(|| {
+                previous.iter().find(|note| {
+                    note.track_id as u64 == chunk[0]
+                        && note.region_id as u64 == chunk[7]
+                        && note.pitch as u64 == chunk[1]
+                        && note.midi_channel as u64 == chunk[3]
+                        && note.start_sample == chunk[4]
+                })
+            });
+        let note = MidiNoteContract {
+            region_id: chunk[7] as u32,
+            midi_channel: chunk[3] as u8,
+            articulation: chunk[8] as u8,
+            track_id: chunk[0] as u32,
+            pitch: chunk[1] as u8,
+            velocity: chunk[2] as u8,
+            start_sample: chunk[4],
+            length_samples: chunk[5],
+            lyric: previous.map(|note| note.lyric.clone()).unwrap_or_default(),
+            phoneme: previous
+                .map(|note| note.phoneme.clone())
+                .unwrap_or_default(),
+            pitch_curve_cents: previous
+                .map(|note| note.pitch_curve_cents.clone())
+                .unwrap_or_default(),
+            vibrato_depth_cents: previous
+                .map(|note| note.vibrato_depth_cents)
+                .unwrap_or_default(),
+            vibrato_rate_millihz: previous
+                .map(|note| note.vibrato_rate_millihz)
+                .unwrap_or(5_000),
+            portamento_samples: previous
+                .map(|note| note.portamento_samples)
+                .unwrap_or_default()
+                .min(chunk[5].min(u64::from(u32::MAX)) as u32),
+            probability: chunk[6] as u8,
+            repeat_count: previous.map(|note| note.repeat_count).unwrap_or(1),
+        };
+        if note.validate().is_err() {
+            return None;
+        }
+        synced.push(note);
+    }
+    Some(synced)
+}
+
+fn midi_rates_for_notes(
+    notes: &[MidiNoteContract],
+) -> HashMap<(u32, u32, u8, u64), u16> {
+    notes
+        .iter()
+        .map(|note| {
+            (
+                (note.track_id, note.region_id, note.pitch, note.start_sample),
+                note.vibrato_rate_millihz,
+            )
+        })
+        .collect()
+}
+
+/// Replace a generated realtime note while retaining the authoring fields that
+/// are not represented in the packed native snapshot.
+fn upsert_generated_midi_note(notes: &mut Vec<MidiNoteContract>, mut generated: MidiNoteContract) {
+    let previous = notes
+        .iter()
+        .find(|note| {
+            note.track_id == generated.track_id
+                && note.pitch == generated.pitch
+                && note.start_sample == generated.start_sample
+        })
+        .cloned();
+    if let Some(previous) = previous {
+        generated.lyric = previous.lyric;
+        generated.phoneme = previous.phoneme;
+        generated.pitch_curve_cents = previous.pitch_curve_cents;
+        generated.vibrato_depth_cents = previous.vibrato_depth_cents;
+        generated.vibrato_rate_millihz = previous.vibrato_rate_millihz;
+        generated.portamento_samples = previous
+            .portamento_samples
+            .min(generated.length_samples.min(u64::from(u32::MAX)) as u32);
+        generated.repeat_count = previous.repeat_count;
+    }
+    notes.retain(|note| {
+        !(note.track_id == generated.track_id
+            && note.pitch == generated.pitch
+            && note.start_sample == generated.start_sample)
+    });
+    notes.push(generated);
+}
+
 fn valid_legacy_note_fields(
     pitch: u8,
     velocity: u8,
@@ -312,33 +445,22 @@ impl HirariCore {
         {
             return false;
         }
-        let existing = self.scheduled_midi_notes.lock().ok().and_then(|notes| {
-            notes
-                .iter()
-                .find(|note| {
-                    note.track_id == track_id
-                        && note.region_id == 0
-                        && note.pitch == pitch
-                        && note.start_sample == start_sample
-                })
-                .cloned()
-        });
-        let Some(mut note) = existing else {
-            return false;
-        };
-        note.phoneme = phoneme.to_owned();
-        note.pitch_curve_cents = pitch_curve_cents.to_vec();
-        note.vibrato_depth_cents = vibrato_depth_cents;
-        note.portamento_samples = portamento_samples;
-        midi_upsert_succeeded(self.upsert_midi_note_with(
-            track_id,
-            pitch,
-            note.velocity,
-            start_sample,
-            note.length_samples,
-            true,
-            |_| note,
-        ))
+        self.mutate_midi_note_contracts(true, |notes| {
+            let Some(note) = notes.iter_mut().find(|note| {
+                note.track_id == track_id
+                    && note.region_id == 0
+                    && note.pitch == pitch
+                    && note.start_sample == start_sample
+            }) else {
+                return false;
+            };
+            note.phoneme = phoneme.to_owned();
+            note.pitch_curve_cents = pitch_curve_cents.to_vec();
+            note.vibrato_depth_cents = vibrato_depth_cents;
+            note.portamento_samples = portamento_samples
+                .min(note.length_samples.min(u64::from(u32::MAX)) as u32);
+            true
+        })
     }
 
     /// Atomically replace the realtime MIDI snapshot. Each packed note is
@@ -365,57 +487,51 @@ impl HirariCore {
         if notes.len() > 100_000 || notes.iter().any(|note| note.validate().is_err()) {
             return false;
         }
-        let direct_before = if record_undo && !inside_transaction {
-            Some((
-                metadata.clone(),
-                engine.undo_top_entry_id(false),
-                rates.clone(),
-            ))
-        } else {
-            None
-        };
-        let packed = notes
-            .iter()
-            .flat_map(|note| {
-                [
-                    u64::from(note.track_id),
-                    u64::from(note.pitch),
-                    u64::from(note.velocity),
-                    u64::from(note.midi_channel),
-                    note.start_sample,
-                    note.length_samples,
-                    u64::from(note.probability),
-                    u64::from(note.region_id),
-                    u64::from(note.articulation),
-                ]
-            })
-            .collect::<Vec<_>>();
-        if !engine.replace_midi_notes(packed, record_undo) {
+        let packed = pack_midi_note_contracts(&notes);
+        let Some(native_before) = engine.midi_notes_snapshot_checked() else {
             return false;
+        };
+        // Authoring metadata can match while realtime state was changed through
+        // a lower-level API. A no-op is safe only when both representations do.
+        if notes == *metadata && native_before == packed {
+            return true;
         }
-        let next_rates = notes
-            .iter()
-            .map(|note| {
-                (
-                    (note.track_id, note.region_id, note.pitch, note.start_sample),
-                    note.vibrato_rate_millihz,
-                )
-            })
-            .collect();
+        let before_metadata = if native_before == pack_midi_note_contracts(metadata) {
+            metadata.clone()
+        } else {
+            let Some(before) = midi_contracts_from_packed(&native_before, metadata) else {
+                return false;
+            };
+            before
+        };
+        let before_rates = midi_rates_for_notes(&before_metadata);
+        let native_already_matches = native_before == packed;
+        let registered = if record_undo && native_already_matches && !inside_transaction {
+            // A standalone metadata-only contract replacement still needs a
+            // real native undo anchor, just like a lyric-only legacy upsert.
+            // Inside a transaction, end_undo_transaction owns that anchor.
+            engine.replace_midi_notes_force_undo_with_entry_id(packed)
+        } else {
+            engine.replace_midi_notes_with_entry_id(packed, record_undo)
+        };
+        let native_entry_id = match registered {
+            Ok(entry_id) => entry_id,
+            Err(()) => return false,
+        };
+        let next_rates = midi_rates_for_notes(&notes);
         *metadata = notes;
         *rates = next_rates;
-        if let Some((before, native_entry_id_before, before_rates)) = direct_before {
-            let native_entry_id = engine.undo_top_entry_id(false);
-            if native_entry_id != 0 && native_entry_id != native_entry_id_before {
-                push_midi_history_entry(
-                    history,
-                    native_entry_id,
-                    before,
-                    metadata.clone(),
-                    before_rates,
-                    rates.clone(),
-                );
-            }
+        if let Some(native_entry_id) = native_entry_id {
+            let live_native_entry_ids = engine.undo_live_entry_ids();
+            push_midi_history_entry(
+                history,
+                native_entry_id,
+                before_metadata,
+                metadata.clone(),
+                before_rates,
+                rates.clone(),
+                &live_native_entry_ids,
+            );
         }
         true
     }
@@ -432,11 +548,9 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
-        let pending = self
-            .midi_note_transaction_before
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let inside_transaction = pending.is_some();
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
         let Ok(mut metadata) = self.scheduled_midi_notes.lock() else {
             return false;
         };
@@ -446,6 +560,51 @@ impl HirariCore {
         let Ok(mut history) = self.midi_lyric_history.lock() else {
             return false;
         };
+        crate::ensure_midi_transaction_baseline(engine, &mut pending, &metadata, &rates);
+        let inside_transaction = pending.is_some();
+        Self::publish_midi_note_contracts(
+            engine,
+            notes,
+            record_undo,
+            inside_transaction,
+            &mut metadata,
+            &mut rates,
+            &mut history,
+        )
+    }
+
+    /// Derive and publish a contract edit from one locked authoring snapshot.
+    /// Generators and metadata editors use this instead of reading metadata,
+    /// dropping its lock, and later replacing a potentially stale list.
+    pub(crate) fn mutate_midi_note_contracts(
+        &self,
+        record_undo: bool,
+        mutate: impl FnOnce(&mut Vec<MidiNoteContract>) -> bool,
+    ) -> bool {
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
+        let Ok(mut metadata) = self.scheduled_midi_notes.lock() else {
+            return false;
+        };
+        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
+            return false;
+        };
+        let Ok(mut history) = self.midi_lyric_history.lock() else {
+            return false;
+        };
+        crate::ensure_midi_transaction_baseline(engine, &mut pending, &metadata, &rates);
+        let inside_transaction = pending.is_some();
+        let mut notes = metadata.clone();
+        if !mutate(&mut notes)
+            || notes.len() > 100_000
+            || notes.iter().any(|note| note.validate().is_err())
+        {
+            return false;
+        }
         Self::publish_midi_note_contracts(
             engine,
             notes,
@@ -465,105 +624,70 @@ impl HirariCore {
             .unwrap_or_default()
     }
 
-    /// Reconcile authoring metadata after native undo/redo. Acquisition or
-    /// malformed snapshot failures leave the last valid authoring state intact.
-    fn sync_midi_note_metadata_from_engine(&self) -> bool {
-        let Some(packed) = self
-            .engine_opt()
-            .and_then(|engine| engine.midi_notes_snapshot_checked())
-        else {
+    /// Reconcile authoring metadata after a gate-held native history replay.
+    /// The caller holds every authoring lock and the MIDI edit gate, so reset,
+    /// redo invalidation, and another MIDI publication cannot interleave.
+    fn reconcile_midi_authoring_after_history_locked(
+        engine: &crate::AudioEngine,
+        native_entry_id: u64,
+        redo: bool,
+        metadata: &mut Vec<MidiNoteContract>,
+        rates: &mut HashMap<(u32, u32, u8, u64), u16>,
+        history: &mut Vec<crate::MidiLyricHistoryEntry>,
+    ) -> bool {
+        let Some(packed) = engine.midi_notes_snapshot_checked() else {
             return false;
         };
-        if packed.len() % 9 != 0 {
-            return false;
-        }
-        let Ok(mut metadata) = self.scheduled_midi_notes.lock() else {
-            return false;
-        };
-        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
-            return false;
-        };
-        let old = metadata.clone();
-        let mut synced = Vec::with_capacity(packed.len() / 9);
-        for chunk in packed.chunks_exact(9) {
-            let previous = old
-                .iter()
-                .find(|note| {
-                    note.track_id as u64 == chunk[0]
-                        && note.region_id as u64 == chunk[7]
-                        && note.pitch as u64 == chunk[1]
-                        && note.velocity as u64 == chunk[2]
-                        && note.midi_channel as u64 == chunk[3]
-                        && note.start_sample == chunk[4]
-                        && note.length_samples == chunk[5]
-                })
-                .or_else(|| {
-                    old.iter().find(|note| {
-                        note.track_id as u64 == chunk[0]
-                            && note.region_id as u64 == chunk[7]
-                            && note.pitch as u64 == chunk[1]
-                            && note.midi_channel as u64 == chunk[3]
-                            && note.start_sample == chunk[4]
-                    })
-                });
-            let note = MidiNoteContract {
-                region_id: chunk[7] as u32,
-                midi_channel: chunk[3] as u8,
-                articulation: chunk[8] as u8,
-                track_id: chunk[0] as u32,
-                pitch: chunk[1] as u8,
-                velocity: chunk[2] as u8,
-                start_sample: chunk[4],
-                length_samples: chunk[5],
-                lyric: previous.map(|note| note.lyric.clone()).unwrap_or_default(),
-                phoneme: previous
-                    .map(|note| note.phoneme.clone())
-                    .unwrap_or_default(),
-                pitch_curve_cents: previous
-                    .map(|note| note.pitch_curve_cents.clone())
-                    .unwrap_or_default(),
-                vibrato_depth_cents: previous
-                    .map(|note| note.vibrato_depth_cents)
-                    .unwrap_or_default(),
-                vibrato_rate_millihz: previous
-                    .map(|note| note.vibrato_rate_millihz)
-                    .unwrap_or(5_000),
-                portamento_samples: previous
-                    .map(|note| note.portamento_samples)
-                    .unwrap_or_default()
-                    .min(chunk[5].min(u64::from(u32::MAX)) as u32),
-                probability: chunk[6] as u8,
-                repeat_count: previous.map(|note| note.repeat_count).unwrap_or(1),
-            };
-            if note.validate().is_err() {
-                return false;
-            }
-            synced.push(note);
-        }
-        let synced_rates = synced
-            .iter()
-            .map(|note| {
-                (
-                    (note.track_id, note.region_id, note.pitch, note.start_sample),
-                    note.vibrato_rate_millihz,
-                )
+        let live_native_entry_ids = engine.undo_live_entry_ids();
+        crate::prune_midi_history_entries(history, &live_native_entry_ids);
+        let target = (native_entry_id != 0)
+            .then(|| {
+                history
+                    .iter()
+                    .find(|entry| entry.native_entry_id == native_entry_id)
+                    .cloned()
             })
-            .collect();
-        *metadata = synced;
-        *rates = synced_rates;
+            .flatten();
+        let restored = target.and_then(|entry| {
+            let (notes, entry_rates) = if redo {
+                (entry.after, entry.after_vibrato_rates)
+            } else {
+                (entry.before, entry.before_vibrato_rates)
+            };
+            (pack_midi_note_contracts(&notes) == packed).then_some((notes, entry_rates))
+        });
+        let Some((notes, next_rates)) = restored.or_else(|| {
+            midi_contracts_from_packed(&packed, metadata)
+                .map(|notes| {
+                    let next_rates = midi_rates_for_notes(&notes);
+                    (notes, next_rates)
+                })
+        }) else {
+            return false;
+        };
+        *metadata = notes;
+        *rates = next_rates;
         true
     }
 
     pub fn clear_midi_note_metadata(&self) -> bool {
+        let Ok(mut _pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
         let Ok(mut notes) = self.scheduled_midi_notes.lock() else {
             return false;
         };
-        notes.clear();
-        drop(notes);
         let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
             return false;
         };
+        let Ok(mut history) = self.midi_lyric_history.lock() else {
+            return false;
+        };
+        let _gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+        _pending.take();
+        notes.clear();
         rates.clear();
+        history.clear();
         true
     }
 

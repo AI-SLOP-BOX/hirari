@@ -1,31 +1,66 @@
+pub(crate) type MidiTransactionBaseline = (
+    u32,
+    Vec<MidiNoteContract>,
+    HashMap<(u32, u32, u8, u64), u16>,
+);
+
+/// Captures authoring state lazily for any native transaction that contains a
+/// MIDI mutation. Operation-name allowlists cannot cover future or plugin-driven
+/// transaction names, and the baseline must predate the first native publish.
+pub(crate) fn ensure_midi_transaction_baseline(
+    engine: &crate::AudioEngine,
+    pending: &mut Option<MidiTransactionBaseline>,
+    notes: &[MidiNoteContract],
+    rates: &HashMap<(u32, u32, u8, u64), u16>,
+) {
+    if pending.is_none() && engine.is_undo_transaction_active() {
+        *pending = Some((engine.get_undo_count(), notes.to_vec(), rates.clone()));
+    }
+}
+
 impl HirariCore {
-    fn restore_midi_history_at(&self, native_entry_id: u64, redo: bool) -> bool {
-        if native_entry_id == 0 {
-            return false;
-        }
-        let target = self.midi_lyric_history.lock().ok().and_then(|history| {
-            history
-                .iter()
-                .find(|entry| entry.native_entry_id == native_entry_id)
-                .cloned()
-        });
-        let Some(entry) = target else {
-            return false;
+    /// Replay native history and reconcile MIDI authoring state without a
+    /// writer-visible gap. Authoring locks precede the edit gate, matching the
+    /// publication/reset order; native callbacks deliberately do not reacquire
+    /// the gate while this proof is alive.
+    fn apply_native_history_with_midi_authoring(&self, redo: bool) -> (bool, bool) {
+        let Some(engine) = self.engine_opt() else {
+            return (false, false);
         };
-        let (notes, rates) = if redo {
-            (entry.after, entry.after_vibrato_rates)
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return (false, false);
+        };
+        let Ok(mut metadata) = self.scheduled_midi_notes.lock() else {
+            return (false, false);
+        };
+        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
+            return (false, false);
+        };
+        let Ok(mut history) = self.midi_lyric_history.lock() else {
+            return (false, false);
+        };
+        let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+        let native_entry_id = engine.undo_top_entry_id(redo);
+        let applied = if redo {
+            engine.redo_with_midi_gate(&gate)
         } else {
-            (entry.before, entry.before_vibrato_rates)
+            engine.undo_with_midi_gate(&gate)
         };
-        let Ok(mut current_notes) = self.scheduled_midi_notes.lock() else {
-            return false;
-        };
-        let Ok(mut current_rates) = self.midi_vibrato_rates.lock() else {
-            return false;
-        };
-        *current_notes = notes;
-        *current_rates = rates;
-        true
+        if !applied {
+            return (false, false);
+        }
+        if !engine.is_undo_transaction_active() {
+            pending.take();
+        }
+        let authoring_synced = Self::reconcile_midi_authoring_after_history_locked(
+            engine,
+            native_entry_id,
+            redo,
+            &mut metadata,
+            &mut rates,
+            &mut history,
+        );
+        (true, authoring_synced)
     }
 
     fn undo_comping_history_at_native_depth(&self, depth: u32) -> bool {
@@ -122,9 +157,10 @@ impl HirariCore {
                 return;
             }
             let depth_before = e.get_undo_count();
-            let native_entry_id = e.undo_top_entry_id(false);
-            e.undo();
-            self.sync_midi_note_metadata_from_engine();
+            let (applied, _) = self.apply_native_history_with_midi_authoring(false);
+            if !applied {
+                return;
+            }
             let _ = self.undo_comping_history_at_native_depth(depth_before);
             if let Ok(history) = self.chord_history.lock() {
                 if let Some(entry) = history
@@ -136,7 +172,14 @@ impl HirariCore {
                     }
                 }
             }
-            let _ = self.restore_midi_history_at(native_entry_id, false);
+        }
+    }
+
+    /// Drops the authoring half of an unfinished MIDI transaction after a
+    /// project/history reset has discarded its native callbacks.
+    pub(crate) fn reset_midi_authoring_transaction(&self) {
+        if let Ok(mut pending) = self.midi_note_transaction_before.lock() {
+            pending.take();
         }
     }
 
@@ -144,6 +187,27 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return;
         };
+        // The native manager rolls back an unfinished transaction when a new
+        // one begins. Restore the matching authoring baseline first, otherwise
+        // the replacement transaction would capture already-mutated metadata.
+        let Ok(pending) = self.midi_note_transaction_before.lock() else {
+            return;
+        };
+        let authoring_transaction_active = pending.is_some();
+        let native_transaction_active = engine.is_undo_transaction_active();
+        drop(pending);
+        if authoring_transaction_active {
+            if native_transaction_active {
+                if !self.abort_undo_transaction() {
+                    return;
+                }
+            } else {
+                // A project/history reset can clear the native transaction
+                // without walking through this authoring layer. Do not let its
+                // stale baseline make later edits look permanently grouped.
+                self.reset_midi_authoring_transaction();
+            }
+        }
         let tracks_midi_metadata = matches!(
             name,
             "Edit MIDI Notes"
@@ -190,6 +254,13 @@ impl HirariCore {
         let Some((_, before, before_rates)) = pending.clone() else {
             return engine.end_undo_transaction();
         };
+        // Clearing native history also clears its active transaction. Do not
+        // manufacture a standalone undo entry after that reset: it would have
+        // no matching authoring sidecar and could not restore the lyric edit.
+        if !engine.is_undo_transaction_active() {
+            pending.take();
+            return false;
+        }
         let Ok(notes) = self.scheduled_midi_notes.lock() else {
             return false;
         };
@@ -201,7 +272,8 @@ impl HirariCore {
         };
         let after = notes.clone();
         let after_rates = rates.clone();
-        if before != after || before_rates != after_rates {
+        let metadata_changed = before != after || before_rates != after_rates;
+        if metadata_changed {
             // A metadata-only transaction has no native callback to make it
             // undoable. Replay the current realtime snapshot before closing
             // the group; this does not add another user-visible undo step.
@@ -213,7 +285,7 @@ impl HirariCore {
                 let _ = self.abort_undo_transaction();
                 return false;
             };
-            if !engine.replace_midi_notes(snapshot, true) {
+            if !engine.replace_midi_notes_force_undo(snapshot) {
                 drop(history);
                 drop(rates);
                 drop(notes);
@@ -222,13 +294,13 @@ impl HirariCore {
                 return false;
             }
         }
-        let native_entry_id_before = engine.undo_top_entry_id(false);
-        let ended = engine.end_undo_transaction();
-        let native_entry_id = engine.undo_top_entry_id(false);
-        let Some((_, _, _)) = pending.take() else {
-            return ended;
-        };
-        if ended && native_entry_id != 0 && native_entry_id != native_entry_id_before {
+        let (ended, native_entry_id) = engine.end_undo_transaction_with_entry_id();
+        pending.take();
+        // Registration and transaction commit return their exact identities.
+        // Never infer ownership from the current stack top: another operation
+        // may have been recorded between the authoring edit and this commit.
+        if metadata_changed && native_entry_id != 0 {
+            let live_native_entry_ids = engine.undo_live_entry_ids();
             push_midi_history_entry(
                 &mut history,
                 native_entry_id,
@@ -236,31 +308,47 @@ impl HirariCore {
                 after,
                 before_rates,
                 after_rates,
+                &live_native_entry_ids,
             );
         }
         ended
     }
 
     pub fn abort_undo_transaction(&self) -> bool {
-        let pending = self
-            .midi_note_transaction_before
-            .lock()
-            .ok()
-            .and_then(|mut pending| pending.take());
-        let aborted = self
-            .engine_opt()
-            .is_some_and(|engine| engine.abort_undo_transaction());
-        if aborted {
-            if let Some((_, before, before_vibrato_rates)) = pending {
-                if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
-                    *notes = before;
-                }
-                if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
-                    *rates = before_vibrato_rates;
-                }
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+            return false;
+        };
+        let Ok(mut notes) = self.scheduled_midi_notes.lock() else {
+            return false;
+        };
+        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
+            return false;
+        };
+        let Ok(mut history) = self.midi_lyric_history.lock() else {
+            return false;
+        };
+        let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+        if !engine.abort_undo_transaction_with_midi_gate(&gate) {
+            // A history/project reset discards the native rollback callbacks.
+            // The edit is no longer undoable, but its stale authoring baseline
+            // must not make subsequent edits look permanently transactional.
+            if !engine.is_undo_transaction_active() {
+                pending.take();
+                let live_native_entry_ids = engine.undo_live_entry_ids();
+                crate::prune_midi_history_entries(&mut history, &live_native_entry_ids);
             }
+            return false;
         }
-        aborted
+        if let Some((_, before, before_vibrato_rates)) = pending.take() {
+            *notes = before;
+            *rates = before_vibrato_rates;
+        }
+        let live_native_entry_ids = engine.undo_live_entry_ids();
+        crate::prune_midi_history_entries(&mut history, &live_native_entry_ids);
+        true
     }
 
     pub fn set_automation_record_mode(&self, mode: u32) -> bool {
@@ -312,9 +400,16 @@ impl HirariCore {
             })
             .to_string();
         }
-        let native_entry_id = engine.undo_top_entry_id(false);
-        engine.undo();
-        self.sync_midi_note_metadata_from_engine();
+        let (applied, authoring_synced) = self.apply_native_history_with_midi_authoring(false);
+        if !applied {
+            return serde_json::json!({
+                "ok": false,
+                "code": "undo_history_empty",
+                "retryable": false,
+                "undo_depth": before,
+            })
+            .to_string();
+        }
         if !self.undo_comping_history_at_native_depth(before) {
             return serde_json::json!({
                 "ok": false,
@@ -331,17 +426,16 @@ impl HirariCore {
                 }
             }
         }
-        let _ = self.restore_midi_history_at(native_entry_id, false);
-        if engine.get_undo_count() < before {
-            return serde_json::json!({"ok": true, "operation": "undo"}).to_string();
+        if !authoring_synced {
+            return serde_json::json!({
+                "ok": false,
+                "code": "midi_authoring_sync_failed",
+                "retryable": false,
+                "undo_depth": engine.get_undo_count(),
+            })
+            .to_string();
         }
-        serde_json::json!({
-            "ok": false,
-            "code": "undo_history_empty",
-            "retryable": false,
-            "undo_depth": before,
-        })
-        .to_string()
+        serde_json::json!({"ok": true, "operation": "undo"}).to_string()
     }
 
     pub fn redo(&self) {
@@ -374,9 +468,10 @@ impl HirariCore {
                 }
                 return;
             }
-            let native_entry_id = e.undo_top_entry_id(true);
-            e.redo();
-            self.sync_midi_note_metadata_from_engine();
+            let (applied, _) = self.apply_native_history_with_midi_authoring(true);
+            if !applied {
+                return;
+            }
             let depth_after = e.get_undo_count();
             let _ = self.redo_comping_history_at_native_depth(depth_after);
             if let Ok(history) = self.chord_history.lock() {
@@ -389,7 +484,6 @@ impl HirariCore {
                     }
                 }
             }
-            let _ = self.restore_midi_history_at(native_entry_id, true);
         }
     }
 
@@ -434,9 +528,16 @@ impl HirariCore {
             })
             .to_string();
         }
-        let native_entry_id = engine.undo_top_entry_id(true);
-        engine.redo();
-        self.sync_midi_note_metadata_from_engine();
+        let (applied, authoring_synced) = self.apply_native_history_with_midi_authoring(true);
+        if !applied {
+            return serde_json::json!({
+                "ok": false,
+                "code": "redo_history_empty",
+                "retryable": false,
+                "redo_depth": before,
+            })
+            .to_string();
+        }
         let depth_after_native = engine.get_undo_count();
         if !self.redo_comping_history_at_native_depth(depth_after_native) {
             return serde_json::json!({
@@ -458,17 +559,16 @@ impl HirariCore {
                 }
             }
         }
-        let _ = self.restore_midi_history_at(native_entry_id, true);
-        if engine.get_redo_count() < before {
-            return serde_json::json!({"ok": true, "operation": "redo"}).to_string();
+        if !authoring_synced {
+            return serde_json::json!({
+                "ok": false,
+                "code": "midi_authoring_sync_failed",
+                "retryable": false,
+                "undo_depth": depth_after_native,
+            })
+            .to_string();
         }
-        serde_json::json!({
-            "ok": false,
-            "code": "redo_history_empty",
-            "retryable": false,
-            "redo_depth": before,
-        })
-        .to_string()
+        serde_json::json!({"ok": true, "operation": "redo"}).to_string()
     }
 
     pub fn undo_depth(&self) -> u32 {

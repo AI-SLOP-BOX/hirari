@@ -63,12 +63,18 @@ fn observe_probe_child(child: u32) -> ProbeChildState {
         };
         if result == 0 {
             let information = unsafe { information.assume_init() };
-            return if information.si_pid == 0 {
+            #[cfg(target_os = "linux")]
+            let (pid, status) = unsafe {
+                // waitid initialized the SIGCHLD payload on success.
+                (information.si_pid(), information.si_status())
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (pid, status) = (information.si_pid, information.si_status);
+            return if pid == 0 {
                 ProbeChildState::Running
             } else {
                 ProbeChildState::Exited {
-                    succeeded: information.si_code == libc::CLD_EXITED
-                        && information.si_status == 0,
+                    succeeded: information.si_code == libc::CLD_EXITED && status == 0,
                 }
             };
         }

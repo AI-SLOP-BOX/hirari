@@ -150,12 +150,29 @@ impl HirariCore {
     }
 
     /// Cheap project dirty token for UI autosave polling. Includes native
-    /// layout and scheduled MIDI-note revisions without serializing the layout.
+    /// layout, scheduled MIDI notes, Macro targets, and native MIDI Learn
+    /// bindings without serializing the layout.
     pub fn project_state_revision(&self) -> u64 {
-        let native = self.engine_opt()
-            .map_or(0, |engine| engine.get_project_state_revision());
+        let (native, macro_targets, midi_learn_bindings) =
+            self.engine_opt().map_or((0, 0, 0), |engine| {
+                let core = engine.get_core();
+                // SAFETY: both stores are owned by this live engine Core.
+                let macro_targets = unsafe {
+                    crate::macro_mapping::hirari_macro_control_revision(
+                        core.macro_control_state() as *const std::ffi::c_void,
+                    )
+                };
+                let midi_learn_bindings = unsafe {
+                    crate::midi_learn::hirari_midi_learn_revision(
+                        core.midi_learn_state() as *const std::ffi::c_void,
+                    )
+                };
+                (engine.get_project_state_revision(), macro_targets, midi_learn_bindings)
+            });
         let revisions = [
             native,
+            macro_targets,
+            midi_learn_bindings,
             self.scheduled_midi_notes.revision(),
             self.comping.revision(),
             self.aux_track_ids.revision(),
@@ -163,7 +180,9 @@ impl HirariCore {
             self.control_room.revision(),
             self.chord_track.revision(),
             self.openutau_vocals.revision(),
+            self.audio_input_assignments.revision(),
             self.track_stacks.revision(),
+            self.step_sequencer_patterns.revision(),
             self.markers.revision(),
             self.macro_mappings.revision(),
             self.midi_learn_mappings.revision(),

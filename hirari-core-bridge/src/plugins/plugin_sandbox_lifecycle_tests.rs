@@ -2,7 +2,13 @@ use super::*;
 
 #[test]
 fn shared_memory_is_mapped_and_marked_close_on_exec() {
-    let host = SandboxHost::new("unused.clap".to_owned(), 44_100.0, 64, 2, "CLAP".to_owned());
+    let host = SandboxHost::new(
+        "unused.clap".to_owned(),
+        44_100.0,
+        64,
+        2,
+        "CLAP".to_owned(),
+    );
     let mut control = lock_control(&host.control);
     assert!(host.create_shared_memory(&mut control));
     assert!(control.shared_fd >= 0);

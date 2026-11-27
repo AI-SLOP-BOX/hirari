@@ -1,3 +1,37 @@
+/// Shared admission rules for persisted documents and live Core mirrors.
+/// Keeping this in one place prevents a runtime setter from accepting a route
+/// that the next save would reject (or silently pruning it during hydration).
+pub(crate) fn validate_audio_input_assignments(
+    assignments: &[crate::project::TrackAudioInputAssignment],
+    track_ids: &HashSet<u32>,
+) -> Result<()> {
+    if assignments.len() > MAX_PROJECT_TRACKS {
+        bail!("project contains too many audio input assignments");
+    }
+    let mut assigned_tracks = HashSet::with_capacity(assignments.len());
+    for assignment in assignments {
+        let channels: HashSet<u16> = assignment.channels.iter().copied().collect();
+        if assignment.track_id == 0
+            || !track_ids.contains(&assignment.track_id)
+            || !assigned_tracks.insert(assignment.track_id)
+            || assignment.device_uid.as_ref().is_some_and(|uid| {
+                uid.is_empty() || uid.len() > 512 || uid.chars().any(char::is_control)
+            })
+            || assignment.device_name.as_ref().is_some_and(|name| {
+                name.trim().is_empty()
+                    || name.len() > 512
+                    || name.chars().any(char::is_control)
+            })
+            || !(1..=32).contains(&assignment.channels.len())
+            || assignment.channels.iter().any(|channel| *channel >= 32)
+            || channels.len() != assignment.channels.len()
+        {
+            bail!("invalid or duplicate audio input assignment");
+        }
+    }
+    Ok(())
+}
+
 impl ProjectDocument {
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != PROJECT_SCHEMA_VERSION {
@@ -90,24 +124,7 @@ impl ProjectDocument {
             .filter(|track| track.track_type.eq_ignore_ascii_case("Bus"))
             .map(|track| track.id)
             .collect();
-        if self.audio_input_assignments.len() > MAX_PROJECT_TRACKS {
-            bail!("project contains too many audio input assignments");
-        }
-        let mut input_assignment_tracks = HashSet::with_capacity(self.audio_input_assignments.len());
-        for assignment in &self.audio_input_assignments {
-            let channels: HashSet<u16> = assignment.channels.iter().copied().collect();
-            if assignment.track_id == 0
-                || !track_ids.contains(&assignment.track_id)
-                || !input_assignment_tracks.insert(assignment.track_id)
-                || assignment.device_uid.as_ref().is_some_and(|uid| uid.is_empty() || uid.len() > 512 || uid.chars().any(char::is_control))
-                || assignment.device_name.as_ref().is_some_and(|name| name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control))
-                || !(1..=32).contains(&assignment.channels.len())
-                || assignment.channels.iter().any(|channel| *channel >= 32)
-                || channels.len() != assignment.channels.len()
-            {
-                bail!("invalid or duplicate audio input assignment");
-            }
-        }
+        validate_audio_input_assignments(&self.audio_input_assignments, &track_ids)?;
         if self.audio_routes.len() > MAX_PROJECT_TRACKS {
             bail!("project contains too many audio routes");
         }
@@ -409,6 +426,7 @@ impl ProjectDocument {
         }
 
         let mut stack_ids = HashSet::with_capacity(self.track_stacks.len());
+        let mut stack_member_track_ids = HashSet::new();
         for stack in &self.track_stacks {
             if stack.id == 0 || !stack_ids.insert(stack.id) || stack.name.trim().is_empty()
                 || stack.name.len() > 256 || !stack.master_gain.is_finite()
@@ -418,10 +436,38 @@ impl ProjectDocument {
             }
             let mut members = HashSet::with_capacity(stack.member_track_ids.len());
             if stack.member_track_ids.iter().any(|track_id| {
-                *track_id == 0 || !track_ids.contains(track_id) || !members.insert(*track_id)
+                *track_id == 0
+                    || !track_ids.contains(track_id)
+                    || !members.insert(*track_id)
             }) {
                 bail!("track stack {} contains invalid or duplicate members", stack.id);
             }
+            // A track may belong to more than one Stack. Only duplicates
+            // within this Stack are invalid; the outer set records the union
+            // of members for baseline validation.
+            stack_member_track_ids.extend(members);
+        }
+        if self.track_stack_base_volumes.len() > MAX_PROJECT_TRACKS {
+            bail!("project contains too many Track Stack base volumes");
+        }
+        let mut base_volume_track_ids = HashSet::with_capacity(self.track_stack_base_volumes.len());
+        for base in &self.track_stack_base_volumes {
+            if base.track_id == 0
+                || !stack_member_track_ids.contains(&base.track_id)
+                || !base_volume_track_ids.insert(base.track_id)
+                || !base.base_volume.is_finite()
+                || !(0.0..=2.0).contains(&base.base_volume)
+            {
+                bail!("invalid Track Stack base volume for track {}", base.track_id);
+            }
+        }
+        // An empty vector is the legacy representation. A partially populated
+        // new-format vector is rejected instead of silently guessing a baseline
+        // that may have been muted or clamped by the stack multiplier.
+        if !self.track_stack_base_volumes.is_empty()
+            && base_volume_track_ids != stack_member_track_ids
+        {
+            bail!("Track Stack base volumes do not cover every member track");
         }
         if self.markers.len() > 65_536 {
             bail!("too many arrangement markers");
@@ -729,6 +775,14 @@ impl ProjectDocument {
             &self.warp_markers,
             &self.render_targets,
         )?;
+        if self.macro_values.len() > crate::macro_mapping::MAX_MACROS
+            || self
+                .macro_values
+                .iter()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        {
+            bail!("project contains invalid Macro control values");
+        }
         if self.hardware_inserts.len() > 256 {
             bail!("project contains too many hardware inserts");
         }

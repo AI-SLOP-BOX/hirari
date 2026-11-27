@@ -12,12 +12,19 @@ impl HirariCore {
         native_track_ids: &std::collections::HashMap<u32, u32>,
         project_parent: &std::path::Path,
         rollback_error: &dyn Fn(anyhow::Error) -> anyhow::Error,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<std::collections::HashMap<u32, u32>> {
         // Region IDs are allocated by the native engine. Since the project was
         // reset immediately above, the first imported region is deterministic;
         // use the native layout after each import to obtain its actual ID.
         let mut used_native_region_ids = std::collections::HashSet::new();
+        let mut native_region_ids = std::collections::HashMap::with_capacity(document.regions.len());
         for (region, region_path) in document.regions.iter().zip(resolved_region_paths.iter()) {
+            if native_region_ids.contains_key(&region.id) {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "project contains duplicate region id {}",
+                    region.id
+                )));
+            }
             let native_track_id = *native_track_ids
                 .get(&region.track_id)
                 .ok_or_else(|| anyhow::anyhow!("region references an unknown track"))
@@ -56,6 +63,7 @@ impl HirariCore {
                 })
                 .map_err(rollback_error)?;
             used_native_region_ids.insert(native_region.id);
+            native_region_ids.insert(region.id, native_region.id);
             let source_rate = if native_region.source_sample_rate == 0 {
                 if region.source_sample_rate == 0 {
                     sample_rate as f64
@@ -323,6 +331,6 @@ impl HirariCore {
                 )));
             }
         }
-        Ok(())
+        Ok(native_region_ids)
     }
 }

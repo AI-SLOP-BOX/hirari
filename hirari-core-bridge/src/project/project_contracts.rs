@@ -570,6 +570,14 @@ pub struct OpenUtauVocalContract {
     pub tuning: OpenUtauTuningContract,
 }
 
+/// Unscaled member-fader value for a Track Stack. Persisting this explicitly
+/// avoids trying to recover it from a muted or clamped post-stack fader.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrackStackBaseVolumeContract {
+    pub track_id: u32,
+    pub base_volume: f32,
+}
+
 /// Persisted Track Stack topology.  The stack is a control-plane grouping;
 /// DSP routing remains owned by the native engine after hydration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

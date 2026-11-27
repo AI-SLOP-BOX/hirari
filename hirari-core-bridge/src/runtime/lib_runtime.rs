@@ -189,6 +189,11 @@ pub struct HirariCore {
     /// not to the native layout JSON. Keep them on the same control-plane
     /// transaction so importing a vocal cannot disappear on the next save.
     openutau_vocals: RevisionedMutex<Vec<OpenUtauVocalContract>>,
+    /// Physical recording-input choices are control-plane project state. The
+    /// native graph has no device-UID/multichannel assignment contract, so the
+    /// typed mirror is authoritative across save, load, and rollback.
+    audio_input_assignments:
+        RevisionedMutex<Vec<crate::project::TrackAudioInputAssignment>>,
     /// Canonical stack topology shared by arrange, mixer, CLI, and project
     /// persistence. Native routing is rebuilt only after this state validates.
     track_stacks: RevisionedMutex<Vec<TrackStackContract>>,
@@ -240,7 +245,7 @@ pub struct HirariCore {
         std::sync::Mutex<crate::native_editor_sessions::SessionRegistry>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MidiLyricHistoryEntry {
     /// Stable native history identity; depth repeats after eviction and redo
     /// invalidation, so it cannot safely identify an authoring sidecar.

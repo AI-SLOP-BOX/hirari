@@ -282,11 +282,41 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("OpenUtau metadata lock poisoned"))?
             .clone();
-        document.track_stacks = self
-            .track_stacks
+        document.audio_input_assignments = self
+            .audio_input_assignments
             .lock()
-            .map_err(|_| anyhow::anyhow!("Track stack metadata lock poisoned"))?
+            .map_err(|_| anyhow::anyhow!("audio input assignment lock poisoned"))?
             .clone();
+        let (track_stacks, track_stack_base_volumes) = {
+            let stacks = self
+                .track_stacks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Track stack metadata lock poisoned"))?;
+            let bases = self
+                .track_stack_base_volumes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Track stack base-volume lock poisoned"))?;
+            let member_ids = stacks
+                .iter()
+                .flat_map(|stack| stack.member_track_ids.iter().copied())
+                .collect::<std::collections::BTreeSet<_>>();
+            let persisted_bases = member_ids
+                .into_iter()
+                .map(|track_id| {
+                    let base_volume = bases
+                        .get(&track_id)
+                        .copied()
+                        .ok_or_else(|| anyhow::anyhow!("Track Stack baseline is missing for track {track_id}"))?;
+                    Ok(crate::project_contracts::TrackStackBaseVolumeContract {
+                        track_id,
+                        base_volume,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            (stacks.clone(), persisted_bases)
+        };
+        document.track_stacks = track_stacks;
+        document.track_stack_base_volumes = track_stack_base_volumes;
         document.markers = self
             .markers
             .lock()
@@ -317,6 +347,13 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Macro mapping lock poisoned"))?
             .clone();
+        document.macro_values = unsafe {
+            crate::macro_mapping::hirari_macro_control_snapshot(
+                engine.get_core().macro_control_state() as *const std::ffi::c_void,
+            )
+        }
+        .ok_or_else(|| anyhow::anyhow!("failed to snapshot native Macro controls"))?
+        .to_vec();
         document.midi_learn_mappings = self
             .midi_learn_mappings
             .lock()

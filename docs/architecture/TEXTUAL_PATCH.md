@@ -130,7 +130,7 @@ validated under the new rules; unknown contract versions reject.
 | `render_targets` | `RenderTargetContract[]` | no, `[]` | |
 | `freeze_artifacts` | `FreezeArtifactContract[]` | no, `[]` | |
 | `sidechain_routes`, `feedback_routes`, `audio_routes` | contracts | no, `[]` | routing |
-| `audio_input_assignments` | `TrackAudioInputAssignment[]` | no, `[]` | device uid untouched by save/load |
+| `audio_input_assignments` | `TrackAudioInputAssignment[]` | yes, Core-owned revisioned mirror | device identity, channel mapping, load-time track-ID remap, and rollback are preserved |
 | `step_sequencer_patterns`, `openutau_vocals`, `comp_takes`, `comp_segments`, `track_stacks`, `markers`, `vca_groups`, `hardware_inserts`, `control_room` | contracts/structs | no, defaults | see source for per-field tables |
 
 ### 6.2 `metadata`

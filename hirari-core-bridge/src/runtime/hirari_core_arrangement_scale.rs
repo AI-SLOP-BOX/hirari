@@ -192,70 +192,42 @@ impl HirariCore {
             return 0;
         }
         let generated = self.generate_arpeggio(pitches, velocities, pattern, octaves, steps);
-        let Some(engine) = self.engine_opt() else {
-            return 0;
-        };
-        let mut notes = self
-            .scheduled_midi_notes
-            .lock()
-            .map(|notes| notes.clone())
-            .unwrap_or_default();
-        for (index, (pitch, velocity)) in generated.iter().enumerate() {
-            let position = start_sample.saturating_add(step_samples.saturating_mul(index as u64));
-            let lyric = notes
-                .iter()
-                .find(|note| {
-                    note.track_id == track_id
-                        && note.pitch == *pitch
-                        && note.start_sample == position
-                })
-                .map(|note| note.lyric.clone())
-                .unwrap_or_default();
-            notes.retain(|note| {
-                !(note.track_id == track_id
-                    && note.pitch == *pitch
-                    && note.start_sample == position)
-            });
-            notes.push(crate::project_contracts::MidiNoteContract {
-                region_id: 0,
-                midi_channel: 0,
-                articulation: 0,
-                track_id,
-                pitch: *pitch,
-                velocity: *velocity,
-                start_sample: position,
-                length_samples: gate_samples,
-                lyric,
-                phoneme: String::new(),
-                pitch_curve_cents: Vec::new(),
-                vibrato_depth_cents: 0,
-                vibrato_rate_millihz: 5_000,
-                portamento_samples: 0,
-                probability: 100,
-                repeat_count: 1,
-            });
-        }
-        let mut packed = Vec::with_capacity(notes.len() * 9);
-        for note in &notes {
-            packed.extend([
-                note.track_id as u64,
-                note.pitch as u64,
-                note.velocity as u64,
-                note.midi_channel as u64,
-                note.start_sample,
-                note.length_samples,
-                u64::from(note.probability),
-                u64::from(note.region_id),
-                u64::from(note.articulation),
-            ]);
-        }
-        if !engine.replace_midi_notes(packed, true) {
+        if generated.is_empty() {
             return 0;
         }
-        if let Ok(mut current) = self.scheduled_midi_notes.lock() {
-            *current = notes;
+        let published = self.mutate_midi_note_contracts(true, |notes| {
+            for (index, (pitch, velocity)) in generated.iter().enumerate() {
+                let position =
+                    start_sample.saturating_add(step_samples.saturating_mul(index as u64));
+                upsert_generated_midi_note(
+                    notes,
+                    crate::project_contracts::MidiNoteContract {
+                        region_id: 0,
+                        midi_channel: 0,
+                        articulation: 0,
+                        track_id,
+                        pitch: *pitch,
+                        velocity: *velocity,
+                        start_sample: position,
+                        length_samples: gate_samples,
+                        lyric: String::new(),
+                        phoneme: String::new(),
+                        pitch_curve_cents: Vec::new(),
+                        vibrato_depth_cents: 0,
+                        vibrato_rate_millihz: 5_000,
+                        portamento_samples: 0,
+                        probability: 100,
+                        repeat_count: 1,
+                    },
+                );
+            }
+            true
+        });
+        if published {
+            generated.len()
+        } else {
+            0
         }
-        generated.len()
     }
 
     /// Places a generated chord voicing into the canonical piano-roll model.
@@ -276,69 +248,37 @@ impl HirariCore {
         if pitches.is_empty() {
             return 0;
         }
-        let Some(engine) = self.engine_opt() else {
-            return 0;
-        };
-        let mut notes = self
-            .scheduled_midi_notes
-            .lock()
-            .map(|notes| notes.clone())
-            .unwrap_or_default();
-        for pitch in &pitches {
-            let lyric = notes
-                .iter()
-                .find(|note| {
-                    note.track_id == track_id
-                        && note.pitch == *pitch
-                        && note.start_sample == start_sample
-                })
-                .map(|note| note.lyric.clone())
-                .unwrap_or_default();
-            notes.retain(|note| {
-                !(note.track_id == track_id
-                    && note.pitch == *pitch
-                    && note.start_sample == start_sample)
-            });
-            notes.push(crate::project_contracts::MidiNoteContract {
-                region_id: 0,
-                midi_channel: 0,
-                articulation: 0,
-                track_id,
-                pitch: *pitch,
-                velocity,
-                start_sample,
-                length_samples,
-                lyric,
-                phoneme: String::new(),
-                pitch_curve_cents: Vec::new(),
-                vibrato_depth_cents: 0,
-                vibrato_rate_millihz: 5_000,
-                portamento_samples: 0,
-                probability: 100,
-                repeat_count: 1,
-            });
+        let published = self.mutate_midi_note_contracts(true, |notes| {
+            for pitch in &pitches {
+                upsert_generated_midi_note(
+                    notes,
+                    crate::project_contracts::MidiNoteContract {
+                        region_id: 0,
+                        midi_channel: 0,
+                        articulation: 0,
+                        track_id,
+                        pitch: *pitch,
+                        velocity,
+                        start_sample,
+                        length_samples,
+                        lyric: String::new(),
+                        phoneme: String::new(),
+                        pitch_curve_cents: Vec::new(),
+                        vibrato_depth_cents: 0,
+                        vibrato_rate_millihz: 5_000,
+                        portamento_samples: 0,
+                        probability: 100,
+                        repeat_count: 1,
+                    },
+                );
+            }
+            true
+        });
+        if published {
+            pitches.len()
+        } else {
+            0
         }
-        let mut packed = Vec::with_capacity(notes.len() * 9);
-        for note in &notes {
-            packed.extend([
-                note.track_id as u64,
-                note.pitch as u64,
-                note.velocity as u64,
-                note.midi_channel as u64,
-                note.start_sample,
-                note.length_samples,
-                u64::from(note.probability),
-                u64::from(note.region_id),
-                u64::from(note.articulation),
-            ]);
-        }
-        if !engine.replace_midi_notes(packed, true) {
-            return 0;
-        }
-        if let Ok(mut current) = self.scheduled_midi_notes.lock() {
-            *current = notes;
-        }
-        pitches.len()
     }
 
     pub fn drum_lane_label(&self, pitch: u8) -> String {

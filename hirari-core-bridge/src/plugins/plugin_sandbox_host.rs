@@ -87,13 +87,21 @@ struct AudioState {
     output_midi_count: u32,
 }
 
-impl AudioState {
-    fn zeroed() -> Self {
-        // All fields are integer/float/bool aggregates for which the all-zero
-        // bit pattern is a valid, fully initialized value.
-        unsafe { std::mem::zeroed() }
-    }
+/// Allocate and zero `T` directly in its final heap location. Passing a large
+/// initialized aggregate to `Box::new` still materializes a stack temporary,
+/// which can overflow the small stacks used by host/test threads.
+///
+/// # Safety
+///
+/// The all-zero bit pattern must be valid for `T`.
+unsafe fn zeroed_box<T>() -> Box<T> {
+    let allocation = Box::<T>::new_uninit();
+    let pointer = Box::into_raw(allocation).cast::<T>();
+    unsafe { pointer.write_bytes(0, 1) };
+    unsafe { Box::from_raw(pointer) }
+}
 
+impl AudioState {
     fn reset_for_new_worker(&mut self) {
         self.sequence = 0;
         self.last_submitted = 0;
@@ -110,7 +118,10 @@ impl AudioState {
 }
 
 struct ParameterQueue {
-    slots: UnsafeCell<[WireParameterChange; MAX_PARAMETER_CHANGES]>,
+    // The Box and array are shared immutably; only an individually published
+    // slot is mutable. Keeping UnsafeCell per slot avoids creating overlapping
+    // references to the Box while producer and consumer access different slots.
+    slots: Box<[UnsafeCell<WireParameterChange>; MAX_PARAMETER_CHANGES]>,
     write: AtomicU64,
     read: AtomicU64,
 }
@@ -158,7 +169,10 @@ pub struct SandboxHost {
     last_process_overrun: AtomicBool,
     sample_rate_bits: AtomicU64,
     configured_channels: AtomicU32,
-    audio: UnsafeCell<AudioState>,
+    // Keep the large fixed-capacity staging buffers off the constructor's
+    // stack. They are allocated once during host creation; the audio callback
+    // only accesses the stable heap allocations.
+    audio: UnsafeCell<Box<AudioState>>,
     parameters: ParameterQueue,
     // Lifecycle recovery state. The processor object in C++ only forwards the
     // facts (late block, missing output); the streak, the latch and the
@@ -251,15 +265,13 @@ impl SandboxHost {
             last_process_overrun: AtomicBool::new(false),
             sample_rate_bits: AtomicU64::new(normalized_rate.to_bits()),
             configured_channels: AtomicU32::new(channels.clamp(1, MAX_CHANNELS as u32)),
-            audio: UnsafeCell::new(AudioState::zeroed()),
+            // SAFETY: AudioState and WireParameterChange contain only
+            // integer/float/bool aggregates whose zero bit patterns are valid.
+            audio: UnsafeCell::new(unsafe { zeroed_box::<AudioState>() }),
             parameters: ParameterQueue {
-                slots: UnsafeCell::new(
-                    [WireParameterChange {
-                        parameter_id: 0,
-                        sample_offset: 0,
-                        value: 0.0,
-                    }; MAX_PARAMETER_CHANGES],
-                ),
+                slots: unsafe {
+                    zeroed_box::<[UnsafeCell<WireParameterChange>; MAX_PARAMETER_CHANGES]>()
+                },
                 write: AtomicU64::new(0),
                 read: AtomicU64::new(0),
             },
@@ -277,15 +289,17 @@ impl SandboxHost {
 
     #[inline]
     fn audio_state(&self) -> &AudioState {
-        // SAFETY: Audio-thread-only state; see the `SandboxHost` comment.
-        unsafe { &*self.audio.get() }
+        // SAFETY: Audio-thread-only state; see the `SandboxHost` comment. The
+        // Box keeps the staging allocation stable for the host's lifetime.
+        unsafe { &**self.audio.get() }
     }
 
     #[inline]
     #[allow(clippy::mut_from_ref)] // audio-thread-only interior state by design
     fn audio_state_mut(&self) -> &mut AudioState {
-        // SAFETY: Audio-thread-only state; see the `SandboxHost` comment.
-        unsafe { &mut *self.audio.get() }
+        // SAFETY: Audio-thread-only state; see the `SandboxHost` comment. The
+        // Box keeps the staging allocation stable for the host's lifetime.
+        unsafe { &mut **self.audio.get() }
     }
 
     #[inline]

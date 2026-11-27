@@ -1,0 +1,298 @@
+// A failed hydration must restore the complete editable session, not merely the
+// native track graph. This regression fails late, after candidate MIDI and
+// history publication, so every Core-owned mirror is exercised as well.
+
+#[derive(Debug, PartialEq)]
+struct ProjectRollbackSnapshot {
+    document: crate::project::ProjectDocument,
+    layout: serde_json::Value,
+    native_midi: Vec<u64>,
+    midi_notes_json: String,
+    midi_rates: std::collections::HashMap<(u32, u32, u8, u64), u16>,
+    pending_midi_transaction: Option<(
+        u32,
+        Vec<crate::project_contracts::MidiNoteContract>,
+        std::collections::HashMap<(u32, u32, u8, u64), u16>,
+    )>,
+    midi_lyric_history: Vec<crate::MidiLyricHistoryEntry>,
+    comping_history_len: usize,
+    comping_redo_history_len: usize,
+    chord_history_len: usize,
+    chord_redo_history_len: usize,
+    track_stack_baselines: std::collections::HashMap<u32, f32>,
+    midi_pickup_acquired: std::collections::HashSet<String>,
+    control_room_json: String,
+    native_active_cue: u32,
+    native_active_cue_bus: u32,
+    sample_rate: u32,
+    block_size: u32,
+    playhead: u64,
+    playing: bool,
+    undo_depth: u32,
+    redo_depth: u32,
+    undo_transaction_active: bool,
+    tonal: (i32, crate::tonal_sync::ScaleTypeRust, u32),
+    macro_values: [f32; crate::macro_mapping::MAX_MACROS],
+    vca_json: String,
+}
+
+fn rollback_snapshot(fixture: &CoreProjectLoadFixture) -> ProjectRollbackSnapshot {
+    let core = &fixture.core;
+    let engine = core.engine_opt().expect("engine must exist");
+    let mut document = fixture.document();
+    // Snapshot construction creates a fresh identity when no project has been
+    // saved yet. Render generations are derived from the current audio device,
+    // not editable project content, so neither belongs in the equality fence.
+    document.project_id = "rollback-project".to_owned();
+    document.render_targets.clear();
+    let tonal = core.tonal.lock().unwrap();
+    let macro_values = unsafe {
+        crate::macro_mapping::hirari_macro_control_snapshot(
+            engine.get_core().macro_control_state() as *const std::ffi::c_void,
+        )
+    }
+    .expect("native Macro snapshot must succeed");
+    ProjectRollbackSnapshot {
+        document,
+        layout: fixture.layout(),
+        native_midi: core.midi_notes_snapshot(),
+        midi_notes_json: core.midi_notes_json(),
+        midi_rates: core.midi_vibrato_rates.lock().unwrap().clone(),
+        pending_midi_transaction: core.midi_note_transaction_before.lock().unwrap().clone(),
+        midi_lyric_history: core.midi_lyric_history.lock().unwrap().clone(),
+        comping_history_len: core.comping_history.lock().unwrap().len(),
+        comping_redo_history_len: core.comping_redo_history.lock().unwrap().len(),
+        chord_history_len: core.chord_history.lock().unwrap().len(),
+        chord_redo_history_len: core.chord_redo_history.lock().unwrap().len(),
+        track_stack_baselines: core.track_stack_base_volumes.lock().unwrap().clone(),
+        midi_pickup_acquired: core.midi_pickup_acquired.lock().unwrap().clone(),
+        control_room_json: core.control_room_json(),
+        native_active_cue: unsafe {
+            crate::control_room_runtime::hirari_control_room_active_cue_id(
+                core.control_room_state as *const std::ffi::c_void,
+            )
+        },
+        native_active_cue_bus: unsafe {
+            crate::control_room_runtime::hirari_control_room_active_cue_bus(
+                core.control_room_state as *const std::ffi::c_void,
+            )
+        },
+        sample_rate: core.get_sample_rate().round() as u32,
+        block_size: crate::engine_config::block_frames(engine),
+        playhead: core.get_playhead(),
+        playing: core.is_playing(),
+        undo_depth: core.undo_depth(),
+        redo_depth: core.redo_depth(),
+        undo_transaction_active: unsafe {
+            crate::undo_transaction::hirari_undo_manager_transaction_active(
+                core.undo_state as *const std::ffi::c_void,
+            )
+        },
+        tonal: (tonal.root_note, tonal.scale_type, tonal.version),
+        macro_values,
+        vca_json: core.get_vca_snapshot_json(),
+    }
+}
+
+#[test]
+fn late_project_load_failure_restores_the_complete_editable_session() {
+    let fixture = CoreProjectLoadFixture::new("complete-rollback");
+    let core = &fixture.core;
+    assert!(core.apply_audio_config(48_000, 128));
+    let audio = core.add_audio_track();
+    let midi = core.add_midi_track();
+    let aux = core.add_aux_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+    assert_ne!(aux, 0);
+    assert!(core.set_track_name(audio, "Rollback Audio"));
+    assert!(core.set_track_name(midi, "Rollback MIDI"));
+    assert!(core.set_track_name(aux, "Rollback Aux"));
+    assert!(core.set_track_audio_input_assignment(
+        audio,
+        Some("rollback-interface-uid"),
+        Some("Rollback Interface"),
+        &[0, 2],
+    ));
+    assert!(core.add_plugin(audio, 1));
+
+    let wav = fixture.directory.join("rollback-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(core.add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region = fixture.region_id(audio);
+    assert!(core.set_volume(audio, 0.8));
+    assert!(core.upsert_track_stack(730, "Rollback Stack", &[audio], 0.5, false));
+    assert!(core.register_comp_take_with_regions(
+        731,
+        "Rollback Take",
+        0,
+        4_800,
+        vec![crate::comping::TakeRegion {
+            track_id: audio,
+            region_id: region,
+        }],
+    ));
+    assert!(core.set_comp_segments(&[(731, 0, 4_800, 0)]));
+    assert!(core.add_vca_group(732, 0.75));
+    assert!(core.assign_track_to_vca(midi, 732));
+
+    let mut note = midi_contract(midi, 60, 0, "base lyric");
+    note.vibrato_rate_millihz = 6_500;
+    assert!(core.replace_midi_note_contracts(vec![note], false));
+    assert!(core.set_midi_note_vibrato_rate_without_undo(
+        midi, 60, 0, 6_500
+    ));
+    assert!(core.set_midi_note_lyric(midi, 60, 100, 0, 480, "committed lyric"));
+    assert!(core.set_step_sequencer_patterns_json(
+        &serde_json::to_string(&vec![crate::project::StepSequencerPatternContract {
+            track_id: midi,
+            region_id: 0,
+            lane_pitches: [36, 38, 42, 46, 40, 45],
+            resolution: 32,
+            feel: 1,
+        }])
+        .unwrap()
+    ));
+
+    let plugin_target = format!("track:{audio}:slot:0");
+    core.add_macro_mapping(crate::project_contracts::MacroMappingContract {
+        mapping_id: "rollback-macro".into(),
+        macro_index: 9,
+        target_instance_id: plugin_target,
+        target_parameter_id: "0".into(),
+        min: 0.2,
+        max: 0.8,
+        curve: 0.0,
+        invert: false,
+    })
+    .unwrap();
+    core.set_macro_value(9, 0.625);
+    core.set_macro_value(127, 0.375);
+    core.add_midi_learn_mapping(crate::project_contracts::MidiLearnMappingContract {
+        mapping_id: "rollback-core-pickup".into(),
+        device_id: "rollback-controller".into(),
+        channel: 0,
+        controller: 30,
+        target_instance_id: "macro:11".into(),
+        target_parameter_id: "value".into(),
+        min: 0.0,
+        max: 1.0,
+        curve: 0.0,
+        pickup: true,
+        macro_group: None,
+    })
+    .unwrap();
+
+    // Acquire both pickup layers, then move away from the pickup point. A
+    // restored latch must accept the next distant value immediately.
+    core.set_macro_value(11, 0.25);
+    core.handle_midi_cc_from_device("rollback-controller", 0, 30, 32);
+    assert!(
+        core.midi_pickup_acquired
+            .lock()
+            .unwrap()
+            .contains("rollback-core-pickup")
+    );
+    core.set_macro_value(11, 0.6);
+    let engine = core.engine_opt().unwrap();
+    assert!(engine.bind_midi_cc_to_macro(0, 31, 10, 0.0, 1.0, 0.0, true));
+    core.set_macro_value(10, 0.5);
+    engine.handle_midi_cc(0, 31, 64);
+    assert!((fixture.macro_value(10) - 64.0 / 127.0).abs() < 0.0001);
+    core.set_macro_value(10, 0.78);
+
+    assert!(core.add_control_room_speaker("Rollback Monitor", 0.85));
+    assert!(core.select_control_room_speaker(1));
+    assert!(core.upsert_control_room_cue(733, 0.8, true));
+    assert!(core.set_control_room_cue_bus_track(733, Some(aux)));
+    assert!(core.set_control_room_cue_click_enabled(733, true));
+    assert!(core.select_control_room_cue(Some(733)));
+    assert!(core.set_control_room_dim_db(-9.0));
+    core.set_control_room_dim(true);
+    core.set_control_room_talkback(true, 0.4);
+    {
+        let mut control_room = core.control_room.lock().unwrap();
+        control_room.monitor_outputs[0] = "Rollback Studio Main".into();
+        control_room.cue_gain_db = -6.0;
+        control_room.reference_track = Some(wav.to_string_lossy().into_owned());
+        control_room.reference_enabled = true;
+    }
+    assert!(core.upsert_marker(734, "Rollback Marker", 2.0, "#123456"));
+    assert!(core.set_tonal_scale(7, 4));
+    assert!(engine.set_project_scale(7, 4));
+    assert!(core.add_chord_event(480, 60, vec![0, 4, 7], "Cmaj7"));
+    assert!(core.add_chord_event(960, 62, vec![0, 3, 7], "Dm7"));
+    assert!(core.set_tempo(121.0));
+    assert!(core.set_tempo(122.0));
+    assert!(core.set_time_signature_event(2.0, 7, 8));
+    let cycle: serde_json::Value =
+        serde_json::from_str(&core.set_cycle_range_diagnostic_json(4_800, 9_600, true)).unwrap();
+    assert_eq!(cycle["ok"], true);
+    core.set_metronome_enabled(true);
+    assert!(core.set_master_gain(0.73));
+    // Create the redo branch last: any later committed edit would invalidate it.
+    assert!(core.set_tempo(123.0));
+    assert!(core.set_tempo(124.0));
+    core.undo();
+    assert!(core.undo_depth() > 0);
+    assert!(core.redo_depth() > 0);
+    assert!(!core.comping_history.lock().unwrap().is_empty());
+    assert!(!core.chord_history.lock().unwrap().is_empty());
+
+    core.begin_undo_transaction("Edit MIDI Notes");
+    assert!(core.set_midi_note_lyric(midi, 60, 100, 0, 480, "unfinished lyric"));
+    assert!(core.midi_note_transaction_before.lock().unwrap().is_some());
+    assert!(!core.midi_lyric_history.lock().unwrap().is_empty());
+    core.set_playhead(1_234);
+
+    let mut candidate = fixture.document();
+    candidate.sample_rate = 44_100.0;
+    candidate.metadata.bpm = 99.0;
+    candidate.master_gain = 0.25;
+    candidate.cycle_enabled = false;
+    candidate.metronome_enabled = false;
+    let candidate_note = candidate.midi_notes.iter_mut().find(|note| note.track_id == midi).unwrap();
+    candidate_note.pitch = 64;
+    candidate_note.lyric = "candidate project".into();
+    candidate_note.vibrato_rate_millihz = 8_000;
+    candidate.macro_values[9] = 0.1;
+    candidate.macro_values[10] = 0.2;
+    candidate.macro_values[11] = 0.3;
+    candidate.macro_values[127] = 0.9;
+    let candidate_input = candidate
+        .audio_input_assignments
+        .iter_mut()
+        .find(|assignment| assignment.track_id == audio)
+        .expect("old audio input assignment must be persisted");
+    candidate_input.track_id = midi;
+    candidate_input.device_name = Some("Candidate Interface".into());
+    candidate_input.channels = vec![5];
+    candidate
+        .control_room
+        .as_mut()
+        .expect("old Control Room must be persisted")
+        .cues[0]
+        .bus_track_id = Some(999_999);
+    candidate
+        .save_atomic(&fixture.path)
+        .expect("unknown Cue bus must pass document validation");
+    let before = rollback_snapshot(&fixture);
+
+    let error = core
+        .load_project_v2(&fixture.path)
+        .expect_err("unknown Cue bus must fail after candidate MIDI publication");
+    assert!(
+        error.to_string().contains("Control Room Cue bus"),
+        "unexpected load error: {error:#}"
+    );
+    let after = rollback_snapshot(&fixture);
+    assert_eq!(after, before, "late load failure must restore every session layer");
+
+    // Verify the native and Core pickup latches behaviorally; their snapshot
+    // types intentionally do not expose private mapping internals for equality.
+    core.engine_opt().unwrap().handle_midi_cc(0, 31, 0);
+    assert!((fixture.macro_value(10) - 0.0).abs() < 0.0001);
+    core.handle_midi_cc_from_device("rollback-controller", 0, 30, 0);
+    assert!((fixture.macro_value(11) - 0.0).abs() < 0.0001);
+    assert!(core.end_undo_transaction());
+}

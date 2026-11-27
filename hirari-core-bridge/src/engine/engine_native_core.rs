@@ -143,6 +143,29 @@ impl HirariUnifiedEngine {
     /// Starts a fresh project: resets every project-scoped store and
     /// bootstraps one audio track so the canvas is immediately usable.
     pub fn new_project(&self) {
+        let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+        self.new_project_with_midi_reset_under_gate(&gate, || {
+            unsafe {
+                crate::midi_note_edit::hirari_midi_notes_reset_project_state_locked(
+                    self.handle(H_MIDI_SNAPSHOT_STORE),
+                    ptr::null(),
+                    0,
+                    self.handle(H_UNDO),
+                    &gate,
+                )
+            }
+        });
+    }
+
+    /// Project reset with the MIDI edit gate already held. Authoring locks must
+    /// be acquired before this gate; keeping both for the whole native reset
+    /// closes the window where realtime notes and their metadata could describe
+    /// different projects.
+    pub(crate) fn new_project_with_midi_reset_under_gate(
+        &self,
+        _gate: &crate::midi_note_edit::MidiEditGateGuard,
+        reset_midi: impl FnOnce() -> bool,
+    ) {
         self.set_playing(false);
         let block = self.block();
         unsafe {
@@ -158,7 +181,17 @@ impl HirariUnifiedEngine {
             crate::engine_block_host::hirari_engine_block_set_playhead(block, 0);
             crate::midi_orchestration::hirari_mpe_state_reset(self.handle(H_MPE_STATE).cast());
             crate::mpe_manager::hirari_mpe_manager_reset(self.handle(H_MPE_MANAGER));
-            crate::undo_transaction::hirari_undo_manager_clear(self.handle(H_UNDO));
+            // History and scheduled notes are both project-scoped. The callback
+            // owns the edit gate so Core can replace its authoring mirrors in
+            // the same uninterrupted critical section.
+            if !reset_midi() {
+                log_post(1, 0x2102, "MIDI_PROJECT_RESET_FAILED");
+            }
+            // Macro targets and lock-free MIDI-learn mappings are project
+            // state too. Leaving either store alive lets controller traffic
+            // from the previous document mutate the newly opened project.
+            crate::macro_mapping::hirari_macro_control_reset(self.handle(H_MACRO_CONTROL));
+            crate::midi_learn::hirari_midi_learn_reset(self.handle(H_MIDI_LEARN));
             crate::native_pdc::hirari_native_pdc_reset_for_project(self.handle(H_PDC));
             crate::sidechain_manager::hirari_sidechain_engine_reset(
                 self.handle(H_SIDECHAIN_ENGINE),
@@ -498,6 +531,10 @@ impl HirariUnifiedEngine {
 
     pub fn midi_learn_state(&self) -> usize {
         self.handle(H_MIDI_LEARN) as usize
+    }
+
+    pub fn macro_control_state(&self) -> usize {
+        self.handle(H_MACRO_CONTROL) as usize
     }
 
     pub fn preview_synth_state(&self) -> usize {

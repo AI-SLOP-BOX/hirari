@@ -80,9 +80,10 @@ impl SandboxHost {
         }
         let slot = (write % MAX_PARAMETER_CHANGES as u64) as usize;
         // SAFETY: The engine has a single producer for this queue; the index
-        // was published after the previous slot write.
+        // was published after the previous slot write. Only this slot is
+        // mutable, so the consumer may hold a shared reference to another slot.
         unsafe {
-            (*self.parameters.slots.get())[slot] = WireParameterChange {
+            *self.parameters.slots[slot].get() = WireParameterChange {
                 parameter_id,
                 sample_offset,
                 value,
@@ -234,8 +235,9 @@ impl SandboxHost {
             for index in 0..count as usize {
                 let slot = ((read + index as u64) % MAX_PARAMETER_CHANGES as u64) as usize;
                 // SAFETY: Single-consumer queue; the producer publishes the
-                // write index with Release after filling each slot.
-                let change = unsafe { (*self.parameters.slots.get())[slot] };
+                // write index with Release after filling each slot. Reading
+                // through this slot's UnsafeCell does not alias the Box itself.
+                let change = unsafe { std::ptr::read(self.parameters.slots[slot].get()) };
                 shared.parameter_change[index] = change;
             }
             self.parameters

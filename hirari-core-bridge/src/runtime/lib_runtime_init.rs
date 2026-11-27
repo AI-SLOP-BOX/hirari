@@ -79,6 +79,7 @@ impl HirariCore {
             project_transaction: std::sync::Mutex::new(()),
             step_sequencer_patterns: RevisionedMutex::new(Vec::new()),
             openutau_vocals: RevisionedMutex::new(Vec::new()),
+            audio_input_assignments: RevisionedMutex::new(Vec::new()),
             track_stacks: RevisionedMutex::new(Vec::new()),
             track_stack_base_volumes: std::sync::Mutex::new(HashMap::new()),
             markers: RevisionedMutex::new(vec![

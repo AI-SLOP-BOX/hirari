@@ -1,0 +1,699 @@
+// Core-level project hydration regressions. Native AudioEngine tests cover the
+// legacy container path; these exercise the typed document and the Rust-owned
+// mirrors that the native snapshot cannot carry.
+
+static CORE_PROJECT_LOAD_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+struct CoreProjectLoadFixture {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    core: crate::HirariCore,
+    directory: std::path::PathBuf,
+    path: String,
+}
+
+impl CoreProjectLoadFixture {
+    fn new(label: &str) -> Self {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline Core must initialize");
+        let unique = CORE_PROJECT_LOAD_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "hirari-core-project-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory
+            .join("candidate.hirari")
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            _guard,
+            core,
+            directory,
+            path,
+        }
+    }
+
+    fn document(&self) -> crate::project::ProjectDocument {
+        self.core
+            .project_document_snapshot_v2("candidate", self.core.get_tempo())
+            .expect("project document snapshot must succeed")
+    }
+
+    fn layout(&self) -> serde_json::Value {
+        serde_json::from_str(&self.core.get_project_layout_json())
+            .expect("native layout must be valid JSON")
+    }
+
+    fn track_id(&self, name: &str) -> u32 {
+        self.layout()
+            .as_array()
+            .expect("native layout must be an array")
+            .iter()
+            .find(|track| track["name"].as_str() == Some(name))
+            .and_then(|track| track["id"].as_u64())
+            .map(|id| id as u32)
+            .unwrap_or_else(|| panic!("native track {name:?} must exist"))
+    }
+
+    fn region_id(&self, track_id: u32) -> u32 {
+        self.layout()
+            .as_array()
+            .expect("native layout must be an array")
+            .iter()
+            .find(|track| track["id"].as_u64() == Some(u64::from(track_id)))
+            .and_then(|track| track["regions"].as_array())
+            .and_then(|regions| regions.first())
+            .and_then(|region| region["id"].as_u64())
+            .map(|id| id as u32)
+            .unwrap_or_else(|| panic!("native region on track {track_id} must exist"))
+    }
+
+    fn macro_value(&self, index: u32) -> f32 {
+        let engine = self.core.engine_opt().expect("engine must exist");
+        unsafe {
+            crate::macro_mapping::hirari_macro_control_get_value(
+                engine.get_core().macro_control_state() as *const std::ffi::c_void,
+                index,
+            )
+        }
+    }
+
+    fn native_midi_learn_is_empty(&self) -> bool {
+        let engine = self.core.engine_opt().expect("engine must exist");
+        unsafe {
+            crate::midi_learn::hirari_midi_learn_snapshot(
+                engine.get_core().midi_learn_state() as *const std::ffi::c_void,
+            )
+        }
+        .expect("native MIDI Learn snapshot must succeed")
+        .is_empty()
+    }
+}
+
+impl Drop for CoreProjectLoadFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[test]
+fn hardware_inserts_fail_closed_before_project_mutation() {
+    let fixture = CoreProjectLoadFixture::new("hardware-insert");
+    let track = fixture.core.add_track(0);
+    assert_ne!(track, 0);
+    assert!(fixture.core.set_track_name(track, "keep-me"));
+    let output_bus = fixture.core.add_track(2);
+    assert_ne!(output_bus, 0);
+    assert!(fixture.core.set_track_name(output_bus, "hardware-return"));
+    let before = fixture.layout();
+    let revision = fixture.core.project_state_revision();
+
+    let mut candidate = fixture.document();
+    candidate
+        .hardware_inserts
+        .push(crate::hardware_insert::HardwareInsert::new(track, output_bus));
+    candidate.save_atomic(&fixture.path).unwrap();
+
+    let error = fixture.core.load_project_v2(&fixture.path).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("project hardware inserts require an active hardware routing session"),
+        "unexpected load error: {error:#}"
+    );
+    assert_eq!(fixture.layout(), before, "rejected load must not mutate the graph");
+    assert_eq!(
+        fixture.core.project_state_revision(),
+        revision,
+        "rejected load must not advance Core project state"
+    );
+}
+
+fn remap_test_track_id(
+    id: u32,
+    track_ids: &std::collections::HashMap<u32, u32>,
+) -> u32 {
+    if id == 0 {
+        0
+    } else {
+        *track_ids
+            .get(&id)
+            .unwrap_or_else(|| panic!("fixture track {id} must have a persisted replacement"))
+    }
+}
+
+fn remap_test_region_id(
+    id: u32,
+    region_ids: &std::collections::HashMap<u32, u32>,
+) -> u32 {
+    if id == 0 {
+        0
+    } else {
+        *region_ids
+            .get(&id)
+            .unwrap_or_else(|| panic!("fixture region {id} must have a persisted replacement"))
+    }
+}
+
+fn remap_test_plugin_target(
+    target: &str,
+    track_ids: &std::collections::HashMap<u32, u32>,
+) -> String {
+    if target.starts_with("macro:") {
+        return target.to_owned();
+    }
+    let mut parts = target.split(':');
+    assert_eq!(parts.next(), Some("track"));
+    let track_id = parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .expect("fixture plugin target track must parse");
+    assert_eq!(parts.next(), Some("slot"));
+    let slot = parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .expect("fixture plugin target slot must parse");
+    assert_eq!(parts.next(), None);
+    format!(
+        "track:{}:slot:{slot}",
+        remap_test_track_id(track_id, track_ids)
+    )
+}
+
+fn remap_test_document_ids(
+    document: &mut crate::project::ProjectDocument,
+    track_ids: &std::collections::HashMap<u32, u32>,
+    region_ids: &std::collections::HashMap<u32, u32>,
+) {
+    for track in &mut document.tracks {
+        track.id = remap_test_track_id(track.id, track_ids);
+    }
+    for region in &mut document.regions {
+        region.id = remap_test_region_id(region.id, region_ids);
+        region.track_id = remap_test_track_id(region.track_id, track_ids);
+    }
+    for plugin in &mut document.plugin_instances {
+        plugin.track_id = remap_test_track_id(plugin.track_id, track_ids);
+        plugin.instance_id = remap_test_plugin_target(&plugin.instance_id, track_ids);
+    }
+    for note in &mut document.midi_notes {
+        note.track_id = remap_test_track_id(note.track_id, track_ids);
+        note.region_id = remap_test_region_id(note.region_id, region_ids);
+    }
+    for pattern in &mut document.step_sequencer_patterns {
+        pattern.track_id = remap_test_track_id(pattern.track_id, track_ids);
+        pattern.region_id = remap_test_region_id(pattern.region_id, region_ids);
+    }
+    for take in &mut document.comp_takes {
+        for region in &mut take.regions {
+            region.track_id = remap_test_track_id(region.track_id, track_ids);
+            region.region_id = remap_test_region_id(region.region_id, region_ids);
+        }
+    }
+    for stack in &mut document.track_stacks {
+        for member in &mut stack.member_track_ids {
+            *member = remap_test_track_id(*member, track_ids);
+        }
+    }
+    for base in &mut document.track_stack_base_volumes {
+        base.track_id = remap_test_track_id(base.track_id, track_ids);
+    }
+    for id in &mut document.aux_track_ids {
+        *id = remap_test_track_id(*id, track_ids);
+    }
+    for group in &mut document.vca_groups {
+        for track_id in &mut group.track_ids {
+            *track_id = remap_test_track_id(*track_id, track_ids);
+        }
+    }
+    for mapping in &mut document.macro_mappings {
+        mapping.target_instance_id =
+            remap_test_plugin_target(&mapping.target_instance_id, track_ids);
+    }
+    for mapping in &mut document.midi_learn_mappings {
+        mapping.target_instance_id =
+            remap_test_plugin_target(&mapping.target_instance_id, track_ids);
+    }
+    if let Some(control_room) = document.control_room.as_mut() {
+        for cue in &mut control_room.cues {
+            cue.bus_track_id = cue
+                .bus_track_id
+                .map(|id| remap_test_track_id(id, track_ids));
+        }
+    }
+    for route in &mut document.sidechain_routes {
+        route.source_id = remap_test_track_id(route.source_id, track_ids);
+        route.destination_id = remap_test_track_id(route.destination_id, track_ids);
+    }
+    for route in &mut document.feedback_routes {
+        route.source_id = remap_test_track_id(route.source_id, track_ids);
+        route.destination_id = remap_test_track_id(route.destination_id, track_ids);
+    }
+    for route in &mut document.audio_routes {
+        route.source_id = remap_test_track_id(route.source_id, track_ids);
+        route.destination_id = remap_test_track_id(route.destination_id, track_ids);
+    }
+    for artifact in &mut document.freeze_artifacts {
+        artifact.track_id = remap_test_track_id(artifact.track_id, track_ids);
+    }
+    for assignment in &mut document.audio_input_assignments {
+        assignment.track_id = remap_test_track_id(assignment.track_id, track_ids);
+    }
+    for marker in &mut document.warp_markers {
+        marker.region_id = remap_test_region_id(marker.region_id, region_ids);
+    }
+    for target in &mut document.render_targets {
+        target.source_id = remap_test_track_id(target.source_id, track_ids);
+        if let Some(id) = target.target_id.strip_prefix("track:") {
+            let track_id = id.parse::<u32>().expect("render target track must parse");
+            target.target_id = format!(
+                "track:{}",
+                remap_test_track_id(track_id, track_ids)
+            );
+        }
+    }
+    document.metadata.tracks_count = document.tracks.len() as u32;
+}
+
+#[test]
+fn successful_load_remaps_project_ids_and_restores_macro_midi_learn_state() {
+    let fixture = CoreProjectLoadFixture::new("successful-remap");
+    let audio = fixture.core.add_audio_track();
+    let midi = fixture.core.add_midi_track();
+    let aux = fixture.core.add_aux_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+    assert_ne!(aux, 0);
+    assert!(fixture.core.set_track_name(audio, "Remap Audio"));
+    assert!(fixture.core.set_track_name(midi, "Remap MIDI"));
+    assert!(fixture.core.set_track_name(aux, "Remap Aux"));
+    assert!(fixture.core.set_track_audio_input_assignment(
+        audio,
+        Some("studio-interface-uid"),
+        Some("Studio Interface"),
+        &[1, 3],
+    ));
+    assert!(fixture.core.add_plugin(audio, 1));
+
+    let wav = fixture.directory.join("remap-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture.core.add_region(
+        audio,
+        wav.to_string_lossy().as_ref(),
+        0.0
+    ));
+    let region = fixture.region_id(audio);
+    assert_ne!(region, 0);
+    assert!(fixture.core.set_volume(audio, 0.8));
+    assert!(fixture.core.upsert_track_stack(710, "Remap Stack", &[audio], 0.5, false));
+    assert!(fixture.core.register_comp_take_with_regions(
+        711,
+        "Remap Take",
+        0,
+        4_800,
+        vec![crate::comping::TakeRegion {
+            track_id: audio,
+            region_id: region,
+        }],
+    ));
+    assert!(fixture.core.set_comp_segments(&[(711, 0, 4_800, 0)]));
+
+    let mut note = midi_contract(midi, 60, 0, "remapped note");
+    note.vibrato_rate_millihz = 6_500;
+    assert!(fixture.core.replace_midi_note_contracts(vec![note], false));
+    assert!(fixture.core.set_midi_note_vibrato_rate_without_undo(
+        midi, 60, 0, 6_500
+    ));
+    let patterns = vec![crate::project::StepSequencerPatternContract {
+        track_id: midi,
+        region_id: 0,
+        lane_pitches: [36, 38, 42, 46, 40, 45],
+        resolution: 32,
+        feel: 1,
+    }];
+    assert!(fixture.core.set_step_sequencer_patterns_json(
+        &serde_json::to_string(&patterns).expect("patterns must serialize")
+    ));
+    assert!(fixture.core.add_vca_group(712, 0.75));
+    assert!(fixture.core.assign_track_to_vca(midi, 712));
+
+    let plugin_target = format!("track:{audio}:slot:0");
+    fixture
+        .core
+        .add_macro_mapping(crate::project_contracts::MacroMappingContract {
+            mapping_id: "remap-macro".into(),
+            macro_index: 9,
+            target_instance_id: plugin_target.clone(),
+            target_parameter_id: "0".into(),
+            min: 0.2,
+            max: 0.8,
+            curve: 0.0,
+            invert: false,
+        })
+        .expect("Macro mapping must be accepted");
+    fixture.core.set_macro_value(9, 0.625);
+    fixture.core.set_macro_value(127, 0.375);
+    assert!((fixture.core.get_plugin_parameter(audio, 0, 0) - 0.575).abs() < 0.0001);
+
+    for (mapping_id, controller, target, parameter) in [
+        ("remap-cc-macro", 21, "macro:9", "value"),
+        ("remap-cc-plugin", 22, plugin_target.as_str(), "1"),
+    ] {
+        fixture
+            .core
+            .add_midi_learn_mapping(crate::project_contracts::MidiLearnMappingContract {
+                mapping_id: mapping_id.into(),
+                device_id: "remap-controller".into(),
+                channel: 0,
+                controller,
+                target_instance_id: target.into(),
+                target_parameter_id: parameter.into(),
+                min: 0.0,
+                max: 1.0,
+                curve: 0.0,
+                pickup: false,
+                macro_group: None,
+            })
+            .expect("MIDI Learn mapping must be accepted");
+    }
+
+    assert!(fixture.core.add_control_room_speaker("Nearfield", 0.85));
+    assert!(fixture.core.select_control_room_speaker(1));
+    assert!(fixture.core.upsert_control_room_cue(713, 0.8, true));
+    assert!(fixture.core.set_control_room_cue_bus_track(713, Some(aux)));
+    assert!(fixture.core.set_control_room_cue_click_enabled(713, true));
+    assert!(fixture.core.select_control_room_cue(Some(713)));
+    {
+        let mut control_room = fixture.core.control_room.lock().unwrap();
+        control_room.monitor_outputs[0] = "Studio Main".into();
+        control_room.cue_gain_db = -6.0;
+        control_room.reference_track = Some(wav.to_string_lossy().into_owned());
+        control_room.reference_enabled = true;
+    }
+    assert!(fixture.core.upsert_marker(
+        714,
+        "Remap Marker",
+        2.0,
+        "#123456"
+    ));
+    assert!(fixture.core.add_chord_event(480, 60, vec![0, 4, 7], "Cmaj7"));
+    assert!(fixture.core.add_chord_event(960, 62, vec![0, 3, 7], "Dm7"));
+    assert!(fixture.core.set_tempo(121.0));
+    assert!(fixture.core.set_tempo(122.0));
+    fixture.core.undo();
+    assert!(fixture.core.undo_depth() > 0);
+    assert!(fixture.core.redo_depth() > 0);
+    assert!(!fixture.core.comping_history.lock().unwrap().is_empty());
+    assert!(!fixture.core.chord_history.lock().unwrap().is_empty());
+
+    let mut candidate = fixture.document();
+    let track_ids = std::collections::HashMap::from([
+        (audio, 1_001),
+        (midi, 2_002),
+        (aux, 3_003),
+    ]);
+    let region_ids = std::collections::HashMap::from([(region, 4_004)]);
+    remap_test_document_ids(&mut candidate, &track_ids, &region_ids);
+    candidate.save_atomic(&fixture.path).unwrap();
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("remapped project must hydrate");
+    let native_audio = fixture.track_id("Remap Audio");
+    let native_midi = fixture.track_id("Remap MIDI");
+    let native_aux = fixture.track_id("Remap Aux");
+    let native_region = fixture.region_id(native_audio);
+    assert_ne!(native_audio, 1_001);
+    assert_ne!(native_midi, 2_002);
+    assert_ne!(native_aux, 3_003);
+    assert_ne!(native_region, 4_004);
+
+    let engine = fixture.core.engine_opt().unwrap();
+    assert!((engine.get_track_volume(native_audio) - 0.4).abs() < 0.0001);
+    assert!((fixture.core.track_stack_base_volumes.lock().unwrap()[&native_audio] - 0.8).abs()
+        < 0.0001);
+    let stacks: Vec<crate::project_contracts::TrackStackContract> =
+        serde_json::from_str(&fixture.core.track_stacks_json()).unwrap();
+    assert_eq!(stacks[0].member_track_ids, vec![native_audio]);
+    let aux_ids: Vec<u32> = serde_json::from_str(&fixture.core.aux_track_ids_json()).unwrap();
+    assert_eq!(aux_ids, vec![native_aux]);
+    let vcas: Vec<crate::project_contracts::VcaGroupContract> =
+        serde_json::from_str(&fixture.core.get_vca_snapshot_json()).unwrap();
+    assert_eq!(vcas[0].track_ids, vec![native_midi]);
+
+    let comping: crate::comping::CompingOrchestrator =
+        serde_json::from_str(&fixture.core.comping_snapshot_json()).unwrap();
+    assert_eq!(comping.takes[0].regions[0].track_id, native_audio);
+    assert_eq!(comping.takes[0].regions[0].region_id, native_region);
+    assert_eq!(fixture.core.resolve_comp_at(100), (711, 0));
+
+    let loaded = fixture.document();
+    assert_eq!(loaded.midi_notes.len(), 1);
+    assert_eq!(loaded.midi_notes[0].track_id, native_midi);
+    assert_eq!(loaded.midi_notes[0].region_id, 0);
+    assert_eq!(loaded.midi_notes[0].vibrato_rate_millihz, 6_500);
+    let loaded_patterns: Vec<crate::project::StepSequencerPatternContract> =
+        serde_json::from_str(&fixture.core.step_sequencer_patterns_json()).unwrap();
+    assert_eq!(loaded_patterns[0].track_id, native_midi);
+    assert_eq!(loaded_patterns[0].region_id, 0);
+    assert_eq!(
+        loaded.audio_input_assignments,
+        vec![crate::project::TrackAudioInputAssignment {
+            track_id: native_audio,
+            device_uid: Some("studio-interface-uid".into()),
+            device_name: Some("Studio Interface".into()),
+            channels: vec![1, 3],
+        }]
+    );
+    let native_plugin_target = format!("track:{native_audio}:slot:0");
+    assert_eq!(loaded.macro_mappings[0].target_instance_id, native_plugin_target);
+    assert_eq!(
+        loaded.midi_learn_mappings[1].target_instance_id,
+        native_plugin_target
+    );
+    assert_eq!(loaded.midi_learn_mappings[0].target_instance_id, "macro:9");
+    assert!((fixture.macro_value(9) - 0.625).abs() < 0.0001);
+    assert!((fixture.macro_value(127) - 0.375).abs() < 0.0001);
+    assert!((fixture.core.get_plugin_parameter(native_audio, 0, 0) - 0.575).abs() < 0.0001);
+
+    let control_room: crate::control_room::ControlRoomState =
+        serde_json::from_str(&fixture.core.control_room_json()).unwrap();
+    assert_eq!(control_room.monitor_outputs[0], "Studio Main");
+    assert_eq!(control_room.active_output, 1);
+    assert_eq!(control_room.cues[0].bus_track_id, Some(native_aux));
+    assert_eq!(control_room.active_cue, Some(713));
+    assert_eq!(fixture.core.selected_control_room_cue(), Some(713));
+    let native_cue_bus = unsafe {
+        crate::control_room_runtime::hirari_control_room_cue_bus(
+            fixture.core.control_room_state as *mut std::ffi::c_void,
+            713,
+        )
+    };
+    assert_eq!(native_cue_bus, native_aux);
+    assert_eq!(fixture.core.markers_json().contains("Remap Marker"), true);
+
+    assert!(fixture.native_midi_learn_is_empty());
+    fixture
+        .core
+        .handle_midi_cc_from_device("remap-controller", 0, 21, 127);
+    assert!((fixture.macro_value(9) - 1.0).abs() < 0.0001);
+    assert!((fixture.core.get_plugin_parameter(native_audio, 0, 0) - 0.8).abs() < 0.0001);
+    fixture
+        .core
+        .handle_midi_cc_from_device("remap-controller", 0, 22, 64);
+    assert!(
+        (fixture.core.get_plugin_parameter(native_audio, 0, 1) - 64.0 / 127.0).abs()
+            < 0.0001
+    );
+
+    assert!(fixture.core.midi_note_transaction_before.lock().unwrap().is_none());
+    assert!(fixture.core.midi_lyric_history.lock().unwrap().is_empty());
+    assert!(fixture.core.comping_history.lock().unwrap().is_empty());
+    assert!(fixture.core.comping_redo_history.lock().unwrap().is_empty());
+    assert!(fixture.core.chord_history.lock().unwrap().is_empty());
+    assert!(fixture.core.chord_redo_history.lock().unwrap().is_empty());
+    assert_eq!(fixture.core.undo_depth(), 0);
+    assert_eq!(fixture.core.redo_depth(), 0);
+
+    fixture
+        .core
+        .save_project_v2(&fixture.path, "Remapped Native IDs", 122.0)
+        .expect("native IDs must be persistable");
+    let roundtrip = fixture.document();
+    assert_eq!(roundtrip.midi_notes[0].track_id, native_midi);
+    assert_eq!(roundtrip.step_sequencer_patterns[0].track_id, native_midi);
+    assert_eq!(roundtrip.track_stacks[0].member_track_ids, vec![native_audio]);
+    assert_eq!(roundtrip.vca_groups[0].track_ids, vec![native_midi]);
+    assert_eq!(roundtrip.aux_track_ids, vec![native_aux]);
+    assert_eq!(roundtrip.audio_input_assignments, loaded.audio_input_assignments);
+    assert_eq!(
+        roundtrip.macro_mappings[0].target_instance_id,
+        native_plugin_target
+    );
+    assert_eq!(roundtrip.regions[0].id, native_region);
+    assert_eq!(
+        roundtrip.comp_takes[0].regions[0].region_id,
+        native_region
+    );
+    assert_eq!(
+        roundtrip.control_room.unwrap().cues[0].bus_track_id,
+        Some(native_aux)
+    );
+    assert_eq!(roundtrip.track_stack_base_volumes.len(), 1);
+    assert_eq!(roundtrip.track_stack_base_volumes[0].track_id, native_audio);
+    assert!((roundtrip.track_stack_base_volumes[0].base_volume - 0.8).abs() < 0.0001);
+}
+
+#[test]
+fn audio_input_assignments_validate_revise_and_follow_track_lifetime() {
+    let fixture = CoreProjectLoadFixture::new("audio-input-assignments");
+    let core = &fixture.core;
+    let audio = core.add_audio_track();
+    let midi = core.add_midi_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+
+    let before = core.project_state_revision();
+    assert!(core.set_track_audio_input_assignment(
+        audio,
+        Some("interface-uid"),
+        Some("Audio Interface"),
+        &[0, 2],
+    ));
+    let assigned = core.project_state_revision();
+    assert_ne!(assigned, before, "input assignment edits must dirty the project");
+    assert!(core.set_track_audio_input_assignment(
+        audio,
+        Some("interface-uid"),
+        Some("Audio Interface"),
+        &[0, 2],
+    ));
+    assert_eq!(
+        core.project_state_revision(),
+        assigned,
+        "an identical input assignment must be a no-op"
+    );
+
+    assert!(!core.set_track_audio_input_assignment(999_999, None, None, &[0]));
+    assert!(!core.set_track_audio_input_assignment(audio, Some(""), None, &[0]));
+    assert!(!core.set_track_audio_input_assignment(
+        audio,
+        Some("interface-uid\n"),
+        None,
+        &[0],
+    ));
+    assert!(!core.set_track_audio_input_assignment(audio, None, None, &[]));
+    assert!(!core.set_track_audio_input_assignment(audio, None, None, &[1, 1]));
+    assert!(!core.set_track_audio_input_assignment(audio, None, None, &[32]));
+    assert!(!core.restore_audio_input_assignments_json("not-json"));
+    assert!(!core.restore_audio_input_assignments_json(
+        &serde_json::json!([
+            {"track_id": audio, "channels": [0]},
+            {"track_id": audio, "channels": [1]}
+        ])
+        .to_string()
+    ));
+    assert_eq!(core.project_state_revision(), assigned);
+
+    assert!(core.set_track_audio_input_assignment(midi, None, None, &[7]));
+    assert!(core.remove_track(audio));
+    let assignments: Vec<crate::project::TrackAudioInputAssignment> =
+        serde_json::from_str(&core.audio_input_assignments_json()).unwrap();
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0].track_id, midi);
+    assert_eq!(assignments[0].channels, vec![7]);
+    assert!(!core.clear_track_audio_input_assignment(audio));
+    assert!(core.clear_track_audio_input_assignment(midi));
+    assert_eq!(core.audio_input_assignments_json(), "[]");
+
+    assert!(core.set_track_audio_input_assignment(midi, None, None, &[1]));
+    core.new_project();
+    assert_eq!(core.audio_input_assignments_json(), "[]");
+}
+
+#[test]
+fn track_stack_baselines_survive_zero_gain_and_fader_clamping() {
+    let fixture = CoreProjectLoadFixture::new("stack-baselines");
+    let clamped = fixture.core.add_audio_track();
+    let muted = fixture.core.add_audio_track();
+    assert_ne!(clamped, 0);
+    assert_ne!(muted, 0);
+    assert!(fixture.core.set_track_name(clamped, "Clamped Baseline"));
+    assert!(fixture.core.set_track_name(muted, "Muted Baseline"));
+    assert!(fixture.core.set_volume(clamped, 1.5));
+    assert!(fixture.core.set_volume(muted, 1.25));
+    assert!(fixture.core.upsert_track_stack(720, "Clamp", &[clamped], 2.0, false));
+    assert!(fixture.core.upsert_track_stack(721, "Mute", &[muted], 0.0, false));
+    let engine = fixture.core.engine_opt().unwrap();
+    assert_eq!(engine.get_track_volume(clamped), 2.0);
+    assert_eq!(engine.get_track_volume(muted), 0.0);
+
+    fixture
+        .core
+        .save_project_v2(&fixture.path, "Stack Baselines", 120.0)
+        .unwrap();
+    let saved = fixture.document();
+    assert_eq!(saved.track_stack_base_volumes.len(), 2);
+    fixture.core.load_project_v2(&fixture.path).unwrap();
+    let clamped = fixture.track_id("Clamped Baseline");
+    let muted = fixture.track_id("Muted Baseline");
+    assert!(fixture.core.set_track_stack_gain(720, 1.0));
+    assert!(fixture.core.set_track_stack_gain(721, 1.0));
+    let engine = fixture.core.engine_opt().unwrap();
+    assert!((engine.get_track_volume(clamped) - 1.5).abs() < 0.0001);
+    assert!((engine.get_track_volume(muted) - 1.25).abs() < 0.0001);
+
+    // Documents written before explicit baselines were introduced remain
+    // loadable through the historical post-stack inverse fallback.
+    let mut legacy = fixture.document();
+    legacy.track_stack_base_volumes.clear();
+    legacy.save_atomic(&fixture.path).unwrap();
+    fixture.core.load_project_v2(&fixture.path).unwrap();
+    let clamped = fixture.track_id("Clamped Baseline");
+    let muted = fixture.track_id("Muted Baseline");
+    let bases = fixture.core.track_stack_base_volumes.lock().unwrap();
+    assert_eq!(bases.len(), 2);
+    assert!((bases[&clamped] - 1.5).abs() < 0.0001);
+    assert!((bases[&muted] - 1.25).abs() < 0.0001);
+}
+
+#[test]
+fn macro_and_native_midi_learn_mutations_advance_project_revision() {
+    let fixture = CoreProjectLoadFixture::new("control-revisions");
+    let before = fixture.core.project_state_revision();
+    fixture.core.set_macro_value(3, 0.5);
+    let changed = fixture.core.project_state_revision();
+    assert_ne!(changed, before, "Macro target edits must dirty the project");
+
+    fixture.core.set_macro_value(3, 0.5);
+    assert_eq!(
+        fixture.core.project_state_revision(),
+        changed,
+        "a no-op Macro write must not dirty the project"
+    );
+    fixture.core.set_macro_value(3, f32::NAN);
+    assert_eq!(fixture.core.project_state_revision(), changed);
+
+    let engine = fixture.core.engine_opt().unwrap();
+    let core = engine.get_core();
+    let learn = core.midi_learn_state() as *mut std::ffi::c_void;
+    let macros = core.macro_control_state() as *const std::ffi::c_void;
+    unsafe {
+        crate::midi_learn::hirari_midi_learn_add_mapping(
+            learn, 21, 0, macros, 3, 0.0, 1.0, 0.0, false,
+        );
+    }
+    let bound = fixture.core.project_state_revision();
+    assert_ne!(
+        bound, changed,
+        "native MIDI Learn binding edits must participate in the project fence"
+    );
+    unsafe {
+        crate::midi_learn::hirari_midi_learn_add_mapping(
+            learn, 128, 0, macros, 3, 0.0, 1.0, 0.0, false,
+        );
+    }
+    assert_eq!(fixture.core.project_state_revision(), bound);
+}

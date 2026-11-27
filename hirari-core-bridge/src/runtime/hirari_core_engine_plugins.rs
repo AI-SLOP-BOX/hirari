@@ -330,9 +330,10 @@ impl HirariCore {
     }
 
     pub fn set_macro_value(&self, macro_index: u32, value: f32) {
-        if value.is_finite() {
+        if macro_index < crate::macro_mapping::MAX_MACROS as u32 && value.is_finite() {
+            let value = value.clamp(0.0, 1.0);
             if let Some(engine) = self.engine_opt() {
-                engine.set_macro_value(macro_index, value.clamp(0.0, 1.0));
+                engine.set_macro_value(macro_index, value);
             }
             let mappings = self
                 .macro_mappings

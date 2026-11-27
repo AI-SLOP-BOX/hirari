@@ -1,9 +1,28 @@
+fn remap_project_target_instance_id(
+    target_instance_id: &str,
+    native_track_ids: &std::collections::HashMap<u32, u32>,
+) -> anyhow::Result<String> {
+    if target_instance_id.starts_with("macro:") {
+        return Ok(target_instance_id.to_owned());
+    }
+    let Some((persisted_track_id, slot_index)) =
+        parse_plugin_instance_id(target_instance_id)
+    else {
+        anyhow::bail!("project mapping targets an invalid plugin instance");
+    };
+    let Some(native_track_id) = native_track_ids.get(&persisted_track_id).copied() else {
+        anyhow::bail!("project mapping targets an unknown track");
+    };
+    Ok(format!("track:{native_track_id}:slot:{slot_index}"))
+}
+
 impl HirariCore {
     fn finalize_loaded_project<F>(
         &self,
         document: &ProjectDocument,
         engine: &crate::AudioEngine,
         native_track_ids: &std::collections::HashMap<u32, u32>,
+        native_region_ids: &std::collections::HashMap<u32, u32>,
         rollback_path: &std::path::Path,
         persisted_control_room: Option<crate::control_room::ControlRoomState>,
         rollback_error: F,
@@ -34,9 +53,30 @@ impl HirariCore {
                 "loaded project contains an invalid master gain"
             )));
         }
-        engine.clear_midi_notes();
-        let packed_midi_notes = document
+
+        // Every persisted reference is translated once, before either the
+        // realtime snapshot or its authoring mirror is published.
+        let loaded_notes = document
             .midi_notes
+            .iter()
+            .map(|note| {
+                let track_id = *native_track_ids.get(&note.track_id).ok_or_else(|| {
+                    rollback_error(anyhow::anyhow!("MIDI note references an unknown track"))
+                })?;
+                let region_id = if note.region_id == 0 {
+                    0
+                } else {
+                    *native_region_ids.get(&note.region_id).ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!("MIDI note references an unknown region"))
+                    })?
+                };
+                let mut mapped = note.clone();
+                mapped.track_id = track_id;
+                mapped.region_id = region_id;
+                Ok(mapped)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let packed_midi_notes = loaded_notes
             .iter()
             .flat_map(|note| {
                 [
@@ -52,11 +92,7 @@ impl HirariCore {
                 ]
             })
             .collect();
-        if !engine.replace_midi_notes(packed_midi_notes, false) {
-            return Err(rollback_error(anyhow::anyhow!(
-                "failed to publish project MIDI notes"
-            )));
-        }
+
         engine.clear_vca_groups();
         for group in &document.vca_groups {
             if !engine.add_vca_group(group.id, group.gain) {
@@ -77,6 +113,7 @@ impl HirariCore {
                 }
             }
         }
+
         let mut restored_comping = crate::comping::CompingOrchestrator::new();
         for take in &document.comp_takes {
             let mut regions = Vec::with_capacity(take.regions.len());
@@ -86,9 +123,24 @@ impl HirariCore {
                         "loaded comp take references an unknown track"
                     )));
                 };
+                let Some(region_id) = native_region_ids.get(&region.region_id).copied() else {
+                    return Err(rollback_error(anyhow::anyhow!(
+                        "loaded comp take references an unknown region"
+                    )));
+                };
+                let owner_matches = document
+                    .regions
+                    .iter()
+                    .find(|candidate| candidate.id == region.region_id)
+                    .is_some_and(|candidate| candidate.track_id == region.track_id);
+                if !owner_matches {
+                    return Err(rollback_error(anyhow::anyhow!(
+                        "loaded comp take region belongs to a different track"
+                    )));
+                }
                 regions.push(crate::comping::TakeRegion {
                     track_id,
-                    region_id: region.region_id,
+                    region_id,
                 });
             }
             restored_comping.add_take(crate::comping::Take {
@@ -123,51 +175,113 @@ impl HirariCore {
                 "failed to restore project comping state"
             )));
         }
-        *self
-            .scheduled_midi_notes
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MIDI note lock poisoned"))? = document.midi_notes.clone();
-        *self
-            .midi_vibrato_rates
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MIDI vibrato-rate lock poisoned"))? = document
-            .midi_notes
-            .iter()
-            .map(|note| {
-                (
-                    (note.track_id, note.region_id, note.pitch, note.start_sample),
-                    note.vibrato_rate_millihz,
-                )
-            })
-            .collect();
+
         *self
             .chord_track
             .lock()
-            .map_err(|_| anyhow::anyhow!("chord track lock poisoned"))? =
+            .map_err(|_| rollback_error(anyhow::anyhow!("chord track lock poisoned")))? =
             document.chord_track.clone();
         *self
             .midi_events
             .lock()
-            .map_err(|_| anyhow::anyhow!("MIDI event lock poisoned"))? =
+            .map_err(|_| rollback_error(anyhow::anyhow!("MIDI event lock poisoned")))? =
             document.midi_events.clone();
         *self
             .openutau_vocals
             .lock()
-            .map_err(|_| anyhow::anyhow!("OpenUtau metadata lock poisoned"))? =
+            .map_err(|_| rollback_error(anyhow::anyhow!("OpenUtau metadata lock poisoned")))? =
             document.openutau_vocals.clone();
-        *self
+
+        let loaded_patterns = document
             .step_sequencer_patterns
-            .lock()
-            .map_err(|_| anyhow::anyhow!("step-sequencer pattern lock poisoned"))? =
-            document.step_sequencer_patterns.clone();
-        let track_stacks_json = serde_json::to_string(&document.track_stacks).map_err(|error| {
-            anyhow::anyhow!("track stack snapshot serialization failed: {error}")
+            .iter()
+            .map(|pattern| {
+                let track_id = *native_track_ids.get(&pattern.track_id).ok_or_else(|| {
+                    rollback_error(anyhow::anyhow!(
+                        "step-sequencer pattern references an unknown track"
+                    ))
+                })?;
+                let region_id = if pattern.region_id == 0 {
+                    0
+                } else {
+                    *native_region_ids.get(&pattern.region_id).ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!(
+                            "step-sequencer pattern references an unknown region"
+                        ))
+                    })?
+                };
+                Ok(crate::project::StepSequencerPatternContract {
+                    track_id,
+                    region_id,
+                    ..*pattern
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let patterns_json = serde_json::to_string(&loaded_patterns).map_err(|error| {
+            rollback_error(anyhow::anyhow!(
+                "step-sequencer snapshot serialization failed: {error}"
+            ))
         })?;
-        if !self.restore_track_stacks_json(&track_stacks_json) {
+        if !self.set_step_sequencer_patterns_json(&patterns_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid step-sequencer state"
+            )));
+        }
+
+        let loaded_audio_inputs = document
+            .audio_input_assignments
+            .iter()
+            .map(|assignment| {
+                let track_id = *native_track_ids.get(&assignment.track_id).ok_or_else(|| {
+                    rollback_error(anyhow::anyhow!(
+                        "audio input assignment references an unknown track"
+                    ))
+                })?;
+                Ok(crate::project::TrackAudioInputAssignment {
+                    track_id,
+                    ..assignment.clone()
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if !self.restore_project_audio_input_assignments(loaded_audio_inputs) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid audio input assignments"
+            )));
+        }
+
+        let mut loaded_stacks = document.track_stacks.clone();
+        for stack in &mut loaded_stacks {
+            for member_id in &mut stack.member_track_ids {
+                *member_id = *native_track_ids.get(member_id).ok_or_else(|| {
+                    rollback_error(anyhow::anyhow!(
+                        "loaded track stack references an unknown track"
+                    ))
+                })?;
+            }
+            stack.member_track_ids.sort_unstable();
+            stack.member_track_ids.dedup();
+        }
+        let loaded_stack_bases = document
+            .track_stack_base_volumes
+            .iter()
+            .map(|base| {
+                let track_id = *native_track_ids.get(&base.track_id).ok_or_else(|| {
+                    rollback_error(anyhow::anyhow!(
+                        "Track Stack baseline references an unknown track"
+                    ))
+                })?;
+                Ok(crate::project_contracts::TrackStackBaseVolumeContract {
+                    track_id,
+                    base_volume: base.base_volume,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if !self.restore_project_track_stacks(loaded_stacks, loaded_stack_bases) {
             return Err(rollback_error(anyhow::anyhow!(
                 "loaded project contains invalid track stack state"
             )));
         }
+
         let markers_json = serde_json::to_string(&document.markers).map_err(|error| {
             rollback_error(anyhow::anyhow!(
                 "marker snapshot serialization failed: {error}"
@@ -178,197 +292,164 @@ impl HirariCore {
                 "loaded project contains invalid arrangement markers"
             )));
         }
+
+        let loaded_macro_mappings = document
+            .macro_mappings
+            .iter()
+            .map(|mapping| {
+                let mut mapped = mapping.clone();
+                mapped.target_instance_id = remap_project_target_instance_id(
+                    &mapping.target_instance_id,
+                    native_track_ids,
+                )
+                .map_err(&rollback_error)?;
+                Ok(mapped)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         *self
             .macro_mappings
             .lock()
-            .map_err(|_| anyhow::anyhow!("Macro mapping lock poisoned"))? =
-            document.macro_mappings.clone();
+            .map_err(|_| rollback_error(anyhow::anyhow!("Macro mapping lock poisoned")))? =
+            loaded_macro_mappings;
+
+        let loaded_midi_learn_mappings = document
+            .midi_learn_mappings
+            .iter()
+            .map(|mapping| {
+                let mut mapped = mapping.clone();
+                mapped.target_instance_id = remap_project_target_instance_id(
+                    &mapping.target_instance_id,
+                    native_track_ids,
+                )
+                .map_err(&rollback_error)?;
+                Ok(mapped)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         *self
             .midi_learn_mappings
             .lock()
-            .map_err(|_| anyhow::anyhow!("MIDI mapping lock poisoned"))? =
-            document.midi_learn_mappings.clone();
+            .map_err(|_| rollback_error(anyhow::anyhow!("MIDI mapping lock poisoned")))? =
+            loaded_midi_learn_mappings;
+        let mut macro_values = [0.0; crate::macro_mapping::MAX_MACROS];
+        for (index, value) in document.macro_values.iter().copied().enumerate() {
+            macro_values[index] = value;
+        }
+        if !unsafe {
+            crate::macro_mapping::hirari_macro_control_restore(
+                engine.get_core().macro_control_state() as *mut std::ffi::c_void,
+                &macro_values,
+            )
+        } {
+            return Err(rollback_error(anyhow::anyhow!(
+                "failed to restore project Macro control values"
+            )));
+        }
         // Hardware pickup must be reacquired after hydration; otherwise a
         // controller could jump a restored parameter on its first message.
         self.midi_pickup_acquired
             .lock()
-            .map_err(|_| anyhow::anyhow!("MIDI pickup state lock poisoned"))?
+            .map_err(|_| rollback_error(anyhow::anyhow!("MIDI pickup state lock poisoned")))?
             .clear();
-        // Hydration uses the same mutation APIs as interactive edits. Do not
-        // expose those internal mutations as the first Undo steps of the new
-        // document.
-        engine.clear_undo_history();
-        if let Ok(mut history) = self.midi_lyric_history.lock() {
+
+        // Publish the loaded realtime snapshot, replace every authoring mirror,
+        // and clear history in one gate-held operation. The native mapping
+        // stores stay empty: Core owns the complete persisted mapping contract
+        // and applying the same CC in both layers would move parameters twice.
+        let midi_reset = (|| -> anyhow::Result<()> {
+            let loaded_rates = loaded_notes
+                .iter()
+                .map(|note| {
+                    (
+                        (note.track_id, note.region_id, note.pitch, note.start_sample),
+                        note.vibrato_rate_millihz,
+                    )
+                })
+                .collect();
+            let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
+                return Err(anyhow::anyhow!("MIDI transaction lock poisoned"));
+            };
+            let Ok(mut notes) = self.scheduled_midi_notes.lock() else {
+                return Err(anyhow::anyhow!("MIDI note lock poisoned"));
+            };
+            let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
+                return Err(anyhow::anyhow!("MIDI vibrato-rate lock poisoned"));
+            };
+            let Ok(mut history) = self.midi_lyric_history.lock() else {
+                return Err(anyhow::anyhow!("MIDI history lock poisoned"));
+            };
+            let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
+            if !engine.reset_midi_project_state_locked(packed_midi_notes, &gate) {
+                return Err(anyhow::anyhow!("failed to reset loaded MIDI project state"));
+            }
+            pending.take();
+            *notes = loaded_notes;
+            *rates = loaded_rates;
             history.clear();
+            Ok(())
+        })();
+        if let Err(error) = midi_reset {
+            return Err(rollback_error(error));
         }
-        if let Ok(mut history) = self.chord_history.lock() {
-            history.clear();
-        }
-        if let Ok(mut redo) = self.chord_redo_history.lock() {
-            redo.clear();
-        }
-        if let Some(state) = persisted_control_room {
-            // Rehydrate both the Rust control-plane snapshot and the native
-            // realtime monitor graph. The runtime object written below *is*
-            // the graph the audio callback reads, so the UI and the callback
-            // now share one state instead of maintaining two copies that could
-            // drift after reopening a project. The handle is read off the
-            // engine parameter rather than `self` because this method is handed
-            // an engine explicitly.
-            let handle = engine.control_room_state() as *mut std::ffi::c_void;
-            unsafe {
-                crate::control_room_runtime::hirari_control_room_reset(handle);
-            }
-            for (index, name) in state.monitor_outputs.iter().enumerate() {
-                if index > 0
-                    && !unsafe {
-                        crate::control_room_runtime::hirari_control_room_add_speaker(
-                            handle,
-                            name.as_ptr(),
-                            name.len(),
-                            state.monitor_output_gains[index],
-                        )
-                    }
-                {
-                    return Err(rollback_error(anyhow::anyhow!(
-                        "failed to restore control room output"
-                    )));
-                }
-                if !unsafe {
-                    crate::control_room_runtime::hirari_control_room_set_speaker_gain(
-                        handle,
-                        index as u32 as usize,
-                        state.monitor_output_gains[index],
-                    )
-                } || !unsafe {
-                    crate::control_room_runtime::hirari_control_room_set_speaker_enabled(
-                        handle,
-                        index as u32 as usize,
-                        state.monitor_output_enabled[index],
-                    )
-                } {
-                    return Err(rollback_error(anyhow::anyhow!(
-                        "failed to restore control room output settings"
-                    )));
-                }
-            }
-            if !unsafe {
-                crate::control_room_runtime::hirari_control_room_select_speaker(
-                    handle,
-                    state.active_output as u32 as usize,
+
+        *self
+            .chord_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("chord history lock poisoned")))? =
+            Vec::new();
+        *self
+            .chord_redo_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("chord redo history lock poisoned")))? =
+            Vec::new();
+        *self
+            .comping_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("comping history lock poisoned")))? =
+            Vec::new();
+        *self
+            .comping_redo_history
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("comping redo history lock poisoned")))? =
+            Vec::new();
+
+        let native_bus_track_ids = document
+            .tracks
+            .iter()
+            .filter(|track| matches!(track.track_type.as_str(), "Bus" | "Aux"))
+            .filter_map(|track| native_track_ids.get(&track.id).copied())
+            .collect();
+        let (control_room_runtime, control_room_mirror) =
+            match persisted_control_room.as_ref() {
+                Some(state) => crate::control_room_runtime::ControlRoomRuntimeSnapshot::from_state(
+                    state,
+                    native_track_ids,
+                    &native_bus_track_ids,
                 )
-            } {
-                return Err(rollback_error(anyhow::anyhow!(
-                    "failed to restore active control room output"
-                )));
-            }
-            for cue in &state.cues {
-                if !unsafe {
-                    crate::control_room_runtime::hirari_control_room_upsert_cue(
-                        handle,
-                        cue.id,
-                        cue.gain,
-                        cue.enabled,
-                    )
-                } {
-                    return Err(rollback_error(anyhow::anyhow!(
-                        "failed to restore control room cue"
-                    )));
-                }
-                if let Some(bus_track_id) = cue.bus_track_id {
-                    // The native setter only validated non-zero bus targets,
-                    // and it did so against the track list C++ still owns.
-                    let resolves = bus_track_id == 0 || engine.bus_track_exists(bus_track_id);
-                    if !resolves
-                        || !unsafe {
-                            crate::control_room_runtime::hirari_control_room_set_cue_bus(
-                                handle,
-                                cue.id,
-                                bus_track_id,
-                            )
-                        }
-                    {
-                        return Err(rollback_error(anyhow::anyhow!(
-                            "failed to restore Control Room Cue bus"
-                        )));
-                    }
-                }
-                if let Some(output_channel) = cue.output_channel {
-                    if !unsafe {
-                        crate::control_room_runtime::hirari_control_room_set_cue_output(
-                            handle,
-                            cue.id,
-                            output_channel,
-                        )
-                    } {
-                        return Err(rollback_error(anyhow::anyhow!(
-                            "failed to restore Control Room Cue output pair"
-                        )));
-                    }
-                }
-                if !unsafe {
-                    crate::control_room_runtime::hirari_control_room_set_cue_click(
-                        handle,
-                        cue.id,
-                        cue.click_enabled,
-                    )
-                } {
-                    return Err(rollback_error(anyhow::anyhow!(
-                        "failed to restore Control Room Cue click routing"
-                    )));
-                }
-            }
-            let active_cue = state.active_cue.unwrap_or(0);
-            // Selecting a cue is only legal when its bus target resolves to a
-            // real BusTrack, which is the lookup HirariUnifiedEngine used to do
-            // inline before committing.
-            if active_cue != 0 {
-                let bus_track_id = unsafe {
-                    crate::control_room_runtime::hirari_control_room_cue_bus(handle, active_cue)
-                };
-                if bus_track_id == 0 || !engine.bus_track_exists(bus_track_id) {
-                    return Err(rollback_error(anyhow::anyhow!(
-                        "failed to restore active Control Room Cue"
-                    )));
-                }
-            }
-            if !unsafe {
-                crate::control_room_runtime::hirari_control_room_select_cue(handle, active_cue)
-            } {
-                return Err(rollback_error(anyhow::anyhow!(
-                    "failed to restore active Control Room Cue"
-                )));
-            }
-            if !unsafe {
-                crate::control_room_runtime::hirari_control_room_set_dim_db(handle, state.dim_db)
-            } {
-                return Err(rollback_error(anyhow::anyhow!(
-                    "failed to restore Control Room DIM level"
-                )));
-            }
-            unsafe {
-                crate::control_room_runtime::hirari_control_room_set_dim(handle, state.dim);
-                crate::control_room_runtime::hirari_control_room_set_talkback(
-                    handle,
-                    state.talkback,
-                    state.talkback_gain,
-                );
-            }
-            if !unsafe {
-                crate::control_room_runtime::hirari_control_room_set_talkback_channel(
-                    handle,
-                    state.talkback_input_channel,
-                )
-            } {
-                return Err(rollback_error(anyhow::anyhow!(
-                    "failed to restore Control Room Talkback input"
-                )));
-            }
-            *self
-                .control_room
-                .lock()
-                .map_err(|_| anyhow::anyhow!("control room lock poisoned"))? = state;
+                .map_err(&rollback_error)?,
+                None => (
+                    crate::control_room_runtime::ControlRoomRuntimeSnapshot::default(),
+                    crate::control_room::ControlRoomState::default(),
+                ),
+            };
+        let control_room_handle = engine.control_room_state() as *mut std::ffi::c_void;
+        if !unsafe {
+            crate::control_room_runtime::hirari_control_room_restore(
+                control_room_handle,
+                &control_room_runtime,
+            )
+        } || !unsafe {
+            crate::control_room_runtime::hirari_control_room_validate(control_room_handle)
+        } {
+            return Err(rollback_error(anyhow::anyhow!(
+                "failed to restore Control Room runtime"
+            )));
         }
+        *self
+            .control_room
+            .lock()
+            .map_err(|_| rollback_error(anyhow::anyhow!("control room lock poisoned")))? =
+            control_room_mirror;
+
         let _ = std::fs::remove_file(&rollback_path);
         Ok(())
     }

@@ -10,6 +10,7 @@ use crate::virtuoso_space::VirtuosoSpaceEngine;
 
 include!("lib_tests_sandbox.rs");
 include!("lib_tests_midi_history.rs");
+include!("lib_tests_midi_transforms.rs");
 include!("lib_tests_composition.rs");
 include!("lib_tests_rendering.rs");
 include!("lib_tests_render_assertions.rs");
@@ -24,6 +25,8 @@ include!("lib_tests_track_freeze.rs");
 include!("lib_tests_analysis_reads.rs");
 include!("lib_tests_offline_bounce.rs");
 include!("lib_tests_project_load.rs");
+include!("lib_tests_project_roundtrip.rs");
+include!("lib_tests_project_rollback.rs");
 
 #[test]
 fn engine_event_ops_contract() {
