@@ -1,4 +1,6 @@
-#![cfg(feature = "worker-runtime")]
+#![cfg(all(feature = "worker-runtime", target_os = "macos"))]
+// The AudioUnit host entry points are only compiled into the worker on
+// macOS; on other targets this integration binary must not link them.
 
 use std::ffi::CString;
 use std::path::Path;
