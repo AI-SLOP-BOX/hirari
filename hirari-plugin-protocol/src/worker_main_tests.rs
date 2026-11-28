@@ -18,7 +18,7 @@ fn json_escape_keeps_utf8_and_controls_intact() {
     // Multibyte plugin parameter names must survive the probe output; a
     // byte-as-char escape would Latin-1-mangle them into mojibake.
     let encoded = json_escape("クロスフィード \u{1f} \"q\"");
-    assert_eq!(encoded, "クロスフィード \\u001f \\"q\\"");
+    assert_eq!(encoded, "クロスフィード \\u001f \\\"q\\\"");
     assert!(encoded.is_char_boundary(encoded.len()));
 }
 

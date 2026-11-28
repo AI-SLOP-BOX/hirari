@@ -98,7 +98,7 @@ impl CoreOrchestrator {
                     region_id: None,
                 }),
             UIAction::SetPan(_, _) => Err(ActionError::InvalidValue("pan must be finite")),
-            UIAction::SetRegionGain(tid, rid, gain) => self
+            UIAction::SetRegionGain(tid, rid, gain) if gain.is_finite() => self
                 .core
                 .set_region_gain(tid, rid, gain)
                 .then_some(ActionResult::Applied)
@@ -107,6 +107,9 @@ impl CoreOrchestrator {
                     track_id: Some(tid),
                     region_id: Some(rid),
                 }),
+            UIAction::SetRegionGain(..) => {
+                Err(ActionError::InvalidValue("region gain must be finite"))
+            }
             UIAction::SetMidiEvents(events) => self
                 .core
                 .set_midi_events_json(&events)
@@ -394,6 +397,14 @@ mod tests {
                 track_id: Some(0),
                 region_id: Some(0),
             })
+        );
+        assert_eq!(
+            orchestrator.dispatch_result(UIAction::SetRegionGain(0, 0, f32::NAN)),
+            Err(ActionError::InvalidValue("region gain must be finite"))
+        );
+        assert_eq!(
+            orchestrator.dispatch_result(UIAction::SetRegionGain(0, 0, f32::INFINITY)),
+            Err(ActionError::InvalidValue("region gain must be finite"))
         );
         assert_eq!(
             orchestrator.dispatch_result(UIAction::SetVolume(0, f32::NAN)),

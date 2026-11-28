@@ -152,9 +152,12 @@ struct WorkerContext {
 
 impl WorkerContext {
     /// The mailbox is mapped for the whole lifetime of the worker, so every
-    /// backend callback may address it directly.
-    fn mailbox(&self) -> &mut SharedAudioBlock {
-        unsafe { &mut *self.mailbox }
+    /// backend callback may address it through `mailbox_ptr` directly.
+    /// SAFETY: `mailbox` must be non-null (checked by each caller) and the
+    /// mapping outlives the worker; dereferencing yields an exclusive view
+    /// because the worker is the sole writer of the block's mutable fields.
+    fn mailbox_ptr(&self) -> *mut SharedAudioBlock {
+        self.mailbox
     }
 }
 
@@ -205,7 +208,8 @@ extern "C" fn backend_state(opaque: *mut c_void, mode: u8) -> u16 {
     if context.mailbox.is_null() {
         return u16::from(STATE_ERROR_PLUGIN) << 8;
     }
-    let block = context.mailbox();
+    // SAFETY: `mailbox` was checked non-null above; see `mailbox_ptr`.
+    let block = unsafe { &mut *context.mailbox_ptr() };
     if !context.clap_state.is_null() && !context.clap_plugin.is_null() {
         return unsafe {
             hirari_clap_state_block(
@@ -245,8 +249,13 @@ extern "C" fn backend_state(opaque: *mut c_void, mode: u8) -> u16 {
     u16::from(STATE_ERROR_PLUGIN) << 8
 }
 
-unsafe fn clear_output(context: &WorkerContext) {
-    let output = context.mailbox().output.samples.as_mut_ptr().cast::<f32>();
+unsafe fn clear_output(context: &mut WorkerContext) {
+    // SAFETY: callers guard `mailbox.is_null()`; see `mailbox_ptr`.
+    let output = unsafe { &mut *context.mailbox_ptr() }
+        .output
+        .samples
+        .as_mut_ptr()
+        .cast::<f32>();
     unsafe { output.write_bytes(0, MAX_CHANNELS as usize * MAX_FRAMES as usize) };
 }
 
@@ -262,7 +271,8 @@ extern "C" fn backend_process(
     if context.format == FORMAT_NONE || context.mailbox.is_null() {
         return context.format == FORMAT_NONE;
     }
-    let block = context.mailbox();
+    // SAFETY: `mailbox` was checked non-null above; see `mailbox_ptr`.
+    let block = unsafe { &mut *context.mailbox_ptr() };
     let input = block.input.samples.as_mut_ptr().cast::<f32>();
     let output = block.output.samples.as_mut_ptr().cast::<f32>();
     let samples = (channels as usize).saturating_mul(frames as usize);

@@ -194,7 +194,7 @@ impl InputEventContext {
             _ => {
                 // SAFETY: MIDI references are only created below midi_count.
                 let event = unsafe { &*self.midi_events.add(reference.index) };
-                if event.size < 3 || event.sample_offset > u64::from(u32::MAX) {
+                if event.size == 0 || event.size > 16 || event.sample_offset > u64::from(u32::MAX) {
                     return ptr::null();
                 }
                 if event.size == 16 {
@@ -228,7 +228,13 @@ impl InputEventContext {
                         flags: 0,
                     };
                     converted.port_index = 0;
-                    converted.data.copy_from_slice(&event.data[..3]);
+                    // CLAP MIDI1 events are exactly 3 bytes; short mailbox
+                    // messages (program change, channel aftertouch) are
+                    // zero-padded per the MIDI1 serialization rules instead of
+                    // dropped, and oversized payloads take their first 3 bytes.
+                    converted.data = [0; 3];
+                    converted.data[..(event.size as usize).min(3)]
+                        .copy_from_slice(&event.data[..(event.size as usize).min(3)]);
                     &converted.header
                 }
             }
@@ -728,4 +734,111 @@ pub unsafe extern "C" fn hirari_clap_state_block(
         }
     }
     (u16::from(error) << 8) | u16::from(state_ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `InputEventContext::new()` builds multi-megabyte default arrays; the
+    /// test harness thread's 2 MB stack cannot hold the temporaries, so run
+    /// each test on a dedicated large-stack thread. Assertions stay inside the
+    /// thread because the context holds raw pointers (`!Send`).
+    fn with_large_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(test)
+            .expect("large-stack thread must spawn")
+            .join()
+            .expect("test thread must not panic");
+    }
+
+    fn mailbox_event(sample_offset: u64, size: u32, bytes: &[u8]) -> MailboxMidiEvent {
+        let mut event = MailboxMidiEvent {
+            sample_offset,
+            size,
+            data: [0; 256],
+            articulation_id: 0,
+            _padding: [0; 3],
+        };
+        event.data[..bytes.len()].copy_from_slice(bytes);
+        event
+    }
+
+    fn prepared_context(events: &[MailboxMidiEvent]) -> InputEventContext {
+        let mut context = InputEventContext::new();
+        // A heap-zeroed ring reads as empty: `prepare` runs without extended
+        // messages and the test exercises the inline MIDI path only. Sized to
+        // the full `RingState` layout so the pop path's bounds are satisfied.
+        let ring = vec![0_u8; crate::RING_STORAGE_BYTES].into_boxed_slice();
+        assert!(unsafe {
+            context.prepare(
+                events.as_ptr().cast(),
+                events.len() as u32,
+                Box::into_raw(ring).cast(),
+                core::ptr::null(),
+                0,
+                512,
+            )
+        });
+        context
+    }
+
+    fn midi_payload(context: &mut InputEventContext, index: u32) -> [u8; 3] {
+        let header = context.get(index);
+        assert!(!header.is_null(), "short MIDI must project, not drop");
+        // SAFETY: `get` returns a pointer into the context's converted buffer.
+        let event = unsafe { &*(header.cast::<EventMidi>()) };
+        assert_eq!(event.header.event_type, EVENT_MIDI);
+        event.data
+    }
+
+    #[test]
+    fn short_midi_messages_are_projected_with_zero_padding() {
+        with_large_stack(|| {
+            let events = [
+                mailbox_event(0, 2, &[0xC0, 7]),  // program change
+                mailbox_event(1, 2, &[0xD0, 64]), // channel aftertouch
+                mailbox_event(2, 3, &[0x90, 60, 96]),
+            ];
+            let mut context = prepared_context(&events);
+            assert_eq!(midi_payload(&mut context, 0), [0xC0, 7, 0]);
+            assert_eq!(midi_payload(&mut context, 1), [0xD0, 64, 0]);
+            assert_eq!(midi_payload(&mut context, 2), [0x90, 60, 96]);
+        });
+    }
+
+    #[test]
+    fn oversized_midi_payloads_project_their_first_three_bytes() {
+        with_large_stack(|| {
+            let events = [mailbox_event(0, 5, &[0x90, 60, 96, 7, 9])];
+            let mut context = prepared_context(&events);
+            assert_eq!(midi_payload(&mut context, 0), [0x90, 60, 96]);
+        });
+    }
+
+    #[test]
+    fn empty_and_oversized_mailbox_events_are_refused() {
+        with_large_stack(|| {
+            let events = [mailbox_event(0, 0, &[]), mailbox_event(1, 17, &[0; 17])];
+            let mut context = prepared_context(&events);
+            assert!(context.get(0).is_null());
+            assert!(context.get(1).is_null());
+        });
+    }
+
+    #[test]
+    fn ump_sized_events_still_project_as_midi2() {
+        with_large_stack(|| {
+            let mut event = mailbox_event(0, 16, &[0_u8; 16]);
+            event.data[0] = 0x41;
+            let mut context = prepared_context(&[event]);
+            let header = context.get(0);
+            assert!(!header.is_null());
+            // SAFETY: `get` returns a pointer into the context's converted buffer.
+            let converted = unsafe { &*header.cast::<EventMidi2>() };
+            assert_eq!(converted.header.event_type, EVENT_MIDI2);
+            assert_eq!(converted.data[0], 0x41);
+        });
+    }
 }

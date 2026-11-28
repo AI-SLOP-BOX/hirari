@@ -347,9 +347,20 @@ unsafe extern "C" fn input_callback(
         return -50;
     }
     unsafe {
-        (*io_data).mNumberBuffers = block.channels;
+        // `AudioBufferList` declares a single inline buffer and is meant to be
+        // followed by `mNumberBuffers` extra entries in caller storage. Never
+        // claim or write more entries than the AudioUnit already declared, so
+        // a misconfigured channel count cannot overflow the AU's allocation.
+        let declared = (*io_data).mNumberBuffers as usize;
+        let channels = (block.channels as usize).min(MAX_CHANNELS as usize);
+        let buffers_to_write = if declared == 0 {
+            channels
+        } else {
+            channels.min(declared)
+        };
+        (*io_data).mNumberBuffers = buffers_to_write as u32;
         let buffers = (*io_data).mBuffers.as_mut_ptr();
-        for channel in 0..block.channels as usize {
+        for channel in 0..buffers_to_write {
             buffers.add(channel).write(sys::AudioBuffer {
                 mNumberChannels: 1,
                 mDataByteSize: frames * 4,
@@ -381,10 +392,19 @@ unsafe extern "C" fn sidechain_callback(
     }
     static SILENT: [f32; SHARED_CHANNEL_STRIDE * 2] = [0.0; SHARED_CHANNEL_STRIDE * 2];
     unsafe {
-        (*io_data).mNumberBuffers = block.channels.max(1);
+        // Same capacity discipline as `input_callback`: never write more
+        // entries than the AudioUnit declared for its own buffer list.
+        let declared = (*io_data).mNumberBuffers as usize;
+        let channels = (block.channels.max(1) as usize).min(MAX_CHANNELS as usize);
+        let buffers_to_write = if declared == 0 {
+            channels
+        } else {
+            channels.min(declared).max(1)
+        };
+        (*io_data).mNumberBuffers = buffers_to_write as u32;
         let buffers = (*io_data).mBuffers.as_mut_ptr();
         let frames_usize = frames as usize;
-        for channel in 0..(*io_data).mNumberBuffers as usize {
+        for channel in 0..buffers_to_write {
             let channel_index = channel.min(1) * SHARED_CHANNEL_STRIDE;
             if block.sidechain.is_null() {
                 buffers.add(channel).write(sys::AudioBuffer {

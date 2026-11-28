@@ -405,7 +405,10 @@ pub unsafe extern "C" fn hirari_au_process_block(
                 core::slice::from_raw_parts(midi_events.cast::<MailboxMidiEvent>(), count)
             };
             for message in messages {
-                if (3..=message.data.len()).contains(&(message.size as usize))
+                // MusicDeviceMIDIEvent takes full MIDI1 bytes; short mailbox
+                // messages (program change, channel aftertouch) are zero-padded
+                // instead of dropped, matching the CLAP projection rules.
+                if (1..=3).contains(&(message.size as usize))
                     && message.sample_offset < u64::from(frames)
                 {
                     let _ = unsafe {
