@@ -12,6 +12,9 @@
 //! engine without the engine translating the request. The binding is dropped
 //! with the bag, which is what makes a recycled engine address safe.
 
+use crate::audio_buffer_ops::{
+    hirari_audio_buffer_storage_create, hirari_audio_buffer_storage_destroy,
+};
 use crate::engine_block_host::{
     hirari_engine_block_create, hirari_engine_block_destroy, HirariEngineBlockHandles,
 };
@@ -69,7 +72,11 @@ pub const H_TRACKS_MUTEX: u32 = 29;
 /// control-plane transaction, so a concurrent load is rejected rather than
 /// allowed to interleave partial state with the first.
 pub const H_HYDRATION_GUARD: u32 = 30;
-const HANDLE_COUNT: usize = 31;
+/// The device-callback wrap storage, preallocated once: the callback slices
+/// the caller's planes into it every block, so building it per callback would
+/// put a malloc/free pair on the realtime thread.
+pub const H_CALLBACK_WRAP: u32 = 31;
+const HANDLE_COUNT: usize = 32;
 
 /// The bags built so far, keyed by the engine host that built them. Rust code
 /// driven from a `void* host` callback argument reads a store through this map;
@@ -226,6 +233,7 @@ impl EngineSession {
         handles[H_EXTERNAL_SYNC as usize] = unsafe { hirari_external_sync_create() };
         handles[H_ARRANGEMENT_DOCUMENT as usize] = unsafe { hirari_arrangement_document_create() };
         handles[H_LAYOUT_REVISION as usize] = unsafe { hirari_layout_revision_create() };
+        handles[H_CALLBACK_WRAP as usize] = unsafe { hirari_audio_buffer_storage_create() };
         handles[H_ENGINE_BLOCK as usize] = unsafe {
             hirari_engine_block_create(HirariEngineBlockHandles {
                 routing: handles[H_ROUTING as usize],
@@ -308,6 +316,7 @@ impl EngineSession {
             hirari_master_meter_destroy(take(self, H_METER));
             hirari_undo_manager_destroy(take(self, H_UNDO));
             hirari_layout_revision_release(take(self, H_LAYOUT_REVISION));
+            hirari_audio_buffer_storage_destroy(take(self, H_CALLBACK_WRAP));
             let hydration = take(self, H_HYDRATION_GUARD);
             if !hydration.is_null() {
                 drop(Box::from_raw(hydration.cast::<AtomicBool>()));

@@ -98,14 +98,13 @@ impl HirariUnifiedEngine {
         }
         if unsafe { crate::engine_block_host::hirari_engine_block_is_shutdown(block) } != 0 {
             unsafe {
-                let silence = crate::audio_buffer_ops::hirari_audio_buffer_storage_create();
+                let silence = self.handle(H_CALLBACK_WRAP);
                 let _ = crate::audio_buffer_ops::hirari_audio_buffer_storage_wrap_channels(
                     silence, buffers, num_channels, num_samples,
                 );
                 crate::audio_buffer_ops::hirari_audio_buffer_storage_clear(
                     silence, 0, num_samples,
                 );
-                crate::audio_buffer_ops::hirari_audio_buffer_storage_destroy(silence);
                 crate::engine_input_block::hirari_input_blocks_end_talkback(input_blocks);
             }
             return;
@@ -114,8 +113,10 @@ impl HirariUnifiedEngine {
         // bounded engine blocks. A host/device callback may legally be larger
         // than that bound, so feed the same external buffer in bounded slices
         // rather than silently skipping every track whose prepared buffer is
-        // smaller.
-        let wrap = { crate::audio_buffer_ops::hirari_audio_buffer_storage_create() };
+        // smaller. The wrap view is preallocated with the session bag: the
+        // slices reuse the caller's planes and nothing is allocated on the
+        // realtime thread here.
+        let wrap = self.handle(H_CALLBACK_WRAP);
         unsafe {
             let _ = crate::audio_buffer_ops::hirari_audio_buffer_storage_wrap_channels(
                 wrap, buffers, num_channels, num_samples,
@@ -143,7 +144,6 @@ impl HirariUnifiedEngine {
             offset += chunk;
         }
         unsafe {
-            crate::audio_buffer_ops::hirari_audio_buffer_storage_destroy(wrap);
             crate::engine_input_block::hirari_input_blocks_end_monitor(input_blocks);
             crate::engine_input_block::hirari_input_blocks_end_talkback(input_blocks);
         }
