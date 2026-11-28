@@ -462,54 +462,31 @@ fn eq_curve_svg(
         nodes.push_str(&format!("<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"8\" fill=\"{color}\" fill-opacity=\"{opacity}\"/><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4.2\" fill=\"{fill}\" stroke=\"{color}\" stroke-width=\"1.6\"/>"));
     }
     let mut spectrum = String::new();
-    let spectral_profile = [
-        (0.00_f32, -10.0_f32),
-        (0.13, -6.8),
-        (0.23, -4.4),
-        (0.33, -2.8),
-        (0.47, -4.5),
-        (0.57, -3.8),
-        (0.67, -6.2),
-        (0.80, -5.5),
-        (0.90, -8.0),
-        (1.00, -11.0),
-    ];
+    // The spectrum curve only ever shows measured analyzer data. The previous
+    // code filled idle panels with a hardcoded profile plus synthesized noise,
+    // which drew a phantom signal the mix did not contain.
+    const SPECTRUM_SAMPLES: usize = 256;
     let has_live_spectrum =
         spectrum_data.len() >= 2 && spectrum_data.iter().any(|value| *value > 0.02);
-    let mut random = 0xA341_316Cu32;
-    let mut previous_noise = 0.0_f32;
-    const SPECTRUM_SAMPLES: usize = 256;
-    for sample in 0..=SPECTRUM_SAMPLES {
-        let t = sample as f32 / SPECTRUM_SAMPLES as f32;
-        let (profile_left, profile_right) = spectral_profile
-            .windows(2)
-            .find(|pair| t <= pair[1].0)
-            .map(|pair| (pair[0], pair[1]))
-            .unwrap_or((spectral_profile[8], spectral_profile[9]));
-        let profile_t = ((t - profile_left.0) / (profile_right.0 - profile_left.0)).clamp(0.0, 1.0);
-        let baseline_db = profile_left.1 + (profile_right.1 - profile_left.1) * profile_t;
-        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let white_noise = (random >> 8) as f32 / 16_777_215.0 * 2.0 - 1.0;
-        previous_noise = previous_noise * 0.42 + white_noise * 1.65;
-        let spectrum_db = if has_live_spectrum {
+    if has_live_spectrum {
+        for sample in 0..=SPECTRUM_SAMPLES {
+            let t = sample as f32 / SPECTRUM_SAMPLES as f32;
             let position = t * (spectrum_data.len() - 1) as f32;
             let low = (position.floor() as usize).min(spectrum_data.len() - 1);
             let high = (low + 1).min(spectrum_data.len() - 1);
             let value =
                 spectrum_data[low] + (spectrum_data[high] - spectrum_data[low]) * position.fract();
-            -12.0 + value.clamp(0.0, 1.0).powf(0.72) * 9.0
-        } else {
-            baseline_db + previous_noise
-        };
-        let y = y_for(spectrum_db);
-        let x = LEFT + t * (right - LEFT);
-        if sample == 0 {
-            spectrum.push_str(&format!("M{LEFT:.1},{bottom:.1} L{x:.1},{y:.1}"));
-        } else {
-            spectrum.push_str(&format!(" L{x:.1},{y:.1}"));
+            let spectrum_db = -12.0 + value.clamp(0.0, 1.0).powf(0.72) * 9.0;
+            let y = y_for(spectrum_db);
+            let x = LEFT + t * (right - LEFT);
+            if sample == 0 {
+                spectrum.push_str(&format!("M{LEFT:.1},{bottom:.1} L{x:.1},{y:.1}"));
+            } else {
+                spectrum.push_str(&format!(" L{x:.1},{y:.1}"));
+            }
         }
+        spectrum.push_str(&format!(" L{right:.1},{bottom:.1} Z"));
     }
-    spectrum.push_str(&format!(" L{right:.1},{bottom:.1} Z"));
     let mut grid = String::new();
     for db in [-12.0_f32, -6.0, 0.0, 6.0, 12.0] {
         let y = y_for(db);
