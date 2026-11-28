@@ -769,13 +769,20 @@ mod tests {
         let mut context = InputEventContext::new();
         // A heap-zeroed ring reads as empty: `prepare` runs without extended
         // messages and the test exercises the inline MIDI path only. Sized to
-        // the full `RingState` layout so the pop path's bounds are satisfied.
-        let ring = vec![0_u8; crate::RING_STORAGE_BYTES].into_boxed_slice();
+        // the full `RingState` layout and aligned to its cache-line contract
+        // so the pop path's bounds and alignment checks are both satisfied.
+        let ring = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(
+                crate::RING_STORAGE_BYTES,
+                64,
+            ).expect("ring layout must fit address space"))
+        };
+        assert!(!ring.is_null());
         assert!(unsafe {
             context.prepare(
                 events.as_ptr().cast(),
                 events.len() as u32,
-                Box::into_raw(ring).cast(),
+                Box::into_raw(Box::from_raw(ring)).cast(),
                 core::ptr::null(),
                 0,
                 512,
