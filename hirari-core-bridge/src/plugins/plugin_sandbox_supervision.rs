@@ -32,15 +32,18 @@ pub(super) fn wait_for_child(child: i32) -> ChildWait {
     classify_wait_result(result, child, error)
 }
 
+/// The close callback is injected so tests can assert the cleanup order
+/// without racing other tests for descriptor numbers.
 #[cfg(any(not(target_os = "linux"), test))]
 fn configure_cloexec_pipe(
     descriptors: &mut [i32; 2],
     mut set_close_on_exec: impl FnMut(i32) -> bool,
+    mut close: impl FnMut(i32),
 ) -> bool {
     for &fd in descriptors.iter() {
         if !set_close_on_exec(fd) {
-            close_fd(descriptors[0]);
-            close_fd(descriptors[1]);
+            close(descriptors[0]);
+            close(descriptors[1]);
             *descriptors = [-1, -1];
             return false;
         }
@@ -67,10 +70,14 @@ pub(super) fn create_cloexec_pipe(descriptors: &mut [i32; 2]) -> bool {
             *descriptors = [-1, -1];
             return false;
         }
-        configure_cloexec_pipe(descriptors, |fd| {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == 0
-        })
+        configure_cloexec_pipe(
+            descriptors,
+            |fd| {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == 0
+            },
+            |fd| close_fd(fd),
+        )
     }
 }
 
@@ -92,40 +99,73 @@ pub(super) fn configure_spawn_attributes(_attributes: *mut libc::posix_spawnattr
     true
 }
 
-/// Install the three stable IPC descriptors, then atomically close every other
-/// inherited descriptor in the child. Linux uses close-from; macOS supplies the
-/// close policy through `configure_spawn_attributes`. `dup2` runs first so the
-/// close policy cannot remove a source before it has been installed at its
-/// target.
+/// Install the three stable IPC descriptors, then close every other inherited
+/// descriptor in the child. macOS supplies the close policy through
+/// `configure_spawn_attributes`: `POSIX_SPAWN_CLOEXEC_DEFAULT` preserves the
+/// dup2 targets while closing everything else. Linux has no equivalent
+/// attribute, and a `closefrom` file action runs in order — after the dup2 it
+/// would erase the freshly installed IPC descriptors, so the child closes an
+/// explicit range around the live sources first, then dup2 installs the stable
+/// descriptors, then the original sources are closed.
 pub(super) fn configure_spawn_file_actions(
     actions: *mut libc::posix_spawn_file_actions_t,
     control_fd: i32,
     status_fd: i32,
     shared_fd: i32,
 ) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let sources = [control_fd, status_fd, shared_fd];
+        let max_fd = highest_open_descriptor().max(1023);
+        for fd in 3..=max_fd {
+            if sources.contains(&fd) {
+                continue;
+            }
+            if libc::posix_spawn_file_actions_addclose(actions, fd) != 0 {
+                return false;
+            }
+        }
+        if !(libc::posix_spawn_file_actions_adddup2(actions, control_fd, 10) == 0
+            && libc::posix_spawn_file_actions_adddup2(actions, status_fd, 11) == 0
+            && libc::posix_spawn_file_actions_adddup2(actions, shared_fd, 12) == 0)
+        {
+            return false;
+        }
+        // The dup2 targets now own the IPC descriptors; drop the sources once
+        // each (duplicate sources must not trigger a second, failing close).
+        for (index, source) in sources.iter().copied().enumerate() {
+            if sources[..index].contains(&source) {
+                continue;
+            }
+            if libc::posix_spawn_file_actions_addclose(actions, source) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
     unsafe {
         libc::posix_spawn_file_actions_adddup2(actions, control_fd, 10) == 0
             && libc::posix_spawn_file_actions_adddup2(actions, status_fd, 11) == 0
             && libc::posix_spawn_file_actions_adddup2(actions, shared_fd, 12) == 0
-            && add_closefrom_action(actions)
     }
 }
 
-fn add_closefrom_action(actions: *mut libc::posix_spawn_file_actions_t) -> bool {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        return libc::posix_spawn_file_actions_addclosefrom_np(actions, 3) == 0;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = actions;
-        true
-    }
-    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-    {
-        let _ = actions;
-        false
-    }
+#[cfg(target_os = "linux")]
+fn highest_open_descriptor() -> i32 {
+    // A descriptor opened by a racing thread above the observed maximum could
+    // leak into the worker; the floor keeps the common case fully covered even
+    // when /proc is unavailable.
+    std::fs::read_dir("/proc/self/fd")
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter_map(|name| name.parse::<i32>().ok())
+                .max()
+                .unwrap_or(2)
+        })
+        .unwrap_or(2)
 }
 
 #[cfg(test)]
@@ -169,15 +209,19 @@ mod tests {
         let mut descriptors = [-1_i32; 2];
         assert!(create_cloexec_pipe(&mut descriptors));
         let acquired = descriptors;
-        assert!(!configure_cloexec_pipe(&mut descriptors, |_| false));
+        // The real close is injected: asserting on live descriptor numbers
+        // would race with other tests in this binary that allocate new fds
+        // into the just-closed range.
+        let mut closed = Vec::new();
+        assert!(!configure_cloexec_pipe(
+            &mut descriptors,
+            |_| false,
+            |fd| closed.push(fd)
+        ));
         assert_eq!(descriptors, [-1, -1]);
-        for fd in acquired {
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EBADF)
-            );
-        }
+        assert_eq!(closed, acquired.to_vec());
+        close_fd(acquired[0]);
+        close_fd(acquired[1]);
     }
 
     #[test]
