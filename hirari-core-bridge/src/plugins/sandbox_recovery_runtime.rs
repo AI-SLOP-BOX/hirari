@@ -18,7 +18,28 @@ use crate::plugin_sandbox_maintenance::hirari_plugin_sandbox_maintain;
 
 /// Poll period of the recovery loop, matching the C++ condition-variable wait.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const JOURNAL_PATH: &[u8] = b"hirari_session_sovereign.journal";
+/// Session journal path for the forensic journaler.
+///
+/// Nothing reads this journal back today — it exists for crash forensics —
+/// so it belongs in the process's temp directory, one file per session. The
+/// previous constant was a relative path, which littered a brand new
+/// `hirari_session_sovereign.journal` into whatever directory the CLI or UI
+/// happened to start in (the user's home included) on every engine spawn.
+fn journal_path() -> Vec<u8> {
+    let dir = std::env::var("HIRARI_LOG_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&dir).ok();
+    dir.join(format!(
+        "hirari-session-sovereign-{}.journal",
+        std::process::id()
+    ))
+    .to_string_lossy()
+    .into_owned()
+    .into_bytes()
+}
 
 struct RecoveryLoop {
     stop: Arc<AtomicBool>,
@@ -67,10 +88,12 @@ pub unsafe extern "C" fn hirari_sandbox_recovery_start(host: *mut c_void, journa
         return;
     }
     if !journal.is_null() {
+        let path = journal_path();
         // SAFETY: the caller owns the journaler handle and destroys it only
-        // after this loop has been stopped and joined.
+        // after this loop has been stopped and joined; the path bytes live
+        // long enough for the synchronous call that copies them.
         unsafe {
-            hirari_forensic_journaler_start(journal, JOURNAL_PATH.as_ptr(), JOURNAL_PATH.len());
+            hirari_forensic_journaler_start(journal, path.as_ptr(), path.len());
         }
     }
     log(0, 0, "SYSTEM | RECOVERY | JOURNAL_STARTED");

@@ -7,7 +7,7 @@
 //! listing next to a project referenced by a plain file name was impossible
 //! even though the process' working directory was perfectly usable.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Directory that contains `path`; a bare relative file name resolves to `.`.
 pub(crate) fn parent_or_dot(path: &Path) -> &Path {
