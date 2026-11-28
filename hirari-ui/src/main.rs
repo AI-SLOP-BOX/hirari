@@ -88,6 +88,14 @@ fn main() {
     // can overwrite it; the poll surfaces the recovery path in the UI.
     let recovery_notice = diagnostics::rotate_previous_autosave();
     let worker_configured = configure_plugin_worker();
+    if worker_configured {
+        log::info!(
+            "plugin host worker resolved: {}",
+            std::env::var("HIRARI_PLUGIN_HOST_BIN").unwrap_or_default()
+        );
+    } else {
+        log::warn!("plugin host worker not found; plugin hosting is unavailable this session");
+    }
     if std::env::var("HIRARI_HEADLESS").as_deref() == Ok("1") {
         if !worker_configured {
             eprintln!("HIRARI_HEADLESS_INIT_FAILED worker=missing");
@@ -145,6 +153,7 @@ fn main() {
                 }
             }
             Err(error) => {
+                log::error!("native engine init failed: {error}");
                 eprintln!("HIRARI_HEADLESS_INIT_FAILED native_engine={error}");
                 std::process::exit(1);
             }

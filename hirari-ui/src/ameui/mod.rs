@@ -611,7 +611,10 @@ pub fn create_app(context: &StateContext, recovery_notice: Option<std::path::Pat
     #[cfg(not(test))]
     let (core, status) = match HirariCore::new() {
         Ok(core) => (Some(Rc::new(core)), String::from("ENGINE READY")),
-        Err(error) => (None, format!("ENGINE INIT FAILED: {error}")),
+        Err(error) => {
+            log::error!("native engine init failed: {error}");
+            (None, format!("ENGINE INIT FAILED: {error}"))
+        }
     };
     // Durable audio preferences apply once, right after the engine exists and
     // before the first poll: the stored device UID is matched against the
