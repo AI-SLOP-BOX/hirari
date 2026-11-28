@@ -144,7 +144,29 @@ impl HirariAmeApp {
             if self.pending_import.is_none() {
                 self.pending_import = Some(ticket);
             } else {
-                let _ = core.complete_region_import(ticket.0);
+                // A second import cannot be staged while one is pending.
+                // Finish it now and run the same success path as the polled
+                // ticket; re-queue it while the engine is still processing so
+                // the completion is not lost.
+                match core.complete_region_import(ticket.0) {
+                    0 => {
+                        if let Ok(mut slot) = self.library_ticket.lock() {
+                            *slot = Some(ticket);
+                        }
+                    }
+                    1 => {
+                        let _ = core.register_preview_audio(&ticket.1);
+                        self.status.set(format!(
+                            "IMPORTED: {}",
+                            std::path::Path::new(&ticket.1)
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| ticket.1.clone())
+                        ));
+                        self.refresh_arrange_state(&core);
+                    }
+                    _ => self.status.set("IMPORT FAILED".to_owned()),
+                }
             }
         }
         // Dropped-file imports complete asynchronously; poll the ticket

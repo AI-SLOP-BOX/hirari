@@ -319,7 +319,6 @@ impl HirariAmeApp {
                     if let Ok(mut versions) = self.moufu_remote_versions.lock() {
                         versions.retain(|source, _| inbound_sources.contains(source.as_str()));
                     }
-                    self.moufu_entity_ids.get();
                     let remote_source = self.moufu_remote_source.get();
                     if !remote_source.is_empty()
                         && !inbound_sources.contains(remote_source.as_str())

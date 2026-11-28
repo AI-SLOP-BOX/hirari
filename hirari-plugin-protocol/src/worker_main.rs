@@ -328,14 +328,16 @@ extern "C" fn backend_process(
     }
 }
 
-fn json_escape(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() + 2);
-    for &byte in bytes {
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x00..=0x1F => out.push_str(&format!("\\u{byte:04x}")),
-            _ => out.push(byte as char),
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0000}'..='\u{001f}' => {
+                out.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            _ => out.push(character),
         }
     }
     out
@@ -357,11 +359,16 @@ fn probe_print(parameters: &[crate::mailbox::PluginParameterInfo]) -> bool {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(info.unit.len());
+        // Parameter names arrive as plugin-provided UTF-8; decode them before
+        // escaping so multibyte names keep their characters instead of being
+        // Latin-1-mangled byte by byte.
+        let name = String::from_utf8_lossy(&info.name[..name_len]);
+        let unit = String::from_utf8_lossy(&info.unit[..unit_len]);
         line.push_str(&format!(
             "{{\"id\":{},\"name\":\"{}\",\"unit\":\"{}\",\"min\":{},\"max\":{},\"default\":{},\"flags\":{}}}",
             info.id,
-            json_escape(&info.name[..name_len]),
-            json_escape(&info.unit[..unit_len]),
+            json_escape(&name),
+            json_escape(&unit),
             info.min_value,
             info.max_value,
             info.default_value,
