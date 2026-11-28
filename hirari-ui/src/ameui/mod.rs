@@ -581,6 +581,12 @@ pub struct HirariAmeApp {
     /// Newest crash report from previous sessions, surfaced once at startup.
     crash_notice: Option<std::path::PathBuf>,
     recovery_seen: Cell<bool>,
+    /// Engine project generation captured at the last durable save; the
+    /// close guard compares it against the live generation. Shared so view
+    /// closures can mark the project clean after their own saves.
+    dirty_baseline: Rc<Cell<u64>>,
+    /// Raised while the unsaved-changes confirm overlay is visible.
+    close_confirm: State<bool>,
 }
 
 /// Session autosave cadence. The autosave is atomic (`save_project` writes
@@ -877,7 +883,12 @@ pub fn create_app(
         recovery_notice,
         crash_notice,
         recovery_seen: Cell::new(false),
+        dirty_baseline: Rc::new(Cell::new(0)),
+        close_confirm: context.state(false),
     };
+    // The initial project state is clean by definition; every later durable
+    // save/open/new updates the baseline again (close_guard).
+    app.mark_project_clean();
     // A bundled starter arrangement can be opened directly for visual review
     // without changing the normal first-run Genesis flow.
     if let Ok(template) = std::env::var("HIRARI_PREVIEW_TEMPLATE") {
@@ -905,6 +916,7 @@ pub fn create_app(
                     }
                     app.tracks.set(tracks);
                     app.show_genesis.set(false);
+                    app.mark_project_clean();
                     app.status.set(format!("{} PREVIEW", template.trim()));
                 }
                 Err(error) => eprintln!("Hirari preview template failed: {error}"),

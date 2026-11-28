@@ -52,6 +52,7 @@ impl HirariAmeApp {
         let save_path = self.project_path.clone();
         let save_pending = self.pending_save.clone();
         let save_status = self.status.clone();
+        let save_baseline = self.dirty_baseline.clone();
         let save_button = ButtonView::new("Save")
             .content(icon("save"))
             .tooltip("Save project")
@@ -64,6 +65,7 @@ impl HirariAmeApp {
                     Some(path) => {
                         if core.save_project(&path) {
                             *save_path.borrow_mut() = Some(path.clone());
+                            save_baseline.set(core.project_generation());
                             save_status.set(format!(
                                 "SAVED {}",
                                 std::path::Path::new(&path)
@@ -92,6 +94,7 @@ impl HirariAmeApp {
             });
         let new_core = self.core.clone();
         let new_path = self.project_path.clone();
+        let new_baseline = self.dirty_baseline.clone();
         let new_selected = self.selected_clip.clone();
         let new_status = self.status.clone();
         let new_show_genesis = self.show_genesis.clone();
@@ -104,6 +107,7 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 if let Some(core) = &new_core {
                     core.new_project();
+                    new_baseline.set(core.project_generation());
                     *new_path.borrow_mut() = None;
                     new_selected.set(None);
                     new_show_genesis.set(true);
@@ -140,14 +144,32 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 spotlight_state.set(!spotlight_state.get());
             });
-        let exit_state = self.exit_requested.clone();
+        // Close routes through the unsaved-changes guard: dirty projects
+        // raise the confirm overlay instead of exiting immediately.
+        let close_core = self.core.clone();
+        let close_baseline = self.dirty_baseline.clone();
+        let close_confirm_state = self.close_confirm.clone();
+        let close_exit_state = self.exit_requested.clone();
+        let close_status = self.status.clone();
         let close_button = ButtonView::new("Close")
             .content(icon("close"))
             .tooltip("Close Hirari")
             .action_id("window.close")
             .small()
             .ghost()
-            .on_press(move |_| exit_state.set(true));
+            .on_press(move |_| {
+                let dirty = close_core
+                    .as_ref()
+                    .is_some_and(|core| core.project_generation() != close_baseline.get());
+                if dirty {
+                    close_confirm_state.set(true);
+                    close_status
+                        .set("UNSAVED CHANGES — SAVE / DISCARD / CANCEL".to_owned());
+                    log::warn!("close requested with unsaved changes; confirm overlay raised");
+                } else {
+                    close_exit_state.set(true);
+                }
+            });
         let undo_core = self.core.clone();
         let undo_status = self.status.clone();
         let undo_button = ButtonView::new("Undo")

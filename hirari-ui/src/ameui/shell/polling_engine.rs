@@ -244,6 +244,7 @@ impl HirariAmeApp {
         {
             let path = path.to_string_lossy().into_owned();
             if core.load_project(&path) {
+                self.mark_project_clean();
                 *self.project_path.borrow_mut() = Some(path.clone());
                 self.selected_clip.set(None);
                 self.show_genesis.set(false);
@@ -423,6 +424,9 @@ impl HirariAmeApp {
         self.autosave_due.set(std::time::Instant::now() + AUTOSAVE_INTERVAL);
         let path = crate::diagnostics::autosave_path();
         if core.save_project(&path.to_string_lossy()) {
+            // The autosave is durable; the close guard treats this state as
+            // saved so a later close only warns about changes made since.
+            self.mark_project_clean();
             log::info!("session autosave written: {}", path.display());
         } else {
             log::warn!("session autosave failed: {}", path.display());
