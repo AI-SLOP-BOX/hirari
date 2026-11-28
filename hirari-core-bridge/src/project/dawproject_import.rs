@@ -61,8 +61,10 @@ pub fn import_dawproject_file(
     }
     let mut archive_names = std::collections::HashSet::with_capacity(archive.len());
     for name in archive.file_names() {
-        if !archive_names.insert(name.to_owned()) {
-            bail!("DAWproject contains a duplicate archive entry: {name}");
+        let name = name.map_err(anyhow::Error::msg)
+            .context("DAWproject archive entry is unreadable")?;
+        if !archive_names.insert(name.into_owned()) {
+            bail!("DAWproject contains a duplicate archive entry");
         }
     }
     let project_xml = read_zip_text(&mut archive, "project.xml", 64 * 1024 * 1024)?;

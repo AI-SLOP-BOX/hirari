@@ -88,7 +88,12 @@ pub(in crate::dawproject) fn read_zip_text_optional<R: Read + Seek>(
     name: &str,
     limit: u64,
 ) -> Result<Option<String>> {
-    if !archive.file_names().any(|entry| entry == name) {
+    // zip 9.x makes the name iterator fallible: unreadable local headers
+    // yield Err entries, which count as "not present" for the lookup.
+    if !archive
+        .file_names()
+        .any(|entry| entry.as_ref().map(|candidate| candidate == name).unwrap_or(false))
+    {
         return Ok(None);
     }
     read_zip_text(archive, name, limit).map(Some)

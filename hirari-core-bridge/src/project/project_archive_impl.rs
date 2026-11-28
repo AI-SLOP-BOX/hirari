@@ -286,13 +286,18 @@ impl ProjectArchive {
         let mut names = BTreeSet::new();
         for index in 0..archive.len() {
             let member = archive.by_index(index)?;
-            if !names.insert(member.name().to_owned()) {
+            // zip 9.x returns the member name as a fallible iterator entry:
+            // unreadable local headers surface as errors, not empty names.
+            let name = member.name().map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            if !names.insert(name.into_owned()) {
                 bail!("project package contains a duplicate ZIP member");
             }
         }
+        let project_json = String::from("project.json");
+        let manifest_json = String::from("manifest.json");
         if names.len() != expected_count
-            || !names.contains("project.json")
-            || !names.contains("manifest.json")
+            || !names.contains(&project_json)
+            || !names.contains(&manifest_json)
         {
             bail!("project package member list does not match its manifest");
         }
