@@ -142,4 +142,31 @@ mod tests {
         app.confirm_close_discard();
         assert!(app.exit_requested.get() && !app.close_confirm.get());
     }
+
+    #[test]
+    fn overlay_buttons_route_through_action_invoked_events() {
+        let mut app = test_app();
+        let Some(core) = app.core.as_ref() else {
+            panic!("headless core must initialize for this test");
+        };
+        // The overlay buttons carry only action ids; the single close-guard
+        // implementations must fire through on_event — not view-layer
+        // closures — so this pins the exact event contract the runtime uses.
+        let invoked = |action_id: &str| ame_ui::event::AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: action_id.to_owned(),
+            value: None,
+        };
+
+        // CANCEL keeps the app open and clears the overlay.
+        core.add_track(0);
+        app.request_close();
+        app.on_event(&invoked("close.cancel"));
+        assert!(!app.close_confirm.get() && !app.exit_requested.get());
+
+        // DISCARD exits without saving.
+        app.request_close();
+        app.on_event(&invoked("close.discard"));
+        assert!(app.exit_requested.get() && !app.close_confirm.get());
+    }
 }
