@@ -318,9 +318,9 @@ impl StreamingRecordingWriter {
         if final_path.as_os_str().is_empty() || final_path.extension().is_none() {
             return Err(RecordingStreamError::Io("recording path is invalid".into()));
         }
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        // `parent_or_dot`: a bare relative file name must create_dir_all(".")
+        // — which is a no-op — instead of "", which fails with ENOENT.
+        fs::create_dir_all(crate::support_parent_dir::parent_or_dot(&final_path))?;
         let mut temp_path = final_path.clone();
         let extension = temp_path
             .extension()
@@ -534,7 +534,7 @@ fn publish_recording_without_replace(source: &Path, destination: &Path) -> io::R
 
 #[cfg(unix)]
 fn sync_parent_directory(path: &Path) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent =crate::support_parent_dir::parent_or_dot(path);
     File::open(parent)?.sync_all()
 }
 

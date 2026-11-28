@@ -36,7 +36,7 @@ pub fn validate_command_path(
                 .canonicalize()
                 .map_err(|error| BridgeError::new("path_unavailable", error.to_string()))
         } else {
-            let parent = joined.parent().unwrap_or_else(|| Path::new("."));
+            let parent = crate::support_parent_dir::parent_or_dot(&joined);
             let parent = parent
                 .canonicalize()
                 .map_err(|error| BridgeError::new("path_unavailable", error.to_string()))?;

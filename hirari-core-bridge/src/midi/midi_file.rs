@@ -735,7 +735,7 @@ pub fn write_standard_midi_with_maps(
         file_data.extend_from_slice(&track_chunk(encoded));
     }
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(path);
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let name = path
         .file_name()

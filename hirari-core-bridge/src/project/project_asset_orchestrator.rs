@@ -269,7 +269,7 @@ fn sync_directory(path: &Path) -> bool {
 }
 
 fn cleanup_stale_compatibility_temps(destination: &Path) -> std::io::Result<()> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(destination);
     let Some(file_name) = destination.file_name().and_then(|name| name.to_str()) else {
         return Ok(());
     };

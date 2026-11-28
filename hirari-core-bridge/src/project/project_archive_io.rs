@@ -145,7 +145,7 @@ pub(crate) fn verify_packaged_project_member_paths(
 }
 
 pub(crate) fn package_temp_path(destination: &Path) -> PathBuf {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(destination);
     let name = destination
         .file_name()
         .and_then(|name| name.to_str())
@@ -239,7 +239,8 @@ pub(crate) fn sync_directory(_path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
-    sync_directory(path.parent().unwrap_or_else(|| Path::new(".")))
+    // `parent_or_dot`: a bare relative file name must sync the cwd, not "".
+    sync_directory(crate::support_parent_dir::parent_or_dot(path))
 }
 
 pub(crate) fn sync_directory_tree(root: &Path) -> Result<()> {

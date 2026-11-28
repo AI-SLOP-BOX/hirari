@@ -12,7 +12,7 @@ impl ProjectArchive {
         if project_file.as_os_str().is_empty() {
             bail!("project file path is empty");
         }
-        let project_root = project_file.parent().unwrap_or_else(|| Path::new("."));
+        let project_root = crate::support_parent_dir::parent_or_dot(project_file);
         let mut paths = BTreeSet::new();
         for region in &project.regions {
             if !region.path.trim().is_empty() {
@@ -116,7 +116,7 @@ impl ProjectArchive {
             // absolute paths.
             let mut packaged_project: serde_json::Value =
                 serde_json::from_slice(project_json).context("invalid project JSON")?;
-            let project_root = project_file.parent().unwrap_or_else(|| Path::new("."));
+            let project_root = crate::support_parent_dir::parent_or_dot(project_file);
             rewrite_packaged_project_paths(&mut packaged_project, project_root, &manifest);
             atomic_write(
                 &temp.join("project.json"),
@@ -171,7 +171,7 @@ impl ProjectArchive {
                 destination.display()
             );
         }
-        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let parent = crate::support_parent_dir::parent_or_dot(destination);
         fs::create_dir_all(parent)?;
         let temp = package_temp_path(destination);
         let manifest = Self::plan(project_file, project)?;
@@ -183,7 +183,7 @@ impl ProjectArchive {
         }
         let mut packaged_project: serde_json::Value =
             serde_json::from_slice(project_json).context("invalid project JSON")?;
-        let project_root = project_file.parent().unwrap_or_else(|| Path::new("."));
+        let project_root = crate::support_parent_dir::parent_or_dot(project_file);
         rewrite_packaged_project_paths(&mut packaged_project, project_root, &manifest);
         let packaged_project = serde_json::to_vec_pretty(&packaged_project)?;
 

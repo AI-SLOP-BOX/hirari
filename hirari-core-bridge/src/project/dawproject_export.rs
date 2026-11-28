@@ -20,13 +20,13 @@ pub fn export_dawproject_file(
     if destination.as_os_str().is_empty() {
         bail!("DAWproject destination must not be empty");
     }
-    let source_root = source_project.parent().unwrap_or_else(|| Path::new("."));
+    let source_root = crate::support_parent_dir::parent_or_dot(source_project);
     let (project_xml, media) = build_project_xml(document, source_root)?;
     let metadata_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MetaData><Title>{}</Title></MetaData>",
         escape_xml(&document.metadata.name)
     );
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(destination);
     fs::create_dir_all(parent)
         .with_context(|| format!("could not create export directory {}", parent.display()))?;
     let temporary = temporary_path(destination);

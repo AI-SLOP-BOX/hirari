@@ -33,7 +33,7 @@ pub fn import_dawproject_file(
     {
         bail!("target project sample rate is invalid");
     }
-    let destination_parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let destination_parent = crate::support_parent_dir::parent_or_dot(destination);
     fs::create_dir_all(destination_parent).with_context(|| {
         format!(
             "could not create project directory {}",

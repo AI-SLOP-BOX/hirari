@@ -257,7 +257,7 @@ fn wav_metadata(bytes: &[u8]) -> (Option<u32>, Option<u16>, Option<u64>) {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(path);
     create_dir_all(parent)?;
     let temp = parent.join(format!(
         ".{}.tmp-{}-{}",

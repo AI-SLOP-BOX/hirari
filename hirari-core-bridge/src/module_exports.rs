@@ -20,6 +20,8 @@ pub mod arranger;
 pub mod articulations;
 #[path = "support/asset.rs"]
 pub mod asset;
+#[path = "support/parent_dir.rs"]
+pub mod support_parent_dir;
 #[path = "engine/atomic_parameter.rs"]
 pub mod atomic_parameter;
 #[path = "project/auto_arrangement.rs"]

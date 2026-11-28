@@ -175,7 +175,7 @@ impl Drop for OutputPublicationLock {
 
 #[cfg(unix)]
 fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(path);
     File::open(parent)?.sync_all()
 }
 

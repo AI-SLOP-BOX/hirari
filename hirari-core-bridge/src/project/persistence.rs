@@ -134,7 +134,7 @@ impl PersistenceOrchestrator {
     /// Invalid or partially-written files are deliberately ignored.
     pub fn recovery_candidates(path: &str) -> Result<Vec<RecoveryCandidate>> {
         let primary = Path::new(path);
-        let parent = primary.parent().unwrap_or_else(|| Path::new("."));
+        let parent = crate::support_parent_dir::parent_or_dot(primary);
         let stem = primary
             .file_name()
             .and_then(|name| name.to_str())
@@ -471,7 +471,7 @@ fn backup_path(primary: &Path, generation: u32) -> PathBuf {
 }
 
 fn cleanup_stale_save_temps(primary: &Path) -> io::Result<()> {
-    let parent = primary.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(primary);
     let Some(file_name) = primary.file_name().and_then(|name| name.to_str()) else {
         return Ok(());
     };
@@ -532,7 +532,7 @@ fn save_owner_process_alive(_pid: &str) -> bool {
 
 #[cfg(unix)]
 fn sync_parent_directory(path: &Path) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = crate::support_parent_dir::parent_or_dot(path);
     File::open(parent)?.sync_all()
 }
 
