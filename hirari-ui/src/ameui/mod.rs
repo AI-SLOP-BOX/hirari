@@ -578,6 +578,8 @@ pub struct HirariAmeApp {
     autosave_due: Cell<std::time::Instant>,
     /// Path surfaced once when a previous session's autosave was preserved.
     recovery_notice: Option<std::path::PathBuf>,
+    /// Newest crash report from previous sessions, surfaced once at startup.
+    crash_notice: Option<std::path::PathBuf>,
     recovery_seen: Cell<bool>,
 }
 
@@ -597,7 +599,11 @@ fn core_for_headless() -> Option<Rc<HirariCore>> {
 
 /// Build the app on the event-loop (main) thread, where the engine must live.
 /// In unit test builds this never opens a physical audio device.
-pub fn create_app(context: &StateContext, recovery_notice: Option<std::path::PathBuf>) -> HirariAmeApp {
+pub fn create_app(
+    context: &StateContext,
+    recovery_notice: Option<std::path::PathBuf>,
+    crash_notice: Option<std::path::PathBuf>,
+) -> HirariAmeApp {
     let preview_screen = std::env::var("HIRARI_PREVIEW_SCREEN").unwrap_or_default();
     let preview_screen = match preview_screen.as_str() {
         "ARRANGE" | "MIXER" | "MIDI" | "AUDIO" | "PLUGINS" | "MASTER" | "PROJECT" => preview_screen,
@@ -869,6 +875,7 @@ pub fn create_app(context: &StateContext, recovery_notice: Option<std::path::Pat
         tick: 0,
         autosave_due: Cell::new(std::time::Instant::now() + AUTOSAVE_INTERVAL),
         recovery_notice,
+        crash_notice,
         recovery_seen: Cell::new(false),
     };
     // A bundled starter arrangement can be opened directly for visual review
@@ -908,8 +915,17 @@ pub fn create_app(context: &StateContext, recovery_notice: Option<std::path::Pat
 }
 
 /// Run the AmeUI shell. Called from `main` under the `ameui` feature.
-pub fn run(recovery_notice: Option<std::path::PathBuf>) {
-    if let Err(error) = ame_ui::app::run_with(move |context| create_app(context, recovery_notice.clone())) {
+pub fn run(
+    recovery_notice: Option<std::path::PathBuf>,
+    crash_notice: Option<std::path::PathBuf>,
+) {
+    if let Err(error) = ame_ui::app::run_with(move |context| {
+        create_app(
+            context,
+            recovery_notice.clone(),
+            crash_notice.clone(),
+        )
+    }) {
         eprintln!("Hirari AmeUI event loop failed: {error}");
     }
 }
@@ -922,7 +938,7 @@ mod headless_harness_tests {
     fn app_builds_and_lays_out_at_default_viewport() {
         let (app, _context) = {
             let context = ame_ui::app::StateContext::default();
-            let app = create_app(&context, None);
+            let app = create_app(&context, None, None);
             (app, context)
         };
         let viewport = ame_ui::app::Viewport {

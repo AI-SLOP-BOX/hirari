@@ -110,6 +110,26 @@ impl HirariAmeApp {
                     new_status.set("NEW PROJECT".to_owned());
                 }
             });
+        // A previous session left an autosave: offer the one-click recovery
+        // path through the normal open pipeline (dialog results are processed
+        // by the poll, so the engine is never touched on this thread).
+        let recover_pending = self.pending_open.clone();
+        let recover_path = self.recovery_notice.clone();
+        let recover_status = self.status.clone();
+        let recover_button = ButtonView::new("Recover")
+            .content(icon("new"))
+            .tooltip("Open the autosaved project from the last session")
+            .action_id("project.recover")
+            .small()
+            .ghost()
+            .on_press(move |_| {
+                if let Some(path) = recover_path.clone() {
+                    if let Ok(mut slot) = recover_pending.lock() {
+                        *slot = Some(path);
+                    }
+                    recover_status.set("OPENING AUTOSAVE…".to_owned());
+                }
+            });
         let spotlight_state = self.show_spotlight.clone();
         let spotlight_button = ButtonView::new("CMD+K")
             .content(icon("command"))
@@ -206,8 +226,11 @@ impl HirariAmeApp {
             menu,
             View::Spacer,
         ];
-        let action_buttons: Vec<View> = vec![
-            open_button.into(),
+        let mut action_buttons: Vec<View> = vec![open_button.into()];
+        if self.recovery_notice.is_some() {
+            action_buttons.push(recover_button.into());
+        }
+        action_buttons.extend([
             save_button.into(),
             new_button.into(),
             focus_button.into(),
@@ -215,7 +238,7 @@ impl HirariAmeApp {
             redo_button.into(),
             spotlight_button.into(),
             close_button.into(),
-        ];
+        ]);
         for (index, button) in action_buttons.into_iter().enumerate() {
             if index > 0 {
                 header_items.push(View::Spacer.frame(Some(6), None));

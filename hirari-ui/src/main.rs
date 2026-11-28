@@ -87,6 +87,10 @@ fn main() {
     // Preserve the previous session's autosave before this session's timer
     // can overwrite it; the poll surfaces the recovery path in the UI.
     let recovery_notice = diagnostics::rotate_previous_autosave();
+    let crash_notice = diagnostics::latest_crash_report();
+    if let Some(report) = &crash_notice {
+        log::warn!("a crash report exists from a previous session: {}", report.display());
+    }
     let worker_configured = configure_plugin_worker();
     if worker_configured {
         log::info!(
@@ -160,5 +164,5 @@ fn main() {
         }
         return;
     }
-    ameui::run(recovery_notice);
+    ameui::run(recovery_notice, crash_notice);
 }

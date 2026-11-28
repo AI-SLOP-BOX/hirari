@@ -94,6 +94,39 @@ fn epoch_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// Caps the session log at one rotated generation: a `hirari.log` larger
+/// than 10 MiB is renamed to `hirari.log.1` (replacing the previous
+/// generation) before the new session appends. Without this the log grows
+/// unbounded across a long-lived install.
+fn rotate_session_log() {
+    let path = log_file_path();
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return;
+    };
+    if metadata.len() <= 10 * 1024 * 1024 {
+        return;
+    }
+    let rotated = path.with_extension("log.1");
+    let _ = std::fs::remove_file(&rotated);
+    if std::fs::rename(&path, &rotated).is_ok() {
+        // `log` is not installed yet, so this lands in the next session's
+        // first lines only if called again; report through stderr for now.
+        eprintln!("rotated {} to {}", path.display(), rotated.display());
+    }
+}
+
+/// The most recent crash report, if any. Surfaced once at startup so a user
+/// reporting a bug knows a report exists on disk.
+pub fn latest_crash_report() -> Option<PathBuf> {
+    let entries = std::fs::read_dir(crash_dir()).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok().map(|meta| (meta, entry.path())))
+        .filter(|(meta, _)| meta.is_file())
+        .max_by_key(|(meta, _)| meta.modified().ok())
+        .map(|(_, path)| path)
+}
+
 fn open_log_file() -> Option<File> {
     std::fs::create_dir_all(log_dir()).ok()?;
     OpenOptions::new().create(true).append(true).open(log_file_path()).ok()
@@ -102,6 +135,7 @@ fn open_log_file() -> Option<File> {
 /// Installs the file logger and the panic hook. Call once, before any other
 /// startup work, so panics during initialization are also captured.
 pub fn install() {
+    rotate_session_log();
     let _ = LOGGER.set(FileLogger {
         file: Mutex::new(open_log_file()),
     });

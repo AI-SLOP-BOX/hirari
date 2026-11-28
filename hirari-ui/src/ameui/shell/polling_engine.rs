@@ -403,14 +403,18 @@ impl HirariAmeApp {
     /// rotate_previous_autosave` preserved the crashed session's copy on the
     /// next startup.
     fn poll_autosave(&self, core: &HirariCore) {
-        if let Some(path) = self.recovery_notice.as_ref() {
-            if !self.recovery_seen.get() {
+        if !self.recovery_seen.get() {
+            if let Some(path) = self.recovery_notice.as_ref() {
                 self.recovery_seen.set(true);
                 self.status.set(format!(
                     "AUTOSAVE RECOVERY AVAILABLE: {}",
                     path.display()
                 ));
                 log::warn!("recovery autosave surfaced to the UI: {}", path.display());
+            } else if let Some(report) = self.crash_notice.as_ref() {
+                self.recovery_seen.set(true);
+                self.status.set("LAST SESSION CRASHED — see the log directory".to_owned());
+                log::warn!("crash report surfaced to the UI: {}", report.display());
             }
         }
         if std::time::Instant::now() < self.autosave_due.get() {
