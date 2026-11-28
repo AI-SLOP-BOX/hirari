@@ -943,8 +943,57 @@ pub fn run(
 }
 
 #[cfg(test)]
+mod visual_audit;
+
+#[cfg(test)]
+impl HirariAmeApp {
+    pub(crate) fn audit_track_count(&self) -> usize {
+        self.tracks.get().len()
+    }
+}
+
+#[cfg(test)]
 mod headless_harness_tests {
     use super::*;
+
+    #[test]
+    fn eq_dock_shows_chart_when_tracks_exist() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let Some(core) = app.core.as_ref() else {
+            panic!("headless core must initialize");
+        };
+        core.add_track(0);
+        app.tracks.set(parse_arrange_tracks(
+            &core.get_project_layout_json(),
+            |samples| core.samples_to_beats(samples),
+        ));
+        assert!(!app.tracks.get().is_empty());
+        let harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                height: 1000,
+            },
+        )
+        .expect("harness must build");
+        fn walk_eq(node: &ame_ui::view::ViewNode, found: &mut bool) {
+            if let ame_ui::view::ViewKind::Caption(text) = &node.kind {
+                if text.contains("Create a track to add EQ") {
+                    *found = true;
+                }
+            }
+            for child in &node.children {
+                walk_eq(child, found);
+            }
+        }
+        let mut found = false;
+        walk_eq(&harness.tree().root, &mut found);
+        assert!(
+            !found,
+            "EQ dock must not show the empty state once tracks exist"
+        );
+    }
 
     #[test]
     fn app_builds_and_lays_out_at_default_viewport() {

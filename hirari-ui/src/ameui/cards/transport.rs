@@ -193,7 +193,11 @@ impl HirariAmeApp {
                 View::from(loop_button).frame(Some(button_size), Some(40)),
             ],
         }
-        .frame(Some(234), Some(44));
+        .frame(Some(224), Some(44));
+        // Readout frames must fit their longest realistic text: "999.9.9" at
+        // 23px and "299.9" at 18px. The old 108/78px frames truncated both —
+        // the tempo readout rendered as "12…" for 120 BPM — and the position
+        // digits painted over the tempo control next door.
         let position = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
@@ -202,16 +206,16 @@ impl HirariAmeApp {
                 View::Caption("BAR · BEAT · TICK".to_owned()).font_size(9),
             ],
         }
-        .frame(Some(108), Some(48));
+        .frame(Some(120), Some(48));
         let tempo_value = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
             children: vec![
-                View::Text(format!("{tempo:.3}")).font_size(18),
+                View::Text(format!("{tempo:.1}")).font_size(18),
                 View::Caption("BPM".to_owned()).font_size(9),
             ],
         }
-        .frame(Some(78), Some(48));
+        .frame(Some(72), Some(48));
         let tempo_control = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
@@ -229,29 +233,53 @@ impl HirariAmeApp {
                 View::Caption("SIG".to_owned()).font_size(9),
             ],
         }
-        .frame(Some(36), Some(48));
+        // "12/8" at 16px does not fit 36px.
+        .frame(Some(48), Some(48));
+        // Compact key notation ("Am", not "A min"): the long form wrapped
+        // into two lines inside the 48px slot and painted over the card edge.
         let key = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
             children: vec![
-                View::Text("A min".to_owned()).font_size(14),
+                View::Text("Am".to_owned()).font_size(14),
                 View::Caption("KEY".to_owned()).font_size(9),
             ],
         }
-        .frame(Some(46), Some(48));
-        let transport = View::HStack(vec![
-            buttons,
-            View::Spacer.frame(Some(36), None),
-            position,
-            View::Spacer.frame(Some(0), None),
-            tempo_control,
-            tempo_value,
-            signature,
-            key,
-            View::Caption(format!("{sample_rate:.0} Hz"))
-                .font_size(9)
-                .frame(Some(48), None),
-        ]);
+        .frame(Some(40), Some(48));
+        // Before the engine reports a rate the label showed "0 Hz"; show a
+        // placeholder instead of a false number.
+        let sample_rate_label = if sample_rate > 0.0 {
+            format!("{sample_rate:.0} Hz")
+        } else {
+            "— Hz".to_owned()
+        };
+        // The whole row must fit the transport surface's content area
+        // (surface width minus 28px of padding, 644px at the default
+        // viewport). Anything wider gets flex-compressed and every readout
+        // truncates, so the frames here sum to at most that budget.
+        // Explicit spacing 0: View::HStack carries a default 10px gap which
+        // added 80px here and flex-compressed every readout into ellipses
+        // ("120.0" → "12…"). The spacers below own all separation.
+        let transport = View::Stack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing: 0,
+            children: vec![
+                buttons,
+                View::Spacer.frame(Some(6), None),
+                position,
+                View::Spacer.frame(Some(6), None),
+                tempo_control,
+                tempo_value,
+                View::Spacer.frame(Some(6), None),
+                signature,
+                View::Spacer.frame(Some(6), None),
+                key,
+                View::Spacer.frame(Some(6), None),
+                View::Caption(sample_rate_label)
+                    .font_size(9)
+                    .frame(Some(48), None),
+            ],
+        };
         let transport_accessories = View::HStack(vec![
             View::from(metro_button).frame(Some(30), Some(40)),
             View::Spacer.frame(Some(6), None),

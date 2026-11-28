@@ -1,0 +1,126 @@
+//! Opt-in visual audit: renders the shell headlessly to a PNG so GUI
+//! regressions can be inspected without a window. Inert unless
+//! `HIRARI_SHOT` is set (path of the output PNG). Optional:
+//! `HIRARI_SHOT_CLICK` — comma-separated button labels to press before
+//! rendering (each click pumps the poll cadence via tick messages);
+//! `HIRARI_SHOT_CLICK2` — same, after the first batch;
+//! `HIRARI_SHOT_BOUNDS` — print measured text/button bounds;
+//! `HIRARI_SHOT_DUMP=<needle>` — dump tree node kinds matching a needle.
+#[cfg(test)]
+mod tests {
+    use ame_ui::app::App as _;
+    #[test]
+    fn render_shell_png_when_requested() {
+        if std::env::var("HIRARI_SHOT").is_err() {
+            return;
+        }
+        let child = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run_audit)
+            .expect("spawn audit thread");
+        child.join().expect("audit thread must not panic");
+    }
+
+    fn run_audit() {
+        let dir = std::env::temp_dir().join(format!("hirari-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("HIRARI_LOG_DIR", dir.join("logs"));
+        std::env::set_var("HIRARI_CONFIG_DIR", dir.join("config"));
+        let context = ame_ui::app::StateContext::default();
+        let app = crate::ameui::create_app(&context, None, None);
+        let viewport = ame_ui::app::Viewport { width: 1600, height: 1000 };
+        let mut harness =
+            ame_ui::testing::UiTestHarness::new(app, viewport).expect("harness must build");
+        let out = std::env::var("HIRARI_SHOT").unwrap_or_else(|_| "/tmp/hirari-shot.png".into());
+        if let Ok(clicks) = std::env::var("HIRARI_SHOT_CLICK") {
+            for label in clicks.split(',') {
+                let id = harness
+                    .find_button(label)
+                    .unwrap_or_else(|| panic!("button {label} not found"));
+                let clicked = harness.click_button(id).expect("click");
+                assert!(clicked, "button {label} must be clickable");
+                // Let the poll tick run so template creation and layout apply.
+                let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
+                // Pump the poll cadence exactly like the native ticker does,
+                // so async flows (template creation) reach their settle state.
+                for _ in 0..30 {
+                    harness.app_mut().on_event(&ame_ui::event::AmeEvent::AppMessage(
+                        "tick".to_owned(),
+                    ));
+                }
+            }
+        }
+        harness
+            .render_frame_png(std::path::Path::new(&out))
+            .expect("render must succeed");
+        if std::env::var("HIRARI_SHOT_BOUNDS").is_ok() {
+            let tree = harness.tree();
+            fn walk<'a>(node: &'a ame_ui::view::ViewNode, out: &mut Vec<(String, ame_ui::view::ViewId, String)>) {
+                let label = match &node.kind {
+                    ame_ui::view::ViewKind::Text(text) => Some(text.clone()),
+                    ame_ui::view::ViewKind::TextSized { text, .. } => Some(format!("[ts]{text}")),
+                    ame_ui::view::ViewKind::Caption(text) => Some(format!("[cap]{text}")),
+                    ame_ui::view::ViewKind::Title(text) => Some(format!("[title]{text}")),
+                    ame_ui::view::ViewKind::Button { label, .. } => Some(format!("[btn]{label}")),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    out.push((label, node.id, String::new()));
+                }
+                for child in &node.children {
+                    walk(child, out);
+                }
+            }
+            let mut found = Vec::new();
+            walk(&tree.root, &mut found);
+            if std::env::var("HIRARI_SHOT_DUMP").is_ok() {
+                fn dump(node: &ame_ui::view::ViewNode, depth: usize, out: &mut Vec<String>) {
+                    let kind = match &node.kind {
+                        ame_ui::view::ViewKind::Text(t) => format!("Text({t:?})"),
+                        ame_ui::view::ViewKind::Caption(t) => format!("Caption({t:?})"),
+                        ame_ui::view::ViewKind::Button { label, .. } => format!("Button({label:?})"),
+                        other => format!("{other:?}").split('(').next().unwrap_or("?").to_string(),
+                    };
+                    out.push(format!("{}{}", "  ".repeat(depth), kind));
+                    if out.len() < 4000 {
+                        for child in &node.children {
+                            dump(child, depth + 1, out);
+                        }
+                    }
+                }
+                let mut dump_out = Vec::new();
+                dump(&tree.root, 0, &mut dump_out);
+                let needle = std::env::var("HIRARI_SHOT_DUMP").unwrap_or_default();
+                for line in &dump_out {
+                    if needle == "all" || line.contains(&needle) {
+                        println!("DUMP {line}");
+                    }
+                }
+            }
+            for (label, id, _) in found {
+                let bounds = harness.layout_bounds(id);
+                println!("BOUNDS {label:?} id={:?} bounds={bounds:?}", id.0);
+            }
+        }
+        if let Ok(extra) = std::env::var("HIRARI_SHOT_CLICK2") {
+            for label in extra.split(',') {
+                if let Some(id) = harness.find_button(label) {
+                    let _ = harness.click_button(id);
+                    for _ in 0..10 {
+                        harness.app_mut().on_event(&ame_ui::event::AmeEvent::AppMessage(
+                            "tick".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        harness
+            .render_frame_png(std::path::Path::new(&out))
+            .expect("render must succeed");
+        println!(
+            "TRACKS {}",
+            harness.app().audit_track_count()
+        );
+        println!("rendered {out}");
+    }
+}

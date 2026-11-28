@@ -244,8 +244,15 @@ impl HirariAmeApp {
                 View::Text("HIRARI".to_owned()).font_size(18),
                 View::Caption("DAW".to_owned()),
             ]),
-            View::Spacer.frame(Some(73), None),
+            // Flexible spacers on both sides: fixed ones squeezed the brand
+            // when the project name joined the flow.
+            View::Spacer,
             menu,
+            // The project name sits in the header flow right after the menus.
+            // The old absolute placement (left = 55% of the viewport) collides
+            // with the Help label at every realistic window width.
+            View::Spacer.frame(Some(14), None),
+            project_menu.into(),
             View::Spacer,
         ];
         let mut action_buttons: Vec<View> = vec![open_button.into()];
@@ -267,15 +274,6 @@ impl HirariAmeApp {
             }
             header_items.push(button);
         }
-        View::ZStack(vec![
-            View::HStack(header_items),
-            View::Positioned {
-                top: Some(8),
-                right: None,
-                bottom: None,
-                left: Some(self.viewport_width.get().saturating_mul(55) / 100),
-                child: Box::new(project_menu.into()),
-            },
-        ])
+        View::HStack(header_items)
     }
 }

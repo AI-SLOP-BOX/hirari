@@ -169,7 +169,7 @@ impl HirariAmeApp {
             toolbar_items.push(View::from(button).frame(Some(36), Some(38)));
         }
         toolbar_items.push(View::from(snap_button).frame(Some(116), Some(38)));
-        toolbar_items.push(View::Spacer.frame(Some(8), None));
+        toolbar_items.push(View::Spacer.frame(Some(4), None));
         let grid_state = self.arrange_grid_visible.clone();
         let grid_visible = self.arrange_grid_visible.get();
         let grid_button = ButtonView::new("Grid")
@@ -196,13 +196,13 @@ impl HirariAmeApp {
                 .flat_map(|track| track.clips.iter())
                 .map(|clip| clip.start_beat + clip.length_beats)
                 .fold(224.0_f32, f32::max);
-            let overview_width = 332.0_f32;
+            let overview_width = 272.0_f32;
             let overview_height = 28.0_f32;
             let overview_left = 4.0_f32;
             let overview_top = 4.0_f32;
             let row_height = (overview_height - 8.0) / tracks.len().max(1) as f32;
             let mut overview = String::from(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"340\" height=\"36\" viewBox=\"0 0 340 36\"><defs><linearGradient id=\"g\" x2=\"0\" y2=\"1\"><stop stop-color=\"#282438\"/><stop offset=\"1\" stop-color=\"#171522\"/></linearGradient></defs><rect x=\".5\" y=\".5\" width=\"339\" height=\"35\" rx=\"7\" fill=\"url(#g)\" stroke=\"#3b354e\" stroke-opacity=\".8\"/>",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"280\" height=\"36\" viewBox=\"0 0 280 36\"><defs><linearGradient id=\"g\" x2=\"0\" y2=\"1\"><stop stop-color=\"#282438\"/><stop offset=\"1\" stop-color=\"#171522\"/></linearGradient></defs><rect x=\".5\" y=\".5\" width=\"279\" height=\"35\" rx=\"7\" fill=\"url(#g)\" stroke=\"#3b354e\" stroke-opacity=\".8\"/>",
             );
             for (track_index, track) in tracks.iter().enumerate() {
                 let color = format!(
@@ -275,7 +275,7 @@ impl HirariAmeApp {
                 y: 0,
                 child: Box::new(View::Svg {
                     source: overview,
-                    width: 336,
+                    width: 280,
                     height: 36,
                     fit: ame_ui::view::ImageFit::Contain,
                     primary: None,
@@ -284,7 +284,22 @@ impl HirariAmeApp {
             });
             toolbar_items.push(View::Spacer.frame(Some(4), None));
         }
-        let toolbar_contents = View::HStack(toolbar_items);
+        // Explicit spacing 0: the HStack default 10px gap added ~140px to
+        // this row and flex-compressed every button label into ellipses.
+        let toolbar_contents = View::Stack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing: 0,
+            children: {
+                let mut spaced = Vec::with_capacity(toolbar_items.len() * 2);
+                for (index, item) in toolbar_items.into_iter().enumerate() {
+                    if index > 0 {
+                        spaced.push(View::Spacer.frame(Some(4), None));
+                    }
+                    spaced.push(item);
+                }
+                spaced
+            },
+        };
         let arrange_toolbar = if narrow {
             toolbar_contents
         } else {

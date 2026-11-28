@@ -217,11 +217,17 @@ impl HirariAmeApp {
             ("PLUGINS", "Browse", "library"),
         ] {
             let is_active = active_screen == screen;
+            // Explicit spacing 0 and a 16px glyph: the HStack default 10px
+            // gap made "Arrange" overflow its grown slot and truncate.
             let content = if !label.is_empty() {
-                View::HStack(vec![
-                    icon(glyph).frame(Some(20), Some(20)),
-                    View::Text(label.to_owned()).font_size(14),
-                ])
+                View::Stack {
+                    axis: ame_ui::view::StackAxis::Horizontal,
+                    spacing: 4,
+                    children: vec![
+                        icon(glyph).frame(Some(16), Some(16)),
+                        View::Text(label.to_owned()).font_size(13),
+                    ],
+                }
             } else {
                 icon(glyph)
             };
@@ -279,7 +285,9 @@ impl HirariAmeApp {
                 "arrangement",
             ),
         };
-        let transport_width = (self.viewport_width.get().saturating_mul(42) / 100).clamp(650, 820);
+        // 46%: the readout row (see transport.rs) needs ~640px of content
+        // width; 42% left no slack and wrapped the BAR·BEAT·TICK caption.
+        let transport_width = (self.viewport_width.get().saturating_mul(46) / 100).clamp(680, 840);
         let transport_surface = View::Svg {
             source: include_str!("../../resources/transport/transport_surface.svg").to_owned(),
             width: transport_width,
@@ -300,15 +308,23 @@ impl HirariAmeApp {
         };
         let transport_frame = View::ZStack(vec![transport_surface, transport_content])
             .frame(Some(transport_width), Some(56));
+        // 470px: five labeled tabs (icon + text, ~90px each) must fit without
+        // truncating "Arrange"; the old 410px cap flex-compressed the labels
+        // into "Arra…".
         let nav_width = self
             .viewport_width
             .get()
             .saturating_mul(26)
             .checked_div(100)
             .unwrap_or(313)
-            .clamp(313, 410);
+            .clamp(360, 470);
+        // Explicit spacing: the HStack default 10px gap truncated tab labels.
         let workspace_frame = frosted_frame(
-            vec![View::HStack(tabs)],
+            vec![View::Stack {
+                axis: ame_ui::view::StackAxis::Horizontal,
+                spacing: 4,
+                children: tabs,
+            }],
             "#191624E8",
             "#45405D",
             14.0,
