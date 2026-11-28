@@ -574,7 +574,17 @@ pub struct HirariAmeApp {
     /// LEARN card; the poll performs the insert so it can borrow `self`.
     midi_insert_pending: Rc<std::cell::RefCell<Option<u32>>>,
     tick: u64,
+    /// Next wall-clock instant the poll should write the session autosave.
+    autosave_due: Cell<std::time::Instant>,
+    /// Path surfaced once when a previous session's autosave was preserved.
+    recovery_notice: Option<std::path::PathBuf>,
+    recovery_seen: Cell<bool>,
 }
+
+/// Session autosave cadence. The autosave is atomic (`save_project` writes
+/// through the same transactional path as a manual save) and cheap compared
+/// to playback, so the poll can afford it on the UI thread.
+const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
 // Tests must never race the machine's physical audio device; the bridge
 // honors cfg!(test) the same way for its own unit tests.
@@ -587,7 +597,7 @@ fn core_for_headless() -> Option<Rc<HirariCore>> {
 
 /// Build the app on the event-loop (main) thread, where the engine must live.
 /// In unit test builds this never opens a physical audio device.
-pub fn create_app(context: &StateContext) -> HirariAmeApp {
+pub fn create_app(context: &StateContext, recovery_notice: Option<std::path::PathBuf>) -> HirariAmeApp {
     let preview_screen = std::env::var("HIRARI_PREVIEW_SCREEN").unwrap_or_default();
     let preview_screen = match preview_screen.as_str() {
         "ARRANGE" | "MIXER" | "MIDI" | "AUDIO" | "PLUGINS" | "MASTER" | "PROJECT" => preview_screen,
@@ -808,6 +818,9 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
         midi_retrospective: Rc::new(std::cell::RefCell::new(VecDeque::new())),
         midi_insert_pending: Rc::new(std::cell::RefCell::new(None)),
         tick: 0,
+        autosave_due: Cell::new(std::time::Instant::now() + AUTOSAVE_INTERVAL),
+        recovery_notice,
+        recovery_seen: Cell::new(false),
     };
     // A bundled starter arrangement can be opened directly for visual review
     // without changing the normal first-run Genesis flow.
@@ -846,8 +859,8 @@ pub fn create_app(context: &StateContext) -> HirariAmeApp {
 }
 
 /// Run the AmeUI shell. Called from `main` under the `ameui` feature.
-pub fn run() {
-    if let Err(error) = ame_ui::app::run_with(create_app) {
+pub fn run(recovery_notice: Option<std::path::PathBuf>) {
+    if let Err(error) = ame_ui::app::run_with(move |context| create_app(context, recovery_notice.clone())) {
         eprintln!("Hirari AmeUI event loop failed: {error}");
     }
 }
@@ -860,7 +873,7 @@ mod headless_harness_tests {
     fn app_builds_and_lays_out_at_default_viewport() {
         let (app, _context) = {
             let context = ame_ui::app::StateContext::default();
-            let app = create_app(&context);
+            let app = create_app(&context, None);
             (app, context)
         };
         let viewport = ame_ui::app::Viewport {

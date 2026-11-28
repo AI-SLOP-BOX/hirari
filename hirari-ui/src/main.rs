@@ -1,4 +1,5 @@
 pub mod ameui;
+pub mod diagnostics;
 pub mod orchestrator;
 pub mod ui_shared;
 
@@ -79,6 +80,12 @@ fn is_usable_plugin_worker(path: &std::path::Path) -> bool {
 }
 
 fn main() {
+    // Crash reports and the session log must be live before anything else
+    // can fail; with `panic = "abort"` a hook-less crash leaves no trace.
+    diagnostics::install();
+    // Preserve the previous session's autosave before this session's timer
+    // can overwrite it; the poll surfaces the recovery path in the UI.
+    let recovery_notice = diagnostics::rotate_previous_autosave();
     let worker_configured = configure_plugin_worker();
     if std::env::var("HIRARI_HEADLESS").as_deref() == Ok("1") {
         if !worker_configured {
@@ -143,5 +150,5 @@ fn main() {
         }
         return;
     }
-    ameui::run();
+    ameui::run(recovery_notice);
 }

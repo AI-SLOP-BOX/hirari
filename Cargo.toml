@@ -32,6 +32,9 @@ incremental = false
 
 [profile.release]
 panic = "abort"
+# Crash reports (see hirari-ui/src/diagnostics.rs) capture backtraces; line
+# tables keep them actionable without shipping full debug info.
+debug = "line-tables-only"
 
 [workspace.dependencies]
 parking_lot = "0.12"

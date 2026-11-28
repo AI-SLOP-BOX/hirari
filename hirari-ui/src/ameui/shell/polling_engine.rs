@@ -8,6 +8,7 @@ impl HirariAmeApp {
         };
         self.poll_render();
         self.poll_moufu();
+        self.poll_autosave(&core);
         self.poll_track_stacks();
         if self.show_midi.get() {
             self.poll_midi_learn(&core);
@@ -391,6 +392,36 @@ impl HirariAmeApp {
                     },
                 }
             }
+        }
+    }
+}
+
+impl HirariAmeApp {
+    /// Timed session autosave plus one-time recovery notice. The autosave
+    /// targets a fixed file next to the crash/log directory, so after a crash
+    /// the user has one known place to look and `diagnostics::
+    /// rotate_previous_autosave` preserved the crashed session's copy on the
+    /// next startup.
+    fn poll_autosave(&self, core: &HirariCore) {
+        if let Some(path) = self.recovery_notice.as_ref() {
+            if !self.recovery_seen.get() {
+                self.recovery_seen.set(true);
+                self.status.set(format!(
+                    "AUTOSAVE RECOVERY AVAILABLE: {}",
+                    path.display()
+                ));
+                log::warn!("recovery autosave surfaced to the UI: {}", path.display());
+            }
+        }
+        if std::time::Instant::now() < self.autosave_due.get() {
+            return;
+        }
+        self.autosave_due.set(std::time::Instant::now() + AUTOSAVE_INTERVAL);
+        let path = crate::diagnostics::autosave_path();
+        if core.save_project(&path.to_string_lossy()) {
+            log::info!("session autosave written: {}", path.display());
+        } else {
+            log::warn!("session autosave failed: {}", path.display());
         }
     }
 }
