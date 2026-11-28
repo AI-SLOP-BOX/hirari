@@ -167,7 +167,7 @@ impl HirariAmeApp {
             self.arrange_zoom.get(),
             self.arrange_scroll_beats.get(),
         );
-        if tracks.len() > 0 {
+        if !tracks.is_empty() {
             geometry.ruler_height = 32.0_f32.min(bounds.height);
             geometry.lane_height =
                 (bounds.height - geometry.ruler_height).max(0.0) / tracks.len() as f32;
@@ -689,8 +689,8 @@ impl HirariAmeApp {
                                 .flat_map(|pair| [pair[0].abs(), pair[1].abs()])
                                 .fold(0.0_f32, f32::max);
                             let normalization = if max_peak > 0.001 {
-                                // Quiet bundled clips still need a useful
-                                // overview silhouette. This is display-only
+                                // Per-clip view normalization keeps quiet
+                                // sources legible. This is display-only
                                 // gain; playback and engine levels are intact.
                                 (0.82 / max_peak).clamp(1.0, 32.0)
                             } else {
@@ -701,18 +701,11 @@ impl HirariAmeApp {
                             // not drown out the timeline's lane tint.
                             let amp = clip_height * 0.32;
                             let source_bins = points.len() / 2;
-                            // Keep attacks and syllables crisp, while letting
-                            // the sustained pad lane resolve into a broader
-                            // contour at the full-song overview scale.
                             let peak_spacing = 1.25;
                             let visible_bins = source_bins
                                 .min(((clip_width - 10.0) / peak_spacing) as usize)
                                 .max(1);
                             let bin_width = (clip_width - 10.0) / visible_bins as f64;
-                            // Leave headroom for the slow pad swell below so
-                            // the display curve does not clip into a uniform
-                            // band at full-song zoom.
-                            let waveform_level = if track.name == "Pads" { 0.86 } else { 1.0 };
                             let mut upper = Vec::with_capacity(visible_bins + 1);
                             let mut lower = Vec::with_capacity(visible_bins + 1);
                             for pair in 0..visible_bins {
@@ -721,7 +714,6 @@ impl HirariAmeApp {
                                 // each visual loop back into that pass so a
                                 // repeated clip shows repeated waveform detail.
                                 let loop_position = fraction * clip.loop_count.max(1) as f32;
-                                let loop_index = loop_position.floor() as usize;
                                 let loop_fraction = loop_position.fract();
                                 let source = if clip.reverse {
                                     ((clip.trim_end - loop_fraction * span) * source_bins as f32)
@@ -736,57 +728,14 @@ impl HirariAmeApp {
                                     continue;
                                 }
                                 let x = clip_x + 5.0 + pair as f64 * bin_width;
-                                // Sustained pad material needs a slower
-                                // overview contour than its raw micro-peaks.
-                                // Keep the decoded waveform detail, with a
-                                // restrained two-rate phrase swell rather
-                                // than a flat noise block or a hard pulse.
-                                let pad_gain = if track.name == "Pads" {
-                                    let phase = loop_fraction * std::f32::consts::TAU;
-                                    let loop_levels = [0.92, 0.76, 1.08, 0.86, 1.12, 0.82];
-                                    let loop_level = loop_levels[loop_index % loop_levels.len()];
-                                    (loop_level * (0.28 + 0.72 * (0.5 - 0.5 * phase.cos()))
-                                        + 0.045 * (phase * 2.1 + loop_index as f32 * 0.37).sin())
-                                    .clamp(0.18, 1.18)
-                                } else {
-                                    1.0
-                                };
-                                let (high, low) = if track.name == "Pads" {
-                                    let source_amplitude =
-                                        points[source * 2].abs().max(points[source * 2 + 1].abs());
-                                    let amplitude = (source_amplitude
-                                        * normalization
-                                        * waveform_level
-                                        * pad_gain)
-                                        .clamp(0.0, 1.0);
-                                    (amplitude, -amplitude)
-                                } else {
-                                    (
-                                        (points[source * 2] * normalization * pad_gain)
-                                            .clamp(-1.0, 1.0),
-                                        (points[source * 2 + 1] * normalization * pad_gain)
-                                            .clamp(-1.0, 1.0),
-                                    )
-                                };
-                                // The bundled vocal loops have a deliberately
-                                // quiet, narrow dynamic range. A display-only
-                                // transfer curve makes their real syllable
-                                // peaks and pauses legible at this overview
-                                // scale without changing playback gain.
-                                let waveform_shape = match track.name.as_str() {
-                                    "Vocals" | "BGV" => 2.7,
-                                    // Percussive and one-shot sources need a
-                                    // quieter noise floor so the real attacks
-                                    // resolve as varied peaks at song overview.
-                                    "Drums" => 1.8,
-                                    "FX" => 2.0,
-                                    "Guitar L" | "Guitar R" => 1.3,
-                                    _ => 1.0,
-                                };
-                                let shape_peak =
-                                    |value: f32| value.signum() * value.abs().powf(waveform_shape);
-                                let high = shape_peak(high);
-                                let low = shape_peak(low);
+                                // Peaks draw exactly what the engine decoded:
+                                // no per-track-name shaping, no synthesized
+                                // swells. What the user sees must be their
+                                // audio, or the view lies about the take.
+                                let high =
+                                    (points[source * 2] * normalization).clamp(-1.0, 1.0);
+                                let low =
+                                    (points[source * 2 + 1] * normalization).clamp(-1.0, 1.0);
                                 upper.push((x, mid_y - f64::from(high) * amp));
                                 lower.push((x, mid_y - f64::from(low) * amp));
                             }
@@ -960,7 +909,7 @@ impl HirariAmeApp {
                     for pair in points.windows(2) {
                         let (a, b) = (pair[0], pair[1]);
                         let y = |value: f32| {
-                            top + 4.0 + f64::from(inner) * (1.0 - (value - min_value) / span) as f64
+                            top + 4.0 + inner * (1.0 - (value - min_value) / span) as f64
                         };
                         scene.stroke(
                             &grid,

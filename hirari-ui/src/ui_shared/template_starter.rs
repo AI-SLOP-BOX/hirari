@@ -37,57 +37,6 @@ pub(crate) fn create_template_project(core: &HirariCore, template: &str) -> Resu
     create_native_template(core, template_tracks)
 }
 
-/// Returns a detailed peak/min envelope decoded from one of the bundled demo
-/// loops when a region's source basename matches its demo track.
-pub(crate) fn bundled_demo_waveform(track_name: &str, region_name: &str) -> Option<Vec<f32>> {
-    let key = track_name.to_ascii_lowercase().replace(' ', "_");
-    let region_key = region_name.to_ascii_lowercase();
-    let source: &[u8] = match (key.as_str(), region_key.as_str()) {
-        ("drums", "drums_short") => include_bytes!("../../resources/demo_audio/drums_short.wav"),
-        ("drums", _) => include_bytes!("../../resources/demo_audio/drums.wav"),
-        ("bass", _) => include_bytes!("../../resources/demo_audio/bass.wav"),
-        ("sub", _) => include_bytes!("../../resources/demo_audio/sub.wav"),
-        ("chords", _) => include_bytes!("../../resources/demo_audio/chords.wav"),
-        ("lead", _) => include_bytes!("../../resources/demo_audio/lead.wav"),
-        ("pads", "pads_short") => include_bytes!("../../resources/demo_audio/pads_short.wav"),
-        ("pads", _) => include_bytes!("../../resources/demo_audio/pads.wav"),
-        ("guitar_l", _) => include_bytes!("../../resources/demo_audio/guitar_l.wav"),
-        ("guitar_r", _) => include_bytes!("../../resources/demo_audio/guitar_r.wav"),
-        ("vocals", _) => include_bytes!("../../resources/demo_audio/vocals.wav"),
-        ("bgv", _) => include_bytes!("../../resources/demo_audio/bgv.wav"),
-        ("fx", _) => include_bytes!("../../resources/demo_audio/fx.wav"),
-        _ => return None,
-    };
-    if region_key != key
-        && !(key == "drums" && region_key == "drums_short")
-        && !(key == "pads" && region_key == "pads_short")
-    {
-        return None;
-    }
-    let data = source.windows(4).position(|chunk| chunk == b"data")? + 8;
-    let byte_len = u32::from_le_bytes(source.get(data - 4..data)?.try_into().ok()?) as usize;
-    let end = data.checked_add(byte_len)?.min(source.len());
-    let sample_count = end.saturating_sub(data) / 2;
-    if sample_count < 128 {
-        return None;
-    }
-    const BINS: usize = 512;
-    let mut peaks = Vec::with_capacity(BINS * 2);
-    for bin in 0..BINS {
-        let start = data + sample_count * bin / BINS * 2;
-        let stop = data + sample_count * (bin + 1) / BINS * 2;
-        let mut high = -1.0_f32;
-        let mut low = 1.0_f32;
-        for sample in source[start..stop].chunks_exact(2) {
-            let value = i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0;
-            high = high.max(value);
-            low = low.min(value);
-        }
-        peaks.extend([high, low]);
-    }
-    Some(peaks)
-}
-
 /// A seeded arrangement turns the first launch into a usable visual session:
 /// eleven distinct tracks, real audio regions and a long-form song layout.
 /// Each loop is an original, bundled mono WAV so the preview remains playable

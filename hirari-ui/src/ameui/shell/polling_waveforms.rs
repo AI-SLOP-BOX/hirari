@@ -48,21 +48,12 @@ impl HirariAmeApp {
             }
             self.waveform_requests.remove(&request);
         }
-        let mut demo_peaks = self.clip_peaks.get();
-        for track in &tracks {
-            for clip in &track.clips {
-                if demo_peaks.contains_key(&(track.id, clip.id)) {
-                    continue;
-                }
-                if let Some(waveform) = crate::ui_shared::template_starter::bundled_demo_waveform(
-                    &track.name,
-                    &clip.name,
-                ) {
-                    demo_peaks.insert((track.id, clip.id), waveform);
-                }
-            }
-        }
-        self.clip_peaks.set(demo_peaks);
+        // Peaks come only from the engine's real decodes. The old bundled-
+        // demo injection substituted packaged waveforms for any clip on a
+        // similarly named track until the real decode landed — which meant a
+        // user recording their own take onto a "Vocals" track could see
+        // someone else's audio drawn in their clip. Wrong on purpose is not
+        // a preview: absence until decode is honest and quick.
         self.failed_waveforms
             .retain(|(gen, _, _)| *gen == generation);
         'queue: for track in &tracks {

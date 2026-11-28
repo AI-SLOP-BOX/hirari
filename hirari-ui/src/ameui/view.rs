@@ -1326,65 +1326,13 @@ impl HirariAmeApp {
                 children: shell_views,
             };
             // Modal unsaved-changes confirm: backdrop clicks cancel, the
-            // buttons decide. The engine is only touched by the poll and
-            // these closures, never synchronously inside a press.
-            let discard_state = self.close_confirm.clone();
-            let cancel_state = self.close_confirm.clone();
-            let save_button = ButtonView::new("SAVE")
-                .action_id("close.save")
-                .on_press({
-                    let save_core = self.core.clone();
-                    let save_state = self.close_confirm.clone();
-                    let exit_state = self.exit_requested.clone();
-                    let baseline = self.dirty_baseline.clone();
-                    let path_state = self.project_path.clone();
-                    let status_state = self.status.clone();
-                    move |_| {
-                        save_state.set(false);
-                        let Some(core) = &save_core else {
-                            exit_state.set(true);
-                            return;
-                        };
-                        // Save then exit: the known project path, or the session
-                        // autosave slot when the project has never been saved —
-                        // no work is silently lost either way.
-                        let saved = match path_state.borrow().clone() {
-                            Some(path) => core.save_project(&path),
-                            None => core.save_project(
-                                &crate::diagnostics::autosave_path().to_string_lossy(),
-                            ),
-                        };
-                        if saved {
-                            baseline.set(core.project_generation());
-                            exit_state.set(true);
-                        } else {
-                            status_state
-                                .set("SAVE FAILED — CLOSE CANCELLED, WORK KEPT".to_owned());
-                            log::error!("close-with-save failed; the project was kept open");
-                        }
-                    }
-                });
-            let discard_button = ButtonView::new("DISCARD")
-                .action_id("close.discard")
-                .secondary()
-                .on_press({
-                    let discard_exit = self.exit_requested.clone();
-                    move |_| {
-                        discard_state.set(false);
-                        log::warn!("user discarded unsaved changes at close");
-                        discard_exit.set(true);
-                    }
-                });
-            let cancel_button = ButtonView::new("CANCEL")
-                .action_id("close.cancel")
-                .secondary()
-                .on_press({
-                    let cancel_status = self.status.clone();
-                    move |_| {
-                        cancel_state.set(false);
-                        cancel_status.set("CLOSE CANCELLED".to_owned());
-                    }
-                });
+            // buttons decide. Buttons carry action ids only — the single
+            // implementations live in close_guard and run through on_event,
+            // so there is no duplicated save/exit logic in the view layer.
+            let save_button = ButtonView::new("SAVE").action_id("close.save");
+            let discard_button =
+                ButtonView::new("DISCARD").action_id("close.discard").secondary();
+            let cancel_button = ButtonView::new("CANCEL").action_id("close.cancel").secondary();
             let dialog = View::Card(vec![View::VStack(vec![
                 View::Text("Unsaved changes".to_owned()).font_size(16),
                 View::Caption(
@@ -1494,10 +1442,17 @@ impl App for HirariAmeApp {
                     self.poll_engine();
                 }
             }
-            // Backdrop click on the close-confirm overlay cancels the close,
-            // mirroring the CANCEL button.
+            // The close-confirm overlay: backdrop click and the CANCEL
+            // button both arrive as close.cancel; SAVE and DISCARD route
+            // through close_guard's single implementations.
             AmeEvent::ActionInvoked { action_id, .. } if action_id == "close.cancel" => {
                 self.confirm_close_cancel();
+            }
+            AmeEvent::ActionInvoked { action_id, .. } if action_id == "close.save" => {
+                self.confirm_close_save();
+            }
+            AmeEvent::ActionInvoked { action_id, .. } if action_id == "close.discard" => {
+                self.confirm_close_discard();
             }
             AmeEvent::FileDropped { path, x, y } => {
                 self.on_file_dropped(path, *x, *y);

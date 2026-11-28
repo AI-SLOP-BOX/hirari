@@ -508,11 +508,9 @@ impl HirariAmeApp {
             }
             let left_peak = peaks.get(index * 2).copied().unwrap_or(0.0);
             let right_peak = peaks.get(index * 2 + 1).copied().unwrap_or(0.0);
-            let live_peak = left_peak.max(right_peak).clamp(0.0, 1.0);
-            // Keep the reference's demo session visually alive before the
-            // audio engine starts reporting playback peaks.
-            let idle_level = 0.58 + (index % 4) as f32 * 0.09;
-            let meter_level = f64::from(live_peak.max(idle_level));
+            // Meters only ever show real engine peaks: faking idle levels
+            // would tell the user signal is passing when it is not.
+            let meter_level = f64::from(left_peak.max(right_peak).clamp(0.0, 1.0));
             let active_y = meter_bottom - (meter_bottom - meter_top) * meter_level;
             let lit_fraction =
                 ((meter_bottom - active_y) / (meter_bottom - meter_top)).clamp(0.0, 1.0);
