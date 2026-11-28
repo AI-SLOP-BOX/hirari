@@ -15,9 +15,66 @@ struct PreviewDecodeResult {
 
 static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PREVIEW_RESULTS: OnceLock<Mutex<VecDeque<PreviewDecodeResult>>> = OnceLock::new();
+static SCAN_RESULTS: OnceLock<Mutex<VecDeque<PreviewScanResult>>> = OnceLock::new();
+static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn preview_results() -> &'static Mutex<VecDeque<PreviewDecodeResult>> {
     PREVIEW_RESULTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn scan_results() -> &'static Mutex<VecDeque<PreviewScanResult>> {
+    SCAN_RESULTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Slow indexing phase of a library scan: walks the directory, probes each
+/// candidate and hashes its bytes. Pure filesystem work with no runtime
+/// access, so callers may run it on a worker thread and apply the result
+/// later through [`PreviewAudioRuntime::apply_index`].
+pub fn index_audio_library(root: &Path) -> Result<Vec<PreviewAudioIndexEntry>, String> {
+    if !root.is_dir() {
+        // Keep filesystem details out of user-facing diagnostics. The
+        // caller can still inspect the original path internally when
+        // needed, but the UI must not expose the OS home directory.
+        return Err("audio library is not a directory".to_owned());
+    }
+    let mut paths = Vec::new();
+    collect_audio_files(root, &mut paths)?;
+    paths.sort();
+    let mut entries = Vec::new();
+    for path in paths {
+        // A recursive library scan is best-effort: one partial download or
+        // mislabeled file must not poison the whole browser catalog. Direct
+        // registration remains strict and reports the decode error.
+        let Ok(metadata) = probe_audio(&path) else {
+            continue;
+        };
+        let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+        entries.push(PreviewAudioIndexEntry {
+            path,
+            sample_rate: metadata.0,
+            channels: metadata.1,
+            frame_count: metadata.2,
+            content_hash: sha256_hex(&bytes),
+        });
+    }
+    Ok(entries)
+}
+
+/// One indexed library file: everything a scan needs except the ID, which is
+/// regenerated on apply. Pure data so the slow indexing phase can run on a
+/// worker thread without sharing the runtime.
+#[derive(Clone, Debug)]
+pub struct PreviewAudioIndexEntry {
+    pub path: PathBuf,
+    pub sample_rate: f64,
+    pub channels: u16,
+    pub frame_count: u64,
+    pub content_hash: String,
+}
+
+struct PreviewScanResult {
+    generation: u64,
+    entries: Result<Vec<PreviewAudioIndexEntry>, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,39 +149,70 @@ impl PreviewAudioRuntime {
             // needed, but the UI must not expose the OS home directory.
             return Err("audio library is not a directory".to_owned());
         }
+        let entries = index_audio_library(root)?;
+        Ok(self.apply_index(&entries))
+    }
+
+    /// Applies a completed index produced by [`index_audio_library`]. This is
+    /// the fast phase of a scan: no filesystem reads, no hashing, so the lock
+    /// is held for microseconds and the caller may run the slow phase on a
+    /// worker thread.
+    pub fn apply_index(&mut self, entries: &[PreviewAudioIndexEntry]) -> usize {
         self.assets.clear();
         // A scan replaces the asset namespace. Old pad assignments must not
         // survive and accidentally point at a different file after IDs are
         // regenerated.
         self.pads = [None; 16];
-        let mut paths = Vec::new();
-        collect_audio_files(root, &mut paths)?;
-        paths.sort();
-        let mut used_ids = std::collections::HashSet::with_capacity(paths.len());
-        for path in paths {
-            // A recursive library scan is best-effort: one partial download or
-            // mislabeled file must not poison the whole browser catalog. Direct
-            // registration remains strict and reports the decode error.
-            let Ok(metadata) = probe_audio(&path) else {
-                continue;
-            };
-            let bytes = fs::read(&path).map_err(|error| error.to_string())?;
-            let content_hash = sha256_hex(&bytes);
-            let id = stable_asset_id(content_hash.as_bytes(), &mut used_ids);
+        let mut used_ids = std::collections::HashSet::with_capacity(entries.len());
+        for entry in entries {
+            let id = stable_asset_id(entry.content_hash.as_bytes(), &mut used_ids);
             self.assets.insert(
                 id,
                 PreviewAudioAsset {
                     id,
-                    path,
+                    path: entry.path.clone(),
                     samples: Vec::new(),
-                    sample_rate: metadata.0,
-                    channels: metadata.1,
-                    frame_count: metadata.2,
-                    content_hash,
+                    sample_rate: entry.sample_rate,
+                    channels: entry.channels,
+                    frame_count: entry.frame_count,
+                    content_hash: entry.content_hash.clone(),
                 },
             );
         }
-        Ok(self.assets.len())
+        self.assets.len()
+    }
+
+    /// Starts the slow indexing phase (directory walk, probe, read, hash) on
+    /// a worker thread and returns its generation. The engine/runtime is
+    /// never moved across threads; only pure index entries cross back through
+    /// the bounded completion queue, mirroring [`PreviewAudioRuntime::queue_decode`].
+    pub fn queue_scan(root: PathBuf) -> u64 {
+        let generation = SCAN_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        std::thread::spawn(move || {
+            let entries = if root.is_dir() {
+                index_audio_library(&root)
+            } else {
+                Err("audio library is not a directory".to_owned())
+            };
+            let mut queue = scan_results()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.push_back(PreviewScanResult { generation, entries });
+            while queue.len() > 4 {
+                queue.pop_front();
+            }
+        });
+        generation
+    }
+
+    /// Returns the newest completed scan index and discards stale results.
+    pub fn take_completed_scan() -> Option<(u64, Result<Vec<PreviewAudioIndexEntry>, String>)> {
+        let mut queue = scan_results()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let newest = queue.pop_back()?;
+        queue.clear();
+        Some((newest.generation, newest.entries))
     }
 
     pub fn preload(&mut self, id: u64) -> Result<(), String> {

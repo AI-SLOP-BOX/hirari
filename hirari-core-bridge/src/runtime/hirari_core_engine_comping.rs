@@ -1,3 +1,5 @@
+use crate::preview_audio_runtime::PreviewAudioRuntime;
+
 impl HirariCore {
     pub fn comping_snapshot_json(&self) -> String {
         self.comping
@@ -182,6 +184,30 @@ impl HirariCore {
             .map_err(|_| anyhow::anyhow!("preview audio lock poisoned"))?
             .scan(Path::new(path))
             .map_err(anyhow::Error::msg)
+    }
+
+    /// Starts a library scan on a worker thread. The slow indexing phase runs
+    /// off the UI thread; [`Self::apply_completed_library_scan`] consumes the
+    /// result and must be called from the owning thread.
+    pub fn queue_library_scan(&self, path: &str) -> anyhow::Result<u64> {
+        if path.is_empty() || path.contains('\0') {
+            return Err(anyhow::anyhow!("invalid preview scan path"));
+        }
+        Ok(PreviewAudioRuntime::queue_scan(PathBuf::from(path)))
+    }
+
+    /// Applies the newest completed background scan, if any. Returns the
+    /// indexed asset count when a scan finished since the last call.
+    pub fn apply_completed_library_scan(&self) -> anyhow::Result<Option<usize>> {
+        let Some((_generation, entries)) = PreviewAudioRuntime::take_completed_scan() else {
+            return Ok(None);
+        };
+        let count = self
+            .preview_audio
+            .lock()
+            .map_err(|_| anyhow::anyhow!("preview audio lock poisoned"))?
+            .apply_index(&entries.map_err(anyhow::Error::msg)?);
+        Ok(Some(count))
     }
 
     pub fn scan_preview_audio_diagnostic_json(&self, path: &str) -> String {

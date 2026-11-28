@@ -188,22 +188,26 @@ impl HirariAmeApp {
                 _ => self.status.set("IMPORT FAILED".to_owned()),
             }
         }
-        // Library folder scans execute here (scan_preview_audio indexes
-        // the filesystem, so it runs on the poll, not the dialog thread).
+        // Library folder scans run on a worker thread: indexing reads and
+        // hashes every audio file, which would freeze the UI for a large
+        // library. The poll only queues the request and applies the newest
+        // completed index (a fast, lock-held-only-microseconds phase).
         if let Some(path) = self
             .pending_library
             .lock()
             .map(|mut slot| slot.take())
             .unwrap_or_default()
         {
-            match core.scan_preview_audio(&path.to_string_lossy()) {
-                Ok(count) => {
-                    self.library_assets
-                        .set(parse_preview_catalog(&core.preview_audio_catalog_json()));
-                    self.status.set(format!("LIBRARY SCANNED: {} items", count));
-                }
+            self.status.set("LIBRARY SCANNING…".to_owned());
+            match core.queue_library_scan(&path.to_string_lossy()) {
+                Ok(_generation) => {}
                 Err(_) => self.status.set("LIBRARY SCAN FAILED".to_owned()),
             }
+        }
+        if let Ok(Some(count)) = core.apply_completed_library_scan() {
+            self.library_assets
+                .set(parse_preview_catalog(&core.preview_audio_catalog_json()));
+            self.status.set(format!("LIBRARY SCANNED: {} items", count));
         }
         // Preset dialog results (path + save flag + target) execute here.
         if let Some((path, save, track_id, plugin_index)) = self

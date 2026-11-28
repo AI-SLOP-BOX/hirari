@@ -280,6 +280,61 @@ fn library_scan_skips_corrupt_and_empty_wavs() {
 }
 
 #[test]
+fn background_scan_queue_returns_index_entries_and_applies_them() {
+    let directory = std::env::temp_dir().join(format!(
+        "hirari-preview-scan-queue-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&44u32.to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&48_000u32.to_le_bytes());
+    bytes.extend_from_slice(&48_000u32.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(directory.join("queued.wav"), &bytes).unwrap();
+
+    let generation = PreviewAudioRuntime::queue_scan(directory.clone());
+    let mut completed = None;
+    for _ in 0..200 {
+        if let Some((finished, entries)) = PreviewAudioRuntime::take_completed_scan() {
+            assert_eq!(finished, generation);
+            completed = Some(entries);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let entries = completed.expect("queued scan must complete");
+    let entries = entries.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].content_hash.len() == 64);
+
+    let mut runtime = PreviewAudioRuntime::new();
+    assert_eq!(runtime.apply_index(&entries), 1);
+
+    let missing = PreviewAudioRuntime::queue_scan(directory.join("does-not-exist"));
+    let mut completed = None;
+    for _ in 0..200 {
+        if let Some((finished, entries)) = PreviewAudioRuntime::take_completed_scan() {
+            assert_eq!(finished, missing);
+            completed = Some(entries);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(completed.expect("refusal must complete").is_err());
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn preview_can_follow_project_tempo_without_mutating_source() {
     let path =
         std::env::temp_dir().join(format!("hirari-preview-tempo-{}.wav", std::process::id()));

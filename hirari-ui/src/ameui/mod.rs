@@ -537,7 +537,7 @@ pub struct HirariAmeApp {
     pending_save: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     /// Chosen preset file plus its target track/plugin for load/save.
     pending_preset: std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, bool, u32, u32)>>>,
-    /// Chosen library folder awaiting the UI-thread scan.
+    /// Chosen library folder; the poll queues a worker-thread scan.
     pending_library: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     /// MIDI export path; a .mid save dialog drops its path here and the
     /// poll executes the engine export.
