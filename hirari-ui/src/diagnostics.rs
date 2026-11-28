@@ -118,7 +118,11 @@ fn rotate_session_log() {
 /// The most recent crash report, if any. Surfaced once at startup so a user
 /// reporting a bug knows a report exists on disk.
 pub fn latest_crash_report() -> Option<PathBuf> {
-    let entries = std::fs::read_dir(crash_dir()).ok()?;
+    latest_crash_report_in(&crash_dir())
+}
+
+fn latest_crash_report_in(dir: &std::path::Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
     entries
         .flatten()
         .filter_map(|entry| entry.metadata().ok().map(|meta| (meta, entry.path())))
@@ -335,6 +339,63 @@ mod tests {
             Some(value) => std::env::set_var("HIRARI_LOG_DIR", value),
             None => std::env::remove_var("HIRARI_LOG_DIR"),
         }
+    }
+
+    #[test]
+    fn crash_reports_keep_only_the_newest_cap() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "hirari-crash-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let dir = sandbox.join(CRASH_DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::now();
+        for index in 0..(MAX_CRASH_REPORTS + 5) {
+            let stamp = base - std::time::Duration::from_secs((index + 1) as u64 * 10);
+            let file = dir.join(crash_report_name(index as u64));
+            std::fs::write(&file, b"report").unwrap();
+            let stamp = stamp.into();
+            let _ = std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp);
+        }
+        prune_crash_reports(&dir);
+        let remaining = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remaining, MAX_CRASH_REPORTS, "older reports must be pruned");
+        // Larger indices carry older stamps: the oldest must be pruned first.
+        assert!(
+            dir.join(crash_report_name(0)).exists(),
+            "the newest report must survive"
+        );
+        assert!(
+            !dir.join(crash_report_name(MAX_CRASH_REPORTS as u64 + 4)).exists(),
+            "the oldest report must be removed first"
+        );
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn latest_crash_report_picks_the_newest_file() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "hirari-crash-latest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let dir = sandbox.join(CRASH_DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(latest_crash_report_in(&dir).is_none(), "empty dir yields none");
+        let older = dir.join("hirari-crash-1.log");
+        let newer = dir.join("hirari-crash-2.log");
+        std::fs::write(&older, b"old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&newer, b"new").unwrap();
+        assert_eq!(latest_crash_report_in(&dir), Some(newer.clone()));
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 
     #[test]
