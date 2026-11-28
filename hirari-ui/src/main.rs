@@ -1,6 +1,7 @@
 pub mod ameui;
 pub mod diagnostics;
 pub mod orchestrator;
+pub mod settings;
 pub mod ui_shared;
 
 fn configure_plugin_worker() -> bool {

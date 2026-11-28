@@ -178,6 +178,10 @@ pub fn trim_edge_at(
 pub struct AudioDevice {
     pub id: u32,
     pub name: String,
+    /// Stable endpoint UID from the native catalog; empty on backends that
+    /// do not publish UIDs. Settings persist this rather than `id`, which is
+    /// a runtime handle that changes between launches.
+    pub uid: String,
 }
 
 /// Parses `list_audio_devices_json`; malformed input yields no devices.
@@ -187,6 +191,8 @@ pub fn parse_audio_devices(catalog_json: &str) -> Vec<AudioDevice> {
         id: u32,
         #[serde(default)]
         name: String,
+        #[serde(default)]
+        uid: String,
     }
     let Ok(devices) = serde_json::from_str::<Vec<DeviceLayout>>(catalog_json) else {
         return Vec::new();
@@ -196,6 +202,7 @@ pub fn parse_audio_devices(catalog_json: &str) -> Vec<AudioDevice> {
         .map(|device| AudioDevice {
             id: device.id,
             name: device.name,
+            uid: device.uid,
         })
         .collect()
 }

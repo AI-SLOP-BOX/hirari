@@ -47,7 +47,10 @@ fn store(preferences: &Preferences) -> std::io::Result<()> {
     store_at(&path, preferences)
 }
 
-fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
+/// Merges one key into the shared config document, preserving every other
+/// key (recent projects, focus mode, audio settings). Atomic: temp file +
+/// rename, so a crash mid-write cannot destroy the document.
+pub(crate) fn merge_key(path: &Path, key: &str, value: &serde_json::Value) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid settings path")
     })?;
@@ -63,10 +66,7 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
             "project-path.json is not an object",
         )
     })?;
-    object.insert(
-        "focus_mode".to_owned(),
-        serde_json::Value::Bool(preferences.focus_mode),
-    );
+    object.insert(key.to_owned(), value.clone());
     let serialized = serde_json::to_vec(&merged).map_err(std::io::Error::other)?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -94,6 +94,14 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
+    merge_key(
+        path,
+        "focus_mode",
+        &serde_json::Value::Bool(preferences.focus_mode),
+    )
 }
 
 pub(crate) fn load_focus_mode() -> bool {

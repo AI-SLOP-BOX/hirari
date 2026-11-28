@@ -525,11 +525,13 @@ fn parses_automation_points_clamped_and_filtered() {
 
 #[test]
 fn parses_audio_devices() {
-    let json = r#"[{"id":12,"name":"Built-in Output"},{"id":13,"name":"USB Mic"}]"#;
+    let json = r#"[{"id":12,"name":"Built-in Output"},{"id":13,"name":"USB Mic","uid":"coreaudio:0x1f"}]"#;
     let devices = parse_audio_devices(json);
     assert_eq!(devices.len(), 2);
     assert_eq!(devices[1].id, 13);
     assert_eq!(devices[1].name, "USB Mic");
+    assert_eq!(devices[1].uid, "coreaudio:0x1f");
+    assert_eq!(devices[0].uid, "", "catalogs without UIDs parse as empty");
     assert!(parse_audio_devices("nope").is_empty());
 }
 

@@ -613,6 +613,37 @@ pub fn create_app(context: &StateContext, recovery_notice: Option<std::path::Pat
         Ok(core) => (Some(Rc::new(core)), String::from("ENGINE READY")),
         Err(error) => (None, format!("ENGINE INIT FAILED: {error}")),
     };
+    // Durable audio preferences apply once, right after the engine exists and
+    // before the first poll: the stored device UID is matched against the
+    // live catalog (runtime IDs are not stable), and rate/buffer preferences
+    // fall back to `apply_audio_config` when the device is absent.
+    let applied_settings_status = core.as_ref().and_then(|core| {
+        let stored = crate::settings::load_audio()?;
+        let catalog = core.list_audio_devices_json();
+        let devices = parse_audio_devices(&catalog);
+        let target = devices
+            .iter()
+            .find(|device| device.uid == stored.device_uid)
+            .cloned();
+        let applied = match &target {
+            Some(device) => {
+                core.select_audio_device(device.id, stored.sample_rate, stored.buffer_size)
+            }
+            None => core.apply_audio_config(stored.sample_rate, stored.buffer_size),
+        };
+        if applied {
+            let index = target
+                .as_ref()
+                .and_then(|device| devices.iter().position(|entry| entry.id == device.id))
+                .unwrap_or(0) as u32;
+            Some((stored, index))
+        } else {
+            log::warn!(
+                "stored audio settings were rejected by the engine; defaults stay active"
+            );
+            None
+        }
+    });
     let app = HirariAmeApp {
         core,
         plots: PlotFrameStore::default(),
@@ -621,13 +652,28 @@ pub fn create_app(context: &StateContext, recovery_notice: Option<std::path::Pat
         metronome_enabled: context.state(false),
         tempo: context.state(120.0f32),
         playhead_beats: context.state(0.0f64),
-        sample_rate: context.state(0.0f64),
-        audio_buffer: context.state(256u32),
+        sample_rate: context.state(
+            applied_settings_status
+                .as_ref()
+                .map(|(settings, _)| f64::from(settings.sample_rate))
+                .unwrap_or(0.0),
+        ),
+        audio_buffer: context.state(
+            applied_settings_status
+                .as_ref()
+                .map(|(settings, _)| settings.buffer_size)
+                .unwrap_or(256),
+        ),
         audio_ready: context.state(false),
         io_latency_ms: context.state(0.0f32),
         device_count: context.state(0u32),
         audio_devices: context.state(Vec::<AudioDevice>::new()),
-        device_index: context.state(0u32),
+        device_index: context.state(
+            applied_settings_status
+                .as_ref()
+                .map(|(_, index)| *index)
+                .unwrap_or(0),
+        ),
         master_peak: context.state(0.0f32),
         mixer_peaks: context.state(Vec::new()),
         master_gain: context.state(1.0f32),

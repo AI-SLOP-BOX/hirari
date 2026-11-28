@@ -26,6 +26,14 @@ impl HirariAmeApp {
                     .unwrap_or(RATES[0]);
                 if core.apply_audio_config(next, rate_state.get()) {
                     rate_status.set(format!("AUDIO {} Hz", next));
+                    let device_uid = crate::settings::load_audio()
+                        .map(|stored| stored.device_uid)
+                        .unwrap_or_default();
+                    crate::settings::save_audio(&crate::settings::AudioSettings {
+                        sample_rate: next,
+                        buffer_size: rate_state.get(),
+                        device_uid,
+                    });
                 } else {
                     rate_status.set("AUDIO CONFIG FAILED".to_owned());
                 }
@@ -49,6 +57,14 @@ impl HirariAmeApp {
                 let rate = buffer_sample_rate.get().max(1.0) as u32;
                 if core.apply_audio_config(rate, next) {
                     buffer_status.set(format!("AUDIO BUFFER {}", next));
+                    let device_uid = crate::settings::load_audio()
+                        .map(|stored| stored.device_uid)
+                        .unwrap_or_default();
+                    crate::settings::save_audio(&crate::settings::AudioSettings {
+                        sample_rate: rate,
+                        buffer_size: next,
+                        device_uid,
+                    });
                 } else {
                     buffer_status.set("AUDIO CONFIG FAILED".to_owned());
                 }
@@ -111,6 +127,11 @@ impl HirariAmeApp {
                 };
                 if core.select_audio_device(device.id, sample_rate, buffer_size) {
                     use_status.set(format!("AUDIO DEVICE SELECTED: {}", device.name));
+                    crate::settings::save_audio(&crate::settings::AudioSettings {
+                        sample_rate,
+                        buffer_size,
+                        device_uid: device.uid.clone(),
+                    });
                 } else {
                     use_status.set("DEVICE SELECTION FAILED".to_owned());
                 }
