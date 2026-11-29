@@ -537,3 +537,57 @@ fn bypassed_plugin_bounce_is_bit_identical_to_no_plugin() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+#[test]
+fn tempo_map_moves_a_bounced_note_to_the_musical_position() {
+    // A step 120->60 BPM at beat 2 must place a note authored on beat 4 at
+    // 1s@120 + 2s@60 = 144000 timeline samples at 48 kHz — not at the 96000
+    // samples the flat 120 BPM map would give. This pins the audible
+    // scheduling path (bounce) against the tempo map, not just the unit
+    // conversion.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    assert_eq!(core.beats_to_samples(4.0), 96_000, "flat 120 BPM map");
+    assert!(
+        core.set_tempo_event(2.0, 60.0, false),
+        "tempo event must be accepted"
+    );
+    assert_eq!(
+        core.beats_to_samples(4.0),
+        144_000,
+        "beat 4 must land at 1s@120 + 2s@60 = 144000 samples"
+    );
+
+    core.clear_midi_notes();
+    let note_start = core.beats_to_samples(4.0);
+    core.set_midi_note(0, 69, 100, note_start, 4_800);
+    let path = std::env::temp_dir().join(format!(
+        "hirari-tempo-onset-{}-{}.wav",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    assert!(core.bounce_project(path.to_str().unwrap(), 0));
+    let bytes = std::fs::read(&path).expect("tempo bounce must exist");
+    let frames = (bytes.len().saturating_sub(44)) / 4;
+    let sample_at = |index: usize| -> f32 {
+        let at = 44 + index * 4;
+        i16::from_le_bytes([bytes[at], bytes[at + 1]]) as f32 / 32_768.0
+    };
+    let onset = (0..frames)
+        .find(|index| sample_at(*index).abs() > 0.02)
+        .unwrap_or(frames);
+    eprintln!("tempo onset: first audible sample at {onset} (expected ~144000)");
+    assert!(
+        onset > 110_000,
+        "the tempo map must push the beat-4 note past the flat-map position (onset {onset})"
+    );
+    assert!(
+        (144_000usize..=148_096usize).contains(&onset),
+        "the note must start at the tempo-mapped position ~144000 (onset {onset})"
+    );
+    let _ = std::fs::remove_file(&path);
+}
