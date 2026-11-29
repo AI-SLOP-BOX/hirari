@@ -321,3 +321,94 @@ impl HirariCore {
             .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
     }
 }
+
+impl HirariCore {
+    /// Per-track quantize over the authoring snapshot (piano-roll scope):
+    /// only the requested track's notes move, other tracks are untouched.
+    /// Runs inside the engine's native MIDI undo history.
+    pub fn quantize_track_midi(&self, track_id: u32, grid_beats: f32, strength: f32) -> bool {
+        let grid_samples = self.beats_to_samples(grid_beats as f64);
+        if grid_samples == 0 || !strength.is_finite() {
+            return false;
+        }
+        self.transform_scheduled_midi_notes(|notes| {
+            for note in notes.iter_mut().filter(|note| note.track_id == track_id) {
+                let target = ((note.start_sample as f64 / grid_samples as f64).round()
+                    * grid_samples as f64) as u64;
+                let position = note.start_sample as f64
+                    + (target as f64 - note.start_sample as f64) * strength as f64;
+                if !position.is_finite() || position < 0.0 || position > u64::MAX as f64 {
+                    return false;
+                }
+                note.start_sample = position.round() as u64;
+            }
+            true
+        })
+    }
+
+    /// Per-track humanize: deterministic seeded timing/velocity jitter,
+    /// confined to one track's authoring notes.
+    pub fn humanize_track_midi(
+        &self,
+        track_id: u32,
+        timing_beats: f32,
+        velocity: i16,
+        seed: u64,
+    ) -> bool {
+        let max_offset = self.beats_to_samples(timing_beats.abs() as f64);
+        if !timing_beats.is_finite() {
+            return false;
+        }
+        let mut local_seed = seed;
+        self.transform_scheduled_midi_notes(|notes| {
+            for note in notes.iter_mut().filter(|note| note.track_id == track_id) {
+                local_seed = local_seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1);
+                let unit = ((local_seed >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+                let delta = (unit * max_offset as f64).round() as i128;
+                let next = note.start_sample as i128 + delta;
+                if next < 0 || next > u64::MAX as i128 {
+                    return false;
+                }
+                note.start_sample = next as u64;
+                local_seed = local_seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1);
+                let velocity_delta =
+                    ((local_seed >> 33) % (velocity.unsigned_abs() as u64 + 1)) as i16;
+                let signed_delta = if local_seed & 1 == 0 {
+                    velocity_delta
+                } else {
+                    -velocity_delta
+                };
+                note.velocity = (note.velocity as i16 + signed_delta).clamp(1, 127) as u8;
+            }
+            true
+        })
+    }
+
+    /// Per-track swing: offsets every off-cell note of one track toward the
+    /// following grid line by `amount` of half a cell (same contract as the
+    /// project-wide [`HirariCore::apply_midi_swing`]).
+    pub fn swing_track_midi(&self, track_id: u32, subdivision_beats: f32, amount: f32) -> bool {
+        let subdivision = self.beats_to_samples(subdivision_beats as f64);
+        if subdivision == 0 || !amount.is_finite() || !subdivision_beats.is_finite() {
+            return false;
+        }
+        self.transform_scheduled_midi_notes(|notes| {
+            for note in notes.iter_mut().filter(|note| note.track_id == track_id) {
+                let cell = note.start_sample / subdivision;
+                if !cell.is_multiple_of(2) {
+                    let offset = (subdivision as f64 * 0.5 * amount as f64).round();
+                    let next = note.start_sample as f64 + offset;
+                    if !next.is_finite() || next < 0.0 || next > u64::MAX as f64 {
+                        return false;
+                    }
+                    note.start_sample = next as u64;
+                }
+            }
+            true
+        })
+    }
+}

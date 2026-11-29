@@ -217,6 +217,18 @@ fn replace_notes(core: &HirariCore, notes_state: &State<Vec<PianoNote>>, notes: 
     }));
 }
 
+/// Republishes the engine's canonical authoring notes into the UI state
+/// after an engine-side MIDI transform (quantize/humanize/swing), which
+/// owns its own undo entry and needs no UI-side transaction.
+pub(in crate::ameui) fn republish_notes_from_engine(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+) {
+    notes_state.set(parse_midi_notes(&core.midi_notes_json(), |samples| {
+        core.samples_to_beats(samples)
+    }));
+}
+
 /// Re-alphas a theme color for canvas fills/strokes, so canvases follow
 /// the active theme instead of hard-coded RGB values.
 fn themed(color: vello::peniko::Color, alpha: u8) -> Color {

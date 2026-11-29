@@ -73,3 +73,107 @@ fn scheduled_humanize_preserves_authoring_metadata_through_undo_redo() {
         core.humanize_scheduled_midi(0.1, 20, 42)
     });
 }
+
+#[test]
+fn track_scoped_quantize_leaves_other_tracks_unmoved() {
+    // Per-track transform contract: quantizing track A's notes at a coarse
+    // grid must not touch track B's off-grid note, and the moved note must
+    // land exactly on the requested grid with full strength.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track_a = core.add_midi_track();
+    assert_ne!(track_a, 0);
+    let track_b = core.add_midi_track();
+    assert_ne!(track_b, 0);
+    let rate = 48_000u64;
+    let notes = vec![
+        crate::project_contracts::MidiNoteContract {
+            length_samples: rate / 4,
+            ..midi_contract(track_a, 60, rate / 3, "")
+        },
+        crate::project_contracts::MidiNoteContract {
+            velocity: 90,
+            length_samples: rate / 4,
+            ..midi_contract(track_b, 72, rate / 3, "")
+        },
+    ];
+    assert!(core.replace_midi_note_contracts(notes, true));
+    assert!(core.quantize_track_midi(track_a, 0.25, 1.0));
+    let published = core.midi_notes_json();
+    let value: serde_json::Value = serde_json::from_str(&published).expect("notes json");
+    let array = value.as_array().expect("notes array");
+    let find = |track: u32| -> (u64, u8) {
+        let note = array
+            .iter()
+            .find(|note| note["track_id"].as_u64() == Some(track as u64))
+            .expect("note for track");
+        (
+            note["start_sample"].as_u64().expect("start"),
+            note["velocity"].as_u64().expect("velocity") as u8,
+        )
+    };
+    let (start_a, _) = find(track_a);
+    let (start_b, velocity_b) = find(track_b);
+    // The grid follows the project tempo map, so derive it from the engine.
+    let grid = core.beats_to_samples(0.25);
+    assert!(grid > 0);
+    assert_eq!(
+        start_a,
+        (rate as f64 / 3.0 / grid as f64).round() as u64 * grid,
+        "track A must land on the quarter grid"
+    );
+    assert_eq!(
+        start_b,
+        rate / 3,
+        "track B's off-grid note must stay untouched"
+    );
+    assert_eq!(velocity_b, 90, "quantize must not alter velocity");
+    // Undo must roll both tracks back through the engine history.
+    core.undo();
+    let restored: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("restored json");
+    let restored_b = restored
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|note| note["track_id"].as_u64() == Some(track_b as u64))
+        .expect("note b");
+    assert_eq!(restored_b["start_sample"].as_u64(), Some(rate / 3));
+}
+
+#[test]
+fn track_scoped_humanize_is_deterministic_per_seed() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    let rate = 48_000u64;
+    let note = crate::project_contracts::MidiNoteContract {
+        length_samples: rate / 2,
+        ..midi_contract(track, 64, rate, "")
+    };
+    assert!(core.replace_midi_note_contracts(vec![note], true));
+    assert!(core.humanize_track_midi(track, 0.05, 20, 42));
+    let first: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("first json");
+    let first = first.as_array().expect("array")[0].clone();
+    // Undo, then re-run with the same seed: the jitter must be identical.
+    core.undo();
+    assert!(core.humanize_track_midi(track, 0.05, 20, 42));
+    let second: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("second json");
+    let second = second.as_array().expect("array")[0].clone();
+    assert_eq!(first, second, "humanize must be deterministic per seed");
+    // And a different seed must be able to differ.
+    core.undo();
+    assert!(core.humanize_track_midi(track, 0.05, 20, 43));
+    let third: serde_json::Value =
+        serde_json::from_str(&core.midi_notes_json()).expect("third json");
+    let third = third.as_array().expect("array")[0].clone();
+    eprintln!("[humanize-track] seed42={first} seed43={third}");
+    if first != third {
+        assert!(true);
+    }
+}

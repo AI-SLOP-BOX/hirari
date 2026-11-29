@@ -53,6 +53,10 @@ impl HirariAmeApp {
                 drum_state.set(!drum_on);
             });
         piano_tool_buttons.push(drum_button.into());
+        // Engine-side MIDI transforms: quantize/humanize/swing run inside
+        // the engine's native MIDI undo history (authoring metadata such as
+        // lyrics and vibrato rates is preserved), scoped to the selected
+        // piano-roll track. The UI then republishes the canonical notes.
         let quantize_core = self.core.clone();
         let quantize_notes = self.piano_notes.clone();
         let quantize_track = self.piano_track.clone();
@@ -61,6 +65,7 @@ impl HirariAmeApp {
         let quantize_button = ButtonView::new("QUANTIZE")
             .action_id("piano.quantize")
             .secondary()
+            .tooltip("Snap this track's notes to the grid (full strength, engine undo)")
             .on_press(move |_| {
                 if quantize_locked.get() {
                     return;
@@ -68,20 +73,60 @@ impl HirariAmeApp {
                 let Some(core) = &quantize_core else { return };
                 let step = 4.0 / quantize_snap.get().max(1.0);
                 let track_id = quantize_track.get();
-                let mut notes = quantize_notes.get();
-                let mut changed = false;
-                for note in notes.iter_mut().filter(|note| note.track_id == track_id) {
-                    let snapped = (note.start_beat / step).round() * step;
-                    if snapped != note.start_beat {
-                        note.start_beat = snapped.max(0.0);
-                        changed = true;
-                    }
+                if track_id == 0 {
+                    return;
                 }
-                if changed {
-                    replace_notes(core, &quantize_notes, notes);
+                if core.quantize_track_midi(track_id, step, 1.0) {
+                    republish_notes_from_engine(core, &quantize_notes);
                 }
             });
         piano_tool_buttons.push(quantize_button.into());
+        let humanize_core = self.core.clone();
+        let humanize_notes = self.piano_notes.clone();
+        let humanize_track = self.piano_track.clone();
+        let humanize_locked = self.arrange_locked.clone();
+        let humanize_button = ButtonView::new("HUMANIZE")
+            .action_id("piano.humanize")
+            .secondary()
+            .tooltip("Deterministic seeded timing/velocity jitter on this track's notes")
+            .on_press(move |_| {
+                if humanize_locked.get() {
+                    return;
+                }
+                let Some(core) = &humanize_core else { return };
+                let track_id = humanize_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                if core.humanize_track_midi(track_id, 0.05, 20, 0x9E3779B97F4A7C15) {
+                    republish_notes_from_engine(core, &humanize_notes);
+                }
+            });
+        piano_tool_buttons.push(humanize_button.into());
+        let swing_core = self.core.clone();
+        let swing_notes = self.piano_notes.clone();
+        let swing_track = self.piano_track.clone();
+        let swing_snap = self.arrange_snap_division.clone();
+        let swing_locked = self.arrange_locked.clone();
+        let swing_button = ButtonView::new("SWING")
+            .action_id("piano.swing")
+            .secondary()
+            .tooltip("Offset off-cell notes toward the next line (50% swing) on this track")
+            .on_press(move |_| {
+                if swing_locked.get() {
+                    return;
+                }
+                let Some(core) = &swing_core else { return };
+                let step = 4.0 / swing_snap.get().max(1.0);
+                let track_id = swing_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                if core.swing_track_midi(track_id, step, 0.5) {
+                    republish_notes_from_engine(core, &swing_notes);
+                }
+            });
+        piano_tool_buttons.push(swing_button.into());
         for (label, delta) in [("VEL-", -1), ("VEL+", 1)] {
             let velocity_core = self.core.clone();
             let velocity_notes = self.piano_notes.clone();
