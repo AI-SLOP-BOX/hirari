@@ -469,3 +469,21 @@ mod tests {
         assert!(!compressor.audit_compressor());
     }
 }
+
+/// The compressor's smoothed gain reduction as an amplitude (1.0 = unity).
+/// The mixer's GR meter reads this through the native host so the display
+/// shows what the audio actually passed through.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_dynamic_compressor_gr_amplitude(state: *const c_void) -> f32 {
+    state
+        .cast::<DynamicCompressorEngine>()
+        .as_ref()
+        .map_or(1.0, |compressor| {
+            let gr = compressor.current_gr;
+            if gr.is_finite() && gr > 0.0 {
+                gr.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        })
+}

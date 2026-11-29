@@ -1132,3 +1132,34 @@ fn plugin_parameters_snapshot_covers_all_tracks_and_live_values() {
         "limiter bypass state must be published"
     );
 }
+
+#[test]
+fn compressor_gr_amplitude_flows_through_the_batch_snapshot() {
+    // The GR meter contract: a dynamics processor publishes its smoothed
+    // gain reduction in the REQ-669 batch read; unity processors report
+    // exactly 1.0 so no phantom reduction is displayed.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_audio_track();
+    assert_ne!(track, 0);
+    let compressor_type = 1;
+    assert!(core.add_plugin(track, compressor_type), "compressor add");
+    let snapshot = core.plugin_parameters_snapshot_json();
+    let value: serde_json::Value = serde_json::from_str(&snapshot).expect("snapshot");
+    let entry = value
+        .as_array()
+        .and_then(|tracks| {
+            tracks
+                .iter()
+                .find(|entry| entry["track_id"].as_u64() == Some(u64::from(track)))
+        })
+        .cloned()
+        .expect("track entry");
+    let gr = entry["plugins"][0]["gr"].as_f64().expect("gr field");
+    eprintln!("[gr] idle compressor gr={gr}");
+    assert!(
+        (gr - 1.0).abs() < 1.0e-3,
+        "an idle compressor must read unity, got {gr}"
+    );
+}

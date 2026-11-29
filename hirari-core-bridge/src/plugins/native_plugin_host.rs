@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::native_builtin_dsp::{
     hirari_native_processor_create, hirari_native_processor_destroy,
-    hirari_native_processor_get_parameter, hirari_native_processor_kind_for_path,
+    hirari_native_processor_get_parameter, hirari_native_processor_gr_amplitude,
+    hirari_native_processor_kind_for_path,
     hirari_native_processor_latency_samples, hirari_native_processor_parameter_count,
     hirari_native_processor_prepare, hirari_native_processor_process,
     hirari_native_processor_reset, hirari_native_processor_set_parameter,
@@ -173,6 +174,16 @@ pub unsafe extern "C" fn hirari_native_plugin_host_tail_samples(state: *const c_
     match unsafe { host(state) } {
         Some(host) => unsafe { hirari_native_processor_tail_samples(host.kind, host.state) },
         None => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_native_plugin_host_gr_amplitude(state: *const c_void) -> f32 {
+    match unsafe { host(state) } {
+        Some(host) => unsafe {
+            hirari_native_processor_gr_amplitude(host.kind, host.state)
+        },
+        None => 1.0,
     }
 }
 

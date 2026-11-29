@@ -447,6 +447,22 @@ pub unsafe extern "C" fn hirari_native_processor_tail_samples(
     }
 }
 
+/// The smoothed gain reduction amplitude of a dynamics processor (1.0 =
+/// unity). Only the compressor currently publishes one; other kinds are
+/// always unity so the mixer's GR meter shows no phantom reduction.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_native_processor_gr_amplitude(
+    kind: i32,
+    state: *const c_void,
+) -> f32 {
+    match kind {
+        KIND_COMPRESSOR => unsafe {
+            crate::compressor::hirari_dynamic_compressor_gr_amplitude(state)
+        },
+        _ => 1.0,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_native_processor_latency_samples(
     kind: i32,

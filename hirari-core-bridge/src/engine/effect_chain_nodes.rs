@@ -27,6 +27,9 @@ pub const SANDBOX_KIND: u32 = u32::MAX;
 pub const METRIC_WATCHDOG_TRIPS: u32 = 0;
 pub const METRIC_NON_FINITE_SAMPLES: u32 = 1;
 pub const METRIC_TAIL_SAMPLES: u32 = 2;
+/// The node's smoothed gain-reduction amplitude (1.0 = unity), when the
+/// processor publishes one (dynamics).
+pub const METRIC_GR_AMPLITUDE: u32 = 3;
 
 /// One writable audio block: a channel pointer table plus its own dimensions.
 #[derive(Clone, Copy)]
@@ -280,6 +283,18 @@ impl ChainNode {
                 u64::from(hirari_native_plugin_host_tail_samples(*host))
             },
             _ => 0,
+        }
+    }
+
+    /// The node's smoothed gain-reduction amplitude (1.0 = unity). Only
+    /// dynamics processors publish one; everything else is unity so a GR
+    /// meter shows no phantom reduction.
+    pub fn gain_reduction_amplitude(&self) -> f32 {
+        match &self.kind {
+            NodeKind::Internal(host) => unsafe {
+                crate::native_plugin_host::hirari_native_plugin_host_gr_amplitude(*host)
+            },
+            NodeKind::Sandbox(_) => 1.0,
         }
     }
 

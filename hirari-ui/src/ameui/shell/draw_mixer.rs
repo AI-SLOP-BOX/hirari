@@ -881,6 +881,47 @@ impl HirariAmeApp {
                         sample_rate,
                     );
                 }
+                // Live gain reduction beside the meter: a dynamics processor
+                // pulling the level down shows as a downward fill; no
+                // reduction means no bar (empty slots are not drawn).
+                let gr_amplitude = eq_summary.gain_reduction;
+                if gr_amplitude < 0.999 {
+                    let gr_db = (-20.0 * gr_amplitude.max(1.0e-5).log10()).clamp(0.0, 12.0);
+                    let gr_top = meter_top;
+                    let gr_height = 34.0 * scale_x.min(1.4);
+                    let gr_x = mx + 11.0 * scale_x;
+                    let fill_height = gr_height * f64::from(gr_db) / 12.0;
+                    if fill_height > 0.6 {
+                        let bar = RoundedRect::new(
+                            gr_x,
+                            gr_top,
+                            gr_x + 2.6 * scale_x,
+                            gr_top + gr_height,
+                            1.0,
+                        );
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(60, 58, 80, 120),
+                            None,
+                            &bar,
+                        );
+                        let lit = RoundedRect::new(
+                            gr_x,
+                            gr_top,
+                            gr_x + 2.6 * scale_x,
+                            gr_top + fill_height,
+                            1.0,
+                        );
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(226, 120, 226, 235),
+                            None,
+                            &lit,
+                        );
+                    }
+                }
             }
             for slot in 0..4 {
                 let chip_left = x + (4.0 + slot as f64 * 13.5) * scale_x;
@@ -1629,11 +1670,23 @@ fn compute_strip_eqs(
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
             }
+            let gain_reduction = entry
+                .plugins
+                .iter()
+                .map(|plugin| {
+                    if plugin.gr.is_finite() && plugin.gr > 0.0 {
+                        plugin.gr
+                    } else {
+                        1.0
+                    }
+                })
+                .fold(1.0_f32, f32::min);
             Some(StripEqSummary {
                 track_id: track.id,
                 plugin_index: eq_slot as u32,
                 bypassed: plugin.bypassed,
                 parameters,
+                gain_reduction,
             })
         })
         .collect()

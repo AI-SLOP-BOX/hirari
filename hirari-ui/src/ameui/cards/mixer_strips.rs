@@ -518,6 +518,9 @@ fn eq_curve_svg(
 pub(crate) struct PluginParameterState {
     pub index: u32,
     pub bypassed: bool,
+    /// Smoothed gain-reduction amplitude (1.0 = unity) when the processor
+    /// is a dynamics one; 1.0 otherwise.
+    pub gr: f32,
     pub parameters: Vec<f32>,
 }
 
@@ -546,6 +549,7 @@ pub(crate) fn parse_plugin_parameter_snapshot(json: &str) -> Vec<PluginParameter
                     Some(PluginParameterState {
                         index: plugin["index"].as_u64()? as u32,
                         bypassed: plugin["bypassed"].as_bool().unwrap_or(false),
+                        gr: plugin["gr"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
                         parameters: plugin["parameters"]
                             .as_array()?
                             .iter()

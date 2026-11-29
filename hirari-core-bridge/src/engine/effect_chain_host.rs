@@ -644,6 +644,19 @@ pub unsafe extern "C" fn hirari_effect_chain_bypass(state: *const c_void, index:
         .is_some_and(|entry| entry.bypassed)
 }
 
+/// The chain node's smoothed gain-reduction amplitude (1.0 = unity), or
+/// 1.0 for a missing chain/slot or a processor that publishes none.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_gr_amplitude(
+    state: *const c_void,
+    index: u32,
+) -> f32 {
+    let Some(host) = (unsafe { host(state.cast_mut()) }) else {
+        return 1.0;
+    };
+    entry_node(host, index).map_or(1.0, |node| node.gain_reduction_amplitude())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_effect_chain_set_sample_rate(
     state: *mut c_void,

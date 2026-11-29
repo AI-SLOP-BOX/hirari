@@ -161,6 +161,9 @@ pub(crate) struct StripEqSummary {
     pub(crate) plugin_index: u32,
     pub(crate) bypassed: bool,
     pub(crate) parameters: [f32; 20],
+    /// The strip's lowest smoothed gain-reduction amplitude across its
+    /// plugins (1.0 = no reduction; dynamics publish this live).
+    pub(crate) gain_reduction: f32,
 }
 
 /// What a lane press turned into once it crossed the click threshold.

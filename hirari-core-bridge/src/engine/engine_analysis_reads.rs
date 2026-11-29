@@ -494,9 +494,11 @@ pub fn track_delay_samples(core: &HirariUnifiedEngine, tid: u32) -> u32 {
 }
 
 /// Every live track's plug-in chain as one graph-locked read (REQ-669): the
-/// mixer's EQ thumbnails poll this once per frame instead of issuing one
-/// locked `plugin_parameter` call per track/instance/parameter. Output shape
-/// (JSON): `[{track_id, plugins:[{index, bypassed, parameters:[f32]}]}]`.
+/// mixer's EQ thumbnails and GR meters poll this once per frame instead of
+/// issuing one locked `plugin_parameter` call per track/instance/parameter.
+/// Output shape (JSON):
+/// `[{track_id, plugins:[{index, bypassed, gr, parameters:[f32]}]}]`, where
+/// `gr` is the node's smoothed gain-reduction amplitude (1.0 = unity).
 pub fn plugin_parameters_snapshot_json(core: &HirariUnifiedEngine) -> String {
     let address = host(core);
     let Some(_guard) = track_session::GraphLock::acquire(address) else {
@@ -511,7 +513,7 @@ pub fn plugin_parameters_snapshot_json(core: &HirariUnifiedEngine) -> String {
     if pointers.is_null() {
         return "[]".to_owned();
     }
-    let mut result = Vec::<(u32, Vec<(u32, bool, Vec<f32>)>)>::new();
+    let mut result = Vec::<(u32, Vec<(u32, bool, f32, Vec<f32>)>)>::new();
     // SAFETY: the table's buffer holds `count` entries while its lock is held.
     for &track in unsafe { std::slice::from_raw_parts(pointers, count) } {
         if track.is_null() {
@@ -528,6 +530,9 @@ pub fn plugin_parameters_snapshot_json(core: &HirariUnifiedEngine) -> String {
             for plugin_index in 0..plugin_count {
                 let bypassed =
                     unsafe { effect_chain_host::hirari_effect_chain_bypass(chain, plugin_index) };
+                let gr_amplitude = unsafe {
+                    effect_chain_host::hirari_effect_chain_gr_amplitude(chain, plugin_index)
+                };
                 let parameter_count = unsafe {
                     effect_chain_host::hirari_effect_chain_parameter_count(chain, plugin_index)
                 };
@@ -540,7 +545,7 @@ pub fn plugin_parameters_snapshot_json(core: &HirariUnifiedEngine) -> String {
                         )
                     })
                     .collect::<Vec<f32>>();
-                plugins.push((plugin_index, bypassed, parameters));
+                plugins.push((plugin_index, bypassed, gr_amplitude, parameters));
             }
         }
         result.push((track_id, plugins));
@@ -553,10 +558,11 @@ pub fn plugin_parameters_snapshot_json(core: &HirariUnifiedEngine) -> String {
                 track_id,
                 plugins
                     .iter()
-                    .map(|(index, bypassed, parameters)| format!(
-                        "{{\"index\":{},\"bypassed\":{},\"parameters\":[{}]}}",
+                    .map(|(index, bypassed, gr_amplitude, parameters)| format!(
+                        "{{\"index\":{},\"bypassed\":{},\"gr\":{:.4},\"parameters\":[{}]}}",
                         index,
                         bypassed,
+                        gr_amplitude,
                         parameters
                             .iter()
                             .map(|value| format!("{:.6}", value))
