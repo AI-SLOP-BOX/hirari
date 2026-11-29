@@ -104,6 +104,28 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             return true;
                         }
                     }
+                    // Insert chips: clicking one selects that plugin on that
+                    // channel in the PARAMETERS strip (Cubase's channel-
+                    // settings behavior), reusing the existing editor state.
+                    if full_mixer
+                        && channel < tracks.len()
+                        && ((f64::from(self.mixer_canvas_height) - 74.0)
+                            ..=(f64::from(self.mixer_canvas_height) - 60.0))
+                            .contains(&event.y)
+                    {
+                        let chip_slot = if local_x >= 4.0 && local_x < 58.0 {
+                            ((local_x - 4.0) / 13.5).floor() as u32
+                        } else {
+                            u32::MAX
+                        };
+                        if (0..4).contains(&chip_slot)
+                            && track_plugin_at(&tracks[channel], chip_slot as usize)
+                        {
+                            self.piano_track.set(tracks[channel].id);
+                            self.selected_plugin.set(chip_slot);
+                            return true;
+                        }
+                    }
                     if full_mixer && channel < tracks.len() && (21.0..=39.0).contains(&event.y) {
                         let control = match local_x {
                             6.0..=20.0 => Some(0),
@@ -927,4 +949,10 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
             context.draw_texture(scene, image, bounds);
         }
     }
+}
+
+/// Whether the track actually has a plugin in the slot (empty slots are
+/// not selectable).
+fn track_plugin_at(track: &crate::ui_shared::arrange_model::ArrangeTrack, slot: usize) -> bool {
+    track.plugin_types.get(slot).is_some()
 }
