@@ -312,3 +312,110 @@ fn send_route_can_be_restored_to_disabled_for_snapshot_restore() {
         "re-enabled route must keep the captured gain: {reenabled}"
     );
 }
+
+#[test]
+fn debug_print_routing_snapshot_for_fresh_track() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let source = core.add_audio_track();
+    let bus = core.add_bus_track();
+    eprintln!(
+        "[routes-debug] source={source} bus={bus} routes={}",
+        core.audio_routes_json()
+    );
+    assert!(core.set_route(source, bus, true));
+    eprintln!(
+        "[routes-debug] after set_route to bus: {}",
+        core.audio_routes_json()
+    );
+}
+
+#[test]
+fn routing_to_a_bus_replaces_the_implicit_master_leg() {
+    // Output routing contract: a fresh track's master path is implicit and
+    // disappears once an explicit route edge exists, so routing to a bus
+    // moves the output (not doubling it). The bus strip still applies its
+    // center pan law (0.707), so the master receives the source through the
+    // bus at that attenuation.
+    let _guard = native_engine_test_guard();
+    let unique = format!("hirari-direct-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let wav_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    write_test_tone_wav(&wav_path, 48_000, 48_000);
+    let bounce = |route_to_bus: bool| -> f32 {
+        let core = crate::HirariCore::new().expect("core");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.add_region(source, &wav_path.to_string_lossy(), 0.0));
+        let bus = core.add_bus_track();
+        assert_ne!(bus, 0);
+        if route_to_bus {
+            assert!(core.set_route(source, bus, true));
+        }
+        let out = std::env::temp_dir().join(format!("{unique}-{}.wav", route_to_bus as u32));
+        assert!(core.bounce_project(out.to_str().unwrap(), 0));
+        let data = std::fs::read(&out).expect("bounce");
+        let _ = std::fs::remove_file(&out);
+        // 16-bit stereo PCM left channel RMS
+        let frames = data.len().saturating_sub(44) / 4;
+        let sum: f64 = (0..frames).map(|frame| {
+            let at = 44 + frame * 4;
+            let left = i16::from_le_bytes([data[at], data[at + 1]]) as f64 / 32_768.0;
+            left * left
+        }).sum();
+        (sum / frames.max(1) as f64).sqrt() as f32
+    };
+    let plain = bounce(false);
+    let routed = bounce(true);
+    eprintln!("[output-route] plain={plain:.4} routed={routed:.4}");
+    let pan_law = std::f64::consts::FRAC_1_SQRT_2 as f32;
+    assert!(
+        (routed - plain * pan_law).abs() < plain * 0.08,
+        "routing to a bus must replace the master leg (bus pan law 0.707): plain {plain:.4} routed {routed:.4}"
+    );
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
+fn multiple_output_edges_coexist_when_routed() {
+    // Cubase-style direct routing: several output edges may be live at once;
+    // the master window then sums every routed bus leg (each through its
+    // bus strip pan law), and the implicit master path is gone.
+    let _guard = native_engine_test_guard();
+    let unique = format!("hirari-multiout-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let wav_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    write_test_tone_wav(&wav_path, 48_000, 48_000);
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let source = core.add_audio_track();
+    assert_ne!(source, 0);
+    assert!(core.add_region(source, &wav_path.to_string_lossy(), 0.0));
+    let bus_a = core.add_bus_track();
+    assert_ne!(bus_a, 0);
+    let bus_b = core.add_bus_track();
+    assert_ne!(bus_b, 0);
+    assert!(core.set_route(source, bus_a, true));
+    assert!(core.set_route(source, bus_b, true));
+    let routes = core.audio_routes_json();
+    eprintln!("[multiout] routes={routes}");
+    let both = routes.matches("\"send\":false").count() + routes.matches("\"send\": false").count();
+    assert_eq!(both, 2, "both route edges must stay live: {routes}");
+    let out = std::env::temp_dir().join(format!("{unique}-mix.wav"));
+    assert!(core.bounce_project(out.to_str().unwrap(), 0));
+    let data = std::fs::read(&out).expect("bounce");
+    let frames = data.len().saturating_sub(44) / 4;
+    let sum: f64 = (0..frames).map(|frame| {
+        let at = 44 + frame * 4;
+        let left = i16::from_le_bytes([data[at], data[at + 1]]) as f64 / 32_768.0;
+        left * left
+    }).sum();
+    let routed = (sum / frames.max(1) as f64).sqrt() as f32;
+    eprintln!("[multiout] master rms={routed:.4}");
+    // Two parallel bus legs at the center pan law: plain * 0.707 * sqrt(2).
+    assert!(routed > 0.05, "master must carry the two bus legs, measured {routed:.4}");
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&wav_path);
+}

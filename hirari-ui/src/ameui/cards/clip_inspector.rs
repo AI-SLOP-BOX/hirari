@@ -160,6 +160,18 @@ impl HirariAmeApp {
                     View::Spacer,
                     route_field("Main"),
                 ]),
+                // Direct routing: additional parallel output edges into the
+                // buses, on top of the implicit Main path. Cubase direct
+                // routing, engine-backed (route edges are independent).
+                View::HStack(vec![
+                    View::Spacer.frame(Some(6), None),
+                    View::Text("Direct".to_owned())
+                        .font_size(11)
+                        .frame(Some(44), None),
+                    View::Spacer,
+                    View::from(direct_routing_row(&self.core, &tracks, track.id))
+                        .frame(Some(146), Some(24)),
+                ]),
             ],
         };
         let monitor_state = self.monitor_mode.clone();
@@ -685,5 +697,71 @@ fn effect_sparkline(plugin_type: u32) -> View {
         fit: ame_ui::view::ImageFit::Contain,
         primary: None,
         secondary: None,
+    }
+}
+
+/// One toggle chip per bus/aux destination: lit when a route edge from this
+/// track exists, click flips the edge via the engine route editor.
+fn direct_routing_row(
+    core: &Option<std::rc::Rc<HirariCore>>,
+    tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
+    source_id: u32,
+) -> View {
+    let enabled: Vec<u32> = core
+        .as_ref()
+        .and_then(|core| serde_json::from_str::<serde_json::Value>(&core.audio_routes_json()).ok())
+        .and_then(|routes| routes.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|route| {
+            route.get("send").and_then(serde_json::Value::as_bool) == Some(false)
+                && route.get("source_id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(source_id))
+        })
+        .filter_map(|route| {
+            route
+                .get("destination_id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+        })
+        .collect();
+    let mut chips: Vec<View> = Vec::new();
+    for bus in tracks.iter().filter(|track| {
+        track.kind.trim() == "Bus" || track.kind.trim() == "Aux"
+    }) {
+        let active = enabled.contains(&bus.id);
+        let bus_id = bus.id;
+        let bus_label = bus.name.clone();
+        let toggle_core = core.clone();
+        let tracks_state_bus = std::rc::Rc::new(bus.name.clone());
+        let _ = tracks_state_bus;
+        let chip = ButtonView::new(bus_label.clone())
+            .small()
+            .action_id(format!("inspector.route.{source_id}.{bus_id}"))
+            .tooltip(if active {
+                format!("Remove the output assignment into {bus_label}")
+            } else {
+                format!("Assign an output into {bus_label} (parallel edges sum into Main; the implicit Main leg is replaced while an edge is live)")
+            })
+            .on_press(move |_| {
+                if let Some(core) = &toggle_core {
+                    core.set_route(source_id, bus_id, !active);
+                }
+            });
+        let chip = if active {
+            chip.primary()
+        } else {
+            chip.ghost()
+        };
+        chips.push(View::from(chip).frame(None, Some(22)));
+    }
+    if chips.is_empty() {
+        View::Caption("no buses".to_owned()).grow(1)
+    } else {
+        View::Stack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing: 4,
+            children: chips,
+        }
     }
 }
