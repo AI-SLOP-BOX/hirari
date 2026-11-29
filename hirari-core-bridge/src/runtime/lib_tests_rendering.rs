@@ -488,3 +488,52 @@ fn volume_automation_ramp_is_audible_in_bounce() {
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&plain_out);
 }
+
+#[test]
+fn bypassed_plugin_bounce_is_bit_identical_to_no_plugin() {
+    let _guard = native_engine_test_guard();
+    let unique = format!(
+        "hirari-bypass-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let wav_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    write_test_tone_wav(&wav_path, 48_000, 9_600);
+    let bounce = |label: &str, prepare: &dyn Fn(&crate::HirariCore, u32)| {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.add_region(track, wav_path.to_str().unwrap(), 0.0));
+        prepare(&core, track);
+        let out = std::env::temp_dir().join(format!("{unique}-{label}.wav"));
+        assert!(core.bounce_project(out.to_str().unwrap(), 0), "bounce {label}");
+        out
+    };
+    let plain = bounce("plain", &|_, _| {});
+    let active = bounce("active", &|core, track| {
+        assert!(core.add_plugin(track, 3), "plugin insert must succeed");
+    });
+    let bypassed = bounce("bypassed", &|core, track| {
+        assert!(core.add_plugin(track, 3));
+        assert!(core.set_plugin_bypass(track, 0, true));
+    });
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    let bypassed_bytes = std::fs::read(&bypassed).unwrap();
+    let active_bytes = std::fs::read(&active).unwrap();
+    assert_eq!(
+        plain_bytes, bypassed_bytes,
+        "a bypassed insert must render bit-identical to no plugin"
+    );
+    assert_ne!(
+        plain_bytes, active_bytes,
+        "the active plugin must actually process audio"
+    );
+    let _ = std::fs::remove_file(&wav_path);
+    for path in [&plain, &active, &bypassed] {
+        let _ = std::fs::remove_file(path);
+    }
+}
