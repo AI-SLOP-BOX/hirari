@@ -1680,7 +1680,7 @@ fn compute_strip_sends(
 /// EQ thumbnails for the whole desk in one batch read (REQ-669): the poll
 /// thread does not run in headless capture, and one graph-locked snapshot
 /// per repaint replaces one locked call per track/parameter.
-fn compute_strip_eqs(
+pub(in crate::ameui) fn compute_strip_eqs(
     tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
     core: Option<&std::rc::Rc<HirariCore>>,
 ) -> Vec<StripEqSummary> {

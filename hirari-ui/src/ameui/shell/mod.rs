@@ -2,6 +2,7 @@ mod close_guard;
 mod commit_auto_edit;
 mod committers;
 mod draw_arrange;
+pub(crate) mod draw_eq;
 pub(crate) mod draw_mixer;
 mod draw_notation;
 mod draw_piano;

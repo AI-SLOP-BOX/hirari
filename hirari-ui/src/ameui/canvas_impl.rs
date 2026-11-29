@@ -9,6 +9,9 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
         canvas_id: &str,
         event: CanvasPointerEvent,
     ) -> bool {
+        if canvas_id == "eq_dock" {
+            return self.on_eq_dock_pointer(event);
+        }
         if canvas_id == "mixer_dock" {
             let all_tracks = self.tracks.get().clone();
             let aux_tracks = all_tracks
@@ -757,6 +760,10 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
     ) {
         if canvas_id == "mixer_dock" {
             self.draw_mixer_dock(scene, bounds, context);
+            return;
+        }
+        if canvas_id == "eq_dock" {
+            self.draw_eq_dock(scene, bounds, context);
             return;
         }
         if canvas_id == "master_meter" {

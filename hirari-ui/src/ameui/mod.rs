@@ -572,6 +572,10 @@ pub struct HirariAmeApp {
     mixer_pan_channel: Option<usize>,
     /// Active send-slot drag: (channel, aux slot, gain at press, press y).
     mixer_send_drag: Option<(usize, u32, f32, f64)>,
+    /// EQ dock: the grabbed band/filter handle and the canvas frame the
+    /// pointer gestures hit-test against (painted each frame).
+    eq_dock_drag: Option<crate::ameui::shell::draw_eq::EqDockDrag>,
+    eq_dock_bounds: Option<(f32, f32, f32, f32)>,
     mixer_canvas_height: f32,
     mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
@@ -914,6 +918,8 @@ pub fn create_app(
         mixer_drag_channel: None,
         mixer_pan_channel: None,
         mixer_send_drag: None,
+    eq_dock_drag: None,
+    eq_dock_bounds: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),
