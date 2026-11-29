@@ -697,3 +697,237 @@ fn macro_and_native_midi_learn_mutations_advance_project_revision() {
     }
     assert_eq!(fixture.core.project_state_revision(), bound);
 }
+
+#[test]
+fn session_snapshot_survives_save_reload_and_recall() {
+    // Commercial-grade session integrity: the mixer snapshots a user
+    // captured are session state. Save the session, load it into a fresh
+    // core, move the fader, recall the snapshot — the desk must return to
+    // exactly what was captured.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_audio_track();
+    assert_ne!(track, 0);
+    let bus = core.add_bus_track();
+    assert_ne!(bus, 0);
+    assert!(core.add_plugin(track, crate::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE));
+    assert!(core.set_plugin_parameter(track, 0, 0, 0.42));
+    assert!(core.set_plugin_bypass(track, 0, false));
+    // A send at a distinctive gain so the routing table proves recall.
+    assert!(core.set_route_gain(track, bus, 0.375, true));
+    core.set_track_fader(track, 0.8);
+    // Capture the mixer snapshot (same contract the UI card feeds).
+    let mut states = std::collections::HashMap::<u32, f32>::new();
+    states.insert(track * 4, 0.8);
+    states.insert(track * 4 + 1, 0.0);
+    states.insert(track * 4 + 2, 0.0);
+    states.insert(track * 4 + 3, 0.0);
+    let plugins = vec![crate::snapshots::PluginSnapshotState {
+        track_id: track,
+        plugin_index: 0,
+        parameters: (0..20).map(|id| core.get_plugin_parameter(track, 0, id)).collect(),
+        bypassed: false,
+    }];
+    let routing = core.audio_routes_json();
+    let result = core.take_mix_snapshot_with_plugins_and_routing_json(
+        "MIX CHECK", &serde_json::to_string(&states).unwrap(), &serde_json::to_string(&plugins).unwrap(), &routing,
+    );
+    let ok = serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    assert!(ok, "snapshot capture must succeed: {result}");
+
+    let path = std::env::temp_dir().join(format!(
+        "hirari-snapshot-roundtrip-{}-{}.hirari",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let path_text = path.to_string_lossy().into_owned();
+    assert!(core.save_project(&path_text), "save must succeed");
+
+    let loaded = crate::HirariCore::new().expect("core b");
+    assert!(loaded.apply_audio_config(48_000, 1_024));
+    assert!(loaded.load_project(&path_text), "load must succeed");
+    let _ = std::fs::remove_file(&path);
+    // The snapshot store must have survived the reload.
+    let names = loaded.mix_snapshot_names_json();
+    eprintln!("[snapshot-roundtrip] names={names}");
+    assert!(names.contains("MIX CHECK"), "snapshots must survive reload: {names}");
+
+    // Move the desk away from the captured state, then recall.
+    let layout = loaded.get_project_layout_json();
+    let tracks = loaded_tracks(&layout);
+    let loaded_track_id = tracks
+        .iter()
+        .find_map(|track| {
+            let kind = track.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+            let name = track.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            // The audio track is the non-bus, non-aux track (first in order).
+            if kind != "Bus" && kind != "Aux" && name != "Room Verb" && name != "Delay 1/4" {
+                track.get("id").and_then(serde_json::Value::as_u64)
+            } else {
+                None
+            }
+        })
+        .expect("loaded audio track");
+    loaded.set_track_fader(loaded_track_id as u32, 0.25);
+    let applied = loaded.apply_mix_snapshot_full_json(0);
+    let applied_ok = serde_json::from_str::<serde_json::Value>(&applied)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    assert!(applied_ok, "snapshot recall must succeed: {applied}");
+    let layout = loaded.get_project_layout_json();
+    let tracks = loaded_tracks(&layout);
+    let fader = tracks
+        .iter()
+        .find_map(|track| {
+            let id = track.get("id").and_then(serde_json::Value::as_u64);
+            if id == Some(u64::from(loaded_track_id)) {
+                track.get("volume").and_then(serde_json::Value::as_f64)
+            } else {
+                None
+            }
+        })
+        .expect("fader after recall");
+    eprintln!("[snapshot-roundtrip] fader after recall={fader}");
+    assert!(
+        (fader - 0.8).abs() < 0.01,
+        "recall must restore the captured fader (0.8), got {fader}"
+    );
+    // The plugin parameter must also come back from the snapshot content.
+    let parameter = loaded.get_plugin_parameter(loaded_track_id as u32, 0, 0);
+    assert!(
+        (parameter - 0.42).abs() < 0.02,
+        "recall must restore the captured plugin parameter, got {parameter}"
+    );
+}
+#[test]
+fn snapshot_slot_keys_stay_on_the_captured_track() {
+    // Pin: parameter_id = track_id * 4 + slot. Capturing track 2's fader
+    // must never move track 1's desk.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let untouched = core.add_audio_track();
+    let target = core.add_audio_track();
+    core.set_track_fader(target, 0.9);
+    let states: std::collections::BTreeMap<u32, f32> = [
+            (target * 4, 0.9),
+            (target * 4 + 1, 0.5),
+        ]
+        .into_iter()
+        .collect();
+        let states = serde_json::json!(states);
+    let routing = core.audio_routes_json();
+    let result = core.take_mix_snapshot_with_plugins_and_routing_json(
+        "SLOT PIN",
+        &states.to_string(),
+        "[]",
+        &routing,
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false), "{result}");
+    core.set_track_fader(target, 0.2);
+    core.set_track_pan(untouched, 0.75);
+    let applied = core.apply_mix_snapshot_full_json(0);
+    assert!(serde_json::from_str::<serde_json::Value>(&applied)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false), "{applied}");
+    let tracks = loaded_tracks(&core.get_project_layout_json());
+    let fader_of = |id: u32| -> f32 {
+        tracks
+            .iter()
+            .find_map(|track| {
+                (track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(id)))
+                    .then(|| track.get("volume").and_then(serde_json::Value::as_f64).unwrap_or_default() as f32)
+            })
+            .expect("track present")
+    };
+    let pan_of = |id: u32| -> f32 {
+        tracks
+            .iter()
+            .find_map(|track| {
+                (track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(id)))
+                    .then(|| track.get("pan").and_then(serde_json::Value::as_f64).unwrap_or_default() as f32)
+            })
+            .expect("track present")
+    };
+    assert!((fader_of(target) - 0.9).abs() < 0.01, "target fader restored, got {}", fader_of(target));
+    assert!((pan_of(target) - 0.5).abs() < 0.01, "target pan restored, got {}", pan_of(target));
+    assert!((fader_of(untouched) - 1.0).abs() < 0.01, "untouched fader must not move, got {}", fader_of(untouched));
+    assert!((pan_of(untouched) - 0.75).abs() < 0.01, "untouched pan must not move, got {}", pan_of(untouched));
+}
+
+/// The engine's normalized layout is a bare array of track objects.
+fn loaded_tracks(layout: &str) -> Vec<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(layout)
+        .ok()
+        .and_then(|value| {
+            value
+                .as_array()
+                .cloned()
+                .or_else(|| value.get("tracks").and_then(serde_json::Value::as_array).cloned())
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn loading_a_project_without_snapshots_clears_the_previous_rack() {
+    // Snapshot leakage across projects: the previous document's snapshot rack
+    // must never resurface in a project that has none.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_audio_track();
+    let states = serde_json::json!(std::collections::BTreeMap::<u32, f32>::from([
+        (track * 4, 0.7)
+    ]));
+    let result = core.take_mix_snapshot_with_plugins_and_routing_json(
+        "STALE",
+        &states.to_string(),
+        "[]",
+        &core.audio_routes_json(),
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false), "{result}");
+    assert!(core.mix_snapshot_names_json().contains("STALE"));
+
+    // Save a project WITHOUT snapshots (drop the store first), reload it,
+    // and check the rack is empty.
+    let path = std::env::temp_dir().join(format!(
+        "hirari-snapshot-clear-{}-{}.hirari",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let path_text = path.to_string_lossy().into_owned();
+    core.clear_mix_snapshots();
+    assert!(core.save_project(&path_text));
+    let fresh = crate::HirariCore::new().expect("core b");
+    assert!(fresh.apply_audio_config(48_000, 1_024));
+    let other = fresh.add_audio_track();
+    let states = serde_json::json!(std::collections::BTreeMap::<u32, f32>::from([
+        (other * 4, 0.6)
+    ]));
+    let result = fresh.take_mix_snapshot_with_plugins_and_routing_json(
+        "KEEPER", &states.to_string(), "[]", &fresh.audio_routes_json(),
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false), "{result}");
+    assert!(fresh.load_project(&path_text));
+    let _ = std::fs::remove_file(&path);
+    let names = fresh.mix_snapshot_names_json();
+    assert!(
+        !names.contains("STALE") && !names.contains("KEEPER"),
+        "a document without snapshots must clear the rack: {names}"
+    );
+}

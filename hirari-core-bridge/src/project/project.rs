@@ -168,6 +168,11 @@ pub struct ProjectDocument {
     /// this in the adjacent sidecar; the loader falls back to that format.
     #[serde(default)]
     pub control_room: Option<crate::control_room::ControlRoomState>,
+    /// Mixer snapshots are session state, not scratch memory: a saved
+    /// project must recall its snapshots after reload. Ids inside the
+    /// content are remapped to the fresh native graph at load time.
+    #[serde(default)]
+    pub mix_snapshots: Vec<crate::snapshots::MixSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

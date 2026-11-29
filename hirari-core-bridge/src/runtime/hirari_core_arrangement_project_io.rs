@@ -51,8 +51,61 @@ pub(crate) fn project_load_failure_code(failure: ProjectLoadFailure) -> &'static
 }
 
 impl HirariCore {
+    /// The canonical user-facing save: a typed JSON project document. Every
+    /// Rust-owned session state (mixer snapshots, control room, track
+    /// stacks, VCA groups) travels inside the document, so a save can never
+    /// silently drop state the legacy native serializer does not know
+    /// about. The legacy binary container remains a rollback and import
+    /// format only (`save_project_legacy_native`).
     pub fn save_project(&self, path: &str) -> bool {
-        self.save_project_with_optional_ui_midi_notes(path, None)
+        if path.trim().is_empty() {
+            return false;
+        }
+        let Ok(_project_transaction) = self.project_transaction.lock() else {
+            return false;
+        };
+        let save_generation = self.project_generation();
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.trim().is_empty())
+            .unwrap_or_else(|| "Untitled".to_owned());
+        let bpm = self
+            .engine_opt()
+            .map(|engine| engine.get_tempo())
+            .filter(|bpm| bpm.is_finite() && (20.0..=300.0).contains(bpm))
+            .unwrap_or(120.0);
+        let saved = self
+            .build_project_document_v2_with_layout(&name, bpm, None)
+            .and_then(|mut document| {
+                Self::finalize_project_document_snapshot_v2(path, &mut document)?;
+                document.save_atomic(path)?;
+                Ok(())
+            })
+            .is_ok();
+        saved
+            && self.project_generation() == save_generation
+            && std::fs::metadata(path)
+                .map(|meta| meta.is_file() && meta.len() > 0)
+                .unwrap_or(false)
+    }
+
+    /// The legacy binary container writer. Kept for the rollback checkpoint
+    /// in the load path and as the reference format for older readers; the
+    /// UI-facing save uses the canonical JSON document instead.
+    pub fn save_project_legacy_native(&self, path: &str) -> bool {
+        self.save_project_legacy_native_with_optional_ui_midi_notes(path, None)
+    }
+
+    fn save_project_legacy_native_with_optional_ui_midi_notes(
+        &self,
+        path: &str,
+        ui_midi_notes_json: Option<&str>,
+    ) -> bool {
+        // The legacy pipeline keeps the backup-chain rotation and sidecar
+        // verification; only the UI-facing save moved to the canonical
+        // document.
+        self.save_project_with_optional_ui_midi_notes(path, ui_midi_notes_json)
     }
 
     /// Saves the native project and the UI piano-roll overlay as one

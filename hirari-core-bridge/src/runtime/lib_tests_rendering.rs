@@ -455,6 +455,7 @@ fn volume_automation_ramp_is_audible_in_bounce() {
         let at = 44 + index * 2;
         i16::from_le_bytes([data[at], data[at + 1]]) as f32 / 32_768.0
     };
+    #[allow(unused_variables)]
     let gain_at = |index: usize| -> f32 {
         let window = 480;
         let num: f32 = (index..index + window).map(|i| sample(&ref_plain, i) * sample(&auto, i)).sum();

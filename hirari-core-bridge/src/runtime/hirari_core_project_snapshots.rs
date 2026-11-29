@@ -91,9 +91,13 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return "{\"ok\":false,\"code\":\"engine_unavailable\"}".into();
         };
+        // The capture contract is parameter_id = track_id * 4 + slot
+        // (fader, pan, mute, solo); slot 0..3 of one track must always land
+        // back on that same track. Dividing by anything else applies a
+        // captured fader to a neighbouring track.
         let mut applied = 0usize;
         for (parameter_id, value) in states {
-            let track_id = parameter_id / 2;
+            let track_id = parameter_id / 4;
             let slot = parameter_id % 4;
             let accepted = if slot == 0 {
                 value.is_finite()
@@ -164,6 +168,14 @@ impl HirariCore {
 impl HirariCore {
     /// The stored snapshot names in capture order, so UIs can enumerate the
     /// rack without re-implementing the capture state.
+    /// Drops the whole snapshot rack. Used when a new project starts (a
+    /// snapshot captured in one session must never resurface in another).
+    pub fn clear_mix_snapshots(&self) {
+        if let Ok(mut snapshots) = self.mix_snapshots.lock() {
+            *snapshots = crate::snapshots::SnapshotOrchestrator::new();
+        }
+    }
+
     pub fn mix_snapshot_names_json(&self) -> String {
         let Ok(snapshots) = self.mix_snapshots.lock() else {
             return "[]".into();

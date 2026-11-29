@@ -285,6 +285,12 @@ impl HirariCore {
         if let Err(error) = reset_result {
             return Err(rollback_error(error));
         }
+        // Mixer snapshots are project state: the previous project's snapshot
+        // rack must not survive into this document. The restore step below
+        // repopulates the store from the loaded document.
+        if let Ok(mut snapshots) = self.mix_snapshots.lock() {
+            *snapshots = crate::snapshots::SnapshotOrchestrator::new();
+        }
         // new_project creates a starter track for an empty UI. Remove it so
         // the persisted track list is reproduced exactly. Track ID 1 is the
         // reserved bootstrap ID; zero is the invalid/stale-ID sentinel and

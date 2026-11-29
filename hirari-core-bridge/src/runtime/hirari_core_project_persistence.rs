@@ -165,7 +165,7 @@ impl HirariCore {
         self.build_project_document_v2_with_layout(name, bpm, None)
     }
 
-    fn build_project_document_v2_with_layout(
+    pub(crate) fn build_project_document_v2_with_layout(
         &self,
         name: &str,
         bpm: f32,
@@ -467,6 +467,14 @@ impl HirariCore {
         // Keep the monitor graph in the canonical project document so the
         // project save is self-contained and cannot silently drop it.
         document.control_room = Some(control_room);
+        // Mixer snapshots are session state: a save that loses them makes
+        // recall useless after a reload.
+        document.mix_snapshots = self
+            .mix_snapshots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mixer snapshot lock poisoned"))?
+            .snapshots
+            .clone();
         Ok(document)
     }
 }

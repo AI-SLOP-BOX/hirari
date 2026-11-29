@@ -151,11 +151,11 @@ mod tests {
 
         let path = temp_path("golden-native");
         let path_text = path.to_string_lossy().into_owned();
-        assert!(core.save_project(&path_text));
+        assert!(core.save_project_legacy_native(&path_text));
         let first = std::fs::read(&path).expect("first save is readable");
         assert!(!first.is_empty());
 
-        assert!(core.save_project(&path_text));
+        assert!(core.save_project_legacy_native(&path_text));
         let second = std::fs::read(&path).expect("second save is readable");
         assert_eq!(
             first, second,
@@ -188,7 +188,7 @@ mod tests {
         // The retired native writer emits an ARUA container that carries
         // neither a project_id nor MIDI notes. It is still a valid project the
         // UI can open, so saving over it has to migrate instead of failing.
-        assert!(core.save_project(&path_text));
+        assert!(core.save_project_legacy_native(&path_text));
         assert!(crate::native_project::is_native_project(&path_text).unwrap_or(false));
 
         core.save_project_v2(&path_text, "Migrated", 120.0)
@@ -219,7 +219,7 @@ mod tests {
             assert!(producer.set_midi_note_lyric(track, 74, 100, 0, 24_000, "native note"));
             // The ARUA container stores no note fields, so this project's
             // notes exist only in the engine state of the core that wrote it.
-            assert!(producer.save_project(&native_text));
+            assert!(producer.save_project_legacy_native(&native_text));
         }
 
         let core = crate::HirariCore::new_offline().expect("offline core initializes");
@@ -245,7 +245,7 @@ mod tests {
         );
 
         // Rotating one save produces `.bak.1`, a native generation again.
-        assert!(core.save_project(&native_text));
+        assert!(core.save_project_legacy_native(&native_text));
         assert!(core.restore_project_backup(&native_text, 1));
         let after_restore = core
             .project_document_snapshot_v2("After restore", 120.0)
@@ -499,6 +499,7 @@ mod tests {
             vca_groups: Vec::new(),
             hardware_inserts: Vec::new(),
             control_room: None,
+            mix_snapshots: Vec::new(),
         };
         document.metadata.tracks_count = 2;
         assert!(document.validate().is_err());
@@ -648,6 +649,7 @@ mod tests {
             vca_groups: Vec::new(),
             hardware_inserts: Vec::new(),
             control_room: None,
+            mix_snapshots: Vec::new(),
         };
         assert!(document.validate().is_err());
 

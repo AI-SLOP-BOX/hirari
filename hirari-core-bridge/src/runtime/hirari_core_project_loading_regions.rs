@@ -350,6 +350,84 @@ impl HirariCore {
                 )));
             }
         }
+        // Mixer snapshots are part of the session: restore them with every
+        // persisted id remapped into the fresh native graph (parameter keys
+        // are track_id*4+slot, plugin states carry track ids, the routing
+        // JSON names source/destination ids). A route referencing an unknown
+        // track is dropped from the snapshot content, not a load error: a
+        // snapshot must survive a track's removal.
+        if !document.mix_snapshots.is_empty() {
+            let remap_key = |key: u32| -> Option<u32> {
+                let (track_id, slot) = (key / 4, key % 4);
+                let native = *native_track_ids.get(&track_id)?;
+                Some(native * 4 + slot)
+            };
+            let mut restored = crate::snapshots::SnapshotOrchestrator::new();
+            restored.snapshots = document
+                .mix_snapshots
+                .iter()
+                .map(|snapshot| {
+                    let parameter_states = snapshot
+                        .parameter_states
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            remap_key(*key).map(|key| (key, *value))
+                        })
+                        .collect();
+                    let plugin_states = snapshot
+                        .plugin_states
+                        .iter()
+                        .filter_map(|plugin| {
+                            let track_id = *native_track_ids.get(&plugin.track_id)?;
+                            Some(crate::snapshots::PluginSnapshotState {
+                                track_id,
+                                plugin_index: plugin.plugin_index,
+                                parameters: plugin.parameters.clone(),
+                                bypassed: plugin.bypassed,
+                            })
+                        })
+                        .collect();
+                    let routing_state = serde_json::from_str::<serde_json::Value>(
+                        &snapshot.routing_state,
+                    )
+                    .ok()
+                    .and_then(|routes| routes.as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|route| {
+                        let source = route
+                            .get("source_id")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|id| native_track_ids.get(&(id as u32)).copied())?;
+                        let destination = route
+                            .get("destination_id")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|id| native_track_ids.get(&(id as u32)).copied())?;
+                        let mut remapped = route.clone();
+                        if let Some(object) = remapped.as_object_mut() {
+                            object
+                                .insert("source_id".into(), serde_json::Value::from(source));
+                            object.insert(
+                                "destination_id".into(),
+                                serde_json::Value::from(destination),
+                            );
+                        }
+                        Some(remapped)
+                    })
+                    .collect::<Vec<serde_json::Value>>();
+                    crate::snapshots::MixSnapshot {
+                        name: snapshot.name.clone(),
+                        parameter_states,
+                        plugin_states,
+                        routing_state: serde_json::to_string(&routing_state)
+                            .unwrap_or_else(|_| "[]".to_owned()),
+                    }
+                })
+                .collect();
+            if let Ok(mut snapshots) = self.mix_snapshots.lock() {
+                *snapshots = restored;
+            }
+        }
         Ok(native_region_ids)
     }
 }

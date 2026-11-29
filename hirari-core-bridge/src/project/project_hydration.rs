@@ -293,6 +293,7 @@ impl ProjectDocument {
             vca_groups: Vec::new(),
             hardware_inserts: Vec::new(),
             control_room: None,
+            mix_snapshots: Vec::new(),
         };
         document.validate()?;
         Ok(document)

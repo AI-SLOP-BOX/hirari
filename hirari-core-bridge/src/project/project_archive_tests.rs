@@ -68,6 +68,7 @@
             vca_groups: vec![],
             hardware_inserts: vec![],
             control_room: None,
+            mix_snapshots: Vec::new(),
         }
     }
 

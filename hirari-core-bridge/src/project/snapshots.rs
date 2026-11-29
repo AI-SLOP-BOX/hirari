@@ -9,7 +9,7 @@ pub struct PluginSnapshotState {
     pub bypassed: bool,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
 pub struct MixSnapshot {
     pub name: String,
     pub parameter_states: HashMap<u32, f32>,
