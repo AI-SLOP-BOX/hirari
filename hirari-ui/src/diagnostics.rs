@@ -327,11 +327,15 @@ mod tests {
         assert_eq!(crash_report_name(1_234), "hirari-crash-1234.log");
     }
 
+    /// Both tests below mutate the process-global `HIRARI_LOG_DIR`. `cargo
+    /// test` runs a target's tests on parallel threads by default (CI's
+    /// workspace run does), so they take this lock instead of assuming a
+    /// single-threaded harness.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn log_dir_honors_the_override() {
-        // SAFETY: tests are serialized behind the crate's single test thread
-        // for env-var access (hirari-ui lib tests run with --test-threads=1
-        // in CI).
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::env::var("HIRARI_LOG_DIR").ok();
         std::env::set_var("HIRARI_LOG_DIR", "/tmp/hirari-log-dir-test");
         assert_eq!(log_dir(), PathBuf::from("/tmp/hirari-log-dir-test"));
@@ -400,6 +404,7 @@ mod tests {
 
     #[test]
     fn a_previous_autosave_is_rotated_not_destroyed() {
+        let _guard = ENV_GUARD.lock().unwrap_or_else(|error| error.into_inner());
         let sandbox = std::env::temp_dir().join(format!(
             "hirari-rotate-test-{}-{}",
             std::process::id(),
