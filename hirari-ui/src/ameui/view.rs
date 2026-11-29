@@ -433,10 +433,13 @@ impl HirariAmeApp {
         ];
         let page_heading = View::Card(vec![View::HStack(vec![
             icon(screen_icon),
-            View::VStack(vec![
-                View::Text(screen_title.to_owned()).font_size(23),
-                View::Caption(screen_summary.to_owned()),
-            ]),
+            // Title and summary on one baseline row: the stacked layout spent
+            // a second row on a summary nobody re-reads and left the card
+            // mostly dead space.
+            View::Text(screen_title.to_owned())
+                .font_size(20)
+                .weight(ame_ui::view::TextWeight::Bold),
+            View::Caption(screen_summary.to_owned()),
             View::Spacer,
             View::Caption(format!("{} TRACKS", self.tracks.get().len())),
         ])]);

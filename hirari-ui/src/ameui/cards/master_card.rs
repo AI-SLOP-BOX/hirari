@@ -18,12 +18,11 @@ impl HirariAmeApp {
                 format!("{:.1}", 20.0 * linear.log10())
             }
         };
-        let peak_meter = |label: &'static str, level: f32| {
-            View::HStack(vec![
-                View::Caption(label.to_owned()),
-                View::ProgressBar((level * 100.0).round() as u8).grow(1),
-            ])
-        };
+        // The master meter is canvas-drawn: ProgressBar rendered solid bars
+        // with no scale references, so loud passages read as a flat purple
+        // rectangle instead of a level.
+        let _ = &peak_l;
+        let _ = &peak_r;
         let gain_core = self.core.clone();
         let gain_state = self.master_gain.clone();
         let gain = SliderView::new(self.master_gain.get(), 0.0, 2.0)
@@ -39,8 +38,7 @@ impl HirariAmeApp {
             View::Card(vec![View::HStack(vec![
                 icon("meter"),
                 View::Text("MASTER".to_owned()),
-                peak_meter("L", peak_l).grow(1),
-                peak_meter("R", peak_r).grow(1),
+                View::canvas("master_meter").frame(Some(300), Some(40)),
                 View::Caption(format!("G {:.2}", self.master_gain.get())),
                 gain.into(),
                 View::Caption(format!("{} dBTP", true_peak_label(peak_l.max(peak_r)))),
@@ -49,8 +47,7 @@ impl HirariAmeApp {
             View::Card(vec![View::HStack(vec![
                 icon("meter"),
                 View::Text("MASTER".to_owned()),
-                peak_meter("L", peak_l).grow(1),
-                peak_meter("R", peak_r).grow(1),
+                View::canvas("master_meter").frame(Some(300), Some(40)),
                 View::Caption(format!("GAIN {:.2}", self.master_gain.get())),
                 gain.into(),
                 View::Caption(format!("I {integrated_label}")),

@@ -670,6 +670,10 @@ impl HirariAmeApp {
             self.draw_mixer_dock(scene, bounds, context);
             return;
         }
+        if canvas_id == "master_meter" {
+            self.draw_master_meter(scene, bounds, context);
+            return;
+        }
         if canvas_id == "arrange" {
             self.draw_arrange(scene, bounds, context);
             return;

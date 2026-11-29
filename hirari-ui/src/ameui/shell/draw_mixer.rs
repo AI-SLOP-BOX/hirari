@@ -2,6 +2,18 @@
 use super::draw_arrange::{draw_arrange_track_icon, svg_paths};
 use crate::ameui::*;
 
+fn meter_ramp(fraction: f64) -> Color {
+    if fraction > 0.85 {
+        Color::from_rgb8(246, 108, 122)
+    } else if fraction > 0.68 {
+        Color::from_rgb8(240, 172, 88)
+    } else if fraction > 0.5 {
+        Color::from_rgb8(199, 221, 104)
+    } else {
+        Color::from_rgb8(75, 219, 153)
+    }
+}
+
 fn fader_position(gain: f32) -> f64 {
     let db = 20.0 * gain.max(0.000_001).log10();
     (f64::from((db - MIXER_FADER_MIN_DB) / (MIXER_FADER_MAX_DB - MIXER_FADER_MIN_DB)))
@@ -223,18 +235,14 @@ fn draw_pan_thumb(scene: &mut vello::Scene, center_x: f64, center_y: f64, scale_
 fn draw_fader_cap(scene: &mut vello::Scene, x: f64, y: f64, width: f64, height: f64) {
     let fit = Affine::translate((x, y)) * Affine::scale_non_uniform(width / 14.0, height / 22.0);
     let paths = fader_cap_paths();
+    // A dark metallic cap with a bright ridge reads as a physical fader
+    // handle; the previous light cap disappeared against light meters.
     if let Some(body) = paths.first() {
-        scene.fill(
-            Fill::NonZero,
-            fit,
-            Color::from_rgb8(202, 204, 221),
-            None,
-            body,
-        );
+        scene.fill(Fill::NonZero, fit, Color::from_rgb8(48, 45, 66), None, body);
         scene.stroke(
             &Stroke::new(0.85),
             fit,
-            Color::from_rgb8(239, 239, 248),
+            Color::from_rgb8(228, 226, 242),
             None,
             body,
         );
@@ -243,16 +251,16 @@ fn draw_fader_cap(scene: &mut vello::Scene, x: f64, y: f64, width: f64, height: 
         scene.stroke(
             &Stroke::new(0.7),
             fit,
-            Color::from_rgba8(255, 255, 255, 132),
+            Color::from_rgba8(255, 255, 255, 90),
             None,
             glint,
         );
     }
     if let Some(ridge) = paths.get(2) {
         scene.stroke(
-            &Stroke::new(0.55),
+            &Stroke::new(0.8),
             fit,
-            Color::from_rgba8(94, 94, 116, 170),
+            Color::from_rgba8(244, 240, 255, 225),
             None,
             ridge,
         );
@@ -261,7 +269,7 @@ fn draw_fader_cap(scene: &mut vello::Scene, x: f64, y: f64, width: f64, height: 
         scene.stroke(
             &Stroke::new(0.55),
             fit,
-            Color::from_rgba8(255, 255, 255, 76),
+            Color::from_rgba8(255, 255, 255, 46),
             None,
             lower_glint,
         );
@@ -284,13 +292,16 @@ impl HirariAmeApp {
         }
         self.mixer_canvas_height = height as f32;
         let all_tracks = self.tracks.get();
+        // Aux returns keep their position in the document's track order so
+        // their meters can read the same engine peak table as the channels.
         let aux_tracks = all_tracks
             .iter()
-            .filter(|track| {
+            .enumerate()
+            .filter(|(_, track)| {
                 track.kind.trim() == "Aux" || track.name == "Room Verb" || track.name == "Delay 1/4"
             })
-            .cloned()
-            .collect::<Vec<_>>();
+            .map(|(index, track)| (index, track.clone()))
+            .collect::<Vec<(usize, _)>>();
         let mut tracks = all_tracks;
         tracks.retain(|track| {
             track.kind.trim() != "Bus"
@@ -324,9 +335,22 @@ impl HirariAmeApp {
                 "Guitar R" => "Gtr R",
                 other => other,
             };
+            let track_color =
+                Color::from_rgb8(track.color[0], track.color[1], track.color[2]);
             let strip_paths = channel_strip_paths();
             let strip_fit = Affine::translate((x, y0))
                 * Affine::scale_non_uniform(regular / 60.0, height / 240.0);
+            // A soft outer halo lifts the selected channel off the panel
+            // without brightening every other strip.
+            if is_selected {
+                scene.stroke(
+                    &Stroke::new(3.2),
+                    strip_fit,
+                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 56),
+                    None,
+                    &strip_paths[0],
+                );
+            }
             if is_selected {
                 scene.stroke(
                     &Stroke::new(1.1),
@@ -345,7 +369,7 @@ impl HirariAmeApp {
                 scene.stroke(
                     &Stroke::new(1.0),
                     strip_fit,
-                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 175),
+                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 205),
                     None,
                     &strip_paths[0],
                 );
@@ -393,17 +417,44 @@ impl HirariAmeApp {
             } else {
                 format!("{:.1} dB", 20.0 * track.volume.log10())
             };
+            // The live value sits in a recessed readout window so it reads as
+            // an instrument display rather than loose text.
+            let readout = RoundedRect::new(
+                x + 4.0 * scale_x,
+                y0 + 3.0,
+                x + regular - 4.0 * scale_x,
+                y0 + 20.0,
+                5.0,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(12, 11, 20, 205),
+                None,
+                &readout,
+            );
+            scene.stroke(
+                &Stroke::new(0.7),
+                Affine::IDENTITY,
+                Color::from_rgba8(122, 114, 152, 90),
+                None,
+                &readout,
+            );
             draw_centered_text_in_rect(
                 context,
                 scene,
                 &bounds,
                 &db,
                 x + 2.0,
-                y0 + 4.0,
+                y0 + 5.0,
                 regular - 4.0,
                 16.0,
                 9.5,
-                text,
+                if track.volume <= 0.000_001 {
+                    secondary
+                } else {
+                    text
+                },
             );
             if full_mixer {
                 for (control_index, (label, enabled, color)) in [
@@ -417,6 +468,22 @@ impl HirariAmeApp {
                     let left = x + (6.0 + control_index as f64 * 17.0) * scale_x;
                     let control =
                         RoundedRect::new(left, y0 + 22.0, left + 14.0 * scale_x, y0 + 37.0, 4.0);
+                    if enabled {
+                        // Enabled controls get a lit fill plus a soft halo so
+                        // the state is legible on the small squares.
+                        scene.stroke(
+                            &Stroke::new(2.6),
+                            Affine::IDENTITY,
+                            Color::from_rgba8(
+                                color.to_rgba8().to_u8_array()[0],
+                                color.to_rgba8().to_u8_array()[1],
+                                color.to_rgba8().to_u8_array()[2],
+                                46,
+                            ),
+                            None,
+                            &control,
+                        );
+                    }
                     scene.fill(
                         Fill::NonZero,
                         Affine::IDENTITY,
@@ -425,10 +492,10 @@ impl HirariAmeApp {
                                 color.to_rgba8().to_u8_array()[0],
                                 color.to_rgba8().to_u8_array()[1],
                                 color.to_rgba8().to_u8_array()[2],
-                                90,
+                                132,
                             )
                         } else {
-                            Color::from_rgb8(39, 36, 56)
+                            Color::from_rgb8(30, 27, 43)
                         },
                         None,
                         &control,
@@ -439,7 +506,7 @@ impl HirariAmeApp {
                         if enabled {
                             color
                         } else {
-                            Color::from_rgba8(100, 94, 123, 150)
+                            Color::from_rgba8(96, 90, 119, 110)
                         },
                         None,
                         &control,
@@ -516,9 +583,17 @@ impl HirariAmeApp {
                 ((meter_bottom - active_y) / (meter_bottom - meter_top)).clamp(0.0, 1.0);
             let lit_segments =
                 (lit_fraction * segments.len().saturating_sub(1) as f64).ceil() as usize;
+            let last = segments.len().saturating_sub(1) as f64;
             for segment_index in 0..lit_segments {
-                let segment_color = if segment_index > lit_segments * 7 / 10 {
-                    Color::from_rgb8(244, 198, 91)
+                let fraction = segment_index as f64 / last;
+                // LED ramp: green through lime and amber into a red top so
+                // clipping territory is visible before it is reached.
+                let segment_color = if fraction > 0.85 {
+                    Color::from_rgb8(246, 108, 122)
+                } else if fraction > 0.68 {
+                    Color::from_rgb8(240, 172, 88)
+                } else if fraction > 0.5 {
+                    Color::from_rgb8(199, 221, 104)
                 } else {
                     Color::from_rgb8(75, 219, 153)
                 };
@@ -539,6 +614,38 @@ impl HirariAmeApp {
             );
             let normalized = fader_position(track.volume);
             let thumb_y = fader_bottom - normalized * fader_height;
+            // A colored level fill from the bottom up to the cap makes the
+            // fader value readable at a glance (the rail alone is a hairline).
+            if thumb_y < fader_bottom - 2.0 {
+                let fill = RoundedRect::new(
+                    well_x + 2.6 * scale_x,
+                    thumb_y + 2.0,
+                    well_x + 5.4 * scale_x,
+                    fader_bottom - 1.5,
+                    1.4,
+                );
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(track.color[0], track.color[1], track.color[2], 220),
+                    None,
+                    &fill,
+                );
+                let fill_edge = RoundedRect::new(
+                    well_x + 2.2 * scale_x,
+                    thumb_y + 1.6,
+                    well_x + 5.8 * scale_x,
+                    fader_bottom - 1.1,
+                    1.8,
+                );
+                scene.stroke(
+                    &Stroke::new(0.6),
+                    Affine::IDENTITY,
+                    Color::from_rgba8(255, 255, 255, 70),
+                    None,
+                    &fill_edge,
+                );
+            }
             draw_fader_cap(
                 scene,
                 well_x - 3.0 * scale_x,
@@ -625,18 +732,45 @@ impl HirariAmeApp {
             scene.fill(Fill::NonZero, Affine::IDENTITY, panel, None, &frame);
             scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, border, None, &frame);
             let aux = aux_tracks.get(aux_index);
-            // The reference mixer identifies its two return strips as A/B;
-            // the full effect names remain available in the inspector sends.
+            // The live return level sits in the same recessed readout as the
+            // channels; the A/B identity lives on the colored tag below.
+            let aux_volume = aux.map(|(_, track)| track.volume).unwrap_or(1.0);
+            let aux_db = if aux_volume <= 0.000_001 {
+                "−∞ dB".to_owned()
+            } else {
+                format!("{:.1} dB", 20.0 * aux_volume.max(0.000_001).log10())
+            };
+            let readout = RoundedRect::new(
+                x + 4.0 * scale_x,
+                y0 + 3.0,
+                x + regular - 4.0 * scale_x,
+                y0 + 20.0,
+                5.0,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(12, 11, 20, 205),
+                None,
+                &readout,
+            );
+            scene.stroke(
+                &Stroke::new(0.7),
+                Affine::IDENTITY,
+                Color::from_rgba8(122, 114, 152, 90),
+                None,
+                &readout,
+            );
             draw_centered_text_in_rect(
                 context,
                 scene,
                 &bounds,
-                label,
+                &aux_db,
                 x + 2.0,
                 y0 + 5.0,
                 regular - 4.0,
                 16.0,
-                9.0,
+                8.5,
                 text,
             );
             for channel in 0..2 {
@@ -655,10 +789,29 @@ impl HirariAmeApp {
                     None,
                     &meter_well,
                 );
-                for segment_index in 0..14 {
+                // Return meters only light what the engine actually pushes;
+                // a static decorative column would imply level passing
+                // through an otherwise idle send.
+                let aux_peak = aux
+                    .and_then(|(index, _)| {
+                        let slot = index * 2 + channel;
+                        if slot < peaks.len() {
+                            Some(f64::from(peaks[slot]))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                let lit_segments = (aux_peak * 14.0).ceil() as usize;
+                for segment_index in 0..lit_segments {
                     let segment_y = fader_bottom - 4.0 - segment_index as f64 * 4.0;
-                    let segment_color = if segment_index > 10 {
-                        Color::from_rgb8(244, 198, 91)
+                    let segment_color = if segment_index > 11 {
+                        Color::from_rgb8(246, 108, 122)
+                    } else if segment_index > 9 {
+                        Color::from_rgb8(240, 172, 88)
+                    } else if segment_index > 6 {
+                        Color::from_rgb8(199, 221, 104)
                     } else {
                         Color::from_rgb8(75, 219, 153)
                     };
@@ -686,9 +839,32 @@ impl HirariAmeApp {
                 8.0 * scale_x,
                 fader_bottom - fader_top,
             );
-            let volume = aux.map(|track| track.volume).unwrap_or(1.0).max(0.000_001);
+            let volume = aux.map(|(_, track)| track.volume).unwrap_or(1.0).max(0.000_001);
             let normalized = fader_position(volume);
             let thumb_y = fader_bottom - normalized * fader_height;
+            // Same colored level fill as the channel returns for one fader
+            // vocabulary across the whole mixer.
+            if thumb_y < fader_bottom - 2.0 {
+                let return_fill = RoundedRect::new(
+                    well_x + 2.6 * scale_x,
+                    thumb_y + 2.0,
+                    well_x + 5.4 * scale_x,
+                    fader_bottom - 1.5,
+                    1.4,
+                );
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(
+                        color.to_rgba8().to_u8_array()[0],
+                        color.to_rgba8().to_u8_array()[1],
+                        color.to_rgba8().to_u8_array()[2],
+                        220,
+                    ),
+                    None,
+                    &return_fill,
+                );
+            }
             draw_fader_cap(
                 scene,
                 well_x - 3.0 * scale_x,
@@ -696,7 +872,7 @@ impl HirariAmeApp {
                 14.0 * scale_x,
                 22.0,
             );
-            let aux_pan = aux.map(|track| track.pan).unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
+            let aux_pan = aux.map(|(_, track)| track.pan).unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
             draw_centered_text_in_rect(
                 context,
                 scene,
@@ -778,11 +954,37 @@ impl HirariAmeApp {
         let master = RoundedRect::new(x, y0 + 1.0, x + master_width, y0 + height - 2.0, 9.0);
         scene.fill(Fill::NonZero, Affine::IDENTITY, panel, None, &master);
         scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, border, None, &master);
+        // Recessed readout, matching the channel strips above their meters.
+        let master_readout_db = {
+            let master_gain = self.master_gain.get().clamp(0.000_001, 2.0);
+            format!("{:.1} dB", 20.0 * master_gain.log10())
+        };
+        let master_readout = RoundedRect::new(
+            x + 10.0,
+            y0 + 3.0,
+            x + master_width - 10.0,
+            y0 + 20.0,
+            5.0,
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(12, 11, 20, 205),
+            None,
+            &master_readout,
+        );
+        scene.stroke(
+            &Stroke::new(0.7),
+            Affine::IDENTITY,
+            Color::from_rgba8(122, 114, 152, 90),
+            None,
+            &master_readout,
+        );
         draw_centered_text_in_rect(
             context,
             scene,
             &bounds,
-            "−0.9 dB",
+            &master_readout_db,
             x + 8.0,
             y0 + 5.0,
             master_width - 16.0,
@@ -806,10 +1008,14 @@ impl HirariAmeApp {
                 None,
                 &master_bar,
             );
-            for i in 0..20 {
+            // The master column lights only what the true-peak meter heard,
+            // exactly like the channel strips.
+            let master_level = f64::from(self.master_peak.get().clamp(0.0, 1.0));
+            let lit_master_segments = (master_level * 20.0).ceil() as usize;
+            for i in 0..lit_master_segments {
                 let y = fader_bottom - fader_height * (i + 1) as f64 / 20.0;
                 let meter_color = if i > 17 {
-                    Color::from_rgb8(239, 119, 98)
+                    Color::from_rgb8(246, 108, 122)
                 } else if i > 14 {
                     Color::from_rgb8(239, 183, 80)
                 } else {
@@ -830,6 +1036,24 @@ impl HirariAmeApp {
         let master_gain = self.master_gain.get().clamp(0.000_001, 2.0);
         let gain = fader_position(master_gain);
         let thumb_y = fader_bottom - gain * fader_height;
+        // Accent fill under the cap keeps the master fader in the same
+        // visual language as the channels.
+        if thumb_y < fader_bottom - 2.0 {
+            let master_fill = RoundedRect::new(
+                master_x + 3.0 * scale_x,
+                thumb_y + 2.0,
+                master_x + 6.0 * scale_x,
+                fader_bottom - 1.5,
+                1.4,
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(167, 139, 250, 220),
+                None,
+                &master_fill,
+            );
+        }
         draw_fader_cap(
             scene,
             master_x - 4.0 * scale_x,
@@ -902,5 +1126,72 @@ impl HirariAmeApp {
             12.0,
             text,
         );
+    }
+}
+
+impl HirariAmeApp {
+    /// The master page's L/R level bars as canvas-drawn segmented meters:
+    /// the old solid ProgressBar bars carried no scale and read as flat
+    /// purple rectangles at any level.
+    pub(in crate::ameui) fn draw_master_meter(
+        &mut self,
+        scene: &mut vello::Scene,
+        bounds: CanvasBounds,
+        context: &CanvasContext,
+    ) {
+        let x0 = f64::from(bounds.x);
+        let y0 = f64::from(bounds.y);
+        let width = f64::from(bounds.width);
+        let height = f64::from(bounds.height);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let theme = context.theme();
+let text = theme.text;
+        let channels = [(self.true_peak_l.get(), "L"), (self.true_peak_r.get(), "R")];
+        let segments = 26;
+        let lane_height = (height - 8.0) / 2.0;
+        let label_width = 12.0;
+        for (channel, (level, label)) in channels.into_iter().enumerate() {
+            let lane_y = y0 + 4.0 + channel as f64 * (lane_height + 4.0);
+            let bar_x = x0 + label_width + 8.0;
+            let bar_w = width - label_width - 10.0;
+            let seg_w = 8.0;
+            let gap = 2.0;
+            let level = f64::from(level.abs().clamp(0.0, 1.0));
+            let lit = (level * segments as f64).ceil() as usize;
+            for seg in 0..segments {
+                let sx = bar_x + seg as f64 * (seg_w + gap);
+                let rect = if seg < lit {
+                    RoundedRect::new(sx, lane_y, sx + seg_w, lane_y + lane_height, 2.0)
+                } else {
+                    RoundedRect::new(
+                        sx + seg_w * 0.35,
+                        lane_y + lane_height * 0.3,
+                        sx + seg_w * 0.65,
+                        lane_y + lane_height * 0.7,
+                        1.0,
+                    )
+                };
+                let color = if seg < lit {
+                    meter_ramp(seg as f64 / (segments - 1) as f64)
+                } else {
+                    Color::from_rgba8(120, 116, 146, 70)
+                };
+                scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+            }
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                label,
+                x0 + 2.0,
+                lane_y - 2.0,
+                12.0,
+                14.0,
+                9.5,
+                text,
+            );
+        }
     }
 }
