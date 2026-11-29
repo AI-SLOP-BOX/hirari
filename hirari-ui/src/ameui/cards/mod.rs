@@ -11,7 +11,7 @@ mod flex_card;
 mod markers_card;
 mod master_card;
 mod midi_learn_card;
-mod mixer_strips;
+pub(crate) mod mixer_strips;
 mod mixer_snapshots;
 mod moufu_card;
 mod openutau_card;

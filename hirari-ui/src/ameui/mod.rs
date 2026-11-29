@@ -153,6 +153,16 @@ pub(crate) struct StripSendSummary {
     pub(crate) gains: [(f32, bool); 2],
 }
 
+/// One channel's EQ thumbnail payload from the REQ-669 batch read: the
+/// normalized parametric-EQ parameters to feed the analytic response.
+#[derive(Clone, PartialEq)]
+pub(crate) struct StripEqSummary {
+    pub(crate) track_id: u32,
+    pub(crate) plugin_index: u32,
+    pub(crate) bypassed: bool,
+    pub(crate) parameters: [f32; 20],
+}
+
 /// What a lane press turned into once it crossed the click threshold.
 #[derive(Clone, Copy, PartialEq)]
 enum LaneDrag {
@@ -215,6 +225,29 @@ fn replace_notes(core: &HirariCore, notes_state: &State<Vec<PianoNote>>, notes: 
     notes_state.set(parse_midi_notes(&core.midi_notes_json(), |samples| {
         core.samples_to_beats(samples)
     }));
+}
+
+impl HirariAmeApp {
+    /// The device sample rate the EQ response math should assume: the stored
+    /// audio preference when one exists, otherwise the live engine rate (the
+    /// headless audit never runs the poll thread that refreshes the state).
+    pub(in crate::ameui) fn effective_sample_rate(&self) -> f64 {
+    let stored = self.sample_rate.get();
+    if stored > 0.0 {
+        return stored;
+    }
+    self.core
+        .as_ref()
+        .map(|core| {
+            let live = core.get_sample_rate();
+            if live > 0.0 {
+                live
+            } else {
+                48_000.0
+            }
+        })
+        .unwrap_or(48_000.0)
+    }
 }
 
 /// Republishes the engine's canonical authoring notes into the UI state

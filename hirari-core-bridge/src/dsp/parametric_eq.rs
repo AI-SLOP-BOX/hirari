@@ -265,7 +265,7 @@ fn clamp_parameter(id: usize, value: f32) -> f32 {
     }
 }
 
-fn default_parameter(id: usize) -> f32 {
+pub fn default_parameter(id: usize) -> f32 {
     match id {
         ID_HPF_ENABLED | ID_LPF_ENABLED => 0.0,
         ID_HPF_FREQ => 80.0,
@@ -437,6 +437,79 @@ impl ParametricEqState {
         self.reset();
         true
     }
+}
+
+/// The exact magnitude response in dB at `frequency` for one normalized
+/// parameter snapshot (REQ-669). Builds the same sections the audio thread's
+/// `retarget` builds, then evaluates the cascade analytically, so a UI curve
+/// drawn from this cannot disagree with what the filters render.
+pub fn magnitude_response_db(
+    sample_rate: f64,
+    normalized: &[f32; PARAM_COUNT],
+    frequency_hz: f64,
+) -> f32 {
+    let Some(sr) = usable_sample_rate(sample_rate) else {
+        return 0.0;
+    };
+    // The caller speaks the effect-chain's normalized scale; the section
+    // builders below speak raw Hz/dB/Q/type units.
+    let mut params = [0.0_f32; PARAM_COUNT];
+    for (id, value) in normalized.iter().take(PARAM_COUNT).enumerate() {
+        params[id] = from_normalized_parameter(id, *value).unwrap_or(default_parameter(id));
+    }
+    let frequency = frequency_hz.clamp(1.0, sr as f64 * 0.5);
+    let mut sections: Vec<Biquad> = Vec::with_capacity(1 + BANDS + 1);
+    sections.push(if params[ID_HPF_ENABLED] >= 0.5 {
+        high_pass(params[ID_HPF_FREQ].clamp(FREQ_MIN, HPF_FREQ_MAX), sr)
+    } else {
+        Biquad::FLAT
+    });
+    for band in 0..BANDS {
+        let base = ID_BAND_BASE + band * 4;
+        let band_frequency = params[base + 1].clamp(FREQ_MIN, FREQ_MAX);
+        let gain = params[base + 2].clamp(-GAIN_MAX_DB, GAIN_MAX_DB);
+        let q = params[base + 3].clamp(Q_MIN, Q_MAX);
+        sections.push(match params[base].clamp(BAND_PEAK, BAND_NOTCH).round() as i32 {
+            1 => shelf(band_frequency, gain, q, sr, false),
+            2 => shelf(band_frequency, gain, q, sr, true),
+            3 => notch(band_frequency, q, sr),
+            _ if gain == 0.0 => Biquad::FLAT,
+            _ => peak(band_frequency, gain, q, sr),
+        });
+    }
+    sections.push(if params[ID_LPF_ENABLED] >= 0.5 {
+        low_pass(
+            params[ID_LPF_FREQ].clamp(LPF_FREQ_MIN, FREQ_MAX),
+            1.0 / 2.0_f32.sqrt(),
+            sr,
+        )
+    } else {
+        Biquad::FLAT
+    });
+    let w = 2.0 * std::f64::consts::PI * frequency / sr as f64;
+    if w >= std::f64::consts::PI {
+        return 0.0;
+    }
+    let (cos_w, sin_w) = (w.cos() as f32, w.sin() as f32);
+    let (cos_2w, sin_2w) = ((2.0 * w).cos() as f32, (2.0 * w).sin() as f32);
+    let mut magnitude_sq = 1.0_f32;
+    for section in &sections {
+        if section.is_flat() {
+            continue;
+        }
+        let numerator_re = section.b0 + section.b1 * cos_w + section.b2 * cos_2w;
+        let numerator_im = -(section.b1 * sin_w + section.b2 * sin_2w);
+        let denominator_re = 1.0 + section.a1 * cos_w + section.a2 * cos_2w;
+        let denominator_im = -(section.a1 * sin_w + section.a2 * sin_2w);
+        let denominator_sq = denominator_re * denominator_re + denominator_im * denominator_im;
+        if denominator_sq < 1.0e-20 {
+            continue;
+        }
+        let section_sq =
+            (numerator_re * numerator_re + numerator_im * numerator_im) / denominator_sq;
+        magnitude_sq *= section_sq;
+    }
+    10.0 * magnitude_sq.max(1.0e-20).log10()
 }
 
 fn usable_sample_rate(sample_rate: f64) -> Option<f32> {
@@ -853,6 +926,112 @@ mod tests {
             rig.run(&state);
             let gain = measure_gain_db(rig.tail(), 0.4 / 2.0_f32.sqrt());
             assert!((gain - 12.0).abs() < 0.8, "sr {sr}: measured {gain} dB");
+        }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    const SR: f64 = 48_000.0;
+
+    /// The analytic response must agree with what the DSP actually renders
+    /// to audio: a 12 dB peak at 1 kHz measured from rendered samples.
+    #[test]
+    fn analytic_response_matches_the_rendered_gain() {
+        let mut params = [0.0_f32; PARAM_COUNT];
+        for (id, value) in params.iter_mut().enumerate() {
+            *value = to_normalized_parameter(id, default_parameter(id)).unwrap_or(0.0);
+        }
+        // The DSP state speaks raw units; the response API speaks normalized.
+        let mut raw = [0.0_f32; PARAM_COUNT];
+        for (id, value) in raw.iter_mut().enumerate() {
+            *value = default_parameter(id);
+        }
+        raw[ID_BAND_BASE] = BAND_PEAK;
+        raw[ID_BAND_BASE + 1] = 1_000.0;
+        raw[ID_BAND_BASE + 2] = 12.0;
+        raw[ID_BAND_BASE + 3] = 1.0;
+        let mut normalized = [0.0_f32; PARAM_COUNT];
+        for (id, value) in raw.iter().enumerate() {
+            normalized[id] = to_normalized_parameter(id, *value).unwrap_or(0.0);
+        }
+        let analytic = magnitude_response_db(SR, &normalized, 1_000.0);
+        let state = ParametricEqState::new(SR);
+        for (id, value) in raw.iter().enumerate() {
+            state.set_parameter(id, *value);
+        }
+        let input = sine(1_000.0, SR, 16_384, 0.4);
+        let mut rig = RenderRig::filled(&input, state);
+        rig.run();
+        let measured = rig.measured_gain_db(0.4 / 2.0_f32.sqrt());
+        eprintln!("[eq-response] analytic={analytic:.3} measured={measured:.3}");
+        assert!(
+            (analytic - measured).abs() < 0.6,
+            "analytic {analytic:.3} dB vs rendered {measured:.3} dB"
+        );
+        assert!((analytic - 12.0).abs() < 0.4, "peak must land at 12 dB");
+    }
+
+    /// A flat default snapshot must read as flat at every frequency.
+    #[test]
+    fn default_snapshot_is_flat_at_every_frequency() {
+        let params = default_params();
+        for frequency in [40.0, 200.0, 1_000.0, 8_000.0, 16_000.0] {
+            let gain = magnitude_response_db(SR, &params, frequency);
+            assert!(gain.abs() < 0.05, "{frequency} Hz reads {gain:.4} dB");
+        }
+    }
+
+    fn default_params() -> [f32; PARAM_COUNT] {
+        let mut params = [0.0_f32; PARAM_COUNT];
+        for (id, value) in params.iter_mut().enumerate() {
+            *value = to_normalized_parameter(id, default_parameter(id)).unwrap_or(0.0);
+        }
+        params
+    }
+
+    // --- self-contained render harness (independent of mod tests) ---
+
+    const RENDER_SR: f64 = 48_000.0;
+    const BLOCK: usize = 256;
+
+    fn sine(freq: f64, sr: f64, frames: usize, amplitude: f32) -> Vec<f32> {
+        (0..frames)
+            .map(|n| amplitude * (2.0 * std::f64::consts::PI * freq * n as f64 / sr).sin() as f32)
+            .collect()
+    }
+
+    struct RenderRig {
+        left: Vec<f32>,
+        state: ParametricEqState,
+    }
+
+    impl RenderRig {
+        fn filled(input: &[f32], state: ParametricEqState) -> Self {
+            Self {
+                left: input.to_vec(),
+                state,
+            }
+        }
+
+        fn run(&mut self) {
+            let frames = self.left.len();
+            let mut offset = 0;
+            while offset < frames {
+                let end = (offset + BLOCK).min(frames);
+                let mut pointers = [self.left[offset..end].as_mut_ptr()];
+                self.state.process(pointers.as_mut_ptr(), 1, (end - offset) as u32);
+                offset = end;
+            }
+        }
+
+        fn measured_gain_db(&self, input_rms: f32) -> f32 {
+            let tail = &self.left[self.left.len() - 4_096..];
+            let sum: f32 = tail.iter().map(|s| s * s).sum();
+            let rms = (sum / tail.len() as f32).sqrt();
+            20.0 * (rms / input_rms).log10()
         }
     }
 }

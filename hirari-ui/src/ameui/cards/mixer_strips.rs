@@ -13,6 +13,11 @@ impl HirariAmeApp {
             .iter()
             .find(|track| track.id == selected_track_id)
             .or_else(|| tracks.first());
+        // REQ-669: one graph-locked batch read replaces the per-parameter
+        // locked call loop this card used to issue.
+        let plugin_snapshot = self.core.as_ref().map(|core| {
+            parse_plugin_parameter_snapshot(&core.plugin_parameters_snapshot_json())
+        });
         let Some(track) = track else {
             return View::CardStyled {
                 children: vec![View::VStack(vec![
@@ -44,11 +49,20 @@ impl HirariAmeApp {
             .position(|plugin_type| *plugin_type == eq_type);
         let is_active = eq_index.is_some();
         let mut parameters = [0.0_f32; hirari_core_bridge::parametric_eq::PARAM_COUNT];
-        if let (Some(core), Some(plugin_index)) = (&self.core, eq_index) {
-            for (parameter_id, value) in parameters.iter_mut().enumerate() {
-                *value = core
-                    .get_plugin_parameter(track.id, plugin_index as u32, parameter_id as u32)
-                    .clamp(0.0, 1.0);
+        if let (Some(snapshot), Some(plugin_index)) = (&plugin_snapshot, eq_index) {
+            if let Some(plugin) = snapshot
+                .iter()
+                .find(|entry| entry.track_id == track.id)
+                .and_then(|entry| entry.plugins.get(plugin_index))
+            {
+                for (parameter_id, value) in parameters.iter_mut().enumerate() {
+                    *value = plugin
+                        .parameters
+                        .get(parameter_id)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                }
             }
         }
 
@@ -66,6 +80,7 @@ impl HirariAmeApp {
             &spectrum,
             chart_width as f32,
             chart_height as f32,
+            self.effective_sample_rate(),
         );
         let chart = ame_ui::view::Svg(source, chart_width, chart_height)
             .frame(Some(chart_width), Some(chart_height));
@@ -194,6 +209,11 @@ impl HirariAmeApp {
         let tracks = self.tracks.get();
         let mixer_core = self.core.clone();
         let peaks = self.mixer_peaks.get();
+        // REQ-669: one graph-locked batch read replaces per-strip parameter
+        // loops (each strip used to issue PARAM_COUNT locked calls).
+        let plugin_snapshot = self.core.as_ref().map(|core| {
+            parse_plugin_parameter_snapshot(&core.plugin_parameters_snapshot_json())
+        });
         let strips = tracks
             .iter()
             .enumerate()
@@ -347,6 +367,7 @@ fn eq_curve_svg(
     spectrum_data: &[f32],
     width: f32,
     height: f32,
+    sample_rate: f64,
 ) -> String {
     use hirari_core_bridge::parametric_eq as eq;
     const LEFT: f32 = 32.0;
@@ -378,38 +399,21 @@ fn eq_curve_svg(
                 eq::from_normalized_parameter(base + 3, parameters[base + 3]).unwrap_or(1.0);
         }
     }
+    // The curve is the parametric EQ's exact analytic response, evaluated at
+    // every sample point — the same math the audio thread's biquads render.
+    // The previous Gaussian-sum approximation could disagree with the DSP
+    // (a 12 dB peak could draw 10 or 14) so the display lied.
+    let mut response_params = [0.0_f32; hirari_core_bridge::parametric_eq::PARAM_COUNT];
+    response_params.copy_from_slice(parameters);
     for sample in 0..96 {
         let t = sample as f32 / 95.0;
         let frequency =
             10.0_f32.powf(eq::FREQ_MIN.log10() + t * (eq::FREQ_MAX.log10() - eq::FREQ_MIN.log10()));
-        let log_frequency = frequency.log2();
-        let mut gain = 0.0_f32;
-        for band in 0..4 {
-            let width_octaves = (1.25 / q_values[band].sqrt()).clamp(0.12, 2.5);
-            let distance = (log_frequency - frequencies[band].log2()) / width_octaves;
-            match types[band].round() as u32 {
-                1 if frequency < frequencies[band] => {
-                    gain += gains[band] * (-distance.abs()).exp();
-                }
-                2 if frequency > frequencies[band] => {
-                    gain += gains[band] * (-distance.abs()).exp();
-                }
-                3 => {}
-                _ => gain += gains[band] * (-0.5 * distance * distance).exp(),
-            }
-        }
-        if active && parameters[eq::ID_HPF_ENABLED] >= 0.5 {
-            let cutoff =
-                eq::from_normalized_parameter(eq::ID_HPF_FREQ, parameters[eq::ID_HPF_FREQ])
-                    .unwrap_or(80.0);
-            gain -= 18.0 / (1.0 + ((frequency / cutoff).log2() * 2.0).exp());
-        }
-        if active && parameters[eq::ID_LPF_ENABLED] >= 0.5 {
-            let cutoff =
-                eq::from_normalized_parameter(eq::ID_LPF_FREQ, parameters[eq::ID_LPF_FREQ])
-                    .unwrap_or(18_000.0);
-            gain -= 18.0 / (1.0 + ((cutoff / frequency).log2() * 2.0).exp());
-        }
+        let gain = if active {
+            eq::magnitude_response_db(sample_rate as f64, &response_params, f64::from(frequency))
+        } else {
+            0.0_f32
+        };
         let x = LEFT + t * (right - LEFT);
         let y = y_for(gain);
         if sample == 0 {
@@ -508,4 +512,102 @@ fn eq_curve_svg(
         right - LEFT,
         bottom - TOP,
     )
+}
+
+/// One track's plugin chain from the REQ-669 batch read.
+pub(crate) struct PluginParameterState {
+    pub index: u32,
+    pub bypassed: bool,
+    pub parameters: Vec<f32>,
+}
+
+pub(crate) struct PluginParameterEntry {
+    pub track_id: u32,
+    pub plugins: Vec<PluginParameterState>,
+}
+
+/// Parses `plugin_parameters_snapshot_json()`
+/// (`[{track_id, plugins:[{index, bypassed, parameters:[f32]}]}]`).
+pub(crate) fn parse_plugin_parameter_snapshot(json: &str) -> Vec<PluginParameterEntry> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(tracks) = value.as_array() else {
+        return Vec::new();
+    };
+    tracks
+        .iter()
+        .filter_map(|entry| {
+            let track_id = entry["track_id"].as_u64()? as u32;
+            let plugins = entry["plugins"]
+                .as_array()?
+                .iter()
+                .filter_map(|plugin| {
+                    Some(PluginParameterState {
+                        index: plugin["index"].as_u64()? as u32,
+                        bypassed: plugin["bypassed"].as_bool().unwrap_or(false),
+                        parameters: plugin["parameters"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(|value| value.as_f64().map(|value| value as f32))
+                            .collect(),
+                    })
+                })
+                .collect();
+            Some(PluginParameterEntry { track_id, plugins })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod eq_curve_tests {
+    #[test]
+    fn real_response_curve_tracks_the_dsp() {
+        use super::eq_curve_svg;
+        use hirari_core_bridge::parametric_eq as eq;
+        let mut parameters = [0.0_f32; eq::PARAM_COUNT];
+        for (id, value) in parameters.iter_mut().enumerate() {
+            *value = eq::to_normalized_parameter(id, eq::default_parameter(id)).unwrap_or(0.0);
+        }
+        // Boost band 0 (peak, 200 Hz, +12 dB) and cut band 3 (10 kHz, -12 dB).
+        let set = |params: &mut [f32; eq::PARAM_COUNT], id: usize, raw: f32| {
+            params[id] = eq::to_normalized_parameter(id, raw).unwrap_or(0.0);
+        };
+        set(&mut parameters, 2, eq::BAND_PEAK);
+        set(&mut parameters, 3, 200.0);
+        set(&mut parameters, 4, 12.0);
+        set(&mut parameters, 5, 1.0);
+        set(&mut parameters, 2 + 12, eq::BAND_PEAK);
+        set(&mut parameters, 3 + 12, 10_000.0);
+        set(&mut parameters, 4 + 12, -12.0);
+        set(&mut parameters, 5 + 12, 1.0);
+        let spectrum: Vec<f32> = Vec::new();
+        let svg = eq_curve_svg(&parameters, true, &spectrum, 320.0, 180.0, 48_000.0);
+        // The response path must contain low-y (boost) and high-y (cut)
+        // coordinates, not a flat line.
+        let path = svg
+            .split("stroke=\"url(#eqline)\"")
+            .next()
+            .and_then(|head| head.rsplit("d=\"").next())
+            .and_then(|segment| segment.split('"').next())
+            .unwrap_or_default();
+        let y_values: Vec<f32> = path
+            .split(|c| c == ',' || c == ' ')
+            .filter_map(|token| token.parse::<f32>().ok())
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert!(
+            y_values.len() > 32,
+            "curve must be sampled densely, got {y_values:?}"
+        );
+        let min_y = y_values.iter().cloned().fold(f32::MAX, f32::min);
+        let max_y = y_values.iter().cloned().fold(f32::MIN, f32::max);
+        eprintln!("[eq-curve] min_y={min_y} max_y={max_y} span={}", max_y - min_y);
+        assert!(
+            max_y - min_y > 20.0,
+            "boost/cut must move the curve: span {}",
+            max_y - min_y
+        );
+    }
 }

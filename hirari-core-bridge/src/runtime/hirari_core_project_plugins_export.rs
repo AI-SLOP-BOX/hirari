@@ -186,6 +186,20 @@ impl HirariCore {
             .unwrap_or_else(|| "[]".to_owned())
     }
 
+    /// Every live track's plug-in chain in one graph-locked read (REQ-669):
+    /// `[{track_id, plugins:[{index, bypassed, parameters:[f32]}]}]`. EQ
+    /// thumbnails and plugin strips poll this once per frame instead of one
+    /// locked call per track/instance/parameter.
+    pub fn plugin_parameters_snapshot_json(&self) -> String {
+        self.engine_opt()
+            .map(|engine| {
+                crate::engine_analysis_reads::plugin_parameters_snapshot_json(
+                    engine.get_core(),
+                )
+            })
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
     /// Returns the native canonical WAVE/WAVE64 parser diagnostic. This keeps
     /// UI callers from duplicating format parsing and preserves native error
     /// reasons across the CXX boundary. The supported-format gate is owned

@@ -492,3 +492,82 @@ pub fn track_delay_samples(core: &HirariUnifiedEngine, tid: u32) -> u32 {
         crate::engine_track::hirari_track_delay_samples(session.track())
     })
 }
+
+/// Every live track's plug-in chain as one graph-locked read (REQ-669): the
+/// mixer's EQ thumbnails poll this once per frame instead of issuing one
+/// locked `plugin_parameter` call per track/instance/parameter. Output shape
+/// (JSON): `[{track_id, plugins:[{index, bypassed, parameters:[f32]}]}]`.
+pub fn plugin_parameters_snapshot_json(core: &HirariUnifiedEngine) -> String {
+    let address = host(core);
+    let Some(_guard) = track_session::GraphLock::acquire(address) else {
+        return "[]".to_owned();
+    };
+    let table = unsafe { hirari_engine_block_track_table(block_handle(core)) };
+    if table.is_null() {
+        return "[]".to_owned();
+    }
+    let count = unsafe { engine_track_table::hirari_engine_track_count(table) };
+    let pointers = unsafe { engine_track_table::hirari_engine_track_ptrs(table) };
+    if pointers.is_null() {
+        return "[]".to_owned();
+    }
+    let mut result = Vec::<(u32, Vec<(u32, bool, Vec<f32>)>)>::new();
+    // SAFETY: the table's buffer holds `count` entries while its lock is held.
+    for &track in unsafe { std::slice::from_raw_parts(pointers, count) } {
+        if track.is_null() {
+            continue;
+        }
+        let track_id = unsafe { crate::engine_track::hirari_track_id(track) };
+        let chain = unsafe {
+            track_session::storage(track, track_session::STORAGE_CHAIN)
+        };
+        let mut plugins = Vec::new();
+        if !chain.is_null() {
+            let plugin_count =
+                unsafe { effect_chain_host::hirari_effect_chain_count(chain) };
+            for plugin_index in 0..plugin_count {
+                let bypassed =
+                    unsafe { effect_chain_host::hirari_effect_chain_bypass(chain, plugin_index) };
+                let parameter_count = unsafe {
+                    effect_chain_host::hirari_effect_chain_parameter_count(chain, plugin_index)
+                };
+                let parameters = (0..parameter_count)
+                    .map(|parameter_id| unsafe {
+                        effect_chain_host::hirari_effect_chain_parameter(
+                            chain,
+                            plugin_index,
+                            parameter_id,
+                        )
+                    })
+                    .collect::<Vec<f32>>();
+                plugins.push((plugin_index, bypassed, parameters));
+            }
+        }
+        result.push((track_id, plugins));
+    }
+    let json = result
+        .iter()
+        .map(|(track_id, plugins)| {
+            format!(
+                "{{\"track_id\":{},\"plugins\":[{}]}}",
+                track_id,
+                plugins
+                    .iter()
+                    .map(|(index, bypassed, parameters)| format!(
+                        "{{\"index\":{},\"bypassed\":{},\"parameters\":[{}]}}",
+                        index,
+                        bypassed,
+                        parameters
+                            .iter()
+                            .map(|value| format!("{:.6}", value))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{json}]")
+}

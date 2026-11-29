@@ -374,6 +374,9 @@ impl HirariAmeApp {
         // not run in headless capture, and a repaint-time JSON parse of a
         // handful of routes is cheaper than a stale rack.
         let strip_sends = compute_strip_sends(&self.tracks.get(), self.core.as_ref());
+        // REQ-669: the whole desk's EQ thumbnails come from one batch read.
+        let strip_eqs = compute_strip_eqs(&self.tracks.get(), self.core.as_ref());
+        let sample_rate = self.effective_sample_rate();
         let theme = context.theme();
         let panel = Color::from_rgb8(23, 22, 34);
         let border = Color::from_rgb8(47, 44, 66);
@@ -835,6 +838,23 @@ impl HirariAmeApp {
             // bypassed. Up to four chips above the name badge.
             let insert_top = y0 + height - 74.0;
             let insert_bottom = insert_top + 14.0;
+            // The EQ thumbnail sits just above the insert chips: the strip's
+            // actual parametric-EQ response, drawn from the batch snapshot.
+            if let Some(eq_summary) =
+                strip_eqs.iter().find(|summary| summary.track_id == track.id)
+            {
+                if !eq_summary.bypassed {
+                    draw_eq_thumbnail(
+                        scene,
+                        eq_summary,
+                        x + 2.0 * scale_x,
+                        insert_top - 24.0,
+                        regular,
+                        scale_x,
+                        sample_rate,
+                    );
+                }
+            }
             for slot in 0..4 {
                 let chip_left = x + (4.0 + slot as f64 * 13.5) * scale_x;
                 let chip_right = chip_left + 11.5 * scale_x;
@@ -1521,4 +1541,112 @@ fn compute_strip_sends(
                 .unwrap_or_default(),
         })
         .collect()
+}
+
+/// EQ thumbnails for the whole desk in one batch read (REQ-669): the poll
+/// thread does not run in headless capture, and one graph-locked snapshot
+/// per repaint replaces one locked call per track/parameter.
+fn compute_strip_eqs(
+    tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
+    core: Option<&std::rc::Rc<HirariCore>>,
+) -> Vec<StripEqSummary> {
+    let eq_type = hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
+    let Some(core) = core else {
+        return Vec::new();
+    };
+    let snapshot =
+        crate::ameui::cards::mixer_strips::parse_plugin_parameter_snapshot(
+            &core.plugin_parameters_snapshot_json(),
+        );
+    tracks
+        .iter()
+        .filter_map(|track| {
+            let eq_slot = track
+                .plugin_types
+                .iter()
+                .position(|plugin_type| *plugin_type == eq_type)?;
+            let entry = snapshot.iter().find(|entry| entry.track_id == track.id)?;
+            let plugin = entry.plugins.iter().find(|plugin| plugin.index as usize == eq_slot)?;
+            let mut parameters = [0.0_f32; 20];
+            for (id, value) in parameters.iter_mut().enumerate() {
+                *value = plugin
+                    .parameters
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+            }
+            Some(StripEqSummary {
+                track_id: track.id,
+                plugin_index: eq_slot as u32,
+                bypassed: plugin.bypassed,
+                parameters,
+            })
+        })
+        .collect()
+}
+
+/// Draws the strip's analytic EQ response as a mini curve. Same math as the
+/// audio thread's biquads, so the thumbnail cannot disagree with the DSP.
+fn draw_eq_thumbnail(
+    scene: &mut vello::Scene,
+    summary: &StripEqSummary,
+    x: f64,
+    y: f64,
+    strip_width: f64,
+    scale_x: f64,
+    sample_rate: f64,
+) {
+    use hirari_core_bridge::parametric_eq as eq;
+    let height = 22.0 * scale_x.min(1.4);
+    let width = strip_width - 6.0 * scale_x;
+    if width < 18.0 {
+        return;
+    }
+    // ±12 dB frame rails.
+    let top = y;
+    let bottom = y + height;
+    let rail = Color::from_rgba8(122, 116, 160, 60);
+    let grid = Stroke::new(0.5);
+    scene.stroke(&grid, Affine::IDENTITY, rail, None, &Line::new((x, top), (x + width, top)));
+    scene.stroke(&grid, Affine::IDENTITY, rail, None, &Line::new((x, bottom), (x + width, bottom)));
+    scene.stroke(
+        &Stroke::new(0.4).with_dashes(0.0, &[2.0, 3.0]),
+        Affine::IDENTITY,
+        rail,
+        None,
+        &Line::new((x, (top + bottom) * 0.5), (x + width, (top + bottom) * 0.5)),
+    );
+    let mut path = vello::kurbo::BezPath::new();
+    let samples = 40;
+    for sample in 0..=samples {
+        let t = sample as f64 / samples as f64;
+        let frequency = 10f64.powf(
+            eq::FREQ_MIN.log10() as f64
+                + t * (eq::FREQ_MAX.log10() as f64 - eq::FREQ_MIN.log10() as f64),
+        );
+        let gain_db = eq::magnitude_response_db(sample_rate, &summary.parameters, frequency);
+        let px = x + t * width;
+        let py =
+            (top + bottom) * 0.5 - (gain_db.clamp(-12.0, 12.0) as f64) / 12.0 * (height * 0.42);
+        if sample == 0 {
+            path.move_to((px, py));
+        } else {
+            path.line_to((px, py));
+        }
+    }
+    let curve_color = Color::from_rgba8(150, 214, 190, 230);
+    scene.stroke(&Stroke::new(1.1), Affine::IDENTITY, curve_color, None, &path);
+    // Closed fill under the curve, very faint, to read as a region not a wire.
+    let mut fill_path = path.clone();
+    fill_path.line_to((x + width, bottom));
+    fill_path.line_to((x, bottom));
+    fill_path.close_path();
+    scene.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        Color::from_rgba8(150, 214, 190, 22),
+        None,
+        &fill_path,
+    );
 }

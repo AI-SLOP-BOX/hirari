@@ -1075,3 +1075,60 @@ fn vca_group_gain_is_audible_in_bounce() {
 
     let _ = std::fs::remove_file(&wav_path);
 }
+
+#[test]
+fn plugin_parameters_snapshot_covers_all_tracks_and_live_values() {
+    // REQ-669 contract: one graph-locked call publishes every live track's
+    // chain, and the parameters must reflect live set_parameter edits —
+    // the numbers the EQ thumbnails will draw.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track_a = core.add_audio_track();
+    assert_ne!(track_a, 0);
+    let track_b = core.add_audio_track();
+    assert_ne!(track_b, 0);
+    let eq_type = crate::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
+    assert!(core.add_plugin(track_a, eq_type), "parametric EQ add");
+    assert!(core.add_plugin(track_b, 1), "limiter-family plugin add");
+    assert!(core.set_plugin_parameter(track_a, 0, 0, 0.42));
+    assert!(core.set_plugin_bypass(track_b, 0, true));
+    let snapshot = core.plugin_parameters_snapshot_json();
+    eprintln!("[req669] snapshot={snapshot}");
+    let value: serde_json::Value = serde_json::from_str(&snapshot).expect("snapshot json");
+    let tracks = value.as_array().expect("array");
+    let find = |track: u32| -> serde_json::Value {
+        tracks
+            .iter()
+            .find(|entry| entry["track_id"].as_u64() == Some(track as u64))
+            .cloned()
+            .expect("track entry")
+    };
+    let entry_a = find(track_a);
+    let entry_b = find(track_b);
+    let plugins_a = entry_a["plugins"].as_array().expect("plugins a");
+    assert!(!plugins_a.is_empty(), "track A must publish its EQ chain");
+    assert_eq!(
+        plugins_a[0]["bypassed"].as_bool(),
+        Some(false),
+        "EQ must not be bypassed"
+    );
+    let parameters_a = plugins_a[0]["parameters"].as_array().expect("parameters");
+    assert_eq!(
+        parameters_a.len(),
+        crate::parametric_eq::PARAM_COUNT,
+        "the parametric EQ must publish every parameter"
+    );
+    assert!(
+        (parameters_a[0].as_f64().unwrap_or(f64::NAN) - 0.42).abs() < 0.02,
+        "first parameter must reflect the live 0.42 edit, got {}",
+        parameters_a[0]
+    );
+    let plugins_b = entry_b["plugins"].as_array().expect("plugins b");
+    assert!(!plugins_b.is_empty());
+    assert_eq!(
+        plugins_b[0]["bypassed"].as_bool(),
+        Some(true),
+        "limiter bypass state must be published"
+    );
+}
