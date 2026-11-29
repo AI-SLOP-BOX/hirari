@@ -2,6 +2,59 @@
 use super::draw_arrange::{draw_arrange_track_icon, svg_paths};
 use crate::ameui::*;
 
+fn draw_fader_scale(
+    scene: &mut vello::Scene,
+    x: f64,
+    well_x: f64,
+    scale_x: f64,
+    fader_top: f64,
+    fader_bottom: f64,
+    fader_height: f64,
+) {
+    // dB ticks flanking the rail, the way a hardware console reads:
+    // major at every 6 dB, minor every 3 dB, along the -18..0 dB travel.
+    let tick = |db: i32| -> (f64, f64) {
+        let gain = 10f64.powf(f64::from(db) / 20.0) as f32;
+        let y = fader_bottom - fader_position(gain) * fader_height;
+        (y.clamp(fader_top + 2.0, fader_bottom - 2.0), f64::from(db % 6 == 0))
+    };
+    for db in [-3, -6, -9, -12, -15] {
+        let (y, major) = tick(db);
+        let length = if major >= 0.5 { 5.0 } else { 3.0 };
+        let color = if major >= 0.5 {
+            Color::from_rgba8(150, 142, 175, 150)
+        } else {
+            Color::from_rgba8(130, 124, 158, 100)
+        };
+        let left_tick = Line::new((x + 6.0 * scale_x, y), (x + 6.0 * scale_x + length, y));
+        scene.stroke(&Stroke::new(0.7), Affine::IDENTITY, color, None, &left_tick);
+        let right_tick = Line::new(
+            (well_x + 8.0 * scale_x, y),
+            (well_x + 8.0 * scale_x + length, y),
+        );
+        scene.stroke(&Stroke::new(0.7), Affine::IDENTITY, color, None, &right_tick);
+    }
+    // Longer 0/-6/-12/-18 dashes so 0 dB and unity are unmistakable.
+    for db in [0, -6, -12, -18] {
+        let gain = 10f64.powf(f64::from(db) / 20.0) as f32;
+        let y = fader_bottom - fader_position(gain) * fader_height;
+        let dash = Line::new(
+            (well_x + 8.0 * scale_x, y.clamp(fader_top + 2.0, fader_bottom - 2.0)),
+            (
+                well_x + 8.0 * scale_x + 6.5,
+                y.clamp(fader_top + 2.0, fader_bottom - 2.0),
+            ),
+        );
+        scene.stroke(
+            &Stroke::new(0.8),
+            Affine::IDENTITY,
+            Color::from_rgba8(170, 163, 196, 190),
+            None,
+            &dash,
+        );
+    }
+}
+
 fn meter_ramp(fraction: f64) -> Color {
     if fraction > 0.85 {
         Color::from_rgb8(246, 108, 122)
@@ -396,6 +449,16 @@ impl HirariAmeApp {
                     &strip_paths[1],
                 );
             }
+            // A channel color band on the leading edge, the way consoles
+            // and Cubase mark channel identity when strips are dense.
+            let color_band = RoundedRect::new(x + 2.5, y0 + 6.0, x + 5.5, y0 + height - 60.0, 1.5);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(track.color[0], track.color[1], track.color[2], if is_selected { 240 } else { 170 }),
+                None,
+                &color_band,
+            );
             // Narrow specular edges give each channel a glass inset without
             // brightening the whole strip or competing with the meters.
             for (path_index, alpha) in [(2, 44), (3, if is_selected { 34 } else { 20 })] {
@@ -611,6 +674,15 @@ impl HirariAmeApp {
                 fader_top,
                 8.0 * scale_x,
                 fader_bottom - fader_top,
+            );
+            draw_fader_scale(
+                scene,
+                x,
+                well_x,
+                scale_x,
+                fader_top,
+                fader_bottom,
+                fader_height,
             );
             let normalized = fader_position(track.volume);
             let thumb_y = fader_bottom - normalized * fader_height;
@@ -1033,6 +1105,48 @@ impl HirariAmeApp {
             9.0 * scale_x,
             fader_bottom - fader_top,
         );
+        // The master strip is wide enough to carry the numeric dB scale a
+        // console fader panel shows; channels get the dashes only.
+        for value in [-18, -15, -12, -9, -6, -3, 0] {
+            let gain = 10f64.powf(f64::from(value) / 20.0) as f32;
+            let y = fader_bottom - fader_position(gain) * fader_height;
+            let y = y.clamp(fader_top + 2.0, fader_bottom - 2.0);
+            let major = value % 6 == 0;
+            let dash = Line::new(
+                (master_x - 8.0 * scale_x, y),
+                (master_x - (if major { 2.5 } else { 4.0 }) * scale_x, y),
+            );
+            scene.stroke(
+                &Stroke::new(0.7),
+                Affine::IDENTITY,
+                if major {
+                    Color::from_rgba8(160, 152, 184, 165)
+                } else {
+                    Color::from_rgba8(140, 133, 168, 110)
+                },
+                None,
+                &dash,
+            );
+            if major {
+                let label = if value == 0 {
+                    "0".to_owned()
+                } else {
+                    format!("−{}", -value)
+                };
+                draw_centered_text_in_rect(
+                    context,
+                    scene,
+                    &bounds,
+                    &label,
+                    x + 40.0 * scale_x,
+                    y - 5.5,
+                    22.0,
+                    11.0,
+                    8.0,
+                    Color::from_rgba8(158, 150, 182, 190),
+                );
+            }
+        }
         let master_gain = self.master_gain.get().clamp(0.000_001, 2.0);
         let gain = fader_position(master_gain);
         let thumb_y = fader_bottom - gain * fader_height;
