@@ -1574,6 +1574,54 @@ impl App for HirariAmeApp {
                 }
                 true
             }
+            // Cubase-standard transport edits: Home rewinds to the project
+            // start, End jumps to the timeline end.
+            "Named(Home)" => {
+                if let Some(core) = &self.core {
+                    core.set_playhead(0);
+                    self.playhead_beats.set(0.0);
+                }
+                true
+            }
+            "Named(End)" => {
+                if let Some(core) = &self.core {
+                    let end_beat = f64::from(self.timeline_end_beats.get().max(1.0));
+                    core.set_playhead(core.beats_to_samples(end_beat));
+                    self.playhead_beats.set(end_beat);
+                }
+                true
+            }
+            // The selected channel's mute/solo, as on a Cubase desk.
+            "m" | "M" => {
+                let selected = self.piano_track.get();
+                if selected != 0 {
+                    if let Some(track) = self.tracks.get().iter().find(|t| t.id == selected) {
+                        if let Some(core) = &self.core {
+                            core.set_mute(selected, !track.muted);
+                            self.tracks.set(parse_arrange_tracks(
+                                &core.get_project_layout_json(),
+                                |samples| core.samples_to_beats(samples),
+                            ));
+                        }
+                    }
+                }
+                true
+            }
+            "s" | "S" => {
+                let selected = self.piano_track.get();
+                if selected != 0 {
+                    if let Some(track) = self.tracks.get().iter().find(|t| t.id == selected) {
+                        if let Some(core) = &self.core {
+                            core.set_solo(selected, !track.solo);
+                            self.tracks.set(parse_arrange_tracks(
+                                &core.get_project_layout_json(),
+                                |samples| core.samples_to_beats(samples),
+                            ));
+                        }
+                    }
+                }
+                true
+            }
             _ => false,
         }
     }
