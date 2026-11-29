@@ -459,6 +459,7 @@ pub unsafe extern "C" fn hirari_native_processor_gr_amplitude(
         KIND_COMPRESSOR => unsafe {
             crate::compressor::hirari_dynamic_compressor_gr_amplitude(state)
         },
+        KIND_LIMITER => unsafe { crate::pro_limiter::hirari_pro_limiter_gr_amplitude(state) },
         _ => 1.0,
     }
 }

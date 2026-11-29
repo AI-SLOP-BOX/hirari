@@ -253,6 +253,23 @@ pub unsafe extern "C" fn hirari_pro_limiter_tail(state: *const c_void) -> u32 {
         .map_or(0, |state| state.tail_samples())
 }
 
+/// The limiter's current smoothed gain as an amplitude (1.0 = unity), read
+/// by the mixer's GR meter. A bounded envelope can only ever be attenuation.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_pro_limiter_gr_amplitude(state: *const c_void) -> f32 {
+    state
+        .cast::<ProLimiterEngine>()
+        .as_ref()
+        .map_or(1.0, |state| {
+            let envelope = state.envelope;
+            if envelope.is_finite() && envelope > 0.0 {
+                envelope.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +296,36 @@ mod tests {
             .skip(LOOKAHEAD)
             .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         assert!(peak <= engine.threshold_linear() + 0.02, "peak {peak}");
+    }
+
+    #[test]
+    fn gr_amplitude_reports_the_limiter_gain_after_a_loud_signal() {
+        // Loud signal over the threshold: the GR telemetry must show the
+        // attenuation the audio actually received (and unity when idle).
+        let mut engine = ProLimiterEngine::new(48_000.0);
+        unsafe {
+            let idle = hirari_pro_limiter_gr_amplitude(
+                &engine as *const ProLimiterEngine as *const c_void,
+            );
+            assert!((idle - 1.0).abs() < 1.0e-5, "idle must read unity, got {idle}");
+        }
+        engine.set_threshold_db(-12.0);
+        let frames = 960;
+        let mut left: Vec<f32> = (0..frames)
+            .map(|i| if i % 2 == 0 { 0.9 } else { -0.9 })
+            .collect();
+        let mut right = left.clone();
+        engine.process(&mut left, &mut right);
+        unsafe {
+            let gr = hirari_pro_limiter_gr_amplitude(
+                &engine as *const ProLimiterEngine as *const c_void,
+            );
+            eprintln!("[gr-limiter] envelope={gr}");
+            assert!(
+                gr < 0.5,
+                "limiting 0.9 into a -12 dB threshold must show real reduction, got {gr}"
+            );
+        }
     }
 
     #[test]
