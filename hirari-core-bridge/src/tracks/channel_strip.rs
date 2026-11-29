@@ -15,8 +15,8 @@ struct NativeChannelStrip {
 
 impl NativeChannelStrip {
     fn new() -> Self {
-        let gain = AtomicParameterState::new(1.0, 0);
-        let pan = AtomicParameterState::new(0.0, 1);
+        let gain = AtomicParameterState::new(1.0);
+        let pan = AtomicParameterState::new(0.0);
         gain.set_smoothing_time(20.0);
         pan.set_smoothing_time(20.0);
         Self {

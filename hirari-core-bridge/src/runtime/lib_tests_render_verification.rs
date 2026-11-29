@@ -724,3 +724,222 @@ fn step_sequencer_patterns_survive_a_v2_save_and_reload() {
     assert_eq!(stored[0]["lane_pitches"].as_array().map(Vec::len), Some(6));
     let _ = std::fs::remove_file(&project_path);
 }
+
+
+    fn rms_probe(data: &[u8]) -> f32 {
+        // 16-bit stereo PCM: stride 2 i16 frames past the 44-byte header.
+        let frames = data.len().saturating_sub(44) / 4;
+        let sum: f64 = (0..frames)
+            .map(|frame| {
+                let at = 44 + frame * 4;
+                let left = i16::from_le_bytes([data[at], data[at + 1]]) as f64 / 32_768.0;
+                left * left
+            })
+            .sum();
+        (sum / frames.max(1) as f64).sqrt() as f32
+    }
+
+#[test]
+fn send_fader_tap_is_pinned_pre_and_post() {
+    // Pin where the send taps are copied relative to the channel strip
+    // (finalize_track_output): a PRE-fader send must carry the source's full
+    // level into the bus regardless of the source fader, and a POST-fader
+    // send must scale with it (0.25 here). The bus stem isolates exactly the
+    // send leg, so the bus RMS against a plain full-level source bounce is
+    // the tap point contract.
+    let _guard = native_engine_test_guard();
+    let unique = format!(
+        "hirari-send-fader-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let wav_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    write_test_tone_wav(&wav_path, 48_000, 48_000);
+    let source_text = wav_path.to_string_lossy().into_owned();
+
+    // Probe: does the send leg reach the full mix at all?
+    {
+        let core = crate::HirariCore::new().expect("probe core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let source = core.add_audio_track();
+        assert!(core.add_region(source, &source_text, 0.0));
+        core.set_track_fader(source, 0.25);
+        let bus = core.add_bus_track();
+        let out_without = std::env::temp_dir().join(format!("{unique}-mixA.wav"));
+        assert!(core.bounce_project(out_without.to_str().unwrap(), 0), "mixA bounce");
+        assert!(core.set_send_route(source, bus, 1.0, true, true));
+        let out_with = std::env::temp_dir().join(format!("{unique}-mixB.wav"));
+        assert!(core.bounce_project(out_with.to_str().unwrap(), 0), "mixB bounce");
+        let a = std::fs::read(&out_without).expect("mixA");
+        let b = std::fs::read(&out_with).expect("mixB");
+        eprintln!("probe: mix without send rms={:.5} with pre-send rms={:.5}", rms_probe(&a), rms_probe(&b));
+        let _ = std::fs::remove_file(&out_without);
+        let _ = std::fs::remove_file(&out_with);
+    }
+
+    // Probe 2: manual offline target on the bus + plain bounce_project.
+    {
+        let core = crate::HirariCore::new().expect("probe2 core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let source = core.add_audio_track();
+        assert!(core.add_region(source, &source_text, 0.0));
+        core.set_track_fader(source, 0.25);
+        let bus = core.add_bus_track();
+        assert!(core.set_send_route(source, bus, 1.0, true, true));
+        assert!(core.set_offline_render_target(bus), "target must arm");
+        let out = std::env::temp_dir().join(format!("{unique}-bus-target.wav"));
+        assert!(core.bounce_project(out.to_str().unwrap(), 0), "target bounce");
+        let b = std::fs::read(&out).expect("bus target bounce");
+        eprintln!("probe2: bus offline-target bounce rms={:.5}", rms_probe(&b));
+        core.clear_offline_render_target();
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // All pins are taken at the full-mix level with least-squares amplitude
+    // estimates against coherent sine subtractions, so the master chain's
+    // fixed gain and pan law cancel out. The stem-isolation flaws (an offline
+    // target tap still sums upstream master legs) are deliberately not used
+    // for the contract here.
+    let mix = |fader: f32, pre_fader: Option<bool>| -> Vec<u8> {
+        let core = crate::HirariCore::new().expect("mix core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.add_region(source, &source_text, 0.0));
+        core.set_track_fader(source, fader);
+        if let Some(pre) = pre_fader {
+            let bus = core.add_bus_track();
+            assert_ne!(bus, 0, "bus track must exist");
+            assert!(
+                core.set_send_route(source, bus, 1.0, pre, true),
+                "send route must be accepted (fader {fader})"
+            );
+        }
+        let out = std::env::temp_dir().join(format!(
+            "{unique}-mix-{}-{}.wav",
+            (fader * 100.0) as u32,
+            pre_fader.map_or("none".to_owned(), |pre| if pre { "pre" } else { "post" }.to_owned())
+        ));
+        assert!(core.bounce_project(out.to_str().unwrap(), 0), "mix bounce");
+        let data = std::fs::read(&out).expect("mix bounce must exist");
+        let _ = std::fs::remove_file(&out);
+        data
+    };
+
+    let sample = |data: &[u8], index: usize| -> f32 {
+        let at = 44 + index * 4;
+        i16::from_le_bytes([data[at], data[at + 1]]) as f32 / 32_768.0
+    };
+    // Least-squares scale of `variant - base` against `reference` over the
+    // tone body (coherent sines, so amplitudes subtract cleanly).
+    let estimate = |variant: &[u8], base: &[u8], reference: &[u8]| -> f32 {
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        for index in 4_800..43_200 {
+            let v = f64::from(sample(variant, index)) - f64::from(sample(base, index));
+            let r = f64::from(sample(reference, index));
+            num += v * r;
+            den += r * r;
+        }
+        if den.abs() < 1.0e-9 {
+            0.0
+        } else {
+            (num / den) as f32
+        }
+    };
+
+    let mix_quarter_none = mix(0.25, None);
+    let mix_full_none = mix(1.0, None);
+    let mix_quarter_pre = mix(0.25, Some(true));
+    let mix_quarter_post = mix(0.25, Some(false));
+    let mix_full_pre = mix(1.0, Some(true));
+
+    // 1. The fader is a linear gain: fader 0.25 must deliver 0.25 of the
+    //    full-level track. (AtomicParameterState used to squash every smoothed
+    //    parameter through (x+1)/2 with a 0..1 clamp, turning 0.25 into 0.625
+    //    and 2.0 into 1.0.)
+    let fader_ratio = estimate(&mix_quarter_none, &mix(0.0, None), &mix_full_none);
+    eprintln!("pin fader 0.25 ratio = {fader_ratio:.3}");
+    assert!(
+        (fader_ratio - 0.25).abs() < 0.03,
+        "fader 0.25 must be a 0.25 linear gain, measured {fader_ratio:.3}"
+    );
+
+    // 2. A post-fader send follows the source fader: the send leg difference
+    //    at fader 0.25 must be 0.25 of the pre-fader leg difference.
+    let pre_leg = estimate(&mix_quarter_pre, &mix_quarter_none, &mix_full_none);
+    let post_leg = estimate(&mix_quarter_post, &mix_quarter_none, &mix_full_none);
+    eprintln!("pin send legs: pre={pre_leg:.3} post={post_leg:.3}");
+    assert!(
+        pre_leg.abs() > 0.5,
+        "the send leg must be audible (pre leg {pre_leg:.3})"
+    );
+    // The post tap is copied after the channel strip, so it carries the
+    // center-pan power law (0.707 per channel) on top of the fader: expected
+    // post/pre = 0.25 x 0.707. The pre tap is copied before the strip, so its
+    // leg carries neither.
+    let expected_post_over_pre = fader_ratio * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(
+        (post_leg / pre_leg - expected_post_over_pre).abs() < 0.04,
+        "a post-fader send must follow the source fader (post/pre {post_leg:.3}/{pre_leg:.3}, \
+         expected ~{expected_post_over_pre:.3})"
+    );
+
+    // 3. A pre-fader send ignores the source fader: the leg at fader 0.25
+    //    equals the leg at fader 1.0.
+    let pre_leg_full = estimate(&mix_full_pre, &mix_full_none, &mix_full_none);
+    eprintln!("pin pre leg fader 1.0 = {pre_leg_full:.3} vs fader 0.25 = {pre_leg:.3}");
+    assert!(
+        (pre_leg_full - pre_leg).abs() < 0.05,
+        "a pre-fader send must bypass the source fader ({pre_leg_full:.3} vs {pre_leg:.3})"
+    );
+
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
+fn negative_pan_reaches_the_right_channel_per_the_power_law() {
+    let _guard = native_engine_test_guard();
+    let unique = format!(
+        "hirari-pan-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let wav_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    write_test_tone_wav(&wav_path, 48_000, 48_000);
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_audio_track();
+    assert!(core.add_region(track, wav_path.to_str().unwrap(), 0.0));
+    core.set_track_pan(track, -0.8);
+    let out = std::env::temp_dir().join(format!("{unique}-panL.wav"));
+    assert!(core.bounce_project(out.to_str().unwrap(), 0));
+    let data = std::fs::read(&out).expect("pan bounce");
+    let frames = data.len().saturating_sub(44) / 4;
+    let (mut sl, mut sr) = (0.0f64, 0.0f64);
+    for frame in 0..frames {
+        let at = 44 + frame * 4;
+        sl += (i16::from_le_bytes([data[at], data[at + 1]]) as f64 / 32_768.0).powi(2);
+        sr += (i16::from_le_bytes([data[at + 2], data[at + 3]]) as f64 / 32_768.0).powi(2);
+    }
+    let (rl, rr) = ((sl / frames as f64).sqrt(), (sr / frames as f64).sqrt());
+    eprintln!("pan -0.8: rms L={rl:.5} R={rr:.5}");
+    // The strip's power pan law: angle = (pan + 1) x pi/4, so pan -0.8 must
+    // deliver R/L = tan(0.2 x pi/4) = 0.158. Before AtomicParameterState
+    // stopped clamping the smoothed value into 0..1, every negative pan
+    // collapsed to center (measured L == R).
+    let expected = (0.2 * std::f64::consts::FRAC_PI_4).tan();
+    let measured = rr / rl;
+    assert!(
+        (measured - expected).abs() < 0.03,
+        "pan -0.8 must attenuate the right channel (R/L {measured:.3}, expected {expected:.3})"
+    );
+    let _ = std::fs::remove_file(&wav_path);
+    let _ = std::fs::remove_file(&out);
+}

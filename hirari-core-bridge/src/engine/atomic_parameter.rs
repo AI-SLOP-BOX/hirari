@@ -2,36 +2,30 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 const LINEAR: u8 = 0;
 const EXPONENTIAL: u8 = 1;
-const UNIPOLAR: u8 = 0;
-const BIPOLAR: u8 = 1;
 
 pub(crate) struct AtomicParameterState {
     target: AtomicU32,
-    ai_offset: AtomicU32,
     reset_value: AtomicU32,
     should_reset: AtomicBool,
     dirty: AtomicBool,
     current: AtomicU32,
     coefficient: AtomicU32,
     step: AtomicU32,
-    display_mode: AtomicU8,
     smoothing_type: AtomicU8,
     sample_rate: AtomicU64,
     smoothing_time_ms: AtomicU64,
 }
 
 impl AtomicParameterState {
-    pub(crate) fn new(initial: f32, display_mode: u8) -> Self {
+    pub(crate) fn new(initial: f32) -> Self {
         Self {
             target: AtomicU32::new(initial.to_bits()),
-            ai_offset: AtomicU32::new(0.0_f32.to_bits()),
             reset_value: AtomicU32::new(0.0_f32.to_bits()),
             should_reset: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
             current: AtomicU32::new(initial.to_bits()),
             coefficient: AtomicU32::new(0.01_f32.to_bits()),
             step: AtomicU32::new(0.0_f32.to_bits()),
-            display_mode: AtomicU8::new(display_mode.min(BIPOLAR)),
             smoothing_type: AtomicU8::new(EXPONENTIAL),
             sample_rate: AtomicU64::new(44100.0_f64.to_bits()),
             smoothing_time_ms: AtomicU64::new(10.0_f64.to_bits()),
@@ -47,9 +41,7 @@ impl AtomicParameterState {
         if (current - target).abs() < 1.0e-7 {
             current = target;
             self.store_f32(&self.current, current, Ordering::Relaxed);
-            return self.clamp_normalized(
-                self.normalized_for(current) + self.load_f32(&self.ai_offset, Ordering::Relaxed),
-            );
+            return current;
         }
         match self.smoothing_type.load(Ordering::Relaxed) {
             EXPONENTIAL => {
@@ -67,10 +59,13 @@ impl AtomicParameterState {
             }
             _ => current = target,
         }
+        // The audio path consumes the smoothed parameter value itself. The
+        // old normalized (x+1)/2 display mapping hard-clamped the result to
+        // 0..1, which broke every value outside that window on the audible
+        // path: a 0.25 fader multiplied by 0.625, a 2.0 fader by 1.0, and a
+        // pan of -0.8 collapsed to center (measured L/R rms came out equal).
         self.store_f32(&self.current, current, Ordering::Relaxed);
-        self.clamp_normalized(
-            self.normalized_for(current) + self.load_f32(&self.ai_offset, Ordering::Relaxed),
-        )
+        current
     }
 
     fn update_internal_state(&self) {
@@ -110,18 +105,6 @@ impl AtomicParameterState {
             if step.is_finite() { step } else { 0.0 },
             Ordering::Release,
         );
-    }
-
-        fn normalized_for(&self, current: f32) -> f32 {
-        if self.display_mode.load(Ordering::Relaxed) == UNIPOLAR {
-            ((current + 1.0) * 0.5).clamp(0.0, 1.0)
-        } else {
-            current
-        }
-    }
-
-    fn clamp_normalized(&self, value: f32) -> f32 {
-        value.clamp(0.0, 1.0)
     }
 
     fn load_f32(&self, value: &AtomicU32, ordering: Ordering) -> f32 {

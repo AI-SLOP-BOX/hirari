@@ -186,6 +186,12 @@ pub unsafe extern "C" fn hirari_routing_gains_route(
 
 /// Decides whether a track contributes to the active render target. Uses only
 /// fixed-size stack storage so it is safe on the audio thread.
+///
+/// Reachability follows BOTH edge kinds: route edges and send edges. A track
+/// that feeds a bus purely through a send must count as contributing — with
+/// send edges ignored the offline stem render of that bus judged every
+/// upstream source unreachable, skipped them entirely, and the bus stem came
+/// out silent even though the live mix carried the send.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_routing_should_process_node(
     handle: *const c_void,
@@ -221,7 +227,10 @@ pub unsafe extern "C" fn hirari_routing_should_process_node(
         head += 1;
         for candidate in 0..MAX_ROUTING_NODES {
             let index = candidate as usize;
-            if state.route_gain(current, candidate) <= 0.0 || visited[index] {
+            let routes = state.route_gain(current, candidate) > 0.0;
+            let sends = state.has_send(current, candidate)
+                && state.send_gain(current, candidate) > 0.0;
+            if (!routes && !sends) || visited[index] {
                 continue;
             }
             if candidate == offline_target {
