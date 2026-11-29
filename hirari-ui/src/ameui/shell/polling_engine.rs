@@ -67,6 +67,48 @@ impl HirariAmeApp {
             .max(loudness.true_peak_r.abs())
             .clamp(0.0, 1.0);
         self.master_peak.set(peak);
+        // Peak-hold envelopes over the real peaks (Cubase-style meter
+        // behavior): hold the max for ~1.8s, then fall ~9.5 dB/s. The
+        // envelope only remembers measured amplitudes; it never invents one.
+        const HOLD_FRAMES: u32 = 54;
+        const FALL_PER_FRAME: f32 = 0.30 * 0.033;
+        let strip_count = self.mixer_peaks.get().len() / 2;
+        let mut holds = self.mixer_peak_holds.get();
+        let mut ages = self.mixer_peak_hold_ages.get();
+        holds.resize(strip_count, 0.0);
+        ages.resize(strip_count, HOLD_FRAMES);
+        let peaks_now = self.mixer_peaks.get();
+        for (strip, hold) in holds.iter_mut().enumerate() {
+            let current = peaks_now
+                .get(strip * 2)
+                .copied()
+                .unwrap_or(0.0)
+                .max(peaks_now.get(strip * 2 + 1).copied().unwrap_or(0.0));
+            let (updated, age) = update_peak_hold(*hold, ages[strip], current, HOLD_FRAMES, FALL_PER_FRAME);
+            *hold = updated;
+            ages[strip] = age;
+        }
+        self.mixer_peak_holds.set(holds);
+        self.mixer_peak_hold_ages.set(ages);
+        let master_peaks = [loudness.true_peak_l.abs(), loudness.true_peak_r.abs()];
+        let mut master_holds = self.master_peak_holds.get();
+        let mut master_ages = self.master_peak_hold_ages.get();
+        master_holds.resize(2, 0.0);
+        master_ages.resize(2, HOLD_FRAMES);
+        for (channel, current) in master_peaks.iter().enumerate() {
+            let current = current.clamp(0.0, 1.0);
+            let (updated, age) = update_peak_hold(
+                master_holds[channel],
+                master_ages[channel],
+                current,
+                HOLD_FRAMES,
+                FALL_PER_FRAME,
+            );
+            master_holds[channel] = updated;
+            master_ages[channel] = age;
+        }
+        self.master_peak_holds.set(master_holds);
+        self.master_peak_hold_ages.set(master_ages);
         self.master_gain.set(core.master_gain());
         self.plots.publish_meters(&[peak, peak]);
         let bands = core.get_fft_bands();
@@ -441,3 +483,66 @@ impl HirariAmeApp {
         }
     }
 }
+
+/// One step of the Cubase-style peak-hold envelope: a new peak snaps the
+/// hold and restarts its age; after `hold_frames` of quiet the hold falls
+/// by `fall_per_frame` but never below the current level.
+fn update_peak_hold(
+    hold: f32,
+    age: u32,
+    current: f32,
+    hold_frames: u32,
+    fall_per_frame: f32,
+) -> (f32, u32) {
+    if current >= hold {
+        (current, 0)
+    } else {
+        let age = age.saturating_add(1);
+        let hold = if age >= hold_frames {
+            (hold - fall_per_frame).max(current)
+        } else {
+            hold
+        };
+        (hold, age)
+    }
+}
+
+#[cfg(test)]
+mod peak_hold_tests {
+    use super::{update_peak_hold, HOLD_TEST_FALL, HOLD_TEST_FRAMES};
+
+    #[test]
+    fn hold_snaps_to_new_peaks_and_restarts_its_age() {
+        let (hold, age) = update_peak_hold(0.2, 40, 0.8, HOLD_TEST_FRAMES, HOLD_TEST_FALL);
+        assert_eq!(hold, 0.8);
+        assert_eq!(age, 0);
+    }
+
+    #[test]
+    fn hold_stays_for_the_hold_window_then_falls() {
+        let (hold, age) = update_peak_hold(0.5, 0, 0.1, HOLD_TEST_FRAMES, HOLD_TEST_FALL);
+        assert_eq!(hold, 0.5);
+        assert_eq!(age, 1);
+        // Still holding through the last quiet frame of the window.
+        let (hold, age) = update_peak_hold(0.5, HOLD_TEST_FRAMES - 2, 0.1, HOLD_TEST_FRAMES, HOLD_TEST_FALL);
+        assert_eq!(hold, 0.5);
+        assert_eq!(age, HOLD_TEST_FRAMES - 1);
+        // On the frame the age reaches the window, the fall begins.
+        let (hold, age) = update_peak_hold(0.5, HOLD_TEST_FRAMES, 0.1, HOLD_TEST_FRAMES, HOLD_TEST_FALL);
+        assert!(hold < 0.5, "hold must fall after the window, got {hold}");
+        assert_eq!(age, HOLD_TEST_FRAMES + 1);
+    }
+
+    #[test]
+    fn falling_hold_never_drops_below_the_current_level() {
+        let (hold, _) = update_peak_hold(0.01, 100, 0.05, HOLD_TEST_FRAMES, HOLD_TEST_FALL);
+        assert_eq!(hold, 0.05);
+    }
+}
+
+/// Test-visible hold envelope constants (must match the poll's 54 frames
+/// at 30 Hz and the ~9.5 dB/s fall).
+#[cfg(test)]
+const HOLD_TEST_FRAMES: u32 = 54;
+#[cfg(test)]
+const HOLD_TEST_FALL: f32 = 0.30 * 0.033;

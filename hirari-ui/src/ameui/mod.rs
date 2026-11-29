@@ -323,6 +323,14 @@ pub struct HirariAmeApp {
     device_index: State<u32>,
     master_peak: State<f32>,
     mixer_peaks: State<Vec<f32>>,
+    /// Peak-hold envelopes over the real engine peaks: one held amplitude
+    /// per strip plus the age of the hold in poll frames. A display
+    /// envelope (hold then fall) never invents level — it only remembers
+    /// real peaks longer.
+    mixer_peak_holds: State<Vec<f32>>,
+    mixer_peak_hold_ages: State<Vec<u32>>,
+    master_peak_holds: State<Vec<f32>>,
+    master_peak_hold_ages: State<Vec<u32>>,
     /// VCA groups as (id, gain, member track ids), refreshed by the poll
     /// loop; the rack card renders these and edits gain in place.
     vca_groups: State<Vec<(u32, f32, Vec<u32>)>>,
@@ -751,6 +759,10 @@ pub fn create_app(
         ),
         master_peak: context.state(0.0f32),
         mixer_peaks: context.state(Vec::new()),
+        mixer_peak_holds: context.state(Vec::new()),
+        mixer_peak_hold_ages: context.state(Vec::new()),
+        master_peak_holds: context.state(Vec::new()),
+        master_peak_hold_ages: context.state(Vec::new()),
         vca_groups: context.state(Vec::<(u32, f32, Vec<u32>)>::new()),
         show_vca: context.state(false),
         mixer_snapshots: context.state(Vec::<(String, String)>::new()),

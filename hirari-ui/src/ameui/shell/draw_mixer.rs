@@ -370,6 +370,7 @@ impl HirariAmeApp {
                 && track.name != "Delay 1/4"
         });
         let peaks = self.mixer_peaks.get();
+        let holds = self.mixer_peak_holds.get();
         // The strip send row reads routing directly: the poll thread does
         // not run in headless capture, and a repaint-time JSON parse of a
         // handful of routes is cheaper than a stale rack.
@@ -770,6 +771,32 @@ impl HirariAmeApp {
                 if let Some(segment) = segments.get(segment_index + 1) {
                     scene.fill(Fill::NonZero, meter_fit, segment_color, None, segment);
                 }
+            }
+            // The peak-hold line: the strip's held real peak, drawn as a
+            // bright dash at its amplitude. It holds ~1.8s then falls.
+            let hold_level = holds
+                .get(index)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0) as f64;
+            if hold_level > 0.002 {
+                let hold_y = meter_bottom - (meter_bottom - meter_top) * hold_level;
+                let hold_rect = RoundedRect::new(
+                    mx + 0.5 * scale_x,
+                    hold_y - 1.2,
+                    mx + 8.5 * scale_x,
+                    hold_y + 1.2,
+                    1.0,
+                );
+                let hold_fraction = hold_level;
+                let hold_color = if hold_fraction > 0.98 {
+                    Color::from_rgb8(255, 96, 110)
+                } else if hold_fraction > 0.68 {
+                    Color::from_rgb8(250, 190, 105)
+                } else {
+                    Color::from_rgb8(235, 240, 250)
+                };
+                scene.fill(Fill::NonZero, meter_fit, hold_color, None, &hold_rect);
             }
 
             // Vertical channel fader, with an actual draggable target handled
@@ -1438,6 +1465,7 @@ impl HirariAmeApp {
         }
         let theme = context.theme();
 let text = theme.text;
+        let holds = self.master_peak_holds.get();
         let channels = [(self.true_peak_l.get(), "L"), (self.true_peak_r.get(), "R")];
         let segments = 26;
         let lane_height = (height - 8.0) / 2.0;
@@ -1468,6 +1496,31 @@ let text = theme.text;
                     Color::from_rgba8(120, 116, 146, 70)
                 };
                 scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+            }
+            // The channel's held true peak, drawn as a bright dash at its
+            // amplitude over the segment lane.
+            let hold_level = holds
+                .get(channel)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            if hold_level > 0.002 {
+                let hold_x = bar_x + hold_level as f64 * (segments as f64 * (seg_w + gap));
+                let hold_rect = RoundedRect::new(
+                    hold_x - 1.4,
+                    lane_y + 1.0,
+                    hold_x + 1.4,
+                    lane_y + lane_height - 1.0,
+                    1.0,
+                );
+                let hold_color = if hold_level > 0.98 {
+                    Color::from_rgb8(255, 96, 110)
+                } else if hold_level > 0.68 {
+                    Color::from_rgb8(250, 190, 105)
+                } else {
+                    Color::from_rgb8(235, 240, 250)
+                };
+                scene.fill(Fill::NonZero, Affine::IDENTITY, hold_color, None, &hold_rect);
             }
             draw_centered_text_in_rect(
                 context,
