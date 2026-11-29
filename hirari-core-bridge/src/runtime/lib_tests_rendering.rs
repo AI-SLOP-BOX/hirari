@@ -488,4 +488,3 @@ fn volume_automation_ramp_is_audible_in_bounce() {
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&plain_out);
 }
-
