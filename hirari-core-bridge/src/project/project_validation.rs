@@ -789,6 +789,46 @@ impl ProjectDocument {
         for insert in &self.hardware_inserts {
             insert.validate().map_err(|error| anyhow::anyhow!(error))?;
         }
+        if self.mix_snapshots.len() > MAX_PROJECT_TRACKS {
+            bail!("project contains too many mixer snapshots");
+        }
+        for snapshot in &self.mix_snapshots {
+            let name = snapshot.name.trim();
+            if name.is_empty()
+                || snapshot.name.chars().any(char::is_control)
+                || snapshot.name.len() > 128
+            {
+                bail!("project contains a mixer snapshot with an invalid name");
+            }
+            if snapshot.parameter_states.len() > MAX_PROJECT_PLUGIN_INSTANCES {
+                bail!("project contains too many mixer snapshot parameters");
+            }
+            for (parameter_id, value) in &snapshot.parameter_states {
+                if parameter_id / 4 == 0
+                    || !value.is_finite()
+                    || !(-1.0..=2.0).contains(value)
+                {
+                    bail!("project contains an invalid mixer snapshot parameter");
+                }
+            }
+            if snapshot.plugin_states.len() > MAX_PROJECT_PLUGIN_INSTANCES {
+                bail!("project contains too many mixer snapshot plugin states");
+            }
+            for plugin in &snapshot.plugin_states {
+                if plugin.track_id == 0
+                    || plugin.parameters.iter().any(|value| !value.is_finite())
+                {
+                    bail!("project contains an invalid mixer snapshot plugin state");
+                }
+            }
+            if serde_json::from_str::<serde_json::Value>(&snapshot.routing_state)
+                .ok()
+                .and_then(|routes| routes.as_array().cloned())
+                .is_none()
+            {
+                bail!("project contains malformed mixer snapshot routing state");
+            }
+        }
         Ok(())
     }
 

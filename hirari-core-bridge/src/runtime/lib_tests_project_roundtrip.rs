@@ -931,3 +931,67 @@ fn loading_a_project_without_snapshots_clears_the_previous_rack() {
         "a document without snapshots must clear the rack: {names}"
     );
 }
+
+#[test]
+fn corrupt_mixer_snapshots_fail_closed_before_hydration() {
+    // A hand-edited or corrupted document must be rejected before any
+    // native state is touched; a snapshot with a NaN gain would otherwise
+    // be applied to the desk by recall.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_audio_track();
+    let states = serde_json::json!(std::collections::BTreeMap::<u32, f32>::from([
+        (track * 4, 0.7)
+    ]));
+    let result = core.take_mix_snapshot_with_plugins_and_routing_json(
+        "BASE", &states.to_string(), "[]", &core.audio_routes_json(),
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&result)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false), "{result}");
+    let path = std::env::temp_dir().join(format!(
+        "hirari-snapshot-corrupt-{}-{}.hirari",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let path_text = path.to_string_lossy().into_owned();
+    assert!(core.save_project(&path_text));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    for (label, replace) in [
+        ("nan-gain", vec![("0.7", "NaN")]),
+        ("empty-name", vec![("\"BASE\"", "\"\"")]),
+        ("bad-routing", vec![("\"[]\"", "not-json")]),
+        ("huge-value", vec![("0.7", "4.2")]),
+    ] {
+        let mut raw = raw.clone();
+        for (needle, replacement) in &replace {
+            // Replace the FIRST occurrence only (values may repeat in the
+            // document elsewhere); the snapshot name and routing JSON are
+            // unique enough.
+            raw = raw.replacen(needle, replacement, 1);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "hirari-snapshot-corrupt-{label}-{}-{}.hirari",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::write(&path, &raw).unwrap();
+        let fresh = crate::HirariCore::new().expect("core");
+        assert!(fresh.apply_audio_config(48_000, 1_024));
+        let layout_before = fresh.get_project_layout_json();
+        assert!(
+            !fresh.load_project(&path_text),
+            "{label}: corrupted snapshot must be rejected"
+        );
+        assert_eq!(
+            fresh.get_project_layout_json(),
+            layout_before,
+            "{label}: rejected load must not mutate the graph"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}
