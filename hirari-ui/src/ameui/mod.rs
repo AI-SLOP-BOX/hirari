@@ -570,6 +570,8 @@ pub struct HirariAmeApp {
     arrange_geometry: ArrangeCanvasGeometry,
     mixer_drag_channel: Option<usize>,
     mixer_pan_channel: Option<usize>,
+    /// Active send-slot drag: (channel, aux slot, gain at press, press y).
+    mixer_send_drag: Option<(usize, u32, f32, f64)>,
     mixer_canvas_height: f32,
     mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
@@ -911,6 +913,7 @@ pub fn create_app(
         arrange_geometry: arrange_canvas_geometry(0.0, 0.0, 128.0, 0, 1.0, 0.0),
         mixer_drag_channel: None,
         mixer_pan_channel: None,
+        mixer_send_drag: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),

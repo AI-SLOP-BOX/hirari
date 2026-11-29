@@ -1579,11 +1579,13 @@ let text = theme.text;
     }
 }
 
-fn compute_strip_sends(
+/// The aux destinations behind the mixer's A/B send slots (draw order =
+/// slot order). Shared by the send-row paint and the slot pointer handling
+/// so the drawn slots and their hit targets can never diverge.
+pub(in crate::ameui) fn aux_send_dest_ids(
     tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
-    core: Option<&std::rc::Rc<HirariCore>>,
-) -> Vec<StripSendSummary> {
-    let aux_dests = tracks
+) -> Vec<u32> {
+    tracks
         .iter()
         .filter(|track| {
             track.kind.trim() == "Aux"
@@ -1592,7 +1594,45 @@ fn compute_strip_sends(
         })
         .take(2)
         .map(|track| track.id)
-        .collect::<Vec<u32>>();
+        .collect::<Vec<u32>>()
+}
+
+/// The live send gain one strip currently feeds one aux slot, straight
+/// from the routing table (0.0 when the send is idle).
+pub(in crate::ameui) fn send_gain_for(
+    tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
+    track_id: u32,
+    slot: usize,
+    core: Option<&std::rc::Rc<HirariCore>>,
+) -> f32 {
+    let Some(dest_id) = aux_send_dest_ids(tracks).get(slot).copied() else {
+        return 0.0;
+    };
+    let Some(core) = core else {
+        return 0.0;
+    };
+    serde_json::from_str::<serde_json::Value>(&core.audio_routes_json())
+        .ok()
+        .and_then(|routes| routes.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .find(|route| {
+            route.get("send").and_then(serde_json::Value::as_bool) == Some(true)
+                && route.get("source_id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(track_id))
+                && route.get("destination_id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(dest_id))
+        })
+        .and_then(|route| route.get("gain"))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0) as f32
+}
+
+fn compute_strip_sends(
+    tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
+    core: Option<&std::rc::Rc<HirariCore>>,
+) -> Vec<StripSendSummary> {
+    let aux_dests = aux_send_dest_ids(tracks);
     if aux_dests.is_empty() {
         return Vec::new();
     }

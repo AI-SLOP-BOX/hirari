@@ -1,15 +1,16 @@
 //! Canvas interaction + drawing helpers for the AmeUI shell.
 use crate::ameui::*;
+use crate::ameui::shell::draw_mixer::{aux_send_dest_ids, send_gain_for};
 use hirari_core_bridge::midi_note_edit::MidiNoteUpsertResult;
 
 impl HirariAmeApp {
-    pub(in crate::ameui) fn canvas_pointer_event_impl(
+pub(in crate::ameui) fn canvas_pointer_event_impl(
         &mut self,
         canvas_id: &str,
         event: CanvasPointerEvent,
     ) -> bool {
         if canvas_id == "mixer_dock" {
-            let all_tracks = self.tracks.get();
+            let all_tracks = self.tracks.get().clone();
             let aux_tracks = all_tracks
                 .iter()
                 .filter(|track| {
@@ -19,7 +20,7 @@ impl HirariAmeApp {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut tracks = all_tracks;
+            let mut tracks = all_tracks.clone();
             tracks.retain(|track| {
                 track.kind.trim() != "Bus"
                     && track.kind.trim() != "Aux"
@@ -58,6 +59,31 @@ impl HirariAmeApp {
                     }
                 }
             };
+            // Send-slot interaction: drag vertically to ride the send gain,
+            // click to toggle the send on (unity) or off. The slots and
+            // their hit rects share geometry with the send-row paint so the
+            // drawn and targetable surfaces can never diverge.
+            let send_slot_at = |local_x: f64, y: f64| -> Option<u32> {
+                if !full_mixer || !(62.0..=71.0).contains(&y) {
+                    return None;
+                }
+                if (4.0..=26.0).contains(&local_x) {
+                    Some(0)
+                } else if (32.0..=54.0).contains(&local_x) {
+                    Some(1)
+                } else {
+                    None
+                }
+            };
+            let apply_send_gain = |app: &mut Self, channel: usize, slot: u32, gain: f32| {
+                if let (Some(core), Some(track)) = (&app.core, tracks.get(channel)) {
+                    let Some(dest_id) = aux_send_dest_ids(&all_tracks).get(slot as usize).copied()
+                    else {
+                        return;
+                    };
+                    core.set_route_gain(track.id, dest_id, gain.clamp(0.01, 1.0), true);
+                }
+            };
             let apply_pan = |app: &mut Self, target: usize, x: f64| {
                 if let (Some(core), Some(track)) = (&app.core, tracks.get(target)) {
                     // The pan rail is drawn from channel-local x=22..56.
@@ -69,6 +95,15 @@ impl HirariAmeApp {
             };
             match event.phase {
                 CanvasPointerPhase::Down => {
+                    if let Some(slot) = send_slot_at(local_x, event.y) {
+                        if channel < tracks.len() {
+                            let start_gain =
+                                send_gain_for(&all_tracks, tracks[channel].id, slot as usize, self.core.as_ref());
+                            self.mixer_send_drag =
+                                Some((channel, slot, start_gain, event.y));
+                            return true;
+                        }
+                    }
                     if full_mixer && channel < tracks.len() && (21.0..=39.0).contains(&event.y) {
                         let control = match local_x {
                             6.0..=20.0 => Some(0),
@@ -113,6 +148,16 @@ impl HirariAmeApp {
                     false
                 }
                 CanvasPointerPhase::Moved => {
+                    if let Some((drag_channel, slot, start_gain, press_y)) = self.mixer_send_drag {
+                        // 60px of vertical travel spans the full 0..1 send
+                        // range, so a slot drag feels like a mini fader.
+                        let gain = (start_gain + ((press_y - event.y) / 60.0) as f32)
+                            .clamp(0.0, 1.0);
+                        if gain > 0.004 {
+                            apply_send_gain(self, drag_channel, slot, gain);
+                        }
+                        return true;
+                    }
                     if let Some(pan_channel) = self.mixer_pan_channel {
                         apply_pan(self, pan_channel, logical_x);
                         true
@@ -133,6 +178,28 @@ impl HirariAmeApp {
                     }
                 }
                 CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
+                    if let Some((drag_channel, slot, start_gain, press_y)) =
+                        self.mixer_send_drag.take()
+                    {
+                        // A click without drag toggles: an active send
+                        // switches off, an idle one starts at unity.
+                        if (event.y - press_y).abs() < 3.0 {
+                            if let (Some(core), Some(track)) = (&self.core, tracks.get(drag_channel))
+                            {
+                                if start_gain > 0.002 {
+                                    if let Some(dest_id) = aux_send_dest_ids(&all_tracks)
+                                        .get(slot as usize)
+                                        .copied()
+                                    {
+                                        let _ = core.set_route(track.id, dest_id, false);
+                                    }
+                                } else {
+                                    apply_send_gain(self, drag_channel, slot, 1.0);
+                                }
+                            }
+                        }
+                        return true;
+                    }
                     let active = self.mixer_drag_channel.take().is_some()
                         || self.mixer_pan_channel.take().is_some();
                     active
