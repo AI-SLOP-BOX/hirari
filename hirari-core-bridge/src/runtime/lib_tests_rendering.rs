@@ -416,3 +416,76 @@ fn malformed_project_is_rejected_without_replacing_current_tracks() {
     let _ = std::fs::remove_file(valid_path);
     let _ = std::fs::remove_file(corrupt_path);
 }
+
+#[test]
+fn volume_automation_ramp_is_audible_in_bounce() {
+    let _guard = native_engine_test_guard();
+    let unique = format!(
+        "hirari-volume-auto-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let wav_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    write_test_tone_wav(&wav_path, 48_000, 230_400);
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track = core.add_audio_track();
+    assert_ne!(track, 0);
+    assert!(core.add_region(track, wav_path.to_str().unwrap(), 0.0));
+    // Gain 1.0 for the first half, then a linear ramp to 0.0 across the
+    // second half (times in timeline samples).
+    assert!(
+        core.set_automation_data(track, 0, vec![0.0, 1.0, 0.0, 115_200.0, 1.0, 0.0, 230_400.0, 0.0, 0.0]),
+        "set_automation_data must succeed"
+    );
+    let out = std::env::temp_dir().join(format!("{unique}-auto.wav"));
+    assert!(core.bounce_project(out.to_str().unwrap(), 0));
+    let plain_out = std::env::temp_dir().join(format!("{unique}-plain.wav"));
+    let plain = crate::HirariCore::new().expect("second core");
+    assert!(plain.apply_audio_config(48_000, 1_024));
+    let plain_track = plain.add_audio_track();
+    assert!(plain.add_region(plain_track, wav_path.to_str().unwrap(), 0.0));
+    assert!(plain.bounce_project(plain_out.to_str().unwrap(), 0));
+    let auto = std::fs::read(&out).expect("auto bounce");
+    let ref_plain = std::fs::read(&plain_out).expect("plain bounce");
+    let sample = |data: &[u8], index: usize| -> f32 {
+        let at = 44 + index * 2;
+        i16::from_le_bytes([data[at], data[at + 1]]) as f32 / 32_768.0
+    };
+    let gain_at = |index: usize| -> f32 {
+        let window = 480;
+        let num: f32 = (index..index + window).map(|i| sample(&ref_plain, i) * sample(&auto, i)).sum();
+        let den: f32 = (index..index + window).map(|i| sample(&ref_plain, i) * sample(&ref_plain, i)).sum();
+        if den.abs() < 1.0e-9 { 1.0 } else { num / den }
+    };
+    let rms_of = |data: &[u8], from: usize, to: usize| -> f32 {
+        let n = to - from;
+        (from..to)
+            .map(|i| {
+                let at = 44 + i * 4;
+                (i16::from_le_bytes([data[at], data[at + 1]]) as f32 / 32_768.0).powi(2)
+            })
+            .sum::<f32>()
+            / n as f32
+    };
+    let plain_head = rms_of(&ref_plain, 48_000, 96_000);
+    let plain_tail = rms_of(&ref_plain, 192_000, 240_000);
+    let auto_head = rms_of(&auto, 48_000, 96_000);
+    let auto_tail = rms_of(&auto, 192_000, 240_000);
+    eprintln!("auto rms head={auto_head:.5} tail={auto_tail:.5}; plain head={plain_head:.5} tail={plain_tail:.5}");
+    assert!(
+        (auto_head - plain_head).abs() < 0.2 * plain_head,
+        "automation must be neutral before the ramp (head {auto_head} vs {plain_head})"
+    );
+    assert!(
+        auto_tail < 0.5 * plain_tail,
+        "automation ramp must attenuate the tail (tail {auto_tail} vs plain {plain_tail})"
+    );
+    let _ = std::fs::remove_file(&wav_path);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&plain_out);
+}
+

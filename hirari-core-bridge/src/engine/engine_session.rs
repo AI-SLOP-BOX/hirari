@@ -233,7 +233,7 @@ impl EngineSession {
         handles[H_EXTERNAL_SYNC as usize] = unsafe { hirari_external_sync_create() };
         handles[H_ARRANGEMENT_DOCUMENT as usize] = unsafe { hirari_arrangement_document_create() };
         handles[H_LAYOUT_REVISION as usize] = unsafe { hirari_layout_revision_create() };
-        handles[H_CALLBACK_WRAP as usize] = unsafe { hirari_audio_buffer_storage_create() };
+        handles[H_CALLBACK_WRAP as usize] = hirari_audio_buffer_storage_create();
         handles[H_ENGINE_BLOCK as usize] = unsafe {
             hirari_engine_block_create(HirariEngineBlockHandles {
                 routing: handles[H_ROUTING as usize],
