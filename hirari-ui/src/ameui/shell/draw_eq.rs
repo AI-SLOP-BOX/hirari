@@ -420,6 +420,94 @@ impl HirariAmeApp {
         }
     }
 
+    /// EQ dock wheel: scrolling over a band node (or the whole chart with
+    /// a node nearby) adjusts that band's Q — bandwidth on the wheel, the
+    /// way console EQs and Cubase's Type-I EQ do it. Over a filter handle
+    /// the wheel nudges the cutoff instead.
+    pub(in crate::ameui) fn on_eq_dock_scroll(&mut self, event: CanvasScrollEvent) -> bool {
+        let track_id = self
+            .selected_clip
+            .get()
+            .map(|(track_id, _)| track_id)
+            .unwrap_or_else(|| self.piano_track.get());
+        let tracks = self.tracks.get();
+        let Some((plugin_index, parameters)) =
+            eq_dock_parameters(self.core.as_ref(), &tracks, track_id)
+        else {
+            return false;
+        };
+        let Some((_, _, width, height)) = self.eq_dock_bounds else {
+            return false;
+        };
+        let geometry = EqDockGeometry::local(f64::from(width), f64::from(height));
+        let target = eq_dock_node_at(&geometry, &parameters, event.x, event.y)
+            // No handle under the cursor: the wheel still means Q for the
+            // nearest band, so the gesture never dies mid-mix.
+            .unwrap_or_else(|| {
+                let nodes = geometry.band_nodes(&parameters);
+                let nearest = nodes
+                    .iter()
+                    .enumerate()
+                    .min_by(|(band, (node_x, node_y)), (other_band, (other_x, other_y))| {
+                        let distance = (event.x - node_x).hypot(event.y - node_y)
+                            - (event.x - other_x).hypot(event.y - other_y);
+                        distance
+                            .partial_cmp(&0.0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| band.cmp(other_band))
+                    })
+                    .map(|(band, _)| band as u8)
+                    .unwrap_or(0);
+                EqDockTarget::Band(nearest)
+            });
+        let Some(core) = self.core.as_ref() else {
+            return false;
+        };
+        // Negative delta scrolls up: sharper Q on wheel-up feels natural.
+        match target {
+            EqDockTarget::Band(band) => {
+                let q_id = 2 + band as usize * 4 + 3;
+                let current =
+                    eq::from_normalized_parameter(q_id, parameters[q_id]).unwrap_or(1.0);
+                let factor = (1.0 - event.delta_y / 220.0).clamp(0.5, 2.0) as f32;
+                let q = (current * factor).clamp(eq::Q_MIN, eq::Q_MAX);
+                if let Some(normalized) = eq::to_normalized_parameter(q_id, q) {
+                    core.set_plugin_parameter(
+                        track_id,
+                        plugin_index,
+                        q_id as u32,
+                        normalized,
+                    );
+                    self.status.set(format!(
+                        "EQ BAND {} Q {q:.2}",
+                        band + 1
+                    ));
+                }
+                true
+            }
+            EqDockTarget::HighPass | EqDockTarget::LowPass => {
+                let (freq_id, max) = if target == EqDockTarget::HighPass {
+                    (eq::ID_HPF_FREQ, eq::HPF_FREQ_MAX)
+                } else {
+                    (eq::ID_LPF_FREQ, eq::FREQ_MAX)
+                };
+                let current =
+                    eq::from_normalized_parameter(freq_id, parameters[freq_id]).unwrap_or(0.0);
+                let factor = (1.0 - event.delta_y / 220.0).clamp(0.5, 2.0) as f32;
+                let frequency = (current * factor).clamp(eq::FREQ_MIN, max);
+                if let Some(normalized) = eq::to_normalized_parameter(freq_id, frequency) {
+                    core.set_plugin_parameter(
+                        track_id,
+                        plugin_index,
+                        freq_id as u32,
+                        normalized,
+                    );
+                }
+                true
+            }
+        }
+    }
+
     /// EQ dock gestures: grab a band node and drag it (x = frequency,
     /// y = gain); grab an HPF/LPF handle and drag its cutoff, which also
     /// switches an inactive filter into circuit.

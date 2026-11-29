@@ -1627,6 +1627,9 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_scroll(&mut self, canvas_id: &str, event: CanvasScrollEvent) -> bool {
+        if canvas_id == "eq_dock" {
+            return self.on_eq_dock_scroll(event);
+        }
         if canvas_id != "arrange" {
             return false;
         }
