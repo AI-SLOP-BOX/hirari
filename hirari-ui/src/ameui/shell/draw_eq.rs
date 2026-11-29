@@ -508,6 +508,45 @@ impl HirariAmeApp {
         }
     }
 
+    /// Double-click reset: a band returns to its default frequency, unity
+    /// gain and default Q; an HPF/LPF handle drops out of circuit.
+    pub(in crate::ameui) fn reset_eq_dock_target(
+        &mut self,
+        track_id: u32,
+        plugin_index: u32,
+        target: EqDockTarget,
+    ) {
+        let Some(core) = self.core.as_ref() else {
+            return;
+        };
+        let set = |core: &HirariCore, id: usize, raw: f32| {
+            if let Some(normalized) = eq::to_normalized_parameter(id, raw) {
+                core.set_plugin_parameter(track_id, plugin_index, id as u32, normalized);
+            }
+        };
+        match target {
+            EqDockTarget::Band(band) => {
+                let base = 2 + band as usize * 4;
+                set(core, base + 1, eq::default_parameter(base + 1));
+                set(core, base + 2, 0.0);
+                set(core, base + 3, eq::default_parameter(base + 3));
+                self.status.set(format!("EQ BAND {} RESET", band + 1));
+            }
+            EqDockTarget::HighPass => {
+                set(core, eq::ID_HPF_ENABLED, 0.0);
+                self.status.set("EQ HIGH CUT OFF".to_owned());
+            }
+            EqDockTarget::LowPass => {
+                set(core, eq::ID_LPF_ENABLED, 0.0);
+                self.status.set("EQ LOW CUT OFF".to_owned());
+            }
+        }
+        self.tracks.set(parse_arrange_tracks(
+            &core.get_project_layout_json(),
+            |samples| core.samples_to_beats(samples),
+        ));
+    }
+
     /// EQ dock gestures: grab a band node and drag it (x = frequency,
     /// y = gain); grab an HPF/LPF handle and drag its cutoff, which also
     /// switches an inactive filter into circuit.
@@ -537,6 +576,18 @@ impl HirariAmeApp {
                 else {
                     return false;
                 };
+                // Double-click resets: a band returns to its defaults, an
+                // inactive-again filter drops out of circuit. Console EQs
+                // and Cubase both use this, and it is the only way to undo
+                // the grab-enables-a-filter gesture.
+                if let Some((last_target, last_instant)) = self.eq_dock_click {
+                    if last_target == target && last_instant.elapsed().as_millis() < 400 {
+                        self.eq_dock_click = None;
+                        self.reset_eq_dock_target(track_id, plugin_index, target);
+                        return true;
+                    }
+                }
+                self.eq_dock_click = Some((target, std::time::Instant::now()));
                 // Grabbing an inactive HPF/LPF handle puts it into circuit.
                 if let Some(core) = self.core.as_ref() {
                     let (enabled_id, _enabled) = match target {

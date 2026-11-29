@@ -576,6 +576,8 @@ pub struct HirariAmeApp {
     /// pointer gestures hit-test against (painted each frame).
     eq_dock_drag: Option<crate::ameui::shell::draw_eq::EqDockDrag>,
     eq_dock_bounds: Option<(f32, f32, f32, f32)>,
+    /// Last EQ dock press (target + instant) for double-click detection.
+    eq_dock_click: Option<(crate::ameui::shell::draw_eq::EqDockTarget, std::time::Instant)>,
     mixer_canvas_height: f32,
     mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
@@ -920,6 +922,7 @@ pub fn create_app(
         mixer_send_drag: None,
     eq_dock_drag: None,
     eq_dock_bounds: None,
+    eq_dock_click: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),
