@@ -285,9 +285,13 @@ impl HirariAmeApp {
                 "arrangement",
             ),
         };
-        // 46%: the readout row (see transport.rs) needs ~640px of content
-        // width; 42% left no slack and wrapped the BAR·BEAT·TICK caption.
-        let transport_width = (self.viewport_width.get().saturating_mul(46) / 100).clamp(680, 840);
+        // 44%: the readout row (see transport.rs) needs ~640px of content
+        // width; anything smaller wrapped the BAR·BEAT·TICK caption. The 540
+        // floor keeps the fixed top row (nav + transport + output plus
+        // spacers) inside a 1240px window: with the old 680 floor the row
+        // over-constrained and flex-crushed the LINK button under the
+        // neighboring tab (its icon then painted across the tab label).
+        let transport_width = (self.viewport_width.get().saturating_mul(44) / 100).clamp(540, 840);
         let transport_surface = View::Svg {
             source: include_str!("../../resources/transport/transport_surface.svg").to_owned(),
             width: transport_width,
@@ -317,7 +321,7 @@ impl HirariAmeApp {
             .saturating_mul(26)
             .checked_div(100)
             .unwrap_or(313)
-            .clamp(360, 470);
+            .clamp(320, 470);
         // Explicit spacing: the HStack default 10px gap truncated tab labels.
         let workspace_frame = frosted_frame(
             vec![View::Stack {
@@ -337,7 +341,7 @@ impl HirariAmeApp {
             .content(icon("link").frame(Some(18), Some(18)))
             .small()
             .secondary();
-        let output_width = (self.viewport_width.get().saturating_mul(16) / 100).clamp(240, 280);
+        let output_width = (self.viewport_width.get().saturating_mul(16) / 100).clamp(200, 280);
         let master_page = self.workspace_screen.clone();
         let master_button = ButtonView::new("MASTER")
             .content(View::Svg {
@@ -363,7 +367,14 @@ impl HirariAmeApp {
             master_button.into(),
         ])
         .frame(Some(output_width), Some(48));
-        let top_controls = View::HStack(vec![
+        // Explicit spacing 0: View::HStack carries a default 10px gap which
+        // added 70px across this row and flex-crushed the zero-min-width
+        // LINK button to 14px, painting its 18px icon over the Browse tab.
+        // The fixed spacers below own all separation.
+        let top_controls = View::Stack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing: 0,
+            children: vec![
             View::Padding {
                 insets: ame_ui::view::EdgeInsets {
                     top: 10,
@@ -381,7 +392,11 @@ impl HirariAmeApp {
                     bottom: 0,
                     left: 0,
                 },
-                child: Box::new(link_button.into()),
+                // Framed slot: a Frame keeps flex_shrink 0, so an
+                // over-constrained row cannot crush the button below its
+                // 18px icon (which would then paint over the neighboring
+                // tab). The crush bit us at narrow window widths.
+                child: Box::new(View::from(link_button).frame(Some(34), Some(28))),
             },
             View::Spacer.frame(Some(19), None),
             transport_frame,
@@ -404,7 +419,8 @@ impl HirariAmeApp {
                 },
                 child: Box::new(output_meter),
             },
-        ])
+            ],
+        }
         .frame(None, Some(58));
         let project_frame =
             frosted_frame(vec![project_bar], "#1B1728E8", "#45405D", 14.0, 5, 8, 18)

@@ -31,6 +31,22 @@ mod tests {
         let viewport = ame_ui::app::Viewport { width: 1600, height: 1000 };
         let mut harness =
             ame_ui::testing::UiTestHarness::new(app, viewport).expect("harness must build");
+        // Two harness defaults lie about the production window: they keep the
+        // built-in 48px window chrome and cap content at AmeUI's 1240px
+        // default, while the native runtime honors the app's full-bleed and
+        // no-max-width opt-outs. Audit full bleed at the harness's effective
+        // 1240px content width and dispatch Resized so the app's percentage
+        // widths (nav, transport, output) are computed for the same window
+        // that is being measured. (AmeUI harness gap: draw_current never
+        // consults app.full_bleed_layout()/content_max_width().)
+        let audit_viewport = ame_ui::app::Viewport { width: 1240, height: 806 };
+        harness
+            .set_full_bleed(true)
+            .expect("harness must accept full bleed");
+        harness
+            .resize(audit_viewport)
+            .expect("harness must accept the audit viewport");
+        let _ = viewport;
         let out = std::env::var("HIRARI_SHOT").unwrap_or_else(|_| "/tmp/hirari-shot.png".into());
         if let Ok(clicks) = std::env::var("HIRARI_SHOT_CLICK") {
             for label in clicks.split(',') {
@@ -53,6 +69,34 @@ mod tests {
         harness
             .render_frame_png(std::path::Path::new(&out))
             .expect("render must succeed");
+        if std::env::var("HIRARI_SHOT_BOUNDS").as_deref() == Ok("all") {
+            let tree = harness.tree();
+            fn walk_all(
+                node: &ame_ui::view::ViewNode,
+                harness: &ame_ui::testing::UiTestHarness<crate::ameui::HirariAmeApp>,
+                out: &mut Vec<String>,
+            ) {
+                let kind = format!("{:?}", node.kind)
+                    .split(['(', '{'])
+                    .next()
+                    .unwrap_or("?")
+                    .to_string();
+                let metric = if let Some(m) = harness.layout_metrics(node.id) {
+                    format!("@ ({:.0},{:.0}) {:.0}x{:.0}", m.bounds[0], m.bounds[1], m.bounds[2], m.bounds[3])
+                } else {
+                    "@ unsized".to_string()
+                };
+                out.push(format!("{kind} {metric}"));
+                for child in &node.children {
+                    walk_all(child, harness, out);
+                }
+            }
+            let mut lines = Vec::new();
+            walk_all(&tree.root, &harness, &mut lines);
+            for line in lines.iter().take(6000) {
+                println!("ABS {line}");
+            }
+        }
         if std::env::var("HIRARI_SHOT_BOUNDS").is_ok() {
             let tree = harness.tree();
             fn walk<'a>(node: &'a ame_ui::view::ViewNode, out: &mut Vec<(String, ame_ui::view::ViewId, String)>) {
