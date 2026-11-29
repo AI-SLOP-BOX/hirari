@@ -325,6 +325,8 @@ pub struct EngineBlockState {
     telemetry_right: *mut *const f32,
     click: *mut [[f32; MAX_BLOCK_FRAMES]; 2],
     send_pdc: *mut [[f32; MAX_BUS_FRAMES]; 2],
+    /// Discard sink for offline stem renders (see `hirari_engine_block_create`).
+    stem_sink: *mut [[f32; MAX_BLOCK_FRAMES]; 2],
     destinations: *mut [RoutingTrackDestination; MAX_TRACKS],
     graph_ids: *mut [u32; MAX_TRACKS],
     process_order: *mut [u32; MAX_GRAPH_NODES],

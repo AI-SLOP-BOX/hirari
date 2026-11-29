@@ -760,43 +760,55 @@ fn send_fader_tap_is_pinned_pre_and_post() {
     write_test_tone_wav(&wav_path, 48_000, 48_000);
     let source_text = wav_path.to_string_lossy().into_owned();
 
-    // Probe: does the send leg reach the full mix at all?
-    {
-        let core = crate::HirariCore::new().expect("probe core must initialize");
+    // Stem isolation: a bus stem must contain exactly the send leg — not the
+    // upstream track's master contribution. Before the offline-target walk
+    // routed non-target tracks into a discard sink, the bus stem carried the
+    // source's master leg too (measured 1.25x the send leg at fader 0.25).
+    let bus_stem = |fader: f32, pre_fader: bool| -> f32 {
+        let core = crate::HirariCore::new().expect("stem core must initialize");
         assert!(core.apply_audio_config(48_000, 1_024));
         let source = core.add_audio_track();
+        assert_ne!(source, 0);
         assert!(core.add_region(source, &source_text, 0.0));
-        core.set_track_fader(source, 0.25);
+        core.set_track_fader(source, fader);
         let bus = core.add_bus_track();
-        let out_without = std::env::temp_dir().join(format!("{unique}-mixA.wav"));
-        assert!(core.bounce_project(out_without.to_str().unwrap(), 0), "mixA bounce");
-        assert!(core.set_send_route(source, bus, 1.0, true, true));
-        let out_with = std::env::temp_dir().join(format!("{unique}-mixB.wav"));
-        assert!(core.bounce_project(out_with.to_str().unwrap(), 0), "mixB bounce");
-        let a = std::fs::read(&out_without).expect("mixA");
-        let b = std::fs::read(&out_with).expect("mixB");
-        eprintln!("probe: mix without send rms={:.5} with pre-send rms={:.5}", rms_probe(&a), rms_probe(&b));
-        let _ = std::fs::remove_file(&out_without);
-        let _ = std::fs::remove_file(&out_with);
-    }
-
-    // Probe 2: manual offline target on the bus + plain bounce_project.
-    {
-        let core = crate::HirariCore::new().expect("probe2 core must initialize");
-        assert!(core.apply_audio_config(48_000, 1_024));
-        let source = core.add_audio_track();
-        assert!(core.add_region(source, &source_text, 0.0));
-        core.set_track_fader(source, 0.25);
-        let bus = core.add_bus_track();
-        assert!(core.set_send_route(source, bus, 1.0, true, true));
-        assert!(core.set_offline_render_target(bus), "target must arm");
-        let out = std::env::temp_dir().join(format!("{unique}-bus-target.wav"));
-        assert!(core.bounce_project(out.to_str().unwrap(), 0), "target bounce");
-        let b = std::fs::read(&out).expect("bus target bounce");
-        eprintln!("probe2: bus offline-target bounce rms={:.5}", rms_probe(&b));
-        core.clear_offline_render_target();
-        let _ = std::fs::remove_file(&out);
-    }
+        assert_ne!(bus, 0, "bus track must exist");
+        assert!(
+            core.set_send_route(source, bus, 1.0, pre_fader, true),
+            "send route must be accepted (fader {fader})"
+        );
+        let output_dir = std::env::temp_dir().join(format!(
+            "{unique}-stem-{}-{}.d",
+            (fader * 100.0) as u32,
+            if pre_fader { "pre" } else { "post" }
+        ));
+        std::fs::create_dir_all(&output_dir).expect("stem output dir must be created");
+        let diagnostic = core.bounce_stems_diagnostic_json(
+            output_dir.to_string_lossy().as_ref(),
+            0,
+            &[source, bus],
+            0.5,
+            false,
+            true,
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&diagnostic).expect("stems diagnostic must be valid JSON");
+        assert_eq!(
+            value.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "stem bounce must succeed, got {diagnostic}"
+        );
+        let outputs = value
+            .get("outputs")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(outputs.len(), 2, "two stems must be emitted, got {diagnostic}");
+        let bus_path = outputs[1].as_str().expect("bus stem path must be a string");
+        let bytes = std::fs::read(bus_path).expect("bus stem must exist");
+        let _ = std::fs::remove_dir_all(&output_dir);
+        rms_probe(&bytes)
+    };
 
     // All pins are taken at the full-mix level with least-squares amplitude
     // estimates against coherent sine subtractions, so the master chain's
@@ -895,6 +907,34 @@ fn send_fader_tap_is_pinned_pre_and_post() {
     assert!(
         (pre_leg_full - pre_leg).abs() < 0.05,
         "a pre-fader send must bypass the source fader ({pre_leg_full:.3} vs {pre_leg:.3})"
+    );
+
+    // 4. Stems isolate: the bus stem carries exactly the send leg through the
+    //    bus strip (same center-pan law as the source strip), so with the
+    //    source fader at 1.0 the pre-fader bus stem matches a full-level
+    //    master bounce of the source; and the post-fader bus stem is the
+    //    pre-fader bus stem scaled by the fader.
+    let bus_pre_quarter = bus_stem(0.25, true);
+    let bus_post_quarter = bus_stem(0.25, false);
+    let bus_pre_full = bus_stem(1.0, true);
+    eprintln!(
+        "pin stems: bus pre(0.25)={bus_pre_quarter:.5} post(0.25)={bus_post_quarter:.5} \
+         pre(1.0)={bus_pre_full:.5}"
+    );
+    assert!(
+        (bus_pre_quarter - bus_pre_full).abs() < 0.05 * bus_pre_full,
+        "a bus stem must carry the pre-fader send regardless of the source fader \
+         ({bus_pre_quarter:.5} vs {bus_pre_full:.5})"
+    );
+    let stem_fader_ratio = bus_post_quarter / bus_pre_quarter.max(1.0e-9);
+    // The post tap enters the bus pre-strip, so the bus strip's center-pan
+    // law (0.707) applies on top of the fader ratio; the pre tap enters
+    // pre-pan, so its leg carries the bus law only.
+    let expected_stem_ratio = fader_ratio * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(
+        (stem_fader_ratio - expected_stem_ratio).abs() < 0.04,
+        "a post-fader bus stem must scale with the source fader \
+         (ratio {stem_fader_ratio:.3}, expected ~{expected_stem_ratio:.3})"
     );
 
     let _ = std::fs::remove_file(&wav_path);

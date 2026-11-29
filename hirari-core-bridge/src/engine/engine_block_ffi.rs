@@ -260,6 +260,15 @@ pub unsafe extern "C" fn hirari_engine_block_route(
     };
     unsafe {
         hirari_bus_system_clear(state.bus_system.cast_const(), frames);
+        // The stem sink only ever accumulates discarded routes; zero the
+        // window each block while a target is active so the sink cannot grow
+        // toward infinity across a long offline render.
+        if gating.offline_target_active {
+            if let Some(sink) = state.stem_sink.as_mut() {
+                sink[0][..frames as usize].fill(0.0);
+                sink[1][..frames as usize].fill(0.0);
+            }
+        }
         state.stage_tracks(frames, view, playing);
         state.inject_feedback(frames, view);
         state.feed_monitor_input(frames, monitor_offset, view);

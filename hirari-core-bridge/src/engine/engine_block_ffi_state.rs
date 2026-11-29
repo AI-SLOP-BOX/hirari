@@ -57,6 +57,12 @@ pub unsafe extern "C" fn hirari_engine_block_create(
     let send_pdc: Box<[[f32; MAX_BUS_FRAMES]; 2]> =
         Box::new([[0.0; MAX_BUS_FRAMES], [0.0; MAX_BUS_FRAMES]]);
     let send_pdc_ptr = Box::into_raw(send_pdc);
+    // Discard sink for offline stem renders: with an offline target active,
+    // every non-target track routes into this sink instead of the master
+    // window, so a stem captures only the target's own contribution.
+    let stem_sink: Box<[[f32; MAX_BLOCK_FRAMES]; 2]> =
+        Box::new([[0.0; MAX_BLOCK_FRAMES], [0.0; MAX_BLOCK_FRAMES]]);
+    let stem_sink_ptr = Box::into_raw(stem_sink);
     let seed = RoutingTrackDestination {
         id: 0,
         can_process: 0,
@@ -133,6 +139,7 @@ pub unsafe extern "C" fn hirari_engine_block_create(
         telemetry_right: rights_ptr,
         click: click_ptr,
         send_pdc: send_pdc_ptr,
+        stem_sink: stem_sink_ptr,
         destinations: destinations_ptr.cast(),
         graph_ids: graph_ids_ptr.cast(),
         process_order: process_order_ptr.cast(),
@@ -169,6 +176,7 @@ pub unsafe extern "C" fn hirari_engine_block_destroy(state: *mut c_void) {
         )));
         drop(Box::from_raw(state.click));
         drop(Box::from_raw(state.send_pdc));
+        drop(Box::from_raw(state.stem_sink));
         drop(Box::from_raw(slice::from_raw_parts_mut(
             state.destinations,
             MAX_TRACKS,

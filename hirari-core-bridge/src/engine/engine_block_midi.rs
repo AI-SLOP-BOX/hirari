@@ -302,6 +302,10 @@ impl EngineBlockState {
     }
 
     /// Applies one processed track's normal routes and parallel bus sends.
+    /// With an offline stem target active, every non-target track routes its
+    /// normal output into the discard sink so the master window ends up
+    /// holding only the target's tap; send edges still fan out (they may feed
+    /// the target).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine_block_host) unsafe fn route_to_next_stages(
         &self,
@@ -309,9 +313,20 @@ impl EngineBlockState {
         gating: &Gating,
         master_left: *mut f32,
         master_right: *mut f32,
+        stem_sink: *mut [[f32; MAX_BLOCK_FRAMES]; 2],
         destinations: &[RoutingTrackDestination],
         frames: u32,
     ) {
+        let (master_left, master_right) = if gating.offline_target_active
+            && gating.offline_target_id != 0
+            && runtime.track_id() != gating.offline_target_id
+            && !stem_sink.is_null()
+        {
+            let sink = unsafe { &mut *stem_sink };
+            (sink[0].as_mut_ptr(), sink[1].as_mut_ptr())
+        } else {
+            (master_left, master_right)
+        };
         // Cue buses are isolated monitor sources. Their Send inputs and insert
         // chain run normally, but their signal is selected only at the Control
         // Room boundary, never summed into the Main mix.
@@ -379,6 +394,12 @@ impl EngineBlockState {
                 Some(add_bus_pre_fx as BusPreFxAdd),
             );
         }
+    }
+
+    /// The discard sink every non-target track routes into while an offline
+    /// stem target isolates one track.
+    pub(in crate::engine_block_host) fn stem_sink(&self) -> *mut [[f32; MAX_BLOCK_FRAMES]; 2] {
+        self.stem_sink
     }
 
     /// Walks the graph in resolved process order: upstream tracks have already
@@ -488,6 +509,7 @@ impl EngineBlockState {
                 gating,
                 master_left,
                 master_right,
+                self.stem_sink(),
                 destinations,
                 frames,
             );
