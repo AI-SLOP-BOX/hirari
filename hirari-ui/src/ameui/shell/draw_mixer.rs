@@ -835,7 +835,6 @@ impl HirariAmeApp {
             // bypassed. Up to four chips above the name badge.
             let insert_top = y0 + height - 74.0;
             let insert_bottom = insert_top + 14.0;
-            let slots = track.plugin_types.len().min(4);
             for slot in 0..4 {
                 let chip_left = x + (4.0 + slot as f64 * 13.5) * scale_x;
                 let chip_right = chip_left + 11.5 * scale_x;

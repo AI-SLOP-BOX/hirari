@@ -161,3 +161,80 @@ impl HirariCore {
         serde_json::json!({"ok": true, "operation": "apply_mix_snapshot", "index": index, "applied": applied}).to_string()
     }
 }
+impl HirariCore {
+    /// The stored snapshot names in capture order, so UIs can enumerate the
+    /// rack without re-implementing the capture state.
+    pub fn mix_snapshot_names_json(&self) -> String {
+        let Ok(snapshots) = self.mix_snapshots.lock() else {
+            return "[]".into();
+        };
+        serde_json::to_string(&snapshots.list_names()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Applies a snapshot including its captured routing legs and VCA-free
+    /// plugin states, then reports the applied counts for UI status lines.
+    /// `apply_mix_snapshot_json` covers parameters only; this variant also
+    /// re-issues the captured send routes.
+    pub fn apply_mix_snapshot_full_json(&self, index: usize) -> String {
+        let base = self.apply_mix_snapshot_json(index);
+        let base_ok = serde_json::from_str::<serde_json::Value>(&base)
+            .ok()
+            .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        if !base_ok {
+            return base;
+        }
+        let (routing_state, plugin_states) = {
+            let Ok(snapshots) = self.mix_snapshots.lock() else {
+                return "{\"ok\":false,\"code\":\"snapshot_lock_failed\"}".into();
+            };
+            let Some(snapshot) = snapshots.snapshots.get(index) else {
+                return "{\"ok\":false,\"code\":\"snapshot_not_found\"}".into();
+            };
+            (snapshot.routing_state.clone(), snapshot.plugin_states.clone())
+        };
+        let mut applied_routes = 0usize;
+        if let Ok(routes) = serde_json::from_str::<serde_json::Value>(&routing_state) {
+            if let Some(routes) = routes.as_array() {
+                for route in routes {
+                    let (Some(source), Some(destination)) = (
+                        route
+                            .get("source_id")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|id| u32::try_from(id).ok()),
+                        route
+                            .get("destination_id")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|id| u32::try_from(id).ok()),
+                    ) else {
+                        continue;
+                    };
+                    let gain = route
+                        .get("gain")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0) as f32;
+                    let pre = route
+                        .get("pre_fader")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let send = route
+                        .get("send")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if self.set_send_route(source, destination, gain, pre, send) {
+                        applied_routes += 1;
+                    }
+                }
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "apply_mix_snapshot_full",
+            "index": index,
+            "routes_applied": applied_routes,
+            "plugins_applied": plugin_states.len()
+        })
+        .to_string()
+    }
+}
