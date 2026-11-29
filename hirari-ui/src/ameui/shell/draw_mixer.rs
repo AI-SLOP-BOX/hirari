@@ -67,6 +67,29 @@ fn meter_ramp(fraction: f64) -> Color {
     }
 }
 
+/// Short label + accent color for an insert slot chip, keyed by the
+/// engine's plugin-type id (see `plugin_name` in the arrange model).
+fn insert_chip_style(plugin_type: u32, _index: usize) -> (&'static str, Color) {
+    match plugin_type {
+        hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE => {
+            ("EQ", Color::from_rgb8(75, 219, 153))
+        }
+        0 => ("LIM", Color::from_rgb8(242, 109, 125)),
+        1 => ("CMP", Color::from_rgb8(245, 168, 96)),
+        2 => ("GAT", Color::from_rgb8(105, 206, 222)),
+        3 => ("SAT", Color::from_rgb8(228, 200, 104)),
+        4 => ("TRS", Color::from_rgb8(186, 127, 237)),
+        5 => ("DSR", Color::from_rgb8(240, 141, 189)),
+        6 => ("DLY", Color::from_rgb8(69, 206, 222)),
+        7 => ("RVB", Color::from_rgb8(199, 119, 209)),
+        8 => ("DEQ", Color::from_rgb8(154, 213, 104)),
+        9 => ("M/S", Color::from_rgb8(138, 143, 224)),
+        10 => ("WID", Color::from_rgb8(110, 195, 245)),
+        _ => ("FX", Color::from_rgb8(140, 134, 160)),
+    }
+}
+
+
 fn fader_position(gain: f32) -> f64 {
     let db = 20.0 * gain.max(0.000_001).log10();
     (f64::from((db - MIXER_FADER_MIN_DB) / (MIXER_FADER_MAX_DB - MIXER_FADER_MIN_DB)))
@@ -121,22 +144,6 @@ fn master_badge_paths() -> &'static [vello::kurbo::BezPath] {
     PATHS
         .get_or_init(|| svg_paths(include_str!("../../../resources/mixer/master_badge.svg")))
         .as_slice()
-}
-
-fn power_icon_paths() -> &'static [vello::kurbo::BezPath] {
-    static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
-    PATHS
-        .get_or_init(|| svg_paths(include_str!("../../../resources/icons/power.svg")))
-        .as_slice()
-}
-
-fn draw_power_icon(scene: &mut vello::Scene, center_x: f64, center_y: f64, color: Color) {
-    let size = 12.0;
-    let fit = Affine::translate((center_x - size / 2.0, center_y - size / 2.0))
-        * Affine::scale(size / 24.0);
-    for path in power_icon_paths() {
-        scene.stroke(&Stroke::new(1.1), fit, color, None, path);
-    }
 }
 
 fn fader_cap_paths() -> &'static [vello::kurbo::BezPath] {
@@ -823,15 +830,68 @@ impl HirariAmeApp {
                 22.0,
             );
 
-            // A power control sits above a tall instrument tile, matching the
-            // colored channel badges in the reference mixer.
-            let power_center = (x + regular / 2.0, y0 + height - 67.0);
-            draw_power_icon(
-                scene,
-                power_center.0,
-                power_center.1,
-                Color::from_rgb8(114, 228, 178),
-            );
+            // Insert slots replace the old decorative power glyph: a real
+            // mixer shows which processors sit on the channel and which are
+            // bypassed. Up to four chips above the name badge.
+            let insert_top = y0 + height - 74.0;
+            let insert_bottom = insert_top + 14.0;
+            let slots = track.plugin_types.len().min(4);
+            for slot in 0..4 {
+                let chip_left = x + (4.0 + slot as f64 * 13.5) * scale_x;
+                let chip_right = chip_left + 11.5 * scale_x;
+                let chip = RoundedRect::new(chip_left, insert_top, chip_right, insert_bottom, 3.0);
+                if let Some(&plugin_type) = track.plugin_types.get(slot) {
+                    let bypassed = track
+                        .plugin_bypass
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(false);
+                    let (label, tint) = insert_chip_style(plugin_type, slot);
+                    let rgba = tint.to_rgba8().to_u8_array();
+                    if bypassed {
+                        scene.stroke(
+                            &Stroke::new(0.7),
+                            Affine::IDENTITY,
+                            Color::from_rgba8(rgba[0], rgba[1], rgba[2], 90),
+                            None,
+                            &chip,
+                        );
+                    } else {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(rgba[0], rgba[1], rgba[2], 60),
+                            None,
+                            &chip,
+                        );
+                        scene.stroke(
+                            &Stroke::new(0.8),
+                            Affine::IDENTITY,
+                            Color::from_rgba8(rgba[0], rgba[1], rgba[2], 190),
+                            None,
+                            &chip,
+                        );
+                    }
+                    draw_centered_text_in_rect(
+                        context,
+                        scene,
+                        &bounds,
+                        label,
+                        chip_left,
+                        insert_top,
+                        chip_right - chip_left,
+                        14.0,
+                        5.6,
+                        if bypassed {
+                            Color::from_rgba8(rgba[0], rgba[1], rgba[2], 110)
+                        } else {
+                            Color::from_rgba8(240, 238, 250, 215)
+                        },
+                    );
+                // Empty slots stay invisible: a row of dim boxes per strip
+                // is noise; only occupied processors earn a chip.
+                }
+            }
             let badge_fit = Affine::translate((x + 4.0 * scale_x, y0 + height - 54.0))
                 * Affine::scale_non_uniform(scale_x, 1.0);
             scene.fill(
