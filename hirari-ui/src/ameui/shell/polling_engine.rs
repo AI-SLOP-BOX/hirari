@@ -90,9 +90,9 @@ impl HirariAmeApp {
         }
         // Library imports complete asynchronously; same ticket poll.
         if self.show_sends.get() {
-            if let Ok(routes) = serde_json::from_str::<serde_json::Value>(&core.audio_routes_json())
-            {
-                if let Some(routes) = routes.as_array() {
+            let routes_value =
+                serde_json::from_str::<serde_json::Value>(&core.audio_routes_json()).ok();
+            if let Some(routes) = routes_value.as_ref().and_then(|v| v.as_array()) {
                     let source_id = self
                         .tracks
                         .get()
@@ -134,7 +134,6 @@ impl HirariAmeApp {
                         self.send_enabled.set(false);
                     }
                 }
-            }
         }
         if let Some(ticket) = self
             .library_ticket

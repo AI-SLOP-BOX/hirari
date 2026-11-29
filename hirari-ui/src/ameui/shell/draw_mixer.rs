@@ -363,6 +363,10 @@ impl HirariAmeApp {
                 && track.name != "Delay 1/4"
         });
         let peaks = self.mixer_peaks.get();
+        // The strip send row reads routing directly: the poll thread does
+        // not run in headless capture, and a repaint-time JSON parse of a
+        // handful of routes is cheaper than a stale rack.
+        let strip_sends = compute_strip_sends(&self.tracks.get(), self.core.as_ref());
         let theme = context.theme();
         let panel = Color::from_rgb8(23, 22, 34);
         let border = Color::from_rgb8(47, 44, 66);
@@ -377,7 +381,9 @@ impl HirariAmeApp {
         let regular = 60.0 * scale_x;
         let stride = 63.0 * scale_x;
         let full_mixer = scale_x > 1.15;
-        let fader_top = y0 + if full_mixer { 60.0 } else { 62.0 };
+        // The send row occupies one 12px band below the pan rail; only the
+        // full Mix page is tall enough to give up that band.
+        let fader_top = y0 + if full_mixer { 74.0 } else { 62.0 };
         let fader_bottom = y0 + height - 82.0;
         let fader_height = (fader_bottom - fader_top).max(34.0);
 
@@ -388,8 +394,6 @@ impl HirariAmeApp {
                 "Guitar R" => "Gtr R",
                 other => other,
             };
-            let track_color =
-                Color::from_rgb8(track.color[0], track.color[1], track.color[2]);
             let strip_paths = channel_strip_paths();
             let strip_fit = Affine::translate((x, y0))
                 * Affine::scale_non_uniform(regular / 60.0, height / 240.0);
@@ -618,6 +622,99 @@ impl HirariAmeApp {
                 pan_y,
                 scale_x,
             );
+
+            // Send row: one mini gain slot per aux return, the way Cubase
+            // racks send level next to the fader. An idle slot shows a dim
+            // well; the filled part is the live send gain, so the row reads
+            // as an honest level display.
+            if full_mixer {
+                let summary = strip_sends
+                    .iter()
+                    .find(|summary| summary.track_id == track.id)
+                    .copied();
+                let chip_top = y0 + 62.0;
+                let chip_bottom = y0 + 71.0;
+                for (slot, (label, tint)) in [
+                    (0, ("A", Color::from_rgb8(186, 127, 237))),
+                    (1, ("B", Color::from_rgb8(69, 206, 222))),
+                ] {
+                    let (gain, _pre_fader) = summary
+                        .map(|summary| summary.gains[slot])
+                        .unwrap_or((0.0, false));
+                    let active = gain > 0.002;
+                    let chip_left = x + (4.0 + slot as f64 * 28.0) * scale_x;
+                    let chip_right = chip_left + 22.0 * scale_x;
+                    let letter_left = chip_left + 3.0 * scale_x;
+                    let well = RoundedRect::new(
+                        chip_left,
+                        chip_top,
+                        chip_right,
+                        chip_bottom,
+                        3.0,
+                    );
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(16, 15, 25, 190),
+                        None,
+                        &well,
+                    );
+                    if active {
+                        scene.stroke(
+                            &Stroke::new(0.9),
+                            Affine::IDENTITY,
+                            Color::from_rgba8(
+                                tint.to_rgba8().to_u8_array()[0],
+                                tint.to_rgba8().to_u8_array()[1],
+                                tint.to_rgba8().to_u8_array()[2],
+                                120,
+                            ),
+                            None,
+                            &well,
+                        );
+                        let fill_start = letter_left + 12.0 * scale_x;
+                        let fill_end =
+                            fill_start + (chip_right - fill_start) * f64::from(gain);
+                        if fill_end > fill_start {
+                            let fill = RoundedRect::new(
+                                fill_start,
+                                chip_top + 2.0,
+                                fill_end,
+                                chip_bottom - 2.0,
+                                1.5,
+                            );
+                            scene.fill(Fill::NonZero, Affine::IDENTITY, tint, None, &fill);
+                        }
+                    }
+                    scene.stroke(
+                        &Stroke::new(if active { 0.9 } else { 0.6 }),
+                        Affine::IDENTITY,
+                        if active {
+                            tint
+                        } else {
+                            Color::from_rgba8(96, 90, 119, 80)
+                        },
+                        None,
+                        &well,
+                    );
+                    draw_centered_text_in_rect(
+                        context,
+                        scene,
+                        &bounds,
+                        label,
+                        letter_left,
+                        chip_top,
+                        10.0 * scale_x,
+                        9.0,
+                        7.0,
+                        if active {
+                            text
+                        } else {
+                            Color::from_rgba8(103, 97, 128, 190)
+                        },
+                    );
+                }
+            }
 
             // A compact combined level column keeps the strip close to the
             // single bright LED meter shown in the reference mixer.
@@ -1269,8 +1366,7 @@ let text = theme.text;
         for (channel, (level, label)) in channels.into_iter().enumerate() {
             let lane_y = y0 + 4.0 + channel as f64 * (lane_height + 4.0);
             let bar_x = x0 + label_width + 8.0;
-            let bar_w = width - label_width - 10.0;
-            let seg_w = 8.0;
+                let seg_w = 8.0;
             let gap = 2.0;
             let level = f64::from(level.abs().clamp(0.0, 1.0));
             let lit = (level * segments as f64).ceil() as usize;
@@ -1308,4 +1404,62 @@ let text = theme.text;
             );
         }
     }
+}
+
+fn compute_strip_sends(
+    tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
+    core: Option<&std::rc::Rc<HirariCore>>,
+) -> Vec<StripSendSummary> {
+    let aux_dests = tracks
+        .iter()
+        .filter(|track| {
+            track.kind.trim() == "Aux"
+                || track.name == "Room Verb"
+                || track.name == "Delay 1/4"
+        })
+        .take(2)
+        .map(|track| track.id)
+        .collect::<Vec<u32>>();
+    if aux_dests.is_empty() {
+        return Vec::new();
+    }
+    let routes = core
+        .and_then(|core| serde_json::from_str::<serde_json::Value>(&core.audio_routes_json()).ok())
+        .and_then(|routes| routes.as_array().cloned())
+        .unwrap_or_default();
+    tracks
+        .iter()
+        .map(|track| StripSendSummary {
+            track_id: track.id,
+            gains: aux_dests
+                .iter()
+                .map(|dest_id| {
+                    routes
+                        .iter()
+                        .find(|route| {
+                            route.get("send").and_then(serde_json::Value::as_bool) == Some(true)
+                                && route.get("source_id").and_then(serde_json::Value::as_u64)
+                                    == Some(u64::from(track.id))
+                                && route.get("destination_id").and_then(serde_json::Value::as_u64)
+                                    == Some(u64::from(*dest_id))
+                        })
+                        .map_or((0.0, false), |route| {
+                            (
+                                route
+                                    .get("gain")
+                                    .and_then(serde_json::Value::as_f64)
+                                    .unwrap_or(0.0)
+                                    .clamp(0.0, 1.0) as f32,
+                                route
+                                    .get("pre_fader")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false),
+                            )
+                        })
+                })
+                .collect::<Vec<(f32, bool)>>()
+                .try_into()
+                .unwrap_or_default(),
+        })
+        .collect()
 }

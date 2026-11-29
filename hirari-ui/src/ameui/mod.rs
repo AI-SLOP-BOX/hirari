@@ -145,6 +145,14 @@ fn core_default_project_path() -> String {
 /// denominators; the step is 4 beats / division, so 1/16 snaps to 0.25).
 const SNAP_DIVISIONS: [f32; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 
+/// Sends of one channel into the two fixed aux return slots (slot order
+/// matches the mixer's A/B strips). Gain is the routing send 0..1 value.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct StripSendSummary {
+    pub(crate) track_id: u32,
+    pub(crate) gains: [(f32, bool); 2],
+}
+
 /// What a lane press turned into once it crossed the click threshold.
 #[derive(Clone, Copy, PartialEq)]
 enum LaneDrag {
