@@ -278,6 +278,13 @@ pub struct HirariAmeApp {
     device_index: State<u32>,
     master_peak: State<f32>,
     mixer_peaks: State<Vec<f32>>,
+    /// VCA groups as (id, gain, member track ids), refreshed by the poll
+    /// loop; the rack card renders these and edits gain in place.
+    vca_groups: State<Vec<(u32, f32, Vec<u32>)>>,
+    show_vca: State<bool>,
+    /// Session-only mixer snapshots: (name, serialized Snapshot JSON).
+    mixer_snapshots: State<Vec<(String, String)>>,
+    show_snapshots: State<bool>,
     master_gain: State<f32>,
     tracks: State<Vec<ArrangeTrack>>,
     markers: State<Vec<ArrangeMarker>>,
@@ -699,6 +706,10 @@ pub fn create_app(
         ),
         master_peak: context.state(0.0f32),
         mixer_peaks: context.state(Vec::new()),
+        vca_groups: context.state(Vec::<(u32, f32, Vec<u32>)>::new()),
+        show_vca: context.state(false),
+        mixer_snapshots: context.state(Vec::<(String, String)>::new()),
+        show_snapshots: context.state(false),
         master_gain: context.state(1.0f32),
         show_genesis: context.state(true),
         exit_requested: context.state(false),

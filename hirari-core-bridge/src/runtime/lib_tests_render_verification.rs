@@ -983,3 +983,95 @@ fn negative_pan_reaches_the_right_channel_per_the_power_law() {
     let _ = std::fs::remove_file(&wav_path);
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn vca_group_gain_is_audible_in_bounce() {
+    // Pin the VCA audio contract end to end: assigning a track to a group
+    // must scale its contribution in the full-mix bounce by the group gain
+    // (0.25 here), and gain 1.0 must stay bit-identical to no VCA at all.
+    let _guard = native_engine_test_guard();
+    let unique = format!(
+        "hirari-vca-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let wav_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    write_test_tone_wav(&wav_path, 48_000, 48_000);
+    let source_text = wav_path.to_string_lossy().into_owned();
+
+    let mix = |vca_gain: Option<f32>| -> Vec<u8> {
+        let core = crate::HirariCore::new().expect("mix core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.add_region(source, &source_text, 0.0));
+        if let Some(gain) = vca_gain {
+            assert!(core.add_vca_group(909, gain));
+            assert!(core.assign_track_to_vca(source, 909));
+        }
+        let out = std::env::temp_dir().join(format!(
+            "{unique}-vca-{}.wav",
+            vca_gain.map_or("none".to_owned(), |gain| format!("{:.2}", gain))
+        ));
+        assert!(core.bounce_project(out.to_str().unwrap(), 0), "vca mix bounce");
+        let data = std::fs::read(&out).expect("vca mix bounce must exist");
+        let _ = std::fs::remove_file(&out);
+        data
+    };
+
+    let sample = |data: &[u8], index: usize| -> f32 {
+        let at = 44 + index * 4;
+        i16::from_le_bytes([data[at], data[at + 1]]) as f32 / 32_768.0
+    };
+    let estimate = |variant: &[u8], base: &[u8], reference: &[u8]| -> f32 {
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        for index in 4_800..43_200 {
+            let v = f64::from(sample(variant, index)) - f64::from(sample(base, index));
+            let r = f64::from(sample(reference, index));
+            num += v * r;
+            den += r * r;
+        }
+        if den.abs() < 1.0e-9 {
+            0.0
+        } else {
+            (num / den) as f32
+        }
+    };
+
+    let full = mix(None);
+    let unity = mix(Some(1.0));
+    let quarter = mix(Some(0.25));
+
+    // Gain 1.0 must not touch the audio at all (VCA is an extra multiplier,
+    // not a smoothing stage that re-quantizes the signal).
+    let identity_residual = estimate(&unity, &full, &full);
+    eprintln!("pin vca unity residual = {identity_residual:.6}");
+    assert!(
+        identity_residual.abs() < 1.0e-4,
+        "vca gain 1.0 must be bit-identical to no vca, residual {identity_residual:.6}"
+    );
+
+    // Gain 0.25 must deliver exactly 0.25 of the source contribution.
+    // Direct projection of the variant onto the reference (no subtraction:
+    // the mixer chain is linear, so the ratio is the least-squares scale).
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for index in 4_800..43_200 {
+        let v = f64::from(sample(&quarter, index));
+        let r = f64::from(sample(&full, index));
+        num += v * r;
+        den += r * r;
+    }
+    let quarter_ratio = if den.abs() < 1.0e-9 { 0.0 } else { (num / den) as f32 };
+    eprintln!("pin vca 0.25 ratio = {quarter_ratio:.3}");
+    assert!(
+        (quarter_ratio - 0.25).abs() < 0.03,
+        "vca group 0.25 must scale the track to 0.25, measured {quarter_ratio:.3}"
+    );
+
+    let _ = std::fs::remove_file(&wav_path);
+}

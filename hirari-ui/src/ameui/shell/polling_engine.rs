@@ -87,6 +87,15 @@ impl HirariAmeApp {
             let devices = parse_audio_devices(&core.list_audio_devices_json());
             self.device_count.set(devices.len() as u32);
             self.audio_devices.set(devices);
+            self.vca_groups.set(
+                serde_json::from_str::<Vec<hirari_core_bridge::project_contracts::VcaGroupContract>>(
+                    &core.get_vca_snapshot_json(),
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .map(|group| (group.id, group.gain, group.track_ids))
+                .collect(),
+            );
         }
         // Library imports complete asynchronously; same ticket poll.
         if self.show_sends.get() {

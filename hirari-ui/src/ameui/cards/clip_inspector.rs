@@ -439,6 +439,78 @@ impl HirariAmeApp {
             }
         }
         let effects = section(fx_rows);
+        // Render in Place: bounce this track (inserts included) through the
+        // stem bounce and load the result on a new audio track, the way
+        // Cubase's Render in Place freezes edits into editable audio.
+        let render_track_id = track.id;
+        let render_source_name = track.name.clone();
+        let render_core = self.core.clone();
+        let render_tracks = self.tracks.clone();
+        let render_status = self.status.clone();
+        let render_process = std::process::id();
+        let render_button = ButtonView::new("RENDER IN PLACE")
+            .small()
+            .secondary()
+            .action_id(format!("inspector.render.{}", track.id))
+            .tooltip("Bounce this track with its effects to a new audio track")
+            .on_press(move |_| {
+                let Some(core) = &render_core else { return };
+                let dir = std::env::temp_dir().join(format!(
+                    "hirari-render-in-place-{}-{}",
+                    render_process,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                if std::fs::create_dir_all(&dir).is_err() {
+                    render_status.set("RENDER IN PLACE FAILED: COULD NOT CREATE TEMP DIR".to_owned());
+                    return;
+                }
+                let diagnostic = core.bounce_stems_diagnostic_json(
+                    dir.to_string_lossy().as_ref(),
+                    0,
+                    &[render_track_id],
+                    0.5,
+                    false,
+                    true,
+                );
+                let outputs = serde_json::from_str::<serde_json::Value>(&diagnostic)
+                    .ok()
+                    .and_then(|value| {
+                        value.get("outputs").and_then(serde_json::Value::as_array).cloned()
+                    })
+                    .unwrap_or_default();
+                let Some(rendered) = outputs.first().and_then(serde_json::Value::as_str) else {
+                    render_status.set(format!(
+                        "RENDER IN PLACE FAILED: {diagnostic}"
+                    ));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                };
+                let new_track = core.add_track(0);
+                if new_track == 0 || !core.add_region(new_track, rendered, 0.0) {
+                    render_status.set("RENDER IN PLACE FAILED: TRACK REJECTED".to_owned());
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+                let _ = core.set_track_name(
+                    new_track,
+                    &format!("{} RIP", render_source_name),
+                );
+                // Keep the rendered file: the region references the audio on
+                // disk the same way a library import does, so deleting the
+                // temp dir would orphan the new clip.
+                render_tracks.set(parse_arrange_tracks(
+                    &core.get_project_layout_json(),
+                    |samples| core.samples_to_beats(samples),
+                ));
+                render_status.set(format!(
+                    "RENDER IN PLACE: {} -> TRACK {new_track}",
+                    render_source_name
+                ));
+            });
+        let render_row = section(vec![View::from(render_button).frame(None, Some(30))]);
         let content = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 4,
@@ -459,6 +531,7 @@ impl HirariAmeApp {
                 View::Spacer.frame(Some(1), Some(17)),
                 sends,
                 View::Spacer.frame(Some(1), Some(4)),
+                render_row,
                 effects,
             ],
         };

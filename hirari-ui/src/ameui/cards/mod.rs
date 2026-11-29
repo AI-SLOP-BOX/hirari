@@ -12,6 +12,7 @@ mod markers_card;
 mod master_card;
 mod midi_learn_card;
 mod mixer_strips;
+mod mixer_snapshots;
 mod moufu_card;
 mod openutau_card;
 mod piano_selector;
@@ -26,3 +27,5 @@ mod tempo_card;
 mod timeline;
 mod transport;
 mod video_card;
+
+mod vca_card;

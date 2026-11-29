@@ -542,6 +542,20 @@ impl HirariAmeApp {
                         self.show_control_room.get(),
                         self.show_control_room.clone(),
                     ),
+                    panel_toggle(
+                        "VCA",
+                        "audio",
+                        "vca.toggle",
+                        self.show_vca.get(),
+                        self.show_vca.clone(),
+                    ),
+                    panel_toggle(
+                        "SNAPSHOTS",
+                        "save",
+                        "mixer_snapshots.toggle",
+                        self.show_snapshots.get(),
+                        self.show_snapshots.clone(),
+                    ),
                 ]));
                 // The full mixer is the same editable vector desk used by
                 // the arrange dock, expanded to use the entire page height
@@ -556,6 +570,12 @@ impl HirariAmeApp {
                 }
                 if self.show_sends.get() {
                     page_views.push(sends_card);
+                }
+                if self.show_vca.get() {
+                    page_views.push(self.vca_card_view());
+                }
+                if self.show_snapshots.get() {
+                    page_views.push(self.mixer_snapshots_card_view());
                 }
                 if self.show_control_room.get() {
                     page_views.push(control_room_card);
@@ -636,6 +656,20 @@ impl HirariAmeApp {
                         self.show_control_room.get(),
                         self.show_control_room.clone(),
                     ),
+                    panel_toggle(
+                        "VCA",
+                        "audio",
+                        "vca.toggle",
+                        self.show_vca.get(),
+                        self.show_vca.clone(),
+                    ),
+                    panel_toggle(
+                        "SNAPSHOTS",
+                        "save",
+                        "mixer_snapshots.toggle",
+                        self.show_snapshots.get(),
+                        self.show_snapshots.clone(),
+                    ),
                 ]));
                 page_views.push(master_card);
                 if self.show_spectrum.get() {
@@ -686,6 +720,12 @@ impl HirariAmeApp {
                     )
                     .frame(None, Some(panel_height));
                     page_views.push(panel);
+                }
+                if self.show_vca.get() {
+                    page_views.push(self.vca_card_view());
+                }
+                if self.show_snapshots.get() {
+                    page_views.push(self.mixer_snapshots_card_view());
                 }
                 if self.show_control_room.get() {
                     page_views.push(control_room_card);

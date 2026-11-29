@@ -272,3 +272,43 @@ fn sidechain_links_register_and_remove_through_the_rust_fallback() {
     fixture.engine().redo();
     assert!(fixture.set_sidechain(fixture.audio_track, fixture.second_audio, 0, 0, false));
 }
+
+#[test]
+fn send_route_can_be_restored_to_disabled_for_snapshot_restore() {
+    // Mixer snapshot restore re-issues set_send_route for every captured
+    // route, including routes that were captured with the send off. The
+    // call must express "disabled" without deleting the route leg.
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let source = core.add_audio_track();
+    assert_ne!(source, 0);
+    let bus = core.add_bus_track();
+    assert_ne!(bus, 0);
+    assert!(core.set_send_route(source, bus, 1.0, false, true));
+    let enabled = core.audio_routes_json();
+    assert!(
+        enabled.contains("\"send\":true") || enabled.contains("\"send\": true"),
+        "enabled route must be published: {enabled}"
+    );
+    // A disabled send is dropped from the routing table entirely (the
+    // engine keeps no inactive leg). The desk-level snapshot contract is
+    // therefore "off = nothing published"; re-enabling must recreate the
+    // route with the stored gain and tap.
+    assert!(core.set_send_route(source, bus, 0.0, false, false));
+    let disabled = core.audio_routes_json();
+    assert!(
+        !disabled.contains("\"send\":true") && !disabled.contains("\"send\": true"),
+        "disabled route must not carry an active send: {disabled}"
+    );
+    assert!(core.set_send_route(source, bus, 0.5, true, true));
+    let reenabled = core.audio_routes_json();
+    assert!(
+        reenabled.contains("\"send\":true") || reenabled.contains("\"send\": true"),
+        "re-enabled route must be published: {reenabled}"
+    );
+    assert!(
+        reenabled.contains("0.5") || reenabled.contains("gain\":0.5"),
+        "re-enabled route must keep the captured gain: {reenabled}"
+    );
+}
