@@ -57,29 +57,50 @@ impl HirariAmeApp {
         // the engine's native MIDI undo history (authoring metadata such as
         // lyrics and vibrato rates is preserved), scoped to the selected
         // piano-roll track. The UI then republishes the canonical notes.
+        // Iterative quantize: the strength cycler rounds toward the grid by
+        // 25% steps, so repeated presses walk the notes in (Cubase's
+        // iterative quantize), driven by the engine's own strength param.
+        const QUANTIZE_STRENGTHS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
         let quantize_core = self.core.clone();
         let quantize_notes = self.piano_notes.clone();
         let quantize_track = self.piano_track.clone();
         let quantize_snap = self.arrange_snap_division.clone();
         let quantize_locked = self.arrange_locked.clone();
-        let quantize_button = ButtonView::new("QUANTIZE")
-            .action_id("piano.quantize")
-            .secondary()
-            .tooltip("Snap this track's notes to the grid (full strength, engine undo)")
-            .on_press(move |_| {
-                if quantize_locked.get() {
-                    return;
-                }
-                let Some(core) = &quantize_core else { return };
-                let step = 4.0 / quantize_snap.get().max(1.0);
-                let track_id = quantize_track.get();
-                if track_id == 0 {
-                    return;
-                }
-                if core.quantize_track_midi(track_id, step, 1.0) {
-                    republish_notes_from_engine(core, &quantize_notes);
-                }
-            });
+        let quantize_strength = self.quantize_strength.clone();
+        let quantize_button = ButtonView::new(format!(
+            "Q {}%",
+            (QUANTIZE_STRENGTHS[quantize_strength.get() as usize] * 100.0) as u32
+        ))
+        .action_id("piano.quantize")
+        .secondary()
+        .tooltip("Snap this track's notes to the grid at the cycled strength (engine undo)")
+        .on_press(move |_| {
+            if quantize_locked.get() {
+                return;
+            }
+            let Some(core) = &quantize_core else { return };
+            let step = 4.0 / quantize_snap.get().max(1.0);
+            let track_id = quantize_track.get();
+            if track_id == 0 {
+                return;
+            }
+            let strength = QUANTIZE_STRENGTHS[quantize_strength.get() as usize];
+            if core.quantize_track_midi(track_id, step, strength) {
+                republish_notes_from_engine(core, &quantize_notes);
+            }
+        });
+        let strength_state = self.quantize_strength.clone();
+        let strength_button = ButtonView::new(format!(
+            "Q{}",
+            (QUANTIZE_STRENGTHS[strength_state.get() as usize] * 100.0) as u32
+        ))
+        .action_id("piano.quantize_strength")
+        .secondary()
+        .tooltip("Cycle the quantize strength (100 / 75 / 50 / 25%)")
+        .on_press(move |_| {
+            strength_state.set((strength_state.get() + 1) % 4);
+        });
+        piano_tool_buttons.push(strength_button.into());
         piano_tool_buttons.push(quantize_button.into());
         let humanize_core = self.core.clone();
         let humanize_notes = self.piano_notes.clone();

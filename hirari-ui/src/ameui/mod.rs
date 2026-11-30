@@ -513,6 +513,9 @@ pub struct HirariAmeApp {
     tempo_event_selected: State<u32>,
     /// Ramp mode for the next ADD EVT: true = linear ramp, false = step.
     tempo_event_ramp: State<bool>,
+    /// Quantize strength cycler: 100/75/50/25% toward the grid; the engine
+    /// applies the fraction so repeated presses walk notes in iteratively.
+    quantize_strength: State<u32>,
     /// Tempo-graph drag: the original event beat plus its bpm; the drag
     /// edits through the engine (upsert/remove), the paint mirrors the
     /// engine's own tempo list.
@@ -925,6 +928,7 @@ pub fn create_app(
         show_moufu: context.state(false),
         tempo_event_selected: context.state(0u32),
         tempo_event_ramp: context.state(true),
+        quantize_strength: context.state(0u32),
         tempo_drag: None,
         tempo_graph_click: None,
         tempo_graph_bounds: None,
