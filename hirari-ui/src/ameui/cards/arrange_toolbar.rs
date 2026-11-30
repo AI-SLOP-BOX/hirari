@@ -217,6 +217,88 @@ impl HirariAmeApp {
         toolbar_items.push(View::from(auto_button).frame(Some(34), Some(38)));
         toolbar_items.push(View::from(auto_lane_button).frame(Some(52), Some(38)));
         toolbar_items.push(View::from(auto_del_button).frame(Some(34), Some(38)));
+        // Arranger section edits run on the engine's real cycle range: the
+        // brace IS the section definition, so the toolbar is three one-shot
+        // edits over the atomic engine primitives. Each button owns clones
+        // of the shared states.
+        macro_rules! section_button {
+            ($label:expr, $tooltip:expr, $action:expr, $body:expr) => {{
+                let core = self.core.clone();
+                let locked = self.arrange_locked.clone();
+                let start_state = self.cycle_start_beats.clone();
+                let end_state = self.cycle_end_beats.clone();
+                let status = self.status.clone();
+                ButtonView::new($label)
+                    .small()
+                    .tooltip($tooltip)
+                    .action_id($action)
+                    .secondary()
+                    .on_press(move |_| {
+                        if locked.get() {
+                            return;
+                        }
+                        let Some(core) = &core else { return };
+                        let start = f64::from(start_state.get());
+                        let end = f64::from(end_state.get());
+                        if end <= start {
+                            return;
+                        }
+                        #[allow(clippy::redundant_closure_call)]
+                        ($body)(core, start, end, &status, &start_state, &end_state);
+                    })
+            }};
+        }
+        let section_shift = section_button!(
+            "SEC →",
+            "Move the section at the cycle brace right by its own length",
+            "arrange.section_shift",
+            |core: &hirari_core_bridge::HirariCore,
+             start: f64,
+             end: f64,
+             status: &State<String>,
+             start_state: &State<f32>,
+             end_state: &State<f32>| {
+                if core.arranger_section_move(start, end, end - start) {
+                    // The section identity follows the move, so the next
+                    // press chains the reorder (A B C → B C A).
+                    status.set(format!(
+                        "SECTION MOVED {start:.1}..{end:.1} → {end:.1}..{}",
+                        end + (end - start)
+                    ));
+                    start_state.set(end as f32);
+                    end_state.set((end + (end - start)) as f32);
+                } else {
+                    status.set("SECTION REFUSED (crossing region / lock)".to_owned());
+                }
+            }
+        );
+        let section_repeat = section_button!(
+            "SEC ×2",
+            "Repeat the section at the cycle brace once after itself",
+            "arrange.section_repeat",
+            |core: &hirari_core_bridge::HirariCore, start: f64, end: f64, status: &State<String>, _: &State<f32>, _: &State<f32>| {
+                if core.arranger_section_repeat(start, end, 2) > 0 {
+                    status.set(format!("SECTION REPEATED {start:.1}..{end:.1}"));
+                } else {
+                    status.set("SECTION REFUSED (crossing region / lock)".to_owned());
+                }
+            }
+        );
+        let section_delete = section_button!(
+            "SEC ✕",
+            "Delete the section at the cycle brace",
+            "arrange.section_delete",
+            |core: &hirari_core_bridge::HirariCore, start: f64, end: f64, status: &State<String>, _: &State<f32>, _: &State<f32>| {
+                if core.arranger_section_delete(start, end) {
+                    status.set(format!("SECTION DELETED {start:.1}..{end:.1}"));
+                } else {
+                    status.set("SECTION REFUSED (crossing region / lock)".to_owned());
+                }
+            }
+        );
+        toolbar_items.push(View::from(section_shift).frame(Some(64), Some(38)));
+        toolbar_items.push(View::from(section_repeat).frame(Some(64), Some(38)));
+        toolbar_items.push(View::from(section_delete).frame(Some(56), Some(38)));
         if !narrow {
             let tracks = self.tracks.get();
             let timeline_beats = tracks
