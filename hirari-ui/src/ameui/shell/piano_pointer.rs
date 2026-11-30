@@ -1,4 +1,7 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
+use super::draw_piano::{
+    PIANO_VELOCITY_LANE, velocity_at_lane_y, velocity_bar_x, velocity_note_at,
+};
 use crate::ameui::*;
 
 impl HirariAmeApp {
@@ -8,11 +11,59 @@ impl HirariAmeApp {
     pub(in crate::ameui) fn on_piano_pointer(&mut self, event: CanvasPointerEvent) -> bool {
         let track_id = self.piano_track.get();
         let geometry = self.piano_geometry;
+        let drum = self.drum_mode.get();
         // Edits and previews must redraw: bump the dirty generation.
         self.dirty_piano
             .set((track_id, self.dirty_piano.get().1.wrapping_add(1)));
+        // The velocity controller lane owns the bottom strip of the roll:
+        // pressing there rides the velocity of the bar under the pointer,
+        // dragging paints that value across the notes it passes (the
+        // classic key-editor controller lane). Values land in the mirrored
+        // list live and commit as one replace on release.
+        let lane_top = f64::from(self.piano_canvas_height)
+            - f64::from(PIANO_VELOCITY_LANE).min(f64::from(self.piano_canvas_height) * 0.4);
+        let in_lane = event.y > lane_top
+            && self.piano_canvas_height > 0.0
+            && event.y <= f64::from(self.piano_canvas_height);
         match event.phase {
             CanvasPointerPhase::Down => {
+                if in_lane {
+                    let canvas_height = self.piano_canvas_height;
+                    if self.arrange_locked.get() {
+                        return true;
+                    }
+                    let notes = self.piano_notes.get();
+                    let visible: Vec<PianoNote> = notes
+                        .iter()
+                        .filter(|note| {
+                            note.track_id == track_id
+                                && !(drum && !(35..=81).contains(&note.pitch))
+                        })
+                        .cloned()
+                        .collect();
+                    let Some(index) = velocity_note_at(
+                        &geometry,
+                        &visible,
+                        event.x as f32,
+                    ) else {
+                        return false;
+                    };
+                    let Some(global_index) = notes
+                        .iter()
+                        .position(|note| {
+                            note.track_id == track_id && note.start_beat == visible[index].start_beat && note.pitch == visible[index].pitch
+                        })
+                    else {
+                        return false;
+                    };
+                    let velocity = velocity_at_lane_y(canvas_height, event.y as f32);
+                    let mut notes = notes.clone();
+                    notes[global_index].velocity = velocity;
+                    self.piano_notes.set(notes);
+                    self.selected_note.set(Some(global_index));
+                    self.piano_velocity_drag = Some((event.y, event.x));
+                    return true;
+                }
                 let notes = self.piano_notes.get();
                 let drum = self.drum_mode.get();
                 let visible: Vec<(usize, PianoNote)> = notes
@@ -72,6 +123,25 @@ impl HirariAmeApp {
                 }
             }
             CanvasPointerPhase::Moved => {
+                if let Some((_, last_x)) = &mut self.piano_velocity_drag {
+                    let canvas_height = self.piano_canvas_height;
+                    let velocity = velocity_at_lane_y(canvas_height, event.y as f32);
+                    let mut notes = self.piano_notes.get();
+                    let (start_x, end_x) = (event.x.min(*last_x), event.x.max(*last_x));
+                    for note in notes.iter_mut().filter(|note| {
+                        note.track_id == track_id
+                            && !(drum && !(35..=81).contains(&note.pitch))
+                            && {
+                                let bar_x = f64::from(velocity_bar_x(&geometry, note));
+                                (start_x - 1.0..=end_x + 1.0).contains(&bar_x)
+                            }
+                    }) {
+                        note.velocity = velocity;
+                    }
+                    self.piano_notes.set(notes);
+                    *last_x = event.x;
+                    return true;
+                }
                 let Some(edit) = self.piano_edit.as_mut() else {
                     return false;
                 };
@@ -89,12 +159,25 @@ impl HirariAmeApp {
                 true
             }
             CanvasPointerPhase::Up => {
+                if let Some((_, _)) = self.piano_velocity_drag.take() {
+                    let notes = self.piano_notes.get();
+                    self.replace_notes(notes);
+                    return true;
+                }
                 if self.piano_edit.is_some() {
                     self.commit_piano_edit();
                 }
                 true
             }
             CanvasPointerPhase::Cancelled => {
+                if self.piano_velocity_drag.take().is_some() {
+                    if let Some(core) = self.core.clone() {
+                        republish_notes_from_engine(
+                            &core,
+                            &self.piano_notes,
+                        );
+                    }
+                }
                 self.piano_edit = None;
                 true
             }

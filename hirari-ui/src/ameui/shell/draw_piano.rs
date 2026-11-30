@@ -1,6 +1,58 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 
+
+/// Velocity controller lane height, reserved at the bottom of the roll
+/// so note rows never extend into it. Piano-editor-local geometry: the
+/// engine-facing shared modules stay free of editor-specific layout.
+pub(in crate::ameui) const PIANO_VELOCITY_LANE: f32 = 40.0;
+
+pub(in crate::ameui) fn velocity_bar_x(geometry: &PianoRollGeometry, note: &PianoNote) -> f32 {
+    geometry.x_for_beat(note.start_beat)
+}
+
+/// Velocity a lane y maps to (0 at the lane bottom, 127 at the top).
+pub(in crate::ameui) fn velocity_at_lane_y(canvas_height: f32, y: f32) -> u8 {
+    const PAD: f32 = 4.0;
+    let top = canvas_height - PIANO_VELOCITY_LANE + PAD;
+    let travel = (PIANO_VELOCITY_LANE - 2.0 * PAD).max(1.0);
+    let value = ((top - y) / travel * 127.0).round();
+    value.clamp(0.0, 127.0) as u8
+}
+
+/// Lane y for a velocity value (the bar top the paint draws).
+pub(in crate::ameui) fn lane_y_for_velocity(canvas_height: f32, velocity: u8) -> f32 {
+    const PAD: f32 = 4.0;
+    let top = canvas_height - PIANO_VELOCITY_LANE + PAD;
+    let travel = (PIANO_VELOCITY_LANE - 2.0 * PAD).max(1.0);
+    top + (1.0 - f32::from(velocity) / 127.0) * travel
+}
+
+/// The note whose velocity bar a point lands on (nearest start within the
+/// grab radius, like a narrow controller lane column).
+pub(in crate::ameui) fn velocity_note_at(
+    geometry: &PianoRollGeometry,
+    notes: &[PianoNote],
+    x: f32,
+) -> Option<usize> {
+    const GRAB: f32 = 5.0;
+    let mut best: Option<(usize, f32)> = None;
+    for (index, note) in notes.iter().enumerate() {
+        let distance = (velocity_bar_x(geometry, note) - x).abs();
+        if distance > GRAB {
+            continue;
+        }
+        let better = match best {
+            Some((_, best_distance)) => distance < best_distance,
+            None => true,
+        };
+        if better {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn draw_piano(
         &mut self,
@@ -25,7 +77,17 @@ impl HirariAmeApp {
             .cloned()
             .collect();
         let timeline_end = self.timeline_end_beats.get();
-        let geometry = piano_roll_geometry(bounds.width, bounds.height, timeline_end, &visible);
+        let lane = PIANO_VELOCITY_LANE;
+        self.piano_canvas_height = bounds.height;
+        // The velocity lane owns the bottom strip; note rows fit above it so
+        // the grid and the hit test share one geometry.
+        let lane_height = (lane as f64).min(f64::from(bounds.height) * 0.4);
+        let geometry = piano_roll_geometry(
+            bounds.width,
+            bounds.height - lane_height as f32,
+            timeline_end,
+            &visible,
+        );
         self.piano_geometry = geometry;
         let grid = Stroke::new(1.0);
         let x_for_beat = |beat: f32| x0 + f64::from(geometry.x_for_beat(beat));
@@ -141,6 +203,67 @@ impl HirariAmeApp {
                 );
             }
         }
+        // Velocity controller lane: one bar per note start, height maps
+        // velocity. Dragging in the lane writes the notes live (the classic
+        // key-editor controller lane) and one replace-commits on release.
+        let lane_top = y0 + f64::from(bounds.height) - lane_height;
+        // Lane surface + divider.
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            themed(context.theme().surface, 190),
+            None,
+            &Rect::new(x0, lane_top, x0 + width, y0 + height),
+        );
+        scene.stroke(
+            &Stroke::new(1.0),
+            Affine::IDENTITY,
+            themed(context.theme().surface_border, 90),
+            None,
+            &Line::new((x0, lane_top), (x0 + width, lane_top)),
+        );
+        let selected = self.selected_note.get();
+        for (global_index, note) in visible.iter().enumerate() {
+            if note.velocity == 0 {
+                continue;
+            }
+            let x = x_for_beat(note.start_beat);
+            if x < x0 - 6.0 || x > x0 + width + 6.0 {
+                continue;
+            }
+            let top_y =
+                f64::from(lane_y_for_velocity(f64::from(bounds.height) as f32, note.velocity)) + y0;
+            let is_selected = selected == Some(global_index);
+            let bar_alpha = if is_selected { 235_u8 } else { 150_u8 };
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().accent, bar_alpha),
+                None,
+                &RoundedRect::new(x - 1.5, top_y, x + 1.5, y0 + height - 2.0, 1.0),
+            );
+            // A cap dot marks the exact velocity value like a fader tip.
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().accent, 255),
+                None,
+                &Circle::new((x, top_y), if is_selected { 2.4 } else { 1.8 }),
+            );
+        }
+        context.draw_text_in_rect(
+            scene,
+            &bounds,
+            if self.piano_velocity_drag.is_some() { "VEL · DRAG" } else { "VELOCITY" },
+            x0 + 4.0,
+            y0 + height - 12.0,
+            64.0,
+            11.0,
+            8.5,
+            context.theme().secondary_text,
+            None,
+            CanvasTextVAlign::Top,
+        );
         if visible.is_empty() {
             let center_x = x0 + width * 0.56;
             let center_y = y0 + height * 0.54;

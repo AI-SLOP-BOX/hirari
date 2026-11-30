@@ -590,6 +590,13 @@ pub struct HirariAmeApp {
     mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
     piano_edit: Option<PianoEdit>,
+    /// Velocity lane drag: (last pointer y, last lane x). Values get
+    /// written to the mirrored note list live; one `replace_notes` commit
+    /// on release.
+    piano_velocity_drag: Option<(f64, f64)>,
+    /// The roll canvas height the last paint used (pointer events are
+    /// canvas-local; the lane membership test needs the painted height).
+    piano_canvas_height: f32,
     auto_edit: Option<AutoEdit>,
     seeking: bool,
     panning: bool,
@@ -944,6 +951,8 @@ pub fn create_app(
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),
         piano_edit: None,
+        piano_velocity_drag: None,
+        piano_canvas_height: 0.0,
         auto_edit: None,
         seeking: false,
         panning: false,
