@@ -967,6 +967,68 @@ impl HirariAmeApp {
                     }
                 }
             }
+            // Overlap crossfade zones mirror the engine's auto-derive
+            // contract: two unmuted clips that share timeline time are
+            // crossfaded (capped at 8192 samples, larger existing fades
+            // preserved), and the lane must show exactly that. Muted clips
+            // get no crossfade and paint none.
+            let mut sorted: Vec<&crate::ui_shared::arrange_model::ArrangeClip> =
+                track.clips.iter().filter(|clip| !clip.muted).collect();
+            sorted.sort_by_key(|clip| (clip.start_beat, clip.length_beats));
+            for pair in sorted.windows(2) {
+                let (prev, next) = (pair[0], pair[1]);
+                let prev_end = prev.start_beat + prev.length_beats;
+                if next.start_beat >= prev_end {
+                    continue;
+                }
+                let zone_start_beat = next.start_beat.max(prev.start_beat);
+                let cap_beats = self
+                    .core
+                    .as_ref()
+                    .map(|core| core.samples_to_beats(8192.0))
+                    .unwrap_or(8192.0 / 48000.0 * 120.0 / 60.0);
+                let zone_beats = (prev_end - next.start_beat).min(cap_beats);
+                if zone_beats <= 0.0 {
+                    continue;
+                }
+                let zone_x0 = x_for_beat(zone_start_beat);
+                let zone_x1 = x_for_beat(zone_start_beat + zone_beats);
+                if zone_x1 - zone_x0 < 2.0 {
+                    continue;
+                }
+                let zone_clip_height = (lane_height - 4.0).clamp(2.0, 42.0);
+                let zone_y0 = top + (lane_height - zone_clip_height) / 2.0;
+                let zone_y1 = zone_y0 + zone_clip_height;
+                let zone_fill = Rect::new(zone_x0, zone_y0, zone_x1, zone_y1);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(255, 255, 255, 26),
+                    None,
+                    &zone_fill,
+                );
+                let x_curve = Stroke::new(1.0);
+                let mut left_to_right = vello::kurbo::BezPath::new();
+                left_to_right.move_to((zone_x0, zone_y0));
+                left_to_right.line_to((zone_x1, zone_y1));
+                let mut right_to_left = vello::kurbo::BezPath::new();
+                right_to_left.move_to((zone_x1, zone_y0));
+                right_to_left.line_to((zone_x0, zone_y1));
+                scene.stroke(
+                    &x_curve,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(255, 255, 255, 120),
+                    None,
+                    &left_to_right,
+                );
+                scene.stroke(
+                    &x_curve,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(255, 255, 255, 120),
+                    None,
+                    &right_to_left,
+                );
+            }
         }
 
         if tracks.iter().all(|track| track.clips.is_empty()) {
