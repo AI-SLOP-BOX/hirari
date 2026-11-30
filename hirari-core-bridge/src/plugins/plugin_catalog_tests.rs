@@ -175,8 +175,12 @@ mod parameter_probe_process_tests {
             "hirari-parameter-probe-success-descendant-{}-{nonce}",
             std::process::id()
         ));
+        // The write sits 5s out: the kill follows the probe's stdout by
+        // milliseconds, so even a heavily loaded box must reap the group
+        // long before the write. A 0.3s window made this race against
+        // scheduler delay and failed under parallel test load.
         let body = format!(
-            "(sleep 0.3; printf survived > '{}') >/dev/null 2>&1 & printf '{{\"parameters\":[]}}'",
+            "(sleep 5; printf survived > '{}') >/dev/null 2>&1 & printf '{{\"parameters\":[]}}'",
             marker.display()
         );
         assert_eq!(
