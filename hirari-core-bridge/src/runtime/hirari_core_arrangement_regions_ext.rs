@@ -401,3 +401,309 @@ impl HirariCore {
             .is_some_and(|e| e.set_region_loop_count(tid, rid, count))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Arranger sections (engine-level time-range operations)
+//
+// An arranger section is a time range applied to every track at once. The
+// contract is the commercial one: only regions FULLY inside the range may
+// participate, sync groups move as one unit (any member inside the range
+// requires every member fully inside), and locked regions refuse the whole
+// operation atomically - a section edit either lands whole or changes
+// nothing. MIDI note contracts are re-parented alongside their regions.
+// ---------------------------------------------------------------------------
+
+/// One region's section-relevant geometry, parsed from the live layout.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SectionRegion {
+    track_id: u32,
+    region_id: u32,
+    start_sample: u64,
+    len: u64,
+    sync_group: u32,
+    locked: bool,
+}
+
+pub(super) fn section_regions(core: &HirariCore) -> Option<Vec<SectionRegion>> {
+    let layout: serde_json::Value = serde_json::from_str(&core.get_project_layout_json()).ok()?;
+    let tracks = layout.as_array()?;
+    let mut regions = Vec::new();
+    for track in tracks {
+        let Some(track_id) = track
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            continue;
+        };
+        let Some(list) = track.get("regions").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for region in list {
+            let Some(region_id) = region
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+            else {
+                continue;
+            };
+            let Some(start_sample) = region.get("start").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let Some(len) = region.get("len").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            regions.push(SectionRegion {
+                track_id,
+                region_id,
+                start_sample,
+                len,
+                sync_group: region
+                    .get("sync_group")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(0),
+                locked: region
+                    .get("locked")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+    Some(regions)
+}
+
+/// Regions that the section edit would touch: every region fully inside the
+/// range, plus - for any sync-grouped participant - the whole group, which
+/// must also sit fully inside. A crossing region or a locked participant
+/// refuses the whole section (None).
+pub(super) fn section_participants(
+    regions: &[SectionRegion],
+    start_sample: u64,
+    end_sample: u64,
+) -> Option<Vec<SectionRegion>> {
+    if end_sample <= start_sample {
+        return None;
+    }
+    let inside = |region: &SectionRegion| {
+        region.start_sample >= start_sample
+            && region.start_sample.saturating_add(region.len) <= end_sample
+    };
+    let mut picked: Vec<SectionRegion> = regions.iter().filter(|r| inside(r)).copied().collect();
+    // Sync groups participate as one unit.
+    let mut expand = true;
+    while expand {
+        expand = false;
+        let groups: Vec<u32> = picked
+            .iter()
+            .map(|r| r.sync_group)
+            .filter(|g| *g != 0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for group in groups {
+            let missing: Vec<SectionRegion> = regions
+                .iter()
+                .filter(|r| r.sync_group == group)
+                .filter(|r| !picked.iter().any(|p| p.region_id == r.region_id && p.track_id == r.track_id))
+                .copied()
+                .collect();
+            for region in missing {
+                if !inside(&region) {
+                    return None;
+                }
+                picked.push(region);
+                expand = true;
+            }
+        }
+    }
+    if picked.is_empty() || picked.iter().any(|r| r.locked) {
+        return None;
+    }
+    picked.sort_by_key(|r| (r.track_id, r.start_sample, r.region_id));
+    picked.dedup_by(|a, b| a.track_id == b.track_id && a.region_id == b.region_id);
+    Some(picked)
+}
+
+impl HirariCore {
+    /// Moves a whole arrangement section by `delta_beats`. Atomic: any region
+    /// crossing the section edge, any locked region, or a sync group split by
+    /// the range refuses the edit without touching anything.
+    pub fn arranger_section_move(&self, start_beat: f64, end_beat: f64, delta_beats: f64) -> bool {
+        if !start_beat.is_finite()
+            || !end_beat.is_finite()
+            || !delta_beats.is_finite()
+            || delta_beats == 0.0
+            || end_beat <= start_beat
+        {
+            return false;
+        }
+        let start_sample = self.beats_to_samples(start_beat.max(0.0));
+        let end_sample = self.beats_to_samples(end_beat.max(0.0));
+        let delta = self.beats_to_samples(delta_beats.max(0.0));
+        let Some(regions) = section_regions(self) else {
+            return false;
+        };
+        let Some(participants) = section_participants(&regions, start_sample, end_sample) else {
+            return false;
+        };
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        // Pre-check every destination for overflow before any write.
+        let mut moves = Vec::with_capacity(participants.len());
+        for region in &participants {
+            let Some(target) = shifted_sample(region.start_sample, i128::from(delta)) else {
+                return false;
+            };
+            moves.push((region.track_id, region.region_id, target));
+        }
+        let owns_transaction = !engine.is_undo_transaction_active();
+        if owns_transaction {
+            self.begin_undo_transaction("Arrange Section Move");
+        }
+        for (tid, rid, target) in moves {
+            if !self.move_region_to_sample(tid, rid, target) {
+                if owns_transaction {
+                    let _ = self.abort_undo_transaction();
+                }
+                return false;
+            }
+        }
+        // Sync-grouped participants: keep note contracts with their regions.
+        if !self.reparent_notes_after_section_move(&participants, i128::from(delta)) {
+            if owns_transaction {
+                let _ = self.abort_undo_transaction();
+            }
+            return false;
+        }
+        !owns_transaction || self.end_undo_transaction()
+    }
+
+    /// Re-parents MIDI notes of section-moved regions by the same delta.
+    fn reparent_notes_after_section_move(
+        &self,
+        participants: &[SectionRegion],
+        delta: i128,
+    ) -> bool {
+        let touched: std::collections::HashSet<(u32, u32)> = participants
+            .iter()
+            .map(|r| (r.track_id, r.region_id))
+            .collect();
+        let mut notes = match self.scheduled_midi_notes.lock() {
+            Ok(notes) => notes.clone(),
+            Err(_) => return false,
+        };
+        let mut changed = false;
+        for note in &mut notes {
+            if touched.contains(&(note.track_id, note.region_id)) {
+                let Some(next) = shifted_sample(note.start_sample, delta) else {
+                    return false;
+                };
+                note.start_sample = next;
+                if note.validate().is_err() {
+                    return false;
+                }
+                changed = true;
+            }
+        }
+        !changed || self.replace_midi_note_contracts(notes, true)
+    }
+
+    /// Deletes a whole arrangement section. Same atomicity contract as the
+    /// section move.
+    pub fn arranger_section_delete(&self, start_beat: f64, end_beat: f64) -> bool {
+        if !start_beat.is_finite() || !end_beat.is_finite() || end_beat <= start_beat {
+            return false;
+        }
+        let start_sample = self.beats_to_samples(start_beat.max(0.0));
+        let end_sample = self.beats_to_samples(end_beat.max(0.0));
+        let Some(regions) = section_regions(self) else {
+            return false;
+        };
+        let Some(participants) = section_participants(&regions, start_sample, end_sample) else {
+            return false;
+        };
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let owns_transaction = !engine.is_undo_transaction_active();
+        if owns_transaction {
+            self.begin_undo_transaction("Arrange Section Delete");
+        }
+        for region in &participants {
+            if !self.remove_region(region.track_id, region.region_id) {
+                if owns_transaction {
+                    let _ = self.abort_undo_transaction();
+                }
+                return false;
+            }
+        }
+        !owns_transaction || self.end_undo_transaction()
+    }
+
+    /// Repeats a whole arrangement section: `copies - 1` copies are placed
+    /// immediately after the source range, each shifted by the range length.
+    /// Returns the number of copies written (0 = refused).
+    pub fn arranger_section_repeat(&self, start_beat: f64, end_beat: f64, copies: u32) -> usize {
+        if !start_beat.is_finite()
+            || !end_beat.is_finite()
+            || end_beat <= start_beat
+            || copies < 2
+            || copies > 64
+        {
+            return 0;
+        }
+        let start_sample = self.beats_to_samples(start_beat.max(0.0));
+        let end_sample = self.beats_to_samples(end_beat.max(0.0));
+        let Some(regions) = section_regions(self) else {
+            return 0;
+        };
+        let Some(participants) = section_participants(&regions, start_sample, end_sample) else {
+            return 0;
+        };
+        let Some(engine) = self.engine_opt() else {
+            return 0;
+        };
+        let range = end_sample - start_sample;
+        let owns_transaction = !engine.is_undo_transaction_active();
+        if owns_transaction {
+            self.begin_undo_transaction("Arrange Section Repeat");
+        }
+        let mut written = 0usize;
+        for copy in 1..copies {
+            let offset = match shifted_sample(0, i128::from(range) * i128::from(copy)) {
+                Some(offset) if offset > 0 => offset,
+                _ => {
+                    if owns_transaction {
+                        let _ = self.abort_undo_transaction();
+                    }
+                    return written;
+                }
+            };
+            for region in &participants {
+                let Some(target) = shifted_sample(region.start_sample, i128::from(offset)) else {
+                    if owns_transaction {
+                        let _ = self.abort_undo_transaction();
+                    }
+                    return written;
+                };
+                // duplicate_region has its own transaction guard; nesting
+                // keeps everything in one undo entry.
+                let target_beat = self.samples_to_beats(target);
+                if self.duplicate_region(region.track_id, region.region_id, target_beat) == 0
+                {
+                    if owns_transaction {
+                        let _ = self.abort_undo_transaction();
+                    }
+                    return written;
+                }
+                written += 1;
+            }
+        }
+        if owns_transaction && !self.end_undo_transaction() {
+            return written;
+        }
+        written
+    }
+}

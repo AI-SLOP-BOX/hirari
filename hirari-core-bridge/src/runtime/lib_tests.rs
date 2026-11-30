@@ -27,6 +27,7 @@ include!("lib_tests_offline_bounce.rs");
 include!("lib_tests_project_load.rs");
 include!("lib_tests_project_roundtrip.rs");
 include!("lib_tests_project_rollback.rs");
+include!("lib_tests_arranger_sections.rs");
 
 #[test]
 fn engine_event_ops_contract() {
