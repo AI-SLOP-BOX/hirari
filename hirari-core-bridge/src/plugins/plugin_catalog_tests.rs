@@ -110,9 +110,11 @@ mod parameter_probe_process_tests {
         const SENTINEL: &str = "HIRARI_PARAMETER_PROBE_PRIVATE_SENTINEL";
         let previous = std::env::var_os(SENTINEL);
         std::env::set_var(SENTINEL, "must-not-reach-plugin");
+        // Same reasoning as the successful-probe test: the budget bounds
+        // process spawn under parallel test load, not the probe logic.
         let output = run_script(
             "test -z \"${HIRARI_PARAMETER_PROBE_PRIVATE_SENTINEL+x}\" || exit 9\nprintf '{\"parameters\":[]}\\n'",
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             1024,
         );
         match previous {
