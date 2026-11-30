@@ -1769,6 +1769,9 @@ impl App for HirariAmeApp {
                 for (index, track) in tracks.iter().enumerate() {
                     let top = geometry.y_for_lane(index);
                     items.push(CanvasAccessibilityItem {
+                        tooltip: None,
+                        action: None,
+                        hovered: false,
                         label: track.name.clone(),
                         role: CanvasItemRole::Label,
                         x: 0.0,
@@ -1787,6 +1790,9 @@ impl App for HirariAmeApp {
                         let height = (geometry.lane_height - 4.0).clamp(2.0, 42.0);
                         let y = top + (geometry.lane_height - height) / 2.0;
                         items.push(CanvasAccessibilityItem {
+                            tooltip: None,
+                            action: None,
+                            hovered: false,
                             label: clip.name.clone(),
                             role: CanvasItemRole::Button,
                             x: start,
@@ -1839,6 +1845,9 @@ impl App for HirariAmeApp {
                     let gain = eq_params::from_normalized_parameter(base + 2, parameters[base + 2])
                         .unwrap_or(0.0);
                     items.push(CanvasAccessibilityItem {
+                        tooltip: None,
+                        action: None,
+                        hovered: false,
                         label: format!("EQ band {} {}", band + 1, describe(frequency, gain)),
                         role: CanvasItemRole::Button,
                         x: *x as f32,
@@ -1872,6 +1881,9 @@ impl App for HirariAmeApp {
                     let x = geometry.x_at_freq(frequency);
                     let y = geometry.y_at_gain(if enabled { -3.0 } else { 0.0 });
                     items.push(CanvasAccessibilityItem {
+                        tooltip: None,
+                        action: None,
+                        hovered: false,
                         label: format!(
                             "{label} {}{}",
                             describe(frequency, 0.0),
@@ -1903,6 +1915,9 @@ impl App for HirariAmeApp {
                     .iter()
                     .take(MAX_ITEMS)
                     .map(|note| CanvasAccessibilityItem {
+                        tooltip: None,
+                        action: None,
+                        hovered: false,
                         label: format!(
                             "Note {} velocity {}",
                             midi_pitch_label(note.pitch),
@@ -1938,6 +1953,9 @@ impl App for HirariAmeApp {
                         let bar_top = lane_y_for_velocity(self.piano_canvas_height, note.velocity);
                         let bar_height = self.piano_canvas_height - bar_top;
                         items.push(CanvasAccessibilityItem {
+                            tooltip: None,
+                            action: None,
+                            hovered: false,
                             label: format!("Velocity bar {}", note.velocity),
                             role: CanvasItemRole::Button,
                             x: x as f32,
