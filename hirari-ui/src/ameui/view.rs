@@ -1793,6 +1793,95 @@ impl App for HirariAmeApp {
                 }
                 items
             }
+            "eq_dock" => {
+                use hirari_core_bridge::parametric_eq as eq_params;
+                use crate::ameui::shell::draw_eq::{eq_dock_parameters, EqDockGeometry, EqDockTarget};
+                let track_id = self
+                    .selected_clip
+                    .get()
+                    .map(|(track_id, _)| track_id)
+                    .unwrap_or_else(|| self.piano_track.get());
+                let tracks = self.tracks.get();
+                let Some((_, parameters)) =
+                    eq_dock_parameters(self.core.as_ref(), &tracks, track_id)
+                else {
+                    return Vec::new();
+                };
+                let Some((_, _, width, height)) = self.eq_dock_bounds else {
+                    return Vec::new();
+                };
+                let _ = (width, height);
+                let geometry = EqDockGeometry::local(f64::from(width), f64::from(height));
+                let describe = |frequency: f32, gain: f32| {
+                    format!(
+                        "{} Hz {:+.1} dB",
+                        if frequency >= 1_000.0 {
+                            format!("{:.1}k", frequency / 1_000.0)
+                        } else {
+                            format!("{frequency:.0}")
+                        },
+                        gain
+                    )
+                };
+                let dragged = self.eq_dock_drag.map(|drag| drag.target);
+                let mut items = Vec::new();
+                for (band, (x, y)) in geometry.band_nodes(&parameters).iter().enumerate() {
+                    let base = 2 + band * 4;
+                    let frequency = eq_params::from_normalized_parameter(base + 1, parameters[base + 1])
+                        .unwrap_or(100.0);
+                    let gain = eq_params::from_normalized_parameter(base + 2, parameters[base + 2])
+                        .unwrap_or(0.0);
+                    items.push(CanvasAccessibilityItem {
+                        label: format!("EQ band {} {}", band + 1, describe(frequency, gain)),
+                        role: CanvasItemRole::Button,
+                        x: *x as f32,
+                        y: *y as f32,
+                        width: 18.0,
+                        height: 18.0,
+                        value: None,
+                        selected: Some(
+                            dragged == Some(EqDockTarget::Band(band as u8)),
+                        ),
+                    });
+                }
+                for (target, enabled_id, freq_id, label) in [
+                    (
+                        EqDockTarget::HighPass,
+                        eq_params::ID_HPF_ENABLED,
+                        eq_params::ID_HPF_FREQ,
+                        "EQ high-pass handle",
+                    ),
+                    (
+                        EqDockTarget::LowPass,
+                        eq_params::ID_LPF_ENABLED,
+                        eq_params::ID_LPF_FREQ,
+                        "EQ low-pass handle",
+                    ),
+                ] {
+                    let enabled = parameters[enabled_id] >= 0.5;
+                    let frequency =
+                        eq_params::from_normalized_parameter(freq_id, parameters[freq_id])
+                            .unwrap_or(1_000.0);
+                    let x = geometry.x_at_freq(frequency);
+                    let y = geometry.y_at_gain(if enabled { -3.0 } else { 0.0 });
+                    items.push(CanvasAccessibilityItem {
+                        label: format!(
+                            "{label} {}{}",
+                            describe(frequency, 0.0),
+                            if enabled { "" } else { " (inactive)" }
+                        ),
+                        role: CanvasItemRole::Button,
+                        x: x as f32,
+                        y: y as f32,
+                        width: 18.0,
+                        height: 18.0,
+                        value: None,
+                        selected: Some(dragged == Some(target)),
+                    });
+                }
+                items.truncate(MAX_ITEMS);
+                items
+            }
             "piano" => {
                 let geometry = self.piano_geometry;
                 let track_id = self.piano_track.get();

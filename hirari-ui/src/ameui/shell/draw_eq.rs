@@ -115,7 +115,7 @@ impl EqDockGeometry {
 
 /// The live parametric values for one track's EQ, from the REQ-669 batch
 /// read (the strips share it, so a drag repaints every surface at once).
-fn eq_dock_parameters(
+pub(in crate::ameui) fn eq_dock_parameters(
     core: Option<&Rc<HirariCore>>,
     tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
     track_id: u32,
