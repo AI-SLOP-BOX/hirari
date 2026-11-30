@@ -170,6 +170,13 @@ impl AudioInputBlockQueue {
         self.dropped_blocks.load(Ordering::Acquire)
     }
 
+    /// Counts a block rejected before it reached the copy loop (for
+    /// example planes that fell outside the input allocation), so the
+    /// drop statistics stay honest about every loss path.
+    pub(crate) fn note_dropped_block(&self) {
+        self.dropped_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn discard_pending(&self) {
         let write = self.write_index.0.load(Ordering::Acquire);
         self.read_index.0.store(write, Ordering::Release);

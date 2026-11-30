@@ -155,24 +155,47 @@ pub(super) unsafe extern "C" fn audio_unit_render_callback(
             for channel in 0..input_channels {
                 channels[channel] = input_data.buffers[channel].mData.cast::<f32>();
             }
+            // The render may hand back pointers it owns (converter scratch
+            // planes) instead of the ones we pre-filled. Copying from memory
+            // outside our own allocation is a hard crash on the realtime
+            // thread, so verify each plane lies inside the input buffer and
+            // drop the block otherwise - same discipline as the queue guards.
+            let plane_bytes = frames as usize * std::mem::size_of::<f32>();
+            let allocation = input_buffer as usize;
+            let allocation_end =
+                allocation + input_channels * input_capacity as usize * std::mem::size_of::<f32>();
+            let planes_inside_allocation = (0..input_channels).all(|channel| {
+                let plane = channels[channel] as usize;
+                plane >= allocation && plane + plane_bytes <= allocation_end
+            });
             engine_inputs = channels;
-            engine_input_channels = input_channels as u32;
+            engine_input_channels = if planes_inside_allocation {
+                input_channels as u32
+            } else {
+                0
+            };
 
-            let _ = state.queue.push_planar(
-                channels.as_ptr(),
-                input_channels as u32,
-                frames,
-            );
-            let sink = state.input_sink.load(Ordering::Acquire);
-            if !sink.is_null() {
-                if let Some(callback) = (*sink).callback {
-                    callback(
-                        (*sink).context,
-                        channels.as_ptr(),
-                        input_channels as u32,
-                        frames,
-                        time_stamp.cast::<c_void>(),
-                    );
+            if planes_inside_allocation {
+                let _ = state.queue.push_planar(
+                    channels.as_ptr(),
+                    input_channels as u32,
+                    frames,
+                );
+            } else {
+                state.queue.note_dropped_block();
+            }
+            if engine_input_channels > 0 {
+                let sink = state.input_sink.load(Ordering::Acquire);
+                if !sink.is_null() {
+                    if let Some(callback) = (*sink).callback {
+                        callback(
+                            (*sink).context,
+                            channels.as_ptr(),
+                            input_channels as u32,
+                            frames,
+                            time_stamp.cast::<c_void>(),
+                        );
+                    }
                 }
             }
         }
