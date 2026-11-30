@@ -190,10 +190,6 @@ impl HirariCore {
                 "muted",
                 engine.set_region_muted(native_track_id, native_region.id, region.muted)
             );
-            restore_step!(
-                "fades",
-                engine.set_region_fades(native_track_id, native_region.id, fade_in, fade_out)
-            );
             if !trim_ok {
                 return Err(rollback_error(anyhow::anyhow!(
                     "native engine failed to restore region envelope {} at trim",
@@ -211,6 +207,15 @@ impl HirariCore {
                     native_region.id,
                     region.warp_ratio
                 )
+            );
+            // Fades must land after trim and warp: the setter derives the
+            // sample counts from the current single-pass length, and the
+            // document's fractions only round-trip against the final
+            // geometry. Restoring them earlier made every warped clip's
+            // fades scale by the warp factor across a save/load cycle.
+            restore_step!(
+                "fades",
+                engine.set_region_fades(native_track_id, native_region.id, fade_in, fade_out)
             );
             restore_step!(
                 "pitch_preserve_warp",

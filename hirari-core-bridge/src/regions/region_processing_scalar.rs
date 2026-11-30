@@ -139,7 +139,11 @@ pub unsafe extern "C" fn hirari_region_fade_samples(fade_norm: f32, region_len: 
         return 0;
     }
     let norm = f64::from(fade_norm.clamp(0.0, 1.0));
-    let samples = (norm * region_len as f64) as u64;
+    // Round, don't truncate: a fraction recovered from saved samples must
+    // reproduce those samples exactly, or a save/load cycle drifts every
+    // fade by one sample (163 -> 162). Rounding keeps the conversion
+    // self-inverse at document precision.
+    let samples = (norm * region_len as f64).round() as u64;
     samples.min(region_len)
 }
 

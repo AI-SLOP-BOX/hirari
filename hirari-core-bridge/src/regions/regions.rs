@@ -64,9 +64,16 @@ impl RegionOrchestrator {
             .entry(track_id)
             .or_default()
             .push(id);
+        // Store the canonical path: the layout JSON, the saved document and
+        // a reloaded project must agree on one truth (macOS resolves
+        // /var -> /private/var, and a raw path would flip on every
+        // save/load cycle). Unreachable media keeps its literal form.
+        let canonical_path = std::fs::canonicalize(path)
+            .map(|resolved| resolved.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string());
         self.regions_by_track[track_id as usize].push(AudioRegion {
             id,
-            file_path: path.to_string(),
+            file_path: canonical_path,
             sample_pos: pos,
             sample_len: len,
             clip_gain: 1.0,

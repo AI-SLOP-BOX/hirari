@@ -299,3 +299,12 @@ impl ProjectDocument {
         Ok(document)
     }
 }
+
+/// Canonicalizes a media path for the document when the file is reachable
+/// on disk; unreachable paths (foreign archives, moved media) keep their
+/// literal form so a save never invents a path.
+pub(super) fn canonical_media_path(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|resolved| resolved.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_owned())
+}

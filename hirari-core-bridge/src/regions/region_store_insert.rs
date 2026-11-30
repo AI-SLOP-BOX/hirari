@@ -59,7 +59,15 @@ pub(crate) unsafe extern "C" fn hirari_region_store_insert_region(
         return 0;
     }
     let source = bytes_of(path, path_length);
-    let path = source.to_vec();
+    // Store the canonical path so the layout JSON, the saved document and a
+    // reloaded project agree on one truth: the filesystem resolves symlinks
+    // on add (macOS turns /var into /private/var), so a raw path would flip
+    // on every save/load cycle. Unreachable media keeps its literal form.
+    let raw_path = source.to_vec();
+    let path = std::fs::canonicalize(std::str::from_utf8(&raw_path).unwrap_or("")).map_or(
+        raw_path,
+        |resolved| resolved.to_string_lossy().into_owned().into_bytes(),
+    );
     let name = path.clone();
     // Only the fields the old host callback filled in; the base geometry is
     // left at zero so `finish_insert` derives it from the decoded source.
