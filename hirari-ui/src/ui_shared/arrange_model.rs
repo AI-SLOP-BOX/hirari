@@ -141,6 +141,9 @@ pub struct ArrangeTrack {
     /// Volume/pan automation as (beat, value) after sample conversion.
     pub volume_automation: Vec<AutomationPoint>,
     pub pan_automation: Vec<AutomationPoint>,
+    /// Persisted plugin-parameter lanes; the AUTO lane cycler addresses
+    /// them as lanes 2+ and `set_plugin_automation` writes them back.
+    pub plugin_automation: Vec<PluginAutoLane>,
 }
 
 /// Reduces an engine track snapshot to the arrangement lanes, preserving
@@ -469,7 +472,27 @@ struct TrackLayout {
     #[serde(default)]
     pan_automation: Vec<AutomationLayoutPoint>,
     #[serde(default)]
+    plugin_automation: Vec<PluginAutoLaneLayout>,
+    #[serde(default)]
     regions: Vec<RegionLayout>,
+}
+
+/// One persisted plugin-parameter automation lane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginAutoLane {
+    pub plugin_index: u32,
+    pub parameter_id: u32,
+    pub points: Vec<AutomationPoint>,
+}
+
+#[derive(Deserialize)]
+struct PluginAutoLaneLayout {
+    #[serde(default)]
+    plugin_index: u32,
+    #[serde(default)]
+    parameter_id: u32,
+    #[serde(default)]
+    points: Vec<AutomationLayoutPoint>,
 }
 
 #[derive(Deserialize)]
@@ -612,6 +635,15 @@ pub fn parse_arrange_tracks(
                 plugin_bypass: layout.plugin_bypass,
                 volume_automation,
                 pan_automation,
+                plugin_automation: layout
+                    .plugin_automation
+                    .into_iter()
+                    .map(|lane| PluginAutoLane {
+                        plugin_index: lane.plugin_index,
+                        parameter_id: lane.parameter_id,
+                        points: parse_automation(lane.points, |sample| samples_to_beats(sample), 0.0, 1.0),
+                    })
+                    .collect(),
             }
         })
         .collect()

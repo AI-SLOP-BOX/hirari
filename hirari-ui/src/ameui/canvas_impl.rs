@@ -606,17 +606,31 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         let lane = self.auto_lane.get();
                         let mut found: Option<AutoEdit> = None;
                         if let Some(track) = tracks.get(lane_index) {
+                            // Lanes 2+ are the track's persisted
+                            // plugin-parameter lanes, edited in a 0..1
+                            // normalized window like the mixer page.
+                            let empty_points: Vec<
+                                crate::ui_shared::arrange_model::AutomationPoint,
+                            > = Vec::new();
                             let points: &[crate::ui_shared::arrange_model::AutomationPoint] =
                                 match lane {
                                     0 => &track.volume_automation,
-                                    _ => &track.pan_automation,
+                                    1 => &track.pan_automation,
+                                    lane_index => track
+                                        .plugin_automation
+                                        .get((lane_index - 2) as usize)
+                                        .map(|lane| lane.points.as_slice())
+                                        .unwrap_or(&empty_points),
                                 };
                             let local_y = event.y as f32;
                             let lane_top = self.arrange_geometry.ruler_height
                                 + lane_index as f32 * self.arrange_geometry.lane_height;
                             let inner = (self.arrange_geometry.lane_height - 8.0).max(4.0);
-                            let (min_value, max_value) =
-                                if lane == 0 { (0.0, 2.0) } else { (-1.0, 1.0) };
+                            let (min_value, max_value) = match lane {
+                                0 => (0.0_f32, 2.0_f32),
+                                1 => (-1.0_f32, 1.0_f32),
+                                _ => (0.0_f32, 1.0_f32),
+                            };
                             let span = max_value - min_value;
                             let nearest = points.iter().enumerate().min_by(|(_, a), (_, b)| {
                                 let da = ((a.beat

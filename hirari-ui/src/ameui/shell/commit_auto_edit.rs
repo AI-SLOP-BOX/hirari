@@ -17,9 +17,17 @@ impl HirariAmeApp {
         let Some(track) = tracks.iter().find(|track| track.id == edit.track_id) else {
             return;
         };
+        let mut plugin_lane: Option<(u32, u32)> = None;
         let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match edit.lane {
             0 => track.volume_automation.clone(),
-            _ => track.pan_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(lane_data) = track.plugin_automation.get((lane_index - 2) as usize) else {
+                    return;
+                };
+                plugin_lane = Some((lane_data.plugin_index, lane_data.parameter_id));
+                lane_data.points.clone()
+            }
         };
         match edit.point_index {
             Some(index) => {
@@ -27,17 +35,30 @@ impl HirariAmeApp {
                     return;
                 };
                 point.beat = (edit.orig_beat + edit.delta_beats).max(0.0);
-                point.value = (point.value + edit.delta_value).clamp(
-                    if edit.lane == 0 { 0.0 } else { -1.0 },
-                    if edit.lane == 0 { 2.0 } else { 1.0 },
-                );
+                point.value = (point.value + edit.delta_value).clamp(match edit.lane {
+                    0 => 0.0,
+                    1 => -1.0,
+                    _ => 0.0,
+                }, match edit.lane {
+                    0 => 2.0,
+                    1 => 1.0,
+                    _ => 1.0,
+                });
             }
             None => {
                 points.push(crate::ui_shared::arrange_model::AutomationPoint {
                     beat: edit.orig_beat.max(0.0),
                     value: (edit.orig_value + edit.delta_value).clamp(
-                        if edit.lane == 0 { 0.0 } else { -1.0 },
-                        if edit.lane == 0 { 2.0 } else { 1.0 },
+                        match edit.lane {
+                            0 => 0.0,
+                            1 => -1.0,
+                            _ => 0.0,
+                        },
+                        match edit.lane {
+                            0 => 2.0,
+                            1 => 1.0,
+                            _ => 1.0,
+                        },
                     ),
                 });
             }
@@ -51,7 +72,11 @@ impl HirariAmeApp {
             })
             .collect();
         core.begin_undo_transaction("Edit Automation");
-        let accepted = core.set_automation_data(edit.track_id, edit.lane, native);
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(edit.track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(edit.track_id, edit.lane, native)
+        };
         if accepted {
             let _ = core.end_undo_transaction();
             self.refresh_arrange_state(&core);

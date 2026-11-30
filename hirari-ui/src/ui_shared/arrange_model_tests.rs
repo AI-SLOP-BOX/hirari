@@ -282,6 +282,7 @@ fn clip_at_finds_clip_under_point() {
         plugin_bypass: Vec::new(),
         volume_automation: Vec::new(),
         pan_automation: Vec::new(),
+        plugin_automation: Vec::new(),
         clips: vec![
             ArrangeClip {
                 id: 1,
@@ -591,6 +592,7 @@ fn last_clip_end_spans_all_lanes() {
             plugin_bypass: Vec::new(),
             volume_automation: Vec::new(),
             pan_automation: Vec::new(),
+            plugin_automation: Vec::new(),
             clips: vec![ArrangeClip {
                 id: 1,
                 name: "a".into(),
@@ -630,6 +632,7 @@ fn last_clip_end_spans_all_lanes() {
             plugin_bypass: Vec::new(),
             volume_automation: Vec::new(),
             pan_automation: Vec::new(),
+            plugin_automation: Vec::new(),
             clips: vec![ArrangeClip {
                 id: 2,
                 name: "b".into(),

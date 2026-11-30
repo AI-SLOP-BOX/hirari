@@ -1228,6 +1228,19 @@ impl HirariAmeApp {
                     Color::from_rgba8(120, 220, 240, 200),
                 );
             }
+            // Plugin-parameter lanes: every persisted lane draws in its own
+            // accent (the AUTO lane cycler addresses them as lanes 2+).
+            for (lane_index, lane) in track.plugin_automation.iter().enumerate() {
+                if lane.points.is_empty() {
+                    continue;
+                }
+                let tint = match lane_index % 3 {
+                    0 => Color::from_rgba8(232, 178, 110, 200),
+                    1 => Color::from_rgba8(190, 160, 240, 200),
+                    _ => Color::from_rgba8(150, 214, 190, 200),
+                };
+                draw_automation(&lane.points, 0.0, 1.0, tint);
+            }
         }
 
         for marker in &markers {

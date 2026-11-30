@@ -72,19 +72,28 @@ impl HirariAmeApp {
         } else {
             auto_button.secondary()
         };
+        // Lane cycling covers volume, pan, then every persisted
+        // plugin-parameter lane (2+), so the AUTO tool edits what exists.
         let auto_lane_state = self.auto_lane.clone();
-        let auto_lane_label = if self.auto_lane.get() == 0 {
-            "VOL"
-        } else {
-            "PAN"
+        let auto_lane_label = match self.auto_lane.get() {
+            0 => "VOL".to_owned(),
+            1 => "PAN".to_owned(),
+            lane => format!("PL{}", lane - 2),
         };
+        let auto_lane_count = self
+            .tracks
+            .get()
+            .iter()
+            .map(|track| 2 + track.plugin_automation.len())
+            .max()
+            .unwrap_or(2) as u32;
         let auto_lane_button = ButtonView::new(auto_lane_label)
             .small()
-            .tooltip("Switch automation lane")
+            .tooltip("Switch automation lane (VOL / PAN / plugin lanes)")
             .action_id("arrange.auto_lane")
             .secondary()
             .on_press(move |_| {
-                auto_lane_state.set((auto_lane_state.get() + 1) % 2);
+                auto_lane_state.set((auto_lane_state.get() + 1) % auto_lane_count.max(2));
             });
         let auto_del_core = self.core.clone();
         let auto_del_tracks = self.tracks.clone();
@@ -112,9 +121,20 @@ impl HirariAmeApp {
                 let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
                     return;
                 };
+                let mut plugin_lane: Option<(u32, u32)> = None;
                 let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
                     0 => track.volume_automation.clone(),
-                    _ => track.pan_automation.clone(),
+                    1 => track.pan_automation.clone(),
+                    lane_index => {
+                        let Some(plugin_lane_data) =
+                            track.plugin_automation.get((lane_index - 2) as usize)
+                        else {
+                            return;
+                        };
+                        plugin_lane =
+                            Some((plugin_lane_data.plugin_index, plugin_lane_data.parameter_id));
+                        plugin_lane_data.points.clone()
+                    }
                 };
                 if index >= points.len() {
                     return;
@@ -128,7 +148,12 @@ impl HirariAmeApp {
                     })
                     .collect();
                 core.begin_undo_transaction("Edit Automation");
-                if core.set_automation_data(track_id, lane, native) {
+                let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+                    core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+                } else {
+                    core.set_automation_data(track_id, lane, native)
+                };
+                if accepted {
                     let _ = core.end_undo_transaction();
                     auto_del_tracks.set(parse_arrange_tracks(
                         &core.get_project_layout_json(),
