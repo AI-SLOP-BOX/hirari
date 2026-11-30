@@ -5,7 +5,7 @@ mod draw_arrange;
 pub(crate) mod draw_eq;
 pub(crate) mod draw_mixer;
 mod draw_notation;
-mod draw_piano;
+pub(in crate::ameui) mod draw_piano;
 mod file_dropped_zoom;
 mod piano_pointer;
 mod polling_engine;

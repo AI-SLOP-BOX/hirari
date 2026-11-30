@@ -1,5 +1,8 @@
 //! View composition for the AmeUI shell.
 use super::*;
+use crate::ameui::shell::draw_piano::{
+    lane_y_for_velocity, velocity_bar_x, PIANO_VELOCITY_LANE,
+};
 
 fn frosted_glass(radius: f32) -> ame_ui::view::MaterialSpec {
     ame_ui::view::MaterialSpec {
@@ -1886,13 +1889,16 @@ impl App for HirariAmeApp {
                 let geometry = self.piano_geometry;
                 let track_id = self.piano_track.get();
                 let selected = self.selected_note.get();
-                self.piano_notes
-                    .get()
+                let notes = self.piano_notes.get();
+                let visible_notes: Vec<PianoNote> = notes
                     .iter()
-                    .enumerate()
-                    .filter(|(_, note)| note.track_id == track_id)
+                    .filter(|note| note.track_id == track_id)
+                    .cloned()
+                    .collect();
+                let mut items: Vec<CanvasAccessibilityItem> = visible_notes
+                    .iter()
                     .take(MAX_ITEMS)
-                    .map(|(index, note)| CanvasAccessibilityItem {
+                    .map(|note| CanvasAccessibilityItem {
                         label: format!(
                             "Note {} velocity {}",
                             midi_pitch_label(note.pitch),
@@ -1904,9 +1910,45 @@ impl App for HirariAmeApp {
                         width: (note.length_beats * geometry.px_per_beat).max(2.0),
                         height: geometry.px_per_pitch.max(1.0),
                         value: None,
-                        selected: Some(selected == Some(index)),
+                        selected: Some(
+                            notes
+                                .iter()
+                                .position(|probe| {
+                                    probe.track_id == track_id
+                                        && probe.start_beat == note.start_beat
+                                        && probe.pitch == note.pitch
+                                })
+                                .map(|index| selected == Some(index))
+                                .unwrap_or(false),
+                        ),
                     })
-                    .collect()
+                    .collect();
+                // The velocity lane participates too: one controller bar per
+                // note with its velocity exposed as the label.
+                if self.piano_canvas_height > 0.0 {
+                    let lane_top = f32::from(self.piano_canvas_height)
+                        - f32::from(PIANO_VELOCITY_LANE)
+                            .min(self.piano_canvas_height * 0.4);
+                    for note in &visible_notes {
+                        let x = f64::from(velocity_bar_x(&geometry, note));
+                        if x < 0.0 {
+                            continue;
+                        }
+                        let bar_top =
+                            lane_y_for_velocity(self.piano_canvas_height, note.velocity);
+                        items.push(CanvasAccessibilityItem {
+                            label: format!("Velocity bar {}", note.velocity),
+                            role: CanvasItemRole::Button,
+                            x: x as f32,
+                            y: bar_top,
+                            width: 4.0,
+                            height: self.piano_canvas_height - bar_top,
+                            value: None,
+                            selected: None,
+                        });
+                    }
+                }
+                items
             }
             _ => Vec::new(),
         }
