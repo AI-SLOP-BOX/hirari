@@ -13,6 +13,11 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
             return self.on_eq_dock_pointer(event);
         }
         if canvas_id == "mixer_dock" {
+            // The strip's EQ thumbnail is a direct-manipulation surface;
+            // it must win before the generic strip rows claim the press.
+            if self.on_strip_eq_pointer(event.clone()) {
+                return true;
+            }
             let all_tracks = self.tracks.get().clone();
             let aux_tracks = all_tracks
                 .iter()

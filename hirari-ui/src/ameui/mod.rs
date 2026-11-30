@@ -594,6 +594,11 @@ pub struct HirariAmeApp {
     eq_dock_bounds: Option<(f32, f32, f32, f32)>,
     /// Last EQ dock press (target + instant) for double-click detection.
     eq_dock_click: Option<(crate::ameui::shell::draw_eq::EqDockTarget, std::time::Instant)>,
+    /// Mixer-strip EQ thumbnail drag: the strip's mini curve is itself a
+    /// direct-manipulation surface (nearest node wins; x sets frequency,
+    /// y sets gain), separate state from the big dock drag.
+    strip_eq_drag: Option<crate::ameui::shell::draw_eq::EqDockDrag>,
+    strip_eq_click: Option<(crate::ameui::shell::draw_eq::EqDockTarget, std::time::Instant)>,
     mixer_canvas_height: f32,
     mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
@@ -963,6 +968,8 @@ pub fn create_app(
     eq_dock_drag: None,
     eq_dock_bounds: None,
     eq_dock_click: None,
+    strip_eq_drag: None,
+    strip_eq_click: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),

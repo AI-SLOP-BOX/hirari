@@ -974,7 +974,7 @@ impl HirariAmeApp {
             // get no crossfade and paint none.
             let mut sorted: Vec<&crate::ui_shared::arrange_model::ArrangeClip> =
                 track.clips.iter().filter(|clip| !clip.muted).collect();
-            sorted.sort_by_key(|clip| (clip.start_beat, clip.length_beats));
+            sorted.sort_by(|a, b| a.start_beat.partial_cmp(&b.start_beat).unwrap_or(std::cmp::Ordering::Equal));
             for pair in sorted.windows(2) {
                 let (prev, next) = (pair[0], pair[1]);
                 let prev_end = prev.start_beat + prev.length_beats;
@@ -985,7 +985,7 @@ impl HirariAmeApp {
                 let cap_beats = self
                     .core
                     .as_ref()
-                    .map(|core| core.samples_to_beats(8192.0))
+                    .map(|core| core.samples_to_beats(8192) as f32)
                     .unwrap_or(8192.0 / 48000.0 * 120.0 / 60.0);
                 let zone_beats = (prev_end - next.start_beat).min(cap_beats);
                 if zone_beats <= 0.0 {
@@ -1003,7 +1003,7 @@ impl HirariAmeApp {
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    Color::from_rgb8(255, 255, 255, 26),
+                    Color::from_rgba8(255, 255, 255, 26),
                     None,
                     &zone_fill,
                 );
@@ -1017,14 +1017,14 @@ impl HirariAmeApp {
                 scene.stroke(
                     &x_curve,
                     Affine::IDENTITY,
-                    Color::from_rgb8(255, 255, 255, 120),
+                    Color::from_rgba8(255, 255, 255, 120),
                     None,
                     &left_to_right,
                 );
                 scene.stroke(
                     &x_curve,
                     Affine::IDENTITY,
-                    Color::from_rgb8(255, 255, 255, 120),
+                    Color::from_rgba8(255, 255, 255, 120),
                     None,
                     &right_to_left,
                 );
