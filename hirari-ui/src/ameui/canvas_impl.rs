@@ -767,10 +767,26 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                                 self.trim_delta_beats = 0.0;
                                             }
                                             None => {
-                                                self.down_mode = LaneDrag::Move;
-                                                self.move_clip = Some((track_id, clip_id));
-                                                self.move_start_beat = clip.start_beat;
-                                                self.move_delta_beats = 0.0;
+                                                // Alt holds the body: slip the inside
+                                                // source media while the layout stays
+                                                // fixed (Cubase convention). Only 1:1
+                                                // (unwarped) regions may slip; warped
+                                                // ones fall through to move.
+                                                if event.modifiers.alt
+                                                    && (f64::from(clip.warp_ratio) - 1.0).abs()
+                                                        < 1.0e-9
+                                                {
+                                                    self.down_mode = LaneDrag::Slip;
+                                                    self.slip_clip =
+                                                        Some((track_id, clip_id));
+                                                    self.slip_down_x = event.x;
+                                                    self.slip_delta_beats = 0.0;
+                                                } else {
+                                                    self.down_mode = LaneDrag::Move;
+                                                    self.move_clip = Some((track_id, clip_id));
+                                                    self.move_start_beat = clip.start_beat;
+                                                    self.move_delta_beats = 0.0;
+                                                }
                                             }
                                         }
                                     }
@@ -844,6 +860,26 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                         let step = 4.0 / self.arrange_snap_division.get().max(1.0);
                                         let snapped = (raw / step).round() * step;
                                         self.move_delta_beats = snapped.max(-self.move_start_beat);
+                                    }
+                                    true
+                                }
+                            }
+                            LaneDrag::Slip => {
+                                if self.click_distance(&event) <= 4.0 {
+                                    true
+                                } else {
+                                    let px_per_beat = self.arrange_geometry.px_per_beat;
+                                    if px_per_beat > 0.0 {
+                                        let raw = ((event.x - self.slip_down_x)
+                                            / f64::from(px_per_beat))
+                                            as f32;
+                                        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+                                        let snapped = (raw / step).round() * step;
+                                        // Clamp the slip to the media bounds the
+                                        // engine enforces: the trim window must
+                                        // stay inside the base media.
+                                        self.slip_delta_beats =
+                                            self.clamped_slip_delta(snapped);
                                     }
                                     true
                                 }
@@ -932,6 +968,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         match self.down_mode {
                             LaneDrag::Move => self.commit_clip_move(),
                             LaneDrag::TrimLeft | LaneDrag::TrimRight => self.commit_clip_trim(),
+                            LaneDrag::Slip => self.commit_clip_slip(),
                             LaneDrag::FadeDrag => self.commit_clip_fades(),
                             LaneDrag::GainDrag => self.commit_clip_gain(),
                             LaneDrag::Hold => {}
@@ -950,6 +987,8 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                     self.move_delta_beats = 0.0;
                     self.trim_clip = None;
                     self.trim_delta_beats = 0.0;
+                    self.slip_clip = None;
+                    self.slip_delta_beats = 0.0;
                     true
                 }
             }

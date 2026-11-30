@@ -182,6 +182,9 @@ enum LaneDrag {
     FadeDrag,
     /// An audio clip's gain line: drag rides the clip gain, applied live.
     GainDrag,
+    /// Alt-drag on an audio clip body: the source media slips inside the
+    /// fixed clip body (Cubase convention). Committed on release.
+    Slip,
     /// A MIDI clip: select on press, drag does nothing (parity).
     Hold,
 }
@@ -620,6 +623,12 @@ pub struct HirariAmeApp {
     trim_clip: Option<(u32, i32)>,
     trim_edge: TrimEdge,
     trim_delta_beats: f32,
+    /// Alt-drag slip: the source media shifts inside a fixed timeline
+    /// footprint. Preview shifts the waveform only; the engine call and
+    /// undo entry land on release like the move/trim committers.
+    slip_clip: Option<(u32, i32)>,
+    slip_down_x: f64,
+    slip_delta_beats: f32,
     /// Fade-handle drag: clip, edge, original fraction, press x, clip
     /// length in beats. Values apply live; the preview keeps the paint in
     /// step until the tracks mirror refreshes on release.
@@ -974,6 +983,9 @@ pub fn create_app(
         trim_clip: None,
         trim_edge: TrimEdge::Left,
         trim_delta_beats: 0.0,
+        slip_clip: None,
+        slip_down_x: 0.0,
+        slip_delta_beats: 0.0,
         clip_fade_drag: None,
         clip_fade_preview: None,
         clip_gain_drag: None,

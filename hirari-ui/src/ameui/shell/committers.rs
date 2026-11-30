@@ -43,6 +43,31 @@ impl HirariAmeApp {
         (next - orig) / span * clip.length_beats
     }
 
+    /// Clamps a snapped slip delta against the media bounds the engine
+    /// enforces: the source window may shift but never leave the base
+    /// media, so the delta lives in
+    /// `[-trim_start\u301c1-trim_end]` span-beat space.
+    pub(in crate::ameui) fn clamped_slip_delta(&self, snapped: f32) -> f32 {
+        let Some((track_id, clip_id)) = self.slip_clip else {
+            return 0.0;
+        };
+        let tracks = self.tracks.get();
+        let Some(clip) = tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+        else {
+            return 0.0;
+        };
+        let span = (clip.trim_end - clip.trim_start).max(0.0001);
+        if clip.length_beats <= 0.0 {
+            return 0.0;
+        }
+        let min = (0.0 - clip.trim_start) / span * clip.length_beats;
+        let max = (1.0 - clip.trim_end) / span * clip.length_beats;
+        snapped.clamp(min, max)
+    }
+
     /// Commits the dragged clip trim through the engine, mirroring the
     /// `on_trim_clip` path: one undo transaction, abort on failure,
     /// immediate layout refresh on success.
@@ -231,6 +256,33 @@ impl HirariAmeApp {
         }
         core.begin_undo_transaction("Trim Selected Clips");
         if !core.set_region_trim(track_id, clip_id as u32, next_start, next_end) {
+            let _ = core.abort_undo_transaction();
+            return;
+        }
+        if core.end_undo_transaction() {
+            self.refresh_arrange_state(&core);
+        }
+    }
+
+    /// Commits an Alt-drag slip: the source window shifts by the dragged
+    /// delta (translated from timeline beats into source samples through
+    /// the engine's own tempo map) while the timeline placement stays
+    /// fixed. One undo entry on release, like the move/trim committers.
+    pub(in crate::ameui) fn commit_clip_slip(&mut self) {
+        let Some((track_id, clip_id)) = self.slip_clip else {
+            return;
+        };
+        let delta_beats = self.slip_delta_beats;
+        if delta_beats.abs() <= 0.0001 {
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let magnitude = core.beats_to_samples(delta_beats.abs().into()) as f64;
+        let delta_samples = if delta_beats < 0.0 { -magnitude } else { magnitude };
+        core.begin_undo_transaction("Slip Selected Clips");
+        if !core.slip_region(track_id, clip_id as u32, delta_samples) {
             let _ = core.abort_undo_transaction();
             return;
         }

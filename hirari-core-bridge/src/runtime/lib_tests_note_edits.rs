@@ -223,6 +223,100 @@ fn hirari_region_edit_move_for_test(
 }
 
 #[test]
+fn slip_moves_the_source_window_while_the_timeline_footprint_stays() {
+    let _guard = native_engine_test_guard();
+    let engine = crate::new_audio_engine();
+    let engine_ref = &*engine;
+    let unique = unique_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}-slip-source.wav"));
+    let source = source_path.to_str().unwrap();
+
+    let track_id = engine_ref.add_track(0);
+    assert!(engine_ref.bounce_project(source, 0));
+    assert!(engine_ref.add_region(track_id, source, 0.0));
+    let region = serde_json::from_str::<Value>(&engine_ref.project_layout_json())
+        .unwrap()
+        .as_array()
+        .and_then(|t| t.first())
+        .and_then(|t| t.get("regions"))
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .cloned()
+        .expect("added region");
+    let region_id = region["id"].as_u64().unwrap() as u32;
+
+    // Trim to the media's first half so the slip has headroom: a clip
+    // that already covers the whole source cannot slip either way.
+    assert!(engine_ref.set_region_trim(track_id, region_id, 0.0, 0.5));
+    let region = serde_json::from_str::<Value>(&engine_ref.project_layout_json())
+        .unwrap()
+        .as_array()
+        .and_then(|t| t.first())
+        .and_then(|t| t.get("regions"))
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .cloned()
+        .expect("trimmed region");
+    let start = region["start"].as_u64().unwrap();
+    let len = region["len"].as_u64().unwrap();
+
+    // Slip right by 4800 samples: the timeline footprint must not move;
+    // the source window does.
+    assert!(engine_ref.slip_region(track_id, region_id, 4800.0));
+    let region = serde_json::from_str::<Value>(&engine_ref.project_layout_json())
+        .unwrap()
+        .as_array()
+        .and_then(|t| t.first())
+        .and_then(|t| t.get("regions"))
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .cloned()
+        .expect("slipped region");
+    assert_eq!(region["start"].as_u64(), Some(start), "timeline placement never moves");
+    assert_eq!(region["len"].as_u64(), Some(len), "clip length never changes");
+    assert_eq!(
+        region["source_offset"].as_u64(),
+        Some(region["base_source_offset"].as_u64().unwrap() + 4800),
+        "the source window must shift by the slip delta"
+    );
+
+    // Slipping past the media edge must be refused, not clamped: the
+    // window sits at 4800..(4800+window), so left beyond 4800 and right
+    // beyond the media end both have no material.
+    assert!(!engine_ref.slip_region(track_id, region_id, -4801.0));
+    assert!(!engine_ref.slip_region(track_id, region_id, len as f64));
+
+    // Lock the clip and the seal holds for slips too.
+    assert!(engine_ref.set_region_locked(track_id, region_id, true));
+    assert!(!engine_ref.slip_region(track_id, region_id, 1.0));
+    assert!(engine_ref.set_region_locked(track_id, region_id, false));
+
+    // Slip back left and the window round trips to the original.
+    assert!(engine_ref.slip_region(track_id, region_id, -4800.0));
+    let region = serde_json::from_str::<Value>(&engine_ref.project_layout_json())
+        .unwrap()
+        .as_array()
+        .and_then(|t| t.first())
+        .and_then(|t| t.get("regions"))
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .cloned()
+        .expect("region still present");
+    assert_eq!(
+        region["source_offset"].as_u64(),
+        region["base_source_offset"].as_u64(),
+        "the slip must round trip back to the original window"
+    );
+    assert_eq!(
+        region["start"].as_u64(),
+        Some(start),
+        "timeline placement stays through the whole cycle"
+    );
+
+    let _ = std::fs::remove_file(source_path);
+}
+
+#[test]
 fn scalar_region_edits_round_trip_through_the_shared_policy_path() {
     let _guard = native_engine_test_guard();
     let engine = crate::new_audio_engine();

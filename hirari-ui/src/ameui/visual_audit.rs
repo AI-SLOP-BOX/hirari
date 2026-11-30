@@ -114,6 +114,78 @@ mod tests {
                 app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
             }
         }
+        // Optional slip probe: fronts an Alt-drag slip on the first audio
+        // clip (trim to half first so the source has headroom), runs the
+        // engine through the commit path, and asserts the clip's source
+        // window moved while the timeline footprint did not.
+        if std::env::var("HIRARI_SHOT_SLIP").as_deref() == Ok("1") {
+            for _ in 0..10 {
+                let app = harness.app_mut();
+                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+            }
+            let Some((track_id, clip_id, old_start, old_length)) = (|| {
+                let app = harness.app_mut();
+                app.tracks.get().first().and_then(|t| {
+                    t.clips.iter().find_map(|c| {
+                        (!c.midi && c.id > 0).then_some((
+                            t.id,
+                            c.id,
+                            c.start_beat,
+                            c.length_beats,
+                        ))
+                    })
+                })
+            })() else {
+                return;
+            };
+            {
+                let app = harness.app_mut();
+                let Some(core) = app.core.clone() else { return };
+                assert!(
+                    core.set_region_trim(track_id, clip_id as u32, 0.0, 0.5),
+                    "the engine must accept the trim"
+                );
+            }
+            for _ in 0..10 {
+                let app = harness.app_mut();
+                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+            }
+            {
+                // Phase 1 of the audit (start sample bundle) — set aside.
+                let app = harness.app_mut();
+                app.slip_clip = Some((track_id, clip_id));
+                app.slip_down_x = 0.0;
+                // Slip right by eight beats; committer translates through
+                // the engine's own tempo map.
+                app.slip_delta_beats = 8.0;
+                app.commit_clip_slip();
+            }
+            for _ in 0..30 {
+                let app = harness.app_mut();
+                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+            }
+            {
+                let app = harness.app_mut();
+                let tracks = app.tracks.get();
+                let clip = tracks
+                    .iter()
+                    .find(|t| t.id == track_id)
+                    .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
+                    .expect("slipped clip stays in the model");
+                assert_eq!(
+                    clip.start_beat, old_start,
+                    "slip never moves the timeline footprint"
+                );
+                assert_eq!(
+                    clip.length_beats, old_length,
+                    "slip never changes the clip length"
+                );
+                assert!(
+                    clip.trim_start > 0.005,
+                    "the source window must shift right (trim_start > 0)"
+                );
+            }
+        }
         if let Ok(clicks) = std::env::var("HIRARI_SHOT_CLICK") {
             for label in clicks.split(',') {
                 let id = harness

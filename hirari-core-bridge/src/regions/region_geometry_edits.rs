@@ -39,6 +39,46 @@ pub(crate) fn edit_trim_with(
     commit_geometry(ops, host, track_id, region_id, state, output, b"Trim Region\0")
 }
 
+pub(crate) fn edit_slip_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    delta_samples: f64,
+) -> bool {
+    if !delta_samples.is_finite() {
+        return false;
+    }
+    let Some(find) = ops.find_region else {
+        return false;
+    };
+    let mut state = HirariRegionState::default();
+    if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
+        return false;
+    }
+    let input = geometry_of(state);
+    let mut output = NativeRegionGeometry::default();
+    if !unsafe {
+        hirari_region_set_slip_geometry(&input, delta_samples, &mut output)
+    } {
+        return false;
+    }
+    commit_geometry(ops, host, track_id, region_id, state, output, b"Slip Region\0")
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_slip(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    delta_samples: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    edit_slip_with(&ops, host, track_id, region_id, delta_samples)
+}
+
 pub(crate) fn edit_warp_ratio_with(
     ops: &HirariRegionHostOps,
     host: *mut c_void,

@@ -447,6 +447,16 @@ impl HirariCore {
         self.engine_opt()
             .is_some_and(|e| e.clear_region_range_edits(tid, rid))
     }
+    /// Slips the source media inside the clip by `delta_samples` while the
+    /// timeline placement stays fixed; one undo entry, refused for locked
+    /// or warped regions by the geometry policy.
+    pub fn slip_region(&self, tid: u32, rid: u32, delta_samples: f64) -> bool {
+        if tid == 0 || rid == 0 {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.slip_region(tid, rid, delta_samples))
+    }
     pub fn set_region_fades(&self, tid: u32, rid: u32, fade_in: f32, fade_out: f32) -> bool {
         if !fade_in.is_finite()
             || !fade_out.is_finite()

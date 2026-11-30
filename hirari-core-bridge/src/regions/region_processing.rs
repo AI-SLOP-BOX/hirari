@@ -198,6 +198,65 @@ pub unsafe extern "C" fn hirari_region_set_warp_ratio_geometry(
     true
 }
 
+/// Computes a slip edit: the source-media window shifts by
+/// `delta_samples` inside the base media while the timeline position and
+/// length stay untouched. Only 1:1 (unwarped) regions may slip, because a
+/// warped region would need a tempo-mapped window and the visible length
+/// would contradict the timeline rate.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_set_slip_geometry(
+    region: *const NativeRegionGeometry,
+    delta_samples: f64,
+    output: *mut NativeRegionGeometry,
+) -> bool {
+    let (Some(region), Some(output)) = (region.as_ref(), output.as_mut()) else {
+        return false;
+    };
+    if !delta_samples.is_finite() || delta_samples == 0.0 {
+        return false;
+    }
+    if region.source_offset < region.base_source_offset {
+        return false;
+    }
+    let base_length = region.base_length.max(region.source_offset - region.base_source_offset
+        + region.source_length.max(1));
+    if base_length == 0 {
+        return false;
+    }
+    let Some(source_per_timeline) = source_frames_per_timeline_frame(region) else {
+        return false;
+    };
+    if !source_per_timeline.is_finite() || (source_per_timeline - 1.0).abs() > 1.0e-9 {
+        return false;
+    }
+    let window = if region.source_length == 0 {
+        region.base_length
+    } else if region.source_length <= base_length {
+        region.source_length
+    } else {
+        return false;
+    };
+    if window == 0 {
+        return false;
+    }
+    let trim_offset = region.source_offset - region.base_source_offset;
+    let Some(new_offset) = (trim_offset as i64).checked_add(delta_samples as i64) else {
+        return false;
+    };
+    if new_offset < 0 || (new_offset as u64 as f64 + window as f64) > base_length as f64 {
+        return false;
+    }
+    let mut slipped = *region;
+    slipped.source_offset = region.base_source_offset + new_offset as u64;
+    slipped.source_length = window;
+    // Timeline identity is the slip contract: start, length and loop never
+    // move, so the arrange lane keeps its footprint while the contents shift.
+    slipped.start = region.start;
+    slipped.length = region.length;
+    *output = slipped;
+    true
+}
+
 /// Computes source and timeline geometry for a normalized trim edit.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_region_set_trim_geometry(

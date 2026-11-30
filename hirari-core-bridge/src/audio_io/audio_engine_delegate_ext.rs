@@ -222,6 +222,12 @@ impl crate::AudioEngine {
         self.set_region_scalar(tid, rid, SCALAR_REVERSE, if reverse { 1.0 } else { 0.0 }, 0.0)
     }
 
+    pub fn slip_region(&self, tid: u32, rid: u32, delta_samples: f64) -> bool {
+        unsafe {
+            region_edit_host::hirari_region_edit_slip(host(self), tid, rid, delta_samples)
+        }
+    }
+
     pub fn set_region_trim(&self, tid: u32, rid: u32, start_norm: f32, end_norm: f32) -> bool {
         unsafe { region_edit_host::hirari_region_edit_trim(host(self), tid, rid, start_norm, end_norm) }
     }

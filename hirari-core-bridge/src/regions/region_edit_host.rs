@@ -35,7 +35,8 @@ use crate::region_comp_ranges::{hirari_region_comp_ranges_validate, NativeCompRa
 use crate::region_mutations::hirari_region_sync_move_positions;
 use crate::region_processing::{
     hirari_free_range_edits, hirari_region_fade_samples, hirari_region_range_edits_apply,
-    hirari_region_set_trim_geometry, hirari_region_set_warp_ratio_geometry, NativeRangeEdit,
+    hirari_region_set_slip_geometry, hirari_region_set_trim_geometry,
+    hirari_region_set_warp_ratio_geometry, NativeRangeEdit,
     HirariRegionScalarDecision, HirariRegionScalarEdit, HirariRegionScalarField,
     NativeRegionGeometry,
 };

@@ -751,7 +751,24 @@ impl HirariAmeApp {
                 if !clip.midi {
                     if let Some(points) = peaks.get(&(track.id, clip.id)) {
                         if points.len() >= 256 && clip_width >= 48.0 {
-                            let span = clip.trim_end - clip.trim_start;
+                            // Slip preview: the dragged clip's source window
+                            // shifts inside the fixed body while the engine
+                            // call waits for release, so the contents visibly
+                            // slide under a stationary frame.
+                            let slip_shift = if self.slip_clip == Some((track.id, clip.id)) {
+                                self.slip_delta_beats
+                                    / clip.length_beats.max(0.0001)
+                                    * (clip.trim_end - clip.trim_start).max(0.0001)
+                            } else {
+                                0.0
+                            };
+                            let (trim_start, trim_end) = (
+                                (f64::from(clip.trim_start) + f64::from(slip_shift)).max(0.0),
+                                (f64::from(clip.trim_end) + f64::from(slip_shift)).min(1.0),
+                            );
+                            let trim_start = trim_start as f32;
+                            let trim_end = trim_end as f32;
+                            let span = trim_end - trim_start;
                             let mid_y = clip_y + clip_height / 2.0;
                             let max_peak = points
                                 .chunks_exact(2)
@@ -785,10 +802,10 @@ impl HirariAmeApp {
                                 let loop_position = fraction * clip.loop_count.max(1) as f32;
                                 let loop_fraction = loop_position.fract();
                                 let source = if clip.reverse {
-                                    ((clip.trim_end - loop_fraction * span) * source_bins as f32)
+                                    ((trim_end - loop_fraction * span) * source_bins as f32)
                                         .floor()
                                 } else {
-                                    ((clip.trim_start + loop_fraction * span) * source_bins as f32)
+                                    ((trim_start + loop_fraction * span) * source_bins as f32)
                                         .floor()
                                 }
                                 .min(source_bins.saturating_sub(1) as f32)
