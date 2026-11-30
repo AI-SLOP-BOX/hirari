@@ -214,6 +214,28 @@ impl HirariAmeApp {
                     self.tempo_drag = Some((orig_beat, orig_bpm));
                     true
                 } else {
+                    // Double-click on open curve space adds an event at
+                    // that beat with the bpm under the press: drawing a
+                    // tempo map by hand needs nothing but the graph.
+                    let beat = geometry.beat_at_x(event.x).max(0.0);
+                    if let Some((last_beat, last_instant)) = self.tempo_graph_click {
+                        if (last_beat - beat).abs() < 1.0
+                            && last_instant.elapsed().as_millis() < 400
+                        {
+                            self.tempo_graph_click = None;
+                            let bpm = geometry.bpm_at_y(event.y).clamp(20.0, 300.0);
+                            if core.set_tempo_event((beat * 4.0).round() / 4.0, bpm, false) {
+                                self.tempo.set(bpm as f32);
+                                self.status.set(format!(
+                                    "TEMPO ADDED {:.1} BPM @ {:.2} BEATS",
+                                    bpm,
+                                    (beat * 4.0).round() / 4.0
+                                ));
+                                return true;
+                            }
+                        }
+                    }
+                    self.tempo_graph_click = Some((beat, std::time::Instant::now()));
                     false
                 }
             }
