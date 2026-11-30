@@ -1613,6 +1613,30 @@ impl App for HirariAmeApp {
                 }
                 true
             }
+            // Arrow nudge moves the playhead one grid step, as Cubase's
+            // Left/Right; the grid step follows the ruler's beat step.
+            "Named(Left)" | "Named(Right)" => {
+                if let Some(core) = &self.core {
+                    let step = f64::from(self.arrange_geometry.beat_step.max(0.05));
+                    let current = f64::from(self.playhead_beats.get());
+                    let next = if key == "Named(Left)" {
+                        (current - step).max(0.0)
+                    } else {
+                        current + step
+                    };
+                    core.set_playhead(core.beats_to_samples(next));
+                    self.playhead_beats.set(next);
+                }
+                true
+            }
+            // Return rewinds to the project start, as Cubase's Enter.
+            "Named(Return)" => {
+                if let Some(core) = &self.core {
+                    core.set_playhead(0);
+                    self.playhead_beats.set(0.0);
+                }
+                true
+            }
             // Cubase-standard transport edits: Home rewinds to the project
             // start, End jumps to the timeline end.
             "Named(Home)" => {
