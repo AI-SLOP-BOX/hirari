@@ -97,6 +97,7 @@ pub fn execute(
     let undo_before = core.undo_depth();
     let stack_snapshot_before = core.track_stacks_json();
     let marker_snapshot_before = core.markers_json();
+    let arranger_snapshot_before = core.arranger_sections_json();
     let extension_activation_before = command
         .actions
         .iter()
@@ -121,6 +122,7 @@ pub fn execute(
                 }
                 let stack_rolled_back = core.restore_track_stacks_json(&stack_snapshot_before);
                 let markers_rolled_back = core.restore_markers_json(&marker_snapshot_before);
+                let arranger_rolled_back = core.restore_arranger_sections_json(&arranger_snapshot_before);
                 let mut extensions_rolled_back = true;
                 for (root, extension_id, enabled) in &extension_activation_before {
                     if crate::extensions::set_enabled(root, extension_id, *enabled).is_err() {
@@ -129,7 +131,7 @@ pub fn execute(
                 }
                 return Err(BridgeError::new(
                     "transaction_apply_failed",
-                    format!("{}; compensating rollback attempted={} stack_restore={stack_rolled_back} marker_restore={markers_rolled_back} extension_restore={extensions_rolled_back}", error.message, rolled_back),
+                    format!("{}; compensating rollback attempted={} stack_restore={stack_rolled_back} marker_restore={markers_rolled_back} arranger_restore={arranger_rolled_back} extension_restore={extensions_rolled_back}", error.message, rolled_back),
                 ));
             }
         }

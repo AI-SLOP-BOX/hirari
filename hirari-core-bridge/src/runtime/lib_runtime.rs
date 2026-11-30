@@ -201,6 +201,7 @@ pub struct HirariCore {
     /// multiplying an already-scaled native fader.
     track_stack_base_volumes: std::sync::Mutex<HashMap<u32, f32>>,
     markers: RevisionedMutex<Vec<MarkerContract>>,
+    arranger_sections: RevisionedMutex<Vec<crate::project_contracts::ArrangerSectionContract>>,
     /// Persisted macro fan-out edges.  The native engine owns DSP execution;
     /// this control-plane copy makes mappings survive save/load and history.
     macro_mappings: RevisionedMutex<Vec<MacroMappingContract>>,

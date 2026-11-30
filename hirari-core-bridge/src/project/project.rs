@@ -158,6 +158,8 @@ pub struct ProjectDocument {
     #[serde(default)]
     pub markers: Vec<MarkerContract>,
     #[serde(default)]
+    pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
+    #[serde(default)]
     pub vca_groups: Vec<VcaGroupContract>,
     /// External hardware inserts are project-scoped routing contracts. The
     /// audio device layer may be unavailable during offline editing, so the

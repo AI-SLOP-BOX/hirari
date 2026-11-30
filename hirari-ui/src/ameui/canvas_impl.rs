@@ -585,6 +585,57 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         }
                     }
                     if (event.y as f32) < self.arrange_geometry.ruler_height {
+                        // The section chips sit in the ruler band; a press
+                        // on one arms the cycle brace to that section so
+                        // the SEC tools and loop transport act on it. A
+                        // press between chips still pans (slice 4).
+                        let beat = self.arrange_geometry.beat_for_x(event.x as f32);
+                        let marker_hit = self
+                            .markers
+                            .get()
+                            .iter()
+                            .filter(|marker| marker.beat >= 0.0)
+                            .find(|marker| {
+                                let start = f64::from(marker.beat);
+                                let end = self
+                                    .markers
+                                    .get()
+                                    .iter()
+                                    .map(|next| next.beat)
+                                    .filter(|next| *next > start)
+                                    .fold(f64::INFINITY, f64::min);
+                                let b = f64::from(beat);
+                                b >= start && b < end
+                            })
+                            .map(|marker| marker.beat as f32);
+                        if let Some(start) = marker_hit {
+                            if let Some(core) = &self.core {
+                                let end = self
+                                    .markers
+                                    .get()
+                                    .iter()
+                                    .map(|next| next.beat)
+                                    .filter(|next| *next > f64::from(start))
+                                    .fold(f64::INFINITY, f64::min);
+                                if end.is_finite() {
+                                    let start_sample =
+                                        core.beats_to_samples(f64::from(start));
+                                    let end_sample = core.beats_to_samples(end);
+                                    if end_sample > start_sample
+                                        && core.set_cycle_range(start_sample, end_sample, true)
+                                    {
+                                        self.cycle_start_beats.set(start);
+                                        self.cycle_end_beats.set(end as f32);
+                                        self.loop_enabled.set(true);
+                                        self.status.set(format!(
+                                            "SECTION {}..{:.1} ARMED",
+                                            start, end
+                                        ));
+                                    }
+                                }
+                            }
+                            return true;
+                        }
                         // Ruler drag pans; lane drags seek (slice 4). The
                         // cycle brace is edited on the TimelineView ruler.
                         self.panning = true;

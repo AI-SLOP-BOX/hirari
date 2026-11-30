@@ -290,6 +290,7 @@ impl ProjectDocument {
             track_stacks: Vec::new(),
             track_stack_base_volumes: Vec::new(),
             markers: Vec::new(),
+            arranger_sections: Vec::new(),
             vca_groups: Vec::new(),
             hardware_inserts: Vec::new(),
             control_room: None,

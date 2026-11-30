@@ -293,6 +293,17 @@ impl HirariCore {
             )));
         }
 
+        let arranger_json = serde_json::to_string(&document.arranger_sections).map_err(|error| {
+            rollback_error(anyhow::anyhow!(
+                "arranger section snapshot serialization failed: {error}"
+            ))
+        })?;
+        if !self.restore_arranger_sections_json(&arranger_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid arranger sections"
+            )));
+        }
+
         let loaded_macro_mappings = document
             .macro_mappings
             .iter()

@@ -402,6 +402,11 @@ impl HirariCore {
         if !self.restore_markers_json(&markers_json) {
             anyhow::bail!("failed to restore markers during project rollback");
         }
+        let arranger_json = serde_json::to_string(&state.document.arranger_sections)
+            .map_err(|_| anyhow::anyhow!("arranger rollback state is malformed"))?;
+        if !self.restore_arranger_sections_json(&arranger_json) {
+            anyhow::bail!("failed to restore arranger sections during project rollback");
+        }
         *self
             .macro_mappings
             .lock()

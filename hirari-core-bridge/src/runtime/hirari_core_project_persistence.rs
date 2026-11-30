@@ -322,6 +322,11 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Arrangement marker lock poisoned"))?
             .clone();
+        document.arranger_sections = self
+            .arranger_sections
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Arranger section lock poisoned"))?
+            .clone();
         document.vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
             .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
         let project_track_ids: std::collections::HashSet<u32> =

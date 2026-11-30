@@ -157,3 +157,47 @@ fn arranger_dbg_dump() {
     eprintln!("picked={picked:?}");
     let _ = std::fs::remove_file(source_path);
 }
+
+#[test]
+fn arranger_sections_round_trip_and_refuse_overlap_and_undo_rollback() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let step = core.beats_to_samples(4.0);
+
+    // Two tiling segments install; a third overlapping one refuses and
+    // leaves the stored set untouched.
+    assert!(core.upsert_arranger_section(1, "A", 0, step));
+    assert!(core.upsert_arranger_section(2, "B", step, step * 2));
+    assert!(!core.upsert_arranger_section(3, "C", step / 2, step * 3));
+    assert_eq!(
+        serde_json::from_str::<Value>(&core.arranger_sections_json())
+            .unwrap()
+            .as_array()
+            .map(|sections| sections.len()),
+        Some(2)
+    );
+    // Same id replaces in place.
+    assert!(core.upsert_arranger_section(2, "B2", step, step * 3));
+    assert_eq!(core.delete_arranger_section(3), false);
+    assert_eq!(core.delete_arranger_section(2), true);
+
+    // The JSON restores: a malformed snapshot and an overlapping snapshot
+    // are both refused.
+    assert!(core.restore_arranger_sections_json("[{\"id\":5,\"name\":\"X\",\"start_sample\":0,\"end_sample\":100}]"));
+    assert!(!core.restore_arranger_sections_json("not json"));
+    assert!(!core.restore_arranger_sections_json(
+        "[{\"id\":6,\"name\":\"X\",\"start_sample\":0,\"end_sample\":100},{\"id\":7,\"name\":\"Y\",\"start_sample\":50,\"end_sample\":150}]"
+    ));
+
+    // Save/reload keeps the segments (semantic stability across the
+    // project file, the same contract as markers).
+    let unique = unique_section_tag();
+    let project_path = std::env::temp_dir().join(format!("{unique}.hirari"));
+    let project = project_path.to_str().unwrap();
+    assert!(core.save_project(project));
+    let before = core.arranger_sections_json();
+    let reloaded = crate::HirariCore::new().expect("core must initialize");
+    assert!(reloaded.load_project(project));
+    assert_eq!(reloaded.arranger_sections_json(), before);
+    let _ = std::fs::remove_file(project_path);
+}

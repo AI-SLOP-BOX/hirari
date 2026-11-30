@@ -643,6 +643,31 @@ impl MarkerContract {
     }
 }
 
+/// One arranger track segment: a named time range the arranger surface
+/// edits and the section primitives (move / delete / repeat) operate on.
+/// Ranges are half-open `[start_sample, end_sample)` and never overlap.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArrangerSectionContract {
+    pub id: u32,
+    pub name: String,
+    pub start_sample: u64,
+    pub end_sample: u64,
+}
+
+impl ArrangerSectionContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.id == 0
+            || self.name.trim().is_empty()
+            || self.name.len() > 128
+            || self.name.contains('\0')
+            || self.end_sample <= self.start_sample
+        {
+            bail!("invalid arranger section");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenUtauTuningContract {
     #[serde(default = "default_tuning_value")]
