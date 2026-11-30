@@ -234,7 +234,7 @@ impl HirariAmeApp {
         // Clicking the readout flips the display between bars and seconds,
         // the way every console DAW swaps its primary time readout.
         let time_mode_state = self.transport_time_seconds.clone();
-        let position = ButtonView::new("")
+        let position = ButtonView::new("TIME DISPLAY")
             .content(position_stack)
             .ghost()
             .tooltip("Toggle bars/seconds time display")
