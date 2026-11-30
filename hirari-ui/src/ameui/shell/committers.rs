@@ -68,6 +68,25 @@ impl HirariAmeApp {
     }
 }
 
+    /// The gain the drag last applied, else the mirrored clip value.
+    pub(in crate::ameui) fn clip_gain_preview_value(&self, track_id: u32, clip_id: i32) -> f32 {
+        match self.clip_gain_preview {
+            Some((preview_track, preview_clip, gain))
+                if preview_track == track_id && preview_clip == clip_id =>
+            {
+                gain
+            }
+            _ => self
+                .tracks
+                .get()
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.gain)
+                .unwrap_or(1.0),
+        }
+    }
+
     pub(in crate::ameui) fn clip_fade_preview_out(&self, track_id: u32, clip_id: i32) -> f32 {
         let app = self;
         match app.clip_fade_preview {
@@ -95,6 +114,21 @@ impl HirariAmeApp {
         };
         self.clip_fade_preview = None;
         if let Some(core) = self.core.as_ref() {
+            // The drag applied its values live; wrap the final state in one
+            // undo entry so one Cmd+Z takes the whole gesture back, the
+            // same contract the inspector sliders use.
+            core.begin_undo_transaction("Set Selected Clip Fades");
+            let accepted = core.set_region_fades(
+                track_id,
+                clip_id.max(0) as u32,
+                self.clip_fade_preview_in(track_id, clip_id),
+                self.clip_fade_preview_out(track_id, clip_id),
+            );
+            if accepted {
+                let _ = core.end_undo_transaction();
+            } else {
+                let _ = core.abort_undo_transaction();
+            }
             self.tracks.set(parse_arrange_tracks(
                 &core.get_project_layout_json(),
                 |samples| core.samples_to_beats(samples),
@@ -124,6 +158,15 @@ impl HirariAmeApp {
         };
         self.clip_gain_preview = None;
         if let Some(core) = self.core.as_ref() {
+            // Same undo contract as the inspector slider: one gesture, one
+            // undo entry.
+            core.begin_undo_transaction("Set Selected Clip Gain");
+            let accepted = core.set_region_gain(track_id, clip_id.max(0) as u32, self.clip_gain_preview_value(track_id, clip_id));
+            if accepted {
+                let _ = core.end_undo_transaction();
+            } else {
+                let _ = core.abort_undo_transaction();
+            }
             self.tracks.set(parse_arrange_tracks(
                 &core.get_project_layout_json(),
                 |samples| core.samples_to_beats(samples),
