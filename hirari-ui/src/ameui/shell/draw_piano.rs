@@ -154,12 +154,24 @@ impl HirariAmeApp {
         // find its note by global index; the preview (move/resize/add)
         // replaces the committed geometry until release.
         let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+        // Scale-aware ghosting: the project key ("Am" in the transport)
+        // dims outside-scale notes, so wrong notes read at a glance.
+        let scale_mode = self.core.as_ref().map(|core| {
+            let mut probe = |pitch: u8| core.is_note_in_tonal_scale(i32::from(pitch));
+            probe
+        });
         let mut draw_note = |pitch: u8, start_beat: f32, length_beats: f32, velocity: u8| {
             let x = x_for_beat(start_beat);
             let note_width = (f64::from(length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
             let y = y0 + f64::from(geometry.y_for_pitch(pitch));
             let row_height = f64::from(geometry.px_per_pitch);
-            let alpha = 90.0 + f64::from(velocity) * 80.0 / 127.0;
+            let mut alpha = 90.0 + f64::from(velocity) * 80.0 / 127.0;
+            // The engine's own pitch-class matcher owns the theory; the
+            // display never re-implements scales.
+            let ghost = scale_mode.as_ref().is_some_and(|in_scale| !in_scale(pitch));
+            if ghost {
+                alpha *= 0.35;
+            }
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
@@ -167,6 +179,16 @@ impl HirariAmeApp {
                 None,
                 &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
             );
+            if ghost {
+                // A dotted edge marks WHY the note is ghosted: not in scale.
+                scene.stroke(
+                    &Stroke::new(0.8).with_dashes(0.0, [2.0, 2.0]),
+                    Affine::IDENTITY,
+                    themed(context.theme().secondary_text, 120),
+                    None,
+                    &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
+                );
+            }
         };
         for (global_index, note) in notes.iter().enumerate() {
             if note.track_id != track_id || (drum && !(35..=81).contains(&note.pitch)) {
