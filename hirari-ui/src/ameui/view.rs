@@ -1,7 +1,7 @@
 //! View composition for the AmeUI shell.
 use super::*;
 use crate::ameui::shell::draw_piano::{
-    lane_y_for_velocity, velocity_bar_x, PIANO_VELOCITY_LANE,
+    lane_y_for_velocity, velocity_bar_x,
 };
 
 fn frosted_glass(radius: f32) -> ame_ui::view::MaterialSpec {
@@ -1926,23 +1926,20 @@ impl App for HirariAmeApp {
                 // The velocity lane participates too: one controller bar per
                 // note with its velocity exposed as the label.
                 if self.piano_canvas_height > 0.0 {
-                    let lane_top = f32::from(self.piano_canvas_height)
-                        - f32::from(PIANO_VELOCITY_LANE)
-                            .min(self.piano_canvas_height * 0.4);
                     for note in &visible_notes {
                         let x = f64::from(velocity_bar_x(&geometry, note));
                         if x < 0.0 {
                             continue;
                         }
-                        let bar_top =
-                            lane_y_for_velocity(self.piano_canvas_height, note.velocity);
+                        let bar_top = lane_y_for_velocity(self.piano_canvas_height, note.velocity);
+                        let bar_height = self.piano_canvas_height - bar_top;
                         items.push(CanvasAccessibilityItem {
                             label: format!("Velocity bar {}", note.velocity),
                             role: CanvasItemRole::Button,
                             x: x as f32,
                             y: bar_top,
                             width: 4.0,
-                            height: self.piano_canvas_height - bar_top,
+                            height: bar_height,
                             value: None,
                             selected: None,
                         });

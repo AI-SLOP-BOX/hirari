@@ -567,3 +567,24 @@ pub fn clip_gain_handle_at(
     let line_y = clip_gain_line_y(lane_top, lane_height, clip.gain);
     x >= clip_x && x <= clip_x + clip_width && (y - line_y).abs() <= LINE_PX
 }
+
+/// Snaps a beat position to the current snap division (4 beats per bar;
+/// `step` is the division in beats, e.g. 0.25 for 1/16).
+pub fn snap_beats(beat: f32, step: f32) -> f32 {
+    if !beat.is_finite() || step <= 0.0 {
+        return 0.0;
+    }
+    (beat / step).round() * step
+}
+
+/// A ruler cycle drag spans from the snapped anchor to the snapped
+/// current beat, in either direction. Zero span is rejected so a plain
+/// ruler click never rewrites the loop range.
+pub fn cycle_range_from_drag(anchor: f32, beat: f32) -> Option<(f32, f32)> {
+    let (start, end) = if beat < anchor {
+        (beat, anchor)
+    } else {
+        (anchor, beat)
+    };
+    (end > start && start.is_finite() && end.is_finite()).then_some((start, end))
+}

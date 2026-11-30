@@ -26,6 +26,11 @@ impl HirariAmeApp {
             timeline_end,
         ));
         self.timeline_end_beats.set(timeline_end);
+        // The loop brace paints real transport state, not a UI-only guess.
+        self.cycle_start_beats
+            .set(core.samples_to_beats(core.cycle_start_sample()) as f32);
+        self.cycle_end_beats
+            .set(core.samples_to_beats(core.cycle_end_sample()) as f32);
         let notes = parse_midi_notes(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         });

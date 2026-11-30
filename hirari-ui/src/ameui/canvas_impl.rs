@@ -527,7 +527,8 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         }
                     }
                     if (event.y as f32) < self.arrange_geometry.ruler_height {
-                        // Ruler drag pans; lane drags seek (slice 4).
+                        // Ruler drag pans; lane drags seek (slice 4). The
+                        // cycle brace is edited on the TimelineView ruler.
                         self.panning = true;
                         self.pan_last_x = event.x;
                         true

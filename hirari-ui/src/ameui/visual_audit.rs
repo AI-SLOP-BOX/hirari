@@ -48,6 +48,37 @@ mod tests {
             .expect("harness must accept the audit viewport");
         let _ = viewport;
         let out = std::env::var("HIRARI_SHOT").unwrap_or_else(|_| "/tmp/hirari-shot.png".into());
+        // Optional cycle-brace probe: paint a requested loop range without
+        // inventing an engine, so the brace can be audited in isolation.
+        if let Ok(cycle) = std::env::var("HIRARI_SHOT_CYCLE") {
+            let (start, end) = cycle
+                .split_once(':')
+                .map(|(a, b)| (a.trim(), b.trim()))
+                .unwrap_or(("", ""));
+            if let (Ok(start), Ok(end)) = (start.parse::<f32>(), end.parse::<f32>()) {
+                // Set the cycle range in the engine, then let the poll cadence
+                // mirror it into the UI states — the truthful end-to-end path
+                // (engine set_cycle_range -> refresh -> TimelineView brace).
+                let app = harness.app_mut();
+                if let Some(core) = app.core.clone() {
+                    let start_sample = core.beats_to_samples(f64::from(start));
+                    let end_sample = core.beats_to_samples(f64::from(end));
+                    assert!(
+                        core.set_cycle_range(start_sample, end_sample, true),
+                        "engine accepted the probe cycle range"
+                    );
+                    for _ in 0..5 {
+                        app.on_event(&ame_ui::event::AmeEvent::AppMessage(
+                            "tick".to_owned(),
+                        ));
+                    }
+                }
+                // refresh() rebuilds the tree, so the TimelineView spec
+                // picks up the mirrored cycle states.
+                harness.refresh().expect("harness must rebuild");
+                let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
+            }
+        }
         if let Ok(clicks) = std::env::var("HIRARI_SHOT_CLICK") {
             for label in clicks.split(',') {
                 let id = harness

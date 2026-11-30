@@ -45,6 +45,21 @@ impl HirariCore {
         }
     }
 
+    /// Sets the cycle range in samples. Returns false when the engine is
+    /// offline or the range is empty; callers keep their previous brace.
+    pub fn set_cycle_range(&self, start_sample: u64, end_sample: u64, enabled: bool) -> bool {
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        if start_sample >= end_sample
+            || !engine.set_cycle_range(start_sample, end_sample, enabled)
+        {
+            return false;
+        }
+        engine.mark_project_state_changed();
+        true
+    }
+
     pub fn is_loop_enabled(&self) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.is_loop_enabled())

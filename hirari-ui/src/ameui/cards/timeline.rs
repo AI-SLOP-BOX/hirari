@@ -57,13 +57,28 @@ impl HirariAmeApp {
         let sorted_marker_ids: Vec<u32> = sorted_markers.iter().map(|marker| marker.id).collect();
         let sorted_marker_delete_ids = sorted_marker_ids.clone();
         let sorted_marker_move_ids = sorted_marker_ids;
+        let cycle_core = self.core.clone();
+        let cycle_start_beats = self.cycle_start_beats.clone();
+        let cycle_end_beats = self.cycle_end_beats.clone();
+        let loop_enabled = self.loop_enabled.clone();
+        let snap_division = self.arrange_snap_division.clone();
+        let cycle_range = (self.cycle_end_beats.get() > self.cycle_start_beats.get())
+            .then(|| {
+                (
+                    f64::from(self.cycle_start_beats.get()),
+                    f64::from(self.cycle_end_beats.get()),
+                )
+            });
         let marker_add_core = self.core.clone();
         let marker_add_refresh = self.markers.clone();
         let marker_refresh = self.markers.clone();
+        // 36px ruler numbers + a 12px band under them: the loop brace lives
+        // in the track area the ruler paints below its numbers, so the
+        // widget must own that strip for the brace to exist at all.
         let arrange_timeline = TimelineView::new(
             self.playhead_beats.get(),
             f64::from(timeline_end_beats.max(1.0)),
-            36,
+            48,
         )
         .ruler_height(36)
         .header_indent(header_indent as u32)
@@ -97,6 +112,31 @@ impl HirariAmeApp {
             };
             if let Some(id) = sorted_marker_delete_ids.get(index) {
                 let _ = core.delete_marker(*id);
+            }
+        })
+        // The loop brace is the engine's real cycle range, edited by
+        // dragging the ruler band or its locator handles. A drag means
+        // intent: the cycle engages with the dragged range, snapped to
+        // the current snap division like the lane tools.
+        .loop_region_if(cycle_range)
+        .on_loop_region_change(move |start, end| {
+            let step = 4.0 / snap_division.get().max(1.0);
+            let (start, end) = cycle_range_from_drag(
+                snap_beats(start as f32, step),
+                snap_beats(end as f32, step),
+            )
+            .unwrap_or((start as f32, end as f32));
+            let Some(core) = &cycle_core else {
+                return;
+            };
+            let start_sample = core.beats_to_samples(f64::from(start));
+            let end_sample = core.beats_to_samples(f64::from(end));
+            if end_sample > start_sample
+                && core.set_cycle_range(start_sample, end_sample, true)
+            {
+                loop_enabled.set(true);
+                cycle_start_beats.set(start);
+                cycle_end_beats.set(end);
             }
         })
         .on_marker_move(move |index, beat| {

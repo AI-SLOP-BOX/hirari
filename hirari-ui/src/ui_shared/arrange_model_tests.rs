@@ -725,3 +725,15 @@ fn clip_fade_handles_hit_only_at_the_boundary() {
         "outside the clip body the gain line is not grabbable"
     );
 }
+
+#[test]
+fn cycle_drag_snaps_and_spans_either_direction() {
+    assert_eq!(snap_beats(3.97, 1.0), 4.0, "quarter snap rounds to the bar");
+    assert_eq!(snap_beats(2.24, 0.25), 2.25);
+    assert_eq!(snap_beats(1.49, 0.0), 0.0, "degenerate steps stay stable");
+    // Dragging left of the anchor still produces start < end.
+    assert_eq!(cycle_range_from_drag(8.0, 4.0), Some((4.0, 8.0)));
+    assert_eq!(cycle_range_from_drag(4.0, 8.0), Some((4.0, 8.0)));
+    // A plain ruler click without a span must not rewrite the brace.
+    assert_eq!(cycle_range_from_drag(4.0, 4.0), None);
+}

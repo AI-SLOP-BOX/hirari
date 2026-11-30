@@ -69,7 +69,8 @@ use crate::ui_shared::arrange_model::{
     last_clip_end, midi_pitch_label, note_at, parse_arrange_tracks, parse_audio_devices,
     parse_comping_takes, parse_markers, parse_midi_notes, parse_preview_catalog,
     parse_track_stacks, piano_roll_geometry, plugin_name, time_signature_at, trim_edge_at,
-    valid_time_signatures, visible_arrange_tracks, ArrangeCanvasGeometry, ArrangeMarker,
+    valid_time_signatures, visible_arrange_tracks, cycle_range_from_drag, snap_beats,
+    ArrangeCanvasGeometry, ArrangeMarker,
     ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake, LibraryAsset, MeasureStart, PianoNote,
     PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN, clip_fade_handle_at,
     clip_gain_handle_at, clip_gain_line_y,
@@ -322,6 +323,10 @@ pub struct HirariAmeApp {
     /// (true, tempo-map accurate). Clicking the readout toggles it.
     transport_time_seconds: State<bool>,
     loop_enabled: State<bool>,
+    /// Cycle range in beats, mirrored from the engine so the arrange
+    /// ruler paints the loop brace from real transport state.
+    cycle_start_beats: State<f32>,
+    cycle_end_beats: State<f32>,
     metronome_enabled: State<bool>,
     tempo: State<f32>,
     playhead_beats: State<f64>,
@@ -767,6 +772,8 @@ pub fn create_app(
         playing: context.state(false),
         transport_time_seconds: context.state(false),
         loop_enabled: context.state(false),
+        cycle_start_beats: context.state(0.0f32),
+        cycle_end_beats: context.state(0.0f32),
         metronome_enabled: context.state(false),
         tempo: context.state(120.0f32),
         playhead_beats: context.state(0.0f64),
