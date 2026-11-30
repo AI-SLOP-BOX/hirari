@@ -223,6 +223,130 @@ fn hirari_region_edit_move_for_test(
 }
 
 #[test]
+fn warp_markers_round_trip_and_normalization_and_undo_hold() {
+    let _guard = native_engine_test_guard();
+    let engine = crate::new_audio_engine();
+    let engine_ref = &*engine;
+    let unique = unique_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}-warp-source.wav"));
+    let source = source_path.to_str().unwrap();
+
+    let track_id = engine_ref.add_track(0);
+    assert!(engine_ref.bounce_project(source, 0));
+    assert!(engine_ref.add_region(track_id, source, 0.0));
+    let layout: Value = serde_json::from_str(&engine_ref.project_layout_json()).unwrap();
+    let region_id = layout
+        .as_array()
+        .and_then(|t| t.first())
+        .and_then(|t| t.get("regions"))
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .and_then(|r| r.get("id"))
+        .and_then(Value::as_u64)
+        .unwrap() as u32;
+    let region_len = layout
+        .as_array()
+        .and_then(|t| t.first())
+        .and_then(|t| t.get("regions"))
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .and_then(|r| r.get("len"))
+        .and_then(Value::as_u64)
+        .unwrap();
+
+    // Two markers retime the middle of the clip: source 1000 lands at
+    // timeline 1500 (a local stretch), source 2000 lands at 2200.
+    assert!(engine_ref.set_region_warp_markers(
+        track_id,
+        region_id,
+        &[1000, 2000],
+        &[1500, 2200],
+        &[0, 1],
+    ));
+    let read_markers = || -> Vec<(u64, u64, u8)> {
+        let layout: Value =
+            serde_json::from_str(&engine_ref.project_layout_json()).unwrap();
+        layout
+            .as_array()
+            .and_then(|t| t.first())
+            .and_then(|t| t.get("regions"))
+            .and_then(Value::as_array)
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("warp_markers"))
+            .and_then(Value::as_array)
+            .map(|markers| {
+                markers
+                    .iter()
+                    .map(|m| {
+                        (
+                            m["source_sample"].as_u64().unwrap_or(0),
+                            m["timeline_sample"].as_u64().unwrap_or(0),
+                            u8::from(m["transient"].as_bool().unwrap_or(false)),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let markers = read_markers();
+    assert_eq!(
+        markers,
+        vec![(1000, 1500, 0), (2000, 2200, 1)],
+        "the layout must publish the edited marker set verbatim"
+    );
+
+    // Out-of-order input normalizes to the same sorted set, so the engine
+    // accepts it as a no-op: callers get the same marker set either way.
+    assert!(engine_ref.set_region_warp_markers(
+        track_id,
+        region_id,
+        &[2000, 1000],
+        &[2200, 1500],
+        &[0, 0],
+    ));
+    assert_eq!(
+        read_markers(),
+        vec![(1000, 1500, 0), (2000, 2200, 0)],
+        "the normalized order is the layout truth"
+    );
+
+    // A marker beyond the region timeline length is refused: the normalize
+    // contract promises a count round-trip, so out-of-range markers never
+    // silently drop.
+    assert!(
+        !engine_ref.set_region_warp_markers(
+            track_id,
+            region_id,
+            &[1000],
+            &[region_len + 100_000],
+            &[1],
+        ),
+        "out-of-range markers must be refused, not dropped"
+    );
+    assert_eq!(
+        read_markers(),
+        vec![(1000, 1500, 0), (2000, 2200, 0)],
+        "a refused edit leaves the previous marker set untouched"
+    );
+
+    // Undo takes the marker set back to the two-marker state.
+    let _ = engine_ref.undo();
+    let after_undo = read_markers();
+    assert_eq!(
+        after_undo,
+        vec![(1000, 1500, 0), (2000, 2200, 1)],
+        "one undo must restore the previous marker set"
+    );
+
+    // Locked regions refuse marker edits.
+    assert!(engine_ref.set_region_locked(track_id, region_id, true));
+    assert!(!engine_ref.set_region_warp_markers(track_id, region_id, &[500], &[700], &[0]));
+    assert!(engine_ref.set_region_locked(track_id, region_id, false));
+
+    let _ = std::fs::remove_file(source_path);
+}
+
+#[test]
 fn slip_moves_the_source_window_while_the_timeline_footprint_stays() {
     let _guard = native_engine_test_guard();
     let engine = crate::new_audio_engine();

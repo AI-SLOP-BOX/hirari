@@ -16,6 +16,29 @@ impl HirariCore {
             .is_some_and(|e| e.set_region_trim(tid, rid, start_norm, end_norm))
     }
 
+    /// Replaces a region's warp markers from parallel slices (source,
+    /// timeline, transient). The engine normalizes, refuses locked regions
+    /// and records its own undo entry; the UI feeds it from the drag and
+    /// wraps the gesture in a transaction.
+    pub fn set_region_warp_markers(
+        &self,
+        tid: u32,
+        rid: u32,
+        source_samples: &[u64],
+        timeline_samples: &[u64],
+        transient_flags: &[u8],
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || source_samples.len() != timeline_samples.len()
+            || source_samples.len() != transient_flags.len()
+        {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|e| e.set_region_warp_markers(tid, rid, source_samples, timeline_samples, transient_flags))
+    }
+
     pub fn set_region_warp_ratio(&self, tid: u32, rid: u32, ratio: f64) -> bool {
         if !ratio.is_finite() || !(0.5..=2.0).contains(&ratio) {
             return false;

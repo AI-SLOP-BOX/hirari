@@ -302,6 +302,7 @@ fn clip_at_finds_clip_under_point() {
                 loop_count: 1,
                 muted: false,
                 locked: false,
+                warp_markers: Vec::new(),
 
                 gain: 1.0,
             },
@@ -324,6 +325,7 @@ fn clip_at_finds_clip_under_point() {
                 loop_count: 1,
                 muted: false,
                 locked: false,
+                warp_markers: Vec::new(),
 
                 gain: 1.0,
             },
@@ -382,6 +384,7 @@ fn trim_edge_only_on_wide_clip_edges() {
         loop_count: 1,
                 muted: false,
                 locked: false,
+                warp_markers: Vec::new(),
         gain: 1.0,
     };
     assert_eq!(trim_edge_at(&geometry, &clip, 137.0), Some(TrimEdge::Left));
@@ -607,6 +610,7 @@ fn last_clip_end_spans_all_lanes() {
                 loop_count: 1,
                 muted: false,
                 locked: false,
+                warp_markers: Vec::new(),
 
                 gain: 1.0,
             }],
@@ -645,6 +649,7 @@ fn last_clip_end_spans_all_lanes() {
                 loop_count: 1,
                 muted: false,
                 locked: false,
+                warp_markers: Vec::new(),
 
                 gain: 1.0,
             }],
@@ -695,6 +700,7 @@ fn clip_fade_handles_hit_only_at_the_boundary() {
         loop_count: 1,
                 muted: false,
                 locked: false,
+                warp_markers: Vec::new(),
         pitch_semitones: 0.0,
     };
     let (clip_x, clip_y, clip_width, _) =

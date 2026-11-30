@@ -608,6 +608,8 @@ pub struct HirariAmeApp {
     /// y sets gain), separate state from the big dock drag.
     strip_eq_drag: Option<crate::ameui::shell::draw_eq::EqDockDrag>,
     strip_eq_click: Option<(crate::ameui::shell::draw_eq::EqDockTarget, std::time::Instant)>,
+    /// Warp tool drag state: working marker list plus the owned index.
+    warp_working: Option<crate::ameui::shell::warp_pointer::WarpDrag>,
     mixer_canvas_height: f32,
     mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
@@ -983,6 +985,7 @@ pub fn create_app(
     eq_dock_click: None,
     strip_eq_drag: None,
     strip_eq_click: None,
+    warp_working: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),

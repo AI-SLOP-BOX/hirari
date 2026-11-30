@@ -248,6 +248,14 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
             match event.phase {
                 CanvasPointerPhase::Down => {
                     let tool = self.arrange_tool.get();
+                    if tool == 8
+                        && (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        if self.warp_down(event.x, event.y) {
+                            return true;
+                        }
+                    }
                     if tool == 2
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width
@@ -837,6 +845,9 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         }
                         self.pan_last_x = event.x;
                         true
+                    } else if self.warp_working.is_some() {
+                        self.warp_move(event.x);
+                        true
                     } else if self.seeking {
                         match self.down_mode {
                             LaneDrag::Hold => true,
@@ -987,6 +998,9 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                 }
                             }
                         }
+                    }
+                    if self.warp_working.take().is_some() {
+                        self.warp_up();
                     }
                     self.seeking = false;
                     self.panning = false;

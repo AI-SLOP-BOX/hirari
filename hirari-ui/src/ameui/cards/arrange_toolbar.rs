@@ -151,6 +151,7 @@ impl HirariAmeApp {
             (4, "Link clips", "link"),
             (6, "Mute clips", "mute"),
             (7, "Lock clips", "lock"),
+            (8, "Warp markers", "pitch"),
         ] {
             let tool_state = self.arrange_tool.clone();
             let auto_state = self.auto_mode.clone();

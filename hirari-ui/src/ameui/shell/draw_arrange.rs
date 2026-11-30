@@ -966,6 +966,46 @@ impl HirariAmeApp {
                         );
                     }
                 }
+                // Warp markers: diamonds pinned at each marker's timeline
+                // position (source anchors from the engine map). Shown
+                // whenever the clip carries markers; the warp tool makes
+                // them grabbable targets, so the paint is always live.
+                if !clip.midi && !clip.warp_markers.is_empty() {
+                    if let Some(core) = self.core.as_ref() {
+                        let region_start =
+                            core.beats_to_samples(f64::from(clip.start_beat.max(0.0)));
+                        for (source, timeline) in &clip.warp_markers {
+                            let _ = source;
+                            let beat = core.samples_to_beats(region_start + *timeline);
+                            let x = x_for_beat(beat as f32);
+                            if x < clip_x || x > clip_x + clip_width {
+                                continue;
+                            }
+                            let y_mid = clip_y + clip_height / 2.0;
+                            let half = 3.5;
+                            let mut diamond = vello::kurbo::BezPath::new();
+                            diamond.move_to((x, y_mid - half));
+                            diamond.line_to((x + half, y_mid));
+                            diamond.line_to((x, y_mid + half));
+                            diamond.line_to((x - half, y_mid));
+                            diamond.close_path();
+                            scene.fill(
+                                Fill::NonZero,
+                                Affine::IDENTITY,
+                                Color::from_rgba8(255, 208, 138, 235),
+                                None,
+                                &diamond,
+                            );
+                            scene.stroke(
+                                &Stroke::new(0.8),
+                                Affine::IDENTITY,
+                                Color::from_rgba8(40, 38, 55, 235),
+                                None,
+                                &diamond,
+                            );
+                        }
+                    }
+                }
             }
             // Overlap crossfade zones mirror the engine's auto-derive
             // contract: two unmuted clips that share timeline time are

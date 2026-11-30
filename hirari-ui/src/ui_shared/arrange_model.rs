@@ -112,6 +112,11 @@ pub struct ArrangeClip {
     /// Region lock; the lock tool toggles it and the engine refuses
     /// every edit on a locked clip (move, trim, delete, scalar edits).
     pub locked: bool,
+    /// Warp markers (source sample, timeline sample relative to the
+    /// region start). The warp tool edits them through
+    /// `set_region_warp_markers`; playback honors them through the
+    /// spectral stretch path.
+    pub warp_markers: Vec<(u64, u64)>,
 }
 
 /// One arrangement lane reduced to what the timeline draws, plus the
@@ -414,6 +419,16 @@ struct RegionLayout {
     pitch_preserve_warp: bool,
     #[serde(default = "default_loop_count")]
     loop_count: u32,
+    #[serde(default)]
+    warp_markers: Vec<WarpMarkerLayout>,
+}
+
+#[derive(Deserialize)]
+struct WarpMarkerLayout {
+    #[serde(default)]
+    source_sample: u64,
+    #[serde(default)]
+    timeline_sample: u64,
 }
 
 fn default_warp_ratio() -> f64 {
@@ -573,6 +588,11 @@ pub fn parse_arrange_tracks(
                         gain: region.clip_gain.clamp(0.0, 2.0),
                         muted: region.muted,
                         locked: region.locked,
+                        warp_markers: region
+                            .warp_markers
+                            .iter()
+                            .map(|marker| (marker.source_sample, marker.timeline_sample))
+                            .collect(),
                     }
                 })
                 .collect();
