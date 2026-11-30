@@ -113,10 +113,15 @@ pub struct ArrangeClip {
     /// every edit on a locked clip (move, trim, delete, scalar edits).
     pub locked: bool,
     /// Warp markers (source sample, timeline sample relative to the
-    /// region start). The warp tool edits them through
+    /// region start). Source coordinates live in the media domain
+    /// (0..source_length); timeline coordinates in project samples
+    /// (0..one playback pass). The warp tool edits them through
     /// `set_region_warp_markers`; playback honors them through the
     /// spectral stretch path.
     pub warp_markers: Vec<(u64, u64)>,
+    /// The trim window's length in source (media) samples, the domain
+    /// of the warp markers' source coordinates. Zero means unknown.
+    pub source_length: u64,
 }
 
 /// One arrangement lane reduced to what the timeline draws, plus the
@@ -616,6 +621,7 @@ pub fn parse_arrange_tracks(
                             .iter()
                             .map(|marker| (marker.source_sample, marker.timeline_sample))
                             .collect(),
+                        source_length: region.source_length,
                     }
                 })
                 .collect();

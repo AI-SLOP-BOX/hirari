@@ -11,8 +11,13 @@ use crate::ui_shared::arrange_model::ArrangeClip;
 pub(in crate::ameui) struct WarpDrag {
     pub track_id: u32,
     pub clip_id: i32,
-    /// Single-pass timeline length in samples, the marker domain.
+    /// Single-pass timeline length in project samples, the markers'
+    /// timeline domain.
     pub span_samples: u64,
+    /// The trim window's length in media samples, the markers' source
+    /// domain. Different from `span_samples` whenever the media's own
+    /// rate or window differs from the project's.
+    pub source_window: u64,
     pub drag_index: usize,
     pub markers: Vec<(u64, u64)>,
 }
@@ -44,11 +49,22 @@ impl HirariAmeApp {
         end.saturating_sub(start)
     }
 
-    /// Source sample for a timeline offset through the marker map
-    /// (implicit 0,0 and span,span endpoints; piecewise linear).
-    fn warp_source_at(&self, markers: &[(u64, u64)], timeline: u64, span: u64) -> u64 {
+    /// Source sample (media domain) for a timeline offset (project
+    /// samples) through the marker map. The un-warped baseline maps the
+    /// pass linearly onto the source window: implicit (0,0) and
+    /// (source_window, span) endpoints, piecewise linear between.
+    fn warp_source_at(
+        &self,
+        markers: &[(u64, u64)],
+        timeline: u64,
+        span: u64,
+        source_window: u64,
+    ) -> u64 {
+        if source_window == 0 || span == 0 {
+            return 0;
+        }
         if markers.is_empty() {
-            return timeline.min(span);
+            return (u128::from(timeline) * u128::from(source_window) / u128::from(span)) as u64;
         }
         let mut sorted: Vec<(u64, u64)> = markers.to_vec();
         sorted.sort_by_key(|marker| marker.1);
@@ -57,8 +73,12 @@ impl HirariAmeApp {
             points.push((0, 0));
         }
         points.extend(sorted);
-        if points.last().map(|(source, _)| *source < span).unwrap_or(true) {
-            points.push((span, span));
+        if points
+            .last()
+            .map(|(source, _)| *source < source_window)
+            .unwrap_or(true)
+        {
+            points.push((source_window, span));
         }
         for pair in points.windows(2) {
             let (source_a, timeline_a) = pair[0];
@@ -78,7 +98,18 @@ impl HirariAmeApp {
                     as u64;
             }
         }
-        span
+        source_window
+    }
+
+    /// The trim window's length in media samples, the markers' source
+    /// domain. Zero falls back to the pass length (the historical
+    /// same-rate assumption).
+    fn warp_source_window(&self, clip: &ArrangeClip, span: u64) -> u64 {
+        if clip.source_length > 0 {
+            clip.source_length
+        } else {
+            span
+        }
     }
 
     /// Press on an audio clip under the warp tool: grab the nearest marker
@@ -114,6 +145,10 @@ impl HirariAmeApp {
         if span == 0 {
             return false;
         }
+        let source_window = self.warp_source_window(&clip, span);
+        if source_window == 0 {
+            return false;
+        }
         let markers = clip.warp_markers.clone();
         let beat_for_sample = |sample: u64| -> f64 {
             let start = core.beats_to_samples(f64::from(clip.start_beat.max(0.0)));
@@ -140,7 +175,7 @@ impl HirariAmeApp {
                 // A new marker is anchored at the source position the map
                 // says lives under this timeline point.
                 let mut markers = markers.clone();
-                let source = self.warp_source_at(&markers, pressed, span);
+                let source = self.warp_source_at(&markers, pressed, span, source_window);
                 markers.push((source, pressed));
                 markers.sort_by_key(|marker| marker.1);
                 // Two markers may not share a source; nudge the new
@@ -182,7 +217,10 @@ impl HirariAmeApp {
         let valid = markers
             .iter()
             .map(|&(source, timeline)| {
-                (source.min(span.saturating_sub(1)).max(1), timeline.min(span.saturating_sub(1)).max(1))
+                (
+                    source.min(source_window.saturating_sub(1)).max(1),
+                    timeline.min(span.saturating_sub(1)).max(1),
+                )
             })
             .collect::<Vec<_>>();
         let mut deduped: Vec<(u64, u64)> = Vec::new();
@@ -217,6 +255,7 @@ impl HirariAmeApp {
             track_id,
             clip_id,
             span_samples: span,
+            source_window,
             drag_index,
             markers: deduped.clone(),
         });

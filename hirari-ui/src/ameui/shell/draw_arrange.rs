@@ -792,6 +792,103 @@ impl HirariAmeApp {
                                 .min(((clip_width - 10.0) / peak_spacing) as usize)
                                 .max(1);
                             let bin_width = (clip_width - 10.0) / visible_bins as f64;
+                            // Warp markers redistribute where each source
+                            // moment lands on the timeline. The draw maps
+                            // every visual bin through the same
+                            // piecewise-linear map playback uses, so the
+                            // silhouette shows the stretched material, not
+                            // the unstretched file.
+                            let warp_map: Option<(Vec<(f32, f32)>, f32, f32)> =
+                                if !clip.warp_markers.is_empty() {
+                                    let source_window =
+                                        if clip.source_length > 0 {
+                                            clip.source_length as f32
+                                        } else {
+                                            0.0
+                                        };
+                                    let pass: Option<f32> = self.core.as_ref().map(|core| {
+                                        let start = core
+                                            .beats_to_samples(f64::from(clip.start_beat.max(0.0)));
+                                        let single_pass = f64::from(clip.start_beat)
+                                            + f64::from(clip.length_beats)
+                                                / f64::from(clip.loop_count.max(1));
+                                        (core.beats_to_samples(single_pass
+                                                .max(f64::from(clip.start_beat)))
+                                            - start) as f32
+                                    });
+                                    match (pass, source_window > 0.0) {
+                                        (Some(pass), true) if pass > 0.0 => {
+                                            let mut sorted: Vec<(f32, f32)> = clip
+                                                .warp_markers
+                                                .iter()
+                                                .map(|(source, timeline)| {
+                                                    (
+                                                        *source as f32 / source_window,
+                                                        *timeline as f32 / pass,
+                                                    )
+                                                })
+                                                .collect();
+                                            sorted.sort_by(|a, b| {
+                                                a.1.partial_cmp(&b.1)
+                                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                            });
+                                            let mut points: Vec<(f32, f32)> =
+                                                Vec::with_capacity(sorted.len() + 2);
+                                            if sorted
+                                                .first()
+                                                .map(|(source, _)| *source > 0.0)
+                                                .unwrap_or(true)
+                                            {
+                                                points.push((0.0, 0.0));
+                                            }
+                                            points.extend(sorted);
+                                            if points
+                                                .last()
+                                                .map(|(source, _)| *source < 1.0)
+                                                .unwrap_or(true)
+                                            {
+                                                points.push((1.0, 1.0));
+                                            }
+                                            Some((points, span, source_window))
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                            let warp_source_fraction = |warp_map: &Option<(
+                                Vec<(f32, f32)>,
+                                f32,
+                                f32,
+                            )>,
+                                loop_fraction: f32|
+                             -> f32 {
+                                match warp_map {
+                                    Some((points, _span, source_window)) => {
+                                        let upper = points
+                                            .partition_point(|(_, timeline)| *timeline <= loop_fraction);
+                                        let (left, right) = if upper == 0 {
+                                            (&points[0], &points[1])
+                                        } else if upper >= points.len() {
+                                            (
+                                                &points[points.len() - 2],
+                                                &points[points.len() - 1],
+                                            )
+                                        } else {
+                                            (&points[upper - 1], &points[upper])
+                                        };
+                                        let timeline_delta = right.1 - left.1;
+                                        if timeline_delta <= 0.0 {
+                                            return left.0;
+                                        }
+                                        let fraction =
+                                            (loop_fraction - left.1) / timeline_delta;
+                                        let mapped = left.0 + fraction * (right.0 - left.0);
+                                        mapped.clamp(0.0, *source_window) / *source_window
+                                    }
+                                    None => loop_fraction,
+                                }
+                            };
                             let mut upper = Vec::with_capacity(visible_bins + 1);
                             let mut lower = Vec::with_capacity(visible_bins + 1);
                             for pair in 0..visible_bins {
@@ -801,14 +898,14 @@ impl HirariAmeApp {
                                 // repeated clip shows repeated waveform detail.
                                 let loop_position = fraction * clip.loop_count.max(1) as f32;
                                 let loop_fraction = loop_position.fract();
-                                let source = if clip.reverse {
-                                    ((trim_end - loop_fraction * span) * source_bins as f32)
-                                        .floor()
+                                let mapped = if clip.reverse {
+                                    1.0 - warp_source_fraction(&warp_map, loop_fraction)
                                 } else {
-                                    ((trim_start + loop_fraction * span) * source_bins as f32)
-                                        .floor()
-                                }
-                                .min(source_bins.saturating_sub(1) as f32)
+                                    warp_source_fraction(&warp_map, loop_fraction)
+                                };
+                                let source = ((trim_start + mapped * span) * source_bins as f32)
+                                    .floor()
+                                    .min(source_bins.saturating_sub(1) as f32)
                                     as usize;
                                 if points.len() < (source + 1) * 2 {
                                     continue;

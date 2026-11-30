@@ -73,6 +73,7 @@ impl HirariAmeApp {
                     muted: false,
                     locked: false,
                     warp_markers: Vec::new(),
+                    source_length: 0,
                 });
             }
         }
