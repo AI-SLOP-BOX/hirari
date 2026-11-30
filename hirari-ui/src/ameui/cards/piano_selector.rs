@@ -127,6 +127,62 @@ impl HirariAmeApp {
                 }
             });
         piano_tool_buttons.push(swing_button.into());
+        // Selection-scoped edits through the UI note-contract replace (one
+        // undo entry per press): Q-SEL snaps only the selected note's
+        // start, TR- / TR+ transpose it by a semitone. The engine-wide
+        // transforms above stay the track-level tools.
+        let qsel_core = self.core.clone();
+        let qsel_notes = self.piano_notes.clone();
+        let qsel_selected = self.selected_note.clone();
+        let qsel_track = self.piano_track.clone();
+        let qsel_snap = self.arrange_snap_division.clone();
+        let qsel_button = ButtonView::new("Q-SEL")
+            .action_id("piano.quantize_selection")
+            .secondary()
+            .tooltip("Snap the selected note's start to the grid (one undo entry)")
+            .on_press(move |_| {
+                let Some(index) = qsel_selected.get() else { return };
+                let Some(core) = &qsel_core else { return };
+                let track_id = qsel_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                let mut notes = qsel_notes.get();
+                let Some(note) = notes.get_mut(index) else { return };
+                if note.track_id != track_id {
+                    return;
+                }
+                let step = 4.0 / f64::from(qsel_snap.get().max(1.0));
+                note.start_beat = ((f64::from(note.start_beat) / step).round() * step) as f32;
+                replace_notes(core, &qsel_notes, notes);
+            });
+        piano_tool_buttons.push(qsel_button.into());
+        for (label, delta) in [("TR-", -1), ("TR+", 1)] {
+            let transpose_core = self.core.clone();
+            let transpose_notes = self.piano_notes.clone();
+            let transpose_selected = self.selected_note.clone();
+            let transpose_track = self.piano_track.clone();
+            let button = ButtonView::new(label)
+                .action_id(format!("piano.transpose.{label}"))
+                .secondary()
+                .tooltip("Transpose the selected note by one semitone")
+                .on_press(move |_| {
+                    let Some(index) = transpose_selected.get() else { return };
+                    let Some(core) = &transpose_core else { return };
+                    let track_id = transpose_track.get();
+                    if track_id == 0 {
+                        return;
+                    }
+                    let mut notes = transpose_notes.get();
+                    let Some(note) = notes.get_mut(index) else { return };
+                    if note.track_id != track_id {
+                        return;
+                    }
+                    note.pitch = note.pitch.saturating_add_signed(delta).clamp(1, 127);
+                    replace_notes(core, &transpose_notes, notes);
+                });
+            piano_tool_buttons.push(button.into());
+        }
         for (label, delta) in [("VEL-", -1), ("VEL+", 1)] {
             let velocity_core = self.core.clone();
             let velocity_notes = self.piano_notes.clone();
