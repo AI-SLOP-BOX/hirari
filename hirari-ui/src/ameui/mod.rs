@@ -318,6 +318,9 @@ pub struct HirariAmeApp {
     exit_requested: State<bool>,
     plots: PlotFrameStore,
     playing: State<bool>,
+    /// Transport readout mode: bars/beat/tick (false) or minutes:seconds
+    /// (true, tempo-map accurate). Clicking the readout toggles it.
+    transport_time_seconds: State<bool>,
     loop_enabled: State<bool>,
     metronome_enabled: State<bool>,
     tempo: State<f32>,
@@ -755,6 +758,7 @@ pub fn create_app(
         core,
         plots: PlotFrameStore::default(),
         playing: context.state(false),
+        transport_time_seconds: context.state(false),
         loop_enabled: context.state(false),
         metronome_enabled: context.state(false),
         tempo: context.state(120.0f32),

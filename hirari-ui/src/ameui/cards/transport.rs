@@ -28,6 +28,23 @@ impl HirariAmeApp {
         let beat_number = beat_position.floor() as u32 + 1;
         let tick_digit = (beat_position.fract() * 10.0).round().clamp(0.0, 9.0) as u32;
         let musical_position = format!("{}.{}.{}", measure.number, beat_number, tick_digit);
+        // The tempo map runs in the engine's beat->sample integration, so the
+        // seconds readout is exact even under tempo ramps: playhead beat ->
+        // sample -> wall time, never a per-section approximation.
+        let seconds = if sample_rate > 0.0 {
+            self.core
+                .as_ref()
+                .map(|core| core.beats_to_samples(beats.max(0.0)) as f64 / sample_rate)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let seconds_position = format!(
+            "{}:{:04.1}",
+            (seconds / 60.0).floor(),
+            seconds % 60.0
+        );
+        let show_seconds = self.transport_time_seconds.get();
         let (numerator, denominator) = time_signature_at(&time_signatures, beats.max(0.0) as f32);
         let time_signature = format!("{numerator}/{denominator}");
         let play_core = self.core.clone();
@@ -198,15 +215,32 @@ impl HirariAmeApp {
         // 23px and "299.9" at 18px. The old 108/78px frames truncated both —
         // the tempo readout rendered as "12…" for 120 BPM — and the position
         // digits painted over the tempo control next door.
-        let position = View::Stack {
+        let position_stack = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
-            children: vec![
-                View::Text(musical_position).font_size(23),
-                View::Caption("BAR · BEAT · TICK".to_owned()).font_size(9),
-            ],
+            children: if show_seconds {
+                vec![
+                    View::Text(seconds_position).font_size(23),
+                    View::Caption("MIN · SEC".to_owned()).font_size(9),
+                ]
+            } else {
+                vec![
+                    View::Text(musical_position).font_size(23),
+                    View::Caption("BAR · BEAT · TICK".to_owned()).font_size(9),
+                ]
+            },
         }
         .frame(Some(120), Some(48));
+        // Clicking the readout flips the display between bars and seconds,
+        // the way every console DAW swaps its primary time readout.
+        let time_mode_state = self.transport_time_seconds.clone();
+        let position = ButtonView::new("")
+            .content(position_stack)
+            .ghost()
+            .tooltip("Toggle bars/seconds time display")
+            .action_id("transport.time_mode")
+            .on_press(move |_| time_mode_state.set(!time_mode_state.get()))
+            .into();
         let tempo_value = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
