@@ -1561,8 +1561,40 @@ impl App for HirariAmeApp {
             self.show_spotlight.set(!self.show_spotlight.get());
             return true;
         }
+        // Cubase-standard undo: Cmd/Ctrl+Z steps back, Shift inverts to
+        // redo. Only fires when no text field owns the keyboard.
+        if (modifiers.control || modifiers.super_key) && matches!(key, "z" | "Z") {
+            if let Some(core) = &self.core {
+                if modifiers.shift {
+                    core.redo();
+                } else {
+                    core.undo();
+                }
+                self.refresh_arrange_state(core);
+            }
+            return true;
+        }
         if modifiers.control || modifiers.alt || modifiers.super_key {
             return false;
+        }
+        // Click toggle, as Cubase's C.
+        if matches!(key, "c" | "C") {
+            if let Some(core) = &self.core {
+                let click = !core.is_metronome_enabled();
+                core.set_metronome_enabled(click);
+                self.metronome_enabled.set(click);
+            }
+            return true;
+        }
+        // +/- zoom the arrange, anchored mid-viewport like the toolbar
+        // buttons.
+        if matches!(key, "=" | "+" | "-") {
+            let width = self.arrange_canvas_width.get() as f32;
+            if width > 0.0 {
+                let center = self.arrange_geometry.header_width + width * 0.5;
+                self.zoom_arrange_at(center, if key == "-" { 0.8 } else { 1.25 });
+            }
+            return true;
         }
         match key {
             "Named(Space)" => {

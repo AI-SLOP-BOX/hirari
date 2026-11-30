@@ -183,8 +183,12 @@ mod parameter_probe_process_tests {
             "(sleep 5; printf survived > '{}') >/dev/null 2>&1 & printf '{{\"parameters\":[]}}'",
             marker.display()
         );
+        // The probe budget only bounds how long the trivial printf may
+        // take; a loaded box can exceed 2s just spawning, and a timeout
+        // would (correctly) kill the group and hide the descendant logic
+        // under test. Keep the kill window (sleep 5) far beyond the read.
         assert_eq!(
-            run_script(&body, Duration::from_secs(2), 1024).as_deref(),
+            run_script(&body, Duration::from_secs(10), 1024).as_deref(),
             Some("{\"parameters\":[]}")
         );
         std::thread::sleep(Duration::from_millis(400));
