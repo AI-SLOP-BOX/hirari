@@ -15,6 +15,8 @@ impl HirariAmeApp {
             .or_else(|| tracks.first());
         let Some(track) = track else {
             return View::CardStyled {
+                top_radius: None,
+                bottom_radius: None,
                 children: vec![View::VStack(vec![
                     View::Text("EQUALIZER".to_owned()),
                     View::Caption("Create a track to add EQ".to_owned()),
@@ -139,6 +141,8 @@ impl HirariAmeApp {
             expand_eq.into(),
         ]);
         let eq_card = View::CardStyled {
+            top_radius: None,
+            bottom_radius: None,
             children: vec![View::VStack(vec![title, chart])],
             padding: Some(7),
             spacing: Some(0),

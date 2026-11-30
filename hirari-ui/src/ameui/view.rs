@@ -29,6 +29,8 @@ fn frosted_frame(
     blur: u32,
 ) -> View {
     let panel = View::CardStyled {
+        top_radius: None,
+        bottom_radius: None,
         children,
         padding: Some(padding),
         spacing: Some(spacing),
@@ -1087,6 +1089,8 @@ impl HirariAmeApp {
                     .ghost();
                 let button: View = if label == "Library" {
                     View::CardStyled {
+                        top_radius: None,
+                        bottom_radius: None,
                         children: vec![button.ghost().into()],
                         padding: Some(1),
                         spacing: Some(0),

@@ -58,6 +58,8 @@ impl HirariAmeApp {
         };
         let route_field = |value: &str| {
             View::CardStyled {
+                top_radius: None,
+                bottom_radius: None,
                 children: vec![View::HStack(vec![
                     View::Text(value.to_owned()).font_size(12),
                     View::Spacer,
@@ -83,6 +85,8 @@ impl HirariAmeApp {
         };
         let value_field = |value: String| {
             View::CardStyled {
+                top_radius: None,
+                bottom_radius: None,
                 children: vec![View::Text(value).font_size(11)],
                 padding: Some(4),
                 spacing: Some(0),
@@ -106,6 +110,8 @@ impl HirariAmeApp {
         let track_tab_page = arrange_page.clone();
         let fx_tab_page = arrange_page.clone();
         let tabs = View::CardStyled {
+            top_radius: None,
+            bottom_radius: None,
             children: vec![View::HStack(vec![
                 View::from(
                     ButtonView::new("TRACK")
@@ -210,6 +216,8 @@ impl HirariAmeApp {
                 .frame(Some(52), None),
             View::Spacer,
             View::CardStyled {
+                top_radius: None,
+                bottom_radius: None,
                 children: vec![View::HStack(vec![
                     View::from(monitor_button("Auto", 0)).frame(Some(52), Some(28)),
                     View::from(monitor_button("In", 1)).frame(Some(36), Some(28)),
@@ -327,6 +335,8 @@ impl HirariAmeApp {
                 _ => ("•", "#6C68A5"),
             };
             let send_badge = View::CardStyled {
+                top_radius: None,
+                bottom_radius: None,
                 children: vec![View::Text(send_letter.to_owned()).font_size(11)],
                 padding: Some(0),
                 spacing: Some(0),
@@ -429,6 +439,8 @@ impl HirariAmeApp {
                 fx_rows.push(View::HStack(vec![
                     View::Spacer.frame(Some(4), None),
                     View::CardStyled {
+                        top_radius: None,
+                        bottom_radius: None,
                         children: vec![fx_row],
                         padding: Some(5),
                         spacing: Some(3),
