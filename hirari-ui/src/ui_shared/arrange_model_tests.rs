@@ -250,6 +250,22 @@ fn canvas_zoom_and_scroll_are_clamped() {
 }
 
 #[test]
+fn region_mute_parses_from_the_layout_json() {
+    // The engine publishes per-region "muted" in the layout JSON and the
+    // arrange model must round-trip it so the mute tool and the ghost
+    // paint agree with what the audio path will do.
+    let json = r#"[{"id":7,"name":"A","type":"Audio","volume":1.0,"pan":0.0,"mute":false,
+        "regions":[{"id":3,"name":"Take","start":256,"len":2048,"muted":true},
+                   {"id":4,"name":"Live","start":4096,"len":2048}]}]"#;
+    let tracks = parse_arrange_tracks(json, |samples| samples as f64 / 512.0);
+    assert_eq!(tracks.len(), 1);
+    let clips = &tracks[0].clips;
+    assert_eq!(clips.len(), 2);
+    assert!(clips[0].muted, "engine-declared mute must reach the clip");
+    assert!(!clips[1].muted, "default parse stays unmuted");
+}
+
+#[test]
 fn clip_at_finds_clip_under_point() {
     let tracks = vec![ArrangeTrack {
         id: 7,
@@ -284,6 +300,7 @@ fn clip_at_finds_clip_under_point() {
                 pitch_preserve_warp: false,
 
                 loop_count: 1,
+                muted: false,
 
                 gain: 1.0,
             },
@@ -304,6 +321,7 @@ fn clip_at_finds_clip_under_point() {
                 pitch_preserve_warp: false,
 
                 loop_count: 1,
+                muted: false,
 
                 gain: 1.0,
             },
@@ -360,6 +378,7 @@ fn trim_edge_only_on_wide_clip_edges() {
         warp_ratio: 1.0,
         pitch_preserve_warp: false,
         loop_count: 1,
+                muted: false,
         gain: 1.0,
     };
     assert_eq!(trim_edge_at(&geometry, &clip, 137.0), Some(TrimEdge::Left));
@@ -583,6 +602,7 @@ fn last_clip_end_spans_all_lanes() {
                 pitch_preserve_warp: false,
 
                 loop_count: 1,
+                muted: false,
 
                 gain: 1.0,
             }],
@@ -619,6 +639,7 @@ fn last_clip_end_spans_all_lanes() {
                 pitch_preserve_warp: false,
 
                 loop_count: 1,
+                muted: false,
 
                 gain: 1.0,
             }],
@@ -667,6 +688,7 @@ fn clip_fade_handles_hit_only_at_the_boundary() {
         pitch_preserve_warp: true,
         gain: 1.0,
         loop_count: 1,
+                muted: false,
         pitch_semitones: 0.0,
     };
     let (clip_x, clip_y, clip_width, _) =

@@ -149,6 +149,7 @@ impl HirariAmeApp {
             (2, "Split audio clips", "scissors"),
             (3, "Duplicate clips", "duplicate"),
             (4, "Link clips", "link"),
+            (6, "Mute clips", "mute"),
         ] {
             let tool_state = self.arrange_tool.clone();
             let auto_state = self.auto_mode.clone();

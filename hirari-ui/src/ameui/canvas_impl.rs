@@ -326,6 +326,56 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         self.refresh_arrange_state(&core);
                         return true;
                     }
+                    // Mute tool: click a clip to flip its region mute (the
+                    // click-solo of arrangement editing; one undo entry per
+                    // toggle like the inspector).
+                    if tool == 6
+                        && (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        let tracks = visible_arrange_tracks(self.tracks.get());
+                        let Some((track_id, clip_id)) = clip_at(
+                            &tracks,
+                            &self.arrange_geometry,
+                            event.x as f32,
+                            event.y as f32,
+                        )
+                        .filter(|(_, clip_id)| *clip_id > 0) else {
+                            return true;
+                        };
+                        let Some(core) = self.core.clone() else {
+                            return true;
+                        };
+                        if self.arrange_locked.get() {
+                            return true;
+                        }
+                        let muted = tracks
+                            .iter()
+                            .find(|track| track.id == track_id)
+                            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                            .map(|clip| clip.muted)
+                            .unwrap_or(false);
+                        core.begin_undo_transaction(if muted {
+                            "Unmute Clips"
+                        } else {
+                            "Mute Clips"
+                        });
+                        let applied = core.set_region_muted(track_id, clip_id as u32, !muted);
+                        if applied {
+                            let _ = core.end_undo_transaction();
+                            self.selected_clip.set(Some((track_id, clip_id)));
+                            self.status.set(if muted {
+                                "CLIP UNMUTED".to_owned()
+                            } else {
+                                "CLIP MUTED".to_owned()
+                            });
+                            self.refresh_arrange_state(&core);
+                        } else {
+                            let _ = core.abort_undo_transaction();
+                            self.status.set("CLIP MUTE REJECTED".to_owned());
+                        }
+                        return true;
+                    }
                     if matches!(tool, 3 | 4)
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width

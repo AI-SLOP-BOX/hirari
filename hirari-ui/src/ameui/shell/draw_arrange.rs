@@ -562,16 +562,21 @@ impl HirariAmeApp {
                 // A shared SVG body gives all clips the same rounded silhouette,
                 // top glint and lower edge. Track colour is data, while the shape
                 // stays an independently editable component asset.
+                // A muted clip keeps its place in the arrangement but drops
+                // to a ghost fill with an M badge — the region is still
+                // there, it is just not contributing audio.
+                let body_alpha = if clip.muted {
+                    if selected { 52 } else { 38 }
+                } else if selected {
+                    140
+                } else {
+                    104
+                };
                 if let Some(body) = clip_paths.first() {
                     scene.fill(
                         Fill::NonZero,
                         clip_fit,
-                        Color::from_rgba8(
-                            track.color[0],
-                            track.color[1],
-                            track.color[2],
-                            if selected { 140 } else { 104 },
-                        ),
+                        Color::from_rgba8(track.color[0], track.color[1], track.color[2], body_alpha),
                         None,
                         body,
                     );
@@ -596,6 +601,37 @@ impl HirariAmeApp {
                         None,
                         highlight,
                     );
+                }
+                if clip.muted {
+                    let badge = RoundedRect::new(
+                        clip_x + 3.0,
+                        clip_y + clip_height - 13.0,
+                        clip_x + 13.0,
+                        clip_y + clip_height - 3.0,
+                        2.5,
+                    );
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(214, 118, 142, 210),
+                        None,
+                        &badge,
+                    );
+                    if let Some(canvas_context) = Some(context) {
+                        canvas_context.draw_text_in_rect(
+                            scene,
+                            &bounds,
+                            "M",
+                            clip_x + 3.0,
+                            clip_y + clip_height - 13.0,
+                            10.0,
+                            10.0,
+                            8.0,
+                            Color::from_rgb8(24, 22, 35),
+                            None,
+                            CanvasTextVAlign::Center,
+                        );
+                    }
                 }
                 if let Some(lower_edge) = clip_paths.get(2) {
                     scene.stroke(

@@ -106,6 +106,9 @@ pub struct ArrangeClip {
     pub pitch_semitones: f32,
     /// Loop count from the engine layout.
     pub loop_count: u32,
+    /// Region mute; the mute tool and inspector toggle it through
+    /// `set_region_muted`.
+    pub muted: bool,
 }
 
 /// One arrangement lane reduced to what the timeline draws, plus the
@@ -391,6 +394,8 @@ struct RegionLayout {
     #[serde(default)]
     reverse: bool,
     #[serde(default)]
+    muted: bool,
+    #[serde(default)]
     fade_in_samples: u64,
     #[serde(default)]
     fade_out_samples: u64,
@@ -561,6 +566,7 @@ pub fn parse_arrange_tracks(
                         pitch_preserve_warp: region.pitch_preserve_warp,
                         loop_count,
                         gain: region.clip_gain.clamp(0.0, 2.0),
+                        muted: region.muted,
                     }
                 })
                 .collect();

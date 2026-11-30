@@ -65,6 +65,7 @@ impl HirariAmeApp {
                     gain: 1.0,
                     pitch_semitones: 0.0,
                     loop_count: 1,
+                    muted: false,
                 });
             }
         }
