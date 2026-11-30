@@ -12,6 +12,9 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
         if canvas_id == "eq_dock" {
             return self.on_eq_dock_pointer(event);
         }
+        if canvas_id == "tempo_graph" {
+            return self.on_tempo_graph_pointer(event);
+        }
         if canvas_id == "mixer_dock" {
             // The strip's EQ thumbnail is a direct-manipulation surface;
             // it must win before the generic strip rows claim the press.
@@ -1015,6 +1018,10 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
         }
         if canvas_id == "eq_dock" {
             self.draw_eq_dock(scene, bounds, context);
+            return;
+        }
+        if canvas_id == "tempo_graph" {
+            self.draw_tempo_graph(scene, bounds, context);
             return;
         }
         if canvas_id == "master_meter" {

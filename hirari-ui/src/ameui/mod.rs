@@ -513,6 +513,12 @@ pub struct HirariAmeApp {
     tempo_event_selected: State<u32>,
     /// Ramp mode for the next ADD EVT: true = linear ramp, false = step.
     tempo_event_ramp: State<bool>,
+    /// Tempo-graph drag: the original event beat plus its bpm; the drag
+    /// edits through the engine (upsert/remove), the paint mirrors the
+    /// engine's own tempo list.
+    tempo_drag: Option<(f64, f64)>,
+    tempo_graph_click: Option<(f64, std::time::Instant)>,
+    tempo_graph_bounds: Option<(f32, f32, f32, f32)>,
     /// Tap-tempo samples, newest last, capped at five.
     tempo_taps: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<std::time::Instant>>>,
     /// Time signature selector: 0=4/4 1=3/4 2=6/8 3=7/8.
@@ -919,6 +925,9 @@ pub fn create_app(
         show_moufu: context.state(false),
         tempo_event_selected: context.state(0u32),
         tempo_event_ramp: context.state(true),
+        tempo_drag: None,
+        tempo_graph_click: None,
+        tempo_graph_bounds: None,
         tempo_taps: std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
         tempo_time_signature: context.state(0u32),
         integrated_lufs: context.state(-120.0f32),

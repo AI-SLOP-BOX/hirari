@@ -1,0 +1,280 @@
+//! Tempo-map graph: the TEMPO card's canvas is a curve editor over the
+//! engine's own tempo event list. The paint and the hit test share one
+//! geometry, so what you can grab is exactly what you see.
+use crate::ameui::*;
+
+pub(in crate::ameui) const TEMPO_GRAPH_HEIGHT: f32 = 128.0;
+
+pub(in crate::ameui) struct TempoGraphGeometry {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    beats: f64,
+}
+
+impl TempoGraphGeometry {
+    fn local(width: f64, height: f64, beats: f64) -> Self {
+        Self {
+            left: 8.0,
+            top: 10.0,
+            right: (width - 8.0).max(48.0),
+            bottom: (height - 16.0).max(40.0),
+            beats: beats.max(1.0),
+        }
+    }
+
+    fn x_at_beat(&self, beat: f64) -> f64 {
+        self.left + ((beat / self.beats).clamp(0.0, 1.0)) * (self.right - self.left)
+    }
+
+    fn beat_at_x(&self, x: f64) -> f64 {
+        ((x - self.left) / (self.right - self.left).max(1.0)).clamp(0.0, 1.0) * self.beats
+    }
+
+    /// BPM 20..=300 spans the full chart height.
+    fn bpm_at_y(&self, y: f64) -> f64 {
+        ((self.bottom - y) / (self.bottom - self.top).max(1.0)).clamp(0.0, 1.0) * 280.0 + 20.0
+    }
+
+    fn y_at_bpm(&self, bpm: f64) -> f64 {
+        let t = ((bpm.clamp(20.0, 300.0) - 20.0) / 280.0).clamp(0.0, 1.0);
+        self.bottom - t * (self.bottom - self.top)
+    }
+}
+
+impl HirariAmeApp {
+    pub(in crate::ameui) fn draw_tempo_graph(
+        &mut self,
+        scene: &mut vello::Scene,
+        bounds: CanvasBounds,
+        context: &CanvasContext,
+    ) {
+        let width = f64::from(bounds.width);
+        let height = f64::from(bounds.height);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        self.tempo_graph_bounds = Some((bounds.x, bounds.y, bounds.width, bounds.height));
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let events: Vec<(f64, f64, bool)> = core
+            .get_tempo_events()
+            .chunks_exact(3)
+            .map(|chunk| (chunk[0], chunk[1], chunk[2] != 0.0))
+            .collect();
+        let beats = self.timeline_end_beats.get().max(16.0) as f64;
+        let geometry = TempoGraphGeometry::local(width, height, beats);
+        let selected = self.tempo_event_selected.get() as usize;
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            themed(context.theme().background, 255),
+            None,
+            &Rect::new(0.0, 0.0, width, height),
+        );
+        // BPM rails: labelled gridlines at console-friendly tempos.
+        let grid = Stroke::new(0.5);
+        for bpm in [40.0, 60.0, 80.0, 120.0, 160.0, 200.0, 240.0] {
+            let y = geometry.y_at_bpm(bpm);
+            scene.stroke(
+                &grid,
+                Affine::IDENTITY,
+                Color::from_rgba8(57, 54, 77, 110),
+                None,
+                &Line::new((geometry.left, y), (geometry.right, y)),
+            );
+            context.draw_text_in_rect(
+                scene,
+                &bounds,
+                &format!("{bpm:.0}"),
+                geometry.right - 18.0,
+                y - 5.0,
+                18.0,
+                10.0,
+                8.0,
+                Color::from_rgba8(122, 116, 160, 170),
+                None,
+                CanvasTextVAlign::Center,
+            );
+        }
+        // The curve: a step holds its bpm flat, a ramp interpolates toward
+        // the next event's bpm. One segment per event pair.
+        let curve = Stroke::new(1.6);
+        for (index, (beat, bpm, ramp)) in events.iter().enumerate() {
+            let x0 = geometry.x_at_beat(*beat);
+            let y0 = geometry.y_at_bpm(*bpm);
+            let Some((next_beat, next_bpm, _)) = events.get(index + 1) else {
+                break;
+            };
+            let x1 = geometry.x_at_beat(*next_beat);
+            let y1 = geometry.y_at_bpm(*next_bpm);
+            let mut segment = vello::kurbo::BezPath::new();
+            segment.move_to((x0, y0));
+            if *ramp {
+                segment.line_to((x1, y1));
+            } else {
+                segment.line_to((x1, y0));
+                segment.line_to((x1, y1));
+            }
+            scene.stroke(&curve, Affine::IDENTITY, Color::from_rgb8(150, 214, 190), None, &segment);
+        }
+        // Nodes: the selected one bright and ringed, the rest dimmer.
+        for (index, (beat, bpm, ramp)) in events.iter().enumerate() {
+            let x = geometry.x_at_beat(*beat);
+            let y = geometry.y_at_bpm(*bpm);
+            let is_selected = index == selected;
+            let node = vello::kurbo::Circle::new((x, y), if is_selected { 5.5 } else { 4.0 });
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                if is_selected {
+                    Color::from_rgb8(234, 233, 245)
+                } else {
+                    Color::from_rgba8(234, 233, 245, 190)
+                },
+                None,
+                &node,
+            );
+            if is_selected {
+                scene.stroke(
+                    &Stroke::new(1.2),
+                    Affine::IDENTITY,
+                    Color::from_rgb8(150, 214, 190),
+                    None,
+                    &node,
+                );
+            }
+            if *ramp {
+                let flag = RoundedRect::new(x - 2.0, y + 6.0, x + 2.0, y + 11.0, 1.0);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgb8(150, 214, 190),
+                    None,
+                    &flag,
+                );
+            }
+        }
+        // Playhead for orientation.
+        let playhead_x = geometry.x_at_beat(f64::from(self.playhead_beats.get()));
+        scene.stroke(
+            &grid,
+            Affine::IDENTITY,
+            Color::from_rgba8(240, 240, 255, 120),
+            None,
+            &Line::new((playhead_x, geometry.top), (playhead_x, geometry.bottom)),
+        );
+    }
+
+    pub(in crate::ameui) fn on_tempo_graph_pointer(&mut self, event: CanvasPointerEvent) -> bool {
+        let Some(core) = self.core.clone() else {
+            return false;
+        };
+        let Some((_, _, width, height)) = self.tempo_graph_bounds else {
+            return false;
+        };
+        let beats = self.timeline_end_beats.get().max(16.0) as f64;
+        let geometry = TempoGraphGeometry::local(f64::from(width), f64::from(height), beats);
+        let events: Vec<(f64, f64, bool)> = core
+            .get_tempo_events()
+            .chunks_exact(3)
+            .map(|chunk| (chunk[0], chunk[1], chunk[2] != 0.0))
+            .collect();
+        let node_at = |x: f64, y: f64| -> Option<usize> {
+            for (index, (beat, bpm, _)) in events.iter().enumerate() {
+                let (nx, ny) = (
+                    geometry.x_at_beat(*beat),
+                    geometry.y_at_bpm(*bpm),
+                );
+                if (x - nx).hypot(y - ny) <= 9.0 {
+                    return Some(index);
+                }
+            }
+            None
+        };
+        match event.phase {
+            CanvasPointerPhase::Down => {
+                if let Some(index) = node_at(event.x, event.y) {
+                    self.tempo_event_selected.set(index as u32);
+                    let (orig_beat, orig_bpm, _) = events[index];
+                    // Double-click deletes the grabbed event.
+                    if let Some((last_beat, last_instant)) = self.tempo_graph_click {
+                        if (last_beat - orig_beat).abs() < 1.0e-6
+                            && last_instant.elapsed().as_millis() < 400
+                        {
+                            self.tempo_graph_click = None;
+                            let _ = core.remove_tempo_event(orig_beat);
+                            self.tempo_event_selected.set(0);
+                            return true;
+                        }
+                    }
+                    self.tempo_graph_click = Some((orig_beat, std::time::Instant::now()));
+                    self.tempo_drag = Some((orig_beat, orig_bpm));
+                    true
+                } else {
+                    false
+                }
+            }
+            CanvasPointerPhase::Moved => {
+                let Some((orig_beat, orig_bpm)) = self.tempo_drag else {
+                    return false;
+                };
+                let Some(&(_, _, ramp)) = events
+                    .iter()
+                    .find(|(beat, _, _)| (*beat - orig_beat).abs() < 1.0e-6)
+                else {
+                    return true;
+                };
+                // Horizontal moves the event's beat (snapped to 1/4),
+                // vertical sets the bpm; the engine key is the beat, so a
+                // moved event is removed at its old beat and re-set at the
+                // new one.
+                let new_beat = geometry.beat_at_x(event.x);
+                let snapped = (new_beat * 4.0).round() / 4.0;
+                let new_bpm = geometry.bpm_at_y(event.y);
+                let moved = (snapped - orig_beat).abs() > 1.0e-6;
+                let bpm_changed = (new_bpm - orig_bpm).abs() > 0.05;
+                if !moved && !bpm_changed {
+                    return true;
+                }
+                if moved {
+                    let _ = core.remove_tempo_event(orig_beat);
+                }
+                if !core.set_tempo_event(snapped.max(0.0), new_bpm.clamp(20.0, 300.0), ramp) {
+                    if moved {
+                        // Never strand the map without the original point.
+                        let _ = core.set_tempo_event(orig_beat, orig_bpm, ramp);
+                    }
+                    return true;
+                }
+                self.tempo_drag = Some((snapped, new_bpm));
+                self.tempo.set(new_bpm.clamp(20.0, 300.0) as f32);
+                true
+            }
+            CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
+                let Some((orig_beat, _)) = self.tempo_drag.take() else {
+                    return false;
+                };
+                // Refresh the selection index against the current list.
+                let events: Vec<(f64, f64, bool)> = core
+                    .get_tempo_events()
+                    .chunks_exact(3)
+                    .map(|chunk| (chunk[0], chunk[1], chunk[2] != 0.0))
+                    .collect();
+                if let Some(index) = events
+                    .iter()
+                    .position(|(beat, _, _)| (*beat - orig_beat).abs() < 1.0e-6)
+                {
+                    self.tempo_event_selected.set(index as u32);
+                    self.status.set(format!(
+                        "TEMPO {:.1} BPM @ {:.2} BEATS",
+                        events[index].1, events[index].0
+                    ));
+                }
+                true
+            }
+        }
+    }
+}

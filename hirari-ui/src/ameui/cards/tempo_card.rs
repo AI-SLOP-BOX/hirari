@@ -173,6 +173,10 @@ impl HirariAmeApp {
                 View::Spacer,
                 View::Caption(format!("{:.1} BPM", self.tempo.get())),
             ]),
+            // The tempo map itself: nodes, ramp/step segments and the
+            // playhead, directly editable like the transport's other
+            // curves.
+            View::canvas("tempo_graph").frame(None, Some(132)),
             View::grid(
                 3,
                 8,

@@ -5,6 +5,7 @@ mod draw_arrange;
 pub(crate) mod draw_eq;
 pub(crate) mod draw_mixer;
 mod draw_notation;
+pub(in crate::ameui) mod draw_tempo;
 pub(in crate::ameui) mod draw_piano;
 mod file_dropped_zoom;
 mod piano_pointer;
