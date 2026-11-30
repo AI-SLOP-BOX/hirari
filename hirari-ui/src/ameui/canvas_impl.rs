@@ -596,16 +596,69 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                     Some(clip) => {
                                         // Edge zones trim (Audio/Vocal only, as
                                         // in the dock); the body moves.
-                                        let edge = track_kind
+                                        let audio_lane = track_kind
                                             .as_deref()
-                                            .filter(|kind| *kind == "Audio" || *kind == "Vocal")
-                                            .and_then(|_| {
-                                                trim_edge_at(
+                                            .is_some_and(|kind| kind == "Audio" || kind == "Vocal");
+                                        let lane = if self.arrange_geometry.lane_height > 0.0 {
+                                            (((event.y as f32 - self.arrange_geometry.ruler_height)
+                                                / self.arrange_geometry.lane_height)
+                                                .floor()
+                                                .max(0.0)) as usize
+                                        } else {
+                                            0
+                                        };
+                                        let lane_top = self.arrange_geometry.y_for_lane(lane);
+                                        let lane_height = self.arrange_geometry.lane_height;
+                                        // Fade handles sit on the clip's top edge
+                                        // and are the first, most precise targets
+                                        // (they overlap the trim corners).
+                                        if audio_lane && !self.arrange_locked.get() {
+                                            if let Some(edge) = clip_fade_handle_at(
+                                                &self.arrange_geometry,
+                                                lane_top,
+                                                lane_height,
+                                                clip,
+                                                event.x as f32,
+                                                event.y as f32,
+                                            ) {
+                                                self.down_mode = LaneDrag::FadeDrag;
+                                                self.clip_fade_drag = Some((
+                                                    track_id,
+                                                    clip_id,
+                                                    edge,
+                                                    match edge {
+                                                        ClipFadeEdge::In => clip.fade_in,
+                                                        ClipFadeEdge::Out => clip.fade_out,
+                                                    },
+                                                    event.x,
+                                                    clip.length_beats,
+                                                ));
+                                                return true;
+                                            }
+                                            if self.selected_clip.get() == Some((track_id, clip_id))
+                                                && clip_gain_handle_at(
                                                     &self.arrange_geometry,
+                                                    lane_top,
+                                                    lane_height,
                                                     clip,
                                                     event.x as f32,
+                                                    event.y as f32,
                                                 )
-                                            });
+                                            {
+                                                self.down_mode = LaneDrag::GainDrag;
+                                                self.clip_gain_drag =
+                                                    Some((track_id, clip_id, clip.gain, event.y));
+                                                return true;
+                                            }
+                                        }
+                                        let edge = audio_lane.then(|| {
+                                            trim_edge_at(
+                                                &self.arrange_geometry,
+                                                clip,
+                                                event.x as f32,
+                                            )
+                                        });
+                                        let edge = edge.flatten();
                                         match edge {
                                             Some(TrimEdge::Left) => {
                                                 self.down_mode = LaneDrag::TrimLeft;
@@ -701,6 +754,64 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                     true
                                 }
                             }
+                            LaneDrag::FadeDrag => {
+                                if self.click_distance(&event) <= 4.0 {
+                                    true
+                                } else if let (
+                                    Some((track_id, clip_id, edge, orig, down_x, length_beats)),
+                                    Some(core),
+                                ) = (
+                                    self.clip_fade_drag,
+                                    self.core.as_ref(),
+                                ) {
+                                    let px_per_beat = self.arrange_geometry.px_per_beat;
+                                    if px_per_beat > 0.0 && length_beats > 0.0 {
+                                        let delta_beats =
+                                            ((event.x - down_x) / f64::from(px_per_beat)) as f32;
+                                        let delta = delta_beats / length_beats;
+                                        let (fade_in, fade_out) = match edge {
+                                            ClipFadeEdge::In => (
+                                                (orig + delta).clamp(0.0, 0.95),
+                                                self.clip_fade_preview_out(track_id, clip_id),
+                                            ),
+                                            ClipFadeEdge::Out => (
+                                                self.clip_fade_preview_in(track_id, clip_id),
+                                                (orig - delta).clamp(0.0, 0.95),
+                                            ),
+                                        };
+                                        // Fades apply live: the audible envelope
+                                        // follows the handle, like the engine
+                                        // contract behind the dock's fades.
+                                        if core.set_region_fades(track_id, clip_id.max(0) as u32, fade_in, fade_out)
+                                        {
+                                            self.clip_fade_preview =
+                                                Some((track_id, clip_id, fade_in, fade_out));
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            LaneDrag::GainDrag => {
+                                if self.click_distance(&event) <= 4.0 {
+                                    true
+                                } else if let (
+                                    Some((track_id, clip_id, orig, down_y)),
+                                    Some(core),
+                                ) = (self.clip_gain_drag, self.core.as_ref())
+                                {
+                                    let travel = (down_y - event.y) / 32.0;
+                                    let gain = (orig + travel as f32).clamp(0.0, 2.0);
+                                    if core.set_region_gain(track_id, clip_id.max(0) as u32, gain) {
+                                        self.clip_gain_preview =
+                                            Some((track_id, clip_id, gain));
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                             LaneDrag::Seek => {
                                 if self.click_distance(&event) <= 4.0 {
                                     // Still a click candidate; seek on release.
@@ -727,6 +838,8 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         match self.down_mode {
                             LaneDrag::Move => self.commit_clip_move(),
                             LaneDrag::TrimLeft | LaneDrag::TrimRight => self.commit_clip_trim(),
+                            LaneDrag::FadeDrag => self.commit_clip_fades(),
+                            LaneDrag::GainDrag => self.commit_clip_gain(),
                             LaneDrag::Hold => {}
                             LaneDrag::Seek => {
                                 if self.seeking && self.click_distance(&event) <= 4.0 {

@@ -626,3 +626,80 @@ fn last_clip_end_spans_all_lanes() {
     ];
     assert_eq!(last_clip_end(&tracks), 14.0);
 }
+
+#[test]
+fn clip_gain_line_maps_gain_to_the_body_and_back() {
+    // gain 0 -> bottom edge, 1 -> middle, 2 -> top edge; the inverse must
+    // round-trip so a drag writes what the drawn line shows.
+    let lane_top = 100.0_f32;
+    let lane_height = 40.0_f32;
+    for gain in [0.0_f32, 0.5, 1.0, 1.5, 2.0] {
+        let y = clip_gain_line_y(lane_top, lane_height, gain);
+        let back = clip_gain_at_y(lane_top, lane_height, y);
+        assert!(
+            (back - gain).abs() < 0.01,
+            "gain {gain} must round-trip through the line, got {back}"
+        );
+    }
+    let unity = clip_gain_line_y(lane_top, lane_height, 1.0);
+    let bottom = clip_gain_line_y(lane_top, lane_height, 0.0);
+    let top = clip_gain_line_y(lane_top, lane_height, 2.0);
+    assert!(top < unity && unity < bottom, "higher gain draws higher");
+}
+
+#[test]
+fn clip_fade_handles_hit_only_at_the_boundary() {
+    let geometry = arrange_canvas_geometry(800.0, 300.0, 32.0, 2, 4.0, 0.0);
+    let lane_top = geometry.y_for_lane(0);
+    let clip = ArrangeClip {
+        id: 5,
+        name: "Take".to_owned(),
+        start_beat: 0.0,
+        length_beats: 16.0,
+        midi: false,
+        sync_group: 0,
+        trim_start: 0.0,
+        trim_end: 1.0,
+        reverse: false,
+        fade_in: 0.25,
+        fade_out: 0.1,
+        warp_ratio: 1.0,
+        pitch_preserve_warp: true,
+        gain: 1.0,
+        loop_count: 1,
+        pitch_semitones: 0.0,
+    };
+    let (clip_x, clip_y, clip_width, _) =
+        clip_body_rect(&geometry, lane_top, geometry.lane_height, &clip);
+    let fade_in_x = clip_x + clip.fade_in * clip_width;
+    let hit = clip_fade_handle_at(&geometry, lane_top, geometry.lane_height, &clip, fade_in_x, clip_y + 2.0);
+    assert_eq!(hit, Some(ClipFadeEdge::In), "fade-in handle must be grabbable");
+    let fade_out_x = clip_x + clip_width - clip.fade_out * clip_width;
+    let hit = clip_fade_handle_at(&geometry, lane_top, geometry.lane_height, &clip, fade_out_x, clip_y + 2.0);
+    assert_eq!(hit, Some(ClipFadeEdge::Out), "fade-out handle must be grabbable");
+    let miss = clip_fade_handle_at(&geometry, lane_top, geometry.lane_height, &clip, clip_x + clip_width * 0.5, clip_y + 2.0);
+    assert_eq!(miss, None, "the clip middle is not a fade handle");
+    // The gain line of the selected clip is a grab target across its width.
+    assert!(
+        clip_gain_handle_at(
+            &geometry,
+            lane_top,
+            geometry.lane_height,
+            &clip,
+            clip_x + clip_width * 0.5,
+            clip_gain_line_y(lane_top, geometry.lane_height, clip.gain)
+        ),
+        "the gain line must be grabbable"
+    );
+    assert!(
+        !clip_gain_handle_at(
+            &geometry,
+            lane_top,
+            geometry.lane_height,
+            &clip,
+            clip_x + clip_width * 0.5,
+            lane_top + 0.5,
+        ),
+        "outside the clip body the gain line is not grabbable"
+    );
+}

@@ -70,8 +70,9 @@ use crate::ui_shared::arrange_model::{
     parse_comping_takes, parse_markers, parse_midi_notes, parse_preview_catalog,
     parse_track_stacks, piano_roll_geometry, plugin_name, time_signature_at, trim_edge_at,
     valid_time_signatures, visible_arrange_tracks, ArrangeCanvasGeometry, ArrangeMarker,
-    ArrangeTrack, AudioDevice, CompTake, LibraryAsset, MeasureStart, PianoNote, PianoRollGeometry,
-    TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
+    ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake, LibraryAsset, MeasureStart, PianoNote,
+    PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN, clip_fade_handle_at,
+    clip_gain_handle_at, clip_gain_line_y,
 };
 use crate::ui_shared::gpu_canvas::PlotFrameStore;
 use crate::ui_shared::moufu_connection::{load_moufu_address, save_moufu_address};
@@ -176,6 +177,10 @@ enum LaneDrag {
     /// An Audio/Vocal clip edge: drag trims it, commit on release.
     TrimLeft,
     TrimRight,
+    /// An audio clip's fade handle: drag reshapes the fade, applied live.
+    FadeDrag,
+    /// An audio clip's gain line: drag rides the clip gain, applied live.
+    GainDrag,
     /// A MIDI clip: select on press, drag does nothing (parity).
     Hold,
 }
@@ -600,6 +605,14 @@ pub struct HirariAmeApp {
     trim_clip: Option<(u32, i32)>,
     trim_edge: TrimEdge,
     trim_delta_beats: f32,
+    /// Fade-handle drag: clip, edge, original fraction, press x, clip
+    /// length in beats. Values apply live; the preview keeps the paint in
+    /// step until the tracks mirror refreshes on release.
+    clip_fade_drag: Option<(u32, i32, ClipFadeEdge, f32, f64, f32)>,
+    clip_fade_preview: Option<(u32, i32, f32, f32)>,
+    /// Gain-line drag: clip, original gain, press y. Applied live.
+    clip_gain_drag: Option<(u32, i32, f32, f64)>,
+    clip_gain_preview: Option<(u32, i32, f32)>,
     /// In-flight waveform decodes: request id -> (track, clip, generation).
     waveform_requests: HashMap<u64, (u32, u32, u64)>,
     failed_waveforms: HashSet<(u64, u32, u32)>,
@@ -941,6 +954,10 @@ pub fn create_app(
         trim_clip: None,
         trim_edge: TrimEdge::Left,
         trim_delta_beats: 0.0,
+        clip_fade_drag: None,
+        clip_fade_preview: None,
+        clip_gain_drag: None,
+        clip_gain_preview: None,
         waveform_requests: HashMap::new(),
         failed_waveforms: HashSet::new(),
         gen_revision: u64::MAX,

@@ -779,6 +779,107 @@ impl HirariAmeApp {
                         }
                     }
                 }
+                // Audio-only clip surgery surfaces: fade wedges over the
+                // waveform, the draggable fade handles on the top edge and
+                // — on the selected clip — the gain line. All three share
+                // the hit-test geometry in `arrange_canvas_model`, so what
+                // you can grab is exactly what you can see.
+                if !clip.midi && clip_width >= 48.0 {
+                    let audio_lane =
+                        track.kind == "Audio" || track.kind == "Vocal";
+                    let (fade_in, fade_out, gain) = {
+                        let mut values = (clip.fade_in, clip.fade_out, clip.gain);
+                        if let Some((preview_track, preview_clip, preview_in, preview_out)) =
+                            self.clip_fade_preview
+                        {
+                            if preview_track == track.id && preview_clip == clip.id {
+                                values.0 = preview_in;
+                                values.1 = preview_out;
+                            }
+                        }
+                        if let Some((preview_track, preview_clip, preview_gain)) =
+                            self.clip_gain_preview
+                        {
+                            if preview_track == track.id && preview_clip == clip.id {
+                                values.2 = preview_gain;
+                            }
+                        }
+                        values
+                    };
+                    let fade = |fraction: f32| f64::from(fraction.clamp(0.0, 0.95)) * clip_width;
+                    // Dimmed wedges: the area the fade still suppresses.
+                    if fade_in > 0.001 {
+                        let mut wedge = vello::kurbo::BezPath::new();
+                        wedge.move_to((clip_x, clip_y));
+                        wedge.line_to((clip_x + fade(fade_in), clip_y));
+                        wedge.line_to((clip_x, clip_y + clip_height));
+                        wedge.close_path();
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(6, 5, 12, 118),
+                            None,
+                            &wedge,
+                        );
+                    }
+                    if fade_out > 0.001 {
+                        let mut wedge = vello::kurbo::BezPath::new();
+                        wedge.move_to((clip_x + clip_width, clip_y));
+                        wedge.line_to((clip_x + clip_width - fade(fade_out), clip_y));
+                        wedge.line_to((clip_x + clip_width, clip_y + clip_height));
+                        wedge.close_path();
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(6, 5, 12, 118),
+                            None,
+                            &wedge,
+                        );
+                    }
+                    if audio_lane && selected {
+                        let handle_color = Color::from_rgba8(238, 236, 250, 225);
+                        for handle_x in [
+                            clip_x + fade(fade_in),
+                            clip_x + clip_width - fade(fade_out),
+                        ] {
+                            let handle =
+                                RoundedRect::new(handle_x - 2.5, clip_y - 0.5, handle_x + 2.5, clip_y + 4.5, 1.2);
+                            scene.fill(
+                                Fill::NonZero,
+                                Affine::IDENTITY,
+                                handle_color,
+                                None,
+                                &handle,
+                            );
+                        }
+                        // The gain line: position maps gain 0..2 to the
+                        // body, unity at the middle; the right end carries
+                        // the grab handle.
+                        let line_y = f64::from(clip_gain_line_y(
+                            geometry.y_for_lane(index),
+                            geometry.lane_height,
+                            gain,
+                        )) + y0;
+                        let dragging =
+                            matches!(self.clip_gain_preview, Some((id, cid, _)) if id == track.id && cid == clip.id);
+                        scene.stroke(
+                            &Stroke::new(if dragging { 1.4 } else { 0.9 }),
+                            Affine::IDENTITY,
+                            Color::from_rgba8(255, 250, 235, if dragging { 220 } else { 150 }),
+                            None,
+                            &Line::new((clip_x + 2.0, line_y), (clip_x + clip_width - 2.0, line_y)),
+                        );
+                        let handle =
+                            RoundedRect::new(clip_x + clip_width - 6.5, line_y - 2.5, clip_x + clip_width - 1.5, line_y + 2.5, 1.2);
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            handle_color,
+                            None,
+                            &handle,
+                        );
+                    }
+                }
             }
         }
 

@@ -46,6 +46,106 @@ impl HirariAmeApp {
     /// Commits the dragged clip trim through the engine, mirroring the
     /// `on_trim_clip` path: one undo transaction, abort on failure,
     /// immediate layout refresh on success.
+
+    /// Fade previews, falling back to the mirrored clip value when the drag
+    /// touched only one edge.
+    pub(in crate::ameui) fn clip_fade_preview_in(&self, track_id: u32, clip_id: i32) -> f32 {
+        let app = self;
+        match app.clip_fade_preview {
+        Some((preview_track, preview_clip, fade_in, _))
+            if preview_track == track_id && preview_clip == clip_id =>
+        {
+            fade_in
+        }
+        _ => app
+            .tracks
+            .get()
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+            .map(|clip| clip.fade_in)
+            .unwrap_or(0.0),
+    }
+}
+
+    pub(in crate::ameui) fn clip_fade_preview_out(&self, track_id: u32, clip_id: i32) -> f32 {
+        let app = self;
+        match app.clip_fade_preview {
+        Some((preview_track, preview_clip, _, fade_out))
+            if preview_track == track_id && preview_clip == clip_id =>
+        {
+            fade_out
+        }
+        _ => app
+            .tracks
+            .get()
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+            .map(|clip| clip.fade_out)
+            .unwrap_or(0.0),
+    }
+}
+
+    /// A fade drag applies live; release only refreshes the mirror and
+    /// clears the preview.
+    pub(in crate::ameui) fn commit_clip_fades(&mut self) {
+        let Some((track_id, clip_id, _, _, _, _)) = self.clip_fade_drag.take() else {
+            return;
+        };
+        self.clip_fade_preview = None;
+        if let Some(core) = self.core.as_ref() {
+            self.tracks.set(parse_arrange_tracks(
+                &core.get_project_layout_json(),
+                |samples| core.samples_to_beats(samples),
+            ));
+            let (fade_in, fade_out) = self
+                .tracks
+                .get()
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| (clip.fade_in, clip.fade_out))
+                .unwrap_or((0.0, 0.0));
+            let label = |fraction: f32| format!("{:.0}%", fraction * 100.0);
+            self.status.set(format!(
+                "FADES IN {} OUT {}",
+                label(fade_in),
+                label(fade_out)
+            ));
+        }
+    }
+
+    /// A gain drag applies live; release refreshes the mirror and reports
+    /// the landed gain in dB.
+    pub(in crate::ameui) fn commit_clip_gain(&mut self) {
+        let Some((track_id, clip_id, _, _)) = self.clip_gain_drag.take() else {
+            return;
+        };
+        self.clip_gain_preview = None;
+        if let Some(core) = self.core.as_ref() {
+            self.tracks.set(parse_arrange_tracks(
+                &core.get_project_layout_json(),
+                |samples| core.samples_to_beats(samples),
+            ));
+            if let Some(gain) = self
+                .tracks
+                .get()
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .map(|clip| clip.gain)
+            {
+                let db = if gain <= 0.001 {
+                    "-inf".to_owned()
+                } else {
+                    format!("{:+.1}", 20.0 * gain.log10())
+                };
+                self.status.set(format!("CLIP GAIN {db} dB"));
+            }
+        }
+    }
+
     pub(in crate::ameui) fn commit_clip_trim(&mut self) {
         let Some((track_id, clip_id)) = self.trim_clip else {
             return;

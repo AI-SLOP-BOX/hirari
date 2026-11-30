@@ -476,3 +476,94 @@ pub fn piano_roll_geometry(
 #[cfg(test)]
 #[path = "arrange_model_tests.rs"]
 mod tests;
+
+/// Which clip fade handle a point lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipFadeEdge {
+    In,
+    Out,
+}
+
+/// Body rect of a clip in one lane, in canvas-local pixels. Shares the exact
+/// formulas the arrange paint uses, so handles and hits cannot drift apart.
+pub fn clip_body_rect(
+    geometry: &ArrangeCanvasGeometry,
+    lane_top: f32,
+    lane_height: f32,
+    clip: &ArrangeClip,
+) -> (f32, f32, f32, f32) {
+    let clip_height = (lane_height - 4.0).clamp(2.0, 42.0);
+    let clip_y = lane_top + (lane_height - clip_height) / 2.0;
+    (
+        geometry.x_for_beat(clip.start_beat),
+        clip_y,
+        (f64::from(clip.length_beats) * f64::from(geometry.px_per_beat)).max(4.0) as f32 - 2.0,
+        clip_height,
+    )
+}
+
+/// Y of the clip-gain line inside a clip body: gain 0 sits on the body's
+/// bottom edge, 2 on the top edge, unity at the middle.
+pub fn clip_gain_line_y(lane_top: f32, lane_height: f32, gain: f32) -> f32 {
+    let (_, clip_y, _, clip_height) = {
+        let clip_height = (lane_height - 4.0).clamp(2.0, 42.0);
+        let clip_y = lane_top + (lane_height - clip_height) / 2.0;
+        (0.0, clip_y, 0.0, clip_height)
+    };
+    clip_y + clip_height * (1.0 - gain.clamp(0.0, 2.0) / 2.0)
+}
+
+/// Clip gain at a canvas y (inverse of [`clip_gain_line_y`]).
+pub fn clip_gain_at_y(lane_top: f32, lane_height: f32, y: f32) -> f32 {
+    let clip_height = (lane_height - 4.0).clamp(2.0, 42.0);
+    let clip_y = lane_top + (lane_height - clip_height) / 2.0;
+    if clip_height <= 0.0 || !y.is_finite() {
+        return 1.0;
+    }
+    (1.0 - (y - clip_y) / clip_height) * 2.0
+}
+
+/// Fade handle hit: the small square at the top edge of an audio clip,
+/// horizontally at the current fade boundary.
+pub fn clip_fade_handle_at(
+    geometry: &ArrangeCanvasGeometry,
+    lane_top: f32,
+    lane_height: f32,
+    clip: &ArrangeClip,
+    x: f32,
+    y: f32,
+) -> Option<ClipFadeEdge> {
+    const HANDLE_PX: f32 = 7.0;
+    let (clip_x, clip_y, clip_width, _) = clip_body_rect(geometry, lane_top, lane_height, clip);
+    if clip_width <= HANDLE_PX * 4.0 {
+        return None;
+    }
+    let handle_y = clip_y + 2.0;
+    let fade_in_x = clip_x + clip.fade_in * clip_width;
+    let fade_out_x = clip_x + clip_width - clip.fade_out * clip_width;
+    if (x - fade_in_x).abs() <= HANDLE_PX && (y - handle_y).abs() <= HANDLE_PX {
+        Some(ClipFadeEdge::In)
+    } else if (x - fade_out_x).abs() <= HANDLE_PX && (y - handle_y).abs() <= HANDLE_PX {
+        Some(ClipFadeEdge::Out)
+    } else {
+        None
+    }
+}
+
+/// Clip-gain line hit: the horizontal gain line inside a selected clip.
+pub fn clip_gain_handle_at(
+    geometry: &ArrangeCanvasGeometry,
+    lane_top: f32,
+    lane_height: f32,
+    clip: &ArrangeClip,
+    x: f32,
+    y: f32,
+) -> bool {
+    const LINE_PX: f32 = 6.0;
+    let (clip_x, _, clip_width, _) = clip_body_rect(geometry, lane_top, lane_height, clip);
+    if clip_width <= LINE_PX * 4.0 {
+        return false;
+    }
+    let line_y = clip_gain_line_y(lane_top, lane_height, clip.gain);
+    x >= clip_x && x <= clip_x + clip_width && (y - line_y).abs() <= LINE_PX
+}
