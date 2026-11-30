@@ -109,6 +109,9 @@ pub struct ArrangeClip {
     /// Region mute; the mute tool and inspector toggle it through
     /// `set_region_muted`.
     pub muted: bool,
+    /// Region lock; the lock tool toggles it and the engine refuses
+    /// every edit on a locked clip (move, trim, delete, scalar edits).
+    pub locked: bool,
 }
 
 /// One arrangement lane reduced to what the timeline draws, plus the
@@ -396,6 +399,8 @@ struct RegionLayout {
     #[serde(default)]
     muted: bool,
     #[serde(default)]
+    locked: bool,
+    #[serde(default)]
     fade_in_samples: u64,
     #[serde(default)]
     fade_out_samples: u64,
@@ -567,6 +572,7 @@ pub fn parse_arrange_tracks(
                         loop_count,
                         gain: region.clip_gain.clamp(0.0, 2.0),
                         muted: region.muted,
+                        locked: region.locked,
                     }
                 })
                 .collect();

@@ -150,6 +150,7 @@ impl HirariAmeApp {
             (3, "Duplicate clips", "duplicate"),
             (4, "Link clips", "link"),
             (6, "Mute clips", "mute"),
+            (7, "Lock clips", "lock"),
         ] {
             let tool_state = self.arrange_tool.clone();
             let auto_state = self.auto_mode.clone();

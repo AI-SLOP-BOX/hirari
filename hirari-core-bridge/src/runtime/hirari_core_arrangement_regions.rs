@@ -359,6 +359,13 @@ impl HirariCore {
         self.engine_opt()
             .is_some_and(|engine| engine.set_region_muted(tid, rid, muted))
     }
+    pub fn set_region_locked(&self, tid: u32, rid: u32, locked: bool) -> bool {
+        if tid == 0 || rid == 0 {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.set_region_locked(tid, rid, locked))
+    }
     pub fn set_region_comp_ranges(
         &self,
         tid: u32,

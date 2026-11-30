@@ -79,6 +79,41 @@ mod tests {
                 let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
             }
         }
+        // Optional lock probe: seals the arrange's first audio region in
+        // the engine, verifies the sealed move is refused, then pumps so
+        // the paint mirrors the real engine state.
+        if std::env::var("HIRARI_SHOT_LOCK").as_deref() == Ok("1") {
+            for _ in 0..30 {
+                let app = harness.app_mut();
+                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+            }
+            let Some((track_id, clip_id)) = (|| {
+                let app = harness.app_mut();
+                app.tracks.get().first().and_then(|t| {
+                    t.clips
+                        .iter()
+                        .find_map(|c| (c.id > 0).then_some((t.id, c.id)))
+                })
+            })() else {
+                return;
+            };
+            {
+                let app = harness.app_mut();
+                let Some(core) = app.core.clone() else { return };
+                assert!(
+                    core.set_region_locked(track_id, clip_id as u32, true),
+                    "the engine must accept the lock"
+                );
+                assert!(
+                    !core.set_region_trim(track_id, clip_id as u32, 0.05, 1.0),
+                    "a locked clip must refuse the trim"
+                );
+            }
+            for _ in 0..10 {
+                let app = harness.app_mut();
+                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+            }
+        }
         if let Ok(clicks) = std::env::var("HIRARI_SHOT_CLICK") {
             for label in clicks.split(',') {
                 let id = harness

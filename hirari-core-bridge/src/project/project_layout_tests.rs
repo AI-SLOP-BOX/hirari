@@ -270,7 +270,7 @@ use crate::project_layout::track::fnv1a;
         let region = concat!(
             r#"{"id":100,"name":"Vox","start":1000,"len":2000,"source_length":2200,"#,
             r#""source_sample_rate":48000,"source_offset":50,"base_start":1000,"#,
-            r#""base_source_offset":50,"base_length":2000,"muted":false,"#,
+            r#""base_source_offset":50,"base_length":2000,"muted":false,"locked":false,"#,
             r#""path":"/tmp/missing.wav","missing":true,"audio_loaded":false,"#,
             r#""clip_gain":0.750000,"fade_in_samples":10,"fade_out_samples":20,"#,
             r#""reverse":false,"warp_ratio":1.000000,"pitch_preserve_warp":false,"#,

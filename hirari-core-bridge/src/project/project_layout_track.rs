@@ -277,6 +277,8 @@ pub(crate) unsafe fn write_region(writer: &mut LayoutWriter, region: &HirariLayo
     writer.raw(state.base_length.to_string().as_bytes());
     writer.raw(b",\"muted\":");
     writer.boolean(state.muted);
+    writer.raw(b",\"locked\":");
+    writer.boolean(state.locked);
     writer.raw(b",\"path\":\"");
     writer.text(path);
     writer.raw(b"\",\"missing\":");

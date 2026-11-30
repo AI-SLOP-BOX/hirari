@@ -565,7 +565,11 @@ impl HirariAmeApp {
                 // A muted clip keeps its place in the arrangement but drops
                 // to a ghost fill with an M badge — the region is still
                 // there, it is just not contributing audio.
-                let body_alpha = if clip.muted {
+                let body_alpha = if clip.locked {
+                    // Locked reads muted-plus-sealed: the clip is clearly
+                    // present but nothing can happen to it.
+                    if selected { 44 } else { 30 }
+                } else if clip.muted {
                     if selected { 52 } else { 38 }
                 } else if selected {
                     140
@@ -632,6 +636,35 @@ impl HirariAmeApp {
                             CanvasTextVAlign::Center,
                         );
                     }
+                }
+                if clip.locked {
+                    let badge = RoundedRect::new(
+                        clip_x + clip_width - 13.0,
+                        clip_y + clip_height - 13.0,
+                        clip_x + clip_width - 3.0,
+                        clip_y + clip_height - 3.0,
+                        2.5,
+                    );
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(226, 174, 88, 210),
+                        None,
+                        &badge,
+                    );
+                    context.draw_text_in_rect(
+                        scene,
+                        &bounds,
+                        "L",
+                        clip_x + clip_width - 13.0,
+                        clip_y + clip_height - 13.0,
+                        10.0,
+                        10.0,
+                        8.0,
+                        Color::from_rgb8(30, 24, 12),
+                        None,
+                        CanvasTextVAlign::Center,
+                    );
                 }
                 if let Some(lower_edge) = clip_paths.get(2) {
                     scene.stroke(

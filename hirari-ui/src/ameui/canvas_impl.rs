@@ -376,6 +376,48 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         }
                         return true;
                     }
+                    // Lock tool: click a clip to flip its region lock. The
+                    // engine itself refuses every edit on a locked clip
+                    // (move, trim, delete, scalar edits already checked; the
+                    // move/delete hosts were closed this round), so the seal
+                    // is enforced where the audio lives, not just in this UI.
+                    if tool == 7
+                        && (event.y as f32) >= self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        let tracks = visible_arrange_tracks(self.tracks.get());
+                        let Some((track_id, clip_id)) = clip_at(
+                            &tracks,
+                            &self.arrange_geometry,
+                            event.x as f32,
+                            event.y as f32,
+                        )
+                        .filter(|(_, clip_id)| *clip_id > 0) else {
+                            return true;
+                        };
+                        let Some(core) = self.core.clone() else {
+                            return true;
+                        };
+                        let locked = tracks
+                            .iter()
+                            .find(|track| track.id == track_id)
+                            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                            .map(|clip| clip.locked)
+                            .unwrap_or(false);
+                        let applied = core.set_region_locked(track_id, clip_id as u32, !locked);
+                        if applied {
+                            self.selected_clip.set(Some((track_id, clip_id)));
+                            self.status.set(if locked {
+                                "CLIP UNLOCKED".to_owned()
+                            } else {
+                                "CLIP LOCKED".to_owned()
+                            });
+                            self.refresh_arrange_state(&core);
+                        } else {
+                            self.status.set("CLIP LOCK REJECTED".to_owned());
+                        }
+                        return true;
+                    }
                     if matches!(tool, 3 | 4)
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width
@@ -643,6 +685,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                     Some(_) if self.arrange_locked.get() => {
                                         self.down_mode = LaneDrag::Hold
                                     }
+                                    Some(clip) if clip.locked => self.down_mode = LaneDrag::Hold,
                                     Some(clip) if clip.midi => self.down_mode = LaneDrag::Hold,
                                     Some(clip) => {
                                         // Edge zones trim (Audio/Vocal only, as

@@ -230,7 +230,9 @@ pub(crate) fn edit_move_with(
         return false;
     };
     let mut state = HirariRegionState::default();
-    if !unsafe { find(host, track_id, region_id, &mut state) } {
+    // A locked clip refuses to move, exactly as the trim and scalar
+    // paths already refuse; the lock is the region's edit seal.
+    if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
         return false;
     }
     let new_start = start as u64;

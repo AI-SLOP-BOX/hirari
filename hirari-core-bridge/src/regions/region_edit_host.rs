@@ -610,7 +610,9 @@ fn edit_remove_with(
         return false;
     };
     let mut state = HirariRegionState::default();
-    if !unsafe { find(host, track_id, region_id, &mut state) } {
+    // A locked clip cannot be deleted; lock the region before archiving
+    // it and every edit path (move, trim, delete) rejects consistently.
+    if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
         return false;
     }
     let handle = unsafe { snapshot(host, track_id, region_id) };

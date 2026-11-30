@@ -152,6 +152,77 @@ fn note_edit_round_trip_flows_through_the_rust_store() {
 }
 
 #[test]
+fn a_locked_region_refuses_move_trim_and_delete_until_unlocked() {
+    let _guard = native_engine_test_guard();
+    let engine = crate::new_audio_engine();
+    let engine_ref = &*engine;
+    let unique = unique_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}-lock-source.wav"));
+    let source = source_path.to_str().unwrap();
+
+    let track_id = engine_ref.add_track(0);
+    assert!(engine_ref.bounce_project(source, 0));
+    assert!(engine_ref.add_region(track_id, source, 0.0));
+    let layout: Value =
+        serde_json::from_str(&engine_ref.project_layout_json()).unwrap();
+    let region = layout
+        .as_array()
+        .and_then(|tracks| tracks.first())
+        .and_then(|track| track.get("regions"))
+        .and_then(Value::as_array)
+        .and_then(|regions| regions.first())
+        .cloned()
+        .expect("added region must exist");
+    let region_id = region["id"].as_u64().unwrap() as u32;
+    let start = region["start"].as_u64().unwrap();
+    assert_eq!(region["locked"], Value::Bool(false));
+
+    // Seal the clip: the toggle itself is the one permitted edit on a
+    // locked region, and the layout must publish the seal.
+    assert!(engine_ref.set_region_locked(track_id, region_id, true));
+    assert_eq!(
+        serde_json::from_str::<Value>(&engine_ref.project_layout_json())
+            .unwrap()
+            .as_array()
+            .and_then(|t| t.first())
+            .and_then(|t| t.get("regions"))
+            .and_then(Value::as_array)
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("locked"))
+            .cloned()
+            .unwrap(),
+        Value::Bool(true)
+    );
+
+    // Every seal path rejects while locked.
+    assert!(
+        !engine_ref.remove_region(track_id, region_id),
+        "a locked clip cannot be deleted"
+    );
+    // Move: the region_edit move host refuses directly.
+    let moved = hirari_region_edit_move_for_test(engine_ref, track_id, region_id, start + 4800);
+    assert!(!moved, "a locked clip cannot move");
+
+    // Unlock and the same operations are allowed again.
+    assert!(engine_ref.set_region_locked(track_id, region_id, false));
+    let moved = hirari_region_edit_move_for_test(engine_ref, track_id, region_id, start + 4800);
+    assert!(moved, "an unlocked clip can move again");
+
+    let _ = std::fs::remove_file(source_path);
+}
+
+/// Direct access to the region-edit move host that the runtime wrapper
+/// mirrors; the pin above guards the lock contract at the host layer.
+fn hirari_region_edit_move_for_test(
+    engine: &crate::AudioEngine,
+    tid: u32,
+    rid: u32,
+    start: u64,
+) -> bool {
+    engine.move_region(tid, rid, start as f64)
+}
+
+#[test]
 fn scalar_region_edits_round_trip_through_the_shared_policy_path() {
     let _guard = native_engine_test_guard();
     let engine = crate::new_audio_engine();

@@ -33,6 +33,7 @@ use crate::undo_edit_host::hirari_engine_sync_structural_changes;
 // Scalar field ids shared with the C++ mirror in rust_ffi.hpp.
 const SCALAR_CLIP_GAIN: i32 = 1;
 const SCALAR_MUTED: i32 = 2;
+const SCALAR_LOCKED: i32 = 8;
 const SCALAR_REVERSE: i32 = 3;
 const SCALAR_PITCH_SEMITONES: i32 = 4;
 const SCALAR_LOOP_COUNT: i32 = 5;
@@ -207,6 +208,10 @@ impl crate::AudioEngine {
 
     pub fn set_region_muted(&self, tid: u32, rid: u32, muted: bool) -> bool {
         self.set_region_scalar(tid, rid, SCALAR_MUTED, if muted { 1.0 } else { 0.0 }, 0.0)
+    }
+
+    pub fn set_region_locked(&self, tid: u32, rid: u32, locked: bool) -> bool {
+        self.set_region_scalar(tid, rid, SCALAR_LOCKED, if locked { 1.0 } else { 0.0 }, 0.0)
     }
 
     pub fn set_region_fades(&self, tid: u32, rid: u32, fade_in: f32, fade_out: f32) -> bool {
