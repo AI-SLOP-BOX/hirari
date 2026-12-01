@@ -12,6 +12,8 @@ namespace Vst {
 class SineProcessor : public AudioEffect
 {
 public:
+	SineProcessor () { setControllerClass (FUID::fromTUID (SineControllerUID)); }
+
 	tresult PLUGIN_API initialize (FUnknown* context) SMTG_OVERRIDE;
 	tresult PLUGIN_API setBusArrangements (SpeakerArrangement* inputs, int32 numIns,
 	                                       SpeakerArrangement* outputs, int32 numOuts) SMTG_OVERRIDE;
