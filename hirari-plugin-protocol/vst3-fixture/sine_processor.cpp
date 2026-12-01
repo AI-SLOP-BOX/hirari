@@ -2,6 +2,7 @@
 // the smoke test asserts the note-on is audible.
 #include "sine_processor.h"
 #include "base/source/fstreamer.h"
+#include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 
@@ -57,11 +58,11 @@ void SineProcessor::handleEvents (IEventList* events)
 	{
 		if (events->getEvent (index, event) != kResultOk)
 			continue;
-		if (event.type == Event::kNoteOnEvent && event.noteOnEvent.onVelocity > 0.f)
+		if (event.type == Event::kNoteOnEvent && event.noteOn.onVelocity > 0.f)
 		{
 			mNoteActive = true;
 			mPhase = 0.;
-			const double pitch = static_cast<double> (event.noteOnEvent.pitch);
+			const double pitch = static_cast<double> (event.noteOn.pitch);
 			// equal temperament: 440 Hz at A4 (pitch 69)
 			mPhaseIncrement = 440. * std::pow (2., (pitch - 69.) / 12.) /
 			                  processSetup.sampleRate;
