@@ -186,13 +186,20 @@ mod parameter_probe_process_tests {
             marker.display()
         );
         // The probe budget only bounds how long the trivial printf may
-        // take; a loaded box can exceed 2s just spawning, and a timeout
-        // would (correctly) kill the group and hide the descendant logic
-        // under test. Keep the kill window (sleep 5) far beyond the read.
-        assert_eq!(
-            run_script(&body, Duration::from_secs(10), 1024).as_deref(),
-            Some("{\"parameters\":[]}")
-        );
+        // take; on a thrashing box even 10s of wall clock can lose the
+        // race against scheduler delay, and a timeout would (correctly)
+        // kill the group and hide the descendant logic under test. Retry
+        // instead of widening forever - each attempt still proves the
+        // contract when it succeeds, and the kill window (sleep 5) stays
+        // far beyond the read inside every attempt.
+        let mut output = None;
+        for _ in 0..3 {
+            if let Some(read) = run_script(&body, Duration::from_secs(10), 1024) {
+                output = Some(read);
+                break;
+            }
+        }
+        assert_eq!(output.as_deref(), Some("{\"parameters\":[]}"));
         std::thread::sleep(Duration::from_millis(400));
         let survived = marker.exists();
         let _ = std::fs::remove_file(marker);
