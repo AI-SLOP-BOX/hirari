@@ -1,6 +1,8 @@
 // Sine instrument fixture ids (mirrors the adelay sample layout).
 #pragma once
 
+#include "pluginterfaces/base/funknown.h"
+
 namespace Steinberg {
 namespace Vst {
 
