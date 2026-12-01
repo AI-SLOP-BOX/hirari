@@ -6,6 +6,7 @@
 #include "sine_processor.h"
 
 #include "public.sdk/source/main/pluginfactory_constexpr.h"
+#include "/tmp/vst3fix/inc/projectversion.h"
 
 #define stringPluginName "HirariSine"
 

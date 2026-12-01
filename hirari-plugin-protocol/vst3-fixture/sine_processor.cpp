@@ -58,7 +58,7 @@ void SineProcessor::handleEvents (IEventList* events)
 	{
 		if (events->getEvent (index, event) != kResultOk)
 			continue;
-		if (event.type == Event::kNoteOnEvent && event.noteOn.onVelocity > 0.f)
+		if (event.type == Event::kNoteOnEvent && event.noteOn.velocity > 0.f)
 		{
 			mNoteActive = true;
 			mPhase = 0.;

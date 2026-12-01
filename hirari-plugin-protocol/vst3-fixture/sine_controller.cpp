@@ -1,6 +1,7 @@
 // Sine instrument fixture controller.
 #include "sine_controller.h"
 #include "sine_ids.h"
+#include "pluginterfaces/base/ibstream.h"
 #include "base/source/fstreamer.h"
 
 namespace Steinberg {
