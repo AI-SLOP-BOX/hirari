@@ -268,6 +268,26 @@ impl HirariCore {
             .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
     }
 
+    /// Renders the sample range [start_sample, end_sample) to a file
+    /// (bounce section / bounce selection). The cycle brace drives it.
+    pub fn bounce_project_range(
+        &self,
+        path: &str,
+        format: u32,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> bool {
+        if !is_wav_output_path(path) || format > 3 {
+            return false;
+        }
+        if end_sample <= start_sample {
+            return false;
+        }
+        self.engine_opt().is_some_and(|e| {
+            e.bounce_project_range(path, format, start_sample, end_sample)
+        })
+    }
+
     pub fn bounce_project(&self, path: &str, format: u32) -> bool {
         if !is_wav_output_path(path) {
             return false;

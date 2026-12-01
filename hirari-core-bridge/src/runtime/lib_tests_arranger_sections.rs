@@ -300,3 +300,59 @@ fn arranger_flatten_in_place_bakes_and_removes_the_source() {
 
     let _ = std::fs::remove_file(source_path);
 }
+
+#[test]
+fn bounce_range_renders_only_the_armed_span() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let unique = unique_section_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    let source = source_path.to_str().unwrap();
+    let track_id = core.add_track(0);
+    assert!(core.bounce_project(source, 0));
+    // One clip 0..2.8 beats; the range is beats 0..1 (half the clip).
+    assert!(core.add_region(track_id, source, 0.0));
+    let range = core.beats_to_samples(1.0);
+    let out_path = std::env::temp_dir().join(format!("{unique}-range.wav"));
+    let out = out_path.to_str().unwrap();
+    assert!(core.bounce_project_range(out, 0, 0, range));
+
+    // The rendered file is exactly the armed span: a mid-stream range
+    // gets no project-end decay tail, so the file length matches the
+    // selection (the limiter still runs in-stream inside the range).
+    let rendered = core.samples_to_beats(hirari_bounce_file_frames(out, core.get_sample_rate() as u32));
+    let range_beats = 1.0_f64;
+    let tolerance = 0.05;
+    assert!(
+        (rendered - range_beats).abs() < tolerance,
+        "range bounce rendered {rendered} beats, wanted exactly {range_beats}"
+    );
+
+    // An inverted range refuses.
+    assert!(!core.bounce_project_range(out, 0, range, 0));
+    let _ = std::fs::remove_file(source_path);
+    let _ = std::fs::remove_file(out_path);
+}
+
+/// Counts one channel's frames from the RIFF/fmt headers of a PCM16 wav.
+fn hirari_bounce_file_frames(path: &str, rate: u32) -> u64 {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    // fmt chunk: find "data" chunk and derive frames from its byte length.
+    let data = bytes
+        .windows(4)
+        .position(|window| window == b"data")
+        .map(|position| u32::from_le_bytes([
+            bytes[position + 4],
+            bytes[position + 5],
+            bytes[position + 6],
+            bytes[position + 7],
+        ]))
+        .unwrap_or(0) as u64;
+    // PCM16 mono/stereo: channel count from the fmt header (offset 22).
+    let channels = bytes
+        .get(22)
+        .copied()
+        .unwrap_or(2) as u64;
+    let bytes_per_sample = 2_u64;
+    data / (channels * bytes_per_sample)
+}

@@ -364,6 +364,48 @@ impl HirariUnifiedEngine {
         }
     }
 
+    /// Renders one sample range [start, end) to a file. The range is
+    /// armed on the session, consumed by the plan, and cleared after the
+    /// render so the session returns to whole-arrangement semantics.
+    pub fn bounce_project_range(
+        &self,
+        path: &str,
+        format: u32,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> bool {
+        let path_ok = path
+            .rfind('.')
+            .is_some_and(|dot| path[dot..].eq_ignore_ascii_case(".wav"));
+        if !path_ok || end_sample <= start_sample {
+            return false;
+        }
+        self.sync_structural_changes();
+        let session = self.handle(H_BOUNCE_SESSION);
+        unsafe {
+            crate::bounce_driver::hirari_bounce_session_set_range(
+                session,
+                1,
+                start_sample,
+                end_sample,
+            );
+        }
+        let completed = unsafe {
+            crate::bounce_driver::hirari_bounce_render_driver(
+                self.host(),
+                session,
+                bounce_ops(),
+                path.as_ptr(),
+                path.len(),
+                format,
+            )
+        };
+        unsafe {
+            crate::bounce_driver::hirari_bounce_session_set_range(session, 0, 0, 0);
+        }
+        completed
+    }
+
     /// Starts one bounce on the offline worker.
     pub fn bounce_project_async(&self, path: &str, format: u32) -> bool {
         unsafe {

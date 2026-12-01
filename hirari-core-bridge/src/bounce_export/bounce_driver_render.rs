@@ -86,16 +86,21 @@ pub(crate) fn gather_plan(
         midi_note_ends: &note_ends,
         // SAFETY: the block handle is the engine's own.
         sample_rate: unsafe { hirari_engine_block_device_sample_rate(block as *const c_void) },
-        range_active: false,
-        range_start: 0,
-        range_end: 0,
+        range_active: session.range_active.load(Ordering::Acquire),
+        range_start: session.range_start.load(Ordering::Acquire),
+        range_end: session.range_end.load(Ordering::Acquire),
         tail_millis: session.tail_millis.load(Ordering::Acquire),
-        limiter_tail: u64::from(if limiter.is_null() {
-            0
-        } else {
-            // SAFETY: the handle is the engine's master limiter.
-            unsafe { hirari_master_limiter_tail(limiter as *const c_void) }
-        }),
+        // A mid-stream range is not the project end: appending the
+        // limiter's project-end decay would stretch the file past the
+        // selection the user asked for. The limiter still runs in-stream
+        // inside the range.
+        limiter_tail: u64::from(!session.range_active.load(Ordering::Acquire))
+            * u64::from(if limiter.is_null() {
+                0
+            } else {
+                // SAFETY: the handle is the engine's master limiter.
+                unsafe { hirari_master_limiter_tail(limiter as *const c_void) }
+            }),
     })
 }
 

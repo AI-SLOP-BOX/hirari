@@ -58,6 +58,51 @@ impl HirariAmeApp {
                     render_status.set("RENDER COULD NOT BE QUEUED".to_owned());
                 }
             });
+        // Bounce the cycle brace to its own wav: the export range in the
+        // engine's plan (start/end armed on the session, cleared after).
+        let bounce_sel_core = self.core.clone();
+        let bounce_sel_status = self.render_caption.clone();
+        let bounce_sel_start = self.cycle_start_beats.clone();
+        let bounce_sel_end = self.cycle_end_beats.clone();
+        let bounce_sel_format = self.export_format.clone();
+        let bounce_sel_button = ButtonView::new("BOUNCE SEL")
+            .action_id("export.bounce_selection")
+            .secondary()
+            .on_press(move |_| {
+                let Some(core) = &bounce_sel_core else { return };
+                let start = f64::from(bounce_sel_start.get());
+                let end = f64::from(bounce_sel_end.get());
+                if end <= start {
+                    bounce_sel_status
+                        .set("BOUNCE SEL REFUSED (no cycle range)".to_owned());
+                    return;
+                }
+                let start_sample = core.beats_to_samples(start);
+                let end_sample = core.beats_to_samples(end);
+                if end_sample <= start_sample {
+                    bounce_sel_status
+                        .set("BOUNCE SEL REFUSED (empty range)".to_owned());
+                    return;
+                }
+                let mut path = default_render_output_path();
+                let stem = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "render".into());
+                path.set_file_name(format!("{stem}-sel.wav"));
+                let path_str = path.to_string_lossy().into_owned();
+                if core.bounce_project_range(&path_str, bounce_sel_format.get(), start_sample, end_sample)
+                {
+                    bounce_sel_status.set(format!(
+                        "BOUNCE SEL: {} ({:.1}..{:.1})",
+                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        start, end
+                    ));
+                } else {
+                    bounce_sel_status
+                        .set("BOUNCE SEL REFUSED (render failed)".to_owned());
+                }
+            });
         let stems_pending = self.pending_stems.clone();
         let stems_button = ButtonView::new("STEMS")
             .action_id("export.stems")
@@ -127,6 +172,7 @@ impl HirariAmeApp {
                     export_format_button.into(),
                     export_tail_button.into(),
                     render_button.into(),
+                    bounce_sel_button.into(),
                     stems_button.into(),
                     midi_button.into(),
                     musicxml_button.into(),

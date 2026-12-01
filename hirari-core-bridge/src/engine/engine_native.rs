@@ -253,6 +253,16 @@ impl AudioEngine {
         self.engine.bounce_project(path, format)
     }
 
+    pub fn bounce_project_range(
+        &self,
+        path: &str,
+        format: u32,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> bool {
+        self.engine.bounce_project_range(path, format, start_sample, end_sample)
+    }
+
     pub fn bounce_project_async(&self, path: &str, format: u32) -> bool {
         self.engine.bounce_project_async(path, format)
     }

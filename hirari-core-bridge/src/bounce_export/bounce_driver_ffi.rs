@@ -173,6 +173,28 @@ pub extern "C" fn hirari_bounce_session_create() -> *mut c_void {
     Box::into_raw(Box::new(BounceSession::new())).cast()
 }
 
+/// Arms the next render to a sample range: the plan bounds the file to
+/// `end - start` samples and the offline transport starts at `start`.
+/// `active == 0` clears the range (whole-arrangement render).
+///
+/// # Safety
+/// `session` must be a live bounce session handle.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_bounce_session_set_range(
+    session: *mut c_void,
+    active: u32,
+    start: u64,
+    end: u64,
+) {
+    if session.is_null() {
+        return;
+    }
+    let session = &*(session as *const BounceSession);
+    session.range_active.store(active != 0, Ordering::Release);
+    session.range_start.store(start, Ordering::Release);
+    session.range_end.store(end, Ordering::Release);
+}
+
 /// # Safety
 /// `handle` must come from [`hirari_bounce_session_create`] and have no live
 /// borrower. Callers join the worker before destroying the session.
