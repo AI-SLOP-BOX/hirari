@@ -1,10 +1,14 @@
 // Conditional VST3 SDK build for the isolated plugin worker.
 //
 // Without HIRARI_VST3_SDK the worker fails VST3 requests closed (Rust
-// stubs in worker_main.rs). With it, this script builds the SDK hosting
-// library (cached under OUT_DIR) and compiles vst3/vst3_shim.cpp against
-// it, linking sdk_hosting/sdk_common/base/pluginterfaces plus the macOS
-// frameworks, and sets the `vst3_sdk` cfg the worker gates on.
+// stubs in worker_main.rs). With it, this script compiles vst3/vst3_shim.cpp
+// against the SDK and sets the `vst3_sdk` cfg the worker gates on.
+//
+// macOS uses the SDK's CMake for the four static libraries (sdk_hosting,
+// sdk_common, base, pluginterfaces) and links the frameworks. Linux has no
+// cmake dependency on the CI box: the same SDK sources the CMake targets
+// list (SMTG_VST3_SDK.cmake) are compiled straight into the shim archive
+// with the platform's module loader (module_linux.cpp) and libdl/pthread.
 
 use std::env;
 use std::path::PathBuf;
@@ -32,6 +36,10 @@ fn main() {
         return;
     }
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        build_linux(&sdk, out_dir);
+        return;
+    }
     let sdk_build = out_dir.join("vst3-sdk-build");
     let sdk_lib = sdk_build.join("lib");
     let sdk_hosting_ready = sdk_lib.join("libsdk_hosting.a").is_file()
@@ -99,5 +107,70 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=AudioToolbox");
     println!("cargo:rustc-link-lib=framework=CoreFoundation");
     println!("cargo:rustc-link-lib=framework=Cocoa");
+    println!("cargo:rustc-cfg=vst3_sdk");
+}
+
+/// The exact SDK translation units the CMake targets list, compiled
+/// straight into one archive with the shim. No cmake needed.
+fn build_linux(sdk: &std::path::Path, _out_dir: PathBuf) {
+    let sdk_tus: &[&str] = &[
+        // sdk_hosting (SMTG_VST3_SDK.cmake smtg_create_public_sdk_hosting_target)
+        "public.sdk/source/vst/hosting/connectionproxy.cpp",
+        "public.sdk/source/vst/hosting/eventlist.cpp",
+        "public.sdk/source/vst/hosting/hostclasses.cpp",
+        "public.sdk/source/vst/hosting/module.cpp",
+        "public.sdk/source/vst/hosting/parameterchanges.cpp",
+        "public.sdk/source/vst/hosting/pluginterfacesupport.cpp",
+        "public.sdk/source/vst/hosting/processdata.cpp",
+        "public.sdk/source/vst/hosting/plugprovider.cpp",
+        "public.sdk/source/vst/utility/stringconvert.cpp",
+        "public.sdk/source/vst/vstinitiids.cpp",
+        // sdk_common (smtg_create_sdk_common_target, linux platform files)
+        "public.sdk/source/common/commoniids.cpp",
+        "public.sdk/source/common/commonstringconvert.cpp",
+        "public.sdk/source/common/openurl.cpp",
+        "public.sdk/source/common/systemclipboard_linux.cpp",
+        "public.sdk/source/common/threadchecker_linux.cpp",
+        "public.sdk/source/common/readfile.cpp",
+        "public.sdk/source/common/memorystream.cpp",
+        "public.sdk/source/vst/vstpresetfile.cpp",
+        // base (smtg_create_base_target)
+        "base/source/baseiids.cpp",
+        "base/source/fbuffer.cpp",
+        "base/source/fdebug.cpp",
+        "base/source/fdynlib.cpp",
+        "base/source/fobject.cpp",
+        "base/source/fstreamer.cpp",
+        "base/source/fstring.cpp",
+        "base/source/timer.cpp",
+        "base/source/updatehandler.cpp",
+        "base/thread/source/fcondition.cpp",
+        "base/thread/source/flock.cpp",
+        // pluginterfaces (smtg_create_pluginterfaces_target)
+        "pluginterfaces/base/conststringtable.cpp",
+        "pluginterfaces/base/coreiids.cpp",
+        "pluginterfaces/base/funknown.cpp",
+        "pluginterfaces/base/ustring.cpp",
+        // the Linux module loader module.cpp dispatches through
+        "public.sdk/source/vst/hosting/module_linux.cpp",
+    ];
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let vst3_dir = manifest_dir.join("vst3");
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        .warnings(false)
+        .define("HIRARI_ENABLE_VST3_SDK", "1")
+        .define("RELEASE", "1")
+        .include(sdk)
+        .include(&vst3_dir)
+        .file(vst3_dir.join("vst3_shim.cpp"));
+    for tu in sdk_tus {
+        build.file(sdk.join(tu));
+    }
+    build.compile("hirari_vst3_shim");
+    println!("cargo:rustc-link-lib=dylib=dl");
+    println!("cargo:rustc-link-lib=dylib=pthread");
     println!("cargo:rustc-cfg=vst3_sdk");
 }
