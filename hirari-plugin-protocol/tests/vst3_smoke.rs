@@ -97,12 +97,26 @@ fn load_render_state_cycle() {
 
 #[test]
 fn instrument_receives_midi() {
+    // The instrument fixture is HIRARI_VST3_INSTRUMENT_FIXTURE only: the
+    // effect fixture env (HIRARI_VST3_FIXTURE) must not leak in, or an
+    // effect-class plugin would be asserted to be a MIDI device.
     let fixture = std::env::var("HIRARI_VST3_INSTRUMENT_FIXTURE")
         .ok()
         .or_else(|| {
-            fixture_path("Vital.vst3")
-                .filter(|path| Path::new(path).exists())
-                .or_else(|| Some("/Library/Audio/Plug-Ins/VST3/Vital.vst3".to_owned()))
+            // mac defaults only: Vital under the user or system plug-in
+            // directory. HIRARI_VST3_FIXTURE (the effect fixture) must not
+            // leak in, or an effect-class plugin would be asserted to be
+            // a MIDI device.
+            let home = std::env::var("HOME").ok()?;
+            let home_path = format!("{home}/Library/Audio/Plug-Ins/VST3/Vital.vst3");
+            if Path::new(&home_path).exists() {
+                return Some(home_path);
+            }
+            let system = "/Library/Audio/Plug-Ins/VST3/Vital.vst3".to_owned();
+            if Path::new(&system).exists() {
+                return Some(system);
+            }
+            None
         });
     let Some(fixture) = fixture else { return };
     if !Path::new(&fixture).exists() {
