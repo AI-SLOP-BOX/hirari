@@ -235,7 +235,9 @@ impl HirariAmeApp {
             let chip_x = left + 1.0;
             let chip_y = y0 + 2.0;
             let chip_width = right - left - 2.0;
-            let chip_height = ruler - 4.0;
+            // The band's top half holds the chips; its bottom half is the
+            // arranger lane (persisted named segments).
+            let chip_height = 16.0_f64;
             let chip_paths = section_chip_paths();
             let chip_fit = Affine::translate((chip_x, chip_y))
                 * Affine::scale_non_uniform(chip_width / 100.0, chip_height / 30.0);
@@ -291,6 +293,82 @@ impl HirariAmeApp {
             );
         }
 
+                // The arranger lane: persisted named segments tile the band's
+        // bottom half. A live gesture draws its working range dashed.
+        let arranger_top = y0 + 18.0;
+        let arranger_bottom = y0 + ruler;
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            themed(context.theme().background, 255),
+            None,
+            &Rect::new(x0 + header, arranger_top, x0 + width, arranger_bottom),
+        );
+        scene.stroke(
+            &grid,
+            Affine::IDENTITY,
+            themed(context.theme().surface_border, 120),
+            None,
+            &Line::new((x0 + header, arranger_top), (x0 + width, arranger_top)),
+        );
+        for section in self.arranger_sections.get().iter() {
+            let left = x_for_beat(section.start_beat).max(x0 + header);
+            let right = x_for_beat(section.end_beat).min(x0 + width);
+            if right - left < 2.0 {
+                continue;
+            }
+            let block = Rect::new(left + 1.0, arranger_top + 1.0, right - 1.0, arranger_bottom - 1.0);
+            let hue = (section.id * 47) % 360;
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(
+                    (110 + (hue * 7) % 100) as u8,
+                    (110 + (hue * 11) % 90) as u8,
+                    (150 + (hue * 13) % 80) as u8,
+                    150,
+                ),
+                None,
+                &block,
+            );
+            scene.stroke(
+                &Stroke::new(0.8),
+                Affine::IDENTITY,
+                themed(context.theme().surface_border, 180),
+                None,
+                &block,
+            );
+            let label_width = (right - left - 8.0).max(0.0);
+            let label = context.elide_text(&section.name, label_width as f32, 10.0, &bounds, None);
+            let text_width = f64::from(context.measure_text(&label, 10.0, &bounds, None).0);
+            context.draw_text_in_rect(
+                scene,
+                &bounds,
+                &label,
+                left + ((right - left - text_width) / 2.0).max(0.0),
+                arranger_top + 1.0,
+                text_width,
+                arranger_bottom - arranger_top - 2.0,
+                10.0,
+                theme_text,
+                None,
+                CanvasTextVAlign::Center,
+            );
+        }
+        if let Some(drag) = self.arranger_lane_drag.as_ref() {
+            let left = x_for_beat(drag.start_beat.max(0.0)).max(x0 + header);
+            let right = x_for_beat(drag.end_beat).min(x0 + width);
+            if right > left {
+                let preview = Rect::new(left, arranger_top + 1.0, right, arranger_bottom - 1.0);
+                scene.stroke(
+                    &Stroke::new(1.2),
+                    Affine::IDENTITY,
+                    Color::from_rgba8(255, 208, 138, 255),
+                    None,
+                    &preview,
+                );
+            }
+        }
         // Keep the bar and beat grid independently toggleable from the toolbar.
         if self.arrange_grid_visible.get() {
             let steps = (f64::from(timeline_end) / f64::from(geometry.beat_step)).ceil() as u32;

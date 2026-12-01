@@ -1,6 +1,6 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
-use crate::ui_shared::arrange_model::{group_midi_spans, ArrangeClip};
+use crate::ui_shared::arrange_model::{group_midi_spans, parse_arranger_sections, ArrangeClip};
 
 impl HirariAmeApp {
     /// Republishes lanes, markers, ruler and timeline end from the engine.
@@ -19,6 +19,10 @@ impl HirariAmeApp {
             &valid_time_signatures(&raw_time_signatures),
         );
         self.markers.set(parse_markers(&core.markers_json()));
+        self.arranger_sections.set(parse_arranger_sections(
+            &core.arranger_sections_json(),
+            |samples| core.samples_to_beats(samples),
+        ));
         self.step_seq_patterns
             .set(serde_json::from_str(&core.step_sequencer_patterns_json()).unwrap_or_default());
         self.measure_starts.set(arrangement_measure_starts(

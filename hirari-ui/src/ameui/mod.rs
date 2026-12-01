@@ -64,6 +64,7 @@ use vello::kurbo::{Affine, Circle, Line, Rect, RoundedRect, Stroke};
 use vello::peniko::{Color, Fill};
 use vello::wgpu;
 
+use crate::ui_shared::arrange_model::ArrangeSection;
 use crate::ui_shared::arrange_model::{
     arrange_canvas_geometry, arrangement_measure_starts, arrangement_timeline_end, clip_at,
     last_clip_end, midi_pitch_label, note_at, parse_arrange_tracks, parse_audio_devices,
@@ -210,6 +211,20 @@ struct PianoEdit {
     delta_pitches: i32,
 }
 
+/// The live arranger-lane gesture. `id == 0` means a new segment being
+/// created; otherwise an existing segment is moved or resized.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct ArrangerLaneDrag {
+    pub id: u32,
+    pub name: String,
+    /// 0 = move (anchored at `grab_offset`), 1 = resize left edge,
+    /// 2 = resize right edge.
+    pub edge: u8,
+    pub start_beat: f32,
+    pub end_beat: f32,
+    pub grab_offset: f32,
+}
+
 /// In-progress automation gesture on one lane.
 struct AutoEdit {
     track_id: u32,
@@ -328,6 +343,7 @@ pub struct HirariAmeApp {
     loop_enabled: State<bool>,
     /// Cycle range in beats, mirrored from the engine so the arrange
     /// ruler paints the loop brace from real transport state.
+    arranger_sections: State<Vec<ArrangeSection>>,
     cycle_start_beats: State<f32>,
     cycle_end_beats: State<f32>,
     metronome_enabled: State<bool>,
@@ -610,6 +626,9 @@ pub struct HirariAmeApp {
     strip_eq_click: Option<(crate::ameui::shell::draw_eq::EqDockTarget, std::time::Instant)>,
     /// Warp tool drag state: working marker list plus the owned index.
     warp_working: Option<crate::ameui::shell::warp_pointer::WarpDrag>,
+    /// The live arranger-lane gesture (create / move / resize); None when
+    /// idle. Committed through `upsert_arranger_section` on release.
+    arranger_lane_drag: Option<ArrangerLaneDrag>,
     mixer_canvas_height: f32,
     mixer_canvas_scale_x: f32,
     piano_geometry: PianoRollGeometry,
@@ -797,6 +816,7 @@ pub fn create_app(
         playing: context.state(false),
         transport_time_seconds: context.state(false),
         loop_enabled: context.state(false),
+        arranger_sections: context.state(Vec::<ArrangeSection>::new()),
         cycle_start_beats: context.state(0.0f32),
         cycle_end_beats: context.state(0.0f32),
         metronome_enabled: context.state(false),
@@ -986,6 +1006,7 @@ pub fn create_app(
     strip_eq_drag: None,
     strip_eq_click: None,
     warp_working: None,
+    arranger_lane_drag: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),

@@ -584,6 +584,74 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             return true;
                         }
                     }
+                    // The arranger lane lives in the ruler band's bottom
+                    // half (18..ruler). Press on a segment to move/resize
+                    // it, press on empty lane to draw a new one, double
+                    // press to delete. Commits are atomic upserts through
+                    // the engine (overlaps refuse with a status line).
+                    let lane_top = self.arrange_geometry.ruler_height - 14.0;
+                    if (event.y as f32) >= lane_top
+                        && (event.y as f32) < self.arrange_geometry.ruler_height
+                        && (event.x as f32) >= self.arrange_geometry.header_width
+                    {
+                        if self.arrange_locked.get() {
+                            return true;
+                        }
+                        let beat = self.arrange_geometry.beat_for_x(event.x as f32);
+                        let edge_beats = 3.0 / f64::from(self.arrange_geometry.px_per_beat.max(1.0));
+                        let sections = self.arranger_sections.get();
+                        if event.click_count >= 2 {
+                            if let Some(hit) = sections.iter().find(|section| {
+                                f64::from(beat) >= f64::from(section.start_beat)
+                                    && f64::from(beat) < f64::from(section.end_beat)
+                            }) {
+                                if let Some(core) = &self.core {
+                                    if core.delete_arranger_section(hit.id) {
+                                        self.status
+                                            .set(format!("SECTION {} DELETED", hit.name));
+                                        self.refresh_arrange_state(core);
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                        let hit = sections.iter().find(|section| {
+                            f64::from(beat) >= f64::from(section.start_beat)
+                                && f64::from(beat) < f64::from(section.end_beat)
+                        });
+                        if let Some(section) = hit {
+                            let edge = if f64::from(beat) - f64::from(section.start_beat)
+                                <= edge_beats
+                            {
+                                1u8
+                            } else if f64::from(section.end_beat) - f64::from(beat)
+                                <= edge_beats
+                            {
+                                2u8
+                            } else {
+                                0u8
+                            };
+                            self.arranger_lane_drag = Some(ArrangerLaneDrag {
+                                id: section.id,
+                                name: section.name.clone(),
+                                edge,
+                                start_beat: section.start_beat,
+                                end_beat: section.end_beat,
+                                grab_offset: (beat - section.start_beat) as f32,
+                            });
+                            return true;
+                        }
+                        // Empty lane: start drawing a new segment.
+                        self.arranger_lane_drag = Some(ArrangerLaneDrag {
+                            id: 0,
+                            name: String::new(),
+                            edge: 2,
+                            start_beat: beat,
+                            end_beat: beat,
+                            grab_offset: 0.0,
+                        });
+                        return true;
+                    }
                     if (event.y as f32) < self.arrange_geometry.ruler_height {
                         // The section chips sit in the ruler band; a press
                         // on one arms the cycle brace to that section so
@@ -900,6 +968,31 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         }
                         return true;
                     }
+                    if self.arranger_lane_drag.is_some() {
+                        // The live segment follows the pointer on the snap
+                        // grid: move keeps the length, the edges resize.
+                        let beat = self.arrange_geometry.beat_for_x(event.x as f32);
+                        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+                        let snapped = (f64::from(beat) / f64::from(step)).round() * f64::from(step);
+                        if let Some(drag) = self.arranger_lane_drag.as_mut() {
+                            match drag.edge {
+                                1 => {
+                                    drag.start_beat = (snapped as f32).min(drag.end_beat - step);
+                                }
+                                2 => {
+                                    drag.end_beat = (snapped as f32).max(drag.start_beat + step);
+                                }
+                                _ => {
+                                    let length = drag.end_beat - drag.start_beat;
+                                    let anchor =
+                                        (snapped - f64::from(drag.grab_offset)) as f32;
+                                    drag.start_beat = anchor.max(0.0);
+                                    drag.end_beat = drag.start_beat + length;
+                                }
+                            }
+                        }
+                        return true;
+                    }
                     if self.panning {
                         let px_per_beat = self.arrange_geometry.px_per_beat;
                         if px_per_beat > 0.0 {
@@ -1066,6 +1159,9 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                     }
                     if self.warp_working.take().is_some() {
                         self.warp_up();
+                    }
+                    if let Some(drag) = self.arranger_lane_drag.take() {
+                        self.commit_arranger_lane_drag(drag);
                     }
                     self.seeking = false;
                     self.panning = false;
@@ -1299,4 +1395,64 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
 /// not selectable).
 fn track_plugin_at(track: &crate::ui_shared::arrange_model::ArrangeTrack, slot: usize) -> bool {
     track.plugin_types.get(slot).is_some()
+}
+
+impl HirariAmeApp {
+    /// Commits the arranger-lane gesture: a create names the segment with
+    /// the next free letter, a move/resize re-upserts the same id. The
+    /// engine upsert is atomic, so an overlap with a different section
+    /// refuses with a status line and the gesture simply ends.
+    pub(in crate::ameui) fn commit_arranger_lane_drag(
+        &mut self,
+        drag: ArrangerLaneDrag,
+    ) {
+        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+        let length = drag.end_beat - drag.start_beat;
+        if length < step * 0.5 {
+            return;
+        }
+        let Some(core) = &self.core else {
+            return;
+        };
+        let (id, name) = if drag.id != 0 {
+            (drag.id, drag.name.clone())
+        } else {
+            let used: Vec<char> = self
+                .arranger_sections
+                .get()
+                .iter()
+                .filter_map(|section| section.name.chars().next())
+                .collect();
+            let mut letter = b'A';
+            while used.contains(&(letter as char)) && letter <= b'Z' {
+                letter += 1;
+            }
+            let name = if letter <= b'Z' {
+                (letter as char).to_string()
+            } else {
+                format!("S{}", drag.start_beat as u32)
+            };
+            let next_id = self
+                .arranger_sections
+                .get()
+                .iter()
+                .map(|section| section.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            (next_id, name)
+        };
+        let start_sample = core.beats_to_samples(f64::from(drag.start_beat.max(0.0)));
+        let end_sample = core.beats_to_samples(f64::from(drag.end_beat));
+        if end_sample > start_sample
+            && core.upsert_arranger_section(id, &name, start_sample, end_sample)
+        {
+            self.status
+                .set(format!("SECTION {name} {:.1}..{:.1}", drag.start_beat, drag.end_beat));
+        } else {
+            self.status
+                .set("SECTION REFUSED (overlap / locked lane)".to_owned());
+        }
+        self.refresh_arrange_state(core);
+    }
 }

@@ -704,6 +704,47 @@ pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
     markers
 }
 
+/// One persisted arranger section as the UI sees it: beats, not samples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrangeSection {
+    pub id: u32,
+    pub name: String,
+    pub start_beat: f32,
+    pub end_beat: f32,
+}
+
+/// Parses the engine arranger-section snapshot into beat-space segments,
+/// dropping invalid rows.
+pub fn parse_arranger_sections(
+    sections_json: &str,
+    samples_to_beats: impl Fn(u64) -> f64,
+) -> Vec<ArrangeSection> {
+    #[derive(Deserialize)]
+    struct SectionLayout {
+        id: u32,
+        name: String,
+        start_sample: u64,
+        end_sample: u64,
+    }
+    let Ok(sections) = serde_json::from_str::<Vec<SectionLayout>>(sections_json) else {
+        return Vec::new();
+    };
+    sections
+        .into_iter()
+        .filter(|section| section.id != 0 && section.end_sample > section.start_sample)
+        .map(|section| {
+            let start_beat = samples_to_beats(section.start_sample);
+            let end_beat = samples_to_beats(section.end_sample);
+            ArrangeSection {
+                id: section.id,
+                name: section.name,
+                start_beat: start_beat.max(0.0) as f32,
+                end_beat: end_beat.max(0.0) as f32,
+            }
+        })
+        .collect()
+}
+
 /// The furthest clip end across all lanes, used to size the timeline.
 pub fn last_clip_end(tracks: &[ArrangeTrack]) -> f32 {
     tracks
