@@ -264,3 +264,39 @@ fn arranger_flatten_bakes_sections_linearly_in_one_undo_entry() {
 
     let _ = std::fs::remove_file(source_path);
 }
+
+#[test]
+fn arranger_flatten_in_place_bakes_and_removes_the_source() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let unique = unique_section_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    let source = source_path.to_str().unwrap();
+    let track_id = core.add_track(0);
+    assert!(core.bounce_project(source, 0));
+    assert!(core.add_region(track_id, source, 0.0));
+    assert!(core.add_region(track_id, source, core.beats_to_samples(8.0) as f64));
+    assert!(core.upsert_arranger_section(1, "A", 0, core.beats_to_samples(4.0)));
+    assert!(core.upsert_arranger_section(
+        2,
+        "B",
+        core.beats_to_samples(8.0),
+        core.beats_to_samples(12.0)
+    ));
+    let before = regions_of(&core);
+
+    assert_eq!(core.arranger_flatten_in_place(), 2);
+    let after = regions_of(&core);
+    // Two baked regions remain; the two sources are gone.
+    assert_eq!(after.len(), 2);
+    let content_end = before.iter().map(|r| r.2 + r.3).max().unwrap_or(0);
+    for region in &after {
+        assert!(region.2 >= content_end, "source region survived the bake");
+    }
+
+    // One undo rewinds the whole operation: sources return, bake leaves.
+    core.undo();
+    assert_eq!(regions_of(&core), before);
+
+    let _ = std::fs::remove_file(source_path);
+}

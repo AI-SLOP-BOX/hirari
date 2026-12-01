@@ -774,6 +774,17 @@ impl HirariCore {
     /// content (the Cubase "flatten as a copy" shape). One undo entry for
     /// the whole bake. Returns the number of copied regions (0 = refused).
     pub fn arranger_flatten(&self) -> usize {
+        self.arranger_flatten_with_replace(false)
+    }
+
+    /// Cubase's "flatten + remove": bake the chain linearly and then delete
+    /// the source regions, all inside the one undo entry. Returns the
+    /// number of copied regions (0 = refused).
+    pub fn arranger_flatten_in_place(&self) -> usize {
+        self.arranger_flatten_with_replace(true)
+    }
+
+    fn arranger_flatten_with_replace(&self, replace: bool) -> usize {
         let Some(engine) = self.engine_opt() else {
             return 0;
         };
@@ -830,6 +841,28 @@ impl HirariCore {
                 written += 1;
             }
             cursor = cursor.saturating_add(length);
+        }
+        // Replace mode: after every copy landed, the source arrangement is
+        // removed inside the same undo entry - the bake is the whole truth.
+        if replace {
+            for segment in &segments {
+                let Some(participants) =
+                    section_participants(&regions, segment.start_sample, segment.end_sample)
+                else {
+                    if owns_transaction {
+                        let _ = self.abort_undo_transaction();
+                    }
+                    return written;
+                };
+                for region in &participants {
+                    if !self.remove_region(region.track_id, region.region_id) {
+                        if owns_transaction {
+                            let _ = self.abort_undo_transaction();
+                        }
+                        return written;
+                    }
+                }
+            }
         }
         if owns_transaction && !self.end_undo_transaction() {
             return written;

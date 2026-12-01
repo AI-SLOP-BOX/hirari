@@ -314,7 +314,26 @@ impl HirariAmeApp {
                 }
             }
         );
+        let section_flatten_replace = section_button!(
+            "FLAT✕",
+            "Bake every named section into a linear run and remove the source regions",
+            "arrange.section_flatten_replace",
+            |core: &hirari_core_bridge::HirariCore,
+             _: f64,
+             _: f64,
+             status: &State<String>,
+             _: &State<f32>,
+             _: &State<f32>| {
+                let written = core.arranger_flatten_in_place();
+                if written > 0 {
+                    status.set(format!("FLATTENED {written} REGIONS (SOURCES REMOVED)"));
+                } else {
+                    status.set("FLATTEN REFUSED (no sections / crossing region)".to_owned());
+                }
+            }
+        );
         toolbar_items.push(View::from(section_flatten).frame(Some(56), Some(38)));
+        toolbar_items.push(View::from(section_flatten_replace).frame(Some(64), Some(38)));
         toolbar_items.push(View::from(section_shift).frame(Some(64), Some(38)));
         toolbar_items.push(View::from(section_repeat).frame(Some(64), Some(38)));
         toolbar_items.push(View::from(section_delete).frame(Some(56), Some(38)));
