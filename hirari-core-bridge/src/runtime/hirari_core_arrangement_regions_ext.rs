@@ -707,3 +707,133 @@ impl HirariCore {
         written
     }
 }
+
+impl HirariCore {
+    /// Copies a whole arrangement section to `target_start_beat`. Same
+    /// atomicity rules as the other section edits (fully-inside regions,
+    /// sync groups as one unit, locked regions refuse). Returns the number
+    /// of copied regions (0 = refused).
+    pub fn arranger_section_copy(
+        &self,
+        start_beat: f64,
+        end_beat: f64,
+        target_start_beat: f64,
+    ) -> usize {
+        if !start_beat.is_finite()
+            || !end_beat.is_finite()
+            || !target_start_beat.is_finite()
+            || end_beat <= start_beat
+            || target_start_beat < 0.0
+        {
+            return 0;
+        }
+        let start_sample = self.beats_to_samples(start_beat.max(0.0));
+        let end_sample = self.beats_to_samples(end_beat.max(0.0));
+        let target_sample = self.beats_to_samples(target_start_beat.max(0.0));
+        let Some(regions) = section_regions(self) else {
+            return 0;
+        };
+        let Some(participants) = section_participants(&regions, start_sample, end_sample) else {
+            return 0;
+        };
+        let Some(engine) = self.engine_opt() else {
+            return 0;
+        };
+        let delta = i128::from(target_sample) - i128::from(start_sample);
+        // Every destination must be representable before any write.
+        let mut targets = Vec::with_capacity(participants.len());
+        for region in &participants {
+            let Some(target) = shifted_sample(region.start_sample, delta) else {
+                return 0;
+            };
+            targets.push((region.track_id, region.region_id, target));
+        }
+        let owns_transaction = !engine.is_undo_transaction_active();
+        if owns_transaction {
+            self.begin_undo_transaction("Arrange Section Copy");
+        }
+        let mut written = 0usize;
+        for (tid, rid, target) in targets {
+            let target_beat = self.samples_to_beats(target);
+            if self.duplicate_region(tid, rid, target_beat) == 0 {
+                if owns_transaction {
+                    let _ = self.abort_undo_transaction();
+                }
+                return written;
+            }
+            written += 1;
+        }
+        if owns_transaction && !self.end_undo_transaction() {
+            return written;
+        }
+        written
+    }
+
+    /// Flattens the arranger chain: every persisted section is copied, in
+    /// timeline order, into a linear run appended after the current
+    /// content (the Cubase "flatten as a copy" shape). One undo entry for
+    /// the whole bake. Returns the number of copied regions (0 = refused).
+    pub fn arranger_flatten(&self) -> usize {
+        let Some(engine) = self.engine_opt() else {
+            return 0;
+        };
+        let Some(regions) = section_regions(self) else {
+            return 0;
+        };
+        // The cursor starts after the furthest content, so copies can
+        // never collide with the source arrangement.
+        let mut cursor = regions
+            .iter()
+            .map(|region| region.start_sample.saturating_add(region.len))
+            .max()
+            .unwrap_or(0);
+        let segments = self
+            .arranger_sections
+            .lock()
+            .ok()
+            .map(|sections| sections.clone())
+            .unwrap_or_default();
+        if segments.is_empty() {
+            return 0;
+        }
+        let owns_transaction = !engine.is_undo_transaction_active();
+        if owns_transaction {
+            self.begin_undo_transaction("Arrange Flatten");
+        }
+        let mut written = 0usize;
+        for segment in &segments {
+            let length = segment.end_sample.saturating_sub(segment.start_sample);
+            let Some(participants) =
+                section_participants(&regions, segment.start_sample, segment.end_sample)
+            else {
+                if owns_transaction {
+                    let _ = self.abort_undo_transaction();
+                }
+                return written;
+            };
+            for region in &participants {
+                let Some(target) =
+                    shifted_sample(region.start_sample, i128::from(cursor) - i128::from(segment.start_sample))
+                else {
+                    if owns_transaction {
+                        let _ = self.abort_undo_transaction();
+                    }
+                    return written;
+                };
+                let target_beat = self.samples_to_beats(target);
+                if self.duplicate_region(region.track_id, region.region_id, target_beat) == 0 {
+                    if owns_transaction {
+                        let _ = self.abort_undo_transaction();
+                    }
+                    return written;
+                }
+                written += 1;
+            }
+            cursor = cursor.saturating_add(length);
+        }
+        if owns_transaction && !self.end_undo_transaction() {
+            return written;
+        }
+        written
+    }
+}

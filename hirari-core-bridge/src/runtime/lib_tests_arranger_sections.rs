@@ -201,3 +201,66 @@ fn arranger_sections_round_trip_and_refuse_overlap_and_undo_rollback() {
     assert_eq!(reloaded.arranger_sections_json(), before);
     let _ = std::fs::remove_file(project_path);
 }
+
+#[test]
+fn arranger_flatten_bakes_sections_linearly_in_one_undo_entry() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let unique = unique_section_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    let source = source_path.to_str().unwrap();
+    let track_id = core.add_track(0);
+    assert!(core.bounce_project(source, 0));
+    assert!(core.add_region(track_id, source, 0.0));
+    assert!(core.add_region(track_id, source, core.beats_to_samples(8.0) as f64));
+    // Two named sections: A covers the first clip (beats 0..4), B covers
+    // the second (beats 8..12).
+    assert!(core.upsert_arranger_section(
+        1,
+        "A",
+        0,
+        core.beats_to_samples(4.0)
+    ));
+    assert!(core.upsert_arranger_section(
+        2,
+        "B",
+        core.beats_to_samples(8.0),
+        core.beats_to_samples(12.0)
+    ));
+    let before = regions_of(&core);
+    assert_eq!(before.len(), 2);
+
+    assert_eq!(core.arranger_flatten(), 2);
+    let after = regions_of(&core);
+    assert_eq!(after.len(), 4);
+    // The first copied region lands right after the content end (beat 12,
+    // the second region's end), the second after one section length more.
+    let content_end = before
+        .iter()
+        .map(|r| r.2 + r.3)
+        .max()
+        .unwrap_or(0);
+    let copies: Vec<u64> = after
+        .iter()
+        .map(|r| r.2)
+        .filter(|start| *start >= content_end)
+        .collect();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[0], content_end);
+    assert_eq!(
+        copies[1],
+        content_end + core.beats_to_samples(4.0)
+    );
+
+    // The whole bake rewinds as one undo entry.
+    core.undo();
+    assert_eq!(regions_of(&core), before);
+
+    // No sections = nothing to bake.
+    core.delete_arranger_section(1);
+    core.delete_arranger_section(2);
+    assert_eq!(core.arranger_flatten(), 0);
+    assert_eq!(regions_of(&core), before);
+
+    let _ = std::fs::remove_file(source_path);
+}

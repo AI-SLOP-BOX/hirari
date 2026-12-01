@@ -296,6 +296,25 @@ impl HirariAmeApp {
                 }
             }
         );
+        let section_flatten = section_button!(
+            "FLAT",
+            "Bake every named section into a linear run appended after the content",
+            "arrange.section_flatten",
+            |core: &hirari_core_bridge::HirariCore,
+             _: f64,
+             _: f64,
+             status: &State<String>,
+             _: &State<f32>,
+             _: &State<f32>| {
+                let written = core.arranger_flatten();
+                if written > 0 {
+                    status.set(format!("FLATTENED {written} REGIONS"));
+                } else {
+                    status.set("FLATTEN REFUSED (no sections / crossing region)".to_owned());
+                }
+            }
+        );
+        toolbar_items.push(View::from(section_flatten).frame(Some(56), Some(38)));
         toolbar_items.push(View::from(section_shift).frame(Some(64), Some(38)));
         toolbar_items.push(View::from(section_repeat).frame(Some(64), Some(38)));
         toolbar_items.push(View::from(section_delete).frame(Some(56), Some(38)));
