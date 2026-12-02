@@ -1,84 +1,330 @@
-//! Unsaved-changes close guard.
-//!
-//! Before this module the window's close button and the native close
-//! request both ended the event loop immediately, silently discarding every
-//! unsaved edit. A commercial DAW must treat unsaved user work as the
-//! precious thing it is: the guard compares the engine's project generation
-//! against the generation captured at the last durable save (manual save,
-//! autosave, open, new project) and, when they differ, shows a confirm
-//! overlay with explicit save / discard / cancel choices instead of exiting.
+//! Coordinates explicit saves and transitions that replace the current session.
 
 use crate::ameui::*;
+use std::path::Path;
 
 impl HirariAmeApp {
-    /// Captures the engine's project generation as "everything the user can
-    /// currently see is durably stored". Called after every save (manual or
-    /// autosave), open, and new-project reset.
     pub(in crate::ameui) fn mark_project_clean(&self) {
         if let Some(core) = self.core.as_ref() {
-            self.dirty_baseline.set(core.project_generation());
+            self.dirty_baseline.set(Some(core.project_state_revision()));
         }
     }
 
-    /// True when the visible project state differs from the last durable
-    /// save. Layout-generation based: piano-roll authoring state that lives
-    /// only in the UI sidecar is covered by the 5-minute autosave, whose
-    /// success also marks the project clean.
     pub(in crate::ameui) fn project_dirty(&self) -> bool {
         self.core
             .as_ref()
-            .is_some_and(|core| core.project_generation() != self.dirty_baseline.get())
+            .is_some_and(|core| Some(core.project_state_revision()) != self.dirty_baseline.get())
     }
 
-    /// Central close request from the title bar button or the native window
-    /// close. Clean projects exit immediately; dirty projects raise the
-    /// confirm overlay instead.
+    pub(in crate::ameui) fn write_autosave(&self, core: &HirariCore, path: &Path) {
+        if core.save_project_autosave(&path.to_string_lossy()) {
+            log::info!("session autosave written: {}", path.display());
+        } else {
+            log::warn!("session autosave failed: {}", path.display());
+        }
+    }
+
     pub(in crate::ameui) fn request_close(&self) {
-        if self.project_dirty() {
-            if !self.close_confirm.get() {
-                self.close_confirm.set(true);
-                self.status
-                    .set("UNSAVED CHANGES — SAVE / DISCARD / CANCEL".to_owned());
-                log::warn!("close requested with unsaved changes; confirm overlay raised");
-            }
+        self.request_project_transition(ProjectTransition::Close);
+    }
+
+    pub(in crate::ameui) fn request_project_transition(&self, action: ProjectTransition) {
+        if self.close_confirm.get()
+            || self.save_dialog_open.get()
+            || self.project_work_in_progress()
+        {
             return;
         }
-        self.exit_requested.set(true);
+        if self.project_dirty() {
+            self.project_transition.replace(Some(action));
+            self.close_confirm.set(true);
+        } else {
+            self.apply_project_transition(action);
+        }
     }
 
-    /// Confirm overlay: save then exit. With a known project path this is a
-    /// plain manual save; without one the data lands in the session autosave
-    /// slot, which recovery can restore — no work is silently lost either way.
-    pub(in crate::ameui) fn confirm_close_save(&self) {
-        let Some(core) = self.core.as_ref() else {
+    fn project_work_in_progress(&self) -> bool {
+        if self.freeze_track_name.get().is_some() {
+            return true;
+        }
+        if self.recording_active.get() || self.recording_processing.get() {
+            self.set_transport_feedback(
+                "Finish the recording before leaving this project".to_owned(),
+            );
+            return true;
+        }
+        let exporting = self.audio_export_busy();
+        if exporting {
+            self.set_transport_feedback(
+                "Finish or cancel the export before leaving this project".to_owned(),
+            );
+        }
+        exporting
+    }
+
+    pub(in crate::ameui) fn request_project_save(&self) {
+        if !self.close_confirm.get() && !self.audio_export_busy() {
+            self.save_or_choose_path();
+        }
+    }
+
+    fn save_or_choose_path(&self) {
+        if self.core.is_none() || self.save_dialog_open.get() {
+            return;
+        }
+        let current_path = self.project_path.borrow().clone();
+        if let Some(path) = current_path {
+            self.save_to_path(path);
+            return;
+        }
+        self.request_project_save_as();
+    }
+
+    pub(in crate::ameui) fn request_project_save_as(&self) {
+        if self.core.is_none() || self.save_dialog_open.get() || self.audio_export_busy() {
+            return;
+        }
+        self.save_dialog_open.set(true);
+        let pending = self.pending_save.clone();
+        let project_path = self.project_path.borrow();
+        let name = project_path
+            .as_deref()
+            .map(project_file_name)
+            .unwrap_or("Untitled.hirari");
+        let dialog = ame_ui::platform::NativeFileDialog::new()
+            .set_file_name(name)
+            .add_filter("Hirari project", &["hirari"]);
+        let dialog = match project_path
+            .as_deref()
+            .and_then(|path| Path::new(path).parent())
+        {
+            Some(parent) => dialog.set_directory(parent),
+            None => dialog,
+        };
+        dialog.save_file_async(move |path| {
+            if let Ok(mut slot) = pending.lock() {
+                *slot = Some(path);
+            }
+        });
+    }
+
+    pub(in crate::ameui) fn poll_project_dialogs(&self) {
+        let opened = self
+            .pending_open
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(path) = opened {
+            self.request_project_transition(ProjectTransition::Open(path));
+        }
+        let saved = self
+            .pending_save
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(result) = saved {
+            self.save_dialog_open.set(false);
+            if let Some(mut path) = result {
+                if path.extension().is_none() {
+                    path.set_extension("hirari");
+                    if !matches!(path.try_exists(), Ok(false)) {
+                        self.set_transport_feedback(
+                            "Choose the full file name, including .hirari, to replace an existing project.".to_owned(),
+                        );
+                        self.confirm_close_cancel();
+                        return;
+                    }
+                }
+                self.save_to_path(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    fn save_to_path(&self, path: String) {
+        let Some(core) = &self.core else { return };
+        if !core.save_project(&path) {
+            self.status.set("SAVE FAILED".to_owned());
+            self.set_transport_feedback(
+                "Could not save the project. Use Save As to choose another location.".to_owned(),
+            );
+            // Return to the session and show the failure where its status is visible.
+            self.project_transition.replace(None);
+            self.close_confirm.set(false);
+            return;
+        }
+        self.project_path.replace(Some(path.clone()));
+        self.mark_project_clean();
+        self.status
+            .set(format!("SAVED {}", project_file_name(&path)));
+        if self.close_confirm.get() && !self.project_work_in_progress() {
+            self.finish_project_transition();
+        }
+    }
+
+    fn apply_project_transition(&self, action: ProjectTransition) {
+        if matches!(action, ProjectTransition::Close) {
             self.exit_requested.set(true);
             return;
-        };
-        let saved = match self.project_path.borrow().clone() {
-            Some(path) => core.save_project(&path),
-            None => core.save_project(&crate::diagnostics::autosave_path().to_string_lossy()),
-        };
-        if saved {
-            self.mark_project_clean();
-            self.exit_requested.set(true);
-        } else {
-            self.close_confirm.set(false);
-            self.status
-                .set("SAVE FAILED — CLOSE CANCELLED, WORK KEPT".to_owned());
-            log::error!("close-with-save failed; the project was kept open");
+        }
+        let Some(core) = &self.core else { return };
+        let recovered = matches!(&action, ProjectTransition::Recover(_));
+        match action {
+            ProjectTransition::New => {
+                core.new_project();
+                self.project_path.replace(None);
+                self.untitled_project_name.set("UNTITLED SESSION");
+                self.show_genesis.set(true);
+                self.status.set("NEW PROJECT".to_owned());
+                self.mark_project_clean();
+            }
+            ProjectTransition::Template(template) => {
+                if template == "BLANK" {
+                    core.new_project();
+                    self.mark_project_clean();
+                } else if let Err(error) = create_template_project(core, &template) {
+                    self.status.set(format!("TEMPLATE FAILED: {error}"));
+                    return;
+                }
+                self.project_path.replace(None);
+                self.untitled_project_name.set(if template == "ELECTRONIC" {
+                    "Mesa Bloom"
+                } else {
+                    "UNTITLED SESSION"
+                });
+                self.show_genesis.set(false);
+                self.status.set(format!("STARTED {template}"));
+                if template == "ELECTRONIC" {
+                    if let Some(track) =
+                        parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+                            core.samples_to_beats(samples)
+                        })
+                        .into_iter()
+                        .find(|track| track.name == "Vocals")
+                    {
+                        self.piano_track.set(track.id);
+                    }
+                }
+            }
+            ProjectTransition::Open(path) | ProjectTransition::Recover(path) => {
+                let path = path.to_string_lossy();
+                if !core.load_project(&path) {
+                    self.status.set("LOAD FAILED".to_owned());
+                    self.set_transport_feedback(format!(
+                        "Could not open {}",
+                        project_file_name(&path)
+                    ));
+                    return;
+                }
+                if recovered {
+                    self.project_path.replace(None);
+                    self.untitled_project_name.set("RECOVERED PROJECT");
+                    self.dirty_baseline.set(None);
+                    self.status.set("RECOVERED PROJECT".to_owned());
+                    self.set_transport_feedback(
+                        "Recovered project. Choose Save to keep a working copy.".to_owned(),
+                    );
+                } else {
+                    self.status
+                        .set(format!("OPENED {}", project_file_name(&path)));
+                    self.project_path.replace(Some(path.into_owned()));
+                    self.mark_project_clean();
+                }
+                self.show_genesis.set(false);
+            }
+            ProjectTransition::Close => unreachable!(),
+        }
+        self.selected_clip.set(None);
+        self.recovery_target.set(None);
+        self.refresh_arrange_state(core);
+    }
+
+    fn finish_project_transition(&self) {
+        let action = self.project_transition.take();
+        self.close_confirm.set(false);
+        if let Some(action) = action {
+            self.apply_project_transition(action);
+        }
+    }
+
+    pub(in crate::ameui) fn confirm_close_save(&self) {
+        if self.close_confirm.get() && !self.project_work_in_progress() {
+            self.save_or_choose_path();
         }
     }
 
     pub(in crate::ameui) fn confirm_close_discard(&self) {
-        self.close_confirm.set(false);
-        self.exit_requested.set(true);
-        log::warn!("user discarded unsaved changes at close");
+        if self.close_confirm.get()
+            && !self.save_dialog_open.get()
+            && !self.project_work_in_progress()
+        {
+            self.finish_project_transition();
+        }
     }
 
     pub(in crate::ameui) fn confirm_close_cancel(&self) {
-        self.close_confirm.set(false);
-        self.status.set("CLOSE CANCELLED".to_owned());
+        if !self.save_dialog_open.get() {
+            self.project_transition.replace(None);
+            self.close_confirm.set(false);
+        }
     }
+
+    pub(in crate::ameui) fn with_project_confirmation(&self, base: View) -> View {
+        if !self.close_confirm.get() {
+            return base;
+        }
+        let message = match self.project_transition.borrow().as_ref() {
+            Some(ProjectTransition::Close) => "Save your changes before closing Hirari?",
+            Some(ProjectTransition::Open(_) | ProjectTransition::Recover(_)) => {
+                "Save your changes before opening another project?"
+            }
+            _ => "Save your changes before starting a new project?",
+        };
+        let busy = self.save_dialog_open.get();
+        let dialog = View::Card(vec![View::VStack(vec![
+            View::Text("Unsaved changes".to_owned()).font_size(16),
+            View::Caption(message.to_owned()),
+            View::HStack(vec![
+                View::Spacer,
+                ButtonView::new("Cancel")
+                    .content(
+                        View::Center(vec![View::Text("Cancel".to_owned())])
+                            .frame(Some(58), Some(20)),
+                    )
+                    .action_id("close.cancel")
+                    .secondary()
+                    .disabled(busy)
+                    .into(),
+                ButtonView::new("Discard")
+                    .content(
+                        View::Center(vec![View::Text("Discard".to_owned())])
+                            .frame(Some(62), Some(20)),
+                    )
+                    .action_id("close.discard")
+                    .destructive()
+                    .disabled(busy)
+                    .into(),
+                ButtonView::new("Save")
+                    .content(
+                        View::Center(vec![View::Text("Save".to_owned())]).frame(Some(58), Some(20)),
+                    )
+                    .action_id("close.save")
+                    .disabled(busy)
+                    .into(),
+            ]),
+        ])]);
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog.frame(Some(420), None)])),
+            dismiss_action_id: Some("close.cancel".to_owned()),
+        }
+    }
+}
+
+fn project_file_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
 }
 
 #[cfg(test)]
@@ -102,9 +348,12 @@ mod tests {
         assert!(app.project_dirty(), "a layout mutation must count as dirty");
 
         // A durable save re-syncs the baseline and the close exits directly.
-        let path = std::env::temp_dir()
-            .join(format!("hirari-close-guard-{}.hirari", std::process::id()));
-        assert!(core.save_project(path.to_str().unwrap()), "offline save must succeed");
+        let path =
+            std::env::temp_dir().join(format!("hirari-close-guard-{}.hirari", std::process::id()));
+        assert!(
+            core.save_project(path.to_str().unwrap()),
+            "offline save must succeed"
+        );
         app.mark_project_clean();
         assert!(!app.project_dirty());
         app.request_close();
@@ -168,5 +417,165 @@ mod tests {
         app.request_close();
         app.on_event(&invoked("close.discard"));
         assert!(app.exit_requested.get() && !app.close_confirm.get());
+    }
+
+    fn fixture_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-project-transition-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn invoke(app: &mut HirariAmeApp, action_id: &str) {
+        app.on_event(&AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: action_id.to_owned(),
+            value: None,
+        });
+    }
+
+    #[test]
+    fn autosave_keeps_tempo_edits_dirty_and_close_save_updates_the_named_file() {
+        let dir = fixture_dir();
+        let project = dir.join("project.hirari");
+        let autosave = dir.join("autosave.hirari");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        app.save_to_path(project.to_str().unwrap().to_owned());
+        assert!(!app.project_dirty());
+        let original = std::fs::read(&project).unwrap();
+        assert!(core.set_tempo(131.0));
+        assert!(
+            app.project_dirty(),
+            "tempo changes must trigger a save prompt"
+        );
+
+        app.write_autosave(&core, &autosave);
+        assert!(autosave.is_file());
+        assert_eq!(std::fs::read(&project).unwrap(), original);
+        invoke(&mut app, "window.close");
+        assert!(app.close_confirm.get());
+        invoke(&mut app, "close.save");
+        assert!(app.exit_requested.get());
+        assert!(!app.project_dirty());
+        assert_ne!(std::fs::read(&project).unwrap(), original);
+        assert!(core.load_project(project.to_str().unwrap()));
+        assert_eq!(core.get_tempo(), 131.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_dialog_cancel_keeps_edits_and_save_then_open_loads_the_requested_project() {
+        let dir = fixture_dir();
+        let target = dir.join("open.hirari");
+        let save_as = dir.join("working copy");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        assert!(core.save_project(target.to_str().unwrap()));
+        assert_ne!(core.add_audio_track(), 0);
+        *app.pending_open.lock().unwrap() = Some(target);
+        app.poll_project_dialogs();
+        assert!(app.close_confirm.get());
+
+        // Exercise both native file-picker results without opening an OS dialog.
+        app.save_dialog_open.set(true);
+        *app.pending_save.lock().unwrap() = Some(None);
+        app.poll_project_dialogs();
+        assert!(!app.save_dialog_open.get());
+        assert!(app.close_confirm.get());
+        assert!(app.project_dirty());
+
+        app.save_dialog_open.set(true);
+        *app.pending_save.lock().unwrap() = Some(Some(save_as.clone()));
+        app.poll_project_dialogs();
+        assert!(!app.close_confirm.get());
+        assert!(!app.project_dirty());
+        assert!(!app.exit_requested.get());
+        assert!(app.tracks.get().is_empty());
+        assert!(core.load_project(save_as.with_extension("hirari").to_str().unwrap()));
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.tracks.get().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_and_export_keep_the_pending_editor_open() {
+        let dir = fixture_dir();
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, b"an existing file").unwrap();
+        let bad_destination = blocked.join("project.hirari");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        let id = core.add_audio_track();
+        assert_ne!(id, 0);
+        app.project_path
+            .replace(Some(bad_destination.to_string_lossy().into_owned()));
+
+        app.stem_export_active.set(true);
+        invoke(&mut app, "spotlight.new project");
+        assert!(!app.close_confirm.get());
+        assert!(app.transport_feedback.get().unwrap().contains("export"));
+        app.stem_export_active.set(false);
+        invoke(&mut app, "spotlight.new project");
+        assert!(app.close_confirm.get());
+        invoke(&mut app, "close.save");
+        assert!(app.project_dirty());
+        assert!(!app.exit_requested.get());
+        assert!(app
+            .transport_feedback
+            .get()
+            .unwrap()
+            .contains("Could not save"));
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.tracks.get()[0].id, id);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovered_project_prompts_for_its_own_save_path() {
+        let dir = fixture_dir();
+        let recovery = dir.join("recovery.hirari");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        assert_ne!(core.add_audio_track(), 0);
+        assert!(core.save_project_autosave(recovery.to_str().unwrap()));
+        core.new_project();
+        app.mark_project_clean();
+        app.recovery_notice = Some(recovery);
+        invoke(&mut app, "project.recover");
+        assert!(app.project_path.borrow().is_none());
+        assert!(app.project_dirty());
+        assert_eq!(app.tracks.get().len(), 1);
+        app.request_close();
+        assert!(app.close_confirm.get());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn previews_confirmation_over_the_start_screen() {
+        let Ok(output) = std::env::var("HIRARI_PROJECT_CONFIRM_SHOT") else {
+            return;
+        };
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        assert_ne!(core.add_audio_track(), 0);
+        invoke(&mut app, "genesis.template.BLANK");
+        assert!(app.show_genesis.get() && app.close_confirm.get());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("Discard").is_some());
+        harness.render_frame_png(Path::new(&output)).unwrap();
     }
 }

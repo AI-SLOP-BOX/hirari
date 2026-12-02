@@ -1,8 +1,8 @@
 //! Transport, preview and VCA assignment served straight from the Rust-owned
 //! stores. The deleted C++ `HirariUnifiedEngine` methods were one-line
 //! forwarders onto this engine-block store, plus the stop-time quiescence the
-//! device callback needs: join the in-flight callbacks, then trim each live
-//! track's retired region generations on the control thread.
+//! device callback needs: drain the in-flight callbacks, then release each
+//! track's retired region and freeze buffers on the control thread.
 
 use crate::audio_driver_host;
 use crate::engine_block_host::{self, hirari_engine_block_track_table};
@@ -93,26 +93,27 @@ fn join_audio_callbacks(core: &HirariUnifiedEngine) {
     core.join_audio_callbacks();
 }
 
-/// The stop-time trim: every live track's retired region generations are
-/// released on the control thread, once no callback can be holding them.
-fn trim_retired_regions(core: &HirariUnifiedEngine) {
-    trim_retired_regions_at_host(address(core));
-}
-
-fn trim_retired_regions_at_host(host: *mut c_void) {
-    // Preview generations follow the same quiescence rule as retired regions:
-    // transport stop joins the audio callback before reaching this trim.
+/// Reclaims retired audio only after blocking both device and offline reads.
+fn reclaim_audio_after_stop(host: *mut c_void, block: *mut c_void) {
+    let bounce = crate::engine_session::handle_of_host(host, crate::engine_session::H_BOUNCE_SESSION);
+    let reservation = crate::bounce_driver::bounce_session(bounce)
+        .and_then(|session| session.reserve_freeze());
+    unsafe { engine_block_host::hirari_engine_block_join_callbacks(block) };
+    // Recording or render ownership can keep reading retired audio. A
+    // subsequent stop or freeze operation can safely collect those buffers.
+    let Some(_reservation) = reservation else {
+        return;
+    };
+    let _guard = match track_session::GraphLock::acquire(host) {
+        Some(guard) => guard,
+        None => return,
+    };
     let preview =
         crate::engine_session::handle_of_host(host, crate::engine_session::H_PREVIEW_SAMPLER);
     if !preview.is_null() {
         unsafe { crate::preview_sampler::hirari_preview_sampler_reclaim(preview) };
     }
-    let _guard = match track_session::GraphLock::acquire(host) {
-        Some(guard) => guard,
-        None => return,
-    };
-    let block = crate::engine_session::handle_of_host(host, crate::engine_session::H_ENGINE_BLOCK);
-    let table = unsafe { hirari_engine_block_track_table(block as *const c_void) };
+    let table = unsafe { hirari_engine_block_track_table(block) };
     if table.is_null() {
         return;
     }
@@ -124,11 +125,21 @@ fn trim_retired_regions_at_host(host: *mut c_void) {
     // SAFETY: the table's buffer holds `count` entries while its lock is held.
     for &track in unsafe { std::slice::from_raw_parts(pointers, count) } {
         if !track.is_null() {
-            {
-                region_store::hirari_region_store_trim_retired(track)
-            };
+            region_store::hirari_region_store_trim_retired(track);
+            unsafe {
+                let frozen = crate::engine_track::hirari_track_storage(
+                    track, crate::engine_track::STORAGE_FROZEN,
+                );
+                crate::track_frozen_store::hirari_track_frozen_store_retire(frozen);
+            }
         }
     }
+    let retired = unsafe { engine_track_table::take_retired_tracks(table) };
+    drop(_guard);
+    drop(_reservation);
+    // Plug-in and media destruction must run without the graph lock or
+    // blocking device callbacks. History may still own some of these tracks.
+    drop(retired);
 }
 
 /// The transport stop for a caller that holds only the engine address: the
@@ -139,11 +150,8 @@ pub fn stop_at_host(host: *mut c_void) {
     if block.is_null() {
         return;
     }
-    unsafe {
-        engine_block_host::hirari_engine_block_set_playing(block, 0);
-        engine_block_host::hirari_engine_block_join_callbacks(block as *const c_void);
-    }
-    trim_retired_regions_at_host(host);
+    unsafe { engine_block_host::hirari_engine_block_set_playing(block, 0) };
+    reclaim_audio_after_stop(host, block);
 }
 
 /// Transport start/stop. Starting is gated on the driver actually running:
@@ -157,12 +165,10 @@ pub fn try_set_playing(engine: &AudioEngine, core: &HirariUnifiedEngine, playing
     {
         return false;
     }
-    unsafe {
-        engine_block_host::hirari_engine_block_set_playing(block(core), u8::from(playing));
-    }
-    if !playing {
-        join_audio_callbacks(core);
-        trim_retired_regions(core);
+    if playing {
+        unsafe { engine_block_host::hirari_engine_block_set_playing(block(core), 1) };
+    } else {
+        stop_at_host(address(core));
     }
     true
 }

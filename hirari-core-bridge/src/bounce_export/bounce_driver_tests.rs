@@ -43,7 +43,7 @@
         }
 
         fn plan(&self, session: &BounceSession) -> Result<HirariBouncePlan, i32> {
-            gather_plan(self.host(), fake_store, session)
+            gather_plan(self.host(), fake_store, session, None, None)
         }
     }
 
@@ -137,6 +137,23 @@
     }
 
     #[test]
+    fn range_is_local_and_omits_project_end_tails() {
+        let engine = FakeEngine::new();
+        let guard = new_session();
+        let session = borrow(&guard);
+        hirari_bounce_set_tail_seconds(guard.0, 0.5);
+        let whole = engine.plan(session).expect("whole arrangement");
+        let range = gather_plan(engine.host(), fake_store, session, Some(12_000..24_000), None)
+            .expect("bounded range");
+        assert_eq!(range.playhead_start, 12_000);
+        assert_eq!(range.total_samples, 12_000);
+        assert_eq!(
+            engine.plan(session).expect("next arrangement").total_samples,
+            whole.total_samples
+        );
+    }
+
+    #[test]
     fn an_unsupported_device_rate_rejects_the_render() {
         unsafe extern "C" fn zero_rate(_: *mut c_void, _: u32) -> *mut c_void {
             std::ptr::null_mut()
@@ -148,6 +165,8 @@
             &mut 0_u8 as *mut u8 as *mut c_void,
             zero_rate,
             borrow(&guard),
+            None,
+            None,
         )
         .expect_err("rate must be read from the graph");
         assert_eq!(error, BOUNCE_PLAN_INVALID_RATE);
@@ -280,9 +299,10 @@
         let guard = new_session();
         let state = borrow(&guard);
         // A stream that cannot be finished reports a publish failure.
-        assert_eq!(state.finish_stream(std::ptr::null_mut()), 2);
+        assert_eq!(state.finish_stream(StreamGuard(std::ptr::null_mut()), true), 2);
         state.cancel.store(true, Ordering::Release);
-        assert_eq!(state.finish_stream(std::ptr::null_mut()), 0);
+        assert_eq!(state.finish_stream(StreamGuard(std::ptr::null_mut()), true), 0);
+        assert_eq!(hirari_bounce_state(guard.0), BOUNCE_STATE_CANCELLED);
     }
 
     #[test]
@@ -336,12 +356,23 @@
         let path = b"/tmp/hirari-async.wav";
         assert!(start(&guard, &OPS, path, 0));
         assert_eq!(hirari_bounce_state(guard.0), BOUNCE_STATE_QUEUED);
-        // A running render is refused until it retires.
+        // Neither a competing render nor malformed input can change the
+        // queued worker's state.
+        assert!(borrow(&guard).reserve_synchronous().is_none());
         assert!(!start(&guard, &OPS, path, 0));
+        assert!(!start(&guard, &OPS, b"", 0));
+        assert_eq!(hirari_bounce_state(guard.0), BOUNCE_STATE_QUEUED);
         RELEASE.store(true, Ordering::SeqCst);
         hirari_bounce_join(guard.0);
         assert_eq!(DONE.load(Ordering::SeqCst), 1);
         assert!(!borrow(&guard).running.load(Ordering::Acquire));
+        // A synchronous render also excludes the async start path.
+        {
+            let _sync = borrow(&guard).reserve_synchronous().expect("idle render slot");
+            assert!(borrow(&guard).reserve_synchronous().is_none());
+            assert!(!start(&guard, &OPS, b"", 0));
+            assert_eq!(hirari_bounce_state(guard.0), BOUNCE_STATE_COMPLETED);
+        }
         // The retired slot accepts the next render.
         RELEASE.store(false, Ordering::SeqCst);
         assert!(start(&guard, &OPS, path, 0));
@@ -357,6 +388,9 @@
         }
         unsafe extern "C" fn reset(_: *mut c_void) {}
         unsafe extern "C" fn render(_: *mut c_void, left: *mut f32, right: *mut f32, frames: u32) {
+            if let Some(path) = LATE_DESTINATION.take() {
+                std::fs::write(path, b"keep this output").expect("create the competing file");
+            }
             for index in 0..frames as usize {
                 unsafe {
                     *left.add(index) = 0.25;
@@ -377,6 +411,9 @@
             LAST_TRANSPORT.store(playhead, Ordering::SeqCst);
         }
         static LAST_TRANSPORT: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static LATE_DESTINATION: Cell<Option<std::path::PathBuf>> = const { Cell::new(None) };
+        }
         let engine = FakeEngine::new();
         let ops = HirariBounceHostOps {
             run: Some(run),
@@ -419,5 +456,38 @@
             written >= payload && written <= payload + 4_096,
             "{written} bytes for {payload} samples of payload"
         );
+        let stem_path = directory.join("stem.wav");
+        let stem_bytes = stem_path.to_str().unwrap().as_bytes();
+        let _stem = StemRenderScope::enter(guard.0, StemRenderOptions {
+            track_id: 1,
+            tail_millis: 0,
+            pre_fader: false,
+            include_inserts: true,
+        });
+        LATE_DESTINATION.set(Some(stem_path.clone()));
+        let stem_written = unsafe {
+            hirari_bounce_render_driver(
+                engine.host(), guard.0, &ops, stem_bytes.as_ptr(), stem_bytes.len(), 0,
+            )
+        };
+        assert!(!stem_written);
+        assert_eq!(hirari_bounce_state(guard.0), BOUNCE_STATE_FAILED);
+        assert_eq!(std::fs::read(stem_path).unwrap(), b"keep this output");
+        drop(_stem);
+        let cycle_path = directory.join("cycle.wav");
+        let cycle_bytes = cycle_path.to_str().unwrap().as_bytes();
+        LATE_DESTINATION.set(Some(cycle_path.clone()));
+        let cycle_written = unsafe {
+            render_bounce_request(
+                engine.host(), guard.0, &ops, cycle_bytes.as_ptr(), cycle_bytes.len(),
+                3, Some(100..200), Some(0), false,
+            )
+        };
+        assert!(!cycle_written);
+        assert_eq!(bounce_failure(guard.0), Some("Could not publish the finished audio file"));
+        assert_eq!(std::fs::read(cycle_path).unwrap(), b"keep this output");
+        assert!(!std::fs::read_dir(&directory).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().contains(".tmp-hirari-")
+        }));
         let _ = std::fs::remove_dir_all(&directory);
     }

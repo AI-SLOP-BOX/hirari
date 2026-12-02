@@ -76,11 +76,8 @@ pub(in crate::routing_edit_host) fn track_state(host: *mut c_void, track_id: u32
     })
 }
 
-/// Applies one track-state mutation. A gate change — mute, solo, phase — drops
-/// the frozen render because it changes what the track outputs; record-arm only
-/// bumps the layout revision since nothing audible moves; any other op is the
-/// manual timing offset, which bumps the layout only when the runtime accepted
-/// a different value than it held.
+/// Mixer gates and timing remain live on frozen tracks. Phase is applied to
+/// the regions before inserts, so changing it invalidates the cached audio.
 pub(in crate::routing_edit_host) fn apply_track_scalar(
     host: *mut c_void,
     track_id: u32,
@@ -103,13 +100,11 @@ pub(in crate::routing_edit_host) fn apply_track_scalar(
             true
         }
         HIRARI_ROUTING_EDIT_MUTE => {
-            session.invalidate_frozen();
             unsafe { hirari_track_runtime_set_muted(runtime, enabled as u8) };
             session.mark_layout();
             true
         }
         HIRARI_ROUTING_EDIT_SOLO => {
-            session.invalidate_frozen();
             unsafe { hirari_channel_strip_set_solo(strip, enabled) };
             session.mark_layout();
             true
@@ -133,8 +128,7 @@ pub(in crate::routing_edit_host) fn apply_track_scalar(
     }
 }
 
-/// Applies one fader or pan edit, dropping the frozen render first because the
-/// mix the track renders changes with it.
+/// Applies one fader or pan edit downstream of the frozen render.
 pub(in crate::routing_edit_host) fn apply_track_mix(host: *mut c_void, track_id: u32, op: i32, value: f32) -> bool {
     let Some(session) = TrackSession::open(host, track_id) else {
         return false;
@@ -142,11 +136,9 @@ pub(in crate::routing_edit_host) fn apply_track_mix(host: *mut c_void, track_id:
     let strip = session.strip();
     match op {
         HIRARI_ROUTING_EDIT_VOLUME => {
-            session.invalidate_frozen();
             unsafe { hirari_channel_strip_set_gain(strip, value) };
         }
         HIRARI_ROUTING_EDIT_PAN => {
-            session.invalidate_frozen();
             unsafe { hirari_channel_strip_set_pan(strip, value) };
         }
         _ => return false,
@@ -376,6 +368,30 @@ pub(in crate::routing_edit_host) fn publish_routes(ops: &HirariRoutingHostOps, h
     }
 }
 
+/// A gain-only edit becomes audible via the existing atomic in the audio
+/// graph and updates the save snapshot without running a structural sync.
+pub(in crate::routing_edit_host) fn try_update_send_gain(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+    edit: &HirariRoutingEditPayload,
+) -> bool {
+    if !edit.enabled {
+        return false;
+    }
+    let Some(routing) = routing_store(ops, host) else {
+        return false;
+    };
+    if !unsafe {
+        crate::routing_engine_core::update_existing_send_gain(
+            routing, edit.source_id, edit.dest_id, edit.gain, edit.pre_fader,
+        )
+    } {
+        return false;
+    }
+    mark_layout_changed(ops, host);
+    true
+}
+
 /// Applies one resolved route/send mutation to the Rust-owned graph. A route
 /// without a saved gain is a unity route; a disabled entry removes the edge.
 pub(in crate::routing_edit_host) fn apply_route_payload(ops: &HirariRoutingHostOps, host: *mut c_void, edit: &HirariRoutingEditPayload) -> bool {
@@ -385,7 +401,7 @@ pub(in crate::routing_edit_host) fn apply_route_payload(ops: &HirariRoutingHostO
     unsafe {
         if edit.op == HIRARI_ROUTING_EDIT_SEND {
             if edit.enabled {
-                crate::routing_engine_core::hirari_routing_engine_add_connection(
+                return crate::routing_engine_core::hirari_routing_engine_add_connection(
                     routing,
                     edit.source_id,
                     edit.dest_id,

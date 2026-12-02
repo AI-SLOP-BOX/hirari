@@ -5,14 +5,36 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 type NativeCallbackFn = unsafe extern "C" fn(*mut c_void);
+enum NativeInvoke {
+    Infallible(NativeCallbackFn),
+    Checked(unsafe extern "C" fn(*mut c_void) -> bool),
+}
 
 struct NativeCallback {
     context: *mut c_void,
-    invoke: NativeCallbackFn,
+    invoke: NativeInvoke,
     destroy: NativeCallbackFn,
 }
 
 unsafe impl Send for NativeCallback {}
+
+impl NativeCallback {
+    fn run(&self) -> bool {
+        unsafe {
+            match self.invoke {
+                NativeInvoke::Infallible(invoke) => {
+                    invoke(self.context);
+                    true
+                }
+                NativeInvoke::Checked(invoke) => invoke(self.context),
+            }
+        }
+    }
+
+    fn is_checked(&self) -> bool {
+        matches!(self.invoke, NativeInvoke::Checked(_))
+    }
+}
 
 impl Drop for NativeCallback {
     fn drop(&mut self) {
@@ -89,6 +111,7 @@ struct UndoHistoryState {
     pending_callbacks: HashSet<u64>,
     next_callback_id: u64,
     next_entry_id: u64,
+    checked_replay_active: bool,
 }
 
 /// In-memory checkpoint used by project-load rollback. Callback contexts stay
@@ -118,6 +141,7 @@ impl UndoHistoryState {
             pending_callbacks: HashSet::new(),
             next_callback_id: 1,
             next_entry_id: 1,
+            checked_replay_active: false,
         }
     }
 
@@ -160,7 +184,7 @@ impl UndoHistoryState {
     fn register_callback(
         &mut self,
         context: *mut c_void,
-        invoke: NativeCallbackFn,
+        invoke: NativeInvoke,
         destroy: NativeCallbackFn,
     ) -> u64 {
         loop {
@@ -316,10 +340,7 @@ fn invoke_native_callbacks(state: &Mutex<UndoHistoryState>, ids: &[u64]) -> bool
             .collect::<Option<Vec<_>>>()
     };
     let Some(callbacks) = callbacks else { return false; };
-    for callback in callbacks {
-        unsafe { (callback.invoke)(callback.context) };
-    }
-    true
+    callbacks.iter().all(|callback| callback.run())
 }
 
 fn callbacks_for(state: &UndoHistoryState, ids: &[u64]) -> Option<Vec<Arc<NativeCallback>>> {
@@ -330,8 +351,28 @@ fn callbacks_for(state: &UndoHistoryState, ids: &[u64]) -> Option<Vec<Arc<Native
 
 fn invoke_callbacks(callbacks: Vec<Arc<NativeCallback>>) {
     for callback in callbacks {
-        unsafe { (callback.invoke)(callback.context) };
+        callback.run();
     }
+}
+
+/// A checked callback returns false before changing the project. If an
+/// earlier member already ran, replay its inverse in reverse order so a
+/// compound edit stays on the original side of the history cursor.
+fn invoke_checked_callbacks(
+    callbacks: &[Arc<NativeCallback>],
+    inverses: &[Arc<NativeCallback>],
+) -> bool {
+    for (index, callback) in callbacks.iter().enumerate() {
+        if !callback.run() {
+            for inverse in inverses[..index].iter().rev() {
+                if !inverse.run() {
+                    post_undo_log(1, "UNDO | ", "TRANSACTION_ROLLBACK_REJECTED");
+                }
+            }
+            return false;
+        }
+    }
+    true
 }
 
 static CLOCK_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -465,6 +506,9 @@ pub unsafe extern "C" fn hirari_undo_manager_record_with_entry_id(
         return false;
     }
     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.checked_replay_active {
+        return false;
+    }
     let recorded_id = state.record(
         ActionRecord { name, undo_callback, redo_callback, timestamp_ms },
         coalesce,
@@ -488,7 +532,38 @@ pub unsafe extern "C" fn hirari_undo_manager_register_native_callback(
     let Some(state) = (unsafe { undo_state(state) }) else { return 0; };
     let (Some(invoke), Some(destroy)) = (invoke, destroy) else { return 0; };
     state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .register_callback(context, invoke, destroy)
+        .register_callback(context, NativeInvoke::Infallible(invoke), destroy)
+}
+
+/// Records an already applied edit whose replay may fail without changing
+/// the project. The normal undo/redo path keeps a refused entry retryable.
+pub(crate) fn record_checked_action(
+    state: *mut c_void,
+    name: &str,
+    undo: impl Fn() -> bool + 'static,
+    redo: impl Fn() -> bool + 'static,
+) -> bool {
+    type Callback = Box<dyn Fn() -> bool>;
+    unsafe extern "C" fn run(context: *mut c_void) -> bool {
+        let callback = unsafe { &*context.cast::<Callback>() };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).unwrap_or(false)
+    }
+    unsafe extern "C" fn destroy(context: *mut c_void) {
+        unsafe { drop(Box::from_raw(context.cast::<Callback>())) };
+    }
+    let Some(history) = (unsafe { undo_state(state) }) else { return false; };
+    let (undo_id, redo_id) = {
+        let mut history = history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if history.checked_replay_active {
+            return false;
+        }
+        let mut register = |callback: Callback| {
+            let context = Box::into_raw(Box::new(callback)).cast();
+            history.register_callback(context, NativeInvoke::Checked(run), destroy)
+        };
+        (register(Box::new(undo)), register(Box::new(redo)))
+    };
+    unsafe { hirari_undo_manager_commit(state, name.as_ptr(), name.len(), undo_id, redo_id, false, false) }
 }
 
 #[no_mangle]
@@ -531,24 +606,45 @@ pub(crate) unsafe fn hirari_undo_manager_apply_and_invoke_locked(
     _gate: &crate::midi_note_edit::MidiEditGateGuard,
 ) -> bool {
     let Some(state_mutex) = (unsafe { undo_state(state) }) else { return false; };
-    let callback_ids = {
+    let (callbacks, inverses) = {
         let mut state = state_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.checked_replay_active {
+            return false;
+        }
         let required = state.next_callback_count(redo);
         if required == 0 { return false; }
-        let mut callback_ids = vec![0; required];
         let stack = if redo { &state.redo } else { &state.undo };
         let Some(entry) = stack.back() else { return false; };
         let mut expected_ids = Vec::with_capacity(required);
         entry.callback_ids(redo, &mut expected_ids);
         let Some(callbacks) = callbacks_for(&state, &expected_ids) else { return false; };
-        if state.apply_history(redo, &mut callback_ids) != required {
-            return false;
+        if callbacks.iter().any(|callback| callback.is_checked()) {
+            let mut undo_ids = Vec::with_capacity(required);
+            entry.callback_ids(!redo, &mut undo_ids);
+            undo_ids.reverse();
+            let Some(inverses) = callbacks_for(&state, &undo_ids) else { return false; };
+            state.checked_replay_active = true;
+            (callbacks, Some(inverses))
+        } else {
+            if state.apply_history(redo, &mut expected_ids) != required {
+                return false;
+            }
+            state.cleanup_native_callbacks();
+            (callbacks, None)
         }
-        state.cleanup_native_callbacks();
-        callbacks
     };
-    invoke_callbacks(callback_ids);
-    true
+    let Some(inverses) = inverses else {
+        invoke_callbacks(callbacks);
+        return true;
+    };
+    let applied = invoke_checked_callbacks(&callbacks, &inverses);
+    let mut state = state_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.checked_replay_active = false;
+    if applied {
+        state.apply_history(redo, &mut vec![0; callbacks.len()]);
+        state.cleanup_native_callbacks();
+    }
+    applied
 }
 
 #[no_mangle]
@@ -569,19 +665,37 @@ pub(crate) unsafe fn hirari_undo_manager_abort_and_invoke_locked(
     _gate: &crate::midi_note_edit::MidiEditGateGuard,
 ) -> bool {
     let Some(state_mutex) = (unsafe { undo_state(state) }) else { return false; };
-    let callbacks = {
+    let (callbacks, inverses) = {
         let mut state = state_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.checked_replay_active {
+            return false;
+        }
         let Some((_, actions)) = state.transaction.as_ref() else { return false; };
-        let required = actions.len();
-        let expected_ids = actions.iter().rev().map(|action| action.undo_callback).collect::<Vec<_>>();
+        let mut expected_ids = actions.iter().rev().map(|action| action.undo_callback).collect::<Vec<_>>();
         let Some(callbacks) = callbacks_for(&state, &expected_ids) else { return false; };
-        let mut callback_ids = vec![0; required];
-        state.abort_transaction(&mut callback_ids).unwrap_or(0);
-        state.cleanup_native_callbacks();
-        callbacks
+        if callbacks.iter().any(|callback| callback.is_checked()) {
+            let redo_ids = actions.iter().rev().map(|action| action.redo_callback).collect::<Vec<_>>();
+            let Some(inverses) = callbacks_for(&state, &redo_ids) else { return false; };
+            state.checked_replay_active = true;
+            (callbacks, Some(inverses))
+        } else {
+            state.abort_transaction(&mut expected_ids);
+            state.cleanup_native_callbacks();
+            (callbacks, None)
+        }
     };
-    invoke_callbacks(callbacks);
-    true
+    let Some(inverses) = inverses else {
+        invoke_callbacks(callbacks);
+        return true;
+    };
+    let applied = invoke_checked_callbacks(&callbacks, &inverses);
+    let mut state = state_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.checked_replay_active = false;
+    if applied {
+        state.abort_transaction(&mut vec![0; callbacks.len()]);
+        state.cleanup_native_callbacks();
+    }
+    applied
 }
 
 #[no_mangle]
@@ -592,7 +706,11 @@ pub unsafe extern "C" fn hirari_undo_manager_begin_transaction(
 ) -> bool {
     let Some(state) = (unsafe { undo_state(state) }) else { return false; };
     let Some(name) = read_name(name, name_len) else { return false; };
-    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin_transaction(name);
+    let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.checked_replay_active {
+        return false;
+    }
+    state.begin_transaction(name);
     true
 }
 
@@ -619,6 +737,9 @@ pub unsafe extern "C" fn hirari_undo_manager_end_transaction_with_entry_id(
     }
     let Some(state) = (unsafe { undo_state(state) }) else { return false; };
     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.checked_replay_active {
+        return false;
+    }
     let (ended, recorded_id) = state.end_transaction();
     state.cleanup_native_callbacks();
     if let (Some(entry_id), Some(recorded_id)) = (unsafe { entry_id.as_mut() }, recorded_id) {
@@ -693,6 +814,9 @@ pub unsafe extern "C" fn hirari_undo_manager_apply_history(
 ) -> usize {
     let Some(state) = (unsafe { undo_state(state) }) else { return 0; };
     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.checked_replay_active {
+        return 0;
+    }
     let required = state.next_callback_count(redo);
     if required == 0 || output.is_null() || capacity < required {
         return required;
@@ -708,6 +832,9 @@ pub unsafe extern "C" fn hirari_undo_manager_abort_transaction(
 ) -> usize {
     let Some(state) = (unsafe { undo_state(state) }) else { return 0; };
     let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.checked_replay_active {
+        return 0;
+    }
     let Some(required) = state.transaction.as_ref().map(|(_, actions)| actions.len()) else { return 0; };
     if required > capacity || (required > 0 && output.is_null()) {
         return required;
@@ -810,11 +937,14 @@ pub unsafe extern "C" fn hirari_undo_manager_apply(
 ) -> bool {
     let name = undo_top_name(state, redo);
     if !unsafe { hirari_undo_manager_apply_and_invoke(state, redo) } {
-        post_undo_log(
-            1,
-            "",
-            if redo { "UNDO | REDO_STACK_EMPTY" } else { "UNDO | STACK_EMPTY" },
-        );
+        let empty = unsafe { hirari_undo_manager_top_entry_id(state, redo) } == 0;
+        let message = match (redo, empty) {
+            (true, true) => "REDO_STACK_EMPTY",
+            (false, true) => "STACK_EMPTY",
+            (true, false) => "REDO_REPLAY_REJECTED",
+            (false, false) => "REPLAY_REJECTED",
+        };
+        post_undo_log(1, "UNDO | ", message);
         return false;
     }
     post_undo_log(0, if redo { "UNDO | REDONE | " } else { "UNDO | UNDONE | " }, &name);
@@ -870,6 +1000,62 @@ mod tests {
     }
 
     unsafe extern "C" fn drop_callback(_: *mut std::ffi::c_void) {}
+
+    #[test]
+    fn checked_transaction_rolls_back_partial_replay_and_can_be_retried() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+        use std::sync::Arc;
+
+        let history = hirari_undo_manager_create(8, 0);
+        let value = Arc::new(AtomicI32::new(3));
+        let allow_undo = Arc::new(AtomicBool::new(false));
+        let allow_redo = Arc::new(AtomicBool::new(true));
+        let op = |delta: i32, allowed: Option<Arc<AtomicBool>>| {
+            let value = value.clone();
+            move || {
+                if allowed.as_ref().is_some_and(|allowed| !allowed.load(SeqCst)) {
+                    return false;
+                }
+                value.fetch_add(delta, SeqCst);
+                true
+            }
+        };
+        unsafe {
+            assert!(hirari_undo_manager_begin_transaction(history, b"Batch".as_ptr(), 5));
+            assert!(super::record_checked_action(
+                history, "First", op(-1, Some(allow_undo.clone())), op(1, None),
+            ));
+            assert!(super::record_checked_action(
+                history, "Second", op(-2, None), op(2, Some(allow_redo.clone())),
+            ));
+
+            assert!(!super::hirari_undo_manager_abort_and_invoke(history));
+            assert!(hirari_undo_manager_transaction_active(history));
+            assert_eq!(value.load(SeqCst), 3);
+            assert!(hirari_undo_manager_end_transaction(history));
+            let entry = hirari_undo_manager_top_entry_id(history, false);
+            assert_ne!(entry, 0);
+
+            assert!(!hirari_undo_manager_apply(history, false));
+            assert_eq!(value.load(SeqCst), 3);
+            assert_eq!(hirari_undo_manager_top_entry_id(history, false), entry);
+            assert_eq!(hirari_undo_manager_top_entry_id(history, true), 0);
+            allow_undo.store(true, SeqCst);
+            assert!(hirari_undo_manager_apply(history, false));
+            assert_eq!(value.load(SeqCst), 0);
+
+            allow_redo.store(false, SeqCst);
+            assert!(!hirari_undo_manager_apply(history, true));
+            assert_eq!(value.load(SeqCst), 0);
+            assert_eq!(hirari_undo_manager_top_entry_id(history, true), entry);
+            assert_eq!(hirari_undo_manager_top_entry_id(history, false), 0);
+            allow_redo.store(true, SeqCst);
+            assert!(hirari_undo_manager_apply(history, true));
+            assert_eq!(value.load(SeqCst), 3);
+            assert_eq!(hirari_undo_manager_top_entry_id(history, false), entry);
+            hirari_undo_manager_destroy(history);
+        }
+    }
 
     #[test]
     fn commit_and_apply_run_redo_then_undo_and_report_empty_stacks() {

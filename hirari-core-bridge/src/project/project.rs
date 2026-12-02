@@ -245,6 +245,14 @@ pub struct TrackAudioInputAssignment {
     pub channels: Vec<u16>,
 }
 
+impl TrackAudioInputAssignment {
+    /// An explicit route only applies to the original endpoint and channel layout.
+    pub fn is_available(&self, device_uid: &str, input_channels: u16) -> bool {
+        self.device_uid.as_deref().is_none_or(|uid| uid == device_uid)
+            && self.channels.iter().all(|channel| *channel < input_channels)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StepSequencerPatternContract {
     pub track_id: u32,

@@ -1,6 +1,29 @@
 //! Effect-chain parameter/status FFI, split out of effect_chain_host.rs.
 use super::*;
 
+pub(crate) fn parameter_ids(chain: *const c_void, index: u32) -> Vec<u32> {
+    let Some(host) = (unsafe { host(chain.cast_mut()) }) else {
+        return Vec::new();
+    };
+    entry_node(host, index)
+        .map(|node| node.parameter_ids())
+        .unwrap_or_default()
+}
+
+pub(crate) fn parameter_controls(
+    chain: *const c_void,
+    index: u32,
+) -> Vec<crate::plugin_parameters::PluginParameterControl> {
+    let Some(host) = (unsafe { host(chain.cast_mut()) }) else {
+        return Vec::new();
+    };
+    let entry = inner_ref(host)
+        .entries
+        .get(index as usize)
+        .map(|entry| (Arc::clone(&entry.node), entry.kind));
+    entry.map_or_else(Vec::new, |(node, kind)| node.parameter_controls(kind))
+}
+
 pub(crate) fn sandbox_parameter_name(chain: *const c_void, index: u32, parameter_id: u32) -> String {
     let Some(host) = (unsafe { host(chain.cast_mut()) }) else {
         return String::new();

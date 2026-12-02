@@ -163,6 +163,10 @@ impl PcmWavStream {
     }
 
     pub(crate) fn finish(&mut self) -> bool {
+        self.finish_with_policy(true)
+    }
+
+    pub(super) fn finish_with_policy(&mut self, replace_existing: bool) -> bool {
         if self.finished {
             return self.published;
         }
@@ -185,9 +189,7 @@ impl PcmWavStream {
             return self.fail();
         }
         drop(file);
-        if fs::rename(&self.temporary, &self.output).is_err()
-            || sync_parent_directory(&self.output).is_err()
-        {
+        if publish_wav_stream(&self.temporary, &self.output, replace_existing).is_err() {
             return self.fail();
         }
         self.finished = true;
@@ -458,6 +460,10 @@ impl Wave64FloatStream {
     }
 
     pub(crate) fn finish(&mut self) -> bool {
+        self.finish_with_policy(true)
+    }
+
+    pub(super) fn finish_with_policy(&mut self, replace_existing: bool) -> bool {
         if self.finished {
             return self.published;
         }
@@ -482,9 +488,7 @@ impl Wave64FloatStream {
             return self.fail();
         }
         drop(file);
-        if fs::rename(&self.temporary, &self.output).is_err()
-            || sync_parent_directory(&self.output).is_err()
-        {
+        if publish_wav_stream(&self.temporary, &self.output, replace_existing).is_err() {
             return self.fail();
         }
         self.finished = true;

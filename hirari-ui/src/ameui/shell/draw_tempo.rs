@@ -118,7 +118,13 @@ impl HirariAmeApp {
                 segment.line_to((x1, y0));
                 segment.line_to((x1, y1));
             }
-            scene.stroke(&curve, Affine::IDENTITY, Color::from_rgb8(150, 214, 190), None, &segment);
+            scene.stroke(
+                &curve,
+                Affine::IDENTITY,
+                Color::from_rgb8(150, 214, 190),
+                None,
+                &segment,
+            );
         }
         // Nodes: the selected one bright and ringed, the rest dimmer.
         for (index, (beat, bpm, ramp)) in events.iter().enumerate() {
@@ -184,10 +190,7 @@ impl HirariAmeApp {
             .collect();
         let node_at = |x: f64, y: f64| -> Option<usize> {
             for (index, (beat, bpm, _)) in events.iter().enumerate() {
-                let (nx, ny) = (
-                    geometry.x_at_beat(*beat),
-                    geometry.y_at_bpm(*bpm),
-                );
+                let (nx, ny) = (geometry.x_at_beat(*beat), geometry.y_at_bpm(*bpm));
                 if (x - nx).hypot(y - ny) <= 9.0 {
                     return Some(index);
                 }
@@ -195,6 +198,7 @@ impl HirariAmeApp {
             None
         };
         match event.phase {
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
             CanvasPointerPhase::Down => {
                 if let Some(index) = node_at(event.x, event.y) {
                     self.tempo_event_selected.set(index as u32);

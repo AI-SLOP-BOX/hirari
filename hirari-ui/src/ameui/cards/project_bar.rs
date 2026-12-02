@@ -2,27 +2,23 @@
 use crate::ameui::*;
 impl HirariAmeApp {
     pub(crate) fn project_bar_view(&self) -> View {
-        let status = self.status.get();
-        let project_name = self
+        let mut project_name = self
             .project_path
             .borrow()
             .as_deref()
             .and_then(|path| std::path::Path::new(path).file_stem())
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| {
-                if status.contains("ELECTRONIC") {
-                    "Mesa Bloom*".to_owned()
-                } else {
-                    "UNTITLED SESSION".to_owned()
-                }
-            });
+            .unwrap_or_else(|| self.untitled_project_name.get().to_owned());
+        if self.project_dirty() {
+            project_name.push('*');
+        }
         // Project bar: open/save/new. The file dialog blocks the UI thread
         // while it is open, same as the project actions.
         let open_path = self.project_path.clone();
         let open_pending = self.pending_open.clone();
         let open_button = ButtonView::new("Open")
-            .content(icon("open"))
+            .content(icons::centered_button_icon("open", 32, 28))
             .tooltip("Open project")
             .action_id("project.open")
             .small()
@@ -48,95 +44,27 @@ impl HirariAmeApp {
                     }
                 });
             });
-        let save_core = self.core.clone();
-        let save_path = self.project_path.clone();
-        let save_pending = self.pending_save.clone();
-        let save_status = self.status.clone();
-        let save_baseline = self.dirty_baseline.clone();
         let save_button = ButtonView::new("Save")
-            .content(icon("save"))
+            .content(icons::centered_button_icon("save", 32, 28))
             .tooltip("Save project")
             .action_id("project.save")
             .small()
-            .ghost()
-            .on_press(move |_| {
-                let Some(core) = &save_core else { return };
-                match save_path.borrow().clone() {
-                    Some(path) => {
-                        if core.save_project(&path) {
-                            *save_path.borrow_mut() = Some(path.clone());
-                            save_baseline.set(core.project_generation());
-                            save_status.set(format!(
-                                "SAVED {}",
-                                std::path::Path::new(&path)
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or(path)
-                            ));
-                        } else {
-                            save_status.set("SAVE FAILED".to_owned());
-                        }
-                    }
-                    None => {
-                        let dialog = ame_ui::platform::NativeFileDialog::new()
-                            .set_file_name("Untitled.hirari")
-                            .add_filter("Hirari project", &["hirari"]);
-                        let pending = save_pending.clone();
-                        dialog.save_file_async(move |path| {
-                            if let Some(path) = path {
-                                if let Ok(mut slot) = pending.lock() {
-                                    *slot = Some(path);
-                                }
-                            }
-                        });
-                    }
-                }
-            });
-        let new_core = self.core.clone();
-        let new_path = self.project_path.clone();
-        let new_baseline = self.dirty_baseline.clone();
-        let new_selected = self.selected_clip.clone();
-        let new_status = self.status.clone();
-        let new_show_genesis = self.show_genesis.clone();
+            .ghost();
         let new_button = ButtonView::new("New")
-            .content(icon("new"))
+            .content(icons::centered_button_icon("new", 32, 28))
             .tooltip("New project")
             .action_id("project.new")
             .small()
-            .ghost()
-            .on_press(move |_| {
-                if let Some(core) = &new_core {
-                    core.new_project();
-                    new_baseline.set(core.project_generation());
-                    *new_path.borrow_mut() = None;
-                    new_selected.set(None);
-                    new_show_genesis.set(true);
-                    new_status.set("NEW PROJECT".to_owned());
-                }
-            });
-        // A previous session left an autosave: offer the one-click recovery
-        // path through the normal open pipeline (dialog results are processed
-        // by the poll, so the engine is never touched on this thread).
-        let recover_pending = self.pending_open.clone();
-        let recover_path = self.recovery_notice.clone();
-        let recover_status = self.status.clone();
+            .ghost();
         let recover_button = ButtonView::new("Recover")
-            .content(icon("new"))
-            .tooltip("Open the autosaved project from the last session")
+            .content(icons::centered_button_icon("import", 32, 28))
+            .tooltip("Recover autosaved project")
             .action_id("project.recover")
             .small()
-            .ghost()
-            .on_press(move |_| {
-                if let Some(path) = recover_path.clone() {
-                    if let Ok(mut slot) = recover_pending.lock() {
-                        *slot = Some(path);
-                    }
-                    recover_status.set("OPENING AUTOSAVE…".to_owned());
-                }
-            });
+            .ghost();
         let spotlight_state = self.show_spotlight.clone();
         let spotlight_button = ButtonView::new("CMD+K")
-            .content(icon("command"))
+            .content(icons::centered_button_icon("command", 32, 28))
             .tooltip("Quick actions · Command K")
             .action_id("spotlight.toggle")
             .small()
@@ -144,36 +72,16 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 spotlight_state.set(!spotlight_state.get());
             });
-        // Close routes through the unsaved-changes guard: dirty projects
-        // raise the confirm overlay instead of exiting immediately.
-        let close_core = self.core.clone();
-        let close_baseline = self.dirty_baseline.clone();
-        let close_confirm_state = self.close_confirm.clone();
-        let close_exit_state = self.exit_requested.clone();
-        let close_status = self.status.clone();
         let close_button = ButtonView::new("Close")
-            .content(icon("close"))
+            .content(icons::centered_button_icon("close", 32, 28))
             .tooltip("Close Hirari")
             .action_id("window.close")
             .small()
-            .ghost()
-            .on_press(move |_| {
-                let dirty = close_core
-                    .as_ref()
-                    .is_some_and(|core| core.project_generation() != close_baseline.get());
-                if dirty {
-                    close_confirm_state.set(true);
-                    close_status
-                        .set("UNSAVED CHANGES — SAVE / DISCARD / CANCEL".to_owned());
-                    log::warn!("close requested with unsaved changes; confirm overlay raised");
-                } else {
-                    close_exit_state.set(true);
-                }
-            });
+            .ghost();
         let undo_core = self.core.clone();
         let undo_status = self.status.clone();
         let undo_button = ButtonView::new("Undo")
-            .content(icon("undo"))
+            .content(icons::centered_button_icon("undo", 32, 28))
             .tooltip("Undo the last edit")
             .action_id("project.undo")
             .small()
@@ -187,7 +95,7 @@ impl HirariAmeApp {
         let redo_core = self.core.clone();
         let redo_status = self.status.clone();
         let redo_button = ButtonView::new("Redo")
-            .content(icon("redo"))
+            .content(icons::centered_button_icon("redo", 32, 28))
             .tooltip("Redo the last undone edit")
             .action_id("project.redo")
             .small()
@@ -204,7 +112,7 @@ impl HirariAmeApp {
         } else {
             "FOCUS"
         })
-        .content(icon("focus"))
+        .content(icons::centered_button_icon("focus", 32, 28))
         .tooltip("Toggle focus mode")
         .action_id("focus.toggle")
         .small()
@@ -214,47 +122,6 @@ impl HirariAmeApp {
             focus_state.set(next);
             let _ = crate::ui_shared::preferences::store_focus_mode(next);
         });
-        let mut menu_items = Vec::new();
-        for (index, label) in [
-            "File", "Edit", "Track", "Arrange", "Mix", "Modulate", "View", "Help",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index > 0 {
-                menu_items.push(View::Spacer.frame(Some(14), None));
-            }
-            menu_items.push(View::Text(label.to_owned()).font_size(13));
-        }
-        let menu = View::HStack(menu_items);
-        let project_menu_page = self.workspace_screen.clone();
-        let project_menu = ButtonView::new(project_name.clone())
-            .content(View::HStack(vec![
-                View::Text(project_name).font_size(12),
-                icon("chevron_down").frame(Some(10), Some(10)),
-            ]))
-            .small()
-            .ghost()
-            .tooltip("Open project details")
-            .action_id("project.name.menu")
-            .on_press(move |_| project_menu_page.set("PROJECT".to_owned()));
-        let mut header_items = vec![
-            brand_mark(),
-            View::HStack(vec![
-                View::Text("HIRARI".to_owned()).font_size(18),
-                View::Caption("DAW".to_owned()),
-            ]),
-            // Flexible spacers on both sides: fixed ones squeezed the brand
-            // when the project name joined the flow.
-            View::Spacer,
-            menu,
-            // The project name sits in the header flow right after the menus.
-            // The old absolute placement (left = 55% of the viewport) collides
-            // with the Help label at every realistic window width.
-            View::Spacer.frame(Some(14), None),
-            project_menu.into(),
-            View::Spacer,
-        ];
         let mut action_buttons: Vec<View> = vec![open_button.into()];
         if self.recovery_notice.is_some() {
             action_buttons.push(recover_button.into());
@@ -268,12 +135,78 @@ impl HirariAmeApp {
             spotlight_button.into(),
             close_button.into(),
         ]);
-        for (index, button) in action_buttons.into_iter().enumerate() {
-            if index > 0 {
-                header_items.push(View::Spacer.frame(Some(6), None));
-            }
-            header_items.push(button);
+        let action_width = action_buttons.len() as u32 * 32 + (action_buttons.len() as u32 - 1) * 6;
+        let menu_items = [
+            ("File", 30),
+            ("Edit", 30),
+            ("Track", 38),
+            ("Arrange", 54),
+            ("Mix", 26),
+            ("Modulate", 63),
+            ("View", 36),
+            ("Help", 35),
+        ];
+        let menu_width = menu_items.iter().map(|(_, width)| width).sum::<u32>() + 7 * 12;
+        let row = |spacing, children| View::AlignedStack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing,
+            align_items: ame_ui::view::CrossAlignment::Center,
+            children,
+        };
+        const BRAND_WIDTH: u32 = 156;
+        const GROUP_GAP: u32 = 12;
+        const MIN_TITLE_WIDTH: u32 = 168;
+        // Reserve the full brand, controls, and panel insets before deciding
+        // whether there is room for the whole menu. Only the project title is
+        // user-provided text and may need more room than its slot.
+        let available = self
+            .viewport_width
+            .get()
+            .saturating_sub(BRAND_WIDTH + action_width + 20 + GROUP_GAP * 4);
+        let show_menu = available >= menu_width + GROUP_GAP + MIN_TITLE_WIDTH;
+        let project_width = available
+            .saturating_sub(if show_menu { menu_width + GROUP_GAP } else { 0 })
+            .clamp(MIN_TITLE_WIDTH, 270);
+        let project_menu_page = self.workspace_screen.clone();
+        let project_menu = ButtonView::new(project_name.clone())
+            .content(ame_kit::button_glyph(row(
+                6,
+                vec![
+                    View::Text(project_name.clone())
+                        .font_size(12)
+                        .frame(None, Some(20))
+                        .max_width(project_width - 36),
+                    icons::sized_icon("chevron_down", 10).frame(Some(10), Some(10)),
+                ],
+            )))
+            .small()
+            .ghost()
+            .tooltip(format!("{project_name}\nOpen project details"))
+            .action_id("project.name.menu")
+            .on_press(move |_| project_menu_page.set("PROJECT".to_owned()));
+        let mut header_items = vec![row(
+            6,
+            vec![
+                brand_mark(),
+                View::Text("HIRARI".to_owned()).font_size(18).frame(Some(70), None),
+                View::Caption("DAW".to_owned()).frame(Some(32), None),
+            ],
+        ).frame(Some(BRAND_WIDTH), None)];
+        if show_menu {
+            let menu = menu_items
+                .into_iter()
+                .map(|(label, width)| View::Text(label.to_owned()).font_size(13).frame(Some(width), None))
+                .collect();
+            header_items.push(row(12, menu).frame(Some(menu_width), None));
         }
-        View::HStack(header_items)
+        header_items.push(View::Spacer);
+        header_items.push(View::from(project_menu).frame(Some(project_width), Some(28)));
+        header_items.push(View::Spacer);
+        let actions = action_buttons
+            .into_iter()
+            .map(|button| button.frame(Some(32), Some(28)))
+            .collect();
+        header_items.push(row(6, actions).frame(Some(action_width), None));
+        row(GROUP_GAP, header_items)
     }
 }

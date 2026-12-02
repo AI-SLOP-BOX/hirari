@@ -76,6 +76,7 @@ pub const HIRARI_REGION_EDIT_COMP_RANGES: i32 = 17;
 /// note table when the region still matches `state` at `generation`. The host
 /// takes the analysis handle over on every path.
 pub const HIRARI_REGION_EDIT_PITCH_COMMIT: i32 = 19;
+pub const HIRARI_REGION_EDIT_TRANSFER: i32 = 20;
 /// Payload op: swap in a decoded audio handle. The blob starts with the owned
 /// handle followed by the path bytes; the resolved rates and timeline geometry
 /// travel in the payload state.
@@ -193,6 +194,8 @@ pub struct HirariRegionEditPayload {
     /// Region-table generation the payload was decided against; 0 skips the
     /// staleness check. Only the pitch commit reads it.
     pub generation: u64,
+    /// Destination track for a cross-track region transfer.
+    pub destination_track_id: u32,
 }
 
 // The payload only borrows a buffer (or hands over an opaque snapshot handle)
@@ -344,6 +347,7 @@ pub struct HirariRegionHostOps {
     pub sample_rate: Option<HirariRegionSampleRateFn>,
     pub region_path: Option<HirariRegionPathFn>,
     pub insert_region: Option<HirariRegionInsertFn>,
+    /// Stable instance for jobs that cross a scheduling or decode boundary.
     pub track_identity: Option<HirariRegionTrackIdentityFn>,
     pub retain_track: Option<HirariRegionRetainTrackFn>,
     pub release_track: Option<HirariRegionReleaseTrackFn>,
@@ -365,31 +369,62 @@ pub(crate) fn host_ops() -> Option<HirariRegionHostOps> {
     HOST_OPS.get()?.lock().ok().and_then(|guard| *guard)
 }
 
-/// Store lookups are keyed by the live `Track` the host holds, because track
-/// ids only name a track inside one engine.
-pub(crate) fn store_key(host: *mut c_void, track_id: u32) -> *mut c_void {
-    let Some(ops) = host_ops() else {
-        return ptr::null_mut();
-    };
-    let Some(identity) = ops.track_identity else {
-        return ptr::null_mut();
-    };
-    match unsafe { identity(host, track_id) } {
-        0 => ptr::null_mut(),
-        value => value as *mut c_void,
-    }
+/// The graph lock keeps the address used as the store key live through the
+/// operation, even if a concurrent stop reclaims detached tracks.
+fn with_track_store<T>(host: *mut c_void, track_id: u32, read: impl FnOnce(*mut c_void) -> T) -> T {
+    let session = crate::track_session::TrackSession::open(host, track_id);
+    read(session.as_ref().map_or(ptr::null_mut(), |track| track.track()))
 }
 
 extern "C" fn store_find(host: *mut c_void, track_id: u32, region_id: u32,
                          out: *mut HirariRegionState) -> bool {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_find(key, region_id, out) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_find(key, region_id, out)
+    })
 }
 
 extern "C" fn store_apply_edit(host: *mut c_void, payload: *const HirariRegionEditPayload) -> bool {
-    let track_id = unsafe { (*payload).track_id };
-    let key = store_key(host, track_id);
+    let Some(edit) = (unsafe { payload.as_ref() }) else { return false; };
+    let Some(_graph) = crate::track_session::GraphLock::acquire(host) else { return false };
+    let key = unsafe { crate::track_session::find(host, edit.track_id) };
+    if edit.op == HIRARI_REGION_EDIT_TRANSFER {
+        let destination = unsafe { crate::track_session::find(host, edit.destination_track_id) };
+        return crate::region_store::transfer_region(host, key, destination, edit);
+    }
     unsafe { crate::region_store::hirari_region_store_apply_edit(host, key, payload) }
+}
+
+pub(crate) fn transfer_region(
+    host: *mut c_void, source_id: u32, destination_id: u32, region_id: u32, start: u64,
+) -> bool {
+    let Some(ops) = host_ops() else { return false; };
+    let (Some(find), Some(apply)) = (ops.find_region, ops.apply_edit) else { return false; };
+    let mut before = HirariRegionState::default();
+    if !unsafe { find(host, source_id, region_id, &mut before) } || before.locked || before.sync_group != 0 {
+        return false;
+    }
+    let after = if before.start == start {
+        before
+    } else {
+        let Some(state) = comp_edits::moved_region_state(before, start) else { return false; };
+        state
+    };
+    let redo = HirariRegionEditPayload {
+        destination_track_id: destination_id,
+        ..state_payload(source_id, region_id, HIRARI_REGION_EDIT_TRANSFER, after)
+    };
+    let undo = HirariRegionEditPayload {
+        destination_track_id: source_id,
+        ..state_payload(destination_id, region_id, HIRARI_REGION_EDIT_TRANSFER, before)
+    };
+    if !unsafe { apply(host, &redo) } {
+        return false;
+    }
+    if !record(&ops, host, b"Move Region Between Tracks\0", &[undo], &[redo], false) {
+        let _ = unsafe { apply(host, &undo) };
+        return false;
+    }
+    true
 }
 
 extern "C" fn store_list_sync_group(host: *mut c_void, group: u32,
@@ -399,13 +434,15 @@ extern "C" fn store_list_sync_group(host: *mut c_void, group: u32,
 
 extern "C" fn store_note_edit(host: *mut c_void, track_id: u32, region_id: u32,
                               context: *mut c_void, mutate: HirariRegionNoteEditFn) -> bool {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_note_edit(key, region_id, context, mutate) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_note_edit(key, region_id, context, mutate)
+    })
 }
 
 extern "C" fn store_snapshot_region(host: *mut c_void, track_id: u32, region_id: u32) -> *mut c_void {
-    let key = store_key(host, track_id);
-    crate::region_store::hirari_region_store_snapshot_region(key, region_id)
+    with_track_store(host, track_id, |key| {
+        crate::region_store::hirari_region_store_snapshot_region(key, region_id)
+    })
 }
 
 extern "C" fn store_release_snapshot(_host: *mut c_void, handle: *mut c_void) {
@@ -415,33 +452,38 @@ extern "C" fn store_release_snapshot(_host: *mut c_void, handle: *mut c_void) {
 extern "C" fn store_warp_markers(host: *mut c_void, track_id: u32, region_id: u32,
                                  out: *mut crate::region_warp::HirariWarpMarker,
                                  capacity: usize) -> usize {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_warp_markers(key, region_id, out, capacity) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_warp_markers(key, region_id, out, capacity)
+    })
 }
 
 extern "C" fn store_range_edits(host: *mut c_void, track_id: u32, region_id: u32,
                                 out: *mut crate::region_processing::NativeRangeEdit,
                                 capacity: usize) -> usize {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_range_edits(key, region_id, out, capacity) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_range_edits(key, region_id, out, capacity)
+    })
 }
 
 extern "C" fn store_comp_ranges(host: *mut c_void, track_id: u32, region_id: u32,
                                 out: *mut crate::region_comp_ranges::NativeCompRange,
                                 capacity: usize, managed: *mut bool) -> usize {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_comp_ranges(key, region_id, out, capacity, managed) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_comp_ranges(key, region_id, out, capacity, managed)
+    })
 }
 
 extern "C" fn store_retain_audio(host: *mut c_void, track_id: u32, region_id: u32) -> *mut c_void {
-    let key = store_key(host, track_id);
-    crate::region_store::hirari_region_store_retain_audio(key, region_id)
+    with_track_store(host, track_id, |key| {
+        crate::region_store::hirari_region_store_retain_audio(key, region_id)
+    })
 }
 
 extern "C" fn store_track_token(host: *mut c_void, track_id: u32, generation: *mut u64,
                                 snapshot: *mut usize) -> bool {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_track_token(key, generation, snapshot) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_track_token(key, generation, snapshot)
+    })
 }
 
 /// Lists a track's region ids for the host tables that address tracks by id.
@@ -449,33 +491,41 @@ extern "C" fn store_track_token(host: *mut c_void, track_id: u32, generation: *m
 pub unsafe extern "C" fn hirari_region_store_list_regions(host: *mut c_void, track_id: u32,
                                                           out: *mut u32,
                                                           capacity: usize) -> usize {
-    let key = store_key(host, track_id);
-    crate::region_store::hirari_region_store_list_track_regions(key, out, capacity)
+    with_track_store(host, track_id, |key| {
+        crate::region_store::hirari_region_store_list_track_regions(key, out, capacity)
+    })
 }
 
 extern "C" fn store_region_path(host: *mut c_void, track_id: u32, region_id: u32, out: *mut u8,
                                 capacity: usize) -> usize {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_region_path(key, region_id, out, capacity) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_region_path(key, region_id, out, capacity)
+    })
 }
 
-extern "C" fn store_insert_region(host: *mut c_void, _track_id: u32, expected: usize,
+extern "C" fn store_insert_region(host: *mut c_void, track_id: u32, expected: usize,
                                   path: *const u8, length: usize, start: u64, source_rate: f64,
                                   timeline_rate: f64, duration: u64, region_id: u32,
                                   audio: *mut c_void) -> u32 {
-    let _ = host;
-    unsafe {
+    // Keep the graph locked from resolving the instance to inserting into
+    // its store. A late decode must never commit into a detached track.
+    with_track_store(host, track_id, |mut track| unsafe {
+        if expected == 0 || crate::engine_track::track_instance(track) != expected {
+            // The store also releases the incoming audio on rejection.
+            track = ptr::null_mut();
+        }
         crate::region_store::hirari_region_store_insert_region(
-            expected as *mut c_void, path, length, start, source_rate, timeline_rate,
+            track, path, length, start, source_rate, timeline_rate,
             duration, region_id, audio
         )
-    }
+    })
 }
 
 extern "C" fn store_clone_region(host: *mut c_void, track_id: u32, region_id: u32,
                                  state: *const HirariRegionState, new_id: u32) -> u32 {
-    let key = store_key(host, track_id);
-    unsafe { crate::region_store::hirari_region_store_clone_region(key, region_id, state, new_id) }
+    with_track_store(host, track_id, |key| unsafe {
+        crate::region_store::hirari_region_store_clone_region(key, region_id, state, new_id)
+    })
 }
 
 /// Installs the native host callbacks. Passing null clears them.

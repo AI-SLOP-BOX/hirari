@@ -76,7 +76,12 @@ pub(crate) unsafe fn hirari_undo_edit_undo_locked(
 ) -> bool {
     let name = top_name(undo, false);
     if !unsafe { hirari_undo_manager_apply_and_invoke_locked(undo, false, gate) } {
-        let message = b"UNDO | STACK_EMPTY";
+        let message: &[u8] = if unsafe { hirari_undo_manager_top_entry_id(undo, false) } == 0 {
+            b"UNDO | STACK_EMPTY"
+        } else {
+            unsafe { hirari_engine_sync_structural_changes(host) };
+            b"UNDO | REPLAY_REJECTED"
+        };
         unsafe {
             hirari_log_buffer_post(
                 log,
@@ -117,7 +122,12 @@ pub(crate) unsafe fn hirari_undo_edit_redo_locked(
 ) -> bool {
     let name = top_name(undo, true);
     if !unsafe { hirari_undo_manager_apply_and_invoke_locked(undo, true, gate) } {
-        let message = b"UNDO | REDO_STACK_EMPTY";
+        let message: &[u8] = if unsafe { hirari_undo_manager_top_entry_id(undo, true) } == 0 {
+            b"UNDO | REDO_STACK_EMPTY"
+        } else {
+            unsafe { hirari_engine_sync_structural_changes(host) };
+            b"UNDO | REDO_REPLAY_REJECTED"
+        };
         unsafe {
             hirari_log_buffer_post(
                 log,
@@ -154,8 +164,10 @@ pub unsafe extern "C" fn hirari_undo_edit_begin_transaction(
     // facade's manager did before replacing it. Keep replay and replacement in
     // one gate interval so a MIDI writer cannot publish between them.
     let gate = MidiEditGateGuard::lock();
-    if unsafe { hirari_undo_manager_transaction_active(undo) } {
-        let _ = unsafe { hirari_undo_manager_abort_and_invoke_locked(undo, &gate) };
+    if unsafe { hirari_undo_manager_transaction_active(undo) }
+        && !unsafe { hirari_undo_manager_abort_and_invoke_locked(undo, &gate) }
+    {
+        return;
     }
     unsafe { hirari_undo_manager_begin_transaction(undo, name, name_len) };
 }
@@ -201,6 +213,7 @@ pub(crate) unsafe fn hirari_undo_edit_abort_transaction_locked(
     gate: &MidiEditGateGuard,
 ) -> bool {
     if !unsafe { hirari_undo_manager_abort_and_invoke_locked(undo, gate) } {
+        unsafe { hirari_engine_sync_structural_changes(host) };
         return false;
     }
     unsafe { hirari_engine_sync_structural_changes(host) };

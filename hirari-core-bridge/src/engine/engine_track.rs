@@ -80,7 +80,7 @@ use crate::track_runtime::{
 };
 use std::ffi::c_void;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// `Track::Type`: the role the graph and the DSP variants select.
@@ -123,6 +123,7 @@ pub use track_ffi::*;
 pub struct Track {
     revision: Option<Arc<LayoutRevision>>,
     id: u32,
+    instance: usize,
     kind: u32,
     /// The bus slot a bus track occupies; [`NO_BUS_ID`] for every other kind.
     bus_id: u32,
@@ -152,12 +153,13 @@ unsafe impl Sync for Track {}
 
 impl Drop for Track {
     fn drop(&mut self) {
-        // The runtime renders whole blocks through every other handle, so it is
-        // retired first and the tap buffers it wrote last.
+        // Unregister regions while the runtime is still alive: the store
+        // clears the runtime's published region pointer during unregister.
+        // Then retire the runtime before releasing the storages it reads.
         unsafe {
+            hirari_region_store_forget(self.object());
             hirari_track_runtime_destroy(self.runtime);
             hirari_midi_buffer_destroy(self.plugin_midi);
-            hirari_region_store_forget(self.object());
             hirari_builtin_midi_instrument_destroy(self.built_in_midi);
             hirari_track_midi_articulation_destroy(self.articulation);
             hirari_track_pdc_delay_destroy(self.pdc_delay);
@@ -185,9 +187,14 @@ impl Track {
     /// until [`Track::bind`] runs, because binding registers this address with
     /// the region store.
     fn new(id: u32, kind: u32, revision: Option<Arc<LayoutRevision>>) -> Self {
+        static NEXT_INSTANCE: AtomicUsize = AtomicUsize::new(1);
+        let instance = NEXT_INSTANCE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .expect("track instance counter exhausted");
         Self {
             revision,
             id,
+            instance,
             kind,
             bus_id: NO_BUS_ID,
             bus_state: std::ptr::null_mut(),
@@ -304,6 +311,12 @@ impl Track {
     pub(crate) fn apply_pdc_offset(&self, samples: u32) {
         self.set_delays(samples, self.manual_delay());
     }
+}
+
+/// Stable for this track's lifetime, including when Undo reattaches it.
+/// The caller must hold the graph lock or an owning track handle.
+pub(crate) unsafe fn track_instance(handle: *mut c_void) -> usize {
+    track_ref(handle).map_or(0, |track| track.instance)
 }
 
 fn track_ref<'a>(handle: *mut c_void) -> Option<&'a Track> {

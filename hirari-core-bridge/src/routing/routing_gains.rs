@@ -76,6 +76,12 @@ impl RoutingGainState {
         true
     }
 
+    pub(crate) fn set_send_gain(&self, source: u32, destination: u32, gain: f32) {
+        if let Some(index) = Self::index(source, destination) {
+            self.send_gains[index].store(gain.to_bits(), Ordering::Release);
+        }
+    }
+
     pub fn clear_route(&self, source: u32, destination: u32) -> bool {
         self.set_route_gain(source, destination, 0.0)
     }

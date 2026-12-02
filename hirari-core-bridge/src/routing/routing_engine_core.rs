@@ -5,6 +5,7 @@
 //! one implementation.
 
 use std::ffi::{c_char, c_void};
+use std::sync::Mutex;
 
 use crate::routing_feedback::FeedbackConnection;
 use crate::routing_graph_pdc::RoutingConnectionRecord;
@@ -13,6 +14,8 @@ const MAX_NODES: u32 = 128;
 const MAX_FEEDBACK_CONNECTIONS: usize = 16;
 
 struct RoutingEngineCore {
+    // Control-only: serialize changes that touch both the graph and gain table.
+    connection_edits: Mutex<()>,
     graph: *mut c_void,
     gains: *mut c_void,
     feedback: *mut c_void,
@@ -39,6 +42,7 @@ unsafe fn engine<'a>(state: *const c_void) -> Option<&'a RoutingEngineCore> {
 #[no_mangle]
 pub extern "C" fn hirari_routing_engine_create() -> *mut c_void {
     let core = RoutingEngineCore {
+        connection_edits: Mutex::new(()),
         graph: crate::routing_graph_pdc::hirari_routing_graph_create(),
         gains: crate::routing_gains::hirari_routing_gains_create(),
         feedback: crate::routing_feedback::hirari_routing_feedback_create(),
@@ -59,6 +63,7 @@ pub unsafe extern "C" fn hirari_routing_engine_destroy(state: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "C" fn hirari_routing_engine_reset(state: *mut c_void) {
     let Some(core) = (unsafe { engine(state) }) else { return };
+    let Ok(_edit) = core.connection_edits.lock() else { return };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_reset(
             core.graph,
@@ -82,6 +87,7 @@ pub unsafe extern "C" fn hirari_routing_engine_add_connection(
     let Some(core) = (unsafe { engine(state) }) else {
         return false;
     };
+    let Ok(_edit) = core.connection_edits.lock() else { return false };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_add_connection(
             core.graph,
@@ -96,6 +102,39 @@ pub unsafe extern "C" fn hirari_routing_engine_add_connection(
     }
 }
 
+/// Update the saved edge and the realtime gain without changing connectivity,
+/// tap point or the send's delay-line state.
+pub(crate) unsafe fn update_existing_send_gain(
+    state: *mut c_void,
+    source: u32,
+    destination: u32,
+    gain: f32,
+    pre_fader: bool,
+) -> bool {
+    if !gain.is_finite() || !(0.0..=2.0).contains(&gain) || gain == 0.0 {
+        return false;
+    }
+    let Some(core) = (unsafe { engine(state) }) else {
+        return false;
+    };
+    let Ok(_edit) = core.connection_edits.lock() else { return false };
+    let Some(gains) = (unsafe { crate::routing_gains::state(core.gains) }) else {
+        return false;
+    };
+    if !gains.has_send(source, destination)
+        || gains.send_is_pre_fader(source, destination) != pre_fader
+        || !unsafe {
+            crate::routing_graph_pdc::set_existing_send_gain(
+                core.graph, source, destination, gain, pre_fader,
+            )
+        }
+    {
+        return false;
+    }
+    gains.set_send_gain(source, destination, gain);
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_routing_engine_remove_connection(
     state: *mut c_void,
@@ -103,6 +142,7 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_connection(
     destination: u32,
 ) {
     let Some(core) = (unsafe { engine(state) }) else { return };
+    let Ok(_edit) = core.connection_edits.lock() else { return };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_remove_connection(
             core.graph,
@@ -121,6 +161,7 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_send(
     destination: u32,
 ) {
     let Some(core) = (unsafe { engine(state) }) else { return };
+    let Ok(_edit) = core.connection_edits.lock() else { return };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_remove_send(
             core.graph,
@@ -239,6 +280,9 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_connections_for_node(
         return std::ptr::null_mut();
     }
     let Some(core) = (unsafe { engine(state) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(_edit) = core.connection_edits.lock() else {
         return std::ptr::null_mut();
     };
     let snapshot = unsafe {

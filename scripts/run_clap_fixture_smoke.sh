@@ -25,6 +25,8 @@ test -x "$TEST_BIN"
 for TEST_NAME in \
     minimal_clap_fixture_instantiates_in_the_isolated_worker \
     minimal_clap_fixture_processes_continuous_audio_blocks_without_stale_output \
+    minimal_clap_fixture_parameter_uses_its_native_range \
+    minimal_clap_fixture_audio_ports_match_declared_layout \
     crashing_clap_worker_is_restarted_then_quarantined \
     repeated_mailbox_overruns_quarantine_then_recover_to_audio
 do

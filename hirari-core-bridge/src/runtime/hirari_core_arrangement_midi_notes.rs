@@ -22,6 +22,130 @@ enum MidiRangeEditError {
 }
 
 impl HirariCore {
+    /// Remove an arranger clip's independent notes as one undoable edit.
+    pub fn remove_unassigned_midi_notes(&self, track_id: u32, onsets: std::ops::Range<u64>) -> bool {
+        if track_id == 0 || onsets.is_empty() {
+            return false;
+        }
+        let selected = |note: &MidiNoteContract| {
+            note.track_id == track_id && onsets.contains(&note.start_sample)
+        };
+        self.mutate_midi_note_contracts(true, |notes| {
+            if notes.iter().any(|note| selected(note) && note.region_id != 0) {
+                return false;
+            }
+            let before = notes.len();
+            notes.retain(|note| !selected(note));
+            notes.len() != before
+        })
+    }
+
+    /// Move or copy a group of unassigned notes by beats, preserving their
+    /// musical lengths even when the destination is under a different tempo.
+    /// The half-open range selects exact note onsets from the arranger.
+    pub fn reposition_midi_notes(
+        &self,
+        track_id: u32,
+        onsets: std::ops::Range<u64>,
+        delta_beats: f64,
+        copy: bool,
+    ) -> Option<u64> {
+        self.reposition_midi_group(track_id, track_id, onsets, delta_beats, copy)
+    }
+
+    /// Transfer a regionless MIDI group to a MIDI or instrument track in one edit.
+    pub fn move_midi_notes_to_track(
+        &self,
+        source_id: u32,
+        destination_id: u32,
+        onsets: std::ops::Range<u64>,
+        delta_beats: f64,
+    ) -> Option<u64> {
+        if source_id == destination_id
+            || !self.engine_opt().is_some_and(|engine| engine.get_core().midi_track_exists(destination_id))
+        {
+            return None;
+        }
+        self.reposition_midi_group(source_id, destination_id, onsets, delta_beats, false)
+    }
+
+    fn reposition_midi_group(
+        &self,
+        source_id: u32,
+        destination_id: u32,
+        onsets: std::ops::Range<u64>,
+        delta_beats: f64,
+        copy: bool,
+    ) -> Option<u64> {
+        if source_id == 0 || onsets.is_empty() || !delta_beats.is_finite()
+            || (source_id == destination_id && delta_beats == 0.0)
+        {
+            return None;
+        }
+        let selected = |note: &MidiNoteContract| {
+            note.track_id == source_id && onsets.contains(&note.start_sample)
+        };
+        let identity = |note: &MidiNoteContract| {
+            (
+                note.region_id,
+                note.midi_channel,
+                note.pitch,
+                note.start_sample,
+            )
+        };
+        let mut first_start = None;
+        let applied = self.mutate_midi_note_contracts(true, |notes| {
+            let mut occupied: HashSet<_> = notes
+                .iter()
+                .filter(|note| note.track_id == destination_id && (copy || !selected(note)))
+                .map(identity)
+                .collect();
+            let mut shifted = Vec::new();
+            for note in notes.iter().filter(|note| selected(note)) {
+                if note.region_id != 0 {
+                    return false;
+                }
+                let start = self.samples_to_beats(note.start_sample) + delta_beats;
+                let end =
+                    self.samples_to_beats(note.start_sample + note.length_samples) + delta_beats;
+                if !start.is_finite() || !end.is_finite() || start < 0.0 {
+                    return false;
+                }
+                let mut target = note.clone();
+                target.track_id = destination_id;
+                if delta_beats != 0.0 {
+                    target.start_sample = self.beats_to_samples(start);
+                    target.length_samples = self
+                        .beats_to_samples(end)
+                        .saturating_sub(target.start_sample)
+                        .max(1);
+                    target.portamento_samples = u64::from(target.portamento_samples)
+                        .min(target.length_samples) as u32;
+                }
+                if !occupied.insert(identity(&target)) {
+                    return false;
+                }
+                first_start = Some(
+                    first_start.map_or(target.start_sample, |first: u64| first.min(target.start_sample)),
+                );
+                shifted.push(target);
+            }
+            if shifted.is_empty() {
+                return false;
+            }
+            if !copy {
+                notes.retain(|note| !selected(note));
+            }
+            notes.extend(shifted);
+            true
+        });
+        if applied {
+            first_start
+        } else {
+            None
+        }
+    }
+
     pub fn clear_midi_notes(&self) {
         let _ = self.clear_midi_notes_checked();
     }

@@ -218,6 +218,7 @@ impl HirariCore {
                 | "Split Clips With Crossfade"
                 | "Split Regions At Silence"
                 | "Move Region"
+                | "Move Region Between Tracks"
                 | "Move Region Sync Group"
                 | "Move Selected Clips"
                 | "Duplicate Region"
@@ -225,6 +226,11 @@ impl HirariCore {
                 | "Paste Clips"
                 | "Remove Region"
                 | "Remove Selected Clips"
+                | "Arrange Flatten"
+                | "Arrange Section Move"
+                | "Arrange Section Delete"
+                | "Arrange Section Repeat"
+                | "Arrange Section Copy"
         );
         if tracks_midi_metadata {
             // Keep the same pending -> notes -> rates -> history order used by

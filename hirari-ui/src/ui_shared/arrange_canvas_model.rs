@@ -39,6 +39,46 @@ impl ArrangeCanvasGeometry {
         }
     }
 
+    /// Local left/top offsets and size of the M/S/arm targets within a lane.
+    pub fn track_control_rect(&self, index: usize) -> (f64, f64, f64) {
+        let size = match self.header_width {
+            width if width >= 175.0 => 18.0_f64,
+            width if width >= 145.0 => 16.0,
+            _ => 13.0,
+        };
+        let size = size.min((f64::from(self.lane_height) - 2.0).max(0.0));
+        let left = f64::from(self.header_width) - (3.0 * size + 14.0)
+            + index as f64 * (size + 3.0);
+        let top = (f64::from(self.lane_height) - size) * 0.5;
+        (left, top, size)
+    }
+
+    /// Audio sits above MIDI on a mixed track so both remain selectable.
+    pub fn clip_lane(&self, lane: usize, mixed: bool, midi: bool) -> (f32, f32) {
+        let top = self.y_for_lane(lane);
+        if mixed {
+            // Keep the two clip rows together when a sparse project has
+            // much more vertical space than a clip body can use.
+            let half = (self.lane_height / 2.0).min(46.0);
+            let top = top + (self.lane_height - 2.0 * half) / 2.0;
+            (if midi { top + half } else { top }, half)
+        } else {
+            (top, self.lane_height)
+        }
+    }
+
+    pub fn midi_pencil_pitch(&self, lane: usize, track: &ArrangeTrack, y: f32) -> Option<u8> {
+        if !track.accepts_midi_notes() {
+            return None;
+        }
+        let (top, height) = self.clip_lane(lane, track.has_mixed_clips(), true);
+        if !(top..top + height).contains(&y) {
+            return None;
+        }
+        let fraction = (y - top) / height;
+        Some((84.0 - fraction * 36.0).round() as u8)
+    }
+
     /// Top y of a lane, in canvas-local pixels.
     pub fn y_for_lane(&self, lane: usize) -> f32 {
         self.ruler_height + lane as f32 * self.lane_height
@@ -136,10 +176,17 @@ pub fn clip_at(
     let lane = ((y - geometry.ruler_height) / geometry.lane_height) as usize;
     let track = tracks.get(lane)?;
     let beat = geometry.beat_for_x(x);
+    let mixed = track.has_mixed_clips();
     track
         .clips
         .iter()
-        .find(|clip| beat >= clip.start_beat && beat < clip.start_beat + clip.length_beats)
+        .rev()
+        .find(|clip| {
+            let (top, height) = geometry.clip_lane(lane, mixed, clip.midi);
+            (top..top + height).contains(&y)
+                && beat >= clip.start_beat
+                && beat < clip.start_beat + clip.length_beats
+        })
         .map(|clip| (track.id, clip.id))
 }
 
@@ -300,6 +347,16 @@ pub fn midi_pitch_label(pitch: u8) -> String {
 /// clamped, lengths floored, sorted by track/start/pitch. Malformed
 /// input yields no notes.
 pub fn parse_midi_notes(notes_json: &str, samples_to_beats: impl Fn(u64) -> f64) -> Vec<PianoNote> {
+    parse_midi_notes_with_onsets(notes_json, samples_to_beats)
+        .into_iter()
+        .map(|(note, _)| note)
+        .collect()
+}
+
+pub(crate) fn parse_midi_notes_with_onsets(
+    notes_json: &str,
+    samples_to_beats: impl Fn(u64) -> f64,
+) -> Vec<(PianoNote, u64)> {
     fn default_vibrato_rate() -> u16 {
         5_000
     }
@@ -351,7 +408,7 @@ pub fn parse_midi_notes(notes_json: &str, samples_to_beats: impl Fn(u64) -> f64)
             if !start_beat.is_finite() || !end_beat.is_finite() {
                 return None;
             }
-            Some(PianoNote {
+            Some((PianoNote {
                 track_id: layout.track_id,
                 region_id: layout.region_id,
                 pitch: layout.pitch.min(127),
@@ -368,14 +425,14 @@ pub fn parse_midi_notes(notes_json: &str, samples_to_beats: impl Fn(u64) -> f64)
                 portamento_samples: layout.portamento_samples,
                 probability: layout.probability.min(100),
                 repeat_count: layout.repeat_count.max(1),
-            })
+            }, layout.start_sample))
         })
         .collect::<Vec<_>>();
     notes.sort_by(|a, b| {
-        a.track_id
-            .cmp(&b.track_id)
-            .then_with(|| a.start_beat.total_cmp(&b.start_beat))
-            .then_with(|| a.pitch.cmp(&b.pitch))
+        a.0.track_id
+            .cmp(&b.0.track_id)
+            .then_with(|| a.0.start_beat.total_cmp(&b.0.start_beat))
+            .then_with(|| a.0.pitch.cmp(&b.0.pitch))
     });
     notes
 }

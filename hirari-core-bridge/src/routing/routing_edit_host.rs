@@ -364,7 +364,13 @@ fn apply_payload_with(
     edit: &HirariRoutingEditPayload,
 ) {
     match edit.op {
-        HIRARI_ROUTING_EDIT_ROUTE | HIRARI_ROUTING_EDIT_ROUTE_GAIN | HIRARI_ROUTING_EDIT_SEND => {
+        HIRARI_ROUTING_EDIT_SEND => {
+            if !try_update_send_gain(ops, host, edit) && apply_route_payload(ops, host, edit) {
+                build_graph(ops, host);
+                mark_layout_changed(ops, host);
+            }
+        }
+        HIRARI_ROUTING_EDIT_ROUTE | HIRARI_ROUTING_EDIT_ROUTE_GAIN => {
             apply_route_payload(ops, host, edit);
             build_graph(ops, host);
         }
@@ -448,7 +454,36 @@ pub unsafe extern "C" fn hirari_routing_edit_set_send_route(
     pre_fader: bool,
     enabled: bool,
 ) -> bool {
-    with_ops(|ops| set_send_route_with(ops, host, source_id, dest_id, gain, pre_fader, enabled))
+    let edit = route_payload(HIRARI_ROUTING_EDIT_SEND, source_id, dest_id, gain, enabled, pre_fader);
+    with_ops(|ops| set_send_route_with(ops, host, edit, SendHistory::Current))
+}
+
+pub(crate) fn capture_send_route(
+    engine: &crate::AudioEngine,
+    source: u32,
+    destination: u32,
+) -> Option<HirariRoutingEditPayload> {
+    if source == destination || source >= MAX_ROUTING_NODES || destination >= MAX_ROUTING_NODES {
+        return None;
+    }
+    let host = engine.get_core() as *const crate::HirariUnifiedEngine as *mut c_void;
+    track_state(host, source)?;
+    if !track_state(host, destination)?.is_bus {
+        return None;
+    }
+    send_route_payload(&host_ops()?, host, source, destination)
+}
+
+pub(crate) fn update_send_drag(
+    engine: &crate::AudioEngine,
+    initial: HirariRoutingEditPayload,
+    gain: f32,
+    commit: bool,
+) -> bool {
+    let edit = HirariRoutingEditPayload { gain, enabled: gain > 0.0, ..initial };
+    let history = if commit { SendHistory::From(initial) } else { SendHistory::Preview };
+    let host = engine.get_core() as *const crate::HirariUnifiedEngine as *mut c_void;
+    with_ops(|ops| set_send_route_with(ops, host, edit, history))
 }
 
 #[no_mangle]
@@ -519,6 +554,33 @@ pub unsafe extern "C" fn hirari_routing_edit_set_track_volume(
     value: f32,
 ) -> bool {
     with_ops(|ops| set_track_volume_with(ops, host, track_id, value, true))
+}
+
+pub(crate) fn track_mix_value(
+    engine: &crate::AudioEngine,
+    track_id: u32,
+    pan: bool,
+) -> Option<f32> {
+    let host = engine.get_core() as *const crate::HirariUnifiedEngine as *mut c_void;
+    track_state(host, track_id).map(|track| if pan { track.pan } else { track.volume })
+}
+
+pub(crate) fn preview_track_mix(
+    engine: &crate::AudioEngine,
+    track_id: u32,
+    pan: bool,
+    value: f32,
+) -> bool {
+    let host = engine.get_core() as *const crate::HirariUnifiedEngine as *mut c_void;
+    if pan {
+        value.is_finite()
+            && (-1.0..=1.0).contains(&value)
+            && apply_track_mix(host, track_id, HIRARI_ROUTING_EDIT_PAN, value)
+    } else {
+        value.is_finite()
+            && (0.0..=2.0).contains(&value)
+            && apply_track_mix(host, track_id, HIRARI_ROUTING_EDIT_VOLUME, value)
+    }
 }
 
 #[no_mangle]

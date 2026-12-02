@@ -37,43 +37,21 @@ pub(crate) fn create_template_project(core: &HirariCore, template: &str) -> Resu
     create_native_template(core, template_tracks)
 }
 
-/// A seeded arrangement turns the first launch into a usable visual session:
-/// eleven distinct tracks, real audio regions and a long-form song layout.
-/// Each loop is an original, bundled mono WAV so the preview remains playable
-/// without downloads or references to a user's media folders.
+/// Creates a playable session with bundled audio and editable instrument parts.
 fn create_electronic_arrangement(core: &HirariCore) -> Result<(), String> {
-    // (start, end, source-loop count): each rendered region follows the
-    // visible phrase lengths in the reference session while still playing
-    // real, repeated bundled audio through Hirari's region engine.
-    const TRACKS: &[(&str, &str, &[(f64, f64, u32)])] = &[
+    // The track order is shared by the arranger and mixer. The MIDI tracks
+    // play through Hirari's built-in instrument.
+    const TRACK_ORDER: &[&str] = &[
+        "Drums", "Bass", "Sub", "Chords", "Lead", "Pads", "Guitar L", "Guitar R", "Vocals", "BGV",
+        "FX",
+    ];
+    // (start, end, source-loop count).
+    const AUDIO_TRACKS: &[(&str, &str, &[(f64, f64, u32)])] = &[
         (
             "Drums",
             "drums",
             &[(21., 74., 2), (74., 185., 4), (185., 208., 1)],
         ),
-        (
-            "Bass",
-            "bass",
-            &[(16., 112., 6), (112., 208., 6), (208., 224., 1)],
-        ),
-        (
-            "Sub",
-            "sub",
-            &[
-                (52., 74., 2),
-                (74., 111., 3),
-                (111., 156., 3),
-                (156., 185., 2),
-                (185., 208., 2),
-                (208., 224., 1),
-            ],
-        ),
-        (
-            "Chords",
-            "chords",
-            &[(16., 74., 4), (74., 185., 7), (185., 224., 3)],
-        ),
-        ("Lead", "lead", &[(74., 156., 5), (185., 224., 3)]),
         ("Pads", "pads", &[(16., 185., 6), (185., 208., 1)]),
         (
             "Guitar L",
@@ -127,6 +105,15 @@ fn create_electronic_arrangement(core: &HirariCore) -> Result<(), String> {
         ),
     ];
 
+    let media_root = electronic_demo_directory(|directory| {
+        AUDIO_TRACKS
+            .iter()
+            .map(|(_, file, _)| *file)
+            .chain(["drums_short", "pads_short"])
+            .all(|file| directory.join(format!("{file}.wav")).is_file())
+    })
+    .ok_or("The Electronic template’s bundled audio could not be found")?;
+
     core.new_project();
     if !core.remove_track(1) {
         return Err("starter track could not be replaced".into());
@@ -135,20 +122,14 @@ fn create_electronic_arrangement(core: &HirariCore) -> Result<(), String> {
         return Err("could not set the electronic session tempo".into());
     }
     let _ = core.set_master_gain(0.9);
-    let packaged_media = std::env::current_exe()
-        .ok()
-        .and_then(|executable| executable.parent().map(std::path::Path::to_path_buf))
-        .and_then(|macos| macos.parent().map(std::path::Path::to_path_buf))
-        .map(|contents| contents.join("Resources").join("demo_audio"))
-        .filter(|path| path.is_dir());
-    let media_root = packaged_media.unwrap_or_else(|| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("demo_audio")
-    });
     let mut vocal_track_id = 0;
-    for &(name, file, regions) in TRACKS {
-        let id = core.add_audio_track();
+    for &name in TRACK_ORDER {
+        let audio = AUDIO_TRACKS.iter().find(|(label, _, _)| *label == name);
+        let id = if audio.is_some() {
+            core.add_audio_track()
+        } else {
+            core.add_instrument_track()
+        };
         if id == 0 || !core.set_track_name(id, name) {
             return Err(format!("could not create template track {name}"));
         }
@@ -169,43 +150,46 @@ fn create_electronic_arrangement(core: &HirariCore) -> Result<(), String> {
         if name == "Vocals" {
             vocal_track_id = id;
         }
-        let path = media_root.join(format!("{file}.wav"));
-        let path = path
-            .to_str()
-            .ok_or_else(|| format!("invalid bundled media path for {name}"))?;
-        if !std::path::Path::new(path).is_file() {
-            return Err(format!("bundled demo audio is missing for {name}"));
-        }
-        let source_loop_beats = if matches!(file, "drums" | "pads") {
-            32.0
-        } else {
-            16.0
-        };
-        for &(start, end, loop_count) in regions {
-            let beat = start;
-            if !core.add_region_at_beat(id, path, beat) {
-                return Err(format!(
-                    "could not place the {name} demo loop at beat {beat}"
-                ));
-            }
-            let loop_ratio = source_loop_beats * f64::from(loop_count) / (end - start);
-            set_demo_region_loop(core, id, beat, loop_count, loop_ratio)?;
-        }
-        if matches!(name, "Drums" | "Pads") {
-            let short_file = if name == "Drums" {
-                "drums_short.wav"
-            } else {
-                "pads_short.wav"
-            };
-            let short_path = media_root.join(short_file);
-            let short_path = short_path
+        if let Some(&(_, file, regions)) = audio {
+            let path = media_root.join(format!("{file}.wav"));
+            let path = path
                 .to_str()
-                .ok_or_else(|| format!("invalid bundled media path for the {name} outro"))?;
-            if !core.add_region_at_beat(id, short_path, 208.0) {
-                return Err(format!("could not place the {name} outro"));
+                .ok_or_else(|| format!("invalid bundled media path for {name}"))?;
+            if !std::path::Path::new(path).is_file() {
+                return Err(format!("bundled demo audio is missing for {name}"));
             }
+            let source_loop_beats = if matches!(file, "drums" | "pads") {
+                32.0
+            } else {
+                16.0
+            };
+            for &(start, end, loop_count) in regions {
+                let beat = start;
+                if !core.add_region_at_beat(id, path, beat) {
+                    return Err(format!(
+                        "could not place the {name} demo loop at beat {beat}"
+                    ));
+                }
+                let loop_ratio = source_loop_beats * f64::from(loop_count) / (end - start);
+                set_demo_region_loop(core, id, beat, loop_count, loop_ratio)?;
+            }
+            if matches!(name, "Drums" | "Pads") {
+                let short_file = if name == "Drums" {
+                    "drums_short.wav"
+                } else {
+                    "pads_short.wav"
+                };
+                let short_path = media_root.join(short_file);
+                let short_path = short_path
+                    .to_str()
+                    .ok_or_else(|| format!("invalid bundled media path for the {name} outro"))?;
+                if !core.add_region_at_beat(id, short_path, 208.0) {
+                    return Err(format!("could not place the {name} outro"));
+                }
+            }
+        } else {
+            seed_arrangement_notes(core, id, name);
         }
-        seed_arrangement_notes(core, id, name);
         if name == "Vocals" {
             let eq = hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
             if !core.add_plugin(id, eq) {
@@ -450,6 +434,33 @@ fn seed_arrangement_notes(core: &HirariCore, track_id: u32, name: &str) {
     }
 }
 
+fn electronic_demo_directory(
+    is_complete: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(bin) = executable.parent() {
+            candidates.push(bin.join("resources/demo_audio"));
+            if let Some(prefix) = bin.parent() {
+                candidates.push(prefix.join("Resources/demo_audio"));
+                candidates.push(prefix.join("share/hirari/demo_audio"));
+            }
+            candidates.extend(
+                bin.ancestors()
+                    .take(4)
+                    .map(|root| root.join("hirari-ui/resources/demo_audio")),
+            );
+        }
+    }
+    candidates.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/demo_audio"));
+    if let Ok(directory) = std::env::current_dir() {
+        candidates.push(directory.join("hirari-ui/resources/demo_audio"));
+    }
+    candidates
+        .into_iter()
+        .find(|directory| is_complete(directory))
+}
+
 fn create_native_template(
     core: &HirariCore,
     template_tracks: &[(&str, u32)],
@@ -467,4 +478,56 @@ fn create_native_template(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_shared::arrange_model::{parse_arrange_tracks, parse_midi_notes};
+
+    #[test]
+    fn electronic_instruments_render_their_editable_midi() {
+        let core = HirariCore::new().expect("engine");
+        create_template_project(&core, "ELECTRONIC").expect("Electronic template");
+        let tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+            core.samples_to_beats(samples)
+        });
+        let notes = parse_midi_notes(&core.midi_notes_json(), |samples| {
+            core.samples_to_beats(samples)
+        });
+        let directory =
+            std::env::temp_dir().join(format!("hirari-midi-template-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, beat) in [
+            ("Bass", 16.0),
+            ("Sub", 52.0),
+            ("Chords", 16.0),
+            ("Lead", 74.0),
+        ] {
+            let track = tracks.iter().find(|track| track.name == name).unwrap();
+            assert_eq!(track.kind, "Instrument");
+            assert!(track.clips.is_empty(), "{name} must have no backing audio");
+            assert!(notes.iter().any(|note| note.track_id == track.id));
+            for other in &tracks {
+                core.set_mute(other.id, other.id != track.id);
+            }
+            let path = directory.join(format!("{name}.wav"));
+            let path_str = path.to_str().unwrap();
+            assert!(
+                core.bounce_project_range(
+                    path_str,
+                    0,
+                    core.beats_to_samples(beat),
+                    core.beats_to_samples(beat + 2.0),
+                ),
+                "{name} must render"
+            );
+            assert!(
+                core.validate_render_output(path_str, true),
+                "{name} rendered silence"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(directory).unwrap();
+    }
 }

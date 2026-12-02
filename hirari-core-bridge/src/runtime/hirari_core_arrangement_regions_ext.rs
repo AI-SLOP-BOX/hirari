@@ -485,39 +485,30 @@ pub(super) fn section_participants(
     if end_sample <= start_sample {
         return None;
     }
-    let inside = |region: &SectionRegion| {
-        region.start_sample >= start_sample
-            && region.start_sample.saturating_add(region.len) <= end_sample
-    };
-    let mut picked: Vec<SectionRegion> = regions.iter().filter(|r| inside(r)).copied().collect();
-    // Sync groups participate as one unit.
-    let mut expand = true;
-    while expand {
-        expand = false;
-        let groups: Vec<u32> = picked
-            .iter()
-            .map(|r| r.sync_group)
-            .filter(|g| *g != 0)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for group in groups {
-            let missing: Vec<SectionRegion> = regions
-                .iter()
-                .filter(|r| r.sync_group == group)
-                .filter(|r| !picked.iter().any(|p| p.region_id == r.region_id && p.track_id == r.track_id))
-                .copied()
-                .collect();
-            for region in missing {
-                if !inside(&region) {
-                    return None;
-                }
-                picked.push(region);
-                expand = true;
-            }
+    let mut picked = Vec::new();
+    let mut groups = std::collections::BTreeSet::new();
+    for region in regions {
+        let region_end = region.start_sample.checked_add(region.len)?;
+        if region.start_sample >= end_sample || region_end <= start_sample {
+            continue;
+        }
+        if region.start_sample < start_sample || region_end > end_sample || region.locked {
+            return None;
+        }
+        picked.push(*region);
+        if region.sync_group != 0 {
+            groups.insert(region.sync_group);
         }
     }
-    if picked.is_empty() || picked.iter().any(|r| r.locked) {
+    if regions.iter().any(|region| {
+        groups.contains(&region.sync_group)
+            && !picked.iter().any(|picked| {
+                picked.track_id == region.track_id && picked.region_id == region.region_id
+            })
+    }) {
+        return None;
+    }
+    if picked.is_empty() {
         return None;
     }
     picked.sort_by_key(|r| (r.track_id, r.start_sample, r.region_id));
@@ -540,7 +531,14 @@ impl HirariCore {
         }
         let start_sample = self.beats_to_samples(start_beat.max(0.0));
         let end_sample = self.beats_to_samples(end_beat.max(0.0));
-        let delta = self.beats_to_samples(delta_beats.max(0.0));
+        let target_beat = start_beat.max(0.0) + delta_beats;
+        if !target_beat.is_finite() || target_beat < 0.0 {
+            return false;
+        }
+        let delta = i128::from(self.beats_to_samples(target_beat)) - i128::from(start_sample);
+        if delta == 0 {
+            return false;
+        }
         let Some(regions) = section_regions(self) else {
             return false;
         };
@@ -553,31 +551,34 @@ impl HirariCore {
         // Pre-check every destination for overflow before any write.
         let mut moves = Vec::with_capacity(participants.len());
         for region in &participants {
-            let Some(target) = shifted_sample(region.start_sample, i128::from(delta)) else {
+            let Some(target) = shifted_sample(region.start_sample, delta) else {
                 return false;
             };
             moves.push((region.track_id, region.region_id, target));
         }
-        let owns_transaction = !engine.is_undo_transaction_active();
-        if owns_transaction {
-            self.begin_undo_transaction("Arrange Section Move");
+        if engine.is_undo_transaction_active() {
+            return false;
+        }
+        self.begin_undo_transaction("Arrange Section Move");
+        if !engine.is_undo_transaction_active() {
+            return false;
         }
         for (tid, rid, target) in moves {
             if !self.move_region_to_sample(tid, rid, target) {
-                if owns_transaction {
-                    let _ = self.abort_undo_transaction();
-                }
+                let _ = self.abort_undo_transaction();
                 return false;
             }
         }
         // Sync-grouped participants: keep note contracts with their regions.
-        if !self.reparent_notes_after_section_move(&participants, i128::from(delta)) {
-            if owns_transaction {
-                let _ = self.abort_undo_transaction();
-            }
+        if !self.reparent_notes_after_section_move(&participants, delta) {
+            let _ = self.abort_undo_transaction();
             return false;
         }
-        !owns_transaction || self.end_undo_transaction()
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return false;
+        }
+        true
     }
 
     /// Re-parents MIDI notes of section-moved regions by the same delta.
@@ -627,19 +628,24 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
-        let owns_transaction = !engine.is_undo_transaction_active();
-        if owns_transaction {
-            self.begin_undo_transaction("Arrange Section Delete");
+        if engine.is_undo_transaction_active() {
+            return false;
+        }
+        self.begin_undo_transaction("Arrange Section Delete");
+        if !engine.is_undo_transaction_active() {
+            return false;
         }
         for region in &participants {
             if !self.remove_region(region.track_id, region.region_id) {
-                if owns_transaction {
-                    let _ = self.abort_undo_transaction();
-                }
+                let _ = self.abort_undo_transaction();
                 return false;
             }
         }
-        !owns_transaction || self.end_undo_transaction()
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return false;
+        }
+        true
     }
 
     /// Repeats a whole arrangement section: `copies - 1` copies are placed
@@ -666,43 +672,41 @@ impl HirariCore {
             return 0;
         };
         let range = end_sample - start_sample;
-        let owns_transaction = !engine.is_undo_transaction_active();
-        if owns_transaction {
-            self.begin_undo_transaction("Arrange Section Repeat");
+        if engine.is_undo_transaction_active() {
+            return 0;
+        }
+        self.begin_undo_transaction("Arrange Section Repeat");
+        if !engine.is_undo_transaction_active() {
+            return 0;
         }
         let mut written = 0usize;
         for copy in 1..copies {
             let offset = match shifted_sample(0, i128::from(range) * i128::from(copy)) {
                 Some(offset) if offset > 0 => offset,
                 _ => {
-                    if owns_transaction {
-                        let _ = self.abort_undo_transaction();
-                    }
-                    return written;
+                    let _ = self.abort_undo_transaction();
+                    return 0;
                 }
             };
             for region in &participants {
                 let Some(target) = shifted_sample(region.start_sample, i128::from(offset)) else {
-                    if owns_transaction {
-                        let _ = self.abort_undo_transaction();
-                    }
-                    return written;
+                    let _ = self.abort_undo_transaction();
+                    return 0;
                 };
                 // duplicate_region has its own transaction guard; nesting
                 // keeps everything in one undo entry.
                 let target_beat = self.samples_to_beats(target);
                 if self.duplicate_region(region.track_id, region.region_id, target_beat) == 0
                 {
-                    if owns_transaction {
-                        let _ = self.abort_undo_transaction();
-                    }
-                    return written;
+                    let _ = self.abort_undo_transaction();
+                    return 0;
                 }
                 written += 1;
             }
         }
-        if owns_transaction && !self.end_undo_transaction() {
-            return written;
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return 0;
         }
         written
     }
@@ -748,23 +752,25 @@ impl HirariCore {
             };
             targets.push((region.track_id, region.region_id, target));
         }
-        let owns_transaction = !engine.is_undo_transaction_active();
-        if owns_transaction {
-            self.begin_undo_transaction("Arrange Section Copy");
+        if engine.is_undo_transaction_active() {
+            return 0;
+        }
+        self.begin_undo_transaction("Arrange Section Copy");
+        if !engine.is_undo_transaction_active() {
+            return 0;
         }
         let mut written = 0usize;
         for (tid, rid, target) in targets {
             let target_beat = self.samples_to_beats(target);
             if self.duplicate_region(tid, rid, target_beat) == 0 {
-                if owns_transaction {
-                    let _ = self.abort_undo_transaction();
-                }
-                return written;
+                let _ = self.abort_undo_transaction();
+                return 0;
             }
             written += 1;
         }
-        if owns_transaction && !self.end_undo_transaction() {
-            return written;
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return 0;
         }
         written
     }
@@ -804,69 +810,49 @@ impl HirariCore {
             .ok()
             .map(|sections| sections.clone())
             .unwrap_or_default();
-        if segments.is_empty() {
+        // Plan the entire edit before registering any undo callbacks.
+        let mut copies = Vec::new();
+        for segment in &segments {
+            let start = segment.start_sample;
+            let end = segment.end_sample;
+            let Some(participants) = section_participants(&regions, start, end) else {
+                return 0;
+            };
+            let Some(next_cursor) = cursor.checked_add(end - start) else {
+                return 0;
+            };
+            for region in participants {
+                let target = cursor + (region.start_sample - start);
+                copies.push((region, self.samples_to_beats(target)));
+            }
+            cursor = next_cursor;
+        }
+        if copies.is_empty() || engine.is_undo_transaction_active() {
             return 0;
         }
-        let owns_transaction = !engine.is_undo_transaction_active();
-        if owns_transaction {
-            self.begin_undo_transaction("Arrange Flatten");
+
+        self.begin_undo_transaction("Arrange Flatten");
+        if !engine.is_undo_transaction_active() {
+            return 0;
         }
-        let mut written = 0usize;
-        for segment in &segments {
-            let length = segment.end_sample.saturating_sub(segment.start_sample);
-            let Some(participants) =
-                section_participants(&regions, segment.start_sample, segment.end_sample)
-            else {
-                if owns_transaction {
-                    let _ = self.abort_undo_transaction();
-                }
-                return written;
-            };
-            for region in &participants {
-                let Some(target) =
-                    shifted_sample(region.start_sample, i128::from(cursor) - i128::from(segment.start_sample))
-                else {
-                    if owns_transaction {
-                        let _ = self.abort_undo_transaction();
-                    }
-                    return written;
-                };
-                let target_beat = self.samples_to_beats(target);
-                if self.duplicate_region(region.track_id, region.region_id, target_beat) == 0 {
-                    if owns_transaction {
-                        let _ = self.abort_undo_transaction();
-                    }
-                    return written;
-                }
-                written += 1;
+        for (region, beat) in &copies {
+            if self.duplicate_region(region.track_id, region.region_id, *beat) == 0 {
+                let _ = self.abort_undo_transaction();
+                return 0;
             }
-            cursor = cursor.saturating_add(length);
         }
-        // Replace mode: after every copy landed, the source arrangement is
-        // removed inside the same undo entry - the bake is the whole truth.
         if replace {
-            for segment in &segments {
-                let Some(participants) =
-                    section_participants(&regions, segment.start_sample, segment.end_sample)
-                else {
-                    if owns_transaction {
-                        let _ = self.abort_undo_transaction();
-                    }
-                    return written;
-                };
-                for region in &participants {
-                    if !self.remove_region(region.track_id, region.region_id) {
-                        if owns_transaction {
-                            let _ = self.abort_undo_transaction();
-                        }
-                        return written;
-                    }
+            for (region, _) in &copies {
+                if !self.remove_region(region.track_id, region.region_id) {
+                    let _ = self.abort_undo_transaction();
+                    return 0;
                 }
             }
         }
-        if owns_transaction && !self.end_undo_transaction() {
-            return written;
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return 0;
         }
-        written
+        copies.len()
     }
 }

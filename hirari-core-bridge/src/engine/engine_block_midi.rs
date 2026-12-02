@@ -34,7 +34,7 @@ impl EngineBlockState {
         debug_assert!(!flag, "the metering handoff must not re-enter the callback");
         let next = ((self.telemetry_active.load(Ordering::Relaxed) as usize) ^ 1) as isize;
         let telemetry = unsafe { &mut *self.telemetry.offset(next) };
-        telemetry.count = view.count.min(MAX_TRACKS as u32);
+        telemetry.count = view.active().len().min(MAX_TRACKS) as u32;
         let slots = telemetry.count as usize;
         let ids = unsafe { slice::from_raw_parts_mut(self.telemetry_ids, slots) };
         let lefts = unsafe { slice::from_raw_parts_mut(self.telemetry_left, slots) };
@@ -468,7 +468,11 @@ impl EngineBlockState {
             // The graph publishes the node it just rendered whether or not the
             // chain ran: a muted or frozen track still owns its bus stage and
             // still feeds downstream sidechain and Send edges.
-            let _ = runtime.process_accumulated(frames, playhead);
+            let export_pre_insert = gating.offline_target_active
+                && gating.offline_target_id == runtime.track_id()
+                && hirari_bounce_pre_fader(self.bounce) == 0
+                && hirari_bounce_include_inserts(self.bounce) == 0;
+            let _ = runtime.process_accumulated(frames, playhead, export_pre_insert);
             if !bus_state.is_null() && frames != 0 && frames <= MAX_BUS_FRAMES as u32 {
                 unsafe {
                     hirari_bus_audio_replace_post(

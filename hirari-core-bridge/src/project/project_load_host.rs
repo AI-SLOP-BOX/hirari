@@ -347,6 +347,7 @@ fn load(host: *mut c_void, path: &str) -> bool {
     // A loaded project starts a fresh history: undoing into the previous
     // document's commands would mutate the wrong graph.
     unsafe { hirari_undo_manager_clear(handle_of_host(host, H_UNDO)) };
+    stop_at_host(host);
     true
 }
 

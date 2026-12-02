@@ -1,10 +1,23 @@
 # Building Hirari DAW
 
-Hirari is currently developed and released on macOS. Linux is used for portable
-Rust and native contract checks, but the production GUI, CoreAudio device path,
-Audio Units, signing, and app bundle require macOS.
+The packaged release targets macOS. Linux can run the desktop preview from
+source, including playback and recording through JACK.
 
-## Requirements
+## Linux audio preview
+
+Place the AmeUI and AmeKit sources next to Hirari at `../AmeUI` and
+`../AmeKit`. Start the desktop preview with `cargo run --locked -p hirari-ui`.
+For live audio, start a JACK server or use PipeWire's JACK compatibility
+service. If the compatibility library is only available through `pw-jack`,
+launch the same command with `pw-jack` in front.
+
+Hirari connects to the first available physical JACK stereo output and the
+first physical input device. The JACK server controls the hardware rate.
+Hirari converts input and output at the device boundary when the project's
+sample rate differs. The project retains its original timeline and export
+rate. Offline editing and rendering remain available when JACK cannot start.
+
+## macOS requirements
 
 - macOS 14 or newer
 - Apple Silicon or Intel 64-bit Mac

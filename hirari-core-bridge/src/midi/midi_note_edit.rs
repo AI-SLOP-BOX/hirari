@@ -67,9 +67,9 @@ fn replace_notes_locked(
     if record_undo && !force_undo && before == notes {
         return true;
     }
-    if !publish_snapshot(store, &notes) {
+    let Some(changed) = publish_snapshot(store, &notes, true) else {
         return false;
-    }
+    };
     if record_undo {
         let callback_store = store as *const MidiSnapshotStore;
         let undo_before = before.clone();
@@ -86,11 +86,12 @@ fn replace_notes_locked(
                 // Publishing an edit without a reachable undo callback would make
                 // the operation permanently non-undoable while reporting success.
                 // Restore the prior immutable snapshot before surfacing failure.
-                let _ = publish_snapshot(store, &before);
+                let _ = publish_snapshot(store, &before, false);
                 return false;
             }
         }
     }
+    store.invalidate_freezes(&changed);
     true
 }
 
@@ -136,7 +137,11 @@ pub unsafe extern "C" fn hirari_midi_snapshot_store_publish(
     } else {
         unsafe { std::slice::from_raw_parts(notes, count) }
     };
-    publish_snapshot(store, notes)
+    let Some(changed) = publish_snapshot(store, notes, true) else {
+        return false;
+    };
+    store.invalidate_freezes(&changed);
+    true
 }
 
 #[no_mangle]
@@ -384,7 +389,12 @@ pub unsafe extern "C" fn hirari_midi_schedule_block(
     callback: Option<ScheduledMidiEventCallback>,
 ) {
     let Some(callback) = callback else { return };
-    if note_count == 0 || notes.is_null() || (end_count != 0 && indices_by_end.is_null()) {
+    if playback_active == 0
+        || frames == 0
+        || note_count == 0
+        || notes.is_null()
+        || (end_count != 0 && indices_by_end.is_null())
+    {
         return;
     }
     let Some(block_end) = playhead.checked_add(u64::from(frames)) else {
@@ -399,44 +409,104 @@ pub unsafe extern "C" fn hirari_midi_schedule_block(
     if end_indices.iter().any(|&index| index >= notes.len()) {
         return;
     }
-    if playback_active == 0 {
+    schedule_sorted_midi(notes, end_indices, None, playhead..block_end,
+        if reconcile != 0 { MidiChase::All } else { MidiChase::None }, pass,
+        |note, offset, off| unsafe { callback(context, note, offset, u8::from(off)) });
+}
+
+fn scheduled_note_end(note: &ScheduledMidiNoteFfi) -> u64 {
+    note.start_sample.saturating_add(note.length_samples)
+}
+
+/// Schedules a validated pair of sorted indices. Store snapshots also supply
+/// an interval index so a seek does not scan the whole preceding arrangement.
+pub(crate) enum MidiChase<'a> {
+    None,
+    All,
+    Tracks(&'a [u32]),
+}
+
+impl MidiChase<'_> {
+    fn includes(&self, track_id: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Tracks(tracks) => tracks.contains(&track_id),
+        }
+    }
+}
+
+fn schedule_sorted_midi(
+    notes: &[ScheduledMidiNoteFfi],
+    end_indices: &[usize],
+    chase_index: Option<&[u64]>,
+    block: std::ops::Range<u64>,
+    chase_mode: MidiChase<'_>,
+    pass: u64,
+    mut emit: impl FnMut(&ScheduledMidiNoteFfi, u64, bool),
+) {
+    let playhead = block.start;
+    let block_end = block.end;
+    if block.is_empty() {
         return;
     }
 
-    if reconcile != 0 {
-        for note in notes {
-            let note_end = note.start_sample.saturating_add(note.length_samples);
-            if probability_passes(note, pass) && note.start_sample < playhead && note_end > playhead
-            {
-                unsafe { callback(context, note, 0, 0) };
+    let first_note = notes.partition_point(|note| note.start_sample < playhead);
+    if !matches!(chase_mode, MidiChase::None | MidiChase::Tracks([])) {
+        let mut chase = |note: &ScheduledMidiNoteFfi| {
+            if chase_mode.includes(note.track_id) && probability_passes(note, pass) {
+                emit(note, 0, false);
+            }
+        };
+        if let Some(index) = chase_index {
+            visit_chased_notes(notes, index, first_note, playhead, &mut chase);
+        } else {
+            for note in &notes[..first_note] {
+                if scheduled_note_end(note) > playhead {
+                    chase(note);
+                }
             }
         }
     }
 
-    let first_note = notes.partition_point(|note| note.start_sample < playhead);
-    for note in &notes[first_note..] {
-        if note.start_sample >= block_end {
-            break;
-        }
-        if probability_passes(note, pass) {
-            unsafe { callback(context, note, note.start_sample - playhead, 0) };
-        }
-    }
-
     let first_end = end_indices.partition_point(|&index| {
-        notes[index]
-            .start_sample
-            .saturating_add(notes[index].length_samples)
-            < playhead
+        scheduled_note_end(&notes[index]) < playhead
     });
-    for &index in &end_indices[first_end..] {
-        let note = &notes[index];
-        let note_end = note.start_sample.saturating_add(note.length_samples);
-        if note_end >= block_end {
-            break;
-        }
-        if probability_passes(note, pass) {
-            unsafe { callback(context, note, note_end - playhead, 1) };
+    let mut starts = notes[first_note..]
+        .iter()
+        .take_while(|note| note.start_sample < block_end)
+        .peekable();
+    let mut ends = end_indices[first_end..]
+        .iter()
+        .map(|&index| &notes[index])
+        .take_while(|note| scheduled_note_end(note) < block_end)
+        .peekable();
+
+    // The callback updates held-note and articulation state before the
+    // plugin buffer is sorted. Deliver events in time order here as well,
+    // releasing an old note before retriggering the same pitch.
+    loop {
+        let (note, sample, is_off) = match (starts.peek(), ends.peek()) {
+            (Some(start), Some(end)) if start.start_sample < scheduled_note_end(end) => {
+                let note = starts.next().unwrap();
+                (note, note.start_sample, false)
+            }
+            (_, Some(_)) => {
+                let note = ends.next().unwrap();
+                (note, scheduled_note_end(note), true)
+            }
+            (Some(_), None) => {
+                let note = starts.next().unwrap();
+                (note, note.start_sample, false)
+            }
+            (None, None) => break,
+        };
+        // Only reconciled tracks have already released their voices at
+        // this boundary. Keep Note Offs on every other track.
+        if !(is_off && sample == playhead && chase_mode.includes(note.track_id))
+            && probability_passes(note, pass)
+        {
+            emit(note, sample - playhead, is_off);
         }
     }
 }
@@ -641,7 +711,9 @@ pub(crate) unsafe fn hirari_midi_notes_reset_project_state_locked(
     };
     let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
     unsafe { crate::undo_transaction::hirari_undo_manager_clear_locked(undo) };
-    publish_snapshot(store, &notes)
+    // The restored project may already have installed its matching freeze
+    // artifacts. Loading both halves is not an edit of those tracks.
+    publish_snapshot(store, &notes, false).is_some()
 }
 
 /// Replaces the scheduled note list, rejecting a null store or more than

@@ -203,8 +203,42 @@ impl HirariCore {
     }
 
     pub fn unfreeze_track(&self, track_id: u32) -> bool {
+        self.engine_opt().is_some_and(|engine| {
+            crate::track_freeze_host::edit_with_freeze_history(engine.get_core(), track_id, false, || {
+                engine.unfreeze_track(track_id)
+            })
+        })
+    }
+
+    pub fn is_track_frozen(&self, track_id: u32) -> bool {
         self.engine_opt()
-            .is_some_and(|engine| engine.unfreeze_track(track_id))
+            .is_some_and(|engine| engine.is_track_frozen(track_id))
+    }
+
+    /// Freeze the track's entire timeline to a cache that project save can
+    /// reference. Each freeze gets its own file so previous saves remain valid.
+    pub fn freeze_track_with_cache(
+        &self,
+        track_id: u32,
+        project_path: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.is_playing(), "Stop playback before freezing a track");
+        let engine = self.engine_opt()
+            .ok_or_else(|| anyhow::anyhow!("Audio engine is unavailable"))?;
+        let directory = Self::create_render_in_place_directory(project_path)?;
+        let path = directory.join("Freeze.wav");
+        let accepted = path.to_str().is_some_and(|path| {
+            crate::track_freeze_host::edit_with_freeze_history(engine.get_core(), track_id, true, || unsafe {
+                crate::track_freeze_host::freeze_project_end_to_file(
+                    engine.get_core().host(), track_id, engine.get_sample_rate().round() as u32, path, None,
+                )
+            })
+        });
+        if !accepted {
+            let _ = std::fs::remove_dir(&directory);
+            anyhow::bail!("The engine could not freeze this track");
+        }
+        Ok(())
     }
 
     pub fn freeze_track_to_file_diagnostic_json(
@@ -220,7 +254,10 @@ impl HirariCore {
         if path.trim().is_empty() || total_samples == 0 || sample_rate == 0 {
             return serde_json::json!({"ok": false, "code": "invalid_freeze_request", "retryable": false}).to_string();
         }
-        if engine.freeze_track_to_file(track_id, path, total_samples, sample_rate) {
+        if crate::track_freeze_host::edit_with_freeze_history(engine.get_core(), track_id, true, || {
+            engine.get_sample_rate().round() as u32 == sample_rate
+                && engine.freeze_track_to_file(track_id, path, total_samples, sample_rate)
+        }) {
             return serde_json::json!({
                 "ok": true,
                 "operation": "freeze_track",
@@ -237,7 +274,7 @@ impl HirariCore {
     }
 
     pub fn unfreeze_track_diagnostic_json(&self, track_id: u32) -> String {
-        let Some(engine) = self.engine_opt() else {
+        let Some(_) = self.engine_opt() else {
             return serde_json::json!({
                 "ok": false,
                 "code": "engine_unavailable",
@@ -245,7 +282,7 @@ impl HirariCore {
             })
             .to_string();
         };
-        if engine.unfreeze_track(track_id) {
+        if self.unfreeze_track(track_id) {
             return serde_json::json!({
                 "ok": true,
                 "operation": "unfreeze_track",
@@ -502,6 +539,7 @@ impl HirariCore {
         if let Ok(mut events) = self.midi_events.lock() {
             events.clear();
         }
+        self.release_unsaved_recordings();
         if let Ok(mut session) = self.recording_session.lock() {
             *session = None;
         }

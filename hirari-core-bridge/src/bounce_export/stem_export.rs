@@ -84,14 +84,26 @@ pub struct StemBatchState {
     /// completion document can report the batch as it actually ran, instead
     /// of a surface re-reading its own UI selection after the fact.
     format: u32,
+    tail_millis: u32,
+    pre_fader: bool,
+    include_inserts: bool,
 }
 
 impl StemBatchState {
-    pub fn new(tracks: Vec<(u32, std::path::PathBuf)>, format: u32) -> Self {
+    pub(crate) fn new(
+        tracks: Vec<(u32, std::path::PathBuf)>,
+        format: u32,
+        tail_millis: u32,
+        pre_fader: bool,
+        include_inserts: bool,
+    ) -> Self {
         Self {
             tracks,
             published: Vec::new(),
             format,
+            tail_millis,
+            pre_fader,
+            include_inserts,
         }
     }
 
@@ -99,11 +111,20 @@ impl StemBatchState {
         self.format
     }
 
-    /// The next stem to arm, or `None` once every track has been rendered.
+    /// The next stem to render, or `None` once every track has been rendered.
     pub fn next_target(&self) -> Option<(u32, std::path::PathBuf)> {
         self.tracks
             .get(self.published.len())
             .map(|(track_id, path)| (*track_id, path.clone()))
+    }
+
+    pub(crate) fn render_options(&self, track_id: u32) -> crate::bounce_driver::StemRenderOptions {
+        crate::bounce_driver::StemRenderOptions {
+            track_id,
+            tail_millis: self.tail_millis,
+            pre_fader: self.pre_fader,
+            include_inserts: self.include_inserts,
+        }
     }
 
     /// Records one published stem so the queue moves to the next track.

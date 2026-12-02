@@ -546,6 +546,14 @@ pub unsafe extern "C" fn hirari_sidechain_engine_refresh_source(
     }
 }
 
+/// `state` must be null or point to a live sidechain engine.
+pub(crate) unsafe fn needs_pre_fx_source(state: *const c_void, track_id: u32) -> bool {
+    let Some(engine) = (unsafe { engine_ref(state) }) else {
+        return false;
+    };
+    unsafe { gate_has_pre_fx_source(engine.gate, track_id) }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_sidechain_engine_publish_source(
     state: *const c_void,

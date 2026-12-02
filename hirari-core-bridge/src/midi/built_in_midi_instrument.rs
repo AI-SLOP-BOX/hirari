@@ -165,6 +165,13 @@ pub extern "C" fn hirari_builtin_midi_instrument_create() -> *mut c_void {
     Box::into_raw(Box::new(Instrument::new())).cast()
 }
 
+/// `state` must be null or a live instrument with exclusive processing access.
+pub(crate) unsafe fn reset(state: *mut c_void) {
+    if let Some(instrument) = unsafe { state.cast::<Instrument>().as_mut() } {
+        *instrument = Instrument::new();
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_builtin_midi_instrument_destroy(state: *mut c_void) {
     if !state.is_null() {

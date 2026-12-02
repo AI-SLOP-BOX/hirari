@@ -165,6 +165,7 @@ pub unsafe extern "C" fn hirari_region_pitch_analyze(
         state: expected,
         managed: false,
         generation,
+        ..Default::default()
     };
     apply(host, &payload)
 }

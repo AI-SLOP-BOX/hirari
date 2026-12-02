@@ -16,9 +16,12 @@ fn draw_fader_scale(
     let tick = |db: i32| -> (f64, f64) {
         let gain = 10f64.powf(f64::from(db) / 20.0) as f32;
         let y = fader_bottom - fader_position(gain) * fader_height;
-        (y.clamp(fader_top + 2.0, fader_bottom - 2.0), f64::from(db % 6 == 0))
+        (
+            y.clamp(fader_top + 2.0, fader_bottom - 2.0),
+            f64::from(db % 6 == 0),
+        )
     };
-    for db in [-3, -6, -9, -12, -15] {
+    for db in [-3, -6, -9, -12, -15, -18, -24, -30, -36, -42, -48, -54] {
         let (y, major) = tick(db);
         let length = if major >= 0.5 { 5.0 } else { 3.0 };
         let color = if major >= 0.5 {
@@ -32,14 +35,24 @@ fn draw_fader_scale(
             (well_x + 8.0 * scale_x, y),
             (well_x + 8.0 * scale_x + length, y),
         );
-        scene.stroke(&Stroke::new(0.7), Affine::IDENTITY, color, None, &right_tick);
+        scene.stroke(
+            &Stroke::new(0.7),
+            Affine::IDENTITY,
+            color,
+            None,
+            &right_tick,
+        );
     }
-    // Longer 0/-6/-12/-18 dashes so 0 dB and unity are unmistakable.
-    for db in [0, -6, -12, -18] {
+    // The labeled reference points make unity and the expanded fader range
+    // readable across both compact and full mixer views.
+    for db in [6, 0, -6, -12, -18, -36, -60] {
         let gain = 10f64.powf(f64::from(db) / 20.0) as f32;
         let y = fader_bottom - fader_position(gain) * fader_height;
         let dash = Line::new(
-            (well_x + 8.0 * scale_x, y.clamp(fader_top + 2.0, fader_bottom - 2.0)),
+            (
+                well_x + 8.0 * scale_x,
+                y.clamp(fader_top + 2.0, fader_bottom - 2.0),
+            ),
             (
                 well_x + 8.0 * scale_x + 6.5,
                 y.clamp(fader_top + 2.0, fader_bottom - 2.0),
@@ -89,11 +102,51 @@ fn insert_chip_style(plugin_type: u32, _index: usize) -> (&'static str, Color) {
     }
 }
 
+const FADER_TAPER: [(f64, f64); 4] = [(0.0, -60.0), (0.2, -18.0), (0.85, 0.0), (1.0, 6.0)];
 
 fn fader_position(gain: f32) -> f64 {
-    let db = 20.0 * gain.max(0.000_001).log10();
-    (f64::from((db - MIXER_FADER_MIN_DB) / (MIXER_FADER_MAX_DB - MIXER_FADER_MIN_DB)))
-        .clamp(0.0, 1.0)
+    let db = (20.0 * f64::from(gain.max(0.000_001)).log10()).clamp(-60.0, 6.0);
+    for section in FADER_TAPER.windows(2) {
+        let [(left, low), (right, high)] = [section[0], section[1]];
+        if db <= high {
+            return left + (right - left) * (db - low) / (high - low);
+        }
+    }
+    1.0
+}
+
+pub(in crate::ameui) fn fader_gain(position: f64) -> f32 {
+    let position = position.clamp(0.0, 1.0);
+    if position == 0.0 {
+        return 0.0;
+    }
+    for section in FADER_TAPER.windows(2) {
+        let [(left, low), (right, high)] = [section[0], section[1]];
+        if position <= right {
+            let db = low + (high - low) * (position - left) / (right - left);
+            return 10.0_f64.powf(db / 20.0) as f32;
+        }
+    }
+    1.0
+}
+
+pub(in crate::ameui) fn mixer_fader_extent(height: f64, full: bool) -> (f64, f64) {
+    let bottom = height - 82.0;
+    let top: f64 = if full { 74.0 } else { 62.0 };
+    (top.min(bottom - 20.0), bottom)
+}
+
+pub(in crate::ameui) fn is_mixer_return(track: &ArrangeTrack) -> bool {
+    track.kind.trim() == "Aux" || matches!(track.name.as_str(), "Room Verb" | "Delay 1/4")
+}
+
+pub(in crate::ameui) fn mixer_columns(tracks: &[ArrangeTrack]) -> Vec<(usize, &ArrangeTrack)> {
+    let (mut channels, returns): (Vec<_>, Vec<_>) = tracks
+        .iter()
+        .enumerate()
+        .partition(|(_, track)| !is_mixer_return(track));
+    channels.extend(returns);
+    channels
 }
 
 fn draw_centered_text_in_rect(
@@ -352,23 +405,13 @@ impl HirariAmeApp {
         }
         self.mixer_canvas_height = height as f32;
         let all_tracks = self.tracks.get();
-        // Aux returns keep their position in the document's track order so
-        // their meters can read the same engine peak table as the channels.
-        let aux_tracks = all_tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| {
-                track.kind.trim() == "Aux" || track.name == "Room Verb" || track.name == "Delay 1/4"
-            })
-            .map(|(index, track)| (index, track.clone()))
-            .collect::<Vec<(usize, _)>>();
-        let mut tracks = all_tracks;
-        tracks.retain(|track| {
-            track.kind.trim() != "Bus"
-                && track.kind.trim() != "Aux"
-                && track.name != "Room Verb"
-                && track.name != "Delay 1/4"
-        });
+        let columns = mixer_columns(&all_tracks);
+        let (tracks, aux_tracks) = columns.split_at(
+            columns
+                .iter()
+                .take_while(|(_, track)| !is_mixer_return(track))
+                .count(),
+        );
         let peaks = self.mixer_peaks.get();
         let holds = self.mixer_peak_holds.get();
         // The strip send row reads routing directly: the poll thread does
@@ -383,8 +426,8 @@ impl HirariAmeApp {
         let border = Color::from_rgb8(47, 44, 66);
         let text = theme.text;
         let secondary = theme.secondary_text;
-        let columns = tracks.len() + 2;
-        let scale_x = ((width - 4.0) / (columns as f64 * 63.0 + 144.0)).clamp(0.78, 2.2);
+        let columns = tracks.len() + aux_tracks.len();
+        let scale_x = ((width - 4.0) / (columns as f64 * 63.0 + 144.0)).clamp(0.001, 2.2);
         self.mixer_canvas_scale_x = scale_x as f32;
         let mut x = x0 + 2.0;
         // The dock uses reference-sized strips. The full Mix page widens
@@ -394,11 +437,17 @@ impl HirariAmeApp {
         let full_mixer = scale_x > 1.15;
         // The send row occupies one 12px band below the pan rail; only the
         // full Mix page is tall enough to give up that band.
-        let fader_top = y0 + if full_mixer { 74.0 } else { 62.0 };
-        let fader_bottom = y0 + height - 82.0;
-        let fader_height = (fader_bottom - fader_top).max(34.0);
+        let (top, bottom) = mixer_fader_extent(height, full_mixer);
+        let fader_top = y0 + top;
+        let fader_bottom = y0 + bottom;
+        let fader_height = bottom - top;
+        // Both badge SVGs are 57px tall. Align their origins and content rows
+        // across tracks, returns, and master, below the insert chips.
+        let badge_top = y0 + height - 59.0;
+        let badge_icon_center = badge_top + 17.0;
+        let badge_label_top = badge_top + 31.0;
 
-        for (index, track) in tracks.iter().enumerate() {
+        for &(index, track) in tracks {
             let is_selected = self.piano_track.get() == track.id;
             let label = match track.name.as_str() {
                 "Guitar L" => "Gtr L",
@@ -470,7 +519,12 @@ impl HirariAmeApp {
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
-                Color::from_rgba8(track.color[0], track.color[1], track.color[2], if is_selected { 240 } else { 170 }),
+                Color::from_rgba8(
+                    track.color[0],
+                    track.color[1],
+                    track.color[2],
+                    if is_selected { 240 } else { 170 },
+                ),
                 None,
                 &color_band,
             );
@@ -649,6 +703,9 @@ impl HirariAmeApp {
                     (0, ("A", Color::from_rgb8(186, 127, 237))),
                     (1, ("B", Color::from_rgb8(69, 206, 222))),
                 ] {
+                    if slot >= aux_tracks.len() {
+                        continue;
+                    }
                     let (gain, _pre_fader) = summary
                         .map(|summary| summary.gains[slot])
                         .unwrap_or((0.0, false));
@@ -656,13 +713,7 @@ impl HirariAmeApp {
                     let chip_left = x + (4.0 + slot as f64 * 28.0) * scale_x;
                     let chip_right = chip_left + 22.0 * scale_x;
                     let letter_left = chip_left + 3.0 * scale_x;
-                    let well = RoundedRect::new(
-                        chip_left,
-                        chip_top,
-                        chip_right,
-                        chip_bottom,
-                        3.0,
-                    );
+                    let well = RoundedRect::new(chip_left, chip_top, chip_right, chip_bottom, 3.0);
                     scene.fill(
                         Fill::NonZero,
                         Affine::IDENTITY,
@@ -684,8 +735,7 @@ impl HirariAmeApp {
                             &well,
                         );
                         let fill_start = letter_left + 12.0 * scale_x;
-                        let fill_end =
-                            fill_start + (chip_right - fill_start) * f64::from(gain);
+                        let fill_end = fill_start + (chip_right - fill_start) * f64::from(gain);
                         if fill_end > fill_start {
                             let fill = RoundedRect::new(
                                 fill_start,
@@ -774,11 +824,7 @@ impl HirariAmeApp {
             }
             // The peak-hold line: the strip's held real peak, drawn as a
             // bright dash at its amplitude. It holds ~1.8s then falls.
-            let hold_level = holds
-                .get(index)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0) as f64;
+            let hold_level = holds.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0) as f64;
             if hold_level > 0.002 {
                 let hold_y = meter_bottom - (meter_bottom - meter_top) * hold_level;
                 let hold_rect = RoundedRect::new(
@@ -867,8 +913,9 @@ impl HirariAmeApp {
             let insert_bottom = insert_top + 14.0;
             // The EQ thumbnail sits just above the insert chips: the strip's
             // actual parametric-EQ response, drawn from the batch snapshot.
-            if let Some(eq_summary) =
-                strip_eqs.iter().find(|summary| summary.track_id == track.id)
+            if let Some(eq_summary) = strip_eqs
+                .iter()
+                .find(|summary| summary.track_id == track.id)
             {
                 if !eq_summary.bypassed {
                     draw_eq_thumbnail(
@@ -928,11 +975,7 @@ impl HirariAmeApp {
                 let chip_right = chip_left + 11.5 * scale_x;
                 let chip = RoundedRect::new(chip_left, insert_top, chip_right, insert_bottom, 3.0);
                 if let Some(&plugin_type) = track.plugin_types.get(slot) {
-                    let bypassed = track
-                        .plugin_bypass
-                        .get(slot)
-                        .copied()
-                        .unwrap_or(false);
+                    let bypassed = track.plugin_bypass.get(slot).copied().unwrap_or(false);
                     let (label, tint) = insert_chip_style(plugin_type, slot);
                     let rgba = tint.to_rgba8().to_u8_array();
                     if bypassed {
@@ -975,11 +1018,11 @@ impl HirariAmeApp {
                             Color::from_rgba8(240, 238, 250, 215)
                         },
                     );
-                // Empty slots stay invisible: a row of dim boxes per strip
-                // is noise; only occupied processors earn a chip.
+                    // Empty slots stay invisible: a row of dim boxes per strip
+                    // is noise; only occupied processors earn a chip.
                 }
             }
-            let badge_fit = Affine::translate((x + 4.0 * scale_x, y0 + height - 54.0))
+            let badge_fit = Affine::translate((x + 3.0 * scale_x, badge_top))
                 * Affine::scale_non_uniform(scale_x, 1.0);
             scene.fill(
                 Fill::NonZero,
@@ -1007,12 +1050,13 @@ impl HirariAmeApp {
                 None,
                 &channel_badge_paths()[0],
             );
+            let badge_icon_size = 24.0 * scale_x.min(1.25);
             draw_arrange_track_icon(
                 scene,
                 &track.name,
-                24.0 * scale_x.min(1.25),
-                x + (regular - 24.0 * scale_x.min(1.25)) / 2.0,
-                y0 + height - 49.0,
+                badge_icon_size,
+                x + (regular - badge_icon_size) / 2.0,
+                badge_icon_center - badge_icon_size / 2.0,
                 Color::from_rgb8(track.color[0], track.color[1], track.color[2]),
             );
             let badge_text = context.elide_text(
@@ -1028,29 +1072,34 @@ impl HirariAmeApp {
                 &bounds,
                 &badge_text,
                 x + 5.0 * scale_x,
-                y0 + height - 21.0,
+                badge_label_top,
                 regular - 10.0 * scale_x,
-                17.0,
+                20.0,
                 12.0,
                 text,
             );
             x += stride;
         }
 
-        for (aux_index, (label, name, color)) in [
-            ("A", "Room", Color::from_rgb8(186, 127, 237)),
-            ("B", "Delay", Color::from_rgb8(69, 206, 222)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (aux_index, &(peak_index, track)) in aux_tracks.iter().enumerate() {
+            let label = match aux_index {
+                0 => "A".to_owned(),
+                1 => "B".to_owned(),
+                _ => (aux_index + 1).to_string(),
+            };
+            let name = match track.name.as_str() {
+                "Room Verb" => "Room",
+                "Delay 1/4" => "Delay",
+                name => name,
+            };
+            let [r, g, b] = track.color;
+            let color = Color::from_rgb8(r, g, b);
             let frame = RoundedRect::new(x, y0 + 1.0, x + regular, y0 + height - 2.0, 9.0);
             scene.fill(Fill::NonZero, Affine::IDENTITY, panel, None, &frame);
             scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, border, None, &frame);
-            let aux = aux_tracks.get(aux_index);
             // The live return level sits in the same recessed readout as the
             // channels; the A/B identity lives on the colored tag below.
-            let aux_volume = aux.map(|(_, track)| track.volume).unwrap_or(1.0);
+            let aux_volume = track.volume;
             let aux_db = if aux_volume <= 0.000_001 {
                 "−∞ dB".to_owned()
             } else {
@@ -1108,20 +1157,18 @@ impl HirariAmeApp {
                 // Return meters only light what the engine actually pushes;
                 // a static decorative column would imply level passing
                 // through an otherwise idle send.
-                let aux_peak = aux
-                    .and_then(|(index, _)| {
-                        let slot = index * 2 + channel;
-                        if slot < peaks.len() {
-                            Some(f64::from(peaks[slot]))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0);
+                let aux_peak = f64::from(
+                    peaks
+                        .get(peak_index * 2 + channel)
+                        .copied()
+                        .unwrap_or_default()
+                        .abs()
+                        .clamp(0.0, 1.0),
+                );
                 let lit_segments = (aux_peak * 14.0).ceil() as usize;
                 for segment_index in 0..lit_segments {
-                    let segment_y = fader_bottom - 4.0 - segment_index as f64 * 4.0;
+                    let segment_y =
+                        fader_bottom - 4.0 - segment_index as f64 * (fader_height - 8.0) / 14.0;
                     let segment_color = if segment_index > 11 {
                         Color::from_rgb8(246, 108, 122)
                     } else if segment_index > 9 {
@@ -1155,7 +1202,7 @@ impl HirariAmeApp {
                 8.0 * scale_x,
                 fader_bottom - fader_top,
             );
-            let volume = aux.map(|(_, track)| track.volume).unwrap_or(1.0).max(0.000_001);
+            let volume = track.volume.max(0.000_001);
             let normalized = fader_position(volume);
             let thumb_y = fader_bottom - normalized * fader_height;
             // Same colored level fill as the channel returns for one fader
@@ -1188,7 +1235,7 @@ impl HirariAmeApp {
                 14.0 * scale_x,
                 22.0,
             );
-            let aux_pan = aux.map(|(_, track)| track.pan).unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
+            let aux_pan = track.pan.clamp(-1.0, 1.0) as f64;
             draw_centered_text_in_rect(
                 context,
                 scene,
@@ -1211,31 +1258,22 @@ impl HirariAmeApp {
                 aux_pan_y,
                 scale_x,
             );
-            let tag = RoundedRect::new(
-                x + 4.0 * scale_x,
-                y0 + height - 62.0,
-                x + 56.0 * scale_x,
-                y0 + height - 5.0,
-                7.0,
-            );
+            let badge_fit = Affine::translate((x + 3.0 * scale_x, badge_top))
+                * Affine::scale_non_uniform(scale_x, 1.0);
+            let badge_outline = &channel_badge_paths()[0];
             scene.fill(
                 Fill::NonZero,
-                Affine::IDENTITY,
-                Color::from_rgba8(
-                    color.to_rgba8().to_u8_array()[0],
-                    color.to_rgba8().to_u8_array()[1],
-                    color.to_rgba8().to_u8_array()[2],
-                    112,
-                ),
+                badge_fit,
+                Color::from_rgba8(r, g, b, 112),
                 None,
-                &tag,
+                badge_outline,
             );
-            scene.stroke(&Stroke::new(1.4), Affine::IDENTITY, color, None, &tag);
+            scene.stroke(&Stroke::new(1.5), badge_fit, color, None, badge_outline);
             let badge = RoundedRect::new(
-                x + 18.0 * scale_x,
-                y0 + height - 56.0,
-                x + 38.0 * scale_x,
-                y0 + height - 36.0,
+                x + 20.0 * scale_x,
+                badge_icon_center - 10.0,
+                x + 40.0 * scale_x,
+                badge_icon_center + 10.0,
                 6.0,
             );
             scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &badge);
@@ -1243,23 +1281,30 @@ impl HirariAmeApp {
                 context,
                 scene,
                 &bounds,
-                label,
-                x + 18.0 * scale_x,
-                y0 + height - 56.0,
+                &label,
+                x + 20.0 * scale_x,
+                badge_icon_center - 10.0,
                 20.0 * scale_x,
                 20.0,
                 14.0,
                 Color::from_rgb8(250, 248, 255),
             );
+            let badge_text = context.elide_text(
+                name,
+                (regular - 10.0 * scale_x) as f32,
+                12.0,
+                &bounds,
+                None,
+            );
             draw_centered_text_in_rect(
                 context,
                 scene,
                 &bounds,
-                name,
-                x + 4.0 * scale_x,
-                y0 + height - 31.0,
-                52.0 * scale_x,
-                22.0,
+                &badge_text,
+                x + 5.0 * scale_x,
+                badge_label_top,
+                regular - 10.0 * scale_x,
+                20.0,
                 12.0,
                 text,
             );
@@ -1272,16 +1317,15 @@ impl HirariAmeApp {
         scene.stroke(&Stroke::new(1.0), Affine::IDENTITY, border, None, &master);
         // Recessed readout, matching the channel strips above their meters.
         let master_readout_db = {
-            let master_gain = self.master_gain.get().clamp(0.000_001, 2.0);
-            format!("{:.1} dB", 20.0 * master_gain.log10())
+            let master_gain = self.master_gain.get();
+            if master_gain <= 0.000_001 {
+                "−∞ dB".to_owned()
+            } else {
+                format!("{:.1} dB", 20.0 * master_gain.log10())
+            }
         };
-        let master_readout = RoundedRect::new(
-            x + 10.0,
-            y0 + 3.0,
-            x + master_width - 10.0,
-            y0 + 20.0,
-            5.0,
-        );
+        let master_readout =
+            RoundedRect::new(x + 10.0, y0 + 3.0, x + master_width - 10.0, y0 + 20.0, 5.0);
         scene.fill(
             Fill::NonZero,
             Affine::IDENTITY,
@@ -1326,7 +1370,12 @@ impl HirariAmeApp {
             );
             // The master column lights only what the true-peak meter heard,
             // exactly like the channel strips.
-            let master_level = f64::from(self.master_peak.get().clamp(0.0, 1.0));
+            let peak = if channel == 0 {
+                self.true_peak_l.get()
+            } else {
+                self.true_peak_r.get()
+            };
+            let master_level = f64::from(peak.abs().clamp(0.0, 1.0));
             let lit_master_segments = (master_level * 20.0).ceil() as usize;
             for i in 0..lit_master_segments {
                 let y = fader_bottom - fader_height * (i + 1) as f64 / 20.0;
@@ -1351,7 +1400,7 @@ impl HirariAmeApp {
         );
         // The master strip is wide enough to carry the numeric dB scale a
         // console fader panel shows; channels get the dashes only.
-        for value in [-18, -15, -12, -9, -6, -3, 0] {
+        for value in [-60, -36, -18, -12, -6, 0, 6] {
             let gain = 10f64.powf(f64::from(value) / 20.0) as f32;
             let y = fader_bottom - fader_position(gain) * fader_height;
             let y = y.clamp(fader_top + 2.0, fader_bottom - 2.0);
@@ -1434,7 +1483,7 @@ impl HirariAmeApp {
                 secondary,
             );
         }
-        let master_badge_fit = Affine::translate((x + 5.0 * scale_x, y0 + height - 62.0))
+        let master_badge_fit = Affine::translate((x + 5.0 * scale_x, badge_top))
             * Affine::scale_non_uniform(scale_x, 1.0);
         scene.fill(
             Fill::NonZero,
@@ -1451,14 +1500,15 @@ impl HirariAmeApp {
             &master_badge_paths()[0],
         );
         for (offset, knob_y) in [(0.0, -1.0), (11.0, 4.0), (22.0, -4.0)] {
+            let rail_x = x + (61.0 + offset) * scale_x;
             scene.stroke(
                 &Stroke::new(1.6),
                 Affine::IDENTITY,
                 Color::from_rgb8(193, 183, 228),
                 None,
                 &Line::new(
-                    (x + (60.0 + offset) * scale_x, y0 + height - 49.0),
-                    (x + (60.0 + offset) * scale_x, y0 + height - 35.0),
+                    (rail_x, badge_icon_center - 7.0),
+                    (rail_x, badge_icon_center + 7.0),
                 ),
             );
             scene.fill(
@@ -1467,7 +1517,7 @@ impl HirariAmeApp {
                 Color::from_rgb8(190, 183, 220),
                 None,
                 &Circle::new(
-                    (x + (60.0 + offset) * scale_x, y0 + height - 42.0 + knob_y),
+                    (rail_x, badge_icon_center + knob_y),
                     2.8,
                 ),
             );
@@ -1478,9 +1528,9 @@ impl HirariAmeApp {
             &bounds,
             "Master",
             x + 10.0 * scale_x,
-            y0 + height - 32.0,
+            badge_label_top,
             124.0 * scale_x,
-            17.0,
+            20.0,
             12.0,
             text,
         );
@@ -1505,7 +1555,7 @@ impl HirariAmeApp {
             return;
         }
         let theme = context.theme();
-let text = theme.text;
+        let text = theme.text;
         let holds = self.master_peak_holds.get();
         let channels = [(self.true_peak_l.get(), "L"), (self.true_peak_r.get(), "R")];
         let segments = 26;
@@ -1514,7 +1564,7 @@ let text = theme.text;
         for (channel, (level, label)) in channels.into_iter().enumerate() {
             let lane_y = y0 + 4.0 + channel as f64 * (lane_height + 4.0);
             let bar_x = x0 + label_width + 8.0;
-                let seg_w = 8.0;
+            let seg_w = 8.0;
             let gap = 2.0;
             let level = f64::from(level.abs().clamp(0.0, 1.0));
             let lit = (level * segments as f64).ceil() as usize;
@@ -1540,11 +1590,7 @@ let text = theme.text;
             }
             // The channel's held true peak, drawn as a bright dash at its
             // amplitude over the segment lane.
-            let hold_level = holds
-                .get(channel)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
+            let hold_level = holds.get(channel).copied().unwrap_or(0.0).clamp(0.0, 1.0);
             if hold_level > 0.002 {
                 let hold_x = bar_x + hold_level as f64 * (segments as f64 * (seg_w + gap));
                 let hold_rect = RoundedRect::new(
@@ -1561,7 +1607,13 @@ let text = theme.text;
                 } else {
                     Color::from_rgb8(235, 240, 250)
                 };
-                scene.fill(Fill::NonZero, Affine::IDENTITY, hold_color, None, &hold_rect);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    hold_color,
+                    None,
+                    &hold_rect,
+                );
             }
             draw_centered_text_in_rect(
                 context,
@@ -1587,45 +1639,10 @@ pub(in crate::ameui) fn aux_send_dest_ids(
 ) -> Vec<u32> {
     tracks
         .iter()
-        .filter(|track| {
-            track.kind.trim() == "Aux"
-                || track.name == "Room Verb"
-                || track.name == "Delay 1/4"
-        })
+        .filter(|track| is_mixer_return(track))
         .take(2)
         .map(|track| track.id)
         .collect::<Vec<u32>>()
-}
-
-/// The live send gain one strip currently feeds one aux slot, straight
-/// from the routing table (0.0 when the send is idle).
-pub(in crate::ameui) fn send_gain_for(
-    tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
-    track_id: u32,
-    slot: usize,
-    core: Option<&std::rc::Rc<HirariCore>>,
-) -> f32 {
-    let Some(dest_id) = aux_send_dest_ids(tracks).get(slot).copied() else {
-        return 0.0;
-    };
-    let Some(core) = core else {
-        return 0.0;
-    };
-    serde_json::from_str::<serde_json::Value>(&core.audio_routes_json())
-        .ok()
-        .and_then(|routes| routes.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .find(|route| {
-            route.get("send").and_then(serde_json::Value::as_bool) == Some(true)
-                && route.get("source_id").and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(track_id))
-                && route.get("destination_id").and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(dest_id))
-        })
-        .and_then(|route| route.get("gain"))
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0) as f32
 }
 
 fn compute_strip_sends(
@@ -1653,7 +1670,9 @@ fn compute_strip_sends(
                             route.get("send").and_then(serde_json::Value::as_bool) == Some(true)
                                 && route.get("source_id").and_then(serde_json::Value::as_u64)
                                     == Some(u64::from(track.id))
-                                && route.get("destination_id").and_then(serde_json::Value::as_u64)
+                                && route
+                                    .get("destination_id")
+                                    .and_then(serde_json::Value::as_u64)
                                     == Some(u64::from(*dest_id))
                         })
                         .map_or((0.0, false), |route| {
@@ -1670,6 +1689,8 @@ fn compute_strip_sends(
                             )
                         })
                 })
+                .chain(std::iter::repeat((0.0, false)))
+                .take(2)
                 .collect::<Vec<(f32, bool)>>()
                 .try_into()
                 .unwrap_or_default(),
@@ -1688,10 +1709,9 @@ pub(in crate::ameui) fn compute_strip_eqs(
     let Some(core) = core else {
         return Vec::new();
     };
-    let snapshot =
-        crate::ameui::cards::mixer_strips::parse_plugin_parameter_snapshot(
-            &core.plugin_parameters_snapshot_json(),
-        );
+    let snapshot = crate::ameui::cards::mixer_strips::parse_plugin_parameter_snapshot(
+        &core.plugin_parameters_snapshot_json(),
+    );
     tracks
         .iter()
         .filter_map(|track| {
@@ -1700,7 +1720,10 @@ pub(in crate::ameui) fn compute_strip_eqs(
                 .iter()
                 .position(|plugin_type| *plugin_type == eq_type)?;
             let entry = snapshot.iter().find(|entry| entry.track_id == track.id)?;
-            let plugin = entry.plugins.iter().find(|plugin| plugin.index as usize == eq_slot)?;
+            let plugin = entry
+                .plugins
+                .iter()
+                .find(|plugin| plugin.index as usize == eq_slot)?;
             let mut parameters = [0.0_f32; 20];
             for (id, value) in parameters.iter_mut().enumerate() {
                 *value = plugin
@@ -1754,8 +1777,20 @@ fn draw_eq_thumbnail(
     let bottom = y + height;
     let rail = Color::from_rgba8(122, 116, 160, 60);
     let grid = Stroke::new(0.5);
-    scene.stroke(&grid, Affine::IDENTITY, rail, None, &Line::new((x, top), (x + width, top)));
-    scene.stroke(&grid, Affine::IDENTITY, rail, None, &Line::new((x, bottom), (x + width, bottom)));
+    scene.stroke(
+        &grid,
+        Affine::IDENTITY,
+        rail,
+        None,
+        &Line::new((x, top), (x + width, top)),
+    );
+    scene.stroke(
+        &grid,
+        Affine::IDENTITY,
+        rail,
+        None,
+        &Line::new((x, bottom), (x + width, bottom)),
+    );
     scene.stroke(
         &Stroke::new(0.4).with_dashes(0.0, &[2.0, 3.0]),
         Affine::IDENTITY,
@@ -1786,18 +1821,16 @@ fn draw_eq_thumbnail(
     for band in 0..4 {
         let base = 2 + band * 4;
         let frequency =
-            eq::from_normalized_parameter(base + 1, summary.parameters[base + 1])
-                .unwrap_or(100.0);
+            eq::from_normalized_parameter(base + 1, summary.parameters[base + 1]).unwrap_or(100.0);
         let gain_db =
-            eq::from_normalized_parameter(base + 2, summary.parameters[base + 2])
-                .unwrap_or(0.0);
+            eq::from_normalized_parameter(base + 2, summary.parameters[base + 2]).unwrap_or(0.0);
         let t = ((f64::from(frequency.clamp(eq::FREQ_MIN, eq::FREQ_MAX)).log10()
             - f64::from(eq::FREQ_MIN).log10())
             / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
         .clamp(0.0, 1.0);
         let node_x = x + t * width;
-        let node_y = (top + bottom) * 0.5 - (gain_db.clamp(-12.0, 12.0) as f64) / 12.0
-            * (height * 0.42);
+        let node_y =
+            (top + bottom) * 0.5 - (gain_db.clamp(-12.0, 12.0) as f64) / 12.0 * (height * 0.42);
         let node = vello::kurbo::Circle::new((node_x, node_y), 2.3);
         scene.fill(
             Fill::NonZero,
@@ -1808,7 +1841,13 @@ fn draw_eq_thumbnail(
         );
     }
     let curve_color = Color::from_rgba8(150, 214, 190, 230);
-    scene.stroke(&Stroke::new(1.1), Affine::IDENTITY, curve_color, None, &path);
+    scene.stroke(
+        &Stroke::new(1.1),
+        Affine::IDENTITY,
+        curve_color,
+        None,
+        &path,
+    );
     // Closed fill under the curve, very faint, to read as a region not a wire.
     let mut fill_path = path.clone();
     fill_path.line_to((x + width, bottom));
@@ -1833,17 +1872,35 @@ impl HirariAmeApp {
         use crate::ameui::shell::draw_eq::EqDockDrag;
         use hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
         use hirari_core_bridge::parametric_eq as eq;
-        let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.5, 2.2);
+        let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
         let Some(core) = self.core.clone() else {
             return false;
         };
         let tracks = self.tracks.get();
+        let columns = mixer_columns(&tracks);
         // Channel assignment shares the fader math: strips advance 63
         // logical px per channel from a 2px panel inset.
         let logical_x = (event.x - 2.0).max(0.0) / scale_x;
-        let channel = (logical_x / 63.0).floor() as usize;
-        let Some(track) = tracks.get(channel) else {
-            return false;
+        let active_track = self.strip_eq_drag.map(|drag| drag.track_id);
+        let channel = if let Some(track_id) = active_track {
+            columns
+                .iter()
+                .position(|(_, track)| track.id == track_id)
+                .unwrap_or(usize::MAX)
+        } else {
+            (logical_x / 63.0).floor() as usize
+        };
+        let Some((_, track)) = columns.get(channel) else {
+            if active_track.is_some()
+                && matches!(
+                    event.phase,
+                    CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled
+                )
+            {
+                self.strip_eq_drag = None;
+                return true;
+            }
+            return active_track.is_some();
         };
         // Thumbnail geometry mirrors `draw_eq_thumbnail` in canvas
         // coordinates: (strip x + 2px pad) over a 54px-wide, 22px-high
@@ -1859,13 +1916,31 @@ impl HirariAmeApp {
             .iter()
             .position(|plugin_type| *plugin_type == PARAMETRIC_EQ_PLUGIN_TYPE)
         else {
-            return false;
+            if active_track.is_some()
+                && matches!(
+                    event.phase,
+                    CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled
+                )
+            {
+                self.strip_eq_drag = None;
+                return true;
+            }
+            return active_track.is_some();
         };
         let Some(summary) = compute_strip_eqs(&tracks, Some(&core))
             .into_iter()
             .find(|summary| summary.track_id == track.id)
         else {
-            return false;
+            if active_track.is_some()
+                && matches!(
+                    event.phase,
+                    CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled
+                )
+            {
+                self.strip_eq_drag = None;
+                return true;
+            }
+            return active_track.is_some();
         };
         let parameters = summary.parameters;
         let freq_at = |x: f64| -> f32 {
@@ -1882,6 +1957,7 @@ impl HirariAmeApp {
         let hpf_x = node_x_hp(&parameters, thumb_x, width);
         let lpf_x = node_x_lp(&parameters, thumb_x, width);
         match event.phase {
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
             CanvasPointerPhase::Down => {
                 if !inside || summary.bypassed {
                     return false;
@@ -1986,10 +2062,7 @@ impl HirariAmeApp {
                 let Some(drag) = self.strip_eq_drag.take() else {
                     return false;
                 };
-                self.tracks.set(parse_arrange_tracks(
-                    &core.get_project_layout_json(),
-                    |samples| core.samples_to_beats(samples),
-                ));
+                self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 if let Some((_, landed)) =
                     eq_dock_parameters(Some(&core), &self.tracks.get(), drag.track_id)
                 {
@@ -2006,20 +2079,14 @@ impl HirariAmeApp {
                         }
                         EqDockTarget::HighPass => (
                             "HIGH CUT".to_owned(),
-                            eq::from_normalized_parameter(
-                                eq::ID_HPF_FREQ,
-                                landed[eq::ID_HPF_FREQ],
-                            )
-                            .unwrap_or(0.0),
+                            eq::from_normalized_parameter(eq::ID_HPF_FREQ, landed[eq::ID_HPF_FREQ])
+                                .unwrap_or(0.0),
                             0.0,
                         ),
                         EqDockTarget::LowPass => (
                             "LOW CUT".to_owned(),
-                            eq::from_normalized_parameter(
-                                eq::ID_LPF_FREQ,
-                                landed[eq::ID_LPF_FREQ],
-                            )
-                            .unwrap_or(0.0),
+                            eq::from_normalized_parameter(eq::ID_LPF_FREQ, landed[eq::ID_LPF_FREQ])
+                                .unwrap_or(0.0),
                             0.0,
                         ),
                     };
@@ -2053,11 +2120,12 @@ fn eq_dock_target_x(
     let node = |base: usize| -> f64 {
         let frequency =
             eq::from_normalized_parameter(base + 1, parameters[base + 1]).unwrap_or(100.0);
-        thumb_x + ((f64::from(frequency.clamp(eq::FREQ_MIN, eq::FREQ_MAX)).log10()
-            - f64::from(eq::FREQ_MIN).log10())
-            / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
+        thumb_x
+            + ((f64::from(frequency.clamp(eq::FREQ_MIN, eq::FREQ_MAX)).log10()
+                - f64::from(eq::FREQ_MIN).log10())
+                / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
             .clamp(0.0, 1.0)
-            * width
+                * width
     };
     match band {
         0..=3 => (node(2 + band * 4), EqDockTarget::Band(band as u8)),
@@ -2068,22 +2136,24 @@ fn eq_dock_target_x(
 
 fn node_x_hp(parameters: &[f32; 20], thumb_x: f64, width: f64) -> f64 {
     use hirari_core_bridge::parametric_eq as eq;
-    let frequency = eq::from_normalized_parameter(eq::ID_HPF_FREQ, parameters[eq::ID_HPF_FREQ])
-        .unwrap_or(40.0);
-    thumb_x + ((f64::from(frequency.clamp(eq::FREQ_MIN, eq::FREQ_MAX)).log10()
-        - f64::from(eq::FREQ_MIN).log10())
-        / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
+    let frequency =
+        eq::from_normalized_parameter(eq::ID_HPF_FREQ, parameters[eq::ID_HPF_FREQ]).unwrap_or(40.0);
+    thumb_x
+        + ((f64::from(frequency.clamp(eq::FREQ_MIN, eq::FREQ_MAX)).log10()
+            - f64::from(eq::FREQ_MIN).log10())
+            / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
         .clamp(0.0, 1.0)
-        * width
+            * width
 }
 
 fn node_x_lp(parameters: &[f32; 20], thumb_x: f64, width: f64) -> f64 {
     use hirari_core_bridge::parametric_eq as eq;
     let frequency = eq::from_normalized_parameter(eq::ID_LPF_FREQ, parameters[eq::ID_LPF_FREQ])
         .unwrap_or(12_000.0);
-    thumb_x + ((f64::from(frequency.clamp(eq::FREQ_MIN, eq::FREQ_MAX)).log10()
-        - f64::from(eq::FREQ_MIN).log10())
-        / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
+    thumb_x
+        + ((f64::from(frequency.clamp(eq::FREQ_MIN, eq::FREQ_MAX)).log10()
+            - f64::from(eq::FREQ_MIN).log10())
+            / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
         .clamp(0.0, 1.0)
-        * width
+            * width
 }

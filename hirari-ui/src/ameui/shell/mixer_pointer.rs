@@ -1,0 +1,577 @@
+//! Pointer handling for the mixer canvas. Hit regions and drags use the same
+//! strip dimensions as `draw_mixer`, and gestures retain engine IDs rather
+//! than fragile positions in a changing track list.
+use crate::ameui::shell::draw_mixer::{
+    aux_send_dest_ids, fader_gain, is_mixer_return, mixer_columns, mixer_fader_extent,
+};
+use crate::ameui::*;
+use hirari_core_bridge::{MixerDragTarget, MixerSendDrag};
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::ameui) enum MixerGesture {
+    Fader {
+        track_id: Option<u32>,
+        top: f64,
+        bottom: f64,
+        initial_gain: f32,
+    },
+    Pan {
+        track_id: u32,
+        scale_x: f64,
+        origin_x: f64,
+        initial_pan: f32,
+    },
+    Send {
+        drag: MixerSendDrag,
+        press_y: f64,
+        moved: bool,
+    },
+}
+
+impl HirariAmeApp {
+    fn preview_mixer_value(&self, target: MixerDragTarget, value: f32) {
+        let Some(applied) = self.core.as_ref().and_then(|core| core.preview_mixer_drag(target, value)) else {
+            return;
+        };
+        let (id, pan) = match target {
+            MixerDragTarget::TrackFader(id) => (id, false),
+            MixerDragTarget::TrackPan(id) => (id, true),
+            MixerDragTarget::MasterFader => {
+                self.master_gain.set(applied);
+                return;
+            }
+        };
+        self.tracks.update(|tracks| {
+            if let Some(track) = tracks.iter_mut().find(|track| track.id == id) {
+                if pan {
+                    track.pan = applied;
+                } else {
+                    track.volume = applied;
+                }
+            }
+        });
+    }
+
+    fn update_mixer_drag(
+        &self,
+        phase: CanvasPointerPhase,
+        target: MixerDragTarget,
+        initial: f32,
+        value: f32,
+    ) {
+        let Some(core) = &self.core else {
+            return;
+        };
+        match phase {
+            CanvasPointerPhase::Moved => self.preview_mixer_value(target, value),
+            CanvasPointerPhase::Up => {
+                core.finish_mixer_drag(target, initial, value);
+                self.master_gain.set(core.master_gain());
+            }
+            CanvasPointerPhase::Cancelled => {
+                core.cancel_mixer_drag(target, initial);
+                self.master_gain.set(core.master_gain());
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::ameui) fn on_mixer_pointer(&mut self, event: CanvasPointerEvent) -> bool {
+        let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
+        let height = f64::from(self.mixer_canvas_height);
+        let full = scale_x > 1.15;
+        let (top, bottom) = mixer_fader_extent(height, full);
+
+        // Finish an owned gesture before allowing the EQ thumbnails or any
+        // other strip control to see the event.
+        if let Some(gesture) = self.mixer_gesture {
+            match gesture {
+                MixerGesture::Fader {
+                    track_id,
+                    top,
+                    bottom,
+                    initial_gain,
+                } => {
+                    let target = track_id.map_or(MixerDragTarget::MasterFader, MixerDragTarget::TrackFader);
+                    let position = 1.0 - (event.y - top) / (bottom - top).max(1.0);
+                    self.update_mixer_drag(event.phase, target, initial_gain, fader_gain(position));
+                }
+                MixerGesture::Pan {
+                    track_id,
+                    scale_x,
+                    origin_x,
+                    initial_pan,
+                } => {
+                    // The rail is x=22..56 in channel-local strip units.
+                    let local = (event.x - origin_x) / scale_x;
+                    let pan = (((local - 22.0) / 34.0) * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
+                    self.update_mixer_drag(event.phase, MixerDragTarget::TrackPan(track_id), initial_pan, pan);
+                }
+                MixerGesture::Send {
+                    drag,
+                    press_y,
+                    moved,
+                } => {
+                    if let Some(core) = &self.core {
+                        let displacement = press_y - event.y;
+                        let did_move = moved || displacement.abs() >= 3.0;
+                        let initial_gain = drag.gain();
+                        let drag_gain = (initial_gain + (displacement / 60.0) as f32)
+                            .clamp(0.0, initial_gain.max(1.0));
+                        match event.phase {
+                            CanvasPointerPhase::Moved if did_move => {
+                                core.preview_mixer_send_drag(drag, drag_gain);
+                                self.mixer_gesture = Some(MixerGesture::Send {
+                                    drag,
+                                    press_y,
+                                    moved: true,
+                                });
+                            }
+                            CanvasPointerPhase::Up => {
+                                let gain = if did_move {
+                                    drag_gain
+                                } else if initial_gain > 0.0 {
+                                    0.0
+                                } else {
+                                    1.0
+                                };
+                                core.finish_mixer_send_drag(drag, gain);
+                            }
+                            CanvasPointerPhase::Cancelled if moved => core.cancel_mixer_send_drag(drag),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if matches!(
+                event.phase,
+                CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled
+            ) {
+                self.mixer_gesture = None;
+                if let Some(core) = &self.core {
+                    self.refresh_arrange_state(core);
+                }
+            }
+            return true;
+        }
+
+        if self.strip_eq_drag.is_some() {
+            return self.on_strip_eq_pointer(event);
+        }
+        if event.phase != CanvasPointerPhase::Down
+            || event
+                .button
+                .is_some_and(|button| button != ame_ui::event::PointerButton::Primary)
+        {
+            return false;
+        }
+        if self.on_strip_eq_pointer(event.clone()) {
+            return true;
+        }
+
+        let all_tracks = self.tracks.get();
+        let columns = mixer_columns(&all_tracks);
+        let x = event.x - 2.0;
+        if x < 0.0 {
+            return false;
+        }
+        let logical_x = x / scale_x;
+        let master_column = columns.len();
+        let raw_column = (logical_x / 63.0).floor() as usize;
+        // The master strip is 144 logical units wide; treating it as one
+        // 63-unit channel makes its fader (at x=78) fall into a phantom
+        // column. Keep the whole master region on a single hit target.
+        let (column, local_x) = if logical_x >= master_column as f64 * 63.0 {
+            (master_column, logical_x - master_column as f64 * 63.0)
+        } else {
+            (raw_column, logical_x - raw_column as f64 * 63.0)
+        };
+
+        // The two compact send cells are only painted on the tall Mix page.
+        if full && (62.0..=71.0).contains(&event.y)
+            && column < master_column && !is_mixer_return(columns[column].1)
+        {
+            let slot = if (4.0..=26.0).contains(&local_x) {
+                Some(0)
+            } else if (32.0..=54.0).contains(&local_x) {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(drag) = slot.and_then(|slot| {
+                let destination = aux_send_dest_ids(&all_tracks).get(slot).copied()?;
+                self.core.as_ref()?.begin_mixer_send_drag(columns[column].1.id, destination)
+            }) {
+                self.mixer_gesture = Some(MixerGesture::Send {
+                    drag,
+                    press_y: event.y,
+                    moved: false,
+                });
+                return true;
+            }
+        }
+
+        // Mute, solo and record-arm buttons are live engine controls.
+        if full && column < master_column && (21.0..=39.0).contains(&event.y) {
+            let control = match local_x {
+                6.0..=20.0 => Some(0),
+                23.0..=37.0 => Some(1),
+                40.0..=54.0 => Some(2),
+                _ => None,
+            };
+            if let (Some(control), Some(core)) = (control, &self.core) {
+                let track = columns[column].1;
+                match control {
+                    0 => core.set_mute(track.id, !track.muted),
+                    1 => core.set_solo(track.id, !track.solo),
+                    _ => {
+                        let _ = core.set_track_armed(track.id, !track.record_armed);
+                    }
+                }
+                self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                return true;
+            }
+        }
+
+        // Pan rail and thumb share the same mapping, including auxiliary
+        // returns. Track identity remains fixed for the length of the drag.
+        let pan_y = if full { 57.0 } else { 49.0 };
+        if column < master_column
+            && (pan_y - 8.0..=pan_y + 8.0).contains(&event.y)
+            && (20.0..=58.0).contains(&local_x)
+        {
+            let track = columns[column].1;
+            let target = MixerDragTarget::TrackPan(track.id);
+            let Some(initial_pan) = self.core.as_ref().and_then(|core| core.mixer_drag_value(target)) else {
+                return false;
+            };
+            let pan = (((local_x - 22.0) / 34.0) * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
+            self.preview_mixer_value(target, pan);
+            let origin_x = 2.0 + column as f64 * 63.0 * scale_x;
+            self.mixer_gesture = Some(MixerGesture::Pan {
+                track_id: track.id,
+                scale_x,
+                origin_x,
+                initial_pan,
+            });
+            return true;
+        }
+
+        // Hit the complete visible fader cap/rail, not a narrower region to
+        // one side of it. Master is 144 units wide and owns its own fader.
+        if (top - 12.0..=bottom + 12.0).contains(&event.y) {
+            let target = if column < master_column && (17.0..=39.0).contains(&local_x) {
+                Some(Some(columns[column].1.id))
+            } else if column == master_column && (69.0..=101.0).contains(&local_x) {
+                Some(None)
+            } else {
+                None
+            };
+            if let Some(track_id) = target {
+                let target = track_id.map_or(MixerDragTarget::MasterFader, MixerDragTarget::TrackFader);
+                let Some(initial_gain) = self.core.as_ref().and_then(|core| core.mixer_drag_value(target)) else {
+                    return false;
+                };
+                self.mixer_gesture = Some(MixerGesture::Fader {
+                    track_id,
+                    top,
+                    bottom,
+                    initial_gain,
+                });
+                let gain = fader_gain(1.0 - (event.y - top) / (bottom - top).max(1.0));
+                self.preview_mixer_value(target, gain);
+                return true;
+            }
+        }
+
+        // Plugin chips select the corresponding processor in the inspector.
+        if full
+            && column < master_column
+            && (height - 74.0..=height - 60.0).contains(&event.y)
+            && (4.0..58.0).contains(&local_x)
+        {
+            let slot = ((local_x - 4.0) / 13.5).floor() as usize;
+            let track = columns[column].1;
+            if track.plugin_types.get(slot).is_some() {
+                self.piano_track.set(track.id);
+                self.selected_plugin.set(slot as u32);
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn master_fader_hit_area_spans_the_wide_master_strip() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let tracks = app.tracks.get();
+        let columns = mixer_columns(&tracks);
+        let scale = 1.6_f64;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+
+        // The master fader is 78 units into a 144-unit strip. At this x a
+        // naive 63-unit column calculation would incorrectly hit column N+1.
+        let x = 2.0 + (columns.len() as f64 * 63.0 + 78.0) * scale;
+        let handled = app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, 80.0));
+
+        assert!(handled);
+        assert!(app.master_gain.get() > 1.7);
+    }
+
+    #[test]
+    fn mixer_fader_pan_and_master_drag_commit_once_or_cancel() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let track_id = core.add_audio_track();
+        assert_ne!(track_id, 0);
+        app.refresh_arrange_state(&core);
+        let tracks = app.tracks.get();
+        let columns = mixer_columns(&tracks);
+        assert_eq!(columns[0].1.id, track_id);
+        let scale = 1.6_f64;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let master_x = 2.0 + (columns.len() as f64 * 63.0 + 78.0) * scale;
+        let gestures = [
+            (MixerDragTarget::TrackFader(track_id), [
+                (2.0 + 28.0 * scale, 90.0),
+                (2.0 + 28.0 * scale, 225.0),
+                (2.0 + 28.0 * scale, 380.0),
+                (2.0 + 28.0 * scale, 540.0),
+            ]),
+            (MixerDragTarget::TrackPan(track_id), [
+                (2.0 + 24.0 * scale, 57.0),
+                (2.0 + 29.0 * scale, 57.0),
+                (2.0 + 44.0 * scale, 57.0),
+                (2.0 + 53.0 * scale, 57.0),
+            ]),
+            (MixerDragTarget::MasterFader, [
+                (master_x, 90.0),
+                (master_x, 225.0),
+                (master_x, 380.0),
+                (master_x, 540.0),
+            ]),
+        ];
+        for (target, [first, second, third, last]) in gestures {
+            let before = core.mixer_drag_value(target).unwrap();
+            let history = core.undo_depth();
+            let redo = core.redo_depth();
+            for (phase, (x, y)) in [
+                (CanvasPointerPhase::Down, first),
+                (CanvasPointerPhase::Moved, second),
+                (CanvasPointerPhase::Cancelled, last),
+            ] {
+                assert!(app.on_mixer_pointer(pointer(phase, x, y)));
+                assert_eq!(core.undo_depth(), history);
+                assert_eq!(core.redo_depth(), redo);
+                if phase == CanvasPointerPhase::Moved {
+                    assert_ne!(core.mixer_drag_value(target), Some(before));
+                }
+            }
+            assert_eq!(core.mixer_drag_value(target), Some(before));
+            for (phase, (x, y)) in [
+                (CanvasPointerPhase::Down, first),
+                (CanvasPointerPhase::Moved, second),
+                (CanvasPointerPhase::Moved, third),
+            ] {
+                assert!(app.on_mixer_pointer(pointer(phase, x, y)));
+                assert_eq!(core.undo_depth(), history);
+            }
+            let last_preview = core.mixer_drag_value(target);
+            assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, last.0, last.1)));
+            let after = core.mixer_drag_value(target);
+            assert_ne!(after, Some(before));
+            assert_ne!(after, last_preview, "the release position is the final value");
+            assert_eq!(core.undo_depth(), history + 1);
+            core.undo();
+            assert_eq!(core.mixer_drag_value(target), Some(before));
+            core.redo();
+            assert_eq!(core.mixer_drag_value(target), after);
+        }
+    }
+
+    #[test]
+    fn send_drag_restores_the_exact_route_on_cancel_and_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let source = core.add_audio_track();
+        let room = core.add_aux_track();
+        let delay = core.add_aux_track();
+        assert_ne!(source, 0);
+        assert_ne!(room, 0);
+        assert_ne!(delay, 0);
+        assert!(core.set_send_route(source, room, 0.25, true, true));
+        app.refresh_arrange_state(&core);
+        let scale = 1.6;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let room_x = 2.0 + 12.0 * scale;
+        let delay_x = 2.0 + 40.0 * scale;
+        let routes = || {
+            let json = core.audio_routes_json();
+            let routes: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+            routes.into_iter().filter(|route| route["send"] == true).collect::<Vec<_>>()
+        };
+        let before = routes();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0]["pre_fader"], true);
+        let depth = core.undo_depth();
+        let press = 67.0;
+
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, room_x, press)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, room_x, press + 30.0)));
+        assert!(routes().is_empty());
+        assert_eq!(core.undo_depth(), depth);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Cancelled, room_x, press + 30.0)));
+        assert_eq!(routes(), before);
+        assert_eq!(core.undo_depth(), depth);
+
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, room_x, press)));
+        for y in [press - 12.0, press - 24.0, press - 30.0] {
+            assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, room_x, y)));
+            assert_eq!(core.undo_depth(), depth);
+            assert_eq!(routes()[0]["pre_fader"], true);
+        }
+        // Commit even when release repeats the final preview value.
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, room_x, press - 30.0)));
+        let after = routes();
+        assert_eq!(after[0]["gain"], 0.75);
+        assert_eq!(after[0]["pre_fader"], true);
+        assert_eq!(core.undo_depth(), depth + 1);
+        core.undo();
+        assert_eq!(routes(), before);
+
+        // A separate preview on the inactive B slot preserves the redo branch.
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, delay_x, press)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, delay_x, press - 15.0)));
+        assert_eq!(routes().len(), 2);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Cancelled, delay_x, press - 15.0)));
+        assert_eq!(routes(), before);
+        assert_eq!(core.redo_depth(), 1);
+        core.redo();
+        assert_eq!(routes(), after);
+
+        // The release event can cross the movement threshold on its own.
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, delay_x, press)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, delay_x, press - 15.0)));
+        assert_eq!(routes().len(), 2);
+        assert_eq!(core.begin_mixer_send_drag(source, delay).unwrap().gain(), 0.25);
+        assert_eq!(core.undo_depth(), depth + 2);
+        core.undo();
+        assert_eq!(routes(), after);
+
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, room_x, press)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, room_x, press)));
+        assert!(routes().is_empty());
+        core.undo();
+        assert_eq!(routes(), after);
+    }
+
+    #[test]
+    fn fader_drag_undo_restores_the_unscaled_stack_gain() {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_volume(track, 0.8));
+        assert!(core.upsert_track_stack(1, "Group", &[track], 0.5, false));
+        let target = MixerDragTarget::TrackFader(track);
+        let before = core.mixer_drag_value(target).unwrap();
+        assert_eq!(before, 0.4);
+        let history = core.undo_depth();
+
+        assert_eq!(core.preview_mixer_drag(target, 1.5), Some(1.0));
+        assert_eq!(core.undo_depth(), history);
+        assert!(core.finish_mixer_drag(target, before, 0.7));
+        assert_eq!(core.undo_depth(), history + 1);
+        core.undo();
+        assert_eq!(core.mixer_drag_value(target), Some(0.4));
+        assert!(core.set_track_stack_gain(1, 1.0));
+        assert_eq!(core.mixer_drag_value(target), Some(0.8));
+    }
+
+    #[test]
+    fn narrow_mix_keeps_full_channel_width_and_scrolls_to_the_master() {
+        use ame_ui::view::{ViewKind, ViewNode};
+
+        fn canvas_id(node: &ViewNode) -> Option<ame_ui::view::ViewId> {
+            if matches!(&node.kind, ViewKind::Canvas { canvas_id } if canvas_id == "mixer_dock") {
+                return Some(node.id);
+            }
+            node.children.iter().find_map(canvas_id)
+        }
+
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        for _ in 0..18 {
+            assert_ne!(core.add_audio_track(), 0);
+        }
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.refresh_arrange_state(&core);
+        let viewport = ame_ui::app::Viewport { width: 1024, height: 900 };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let id = canvas_id(&harness.tree().root).expect("the full mixer is visible");
+        let [x, y, width, height] = harness.layout_metrics(id).unwrap().bounds.map(f64::from);
+        assert!(width > f64::from(viewport.width));
+        let before = harness.capture_snapshot().unwrap();
+        assert!(harness.app().mixer_canvas_scale_x >= 1.19);
+        let columns = harness.app().tracks.with(|tracks| mixer_columns(tracks).len());
+        let distance = width - f64::from(viewport.width);
+        assert!(harness.scroll_at(x + 12.0, y + height / 2.0, -distance, 0.0, false).unwrap());
+        let after = harness.capture_snapshot().unwrap();
+        assert_ne!(before, after, "the visible channels must move");
+        let master_x = 2.0 + (columns as f64 * 63.0 + 78.0)
+            * f64::from(harness.app().mixer_canvas_scale_x);
+        assert!(master_x - distance < f64::from(viewport.width));
+        assert!(harness.canvas_pointer(
+            "mixer_dock", CanvasPointerPhase::Down, master_x, 80.0, Default::default(),
+        ).unwrap());
+        assert!(harness.app().master_gain.get() > 1.7);
+        assert!(harness.canvas_pointer(
+            "mixer_dock", CanvasPointerPhase::Up, master_x, 80.0, Default::default(),
+        ).unwrap());
+        // This harness version reuses retained layout on full-bleed clicks
+        // even when the click replaces the view tree. Native redraw checks
+        // tree identity before reusing, so exercise the toggle with reuse off.
+        harness.set_full_bleed(false).unwrap();
+        let controls = harness.find_button("mixer.controls.toggle").expect("channel controls button");
+        assert!(harness.click_button(controls).unwrap());
+        assert!(harness.app().show_native_mixer_controls.get());
+        assert!(canvas_id(&harness.tree().root).is_none());
+    }
+}

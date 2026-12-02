@@ -63,6 +63,8 @@ pub(crate) fn gather_plan(
     host: *mut c_void,
     store: BounceStoreFn,
     session: &BounceSession,
+    range: Option<std::ops::Range<u64>>,
+    tail_millis: Option<u32>,
 ) -> Result<HirariBouncePlan, i32> {
     // SAFETY: the host supplies the store handles its own graph owns.
     let (table, block, midi, limiter) = unsafe {
@@ -86,15 +88,19 @@ pub(crate) fn gather_plan(
         midi_note_ends: &note_ends,
         // SAFETY: the block handle is the engine's own.
         sample_rate: unsafe { hirari_engine_block_device_sample_rate(block as *const c_void) },
-        range_active: session.range_active.load(Ordering::Acquire),
-        range_start: session.range_start.load(Ordering::Acquire),
-        range_end: session.range_end.load(Ordering::Acquire),
-        tail_millis: session.tail_millis.load(Ordering::Acquire),
+        range_active: range.is_some(),
+        range_start: range.as_ref().map_or(0, |span| span.start),
+        range_end: range.as_ref().map_or(0, |span| span.end),
+        tail_millis: if range.is_some() {
+            0
+        } else {
+            tail_millis.unwrap_or_else(|| hirari_bounce_tail_millis(std::ptr::from_ref(session).cast_mut().cast()))
+        },
         // A mid-stream range is not the project end: appending the
         // limiter's project-end decay would stretch the file past the
         // selection the user asked for. The limiter still runs in-stream
         // inside the range.
-        limiter_tail: u64::from(!session.range_active.load(Ordering::Acquire))
+        limiter_tail: u64::from(range.is_none())
             * u64::from(if limiter.is_null() {
                 0
             } else {
@@ -113,6 +119,7 @@ pub(crate) struct RenderJob {
     pub(crate) ops: *const HirariBounceHostOps,
     pub(crate) path: Vec<u8>,
     pub(crate) format: u32,
+    pub(crate) request: QueuedBounce,
 }
 
 unsafe impl Send for RenderJob {}
@@ -132,13 +139,29 @@ impl RenderJob {
         // SAFETY: see the ownership contract on [`RenderJob`].
         let session = unsafe { &*self.session };
         let _retire = RetireGuard(session);
-        let Some(run) = (unsafe { &*self.ops }).run else {
-            return;
+        let session_handle = self.session.cast_mut().cast();
+        let ok = match self.request {
+            QueuedBounce::Export { range, tail_millis } => unsafe {
+                render_bounce_request(
+                    self.host, session_handle, self.ops, self.path.as_ptr(),
+                    self.path.len(), self.format, range, Some(tail_millis), true,
+                )
+            },
+            request => {
+                let _stem = match request {
+                    QueuedBounce::Stem(stem) => Some(StemRenderScope::enter(session_handle, stem)),
+                    _ => None,
+                };
+                let Some(run) = (unsafe { &*self.ops }).run else {
+                    session.fail("The audio engine did not supply a render callback");
+                    return;
+                };
+                unsafe { run(self.host, self.path.as_ptr(), self.path.len(), self.format) != 0 }
+            }
         };
-        // SAFETY: `path` outlives the call and the host pointer is the engine
-        // that built this table.
-        let ok =
-            unsafe { run(self.host, self.path.as_ptr(), self.path.len(), self.format) } != 0;
+        if !ok && !hirari_bounce_state_terminal(session.state_value()) {
+            session.fail("The audio engine could not render this request");
+        }
         let cancelled = session.state_value() == BOUNCE_STATE_CANCELLED;
         log(
             if ok {

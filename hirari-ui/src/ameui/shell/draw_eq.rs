@@ -66,10 +66,7 @@ impl EqDockGeometry {
     /// Frequency (Hz) at a canvas x, log-spaced like the axis labels.
     pub(in crate::ameui) fn freq_at_x(&self, x: f64) -> f32 {
         let t = ((x - self.left) / (self.right - self.left).max(1.0)).clamp(0.0, 1.0) as f32;
-        10f32.powf(
-            eq::FREQ_MIN.log10()
-                + t * (eq::FREQ_MAX.log10() - eq::FREQ_MIN.log10()),
-        )
+        10f32.powf(eq::FREQ_MIN.log10() + t * (eq::FREQ_MAX.log10() - eq::FREQ_MIN.log10()))
     }
 
     pub(in crate::ameui) fn x_at_freq(&self, frequency: f32) -> f64 {
@@ -140,9 +137,8 @@ pub(in crate::ameui) fn eq_dock_node_at(
     }
     let hpf_frequency =
         eq::from_normalized_parameter(eq::ID_HPF_FREQ, parameters[eq::ID_HPF_FREQ]).unwrap_or(80.0);
-    let lpf_frequency =
-        eq::from_normalized_parameter(eq::ID_LPF_FREQ, parameters[eq::ID_LPF_FREQ])
-            .unwrap_or(18_000.0);
+    let lpf_frequency = eq::from_normalized_parameter(eq::ID_LPF_FREQ, parameters[eq::ID_LPF_FREQ])
+        .unwrap_or(18_000.0);
     let hpf_enabled = parameters[eq::ID_HPF_ENABLED] >= 0.5;
     let lpf_enabled = parameters[eq::ID_LPF_ENABLED] >= 0.5;
     let (x_hpf, y_hpf) = geometry.filter_node(hpf_frequency, hpf_enabled);
@@ -217,6 +213,7 @@ impl HirariAmeApp {
             );
         }
         // Frequency decade marks, the way reference analyzers label axes.
+        let mut last_label_x = f64::NEG_INFINITY;
         for (frequency, label) in [
             (20.0_f32, "20"),
             (50.0, "50"),
@@ -237,6 +234,10 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x, py(geometry.top)), (x, py(geometry.bottom))),
             );
+            if x - last_label_x < 23.0 {
+                continue;
+            }
+            last_label_x = x;
             context.draw_text_in_rect(
                 scene,
                 &bounds,
@@ -266,7 +267,7 @@ impl HirariAmeApp {
                 let high = (low + 1).min(spectrum.len() - 1);
                 let value = (f64::from(spectrum[low])
                     + f64::from(spectrum[high] - spectrum[low]) * position.fract())
-                as f32;
+                    as f32;
                 let spectrum_db = -12.0 + value.clamp(0.0, 1.0).powf(0.72) * 9.0;
                 path.line_to((
                     px(geometry.left + t * (geometry.right - geometry.left)),
@@ -320,7 +321,13 @@ impl HirariAmeApp {
                 None,
                 &fill,
             );
-            scene.stroke(&Stroke::new(2.2), Affine::IDENTITY, EQ_CURVE_COLOR, None, &path);
+            scene.stroke(
+                &Stroke::new(2.2),
+                Affine::IDENTITY,
+                EQ_CURVE_COLOR,
+                None,
+                &path,
+            );
         }
 
         // Band nodes: the draggable handles. The grabbed one gets a halo.
@@ -331,8 +338,11 @@ impl HirariAmeApp {
                 self.eq_dock_drag,
                 Some(EqDockDrag { target: EqDockTarget::Band(grabbed), .. }) if grabbed as usize == band
             );
-            let (halo_radius, halo_alpha, dot_radius) =
-                if grabbed { (13.0, 0.32, 4.8) } else { (9.0, 0.17, 4.2) };
+            let (halo_radius, halo_alpha, dot_radius) = if grabbed {
+                (13.0, 0.32, 4.8)
+            } else {
+                (9.0, 0.17, 4.2)
+            };
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
@@ -414,7 +424,10 @@ impl HirariAmeApp {
                     Affine::IDENTITY,
                     Color::from_rgba8(red, green, blue, 70),
                     None,
-                    &Line::new((px(node_x), py(geometry.top)), (px(node_x), py(geometry.bottom))),
+                    &Line::new(
+                        (px(node_x), py(geometry.top)),
+                        (px(node_x), py(geometry.bottom)),
+                    ),
                 );
             }
         }
@@ -448,14 +461,16 @@ impl HirariAmeApp {
                 let nearest = nodes
                     .iter()
                     .enumerate()
-                    .min_by(|(band, (node_x, node_y)), (other_band, (other_x, other_y))| {
-                        let distance = (event.x - node_x).hypot(event.y - node_y)
-                            - (event.x - other_x).hypot(event.y - other_y);
-                        distance
-                            .partial_cmp(&0.0)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| band.cmp(other_band))
-                    })
+                    .min_by(
+                        |(band, (node_x, node_y)), (other_band, (other_x, other_y))| {
+                            let distance = (event.x - node_x).hypot(event.y - node_y)
+                                - (event.x - other_x).hypot(event.y - other_y);
+                            distance
+                                .partial_cmp(&0.0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| band.cmp(other_band))
+                        },
+                    )
                     .map(|(band, _)| band as u8)
                     .unwrap_or(0);
                 EqDockTarget::Band(nearest)
@@ -467,21 +482,12 @@ impl HirariAmeApp {
         match target {
             EqDockTarget::Band(band) => {
                 let q_id = 2 + band as usize * 4 + 3;
-                let current =
-                    eq::from_normalized_parameter(q_id, parameters[q_id]).unwrap_or(1.0);
+                let current = eq::from_normalized_parameter(q_id, parameters[q_id]).unwrap_or(1.0);
                 let factor = (1.0 - event.delta_y / 220.0).clamp(0.5, 2.0) as f32;
                 let q = (current * factor).clamp(eq::Q_MIN, eq::Q_MAX);
                 if let Some(normalized) = eq::to_normalized_parameter(q_id, q) {
-                    core.set_plugin_parameter(
-                        track_id,
-                        plugin_index,
-                        q_id as u32,
-                        normalized,
-                    );
-                    self.status.set(format!(
-                        "EQ BAND {} Q {q:.2}",
-                        band + 1
-                    ));
+                    core.set_plugin_parameter(track_id, plugin_index, q_id as u32, normalized);
+                    self.status.set(format!("EQ BAND {} Q {q:.2}", band + 1));
                 }
                 true
             }
@@ -496,12 +502,7 @@ impl HirariAmeApp {
                 let factor = (1.0 - event.delta_y / 220.0).clamp(0.5, 2.0) as f32;
                 let frequency = (current * factor).clamp(eq::FREQ_MIN, max);
                 if let Some(normalized) = eq::to_normalized_parameter(freq_id, frequency) {
-                    core.set_plugin_parameter(
-                        track_id,
-                        plugin_index,
-                        freq_id as u32,
-                        normalized,
-                    );
+                    core.set_plugin_parameter(track_id, plugin_index, freq_id as u32, normalized);
                 }
                 true
             }
@@ -541,10 +542,7 @@ impl HirariAmeApp {
                 self.status.set("EQ LOW CUT OFF".to_owned());
             }
         }
-        self.tracks.set(parse_arrange_tracks(
-            &core.get_project_layout_json(),
-            |samples| core.samples_to_beats(samples),
-        ));
+        self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
     }
 
     /// EQ dock gestures: grab a band node and drag it (x = frequency,
@@ -571,9 +569,9 @@ impl HirariAmeApp {
         let local_x = event.x;
         let local_y = event.y;
         match event.phase {
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
             CanvasPointerPhase::Down => {
-                let Some(target) = eq_dock_node_at(&geometry, &parameters, local_x, local_y)
-                else {
+                let Some(target) = eq_dock_node_at(&geometry, &parameters, local_x, local_y) else {
                     return false;
                 };
                 // Double-click resets: a band returns to its defaults, an
@@ -591,9 +589,7 @@ impl HirariAmeApp {
                 // Grabbing an inactive HPF/LPF handle puts it into circuit.
                 if let Some(core) = self.core.as_ref() {
                     let (enabled_id, _enabled) = match target {
-                        EqDockTarget::HighPass
-                            if parameters[eq::ID_HPF_ENABLED] < 0.5 =>
-                        {
+                        EqDockTarget::HighPass if parameters[eq::ID_HPF_ENABLED] < 0.5 => {
                             (eq::ID_HPF_ENABLED, true)
                         }
                         EqDockTarget::LowPass if parameters[eq::ID_LPF_ENABLED] < 0.5 => {
@@ -602,12 +598,7 @@ impl HirariAmeApp {
                         _ => (usize::MAX, false),
                     };
                     if enabled_id != usize::MAX {
-                        core.set_plugin_parameter(
-                            track_id,
-                            plugin_index,
-                            enabled_id as u32,
-                            1.0,
-                        );
+                        core.set_plugin_parameter(track_id, plugin_index, enabled_id as u32, 1.0);
                     }
                 }
                 self.eq_dock_drag = Some(EqDockDrag {
@@ -631,8 +622,7 @@ impl HirariAmeApp {
                     EqDockTarget::Band(band) => {
                         let base = 2 + band as usize * 4;
                         let gain = geometry.gain_at_y(local_y);
-                        if let Some(normalized) = eq::to_normalized_parameter(base + 1, frequency)
-                        {
+                        if let Some(normalized) = eq::to_normalized_parameter(base + 1, frequency) {
                             core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
@@ -684,10 +674,7 @@ impl HirariAmeApp {
                 // so a release just refreshes the layout mirror and reports
                 // where the handle landed.
                 if let Some(core) = self.core.as_ref() {
-                    self.tracks.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                     if let Some((_, parameters)) =
                         eq_dock_parameters(Some(core), &self.tracks.get(), drag.track_id)
                     {

@@ -67,6 +67,60 @@
     }
 
     #[test]
+    fn stem_stream_never_replaces_a_destination_created_during_render() {
+        let left = [0.25_f32; 16];
+        let right = [-0.5_f32; 16];
+        let channels = [left.as_ptr(), right.as_ptr()];
+        for format in 0..4 {
+            let path = temp_path("wav");
+            let bytes = path.to_str().unwrap().as_bytes();
+            let stream = unsafe {
+                hirari_bounce_stream_create(bytes.as_ptr(), bytes.len(), 16, 48_000, format)
+            };
+            assert!(!stream.is_null());
+            assert_eq!(unsafe { hirari_bounce_stream_write(stream, channels.as_ptr(), 16) }, 1);
+            std::fs::write(&path, b"another writer's output").unwrap();
+            assert_eq!(unsafe { finish_bounce_stream(stream, false) }, 0, "format {format}");
+            unsafe { hirari_bounce_stream_free(stream) };
+            assert_eq!(std::fs::read(&path).unwrap(), b"another writer's output");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_lock_is_exclusive_and_recovers_after_unclean_exit() {
+        const CHILD_OUTPUT: &str = "HIRARI_TEST_ABANDON_EXPORT_LOCK";
+        if let Some(output) = std::env::var_os(CHILD_OUTPUT) {
+            let _lock = OutputPublicationLock::acquire(Path::new(&output)).unwrap();
+            // Skip destructors, just as if the app died during its render.
+            std::process::exit(71);
+        }
+
+        let destination = temp_path("wav");
+        let test = module_path!().split_once("::").unwrap().1;
+        let test = format!("{test}::export_lock_is_exclusive_and_recovers_after_unclean_exit");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(test)
+            .env(CHILD_OUTPUT, &destination)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(71), "{result:?}");
+        let lock_path = OutputPublicationLock::lock_path(&destination);
+        assert!(lock_path.exists(), "the crashed writer left its file behind");
+
+        let recovered = OutputPublicationLock::acquire(&destination).unwrap();
+        assert!(OutputPublicationLock::acquire(&destination).is_err());
+        drop(recovered);
+        let later = OutputPublicationLock::acquire(&destination).unwrap();
+        drop(later);
+        #[cfg(unix)]
+        assert!(!lock_path.exists(), "normal completion removes the sidecar");
+        #[cfg(not(unix))]
+        std::fs::remove_file(lock_path).unwrap();
+    }
+
+    #[test]
     fn unsupported_bounce_stream_format_is_rejected() {
         let path = temp_path("wav");
         let bytes = path.to_str().unwrap().as_bytes();

@@ -2,6 +2,16 @@
 //! note edits, split out of region_store.rs.
 use super::*;
 
+pub(crate) fn region_audio_revisions(key: *mut c_void) -> Vec<(u32, u64)> {
+    let Ok(tracks) = store().lock() else {
+        return Vec::new();
+    };
+    let Some(track) = tracks.iter().find(|stored| stored.host == key) else {
+        return Vec::new();
+    };
+    track.entries.iter().map(|entry| (entry.id, entry.audio_revision)).collect()
+}
+
 /// Copies a region's published clip-edit table into `out`, reporting the total
 /// count either way. Reads the projection the callback sees, so a reader can
 /// never observe a later edit.
@@ -251,6 +261,9 @@ pub(crate) unsafe extern "C" fn hirari_region_store_list_sync_group(
     out: *mut HirariRegionGroupMember,
     capacity: usize,
 ) -> usize {
+    let Some(_graph) = crate::track_session::GraphLock::acquire(host) else {
+        return 0;
+    };
     let candidates = {
         let Ok(tracks) = store().lock() else {
             return 0;
@@ -267,7 +280,7 @@ pub(crate) unsafe extern "C" fn hirari_region_store_list_sync_group(
     };
     let mut count = 0usize;
     for (key, track_id, region_id, state) in candidates {
-        if crate::region_edit_host::store_key(host, track_id) != key {
+        if unsafe { crate::track_session::find(host, track_id) } != key {
             continue;
         }
         if !out.is_null() && count < capacity {

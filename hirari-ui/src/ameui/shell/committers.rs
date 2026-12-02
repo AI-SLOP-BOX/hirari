@@ -8,6 +8,42 @@ impl HirariAmeApp {
         (event.x - self.down_x).hypot(event.y - self.down_y)
     }
 
+    pub(in crate::ameui) fn update_clip_move_preview(&mut self, event: &CanvasPointerEvent) {
+        let pixels_per_beat = f64::from(self.arrange_geometry.px_per_beat);
+        let delta = if pixels_per_beat > 0.0 && (event.x - self.down_x).abs() > 4.0 {
+            let raw = (event.x - self.down_x) / pixels_per_beat;
+            let step = 4.0 / f64::from(self.arrange_snap_division.get().max(1.0));
+            ((raw / step).round() * step) as f32
+        } else {
+            0.0
+        };
+        let delta = delta.max(-self.move_start_beat);
+        let destination = self.clip_drop_track(event.y);
+        if delta != self.move_delta_beats || destination != self.move_destination {
+            self.move_delta_beats = delta;
+            self.move_destination = destination;
+            self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
+        }
+    }
+
+    pub(in crate::ameui) fn clip_drop_track(&self, y: f64) -> Option<u32> {
+        let (source, _) = self.move_clip?;
+        let geometry = self.arrange_geometry;
+        if !y.is_finite() || y < f64::from(geometry.ruler_height) || geometry.lane_height <= 0.0 {
+            return None;
+        }
+        let lane = ((y - f64::from(geometry.ruler_height)) / f64::from(geometry.lane_height)) as usize;
+        self.tracks.with(|tracks| tracks.iter()
+            .filter(|track| !matches!(track.kind.trim(), "Bus" | "Aux"))
+            .nth(lane)
+            .filter(|track| track.id == source || if self.move_midi_onsets.is_some() {
+                track.is_midi_track()
+            } else {
+                self.move_audio_across_tracks && matches!(track.kind.trim(), "Audio" | "Vocal")
+            })
+            .map(|track| track.id))
+    }
+
     /// Clamps a trim beat delta through the dock fraction math, so
     /// the preview and the commit agree: fractions clamp to [0, 1] with a
     /// positive span, then convert back to beats.
@@ -68,148 +104,84 @@ impl HirariAmeApp {
         snapped.clamp(min, max)
     }
 
-    /// Commits the dragged clip trim through the engine, mirroring the
-    /// `on_trim_clip` path: one undo transaction, abort on failure,
-    /// immediate layout refresh on success.
-
-    /// Fade previews, falling back to the mirrored clip value when the drag
-    /// touched only one edge.
-    pub(in crate::ameui) fn clip_fade_preview_in(&self, track_id: u32, clip_id: i32) -> f32 {
-        let app = self;
-        match app.clip_fade_preview {
-        Some((preview_track, preview_clip, fade_in, _))
-            if preview_track == track_id && preview_clip == clip_id =>
+    /// During the gesture only the canvas changes. The engine records one
+    /// scalar edit on release, with the untouched values as its undo baseline.
+    pub(in crate::ameui) fn update_clip_level_preview(&mut self, event: &CanvasPointerEvent) {
+        if self.clip_fade_drag.is_none() && self.clip_gain_drag.is_none() {
+            return;
+        }
+        if self.clip_fade_preview.is_none()
+            && self.clip_gain_preview.is_none()
+            && self.click_distance(event) <= 4.0
         {
-            fade_in
+            return;
         }
-        _ => app
-            .tracks
-            .get()
-            .iter()
-            .find(|track| track.id == track_id)
-            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-            .map(|clip| clip.fade_in)
-            .unwrap_or(0.0),
+        if let Some((track, clip, edge, (fade_in, fade_out), down_x, width)) = self.clip_fade_drag {
+            let delta = ((event.x - down_x) / f64::from(width)) as f32;
+            let (fade_in, fade_out) = match edge {
+                ClipFadeEdge::In => ((fade_in + delta).clamp(0.0, 1.0), fade_out),
+                ClipFadeEdge::Out => (fade_in, (fade_out - delta).clamp(0.0, 1.0)),
+            };
+            self.clip_fade_preview = Some((track, clip, fade_in, fade_out));
+        }
+        if let Some((track, clip, original, down_y, height)) = self.clip_gain_drag {
+            let delta = 2.0 * ((down_y - event.y) / f64::from(height)) as f32;
+            self.clip_gain_preview = Some((track, clip, (original + delta).clamp(0.0, 2.0)));
+        }
+        self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
     }
-}
 
-    /// The gain the drag last applied, else the mirrored clip value.
-    pub(in crate::ameui) fn clip_gain_preview_value(&self, track_id: u32, clip_id: i32) -> f32 {
-        match self.clip_gain_preview {
-            Some((preview_track, preview_clip, gain))
-                if preview_track == track_id && preview_clip == clip_id =>
-            {
-                gain
-            }
-            _ => self
-                .tracks
-                .get()
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| clip.gain)
-                .unwrap_or(1.0),
+    pub(in crate::ameui) fn clear_clip_level_preview(&mut self) {
+        self.clip_fade_drag = None;
+        self.clip_gain_drag = None;
+        let faded = self.clip_fade_preview.take().is_some();
+        let gained = self.clip_gain_preview.take().is_some();
+        if faded || gained {
+            self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
         }
     }
 
-    pub(in crate::ameui) fn clip_fade_preview_out(&self, track_id: u32, clip_id: i32) -> f32 {
-        let app = self;
-        match app.clip_fade_preview {
-        Some((preview_track, preview_clip, _, fade_out))
-            if preview_track == track_id && preview_clip == clip_id =>
-        {
-            fade_out
-        }
-        _ => app
-            .tracks
-            .get()
-            .iter()
-            .find(|track| track.id == track_id)
-            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-            .map(|clip| clip.fade_out)
-            .unwrap_or(0.0),
-    }
-}
-
-    /// A fade drag applies live; release only refreshes the mirror and
-    /// clears the preview.
     pub(in crate::ameui) fn commit_clip_fades(&mut self) {
-        let Some((track_id, clip_id, _, _, _, _)) = self.clip_fade_drag.take() else {
+        let Some((_, _, _, original, _, _)) = self.clip_fade_drag else {
             return;
         };
-        self.clip_fade_preview = None;
-        if let Some(core) = self.core.as_ref() {
-            // The drag applied its values live; wrap the final state in one
-            // undo entry so one Cmd+Z takes the whole gesture back, the
-            // same contract the inspector sliders use.
-            core.begin_undo_transaction("Set Selected Clip Fades");
-            let accepted = core.set_region_fades(
-                track_id,
-                clip_id.max(0) as u32,
-                self.clip_fade_preview_in(track_id, clip_id),
-                self.clip_fade_preview_out(track_id, clip_id),
-            );
-            if accepted {
-                let _ = core.end_undo_transaction();
+        let Some((track, clip, fade_in, fade_out)) = self.clip_fade_preview else {
+            return;
+        };
+        if original == (fade_in, fade_out) || self.arrange_locked.get() {
+            return;
+        }
+        if let Some(core) = &self.core {
+            if core.set_region_fades(track, clip as u32, fade_in, fade_out) {
+                self.refresh_arrange_state(core);
+                self.status.set(format!("FADES IN {:.0}% OUT {:.0}%", fade_in * 100.0, fade_out * 100.0));
             } else {
-                let _ = core.abort_undo_transaction();
+                self.status.set("CLIP FADE CHANGE REJECTED".to_owned());
             }
-            self.tracks.set(parse_arrange_tracks(
-                &core.get_project_layout_json(),
-                |samples| core.samples_to_beats(samples),
-            ));
-            let (fade_in, fade_out) = self
-                .tracks
-                .get()
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| (clip.fade_in, clip.fade_out))
-                .unwrap_or((0.0, 0.0));
-            let label = |fraction: f32| format!("{:.0}%", fraction * 100.0);
-            self.status.set(format!(
-                "FADES IN {} OUT {}",
-                label(fade_in),
-                label(fade_out)
-            ));
         }
     }
 
-    /// A gain drag applies live; release refreshes the mirror and reports
-    /// the landed gain in dB.
     pub(in crate::ameui) fn commit_clip_gain(&mut self) {
-        let Some((track_id, clip_id, _, _)) = self.clip_gain_drag.take() else {
+        let Some((_, _, original, _, _)) = self.clip_gain_drag else {
             return;
         };
-        self.clip_gain_preview = None;
-        if let Some(core) = self.core.as_ref() {
-            // Same undo contract as the inspector slider: one gesture, one
-            // undo entry.
-            core.begin_undo_transaction("Set Selected Clip Gain");
-            let accepted = core.set_region_gain(track_id, clip_id.max(0) as u32, self.clip_gain_preview_value(track_id, clip_id));
-            if accepted {
-                let _ = core.end_undo_transaction();
-            } else {
-                let _ = core.abort_undo_transaction();
-            }
-            self.tracks.set(parse_arrange_tracks(
-                &core.get_project_layout_json(),
-                |samples| core.samples_to_beats(samples),
-            ));
-            if let Some(gain) = self
-                .tracks
-                .get()
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                .map(|clip| clip.gain)
-            {
+        let Some((track, clip, gain)) = self.clip_gain_preview else {
+            return;
+        };
+        if original == gain || self.arrange_locked.get() {
+            return;
+        }
+        if let Some(core) = &self.core {
+            if core.set_region_gain(track, clip as u32, gain) {
+                self.refresh_arrange_state(core);
                 let db = if gain <= 0.001 {
-                    "-inf".to_owned()
+                    "−∞".to_owned()
                 } else {
                     format!("{:+.1}", 20.0 * gain.log10())
                 };
                 self.status.set(format!("CLIP GAIN {db} dB"));
+            } else {
+                self.status.set("CLIP GAIN CHANGE REJECTED".to_owned());
             }
         }
     }
@@ -280,7 +252,11 @@ impl HirariAmeApp {
             return;
         };
         let magnitude = core.beats_to_samples(delta_beats.abs().into()) as f64;
-        let delta_samples = if delta_beats < 0.0 { -magnitude } else { magnitude };
+        let delta_samples = if delta_beats < 0.0 {
+            -magnitude
+        } else {
+            magnitude
+        };
         core.begin_undo_transaction("Slip Selected Clips");
         if !core.slip_region(track_id, clip_id as u32, delta_samples) {
             let _ = core.abort_undo_transaction();
@@ -363,7 +339,7 @@ impl HirariAmeApp {
             return;
         };
         let delta = self.move_delta_beats;
-        if delta == 0.0 {
+        if self.arrange_locked.get() {
             return;
         }
         let Some(core) = self.core.clone() else {
@@ -378,6 +354,43 @@ impl HirariAmeApp {
             return;
         };
         let next = (clip.start_beat + delta).max(0.0);
+        let Some(destination) = self.move_destination else {
+            self.set_transport_feedback("Choose a compatible destination track".to_owned());
+            return;
+        };
+        if let Some((first, after)) = self.move_midi_onsets {
+            if destination == track_id && delta == 0.0 {
+                return;
+            }
+            if clip.midi_onsets == Some((first, after)) && clip.start_beat == self.move_start_beat {
+                let offset = if next == 0.0 && delta != 0.0 {
+                    -core.samples_to_beats(first)
+                } else {
+                    f64::from(delta)
+                };
+                let moved = if destination == track_id {
+                    core.reposition_midi_notes(track_id, first..after, offset, false)
+                } else {
+                    core.move_midi_notes_to_track(track_id, destination, first..after, offset)
+                };
+                self.select_edited_midi_clip(&core, destination, moved, "MIDI CLIP MOVED");
+            }
+            return;
+        }
+        if destination != track_id {
+            if core.move_audio_region_to_track(track_id, destination, clip_id as u32, f64::from(delta)) {
+                self.selected_clip.set(Some((destination, clip_id)));
+                self.piano_track.set(destination);
+                self.refresh_arrange_state(&core);
+                self.status.set("AUDIO CLIP MOVED".to_owned());
+            } else {
+                self.set_transport_feedback("The audio clip could not be moved to that track".to_owned());
+            }
+            return;
+        }
+        if delta == 0.0 {
+            return;
+        }
         core.begin_undo_transaction("Move Selected Clips");
         let moved = if clip.sync_group > 0 {
             core.move_region_sync_group(track_id, clip_id as u32, f64::from(next))
@@ -390,6 +403,99 @@ impl HirariAmeApp {
         }
         if core.end_undo_transaction() {
             self.refresh_arrange_state(&core);
+        }
+    }
+
+    pub(in crate::ameui) fn duplicate_midi_clip(
+        &self,
+        core: &HirariCore,
+        tracks: &[ArrangeTrack],
+        track_id: u32,
+        clip_id: i32,
+    ) {
+        if self.arrange_locked.get() {
+            return;
+        }
+        let Some(clip) = tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id)) else {
+            return;
+        };
+        let Some((first, after)) = clip.midi_onsets else {
+            return;
+        };
+        let step = 4.0 / f64::from(self.arrange_snap_division.get().max(1.0));
+        let end = f64::from(clip.start_beat + clip.length_beats);
+        let target = (end / step).ceil() * step;
+        let copied = core.reposition_midi_notes(
+            track_id, first..after, target - core.samples_to_beats(first), true,
+        );
+        self.select_edited_midi_clip(core, track_id, copied, "MIDI CLIP DUPLICATED");
+    }
+
+    fn select_edited_midi_clip(
+        &self,
+        core: &HirariCore,
+        track_id: u32,
+        start: Option<u64>,
+        success: &str,
+    ) {
+        let Some(start) = start else {
+            self.set_transport_feedback("The MIDI clip could not be placed there".to_owned());
+            return;
+        };
+        self.refresh_arrange_state(core);
+        let selected = self.tracks.with(|tracks| tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.midi_onsets.is_some_and(|(first, after)| (first..after).contains(&start))))
+            .map(|clip| (clip.id, clip.midi_onsets)));
+        self.selected_midi_onsets.set(selected.and_then(|(_, onsets)| onsets));
+        self.selected_clip.set(selected.map(|(id, _)| (track_id, id)));
+        self.piano_track.set(track_id);
+        self.status.set(success.to_owned());
+    }
+
+    pub(in crate::ameui) fn can_delete_arrange_clip(&self) -> bool {
+        !self.arrange_locked.get()
+            && !self.auto_mode.get()
+            && self.selected_clip.get().is_some_and(|(track_id, id)| {
+                self.tracks.with(|tracks| {
+                    tracks.iter().find(|track| track.id == track_id)
+                        .and_then(|track| track.clips.iter().find(|clip| clip.id == id))
+                        .is_some_and(|clip| !clip.locked && (!clip.midi
+                            || self.selected_midi_onsets.get().is_some_and(|onsets| clip.midi_onsets == Some(onsets))))
+                })
+            })
+    }
+
+    pub(in crate::ameui) fn delete_arrange_clip(&self) {
+        if self.show_genesis.get() || self.close_confirm.get() || self.show_spotlight.get()
+            || self.workspace_screen.get() != "ARRANGE" || !self.can_delete_arrange_clip()
+        {
+            return;
+        }
+        let (Some(core), Some((track_id, id))) = (&self.core, self.selected_clip.get()) else {
+            return;
+        };
+        let deleted = if id > 0 {
+            core.remove_region(track_id, id as u32)
+        } else if let Some((first, after)) = self.selected_midi_onsets.get() {
+            // The engine can change between polling ticks. Revalidate the
+            // selected group so a new note joining it cannot widen this edit.
+            let current_tracks = Self::read_arrange_tracks(core);
+            let range_matches = current_tracks.iter().any(|track| {
+                track.id == track_id && track.clips.iter().any(|clip| clip.midi_onsets == Some((first, after)))
+            });
+            range_matches && core.remove_unassigned_midi_notes(track_id, first..after)
+        } else {
+            false
+        };
+        if deleted {
+            self.selected_clip.set(None);
+            self.selected_midi_onsets.set(None);
+            self.refresh_arrange_state(core);
+            self.status.set("CLIP DELETED".to_owned());
+        } else {
+            self.refresh_arrange_state(core);
+            self.set_transport_feedback("Could not delete the selected clip".to_owned());
         }
     }
 

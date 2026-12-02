@@ -5,6 +5,256 @@
 // retention of replaced renders.
 static FREEZE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[test]
+fn deleted_track_survives_undo_and_is_released_once_a_reader_drains() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let id = core.add_midi_track();
+    assert_ne!(id, 0);
+    assert!(core.freeze_track_to_project_end(id));
+    let audio = core.engine_opt().unwrap();
+    let engine = audio.get_core();
+    let host = engine.host();
+    let owner = engine.take_track_owner(id);
+    assert!(!owner.is_null());
+    let witness = unsafe {
+        let owner = Box::from_raw(owner.cast::<std::sync::Arc<crate::engine_track::Track>>());
+        std::sync::Arc::downgrade(&owner)
+    };
+    let identity = crate::region_jobs::recording_track_identity(host, id);
+    assert!(core.remove_track(id));
+    crate::engine_transport::stop_at_host(host);
+    assert!(witness.upgrade().is_some(), "Undo still owns the removed track");
+    core.undo();
+    assert_eq!(crate::region_jobs::recording_track_identity(host, id), identity);
+    assert!(core.is_track_frozen(id));
+    core.redo();
+    assert_eq!(crate::region_jobs::recording_track_identity(host, id), 0);
+    audio.clear_undo_history();
+
+    let block = engine.block();
+    unsafe { crate::engine_block_host::hirari_engine_block_callback_enter(block) };
+    let address = host as usize;
+    let stop = std::thread::spawn(move || crate::engine_transport::stop_at_host(address as *mut _));
+    let bounce = engine.handle(crate::engine_session::H_BOUNCE_SESSION);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::bounce_driver::hirari_bounce_offline_active(bounce) == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    let blocked = !stop.is_finished() && crate::bounce_driver::hirari_bounce_offline_active(bounce) != 0;
+    let still_alive = witness.upgrade().is_some();
+    unsafe { crate::engine_block_host::hirari_engine_block_callback_leave(block) };
+    stop.join().unwrap();
+    assert!(blocked && still_alive);
+    assert!(witness.upgrade().is_none(), "the table must release the old track");
+}
+
+#[test]
+fn project_reset_drops_old_tracks_and_rejects_pending_audio_for_reused_ids() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    core.new_project();
+    let id = 1;
+    let engine = core.engine_opt().unwrap().get_core();
+    let host = engine.host();
+    let identity = crate::region_jobs::recording_track_identity(host, id);
+    assert_ne!(identity, 0);
+    let owner = engine.take_track_owner(id);
+    assert!(!owner.is_null());
+    let witness = unsafe {
+        let owner = Box::from_raw(owner.cast::<std::sync::Arc<crate::engine_track::Track>>());
+        std::sync::Arc::downgrade(&owner)
+    };
+    let path = std::env::temp_dir().join(format!("hirari-deferred-import-{}.wav", std::process::id()));
+    write_test_tone_wav(&path, 48_000, 2000);
+    let audio = crate::region_jobs::PreparedRegionAudio::decode(path.to_str().unwrap()).unwrap();
+    core.new_project();
+    let current = crate::region_jobs::recording_track_identity(host, id);
+    assert_ne!(current, 0);
+    assert_ne!(current, identity);
+    assert!(witness.upgrade().is_none());
+    assert!(audio.commit(host, id, identity, path.to_str().unwrap(), 0).is_none());
+    let prepared = crate::region_jobs::PreparedRegionAudio::decode(path.to_str().unwrap()).unwrap();
+    assert!(prepared.commit(host, id, current, path.to_str().unwrap(), 0).is_some());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn stopping_reclaims_invalidated_renders_after_offline_ownership_ends() {
+    use crate::track_frozen_store::hirari_track_frozen_store_retained_count;
+
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let edited = core.add_midi_track();
+    let unchanged = core.add_midi_track();
+    assert_ne!(edited, 0);
+    assert_ne!(unchanged, 0);
+    core.set_midi_note(edited, 69, 100, 0, 4096);
+    core.set_midi_note(unchanged, 72, 100, 0, 4096);
+    assert!(core.freeze_track_to_project_end(edited));
+    assert!(core.freeze_track_to_project_end(unchanged));
+
+    let engine = core.engine_opt().unwrap().get_core();
+    let retained = |track| {
+        let session = crate::track_session::TrackSession::open(engine.host(), track).unwrap();
+        unsafe { hirari_track_frozen_store_retained_count(session.frozen()) }
+    };
+    core.set_midi_note(edited, 76, 100, 8192, 4096);
+    assert!(!core.is_track_frozen(edited));
+    assert_eq!(retained(edited), 1);
+
+    let bounce = crate::bounce_driver::bounce_session(
+        engine.handle(crate::engine_session::H_BOUNCE_SESSION),
+    ).unwrap();
+    let render = bounce.reserve_freeze().unwrap();
+    crate::engine_transport::stop_at_host(engine.host());
+    assert_eq!(retained(edited), 1, "the render still owns the graph");
+    drop(render);
+
+    assert!(core.try_set_playing(false));
+    assert_eq!(retained(edited), 0);
+    assert_eq!(retained(unchanged), 1);
+    assert!(core.is_track_frozen(unchanged));
+
+    // A session-only freeze has no WAV to read, so its history can still
+    // restore the audio after the track releases its own reference.
+    assert!(core.unfreeze_track(unchanged));
+    assert_eq!(retained(unchanged), 0);
+    core.undo();
+    assert_eq!(retained(unchanged), 1);
+    assert!(core.is_track_frozen(unchanged));
+}
+
+#[test]
+fn freeze_and_unfreeze_history_replay_the_original_audio_after_retirement() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    core.set_midi_note(track, 69, 100, 0, 4096);
+    let parent = std::env::temp_dir().join(format!("hirari-freeze-history-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    let engine = core.engine_opt().unwrap().get_core();
+    let depth = core.undo_depth();
+    core.start_track_freeze(track, Some(project)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Some(result) = core.poll_track_freeze() {
+            result.unwrap();
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "freeze worker did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let read_audio = || {
+        use crate::track_frozen_store::*;
+        let session = crate::track_session::TrackSession::open(engine.host(), track).unwrap();
+        unsafe {
+            let store = session.frozen();
+            let audio = hirari_track_frozen_store_current(store);
+            assert!(!audio.is_null());
+            let frames = hirari_track_frozen_store_total_samples(store) as usize;
+            let left = crate::audio_buffer_ops::hirari_audio_buffer_storage_read_pointer(audio, 0, 0);
+            std::slice::from_raw_parts(left, frames).to_vec()
+        }
+    };
+    let expected = read_audio();
+    assert!(expected.iter().any(|sample| sample.abs() > 0.001));
+    let original_render = {
+        let session = crate::track_session::TrackSession::open(engine.host(), track).unwrap();
+        unsafe { crate::track_frozen_store::capture_history_render(session.frozen()) }.unwrap()
+    };
+    let cache = std::path::PathBuf::from(std::str::from_utf8(&original_render.path).unwrap());
+    assert_eq!(core.undo_depth(), depth + 1);
+    core.undo();
+    assert!(!core.is_track_frozen(track));
+    let retained = || {
+        let session = crate::track_session::TrackSession::open(engine.host(), track).unwrap();
+        unsafe { crate::track_frozen_store::hirari_track_frozen_store_retained_count(session.frozen()) }
+    };
+    assert_eq!(retained(), 0);
+    assert!(original_render.audio().is_none(), "file-backed history must release the whole buffer");
+    core.redo();
+    assert_eq!(read_audio(), expected);
+    assert_eq!(retained(), 1);
+
+    assert!(core.unfreeze_track(track));
+    assert_eq!(retained(), 0);
+    assert_eq!(core.undo_depth(), depth + 2);
+    assert!(core.unfreeze_track(track));
+    assert_eq!(core.undo_depth(), depth + 2, "unfreezing an already live track is a no-op");
+    core.undo();
+    assert_eq!(read_audio(), expected);
+    core.redo();
+    assert!(!core.is_track_frozen(track));
+    assert_eq!(retained(), 0);
+    core.undo();
+    core.undo();
+    assert_eq!(core.undo_depth(), depth);
+    assert!(!core.is_track_frozen(track));
+
+    // A different WAV at the same path must never become this freeze.
+    let replacement = cache.with_extension("replacement.wav");
+    let original = cache.with_extension("original.wav");
+    let mut bytes = std::fs::read(&cache).unwrap();
+    let end = bytes.len();
+    bytes[end - 4..].copy_from_slice(&0.125_f32.to_le_bytes());
+    std::fs::write(&replacement, bytes).unwrap();
+    std::fs::rename(&cache, &original).unwrap();
+    std::fs::rename(replacement, &cache).unwrap();
+    let redo = core.redo_depth();
+    let next = core.engine_opt().unwrap().undo_top_entry_id(true);
+    core.redo();
+    assert!(!core.is_track_frozen(track));
+    assert_eq!(core.redo_depth(), redo);
+    assert_eq!(core.undo_depth(), depth);
+    assert_eq!(core.engine_opt().unwrap().undo_top_entry_id(true), next);
+    assert!(core.take_freeze_history_rejection());
+    assert!(!core.take_freeze_history_rejection());
+    std::fs::rename(original, cache).unwrap();
+    core.redo();
+    assert_eq!(read_audio(), expected);
+    assert_eq!(core.undo_depth(), depth + 1);
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn background_freeze_can_be_cancelled_before_it_publishes() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    core.set_midi_note(track, 69, 100, 0, 44_100);
+    let parent = std::env::temp_dir().join(format!("hirari-cancel-freeze-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    let engine = core.engine_opt().unwrap().get_core();
+    let format = engine.freeze_format.lock();
+    core.start_track_freeze(track, Some(project.clone())).unwrap();
+    assert_eq!(core.track_freeze_progress(), Some(0));
+    assert!(core.start_track_freeze(track, Some(project)).is_err());
+    assert!(core.cancel_track_freeze());
+    drop(format);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let error = loop {
+        if let Some(result) = core.poll_track_freeze() {
+            break result.unwrap_err();
+        }
+        assert!(std::time::Instant::now() < deadline, "freeze worker did not stop");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(error.to_string(), "Track freeze cancelled");
+    assert_eq!(core.track_freeze_progress(), None);
+    assert!(!core.is_track_frozen(track));
+    let renders = parent.join("Rendered Audio");
+    assert!(!renders.exists() || std::fs::read_dir(renders).unwrap().next().is_none());
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
 struct TrackFreezeEngine {
     _guard: std::sync::MutexGuard<'static, ()>,
     engine: Box<crate::AudioEngine>,
@@ -155,12 +405,8 @@ fn a_freeze_replaces_the_live_graph_with_a_render_of_the_requested_length() {
     assert!(unsafe { crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), fixture.track) });
     assert!(!fixture.is_frozen());
     assert_eq!(fixture.total_samples(), 0);
-    // Clearing leaves the render retained until the control side collects it
-    // after the callback has been quiesced.
-    assert_eq!(fixture.retained(), 1);
-    unsafe {
-        crate::track_frozen_store::hirari_track_frozen_store_retire(fixture.frozen());
-    }
+    // This control entry point drains the callback and frees the old render
+    // before it returns.
     assert_eq!(fixture.retained(), 0);
 }
 
@@ -234,6 +480,7 @@ fn project_end_freeze_uses_the_larger_of_last_region_and_two_blocks() {
     assert!(fixture
         .engine()
         .add_region(fixture.track, source.to_str().unwrap(), 0.0));
+
     let mut region_end = 0_u64;
     assert!(unsafe {
         crate::region_store::hirari_region_store_project_end(
@@ -270,12 +517,224 @@ fn freezing_a_file_region_renders_its_audio_into_the_snapshot() {
     assert!(fixture
         .engine()
         .add_region(fixture.track, source.to_str().unwrap(), 0.0));
+    let (runtime, strip) = {
+        let session = fixture.session();
+        (
+            crate::track_runtime::runtime(session.runtime()).unwrap(),
+            session.strip(),
+        )
+    };
+    let process_block = |export_pre_insert| {
+        runtime.stage(128, 120.0, true);
+        let routed = [0.05; 128];
+        assert!(runtime.add_input(routed.as_ptr(), routed.as_ptr(), 128));
+        runtime.process_accumulated(128, 256, export_pre_insert);
+    };
+    let pre_insert = || {
+        let tap = runtime.pre_insert(128).unwrap();
+        unsafe {
+            (
+                std::slice::from_raw_parts(tap.left, 128).to_vec(),
+                std::slice::from_raw_parts(tap.right, 128).to_vec(),
+            )
+        }
+    };
+    assert!(fixture.engine().set_track_volume(fixture.track, 1.0));
+    unsafe { crate::channel_strip::hirari_channel_strip_reset(strip) };
+    process_block(false);
+    let live_pre_insert = pre_insert();
+    assert!(live_pre_insert.0.iter().any(|sample| sample.abs() > 0.1));
+
+    assert!(fixture.engine().set_track_mute(fixture.track, true));
     assert!(freeze(fixture.host(), fixture.track, 4_800, 48_000));
     let peak = (0..4_800_u32).fold(0.0f32, |peak, index| {
         peak.max(fixture.current_sample(0, index).abs())
             .max(fixture.current_sample(1, index).abs())
     });
     assert!(peak > 0.01, "the freeze render must be audible (peak {peak})");
+    assert!(fixture.engine().set_track_mute(fixture.track, false));
+    assert!(fixture.is_frozen());
+
+    // Replay the cached audio through the same mixer path used by the graph,
+    // and change the strip without re-rendering the track.
+    let tap_peak = |tap: crate::track_runtime::Tap| {
+        let left = unsafe { std::slice::from_raw_parts(tap.left, 128) };
+        left.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+    };
+    assert!(fixture.engine().set_track_volume(fixture.track, 1.0));
+    unsafe { crate::channel_strip::hirari_channel_strip_reset(strip) };
+    process_block(false);
+    let unity = tap_peak(runtime.work(128).unwrap());
+    assert!(unity > 0.01);
+    assert!(tap_peak(runtime.send_pre(128).unwrap()) > 0.01);
+    assert_eq!(tap_peak(runtime.pre_insert(128).unwrap()), 0.0);
+    process_block(true);
+    assert_eq!(pre_insert(), live_pre_insert);
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    runtime.set_sidechain_gate(gate);
+    assert!(unsafe {
+        crate::sidechain_manager::hirari_sidechain_engine_register_silent_link(
+            gate, fixture.track + 1, 0, fixture.track, 128, 48_000, 1, 1.0, 0,
+        )
+    });
+    process_block(false);
+    assert_eq!(pre_insert(), live_pre_insert);
+
+    assert!(fixture.engine().set_track_volume(fixture.track, 0.25));
+    assert!(fixture.is_frozen());
+    unsafe { crate::channel_strip::hirari_channel_strip_reset(strip) };
+    process_block(false);
+    assert!((tap_peak(runtime.work(128).unwrap()) - unity * 0.25).abs() < 1e-5);
+    assert!((tap_peak(runtime.send_post(128).unwrap()) - unity * 0.25).abs() < 1e-5);
+    assert!(tap_peak(runtime.send_pre(128).unwrap()) > 0.01);
+
+    assert!(fixture.engine().set_track_pan(fixture.track, 1.0));
+    assert!(fixture.engine().set_track_solo(fixture.track, true));
+    assert!(fixture.is_frozen());
+    unsafe { crate::channel_strip::hirari_channel_strip_reset(strip) };
+    process_block(false);
+    let work = runtime.work(128).unwrap();
+    assert!(unsafe { std::slice::from_raw_parts(work.right, 128) }
+        .iter()
+        .any(|sample| sample.abs() > 0.01));
+    assert!(tap_peak(work) < 1e-5);
+
+    assert!(fixture.engine().set_track_mute(fixture.track, true));
+    assert!(fixture.is_frozen());
+    process_block(false);
+    assert_eq!(tap_peak(runtime.work(128).unwrap()), 0.0);
+    assert_eq!(tap_peak(runtime.send_pre(128).unwrap()), 0.0);
+    assert_eq!(tap_peak(runtime.send_post(128).unwrap()), 0.0);
+    assert_eq!(tap_peak(runtime.pre_insert(128).unwrap()), 0.0);
+
+    assert!(fixture.engine().set_track_mute(fixture.track, false));
+    assert!(fixture.engine().set_track_pan(fixture.track, 0.0));
+    assert!(fixture.engine().set_automation_data(fixture.track, 0, vec![0.0, 0.0, 0.0]));
+    assert!(fixture.is_frozen());
+    process_block(false);
+    assert!(tap_peak(runtime.send_pre(128).unwrap()) > 0.01);
+    assert_eq!(tap_peak(runtime.send_post(128).unwrap()), 0.0);
+}
+
+#[test]
+fn freezing_a_midi_instrument_renders_its_own_notes_and_release_tail() {
+    use crate::midi_note_edit::{hirari_midi_snapshot_store_publish, ScheduledMidiNoteFfi};
+
+    let mut fixture = TrackFreezeEngine::new();
+    let other_track = fixture.engine().add_track(1);
+    fixture.track = fixture.engine().add_track(1);
+    let rate = fixture.engine().get_sample_rate() as u32;
+    let start = u64::from(rate) / 2;
+    let end = u64::from(rate);
+    let notes = [
+        ScheduledMidiNoteFfi {
+            track_id: other_track,
+            pitch: 54,
+            velocity: 100,
+            length_samples: end * 6,
+            probability: 100,
+            ..Default::default()
+        },
+        ScheduledMidiNoteFfi {
+            track_id: fixture.track,
+            pitch: 69,
+            velocity: 110,
+            start_sample: start,
+            length_samples: end - start,
+            probability: 100,
+            ..Default::default()
+        },
+    ];
+    let store = fixture.engine().get_core().midi_snapshot_store() as *mut _;
+    assert!(unsafe { hirari_midi_snapshot_store_publish(store, notes.as_ptr(), notes.len()) });
+    assert!(fixture.engine().freeze_track_to_project_end(fixture.track, rate));
+    assert_eq!(fixture.total_samples(), end + u64::from(rate) * crate::track_freeze_host::FREEZE_TAIL_SECONDS);
+    let peak = |range: std::ops::Range<u64>| {
+        range.map(|i| fixture.current_sample(0, i as u32).abs()).fold(0.0_f32, f32::max)
+    };
+    assert_eq!(peak(0..start), 0.0);
+    assert!(peak(start..end) > 0.01);
+    assert!(peak(end..end + 1024) > 0.001);
+    assert_eq!(peak(fixture.total_samples() - 512..fixture.total_samples()), 0.0);
+}
+
+#[test]
+fn midi_edits_undo_and_redo_invalidate_only_the_changed_track_freeze() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let first = core.add_midi_track();
+    let second = core.add_midi_track();
+    assert_ne!(first, second);
+    let rate = core.get_sample_rate() as u32;
+    let engine = core.engine_opt().unwrap();
+    core.set_midi_note(first, 60, 100, 0, 2048);
+    core.set_midi_note(second, 67, 100, 0, 2048);
+    assert!(engine.freeze_track(first, 4096, rate));
+    assert!(engine.freeze_track(second, 4096, rate));
+
+    core.set_midi_note(first, 60, 100, 0, 2048);
+    assert!(engine.is_track_frozen(first), "an unchanged note keeps the cache");
+    core.set_midi_note(first, 60, 90, 0, 2048);
+    assert!(!engine.is_track_frozen(first));
+    assert!(engine.is_track_frozen(second));
+
+    assert!(engine.freeze_track(first, 4096, rate));
+    core.undo();
+    assert!(!engine.is_track_frozen(first));
+    assert!(engine.is_track_frozen(second));
+
+    assert!(engine.freeze_track(first, 4096, rate));
+    core.redo();
+    assert!(!engine.is_track_frozen(first));
+    assert!(engine.is_track_frozen(second));
+}
+
+#[test]
+fn unfreezing_during_playback_chases_only_the_released_track() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let thawed = core.add_midi_track();
+    let continuous = core.add_midi_track();
+    let rate = core.get_sample_rate();
+    let driver = core.engine_opt().unwrap();
+    let engine = driver.get_core();
+    for id in [thawed, continuous] {
+        core.set_midi_note(id, 69, 100, 0, rate as u64);
+    }
+    assert!(driver.freeze_track(thawed, rate as u64, rate as u32));
+
+    let runtime = |track| {
+        let session = crate::track_session::TrackSession::open(engine.host(), track).unwrap();
+        crate::track_runtime::runtime(session.runtime()).unwrap()
+    };
+    let live = runtime(thawed);
+    let uninterrupted = runtime(continuous);
+    const FRAMES: usize = 512;
+    let run_block = || {
+        let mut left = [0.0; FRAMES];
+        let mut right = [0.0; FRAMES];
+        let mut buffers = [left.as_mut_ptr(), right.as_mut_ptr()];
+        unsafe { engine.process_block_direct(buffers.as_mut_ptr(), 2, FRAMES as u32) };
+    };
+    unsafe { crate::engine_block_host::hirari_engine_block_set_playing(engine.block(), 1) };
+    run_block();
+    run_block();
+    let tap = uninterrupted.work(FRAMES as u32).unwrap();
+    let (penultimate, last) = unsafe { (*tap.left.add(FRAMES - 2), *tap.left.add(FRAMES - 1)) };
+    let expected_next = 2.0 * (std::f64::consts::TAU * 440.0 / rate).cos() * f64::from(last)
+        - f64::from(penultimate);
+
+    assert!(core.unfreeze_track(thawed));
+    run_block();
+    let tap = live.work(FRAMES as u32).unwrap();
+    assert!(unsafe { std::slice::from_raw_parts(tap.left, FRAMES) }
+        .iter().any(|sample| sample.abs() > 0.01));
+    let next = unsafe { *uninterrupted.work(FRAMES as u32).unwrap().left };
+    assert!((f64::from(next) - expected_next).abs() < 1e-5,
+        "the other instrument's sustained note must keep its phase");
+    assert_eq!(core.get_playhead(), (3 * FRAMES) as u64);
+    assert!(core.try_set_playing(false));
 }
 
 #[test]
@@ -392,14 +851,8 @@ fn repeated_freezes_retire_down_to_the_current_render() {
     for total in [512_u64, 1_024, 2_048] {
         assert!(freeze(host, fixture.track, total, 48_000));
         assert_eq!(fixture.total_samples(), total);
+        assert_eq!(fixture.retained(), 1);
     }
-    // Each freeze replaced the snapshot, so two superseded renders are waiting
-    // alongside the current one until the control side collects them.
-    assert_eq!(fixture.retained(), 3);
-    unsafe {
-        crate::track_frozen_store::hirari_track_frozen_store_retire(fixture.frozen());
-    }
-    assert_eq!(fixture.retained(), 1);
     assert!(fixture.is_frozen());
 }
 

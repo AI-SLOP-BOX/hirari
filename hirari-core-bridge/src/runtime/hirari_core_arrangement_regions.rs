@@ -57,6 +57,56 @@ fn shifted_sample(sample: u64, delta: i128) -> Option<u64> {
 }
 
 impl HirariCore {
+    /// Move the live region and any region-bound MIDI as a single undo step.
+    pub fn move_audio_region_to_track(&self, source: u32, destination: u32, region: u32, delta_beats: f64) -> bool {
+        if source == destination || region == 0 || !delta_beats.is_finite() {
+            return false;
+        }
+        let Some(engine) = self.engine_opt() else { return false; };
+        if !matches!(engine.get_core().track_type_for_id(destination),
+            Some(crate::engine_track::TRACK_TYPE_AUDIO | crate::engine_track::TRACK_TYPE_VOCAL))
+        {
+            return false;
+        }
+        // A comp take binds track identity and recorded ranges as a unit.
+        let Ok(comp) = self.comping.lock() else { return false; };
+        if comp.takes.iter().any(|take| take.regions.iter().any(|link| link.track_id == source && link.region_id == region)) {
+            return false;
+        }
+        drop(comp);
+        let Some(old_start) = arrangement_region_states(self).and_then(|states| states.into_iter()
+            .find(|item| item.track_id == source && item.region_id == region).map(|item| item.start_sample)) else {
+            return false;
+        };
+        let start = if delta_beats == 0.0 { old_start } else {
+            self.beats_to_samples((self.samples_to_beats(old_start) + delta_beats).max(0.0))
+        };
+        let delta = i128::from(start) - i128::from(old_start);
+        // The region and its MIDI links share a rollback boundary. Leave an
+        // existing edit transaction to its owner.
+        if engine.is_undo_transaction_active() {
+            return false;
+        }
+        self.begin_undo_transaction("Move Region Between Tracks");
+        if !engine.is_undo_transaction_active() {
+            return false;
+        }
+        let moved = crate::region_edit_host::transfer_region(engine.get_core().host(), source, destination, region, start);
+        let moved = moved && self.mutate_midi_note_contracts(true, |notes| {
+            for note in notes.iter_mut().filter(|note| note.track_id == source && note.region_id == region) {
+                let Some(target) = shifted_sample(note.start_sample, delta) else { return false; };
+                note.track_id = destination;
+                note.start_sample = target;
+            }
+            true
+        });
+        if !moved {
+            let _ = self.abort_undo_transaction();
+            return false;
+        }
+        self.end_undo_transaction()
+    }
+
     pub(crate) fn move_region_to_sample(&self, tid: u32, rid: u32, start_sample: u64) -> bool {
         tid != 0
             && rid != 0

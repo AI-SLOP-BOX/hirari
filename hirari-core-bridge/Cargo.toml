@@ -32,6 +32,9 @@ hirari-plugin-protocol = { path = "../hirari-plugin-protocol" }
 # without reintroducing a C++ lifecycle layer.
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8.9"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The macOS device host is owned by Rust. `coreaudio-rs` supplies the typed
 # AudioUnit scope/element enums; `coreaudio-sys` is the raw HAL/MIDI surface.

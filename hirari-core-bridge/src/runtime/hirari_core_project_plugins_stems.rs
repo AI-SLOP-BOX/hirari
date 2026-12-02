@@ -2,9 +2,6 @@
 use super::*;
 
 impl HirariCore {
-    /// Render one WAV per project track by selecting each track through a
-    /// render-only solo state. The selection is never added to Undo/Redo and
-    /// the original solo state is restored even when a stem fails.
     /// Phase 1 of a stems export: validate the whole batch, derive every
     /// destination through the one shared naming policy, and park the queue
     /// on the core.
@@ -36,6 +33,9 @@ impl HirariCore {
         let output_dir_path = std::path::Path::new(output_dir);
         if !output_dir_path.is_dir() {
             return "{\"code\":\"invalid_stem_output_directory\",\"retryable\":false}".to_owned();
+        }
+        if self.recording_preview_active() {
+            return "{\"code\":\"recording_active\",\"retryable\":true}".to_owned();
         }
         let Ok(_transaction) = self.project_transaction.lock() else {
             return "{\"code\":\"project_transaction_busy\",\"retryable\":true}".to_owned();
@@ -107,7 +107,10 @@ impl HirariCore {
         // Otherwise a pre-existing second stem would cause the first stem to
         // render and then be deleted during rollback, making a dry-run look
         // destructive and needlessly exercising the audio graph.
-        if let Some((_, existing)) = planned.iter().find(|(_, path)| path.exists()) {
+        if let Some((_, existing)) = planned
+            .iter()
+            .find(|(_, path)| std::fs::symlink_metadata(path).is_ok())
+        {
             return serde_json::json!({
                 "code": "stem_output_exists",
                 "path": existing,
@@ -117,17 +120,18 @@ impl HirariCore {
             .to_string();
         }
 
-        engine.set_offline_render_tail_seconds(Self::bounded_render_tail_seconds(tail_seconds));
-        engine.set_offline_render_options(pre_fader, include_inserts);
-
         match self.stem_batch.lock() {
             Ok(mut parked) => {
-                // A batch that was started and never settled still owns its
-                // published files; drop them rather than leak them.
-                if let Some(mut abandoned) = parked.take() {
-                    abandoned.rollback();
+                if parked.is_some() {
+                    return r#"{"code":"stem_batch_busy","retryable":true}"#.to_owned();
                 }
-                let batch = crate::stem_export::StemBatchState::new(planned, format);
+                let batch = crate::stem_export::StemBatchState::new(
+                    planned,
+                    format,
+                    (Self::bounded_render_tail_seconds(tail_seconds) * 1000.0) as u32,
+                    pre_fader,
+                    include_inserts,
+                );
                 let total = batch.progress().1;
                 *parked = Some(batch);
                 serde_json::json!({"ok": true, "total": total, "format": format}).to_string()
@@ -136,9 +140,8 @@ impl HirariCore {
         }
     }
 
-    /// Phase 2: arm the render target for the next stem and report the file
-    /// the surface has to render. A finished batch returns its outputs and is
-    /// cleared from the core.
+    /// Phase 2: report the next stem. A finished batch returns its outputs
+    /// and is cleared from the core.
     pub fn stem_batch_next(&self) -> String {
         let mut parked = match self.stem_batch.lock() {
             Ok(parked) => parked,
@@ -165,25 +168,6 @@ impl HirariCore {
                 return "{\"code\":\"stem_batch_not_started\",\"retryable\":false}".to_owned();
             }
         };
-        if !self
-            .engine_opt()
-            .is_some_and(|engine| engine.set_offline_render_target(track_id))
-        {
-            // Reported exactly as the blocking driver reported it when arming
-            // was folded into the render call, so no document changed shape.
-            batch.rollback();
-            *parked = None;
-            if let Some(engine) = self.engine_opt() {
-                engine.clear_offline_render_target();
-            }
-            return serde_json::json!({
-                "code": "stem_render_failed",
-                "message": format!("stem render failed for track {track_id}"),
-                "retryable": true,
-                "restored_render_target": true,
-            })
-            .to_string();
-        }
         let (rendered, total) = batch.progress();
         serde_json::json!({
             "ok": true,
@@ -197,7 +181,38 @@ impl HirariCore {
         .to_string()
     }
 
-    /// Phase 3: record the armed stem's result. A published stem has to
+    /// Starts the next stem on the bounce worker with the batch's settings.
+    pub fn start_stem_render_async_to(&self, output: &str, format: u32) -> bool {
+        self.render_next_stem(output, format, true)
+    }
+
+    fn render_next_stem(&self, output: &str, format: u32, asynchronous: bool) -> bool {
+        let Ok(parked) = self.stem_batch.lock() else {
+            return false;
+        };
+        let Some(batch) = parked.as_ref() else {
+            return false;
+        };
+        let Some((track_id, path)) = batch.next_target() else {
+            return false;
+        };
+        if batch.format() != format
+            || path.to_string_lossy() != output
+            || std::fs::symlink_metadata(&path).is_ok()
+        {
+            return false;
+        }
+        self.engine_opt().is_some_and(|engine| {
+            crate::get_unified_engine(engine).bounce_stem(
+                output,
+                format,
+                batch.render_options(track_id),
+                asynchronous,
+            )
+        })
+    }
+
+    /// Phase 3: record the current stem's result. A published stem has to
     /// validate as a WAV before the queue advances; a failed bounce or an
     /// unusable file rolls the whole batch back, so a failure never leaves a
     /// partial set of stems behind.
@@ -209,6 +224,21 @@ impl HirariCore {
         let Some(batch) = parked.as_mut() else {
             return "{\"code\":\"stem_batch_not_started\",\"retryable\":false}".to_owned();
         };
+        if !rendered {
+            if let Some((_, path)) = batch.next_target() {
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    batch.rollback();
+                    *parked = None;
+                    return serde_json::json!({
+                        "code": "stem_output_exists",
+                        "path": path,
+                        "retryable": false,
+                        "restored_render_target": true,
+                    })
+                    .to_string();
+                }
+            }
+        }
         // The armed stem is still the head of the queue: only `advance` moves it.
         let failure: Option<String> = match batch.next_target() {
             None => Some("stem batch had no armed target".to_owned()),
@@ -226,9 +256,6 @@ impl HirariCore {
         if let Some(message) = failure {
             batch.rollback();
             *parked = None;
-            if let Some(engine) = self.engine_opt() {
-                engine.clear_offline_render_target();
-            }
             return serde_json::json!({
                 "code": "stem_render_failed",
                 "message": message,
@@ -238,11 +265,6 @@ impl HirariCore {
             .to_string();
         }
 
-        // Drop the render-only target after every stem, so a batch that stops
-        // here and one that continues leave the engine in the same state.
-        if let Some(engine) = self.engine_opt() {
-            engine.clear_offline_render_target();
-        }
         if batch.is_complete() {
             let (outputs, format) = (batch.outputs(), batch.format());
             *parked = None;
@@ -259,17 +281,13 @@ impl HirariCore {
             .to_string()
     }
 
-    /// Aborts a batch: removes everything it published and clears the
-    /// render-only target, so a cancelled export leaves no partial stems.
+    /// Aborts a batch and removes the completed stems it published.
     pub fn stem_batch_abort(&self) -> String {
         match self.stem_batch.lock() {
             Ok(mut parked) => match parked.as_mut() {
                 Some(batch) => {
                     batch.rollback();
                     *parked = None;
-                    if let Some(engine) = self.engine_opt() {
-                        engine.clear_offline_render_target();
-                    }
                     serde_json::json!({"ok": true, "state": "aborted"}).to_string()
                 }
                 None => "{\"code\":\"stem_batch_not_started\",\"retryable\":false}".to_owned(),
@@ -293,7 +311,7 @@ impl HirariCore {
     /// Everything that decides *what* a stems export does — selection,
     /// naming, output validation, rollback — lives in `stem_batch_*`, which
     /// the GUI drives from its telemetry timer. This loop adds only the one
-    /// thing a blocking caller has: it renders each armed stem with the
+    /// thing a blocking caller has: it renders each stem with the
     /// engine's synchronous bounce instead of waiting on the engine's own
     /// bounce thread. The documents it returns are unchanged.
     pub fn bounce_stems_diagnostic_json(
@@ -349,9 +367,7 @@ impl HirariCore {
                             return stem_batch_unreadable();
                         }
                     };
-                    let rendered = self
-                        .engine_opt()
-                        .is_some_and(|engine| engine.bounce_project(output.as_str(), format));
+                    let rendered = self.render_next_stem(&output, format, false);
                     let settled = self.stem_batch_settle(rendered);
                     if !stem_batch_succeeded(&settled) {
                         return settled;

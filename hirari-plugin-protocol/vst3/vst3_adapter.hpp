@@ -121,7 +121,9 @@ public:
             Steinberg::kResultOk)
             return false;
         record.id = static_cast<uint32_t>(info.id);
-        record.flags = (info.flags & Steinberg::Vst::ParameterInfo::kCanAutomate) ? 1u : 2u;
+        record.flags =
+            ((info.flags & Steinberg::Vst::ParameterInfo::kCanAutomate) ? 1u : 0u) |
+            ((info.flags & Steinberg::Vst::ParameterInfo::kIsReadOnly) ? 2u : 0u);
         const double steps =
             info.stepCount > 0 ? static_cast<double>(info.stepCount) : 1.0;
         record.minValue = 0.0;

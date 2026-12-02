@@ -2,97 +2,288 @@
 use crate::ameui::*;
 
 impl HirariAmeApp {
-    /// Sample the engine on the UI thread and publish reactive state.
-    /// Drives the offline-render flow while a render or a stems batch is
-    /// in flight, mirroring the `telemetry_render` cadence: the
-    /// engine reports bounce progress/completion and the stems queue is
-    /// advanced here, never on the UI event path.
+    pub(in crate::ameui) fn audio_export_busy(&self) -> bool {
+        self.freeze_track_name.get().is_some()
+            || self.audio_export_request.borrow().is_some()
+            || self.render_in_place.borrow().is_some()
+            || self.audio_export_active.get()
+            || self.stem_export_active.get()
+            || self
+                .core
+                .as_ref()
+                .and_then(|core| core.get_bounce_status())
+                .is_some_and(|(state, _)| matches!(state, 1 | 2 | 6))
+    }
+
+    pub(in crate::ameui) fn choose_audio_export(&self, kind: AudioExportKind) {
+        if self.audio_export_busy() || self.save_dialog_open.get() || self.close_confirm.get() {
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        self.workspace_screen.set("PROJECT".to_owned());
+        self.show_spotlight.set(false);
+        self.audio_export_destination.set(None);
+        self.audio_export_cancelling.set(false);
+        if self.recording_active.get() || self.recording_processing.get() {
+            self.render_caption
+                .set("Finish recording before exporting audio".to_owned());
+            return;
+        }
+        let range = if matches!(kind, AudioExportKind::Cycle) {
+            let start = core.beats_to_samples(f64::from(self.cycle_start_beats.get()));
+            let end = core.beats_to_samples(f64::from(self.cycle_end_beats.get()));
+            if start >= end {
+                self.render_caption
+                    .set("Set a cycle range before exporting it".to_owned());
+                return;
+            }
+            Some(start..end)
+        } else {
+            None
+        };
+        self.audio_export_request.replace(Some(AudioExportRequest {
+            kind,
+            format: self.export_format.get(),
+            tail_seconds: render_tail_seconds(self.export_tail_index.get() as i32),
+            range,
+        }));
+        self.render_caption
+            .set("Choosing an export destination…".to_owned());
+        let result = self.audio_export_dialog_result.clone();
+        let respond = move |path| {
+            if let Ok(mut slot) = result.lock() {
+                *slot = Some(path);
+            }
+        };
+        let project_path = self.project_path.borrow();
+        let project = project_path.as_deref().map(std::path::Path::new);
+        let mut dialog = ame_ui::platform::NativeFileDialog::new();
+        if let Some(folder) = project.and_then(std::path::Path::parent) {
+            dialog = dialog.set_directory(folder);
+        }
+        match kind {
+            AudioExportKind::Stems => dialog.pick_folder_async(respond),
+            AudioExportKind::Mix | AudioExportKind::Cycle => {
+                let name = project
+                    .and_then(std::path::Path::file_stem)
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("Untitled");
+                let suffix = if matches!(kind, AudioExportKind::Cycle) {
+                    "cycle"
+                } else {
+                    "mix"
+                };
+                dialog
+                    .set_file_name(format!("{name}-{suffix}.wav"))
+                    .add_filter("WAV audio", &["wav"])
+                    .save_file_async(respond);
+            }
+        }
+    }
+
+    pub(in crate::ameui) fn poll_audio_export_dialog(&self, core: &HirariCore) {
+        let result = self
+            .audio_export_dialog_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(destination) = result else { return };
+        let Some(request) = self.audio_export_request.take() else {
+            return;
+        };
+        let Some(mut destination) = destination else {
+            self.render_caption.set("Export cancelled".to_owned());
+            return;
+        };
+        if !matches!(request.kind, AudioExportKind::Stems) && destination.extension().is_none() {
+            destination.set_extension("wav");
+        }
+        self.audio_export_destination.set(Some(destination.clone()));
+        if self.recording_active.get() || self.recording_processing.get() {
+            self.render_caption
+                .set("Finish recording before exporting audio".to_owned());
+            return;
+        }
+        if matches!(request.kind, AudioExportKind::Stems) {
+            self.start_stem_export(core, &destination, request.format, request.tail_seconds);
+            return;
+        }
+        match core.queue_audio_export(
+            &destination,
+            request.format,
+            request.range,
+            request.tail_seconds,
+        ) {
+            Ok(()) => {
+                self.audio_export_active.set(true);
+                self.render_caption
+                    .set(format!("{} export queued", range_label(request.kind)));
+            }
+            Err(error) => self
+                .render_caption
+                .set(format!("Could not start export: {error}")),
+        }
+    }
+
+    fn start_stem_export(
+        &self,
+        core: &HirariCore,
+        directory: &std::path::Path,
+        format: u32,
+        tail: f32,
+    ) {
+        let Some(directory) = directory.to_str() else {
+            self.render_caption
+                .set("The output folder must be valid UTF-8".to_owned());
+            return;
+        };
+        let prepared = core.stem_batch_prepare(directory, format, &[], tail, false, true);
+        if let Some(reason) = prepare_rejected(&prepared) {
+            self.render_caption.set(reason);
+        } else {
+            self.queue_next_stem(core, "Stem export started".to_owned());
+        }
+    }
+
+    pub(in crate::ameui) fn queue_next_stem(&self, core: &HirariCore, caption: String) {
+        match stem_step(&core.stem_batch_next()) {
+            StemStep::Ready { output, format, .. } if kick_stem(core, &output, format) => {
+                self.stem_export_active.set(true);
+                self.render_caption.set(caption);
+            }
+            step => {
+                core.stem_batch_abort();
+                self.stem_export_active.set(false);
+                let reason = match step {
+                    StemStep::Failed(reason) => reason,
+                    StemStep::Ready { output, .. } => {
+                        format!("Could not queue {}", output.display())
+                    }
+                    _ => "Stem export queue is invalid".to_owned(),
+                };
+                self.render_caption.set(reason);
+            }
+        }
+    }
+
+    pub(in crate::ameui) fn cancel_audio_export(&self) {
+        let Some(core) = &self.core else { return };
+        let stems = self.stem_export_active.get();
+        if self.render_in_place.borrow().as_ref().is_some_and(|job| job.decoding.is_some()) {
+            self.audio_export_cancelling.set(true);
+            self.set_transport_feedback("Cancelling render in place…".to_owned());
+            return;
+        }
+        if (self.audio_export_active.get() || stems)
+            && (core.cancel_render()
+                || (stems
+                    && core
+                        .get_bounce_status()
+                        .is_some_and(|(state, _)| state == 3)))
+        {
+            self.audio_export_cancelling.set(true);
+            self.render_caption.set("Cancelling export…".to_owned());
+            if self.render_in_place.borrow().is_some() {
+                self.set_transport_feedback("Cancelling render in place…".to_owned());
+            }
+        }
+    }
+
     pub(in crate::ameui) fn poll_render(&mut self) {
+        self.poll_render_in_place_import();
+        let stems = self.stem_export_active.get();
+        if !stems && !self.audio_export_active.get() {
+            return;
+        }
         let Some(core) = self.core.clone() else {
             return;
         };
-        let Some((state, progress)) = core.get_bounce_status() else {
+        let Some(snapshot) = core.bounce_snapshot() else {
             return;
         };
-        match state {
+        if self.render_in_place.borrow().is_some() && matches!(snapshot.state, 3..=5) {
+            self.finish_render_in_place_bounce(&core, snapshot.state == 3);
+            return;
+        }
+        match snapshot.state {
+            3 if stems => match stem_step(&core.stem_batch_settle(true)) {
+                StemStep::StemDone { .. } if self.audio_export_cancelling.get() => {
+                    core.stem_batch_abort();
+                    self.stem_export_active.set(false);
+                    self.render_caption.set("Export cancelled".to_owned());
+                }
+                StemStep::StemDone { rendered, total } => self.queue_next_stem(
+                    &core,
+                    format!("Exported stem {rendered} of {total} · Next queued"),
+                ),
+                StemStep::Complete { outputs, .. } => {
+                    self.stem_export_active.set(false);
+                    self.render_caption
+                        .set(format!("Exported {} stems", outputs.len()));
+                }
+                step => {
+                    core.stem_batch_abort();
+                    self.stem_export_active.set(false);
+                    self.render_caption.set(match step {
+                        StemStep::Failed(reason) => reason,
+                        _ => "Stem export reported an unexpected result".to_owned(),
+                    });
+                }
+            },
             3 => {
-                if !self.stem_export_active.get() {
-                    self.render_caption.set("RENDER COMPLETE".to_owned());
-                    return;
-                }
-                match stem_step(&core.stem_batch_settle(true)) {
-                    StemStep::StemDone { rendered, total } => {
-                        match stem_step(&core.stem_batch_next()) {
-                            StemStep::Ready { output, format, .. } => {
-                                if kick_stem(&core, &output, format) {
-                                    self.render_caption.set(format!(
-                                        "STEM {rendered} OF {total} COMPLETE · NEXT QUEUED"
-                                    ));
-                                } else {
-                                    core.stem_batch_abort();
-                                    self.stem_export_active.set(false);
-                                    self.render_caption.set(format!(
-                                        "could not queue stem {} of {total}",
-                                        rendered + 1
-                                    ));
-                                }
-                            }
-                            StemStep::Failed(reason) => {
-                                core.stem_batch_abort();
-                                self.stem_export_active.set(false);
-                                self.render_caption.set(reason);
-                            }
-                            _ => {
-                                core.stem_batch_abort();
-                                self.stem_export_active.set(false);
-                                self.render_caption
-                                    .set("stem export queue is invalid".to_owned());
-                            }
-                        }
-                    }
-                    StemStep::Complete { outputs, .. } => {
-                        self.stem_export_active.set(false);
-                        self.render_caption
-                            .set(format!("STEM EXPORT COMPLETE · {} FILES", outputs.len()));
-                    }
-                    StemStep::Failed(reason) => {
-                        self.stem_export_active.set(false);
-                        self.render_caption.set(reason);
-                    }
-                    StemStep::Ready { .. } => {
-                        core.stem_batch_abort();
-                        self.stem_export_active.set(false);
-                        self.render_caption
-                            .set("stem export reported an unexpected state".to_owned());
-                    }
-                }
+                self.audio_export_active.set(false);
+                self.render_caption.set("Audio exported".to_owned());
             }
             4 => {
-                if self.stem_export_active.get() {
-                    let reason = match stem_step(&core.stem_batch_settle(false)) {
-                        StemStep::Failed(reason) => reason,
-                        _ => "native stem render failed".to_owned(),
-                    };
-                    self.render_caption.set(reason);
+                let reason = core
+                    .audio_export_failure()
+                    .unwrap_or("The audio engine could not render the export");
+                let message = if stems {
+                    match stem_step(&core.stem_batch_settle(false)) {
+                        StemStep::Failed(detail) => format!("{reason} · {detail}"),
+                        _ => reason.to_owned(),
+                    }
+                } else if self
+                    .audio_export_destination
+                    .get()
+                    .is_some_and(|path| std::fs::symlink_metadata(path).is_ok())
+                {
+                    format!("{reason}. A file already exists at the destination.")
                 } else {
-                    self.render_caption.set("RENDER FAILED".to_owned());
-                }
+                    reason.to_owned()
+                };
+                self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
+                self.render_caption.set(format!("Export failed: {message}"));
             }
             5 => {
-                if self.stem_export_active.get() {
+                if stems {
                     core.stem_batch_abort();
                 }
+                self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
-                self.render_caption.set("RENDER CANCELLED".to_owned());
+                self.render_caption.set("Export cancelled".to_owned());
             }
-            1 | 2 => {
-                self.render_caption.set(format!(
-                    "RENDERING {:.0}%",
-                    progress.clamp(0.0, 1.0) * 100.0
-                ));
+            1 | 2 if !self.audio_export_cancelling.get() => {
+                if snapshot.progress_available {
+                    let percent = snapshot.progress * 100.0;
+                    let message = if let Some((rendered, total)) = core.stem_batch_progress() {
+                        format!("Rendering stem {} of {total} · {percent:.0}%", rendered + 1)
+                    } else {
+                        format!("Rendering {percent:.0}%")
+                    };
+                    self.render_caption.set(message);
+                } else {
+                    self.render_caption.set("Rendering…".to_owned());
+                }
+            }
+            6 if !self.audio_export_cancelling.get() => {
+                self.render_caption.set("Export paused".to_owned())
             }
             _ => {}
+        }
+        if !self.audio_export_active.get() && !self.stem_export_active.get() {
+            self.audio_export_cancelling.set(false);
         }
     }
 
@@ -161,7 +352,10 @@ impl HirariAmeApp {
                 crate::ui_shared::moufu_layout::publish_project_snapshot(
                     &publisher,
                     &core,
-                    Vec::new(),
+                    core.audio_input_assignments()
+                        .into_iter()
+                        .map(|assignment| (assignment.track_id, assignment.channels))
+                        .collect(),
                     true,
                 );
                 if let Ok(mut last) = self.moufu_last_revision.lock() {
@@ -378,5 +572,164 @@ impl HirariAmeApp {
                 _ => {}
             }
         }
+    }
+}
+
+fn range_label(kind: AudioExportKind) -> &'static str {
+    match kind {
+        AudioExportKind::Mix => "Mix",
+        AudioExportKind::Cycle => "Cycle",
+        AudioExportKind::Stems => "Stem",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn destination() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("hirari-export-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn invoke(app: &mut HirariAmeApp, action_id: &str) {
+        app.on_event(&AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: action_id.to_owned(),
+            value: None,
+        });
+    }
+
+    fn wait_for_dialog(app: &HirariAmeApp, core: &HirariCore) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.audio_export_request.borrow().is_some() && Instant::now() < deadline {
+            app.poll_audio_export_dialog(core);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            app.audio_export_request.borrow().is_none(),
+            "picker callback timed out"
+        );
+    }
+
+    fn wait_for_render(app: &mut HirariAmeApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.audio_export_busy() && Instant::now() < deadline {
+            app.poll_render();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !app.audio_export_busy(),
+            "export did not reach a terminal state"
+        );
+    }
+
+    #[test]
+    fn cycle_export_keeps_the_selected_path_format_and_frame_range() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.cycle_start_beats.set(1.0);
+        app.cycle_end_beats.set(1.5);
+        app.export_format.set(3);
+        app.export_tail_index.set(5);
+        let dir = destination();
+        let path = dir.join("chosen cycle.wav");
+
+        ame_ui::platform::test_hooks::set_next_save_dialog(dir.join("chosen cycle"));
+        invoke(&mut app, "export.bounce_selection");
+        // The picker must retain the initial settings even if state changes
+        // before its result is delivered back to the UI.
+        app.export_format.set(0);
+        app.cycle_end_beats.set(6.0);
+        wait_for_dialog(&app, &core);
+        assert!(app.audio_export_active.get());
+        wait_for_render(&mut app);
+        assert_eq!(app.render_caption.get(), "Audio exported");
+        assert_eq!(app.audio_export_destination.get(), Some(path.clone()));
+        let wav = std::fs::read(&path).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        let fmt_chunk = wav.windows(4).position(|window| window == b"fmt ").unwrap();
+        assert_eq!(
+            u16::from_le_bytes(wav[fmt_chunk + 22..fmt_chunk + 24].try_into().unwrap()),
+            24
+        );
+        let chunk = wav.windows(4).position(|window| window == b"data").unwrap();
+        let data_len = u32::from_le_bytes(wav[chunk + 4..chunk + 8].try_into().unwrap());
+        let frames = core.beats_to_samples(1.5) - core.beats_to_samples(1.0);
+        assert_eq!(u64::from(data_len), frames * 2 * 3);
+
+        ame_ui::platform::test_hooks::set_next_save_dialog(&path);
+        invoke(&mut app, "spotlight.render master");
+        wait_for_dialog(&app, &core);
+        assert!(app.render_caption.get().contains("already exists"));
+        assert_eq!(std::fs::read(&path).unwrap(), wav);
+        app.poll_render();
+        assert!(app.render_caption.get().contains("already exists"));
+
+        let mix = dir.join("separate mix.wav");
+        app.export_format.set(2);
+        app.export_tail_index.set(1);
+        ame_ui::platform::test_hooks::set_next_save_dialog(&mix);
+        invoke(&mut app, "export.render");
+        wait_for_dialog(&app, &core);
+        wait_for_render(&mut app);
+        assert_eq!(app.render_caption.get(), "Audio exported");
+        assert_eq!(app.audio_export_destination.get(), Some(mix.clone()));
+        assert!(core.validate_render_output(mix.to_str().unwrap(), false));
+        if let Ok(shot) = std::env::var("HIRARI_AUDIO_EXPORT_SHOT") {
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1240,
+                    height: 806,
+                },
+            )
+            .unwrap();
+            harness.set_full_bleed(true).unwrap();
+            harness
+                .render_frame_png(std::path::Path::new(&shot))
+                .unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_between_stems_rolls_back_the_already_published_stem() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        assert_ne!(core.add_audio_track(), 0);
+        assert_ne!(core.add_audio_track(), 0);
+        let dir = destination();
+        app.export_tail_index.set(0);
+        ame_ui::platform::test_hooks::set_next_folder_dialog(&dir);
+        invoke(&mut app, "export.stems");
+        wait_for_dialog(&app, &core);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !core
+            .get_bounce_status()
+            .is_some_and(|(state, _)| state == 3)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(core.get_bounce_status().unwrap().0, 3);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        invoke(&mut app, "export.cancel");
+        wait_for_render(&mut app);
+        assert_eq!(app.render_caption.get(), "Export cancelled");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

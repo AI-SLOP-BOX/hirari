@@ -17,9 +17,9 @@ const MAX_FRAMES: usize = 8192;
 const MAX_CHANNELS: usize = 2;
 const CORE_EVENT_SPACE: u16 = 0;
 const EVENT_PARAM_VALUE: u16 = 5;
-const EVENT_MIDI: u16 = 2;
-const EVENT_MIDI_SYSEX: u16 = 6;
-const EVENT_MIDI2: u16 = 10;
+const EVENT_MIDI: u16 = 10;
+const EVENT_MIDI_SYSEX: u16 = 11;
+const EVENT_MIDI2: u16 = 12;
 const OUTPUT_MIDI_CAPACITY: usize = 1024;
 const OUTPUT_PAYLOAD_CAPACITY: usize = 256;
 const STATE_ERROR_OVERSIZE: u8 = 1;
@@ -135,12 +135,12 @@ struct EventParamValue {
     parameter_id: u32,
     _padding: u32,
     cookie: *mut c_void,
-    value: f64,
     note_id: i32,
     port_index: i16,
     channel: i16,
     key: i16,
-    _tail_padding: i16,
+    _tail_padding: [u8; 6],
+    value: f64,
 }
 
 impl Default for EventParamValue {
@@ -152,10 +152,10 @@ impl Default for EventParamValue {
             cookie: ptr::null_mut(),
             value: 0.0,
             note_id: -1,
-            port_index: 0,
+            port_index: -1,
             channel: -1,
             key: -1,
-            _tail_padding: 0,
+            _tail_padding: [0; 6],
         }
     }
 }
@@ -195,8 +195,8 @@ struct ClapProcess {
     frames_count: u32,
     transport: *const c_void,
     audio_inputs: *const ClapAudioBuffer,
-    audio_inputs_count: u32,
     audio_outputs: *mut ClapAudioBuffer,
+    audio_inputs_count: u32,
     audio_outputs_count: u32,
     in_events: *const ClapInputEvents,
     out_events: *mut ClapOutputEvents,
@@ -236,8 +236,8 @@ pub struct ClapIStream {
 
 const _: () = assert!(core::mem::size_of::<ClapAudioBuffer>() == 32);
 const _: () = assert!(core::mem::offset_of!(ClapAudioBuffer, constant_mask) == 24);
-const _: () = assert!(core::mem::size_of::<ClapProcess>() == 72);
-const _: () = assert!(core::mem::offset_of!(ClapProcess, in_events) == 56);
+const _: () = assert!(core::mem::size_of::<ClapProcess>() == 64);
+const _: () = assert!(core::mem::offset_of!(ClapProcess, in_events) == 48);
 const _: () = assert!(core::mem::offset_of!(ClapPluginPrefix, process) == 72);
 const _: () = assert!(core::mem::size_of::<ClapStateExtension>() == 16);
 const _: () = assert!(core::mem::size_of::<ClapOStream>() == 16);

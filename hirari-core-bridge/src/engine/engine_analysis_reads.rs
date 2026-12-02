@@ -11,13 +11,13 @@ use crate::bounce_driver;
 use crate::channel_strip;
 use crate::dsp_utils::hirari_samples_to_milliseconds;
 use crate::effect_chain_host;
+use crate::engine_track_table;
 use crate::engine_block_host::{
     HirariEngineTelemetry, hirari_engine_block_device_block_frames,
     hirari_engine_block_device_sample_rate, hirari_engine_block_master_limiter,
     hirari_engine_block_track_table, hirari_engine_telemetry_active_index,
     hirari_engine_telemetry_snapshot,
 };
-use crate::engine_track_table::{self, HirariTrackSnapshot};
 use crate::AudioEngine;
 use crate::HirariUnifiedEngine;
 use crate::ffi::BridgeLoudness;
@@ -121,29 +121,21 @@ pub fn intelligence_dashboard_json(core: &HirariUnifiedEngine) -> String {
 /// Sections over the published graph's region spans, rendered through the
 /// pure presentation transforms in analysis_views.rs.
 pub fn song_structure_json(engine: &AudioEngine, core: &HirariUnifiedEngine) -> String {
-    let table = unsafe { hirari_engine_block_track_table(block_handle(core)) };
-    let mut published = HirariTrackSnapshot::default();
-    unsafe { engine_track_table::hirari_engine_track_snapshot(table, &mut published) };
-    let tracks = if published.active_tracks.is_null() {
-        &[]
-    } else {
-        unsafe {
-            std::slice::from_raw_parts(published.active_tracks, published.track_count as usize)
-        }
-    };
+    let graph = core.lock_tracks();
+    let tracks = core.published_tracks_live_locked();
     let mut region_starts = Vec::new();
     let mut max_len = 0u64;
-    for track in tracks {
+    for track in tracks.into_iter().take(engine_track_table::MAX_ACTIVE_TRACKS) {
         if track.is_null() {
             continue;
         }
-        let count = region_store::hirari_region_store_count(*track);
+        let count = region_store::hirari_region_store_count(track);
         for index in 0..count {
             let mut start = 0u64;
             let mut length = 0u64;
             if !unsafe {
                 region_store::hirari_region_store_span_at(
-                    *track,
+                    track,
                     index,
                     &mut start,
                     &mut length,
@@ -156,6 +148,7 @@ pub fn song_structure_json(engine: &AudioEngine, core: &HirariUnifiedEngine) -> 
             max_len = max_len.max(start.saturating_add(length));
         }
     }
+    drop(graph);
     let sample_rate = core.get_sample_rate();
     if region_starts.is_empty() {
         region_starts.push(0);
@@ -340,6 +333,22 @@ pub fn plugin_parameter_count(core: &HirariUnifiedEngine, tid: u32, plugin_index
             session.chain() as *const c_void,
             plugin_index,
         )
+    })
+}
+
+pub(crate) fn plugin_parameter_ids(core: &HirariUnifiedEngine, tid: u32, index: u32) -> Vec<u32> {
+    session(core, tid).map_or_else(Vec::new, |session| {
+        effect_chain_host::parameter_ids(session.chain() as *const c_void, index)
+    })
+}
+
+pub(crate) fn plugin_parameter_controls(
+    core: &HirariUnifiedEngine,
+    tid: u32,
+    index: u32,
+) -> Vec<crate::plugin_parameters::PluginParameterControl> {
+    session(core, tid).map_or_else(Vec::new, |session| {
+        effect_chain_host::parameter_controls(session.chain() as *const c_void, index)
     })
 }
 

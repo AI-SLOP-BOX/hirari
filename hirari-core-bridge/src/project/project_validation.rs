@@ -121,7 +121,7 @@ impl ProjectDocument {
         let bus_track_ids: HashSet<u32> = self
             .tracks
             .iter()
-            .filter(|track| track.track_type.eq_ignore_ascii_case("Bus"))
+            .filter(|track| matches!(track.track_type.as_str(), "Bus" | "Aux"))
             .map(|track| track.id)
             .collect();
         validate_audio_input_assignments(&self.audio_input_assignments, &track_ids)?;
@@ -487,8 +487,7 @@ impl ProjectDocument {
             if *aux_id == 0 || !aux_ids.insert(*aux_id) || !track_ids.contains(aux_id) {
                 bail!("Aux track metadata references an invalid or duplicate track");
             }
-            let track = self.tracks.iter().find(|track| track.id == *aux_id).expect("track id checked");
-            if !matches!(track.track_type.as_str(), "Aux" | "Bus") {
+            if !bus_track_ids.contains(aux_id) {
                 bail!("Aux metadata references a non-bus track {}", aux_id);
             }
         }

@@ -58,6 +58,16 @@ impl HirariCore {
     /// about. The legacy binary container remains a rollback and import
     /// format only (`save_project_legacy_native`).
     pub fn save_project(&self, path: &str) -> bool {
+        self.save_project_with_recording_acknowledgement(path, true)
+    }
+
+    /// Autosaves can be rotated or overwritten on project switches. Keep
+    /// their source recordings recoverable until an explicit project save.
+    pub fn save_project_autosave(&self, path: &str) -> bool {
+        self.save_project_with_recording_acknowledgement(path, false)
+    }
+
+    fn save_project_with_recording_acknowledgement(&self, path: &str, acknowledge: bool) -> bool {
         if path.trim().is_empty() {
             return false;
         }
@@ -80,6 +90,9 @@ impl HirariCore {
             .and_then(|mut document| {
                 Self::finalize_project_document_snapshot_v2(path, &mut document)?;
                 document.save_atomic(path)?;
+                if acknowledge {
+                    self.acknowledge_saved_recordings(path, &document);
+                }
                 Ok(())
             })
             .is_ok();
@@ -515,6 +528,7 @@ impl HirariCore {
             && self.load_comping_sidecar(path)
             && self.load_midi_sidecar(path);
         if loaded {
+            self.release_unsaved_recordings();
             if let Ok(mut history) = self.midi_lyric_history.lock() {
                 history.clear();
             }

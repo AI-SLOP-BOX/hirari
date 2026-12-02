@@ -125,15 +125,42 @@ pub(in crate::routing_edit_host) fn set_route_gain_with(
     true
 }
 
-pub(in crate::routing_edit_host) fn set_send_route_with(
+pub(in crate::routing_edit_host) enum SendHistory {
+    Current,
+    From(HirariRoutingEditPayload),
+    Preview,
+}
+
+pub(in crate::routing_edit_host) fn send_route_payload(
     ops: &HirariRoutingHostOps,
     host: *mut c_void,
     source_id: u32,
     dest_id: u32,
-    gain: f32,
-    pre_fader: bool,
-    enabled: bool,
+) -> Option<HirariRoutingEditPayload> {
+    let edge = query_edge(ops, host, source_id, dest_id)?;
+    Some(route_payload(
+        HIRARI_ROUTING_EDIT_SEND,
+        source_id,
+        dest_id,
+        edge.send_gain,
+        edge.send_gain > 0.0,
+        edge.send_pre_fader,
+    ))
+}
+
+fn same_send(before: &HirariRoutingEditPayload, after: &HirariRoutingEditPayload) -> bool {
+    before.enabled == after.enabled
+        && (!after.enabled
+            || ((before.gain - after.gain).abs() < 1.0e-6 && before.pre_fader == after.pre_fader))
+}
+
+pub(in crate::routing_edit_host) fn set_send_route_with(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+    edit: HirariRoutingEditPayload,
+    history: SendHistory,
 ) -> bool {
+    let HirariRoutingEditPayload { source_id, dest_id, gain, enabled, .. } = edit;
     if source_id >= MAX_ROUTING_NODES
         || dest_id >= MAX_ROUTING_NODES
         || source_id == dest_id
@@ -153,54 +180,40 @@ pub(in crate::routing_edit_host) fn set_send_route_with(
             return false;
         }
     }
-    let Some(before) = query_edge(ops, host, source_id, dest_id) else {
+    let Some(before) = send_route_payload(ops, host, source_id, dest_id) else {
         return false;
     };
-    let before_enabled = before.send_gain > 0.0;
-    if before_enabled == enabled
-        && (!enabled
-            || ((before.send_gain - gain).abs() < 1.0e-6 && before.send_pre_fader == pre_fader))
-    {
-        return false;
+    let changed = !same_send(&before, &edit);
+    if changed {
+        if before.enabled && edit.enabled && before.pre_fader == edit.pre_fader {
+            // A concurrent removal must not turn a gain write into a new send.
+            if !try_update_send_gain(ops, host, &edit) {
+                return false;
+            }
+        } else {
+            if !apply_route_payload(ops, host, &edit) {
+                return false;
+            }
+            let Some(after) = send_route_payload(ops, host, source_id, dest_id) else {
+                return false;
+            };
+            if !same_send(&after, &edit) {
+                return false;
+            }
+            publish_routes(ops, host);
+            mark_layout_changed(ops, host);
+        }
     }
-    if !apply_route_payload(
-        ops,
-        host,
-        &route_payload(HIRARI_ROUTING_EDIT_SEND, source_id, dest_id, gain, enabled, pre_fader),
-    ) {
-        return false;
-    }
-    let Some(after) = query_edge(ops, host, source_id, dest_id) else {
-        return false;
+    let baseline = match history {
+        SendHistory::Current => before,
+        SendHistory::From(initial) => initial,
+        SendHistory::Preview => return changed,
     };
-    if (after.send_gain > 0.0) != enabled {
-        return false;
+    if !same_send(&baseline, &edit) {
+        record_undo(ops, host, b"Audio Send\0", &[baseline], &[edit], false, false);
+        return true;
     }
-    record_undo(
-        ops,
-        host,
-        b"Audio Send\0",
-        &[route_payload(
-            HIRARI_ROUTING_EDIT_SEND,
-            source_id,
-            dest_id,
-            before.send_gain,
-            before_enabled,
-            before.send_pre_fader,
-        )],
-        &[route_payload(
-            HIRARI_ROUTING_EDIT_SEND,
-            source_id,
-            dest_id,
-            gain,
-            enabled,
-            pre_fader,
-        )],
-        false,
-        false,
-    );
-    publish_routes(ops, host);
-    true
+    changed
 }
 
 pub(in crate::routing_edit_host) fn set_feedback_route_with(

@@ -477,6 +477,7 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
 
             entry.state = payload.state;
 
+            entry.audio_revision = next_region_audio_revision();
             entry.path = path.clone();
 
             entry.name = path;

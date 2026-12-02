@@ -27,26 +27,50 @@ mod tests {
         std::env::set_var("HIRARI_LOG_DIR", dir.join("logs"));
         std::env::set_var("HIRARI_CONFIG_DIR", dir.join("config"));
         let context = ame_ui::app::StateContext::default();
-        let app = crate::ameui::create_app(&context, None, None);
-        let viewport = ame_ui::app::Viewport { width: 1600, height: 1000 };
+        let mut app = crate::ameui::create_app(&context, None, None);
+        if std::env::var_os("HIRARI_PREVIEW_TEMPLATE").is_some() {
+            assert!(
+                !app.show_genesis.get(),
+                "could not load the requested preview project"
+            );
+            let core = app.core.clone().expect("preview engine");
+            let expected = app
+                .tracks
+                .get()
+                .iter()
+                .flat_map(|track| &track.clips)
+                .filter(|clip| !clip.midi && clip.id > 0)
+                .count();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.clip_peaks.get().len() + app.failed_waveforms.len() < expected
+                && std::time::Instant::now() < deadline
+            {
+                app.poll_waveforms(&core);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            println!(
+                "Preview waveforms: {} of {expected}",
+                app.clip_peaks.get().len()
+            );
+        }
+        let dimension = |key, fallback| {
+            std::env::var(key)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(fallback)
+        };
+        let viewport = ame_ui::app::Viewport {
+            width: dimension("HIRARI_SHOT_WIDTH", 1240),
+            height: dimension("HIRARI_SHOT_HEIGHT", 806),
+        };
         let mut harness =
             ame_ui::testing::UiTestHarness::new(app, viewport).expect("harness must build");
-        // Two harness defaults lie about the production window: they keep the
-        // built-in 48px window chrome and cap content at AmeUI's 1240px
-        // default, while the native runtime honors the app's full-bleed and
-        // no-max-width opt-outs. Audit full bleed at the harness's effective
-        // 1240px content width and dispatch Resized so the app's percentage
-        // widths (nav, transport, output) are computed for the same window
-        // that is being measured. (AmeUI harness gap: draw_current never
-        // consults app.full_bleed_layout()/content_max_width().)
-        let audit_viewport = ame_ui::app::Viewport { width: 1240, height: 806 };
         harness
             .set_full_bleed(true)
             .expect("harness must accept full bleed");
         harness
-            .resize(audit_viewport)
+            .resize(viewport)
             .expect("harness must accept the audit viewport");
-        let _ = viewport;
         let out = std::env::var("HIRARI_SHOT").unwrap_or_else(|_| "/tmp/hirari-shot.png".into());
         // Optional cycle-brace probe: paint a requested loop range without
         // inventing an engine, so the brace can be audited in isolation.
@@ -68,9 +92,7 @@ mod tests {
                         "engine accepted the probe cycle range"
                     );
                     for _ in 0..5 {
-                        app.on_event(&ame_ui::event::AmeEvent::AppMessage(
-                            "tick".to_owned(),
-                        ));
+                        app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
                     }
                 }
                 // refresh() rebuilds the tree, so the TimelineView spec
@@ -127,12 +149,7 @@ mod tests {
                 let app = harness.app_mut();
                 app.tracks.get().first().and_then(|t| {
                     t.clips.iter().find_map(|c| {
-                        (!c.midi && c.id > 0).then_some((
-                            t.id,
-                            c.id,
-                            c.start_beat,
-                            c.length_beats,
-                        ))
+                        (!c.midi && c.id > 0).then_some((t.id, c.id, c.start_beat, c.length_beats))
                     })
                 })
             })() else {
@@ -198,9 +215,9 @@ mod tests {
                 // Pump the poll cadence exactly like the native ticker does,
                 // so async flows (template creation) reach their settle state.
                 for _ in 0..30 {
-                    harness.app_mut().on_event(&ame_ui::event::AmeEvent::AppMessage(
-                        "tick".to_owned(),
-                    ));
+                    harness
+                        .app_mut()
+                        .on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
                 }
             }
         }
@@ -220,7 +237,10 @@ mod tests {
                     .unwrap_or("?")
                     .to_string();
                 let metric = if let Some(m) = harness.layout_metrics(node.id) {
-                    format!("@ ({:.0},{:.0}) {:.0}x{:.0}", m.bounds[0], m.bounds[1], m.bounds[2], m.bounds[3])
+                    format!(
+                        "@ ({:.0},{:.0}) {:.0}x{:.0}",
+                        m.bounds[0], m.bounds[1], m.bounds[2], m.bounds[3]
+                    )
                 } else {
                     "@ unsized".to_string()
                 };
@@ -237,7 +257,10 @@ mod tests {
         }
         if std::env::var("HIRARI_SHOT_BOUNDS").is_ok() {
             let tree = harness.tree();
-            fn walk<'a>(node: &'a ame_ui::view::ViewNode, out: &mut Vec<(String, ame_ui::view::ViewId, String)>) {
+            fn walk<'a>(
+                node: &'a ame_ui::view::ViewNode,
+                out: &mut Vec<(String, ame_ui::view::ViewId, String)>,
+            ) {
                 let label = match &node.kind {
                     ame_ui::view::ViewKind::Text(text) => Some(text.clone()),
                     ame_ui::view::ViewKind::TextSized { text, .. } => Some(format!("[ts]{text}")),
@@ -260,8 +283,14 @@ mod tests {
                     let kind = match &node.kind {
                         ame_ui::view::ViewKind::Text(t) => format!("Text({t:?})"),
                         ame_ui::view::ViewKind::Caption(t) => format!("Caption({t:?})"),
-                        ame_ui::view::ViewKind::Button { label, .. } => format!("Button({label:?})"),
-                        other => format!("{other:?}").split('(').next().unwrap_or("?").to_string(),
+                        ame_ui::view::ViewKind::Button { label, .. } => {
+                            format!("Button({label:?})")
+                        }
+                        other => format!("{other:?}")
+                            .split('(')
+                            .next()
+                            .unwrap_or("?")
+                            .to_string(),
                     };
                     out.push(format!("{}{}", "  ".repeat(depth), kind));
                     if out.len() < 4000 {
@@ -289,9 +318,9 @@ mod tests {
                 if let Some(id) = harness.find_button(label) {
                     let _ = harness.click_button(id);
                     for _ in 0..10 {
-                        harness.app_mut().on_event(&ame_ui::event::AmeEvent::AppMessage(
-                            "tick".to_owned(),
-                        ));
+                        harness
+                            .app_mut()
+                            .on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
                     }
                 }
             }
@@ -299,10 +328,7 @@ mod tests {
         harness
             .render_frame_png(std::path::Path::new(&out))
             .expect("render must succeed");
-        println!(
-            "TRACKS {}",
-            harness.app().audit_track_count()
-        );
+        println!("TRACKS {}", harness.app().audit_track_count());
         println!("rendered {out}");
     }
 }

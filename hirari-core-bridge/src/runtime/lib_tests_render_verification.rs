@@ -198,6 +198,99 @@ fn offline_bounce_of_the_same_project_is_reproducible() {
 }
 
 #[test]
+fn offline_bounce_is_independent_of_live_transport_and_monitoring() {
+    use crate::bounce_plan::{BOUNCE_STATE_COMPLETED, BOUNCE_STATE_PAUSED};
+    use std::time::{Duration, Instant};
+
+    let _guard = native_engine_test_guard();
+    let directory = std::env::temp_dir().join(format!("hirari-bounce-transport-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let rate = core.get_sample_rate() as u32;
+    let source = directory.join("source.wav");
+    write_test_tone_wav(&source, rate, rate);
+    let track = core.add_audio_track();
+    assert!(core.add_region(track, source.to_str().unwrap(), 0.25));
+    let end = u64::from(rate) * 8;
+    let baseline = directory.join("baseline.wav");
+    let baseline_path = baseline.to_str().unwrap();
+    assert!(core.bounce_project_range(baseline_path, 2, 0, end));
+    assert!(core.validate_render_output(baseline_path, true));
+
+    core.set_playhead(777);
+    assert!(core.set_cycle_range(0, 128, true));
+    let output = directory.join("edited-transport.wav");
+    core.queue_audio_export(&output, 2, Some(0..end), 0.0).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !core.pause_render() {
+        assert!(Instant::now() < deadline, "export never became pausable");
+        std::thread::yield_now();
+    }
+    while core.get_bounce_status().unwrap().0 != BOUNCE_STATE_PAUSED {
+        assert!(Instant::now() < deadline, "export did not pause");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(core.get_playhead(), 777);
+    assert!(!core.is_playing());
+    assert!(core.start_recording_capture(rate as f32, 2, 128, 777)
+        .unwrap_err().to_string().contains("cancel the audio export"));
+    assert!(!core.freeze_track_to_project_end(track));
+
+    core.set_playhead(end + 256);
+    let engine = core.engine_opt().unwrap().get_core();
+    let mut left = [1.0; 256];
+    let mut right = [1.0; 256];
+    let mut buffers = [left.as_mut_ptr(), right.as_mut_ptr()];
+    // Simulate a running device without needing an audio server. Its cycle
+    // rewind must wait until the offline worker releases the graph.
+    unsafe {
+        crate::engine_block_host::hirari_engine_block_set_playing(engine.block(), 1);
+        engine.process_block_direct(buffers.as_mut_ptr(), 2, left.len() as u32);
+    }
+    assert!(left.iter().chain(&right).all(|&sample| sample == 0.0));
+    assert_eq!(core.get_playhead(), end + 256);
+    assert!(core.try_set_playing(false));
+    core.set_metronome_enabled(true);
+    core.set_test_tone(true);
+    assert!(core.resume_render());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while core.get_bounce_status().unwrap().0 != BOUNCE_STATE_COMPLETED {
+        assert!(Instant::now() < deadline, "export failed: {:?}", core.audio_export_failure());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(core.get_playhead(), end + 256);
+    assert!(!core.is_playing());
+    assert!(core.is_loop_enabled());
+    assert_eq!(std::fs::read(output).unwrap(), std::fs::read(baseline).unwrap());
+    core.start_recording_capture(rate as f32, 2, 128, 777).unwrap();
+    assert!(!core.freeze_track_to_project_end(track));
+    core.append_recording_preview(&[0.25, -0.25]).unwrap();
+    assert_eq!(core.stop_recording_preview().unwrap().samples, [0.25, -0.25]);
+
+    let session = crate::bounce_driver::bounce_session(engine.bounce_session_state() as *mut _)
+        .expect("live engine owns a bounce session");
+    {
+        let _freeze = session.reserve_freeze().expect("capture released the graph");
+        let during_freeze = directory.join("during-freeze.wav");
+        assert!(core.queue_audio_export(&during_freeze, 2, Some(0..end), 0.0).is_err());
+        assert!(core.start_recording_capture(rate as f32, 2, 128, 777)
+            .unwrap_err().to_string().contains("track freeze"));
+        left.fill(1.0);
+        right.fill(1.0);
+        let mut buffers = [left.as_mut_ptr(), right.as_mut_ptr()];
+        unsafe {
+            crate::engine_block_host::hirari_engine_block_set_playing(engine.block(), 1);
+            engine.process_block_direct(buffers.as_mut_ptr(), 2, left.len() as u32);
+        }
+        assert!(left.iter().chain(&right).all(|&sample| sample == 0.0));
+        assert_eq!(core.get_playhead(), end + 256);
+        assert!(core.try_set_playing(false));
+    }
+    assert!(core.freeze_track_to_project_end(track));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn cli_render_stems_path_is_audible_at_the_projects_sample_rate() {
     // Replicates `hirari render stems`: the same offline core, v2 load, then
     // `bounce_stems_diagnostic_json` — the native bounce graph the UI's
@@ -313,6 +406,63 @@ fn cli_render_stems_path_is_audible_at_the_projects_sample_rate() {
     let _ = std::fs::remove_file(&wav_path);
     let _ = std::fs::remove_file(&project_path);
     let _ = std::fs::remove_dir_all(&output_dir);
+}
+
+#[test]
+fn stem_batch_keeps_each_tail_and_leaves_normal_bounces_alone() {
+    let _guard = native_engine_test_guard();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("hirari-stem-options-{unique}"));
+    let stems = directory.join("stems");
+    std::fs::create_dir_all(&stems).unwrap();
+    let source = directory.join("source.wav");
+    write_test_tone_wav(&source, 44_100, 44_100);
+    let core = crate::HirariCore::new_offline().unwrap();
+    let first = core.add_audio_track();
+    let second = core.add_audio_track();
+    assert_ne!(first, second);
+    for track in [first, second] {
+        assert!(core.add_region(track, source.to_str().unwrap(), 0.0));
+    }
+    let before = directory.join("before.wav");
+    assert!(core.bounce_project(before.to_str().unwrap(), 0));
+    let before = std::fs::read(before).unwrap();
+
+    let prepared: serde_json::Value = serde_json::from_str(&core.stem_batch_prepare(
+        stems.to_str().unwrap(), 0, &[first, second], 0.25, true, false,
+    )).unwrap();
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let between = directory.join("between.wav");
+    let mut lengths = Vec::new();
+    for index in 0..2 {
+        let ready: serde_json::Value = serde_json::from_str(&core.stem_batch_next()).unwrap();
+        assert_eq!(ready["state"], "ready", "{ready}");
+        if index == 0 {
+            assert!(core.bounce_project(between.to_str().unwrap(), 0));
+            assert_eq!(std::fs::read(&between).unwrap(), before);
+        }
+        let output = ready["output"].as_str().unwrap();
+        assert!(core.start_stem_render_async_to(output, 0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let state = loop {
+            let state = core.get_bounce_status().unwrap().0;
+            if matches!(state, 3..=5) || std::time::Instant::now() >= deadline {
+                break state;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(state, 3);
+        lengths.push(std::fs::metadata(output).unwrap().len());
+        let settled: serde_json::Value =
+            serde_json::from_str(&core.stem_batch_settle(true)).unwrap();
+        assert_eq!(settled["ok"], true, "{settled}");
+    }
+    assert_eq!(lengths[0], lengths[1], "the second stem lost its tail");
+    assert_eq!(lengths[0], before.len() as u64 + 11_025 * 4);
+    let _ = std::fs::remove_dir_all(directory);
 }
 
 /// The CLI and the GUI used to carry separate stem filename sanitizers, and
@@ -740,6 +890,66 @@ fn step_sequencer_patterns_survive_a_v2_save_and_reload() {
     }
 
 #[test]
+fn mixer_send_drag_updates_the_rendered_bus_and_undo_restores_it() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().expect("offline mixer");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let dir = std::env::temp_dir().join(format!("hirari-send-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let media = dir.join("tone.wav");
+    write_test_tone_wav(&media, 48_000, 24_000);
+    let source = core.add_audio_track();
+    let bus = core.add_aux_track();
+    assert!(core.add_region(source, media.to_str().unwrap(), 0.0));
+    // The silent main fader lets the full mix measure just the pre-fader send.
+    assert!(core.set_volume(source, 0.0));
+    assert!(core.set_send_route(source, bus, 0.25, true, true));
+    let bounce = |name| {
+        let output = dir.join(name);
+        assert!(core.bounce_project(output.to_str().unwrap(), 0));
+        rms_probe(&std::fs::read(output).unwrap())
+    };
+    let before = bounce("before.wav");
+    assert!(before > 0.005, "pre-fader send must be audible");
+    let drag = core.begin_mixer_send_drag(source, bus).unwrap();
+    let depth = core.undo_depth();
+    let revision = core.project_state_revision();
+    assert!(core.preview_mixer_send_drag(drag, 0.50));
+    assert_eq!(core.undo_depth(), depth);
+    assert_ne!(core.project_state_revision(), revision);
+    let preview = bounce("preview.wav");
+    assert!((preview / before - 2.0).abs() < 0.02, "send preview RMS {preview}");
+
+    assert!(core.finish_mixer_send_drag(drag, 0.75));
+    let after = bounce("after.wav");
+    assert!((after / before - 3.0).abs() < 0.02, "released send RMS {after}");
+    assert_eq!(core.undo_depth(), depth + 1);
+
+    let project = dir.join("send.hirari");
+    core.save_project_v2(project.to_str().unwrap(), "Send Test", 120.0)
+        .unwrap();
+    let document = crate::project::ProjectDocument::load(project.to_str().unwrap()).unwrap();
+    assert!(document.render_targets.iter().any(|target| {
+        target.source_id == bus && target.kind == crate::project_contracts::RenderTargetKind::Bus
+    }));
+    let restored = crate::HirariCore::new_offline().unwrap();
+    restored.load_project_v2(project.to_str().unwrap()).unwrap();
+    let original_routes: Vec<serde_json::Value> = serde_json::from_str(&core.audio_routes_json()).unwrap();
+    let restored_routes: Vec<serde_json::Value> = serde_json::from_str(&restored.audio_routes_json()).unwrap();
+    assert_eq!(restored_routes, original_routes);
+    assert!(restored_routes.iter().any(|route| {
+        route["send"] == true && route["pre_fader"] == true && route["gain"] == 0.75
+    }));
+
+    let revision = core.project_state_revision();
+    core.undo();
+    assert_ne!(core.project_state_revision(), revision);
+    let undone = bounce("undone.wav");
+    assert!((undone / before - 1.0).abs() < 0.02, "restored send RMS {undone}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn send_fader_tap_is_pinned_pre_and_post() {
     // Pin where the send taps are copied relative to the channel strip
     // (finalize_track_output): a PRE-fader send must carry the source's full
@@ -1162,4 +1372,23 @@ fn compressor_gr_amplitude_flows_through_the_batch_snapshot() {
         (gr - 1.0).abs() < 1.0e-3,
         "an idle compressor must read unity, got {gr}"
     );
+}
+
+#[test]
+fn midi_playback_range_starting_during_a_sustained_note_renders_audio() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("engine");
+    let track = core.add_instrument_track();
+    assert_ne!(track, 0);
+    let note_start = core.beats_to_samples(1.0);
+    let note_end = core.beats_to_samples(9.0);
+    core.set_midi_note(track, 45, 100, note_start, note_end - note_start);
+
+    let path = std::env::temp_dir().join(format!("hirari-midi-chase-{}.wav", std::process::id()));
+    let path_str = path.to_str().unwrap();
+    assert!(core.bounce_project_range(
+        path_str, 0, core.beats_to_samples(4.0), core.beats_to_samples(5.0),
+    ));
+    assert!(core.validate_render_output(path_str, true));
+    std::fs::remove_file(path).unwrap();
 }

@@ -25,8 +25,9 @@ known gaps.
   first build may take longer while Cargo downloads dependencies
 - FFmpeg is optional and only needed for the extended MP3/FLAC checks
 
-Linux is supported for portable Rust/native contract checks. The production
-GUI, CoreAudio, Audio Units, signing, and application bundle are macOS-only.
+The desktop preview runs on Linux from source. Live audio uses JACK or
+PipeWire's JACK compatibility service. CoreAudio, Audio Units, signing, and the
+distributed application bundle require macOS.
 
 ## Reference audio
 
@@ -50,9 +51,8 @@ implemented in-tree are:
 * **UI preview**: a desktop client covering the main project, arrange,
   piano-roll, mixer, browser, and diagnostics surfaces. Several advanced edit
   operations and production workflows are still incomplete. The desktop
-  surface is [AmeUI]; it requires the private AmeUI sources at `../AmeUI`,
-  which are not publicly cloneable. Without them, `cargo` cannot load this
-  workspace at all. There is no Slint dependency anywhere in the workspace.
+  surface is [AmeUI] and uses shared AmeKit components. Desktop builds require
+  the Family sources at `../AmeUI` and `../AmeKit`.
 * **Integration boundaries**: AU/CLAP/VST3 and OpenUtau adapters exist as
   capability-specific boundaries. A host-path test or installed fixture does
   not prove that every third-party plugin, native editor, voicebank, or device
@@ -125,9 +125,9 @@ governed by [CODE_OF_CONDUCT.md](./docs/CODE_OF_CONDUCT.md).
 
 ```sh
 scripts/setup_dev.sh
-# Hirari's AmeUI surface needs the private AmeUI sources at `../AmeUI`.
-if [ ! -f ../AmeUI/Cargo.toml ]; then
-    echo "Private AmeUI sources not present at ../AmeUI; the workspace will not load." >&2
+# The desktop UI uses the sibling AmeUI and AmeKit sources.
+if [ ! -f ../AmeUI/Cargo.toml ] || [ ! -f ../AmeKit/native/Cargo.toml ]; then
+    echo "Desktop builds require ../AmeUI and ../AmeKit sources." >&2
     exit 1
 fi
 cargo test --workspace --locked
@@ -255,10 +255,7 @@ Hirari-owned source is published under the **MIT License**; see
 [LICENSE](./LICENSE). This does not relicense third-party code or
 installed plugin binaries.
 
-The GUI uses AmeUI, which is offered under the same MIT license as Hirari.
-There is no separate Slint dependency and no `AboutSlint` attribution
-obligation; the packaged desktop application ships AmeUI and Hirari-owned
-code only.
+The GUI uses the MIT-licensed AmeUI framework and AmeKit Rust components.
 
 Hirari may also ship optional GPL-3.0-only tools or frontends as separate
 components. Those components are clearly marked and do not change the MIT

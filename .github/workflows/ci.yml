@@ -16,12 +16,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.98.0
-      # The ame-ui path dependency is a private, unpublished crate; GitHub
-      # hosts cannot check it out. `scripts/ensure_ameui_stub.sh` creates a
-      # manifest-only placeholder so `cargo metadata` can resolve. The
-      # placeholder is never built (nothing besides hirari-ui references
-      # ame-ui) and this job covers only the engine crates.
-      - name: Provide a manifest-only placeholder for the private AmeUI crate
+      # Resolve the unpublished UI dependencies for engine-only builds.
+      - name: Provide manifest-only placeholders for AmeUI and AmeKit
         run: ./scripts/ensure_ameui_stub.sh
       - name: Verify formatting
         run: cargo fmt --all -- --check

@@ -288,6 +288,40 @@ impl HirariCore {
         })
     }
 
+    /// Schedules a mix or sample range on the render worker. The destination
+    /// is published atomically only if it is still available when rendering ends.
+    pub fn queue_audio_export(
+        &self,
+        path: &std::path::Path,
+        format: u32,
+        range: Option<std::ops::Range<u64>>,
+        tail_seconds: f32,
+    ) -> anyhow::Result<()> {
+        let path_text = path.to_str().context("The output path must be valid UTF-8")?;
+        anyhow::ensure!(is_wav_output_path(path_text), "Choose a file ending in .wav");
+        anyhow::ensure!(format <= 3, "Unsupported audio format");
+        anyhow::ensure!(range.as_ref().is_none_or(|span| !span.is_empty()), "The selected cycle range is empty");
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => anyhow::bail!("A file already exists at this destination"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Could not check the export destination"),
+        }
+        anyhow::ensure!(crate::support_parent_dir::parent_or_dot(path).is_dir(), "The destination folder does not exist");
+        let engine = self.engine_opt().context("Audio engine is unavailable")?;
+        let tail_millis = (Self::bounded_render_tail_seconds(tail_seconds) * 1_000.0) as u32;
+        if !engine.queue_project_export(path_text, format, range, tail_millis) {
+            if self.recording_preview_active() {
+                anyhow::bail!("Finish recording before exporting audio");
+            }
+            anyhow::bail!("The audio engine could not queue the export");
+        }
+        Ok(())
+    }
+
+    pub fn audio_export_failure(&self) -> Option<&'static str> {
+        self.engine_opt()?.bounce_failure()
+    }
+
     pub fn bounce_project(&self, path: &str, format: u32) -> bool {
         if !is_wav_output_path(path) {
             return false;
@@ -323,6 +357,8 @@ impl HirariCore {
         };
         if engine.bounce_project(path, format) {
             "{\"ok\":true}".to_owned()
+        } else if self.recording_preview_active() {
+            "{\"code\":\"recording_active\",\"retryable\":true}".to_owned()
         } else {
             "{\"code\":\"bounce_failed\",\"retryable\":true}".to_owned()
         }

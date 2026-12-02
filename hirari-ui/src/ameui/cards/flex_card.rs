@@ -29,10 +29,7 @@ impl HirariAmeApp {
                         if let Some(core) = &preserve_core {
                             let _ =
                                 core.set_region_pitch_preserve_warp(track_id, clip_id as u32, next);
-                            preserve_refresh.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            preserve_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                         }
                     });
                 let warp_value = selected_clip
@@ -47,10 +44,7 @@ impl HirariAmeApp {
                         if let Some(core) = &warp_core {
                             let clamped = value.clamp(0.5, 2.0) as f64;
                             let _ = core.set_region_warp_ratio(track_id, clip_id as u32, clamped);
-                            warp_refresh.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            warp_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                         }
                     });
                 let pitch_value = selected_clip
@@ -65,10 +59,7 @@ impl HirariAmeApp {
                         if let Some(core) = &pitch_core {
                             let _ =
                                 core.set_region_pitch_semitones(track_id, clip_id as u32, value);
-                            pitch_refresh.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            pitch_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                         }
                     });
                 let sync_value = selected_clip
@@ -90,10 +81,7 @@ impl HirariAmeApp {
                         let Some(group) = parsed else { return };
                         let Some(core) = &sync_apply_core else { return };
                         let _ = core.set_region_sync_group(track_id, clip_id as u32, group);
-                        sync_refresh.set(parse_arrange_tracks(
-                            &core.get_project_layout_json(),
-                            |samples| core.samples_to_beats(samples),
-                        ));
+                        sync_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                     });
                 const GRID_NAMES: [&str; 13] = [
                     "1/4", "1/8", "1/16", "1/32", "1/64", "1/4T", "1/8T", "1/16T", "1/32T", "1/4D",
@@ -139,10 +127,7 @@ impl HirariAmeApp {
                                 quant_grid.get() as u8,
                                 quant_swing.get(),
                             );
-                            quant_refresh.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            quant_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                         }
                     });
                 View::Card(vec![View::VStack(vec![

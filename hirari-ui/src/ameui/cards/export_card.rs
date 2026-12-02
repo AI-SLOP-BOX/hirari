@@ -2,124 +2,56 @@
 use crate::ameui::*;
 impl HirariAmeApp {
     pub(crate) fn export_card_view(&self) -> View {
-        // Export card (export dialog parity): format and tail
-        // cyclers, mix render, stem batch, MIDI export, cancel. Stems
-        // are armed by the folder-picker poll; the render poll advances
-        // the batch while the engine reports bounce state 3.
-        let export_format_state = self.export_format.clone();
-        let format_label = render_format_label(self.export_format.get());
-        let export_format_button = ButtonView::new(format!("FORMAT: {format_label}"))
-            .action_id("export.format_cycle")
-            .secondary()
-            .on_press(move |_| {
-                const FORMATS: [u32; 4] = [0, 3, 2, 1]; // PCM16, PCM24, Float32, Wave64
-                let current = export_format_state.get();
-                let index = FORMATS
-                    .iter()
-                    .position(|code| *code == current)
-                    .unwrap_or(0);
-                export_format_state.set(FORMATS[(index + 1) % FORMATS.len()]);
-            });
-        let export_tail_state = self.export_tail_index.clone();
-        let tail_label = match self.export_tail_index.get() {
-            0 => "NONE",
-            1 => "1s",
-            2 => "2s",
-            3 => "5s",
-            4 => "10s",
-            _ => "30s",
-        };
-        let export_tail_button = ButtonView::new(format!("TAIL: {tail_label}"))
-            .action_id("export.tail_cycle")
-            .secondary()
-            .on_press(move |_| {
-                export_tail_state.set((export_tail_state.get() + 1) % 6);
-            });
-        let render_core = self.core.clone();
+        let busy = self.audio_export_busy();
         let render_format = self.export_format.clone();
+        let format = SelectView::new(
+            render_format.get().to_string(),
+            [0, 3, 2, 1]
+                .into_iter()
+                .map(|code| SelectOption::new(code.to_string(), render_format_label(code)))
+                .collect::<Vec<_>>(),
+        )
+        .action_id("export.format")
+        .disabled(busy)
+        .on_change(move |value| {
+            if let Ok(code) = value.parse() {
+                render_format.set(code);
+            }
+        });
         let render_tail = self.export_tail_index.clone();
-        let render_status = self.render_caption.clone();
-        let render_button = ButtonView::new("RENDER")
+        let tail = SelectView::new(
+            render_tail.get().to_string(),
+            ["None", "1 s", "2 s", "5 s", "10 s", "30 s"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| SelectOption::new(index.to_string(), label))
+                .collect::<Vec<_>>(),
+        )
+        .action_id("export.tail")
+        .disabled(busy)
+        .on_change(move |value| {
+            if let Ok(index) = value.parse() {
+                render_tail.set(index);
+            }
+        });
+        let render_button = ButtonView::new("Export mix…")
+            .content(export_action("Mix…", "waveform"))
             .action_id("export.render")
             .primary()
-            .on_press(move |_| {
-                let Some(core) = &render_core else { return };
-                let path = default_render_output_path();
-                core.set_offline_render_tail_seconds(render_tail_seconds(render_tail.get() as i32));
-                if core.start_render_async_to_format(&path.to_string_lossy(), render_format.get()) {
-                    render_status.set(format!(
-                        "RENDER QUEUED: {}",
-                        std::path::Path::new(&path)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    ));
-                } else {
-                    render_status.set("RENDER COULD NOT BE QUEUED".to_owned());
-                }
-            });
-        // Bounce the cycle brace to its own wav: the export range in the
-        // engine's plan (start/end armed on the session, cleared after).
-        let bounce_sel_core = self.core.clone();
-        let bounce_sel_status = self.render_caption.clone();
-        let bounce_sel_start = self.cycle_start_beats.clone();
-        let bounce_sel_end = self.cycle_end_beats.clone();
-        let bounce_sel_format = self.export_format.clone();
-        let bounce_sel_button = ButtonView::new("BOUNCE SEL")
+            .disabled(busy);
+        let cycle_button = ButtonView::new("Export cycle…")
+            .content(export_action("Cycle…", "loop"))
             .action_id("export.bounce_selection")
             .secondary()
-            .on_press(move |_| {
-                let Some(core) = &bounce_sel_core else { return };
-                let start = f64::from(bounce_sel_start.get());
-                let end = f64::from(bounce_sel_end.get());
-                if end <= start {
-                    bounce_sel_status
-                        .set("BOUNCE SEL REFUSED (no cycle range)".to_owned());
-                    return;
-                }
-                let start_sample = core.beats_to_samples(start);
-                let end_sample = core.beats_to_samples(end);
-                if end_sample <= start_sample {
-                    bounce_sel_status
-                        .set("BOUNCE SEL REFUSED (empty range)".to_owned());
-                    return;
-                }
-                let mut path = default_render_output_path();
-                let stem = path
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "render".into());
-                path.set_file_name(format!("{stem}-sel.wav"));
-                let path_str = path.to_string_lossy().into_owned();
-                if core.bounce_project_range(&path_str, bounce_sel_format.get(), start_sample, end_sample)
-                {
-                    bounce_sel_status.set(format!(
-                        "BOUNCE SEL: {} ({:.1}..{:.1})",
-                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                        start, end
-                    ));
-                } else {
-                    bounce_sel_status
-                        .set("BOUNCE SEL REFUSED (render failed)".to_owned());
-                }
-            });
-        let stems_pending = self.pending_stems.clone();
-        let stems_button = ButtonView::new("STEMS")
+            .disabled(busy);
+        let stems_button = ButtonView::new("Export stems…")
+            .content(export_action("Stems…", "mixer"))
             .action_id("export.stems")
             .secondary()
-            .on_press(move |_| {
-                let dialog = ame_ui::platform::NativeFileDialog::new();
-                let pending = stems_pending.clone();
-                dialog.pick_folder_async(move |path| {
-                    if let Some(path) = path {
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                    }
-                });
-            });
+            .disabled(busy);
         let musicxml_pending = self.pending_musicxml.clone();
         let musicxml_button = ButtonView::new("MUSICXML")
+            .content(export_action("MusicXML", "note"))
             .action_id("export.musicxml")
             .secondary()
             .on_press(move |_| {
@@ -137,6 +69,7 @@ impl HirariAmeApp {
             });
         let midi_pending = self.pending_midi.clone();
         let midi_button = ButtonView::new("MIDI")
+            .content(export_action("MIDI", "midi"))
             .action_id("export.midi")
             .secondary()
             .on_press(move |_| {
@@ -152,36 +85,48 @@ impl HirariAmeApp {
                     }
                 });
             });
-        let cancel_core = self.core.clone();
-        let cancel_status = self.render_caption.clone();
-        let cancel_button = ButtonView::new("CANCEL")
+        let cancel_button = ButtonView::new("Cancel export")
+            .content(export_action("Cancel", "close"))
             .action_id("export.cancel")
             .secondary()
-            .on_press(move |_| {
-                if let Some(core) = &cancel_core {
-                    let (_, message, _) = cancellation_status(core.cancel_render());
-                    cancel_status.set(message.to_owned());
-                }
-            });
-        let export_card = View::Card(vec![View::VStack(vec![
-            View::HStack(vec![icon("export"), View::Text("EXPORT".to_owned())]),
-            View::grid(
-                2,
-                8,
-                vec![
-                    export_format_button.into(),
-                    export_tail_button.into(),
-                    render_button.into(),
-                    bounce_sel_button.into(),
-                    stems_button.into(),
-                    midi_button.into(),
-                    musicxml_button.into(),
-                    cancel_button.into(),
-                ],
-            ),
+            .disabled(
+                self.audio_export_cancelling.get()
+                    || (!self.audio_export_active.get()
+                        && !self.stem_export_active.get()
+                        && self.render_in_place.borrow().is_none()),
+            );
+        View::Card(vec![View::VStack(vec![
+            View::HStack(vec![icon("export"), View::Text("Export".to_owned())]),
+            View::HStack(vec![
+                View::Caption("Format".to_owned()),
+                View::from(format).frame(Some(188), None),
+                View::Caption("Mix / stem tail".to_owned()),
+                View::from(tail).frame(Some(88), None),
+            ]),
+            View::HStack(vec![
+                render_button.into(),
+                cycle_button.into(),
+                stems_button.into(),
+                View::Spacer,
+                midi_button.into(),
+                musicxml_button.into(),
+                cancel_button.into(),
+            ]),
             View::Caption(self.render_caption.get()),
-        ])]);
-
-        export_card
+            View::Caption(
+                self.audio_export_destination
+                    .get()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            ),
+        ])])
     }
+}
+
+fn export_action(label: &str, glyph: &str) -> View {
+    View::HStack(vec![
+        icon(glyph).frame(Some(14), Some(14)),
+        View::Text(label.to_owned()),
+    ])
+    .padding(7)
 }

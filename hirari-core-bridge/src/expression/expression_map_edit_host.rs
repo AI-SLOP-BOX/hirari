@@ -4,15 +4,13 @@
 //! but the edit rules still lived in the engine: admit the packed map, skip a
 //! no-op write, apply the rows, and record one coalescing history entry whose
 //! name carries the track and articulation. This module owns that policy. The
-//! engine supplies two callbacks: one resolves a track's articulation handle,
-//! the other stores the map JSON and marks the project layout changed, so the
-//! replay path re-resolves the track on every undo/redo as the native lambdas
-//! did.
+//! replay path re-resolves the live track on every undo/redo. The graph lock
+//! holds the track and its articulation storage through each read and write.
 //!
 //! Every entry point runs on the control thread.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use crate::track_session::{self, TrackSession};
 
 use crate::track_midi_articulation::{
     hirari_track_midi_articulation_begin, hirari_track_midi_articulation_finish,
@@ -20,44 +18,8 @@ use crate::track_midi_articulation::{
     hirari_track_midi_expression_map_copy,
 };
 
-/// Resolves a track's articulation runtime handle, or null when the track is
-/// not in the published audio state.
-pub type TrackArticulationFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
-/// Stores the map JSON (`kind` 0: articulation map, 1: pro map) on a track and
-/// marks the project layout changed. Reports whether the track exists.
-pub type SetMapJsonFn = unsafe extern "C" fn(*mut c_void, u32, u8, *const u8, usize) -> bool;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct HirariExpressionMapEditHostOps {
-    pub track_articulation: Option<TrackArticulationFn>,
-    pub set_map_json: Option<SetMapJsonFn>,
-}
-
-// The table only holds function pointers supplied by the native engine.
-unsafe impl Send for HirariExpressionMapEditHostOps {}
-unsafe impl Sync for HirariExpressionMapEditHostOps {}
-
-static HOST_OPS: OnceLock<Mutex<Option<HirariExpressionMapEditHostOps>>> = OnceLock::new();
-
-fn host_ops() -> Option<HirariExpressionMapEditHostOps> {
-    HOST_OPS.get()?.lock().ok().and_then(|guard| *guard)
-}
-
-/// Installs the native host callbacks. Passing null clears them.
-#[no_mangle]
-pub unsafe extern "C" fn hirari_expression_map_edit_host_install(
-    ops: *const HirariExpressionMapEditHostOps,
-) {
-    let slot = HOST_OPS.get_or_init(|| Mutex::new(None));
-    let value = if ops.is_null() {
-        None
-    } else {
-        Some(unsafe { std::ptr::read(ops) })
-    };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = value;
-    }
+fn articulation(session: &TrackSession) -> *mut c_void {
+    unsafe { track_session::storage(session.track(), track_session::STORAGE_ARTICULATION) }
 }
 
 /// Count/copy read of the packed articulation map, retried when a concurrent
@@ -154,27 +116,32 @@ fn apply_packed(state: *mut c_void, values: &[u32]) -> bool {
 /// native `applySnapshot` silently did nothing when the track was gone, and
 /// stopped before storing the JSON when a row failed.
 fn apply_snapshot(
-    ops: HirariExpressionMapEditHostOps,
     host: *mut c_void,
     track_id: u32,
     kind: u8,
     packed: Option<&[u32]>,
     json: &[u8],
 ) -> bool {
-    let (Some(track_articulation), Some(set_map_json)) = (ops.track_articulation, ops.set_map_json)
-    else {
+    let Some(session) = TrackSession::open(host, track_id) else {
         return false;
     };
-    let state = unsafe { track_articulation(host, track_id) };
-    if state.is_null() {
+    apply_to_track(&session, kind, packed, json)
+}
+
+fn apply_to_track(
+    session: &TrackSession,
+    kind: u8,
+    packed: Option<&[u32]>,
+    json: &[u8],
+) -> bool {
+    if packed.is_some_and(|values| !apply_packed(articulation(session), values)) {
         return false;
     }
-    if let Some(values) = packed {
-        if !apply_packed(state, values) {
-            return false;
-        }
+    unsafe {
+        crate::engine_track::hirari_track_expression_map_set(
+            session.track(), kind, json.as_ptr(), json.len(),
+        )
     }
-    unsafe { set_map_json(host, track_id, kind, json.as_ptr(), json.len()) }
 }
 
 /// Applies a packed articulation map plus its JSON serialization and records
@@ -212,20 +179,19 @@ pub unsafe extern "C" fn hirari_expression_map_edit_set(
     if !crate::expression_map::admit_packed_map(values, json.len(), articulation_id) {
         return false;
     }
-    let Some(ops) = host_ops() else { return false };
-    let Some(track_articulation) = ops.track_articulation else {
+    let Some(session) = TrackSession::open(host, track_id) else {
         return false;
     };
-    let state = unsafe { track_articulation(host, track_id) };
-    if state.is_null() {
-        return false;
-    }
+    let state = articulation(&session);
     let before_packed = read_packed(state);
     let before_json = read_json(state, 0);
     if before_packed == values && before_json == json {
         return true;
     }
-    apply_snapshot(ops, host, track_id, 0, Some(values), json);
+    if !apply_to_track(&session, 0, Some(values), json) {
+        return false;
+    }
+    drop(session);
 
     let name = if articulation_id == 0 {
         format!("Edit MIDI Expression Map T{track_id}")
@@ -239,10 +205,10 @@ pub unsafe extern "C" fn hirari_expression_map_edit_set(
         log,
         &name,
         move || {
-            apply_snapshot(ops, host, track_id, 0, Some(&before_packed), &before_json);
+            apply_snapshot(host, track_id, 0, Some(&before_packed), &before_json);
         },
         move || {
-            apply_snapshot(ops, host, track_id, 0, Some(&after_packed), &after_json);
+            apply_snapshot(host, track_id, 0, Some(&after_packed), &after_json);
         },
     );
     true
@@ -270,30 +236,27 @@ pub unsafe extern "C" fn hirari_expression_map_edit_set_pro(
     } else {
         unsafe { std::slice::from_raw_parts(json, json_length) }
     };
-    let Some(ops) = host_ops() else { return false };
-    let (Some(track_articulation), Some(set_map_json)) = (ops.track_articulation, ops.set_map_json)
-    else {
+    let Some(session) = TrackSession::open(host, track_id) else {
         return false;
     };
-    let state = unsafe { track_articulation(host, track_id) };
-    if state.is_null() {
-        return false;
-    }
-    let before = read_json(state, 1);
+    let before = read_json(articulation(&session), 1);
     if before == json {
         return true;
     }
-    unsafe { set_map_json(host, track_id, 1, json.as_ptr(), json.len()) };
+    if !apply_to_track(&session, 1, None, json) {
+        return false;
+    }
+    drop(session);
     let after = json.to_vec();
     crate::record_external_action_coalesced(
         undo,
         log,
         &format!("Edit MIDI Expression Map Pro T{track_id}"),
         move || {
-            apply_snapshot(ops, host, track_id, 1, None, &before);
+            apply_snapshot(host, track_id, 1, None, &before);
         },
         move || {
-            apply_snapshot(ops, host, track_id, 1, None, &after);
+            apply_snapshot(host, track_id, 1, None, &after);
         },
     );
     true

@@ -82,6 +82,8 @@ pub struct ArrangeClip {
     pub start_beat: f32,
     pub length_beats: f32,
     pub midi: bool,
+    /// Half-open range of native MIDI note onsets in this clip.
+    pub midi_onsets: Option<(u64, u64)>,
     /// Sync group the clip moves with; 0 means it moves alone. Drives the
     /// `move_region_sync_group` engine call.
     pub sync_group: u32,
@@ -149,6 +151,20 @@ pub struct ArrangeTrack {
     /// Persisted plugin-parameter lanes; the AUTO lane cycler addresses
     /// them as lanes 2+ and `set_plugin_automation` writes them back.
     pub plugin_automation: Vec<PluginAutoLane>,
+}
+
+impl ArrangeTrack {
+    pub fn is_midi_track(&self) -> bool {
+        matches!(self.kind.trim(), "Midi" | "Instrument")
+    }
+
+    pub fn accepts_midi_notes(&self) -> bool {
+        self.is_midi_track() || self.clips.iter().any(|clip| clip.midi)
+    }
+
+    pub fn has_mixed_clips(&self) -> bool {
+        self.clips.iter().any(|clip| clip.midi) && self.clips.iter().any(|clip| !clip.midi)
+    }
 }
 
 /// Reduces an engine track snapshot to the arrangement lanes, preserving
@@ -573,6 +589,7 @@ pub fn parse_arrange_tracks(
                         start_beat: start_beat.max(0.0) as f32,
                         length_beats: (end_beat - start_beat).max(0.0) as f32,
                         midi: false,
+                        midi_onsets: None,
                         sync_group: region.sync_group,
                         // Same trim-fraction formulas as the track
                         // sync, so both surfaces trim the same window.

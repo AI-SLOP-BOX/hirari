@@ -341,34 +341,41 @@ impl HirariCore {
     /// multiplier. This prevents the next stack edit from snapping the fader
     /// back to an older baseline.
     pub fn set_track_volume_with_stack(&self, track_id: u32, value: f32) -> bool {
-        if !value.is_finite() || !(0.0..=2.0).contains(&value) {
-            return false;
-        }
-        let (has_stack, multiplier) = self
-            .track_stacks
-            .lock()
-            .ok()
-            .map(|stacks| {
-                let matching = stacks
-                    .iter()
-                    .filter(|stack| stack.member_track_ids.contains(&track_id))
-                    .collect::<Vec<_>>();
-                (
-                    !matching.is_empty(),
-                    matching
-                        .iter()
-                        .fold(1.0f32, |product, stack| product * stack.master_gain),
-                )
-            })
-            .unwrap_or((false, 1.0));
-        if !has_stack {
-            return self
-                .engine_opt()
-                .is_some_and(|engine| engine.set_track_volume(track_id, value));
-        }
-        let Ok(mut bases) = self.track_stack_base_volumes.lock() else {
+        let Some((applied, base)) = self.track_fader_values(track_id, value) else {
             return false;
         };
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        if let Some(base) = base {
+            let Ok(mut bases) = self.track_stack_base_volumes.lock() else {
+                return false;
+            };
+            if !engine.set_track_volume(track_id, applied) {
+                return false;
+            }
+            bases.insert(track_id, base);
+            return true;
+        }
+        engine.set_track_volume(track_id, applied)
+    }
+
+    /// Returns the effective gain and, for a stack member, its unscaled gain.
+    fn track_fader_values(&self, track_id: u32, value: f32) -> Option<(f32, Option<f32>)> {
+        if !value.is_finite() || !(0.0..=2.0).contains(&value) {
+            return None;
+        }
+        let stacks = self.track_stacks.lock().ok()?;
+        let mut matching = stacks
+            .iter()
+            .filter(|stack| stack.member_track_ids.contains(&track_id));
+        let Some(first) = matching.next() else {
+            return Some((value, None));
+        };
+        let multiplier = matching.fold(first.master_gain, |gain, stack| gain * stack.master_gain);
+        if !multiplier.is_finite() {
+            return None;
+        }
         let base = if multiplier > f32::EPSILON {
             value / multiplier
         } else {
@@ -376,14 +383,8 @@ impl HirariCore {
             // member-fader edit as the future baseline instead of losing it.
             value
         };
-        if !base.is_finite() {
-            return false;
-        }
         let base = base.clamp(0.0, 2.0);
-        bases.insert(track_id, base);
-        let applied = (base * multiplier).clamp(0.0, 2.0);
-        self.engine_opt()
-            .is_some_and(|engine| engine.set_track_volume(track_id, applied))
+        Some(((base * multiplier).clamp(0.0, 2.0), Some(base)))
     }
 
     /// Creates or replaces one Track Stack atomically on the control plane.

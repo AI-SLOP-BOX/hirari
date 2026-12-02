@@ -1,7 +1,153 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+fn recording_input_id(channels: &[u16]) -> String {
+    channels
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn recording_input_label(channels: &[u16]) -> String {
+    match channels {
+        [mono] => format!("In {}", mono + 1),
+        [left, right] => format!("In {}–{}", left + 1, right + 1),
+        _ => format!("{}-channel input", channels.len()),
+    }
+}
+
 impl HirariAmeApp {
+    fn recording_input_selector(&self, track_id: u32, recordable: bool, width: u32) -> View {
+        let core = self.core.clone();
+        let assignments = self.recording_inputs.clone();
+        let feedback = self.transport_feedback.clone();
+        let recording = self.recording_active.clone();
+        let current = assignments
+            .get()
+            .into_iter()
+            .find(|input| input.track_id == track_id);
+        let (uid, channel_count) = core.as_ref().map_or((String::new(), 0), |core| {
+            (
+                core.audio_input_device_uid(),
+                core.get_audio_input_channel_count().min(32),
+            )
+        });
+        // With no device attached the project can still be prepared offline.
+        let available_choices = if channel_count == 0 {
+            32
+        } else {
+            channel_count
+        };
+        let default_label = match channel_count {
+            0 => "Default",
+            1 => "Default · In 1",
+            _ => "Default · In 1–2",
+        };
+        let mut choices = vec![SelectOption::new("default", default_label)];
+        let mut routes = Vec::new();
+        for channel in 0..available_choices {
+            routes.push(vec![channel]);
+        }
+        for channel in 0..available_choices.saturating_sub(1) {
+            routes.push(vec![channel, channel + 1]);
+        }
+        if !recordable {
+            choices = vec![SelectOption::new("none", "—")];
+            routes.clear();
+        }
+        choices.extend(routes.iter().map(|channels| {
+            SelectOption::new(
+                recording_input_id(channels),
+                recording_input_label(channels),
+            )
+        }));
+        let selected = match current.filter(|_| recordable) {
+            Some(input) => {
+                let mismatched_device = input
+                    .device_uid
+                    .as_deref()
+                    .is_some_and(|saved| saved != uid);
+                let missing_channels =
+                    channel_count > 0 && !input.is_available(&uid, channel_count);
+                if !mismatched_device && !missing_channels && routes.contains(&input.channels) {
+                    recording_input_id(&input.channels)
+                } else {
+                    let label = recording_input_label(&input.channels);
+                    let label = if mismatched_device || missing_channels {
+                        format!("{label} · Missing")
+                    } else {
+                        label
+                    };
+                    choices.push(SelectOption::new("saved", label));
+                    "saved".to_owned()
+                }
+            }
+            None if recordable => "default".to_owned(),
+            None => "none".to_owned(),
+        };
+        let monitor = self.monitor_mode.clone();
+        let select = SelectView::new(selected, choices)
+            .action_id(format!("inspector.recording_input.{track_id}"))
+            .searchable(true)
+            .disabled(recording.get() || !recordable || core.is_none())
+            .on_change(move |value| {
+                let Some(core) = core.as_ref() else { return };
+                if recording.get() || core.recording_preview_active() || value == "saved" {
+                    return;
+                }
+                let route = routes
+                    .iter()
+                    .find(|route| recording_input_id(route) == value);
+                let changed = if value == "default" {
+                    core.clear_track_audio_input_assignment(track_id)
+                } else if let Some(route) = route {
+                    let uid = core.audio_input_device_uid();
+                    let channels = core.get_audio_input_channel_count();
+                    if channels != 0 && route.iter().any(|channel| *channel >= channels) {
+                        feedback.set(Some("The selected audio input is unavailable".to_owned()));
+                        return;
+                    }
+                    let name = core.audio_input_device_name();
+                    core.set_track_audio_input_assignment(
+                        track_id,
+                        (!uid.is_empty()).then_some(uid.as_str()),
+                        (!name.is_empty()).then_some(name.as_str()),
+                        route,
+                    )
+                } else {
+                    false
+                };
+                if !changed {
+                    return;
+                }
+                assignments.set(core.audio_input_assignments());
+                if monitor.get() == (track_id, 1) {
+                    let count = core.get_audio_input_channel_count();
+                    let left = route.map_or(0, |route| route[0]);
+                    let right = route.map_or(u16::from(count > 1), |route| {
+                        *route.get(1).unwrap_or(&route[0])
+                    });
+                    core.set_track_input_monitor_channels(
+                        track_id,
+                        count > 0,
+                        u32::from(left),
+                        u32::from(right),
+                    );
+                }
+            });
+        View::from(select).frame(Some(width), Some(28))
+    }
+
     pub(crate) fn arrange_track_inspector_view(&self, height: u32) -> View {
+        let width = self.arrange_desk_widths().2.saturating_sub(14);
+        let value_width = 56;
+        let field_width = width.saturating_sub(48);
+        let mutating_slider_width = width.saturating_sub(value_width + 56);
+        let row = |children| View::Stack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing: 5,
+            children,
+        };
         let tracks = self.tracks.get();
         let track = tracks
             .iter()
@@ -58,12 +204,9 @@ impl HirariAmeApp {
         };
         let route_field = |value: &str| {
             View::CardStyled {
-                top_radius: None,
-                bottom_radius: None,
                 children: vec![View::HStack(vec![
                     View::Text(value.to_owned()).font_size(12),
                     View::Spacer,
-                    icon("chevron_down").frame(Some(12), Some(12)),
                 ])],
                 padding: Some(6),
                 spacing: Some(4),
@@ -81,12 +224,10 @@ impl HirariAmeApp {
                 corner_smoothing: Some(0.35),
                 shadows: None,
             }
-            .frame(Some(132), Some(28))
+            .frame(Some(field_width), Some(28))
         };
         let value_field = |value: String| {
             View::CardStyled {
-                top_radius: None,
-                bottom_radius: None,
                 children: vec![View::Text(value).font_size(11)],
                 padding: Some(4),
                 spacing: Some(0),
@@ -104,30 +245,38 @@ impl HirariAmeApp {
                 corner_smoothing: Some(0.35),
                 shadows: None,
             }
-            .frame(Some(56), Some(26))
+            .frame(Some(value_width), Some(26))
         };
         let arrange_page = self.workspace_screen.clone();
         let track_tab_page = arrange_page.clone();
         let fx_tab_page = arrange_page.clone();
         let tabs = View::CardStyled {
-            top_radius: None,
-            bottom_radius: None,
-            children: vec![View::HStack(vec![
+            children: vec![row(vec![
                 View::from(
-                    ButtonView::new("TRACK")
+                    ButtonView::new("Track")
+                        .content(ame_kit::button_glyph(View::Text("Track".to_owned())))
                         .small()
                         .primary()
                         .on_press(move |_| track_tab_page.set("ARRANGE".to_owned())),
                 )
-                .frame(Some(72), Some(30)),
-                View::from(ButtonView::new("CLIP").small().ghost()).frame(Some(72), Some(30)),
+                .frame(Some((width - 14) / 3), Some(28)),
+                View::from(
+                    ButtonView::new("Clip")
+                        .content(ame_kit::button_glyph(View::Text("Clip".to_owned())))
+                        .tooltip("Select an audio clip to edit its fades and gain")
+                        .small()
+                        .ghost()
+                        .disabled(true),
+                )
+                .frame(Some((width - 14) / 3), Some(28)),
                 View::from(
                     ButtonView::new("FX")
+                        .content(ame_kit::button_glyph(View::Text("FX".to_owned())))
                         .small()
                         .ghost()
                         .on_press(move |_| fx_tab_page.set("PLUGINS".to_owned())),
                 )
-                .frame(Some(72), Some(30)),
+                .frame(Some((width - 14) / 3), Some(28)),
             ])],
             padding: Some(2),
             spacing: Some(0),
@@ -145,44 +294,40 @@ impl HirariAmeApp {
             corner_smoothing: Some(0.35),
             shadows: None,
         }
-        .frame(Some(210), Some(36));
-        let input_output = View::Stack {
-            axis: ame_ui::view::StackAxis::Vertical,
-            spacing: 8,
-            children: vec![
-                View::HStack(vec![
-                    View::Spacer.frame(Some(6), None),
-                    View::Text("Input".to_owned())
-                        .font_size(11)
-                        .frame(Some(44), None),
-                    View::Spacer,
-                    route_field("In 1"),
-                ]),
-                View::HStack(vec![
-                    View::Spacer.frame(Some(6), None),
-                    View::Text("Output".to_owned())
-                        .font_size(11)
-                        .frame(Some(44), None),
-                    View::Spacer,
-                    route_field("Main"),
-                ]),
-                // Direct routing: additional parallel output edges into the
-                // buses, on top of the implicit Main path. Cubase direct
-                // routing, engine-backed (route edges are independent).
-                View::HStack(vec![
-                    View::Spacer.frame(Some(6), None),
-                    View::Text("Direct".to_owned())
-                        .font_size(11)
-                        .frame(Some(44), None),
-                    View::Spacer,
-                    View::from(direct_routing_row(&self.core, &tracks, track.id))
-                        .frame(Some(146), Some(24)),
-                ]),
-            ],
-        };
+        .frame(Some(width), Some(32));
+        let input_output = section(vec![
+            row(vec![
+                View::Text("Input".to_owned())
+                    .font_size(11)
+                    .frame(Some(40), None),
+                self.recording_input_selector(
+                    track.id,
+                    matches!(track.kind.as_str(), "Audio" | "Vocal"),
+                    field_width,
+                ),
+            ]),
+            row(vec![
+                View::Text("Output".to_owned())
+                    .font_size(11)
+                    .frame(Some(40), None),
+                route_field("Main"),
+            ]),
+            row(vec![
+                View::Text("Direct".to_owned())
+                    .font_size(11)
+                    .frame(Some(40), None),
+                View::HorizontalScrollView {
+                    width: field_width,
+                    children: vec![direct_routing_row(&self.core, &tracks, track.id)],
+                }
+                .frame(Some(field_width), Some(24)),
+            ]),
+        ]);
         let monitor_state = self.monitor_mode.clone();
         let monitor_core = self.core.clone();
         let monitor_track = track.id;
+        let monitor_inputs = self.recording_inputs.clone();
+        let monitor_feedback = self.transport_feedback.clone();
         let (stored_track, stored_mode) = monitor_state.get();
         let mode = if stored_track == monitor_track {
             stored_mode
@@ -192,16 +337,42 @@ impl HirariAmeApp {
         let monitor_button = |label: &'static str, next_mode: u32| {
             let state = monitor_state.clone();
             let core = monitor_core.clone();
+            let inputs = monitor_inputs.clone();
+            let feedback = monitor_feedback.clone();
             let selected = mode == next_mode;
             let button = ButtonView::new(label)
                 .content(View::Text(label.to_owned()))
                 .small()
                 .action_id(format!("inspector.monitor.{monitor_track}.{next_mode}"))
                 .on_press(move |_| {
-                    if let Some(core) = &core {
-                        let _ = core.set_track_input_monitor(monitor_track, next_mode == 1);
+                    let Some(core) = &core else { return };
+                    let count = core.get_audio_input_channel_count();
+                    let assignment = inputs
+                        .get()
+                        .into_iter()
+                        .find(|input| input.track_id == monitor_track);
+                    if next_mode == 1
+                        && (count == 0
+                            || assignment.as_ref().is_some_and(|input| {
+                                !input.is_available(&core.audio_input_device_uid(), count)
+                            }))
+                    {
+                        feedback.set(Some("Monitoring needs an available audio input".to_owned()));
+                        return;
                     }
-                    state.set((monitor_track, next_mode));
+                    let pair = assignment.as_ref().map(|input| input.channels.as_slice());
+                    let left = pair.map_or(0, |channels| channels[0]);
+                    let right = pair.map_or(u16::from(count > 1), |channels| {
+                        *channels.get(1).unwrap_or(&channels[0])
+                    });
+                    if core.set_track_input_monitor_channels(
+                        monitor_track,
+                        next_mode == 1,
+                        u32::from(left),
+                        u32::from(right),
+                    ) {
+                        state.set((monitor_track, next_mode));
+                    }
                 });
             if selected {
                 button.primary()
@@ -209,61 +380,30 @@ impl HirariAmeApp {
                 button.ghost()
             }
         };
-        let monitor = section(vec![View::HStack(vec![
-            View::Spacer.frame(Some(6), None),
+        let monitor = row(vec![
             View::Text("Monitor".to_owned())
                 .font_size(11)
-                .frame(Some(52), None),
-            View::Spacer,
-            View::CardStyled {
-                top_radius: None,
-                bottom_radius: None,
-                children: vec![View::HStack(vec![
-                    View::from(monitor_button("Auto", 0)).frame(Some(52), Some(28)),
-                    View::from(monitor_button("In", 1)).frame(Some(36), Some(28)),
-                    View::from(monitor_button("Off", 2)).frame(Some(42), Some(28)),
-                ])],
-                padding: Some(2),
-                spacing: Some(0),
-                hover_color: None,
-                hover_border_color: None,
-                hover_duration_ms: None,
-                hover_easing: None,
-                hover_elevation: Some(0.0),
-                hover_strength: Some(0.0),
-                hover_scale: None,
-                background_color: Some("#211F31".to_owned()),
-                border_color: Some("#3B374D".to_owned()),
-                radius: Some(9.0),
-                border: Some(true),
-                corner_smoothing: Some(0.35),
-                shadows: None,
-            },
-        ])]);
-        let faders = View::Stack {
-            axis: ame_ui::view::StackAxis::Vertical,
-            spacing: 8,
-            children: vec![
-                View::HStack(vec![
-                    View::Spacer.frame(Some(6), None),
-                    View::Text("Volume".to_owned())
-                        .font_size(11)
-                        .frame(Some(48), None),
-                    View::Spacer,
-                    View::from(volume).frame(Some(90), Some(24)),
-                    value_field(volume_db),
-                ]),
-                View::HStack(vec![
-                    View::Spacer.frame(Some(6), None),
-                    View::Text("Pan".to_owned())
-                        .font_size(11)
-                        .frame(Some(48), None),
-                    View::Spacer,
-                    View::from(pan).frame(Some(90), Some(24)),
-                    value_field(pan_label),
-                ]),
-            ],
-        };
+                .frame(Some(46), None),
+            View::from(monitor_button("Auto", 0)).frame(Some(33), Some(28)),
+            View::from(monitor_button("In", 1)).frame(Some(28), Some(28)),
+            View::from(monitor_button("Off", 2)).frame(Some(32), Some(28)),
+        ]);
+        let faders = section(vec![
+            row(vec![
+                View::Text("Volume".to_owned())
+                    .font_size(11)
+                    .frame(Some(43), None),
+                View::from(volume).frame(Some(mutating_slider_width), Some(24)),
+                value_field(volume_db),
+            ]),
+            row(vec![
+                View::Text("Pan".to_owned())
+                    .font_size(11)
+                    .frame(Some(43), None),
+                View::from(pan).frame(Some(mutating_slider_width), Some(24)),
+                value_field(pan_label),
+            ]),
+        ]);
         let sends_page = self.workspace_screen.clone();
         let sends_visible = self.show_sends.clone();
         let add_send = ButtonView::new("+")
@@ -313,15 +453,26 @@ impl HirariAmeApp {
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0) as f32;
+            let pre_fader = route
+                .get("pre_fader")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let send_core = self.core.clone();
             let source = track.id;
             let send_name = bus.name.clone();
+            let send_pre_fader = pre_fader;
             let slider = SliderView::new(gain, 0.0, 1.0)
                 .action_id(format!("inspector.send.{source}.{destination}"))
                 .on_release(move |value| {
                     if let Some(core) = &send_core {
                         let gain = value.clamp(0.0, 1.0);
-                        let _ = core.set_send_route(source, destination, gain, false, gain > 0.0);
+                        let _ = core.set_send_route(
+                            source,
+                            destination,
+                            gain,
+                            send_pre_fader,
+                            gain > 0.0,
+                        );
                     }
                 });
             let db = if gain <= 0.000_001 {
@@ -335,8 +486,6 @@ impl HirariAmeApp {
                 _ => ("•", "#6C68A5"),
             };
             let send_badge = View::CardStyled {
-                top_radius: None,
-                bottom_radius: None,
                 children: vec![View::Text(send_letter.to_owned()).font_size(11)],
                 padding: Some(0),
                 spacing: Some(0),
@@ -355,17 +504,16 @@ impl HirariAmeApp {
                 shadows: None,
             }
             .frame(Some(20), Some(20));
-            sends_rows.push(View::HStack(vec![
-                View::Spacer.frame(Some(4), None),
+            sends_rows.push(row(vec![
                 send_badge,
                 View::Stack {
                     axis: ame_ui::view::StackAxis::Vertical,
                     spacing: 0,
                     children: vec![
                         View::Text(send_name).font_size(11),
-                        View::HStack(vec![
-                            View::from(slider).frame(Some(96), Some(20)),
-                            View::Caption(db).frame(Some(48), None),
+                        row(vec![
+                            View::from(slider).frame(Some(width.saturating_sub(88)), Some(20)),
+                            View::Caption(db).frame(Some(56), None),
                         ]),
                     ],
                 },
@@ -413,10 +561,7 @@ impl HirariAmeApp {
                     .on_press(move |_| {
                         if let Some(core) = &bypass_core {
                             if core.set_plugin_bypass(track_id, index as u32, !bypassed) {
-                                bypass_tracks.set(parse_arrange_tracks(
-                                    &core.get_project_layout_json(),
-                                    |samples| core.samples_to_beats(samples),
-                                ));
+                                bypass_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                             }
                         }
                     });
@@ -429,134 +574,90 @@ impl HirariAmeApp {
                     3 => "Saturation".to_owned(),
                     _ => plugin_name(*plugin_type, index),
                 };
-                let fx_row = View::HStack(vec![
+                let fx_row = row(vec![
                     View::from(bypass_button).frame(Some(24), Some(28)),
-                    View::Text(label).font_size(11).frame(Some(76), Some(24)),
-                    View::Spacer,
+                    View::Text(label)
+                        .font_size(11)
+                        .frame(Some(width.saturating_sub(80)), Some(24)),
                     effect_sparkline(*plugin_type),
-                    View::from(ButtonView::new("⋯").small().ghost()).frame(Some(18), Some(28)),
                 ]);
-                fx_rows.push(View::HStack(vec![
-                    View::Spacer.frame(Some(4), None),
-                    View::CardStyled {
-                        top_radius: None,
-                        bottom_radius: None,
-                        children: vec![fx_row],
-                        padding: Some(5),
-                        spacing: Some(3),
-                        hover_color: Some("#2B293A".to_owned()),
-                        hover_border_color: Some("#5A526F".to_owned()),
-                        hover_duration_ms: Some(120),
-                        hover_easing: None,
-                        hover_elevation: Some(0.0),
-                        hover_strength: Some(0.0),
-                        hover_scale: None,
-                        background_color: Some("#211F30".to_owned()),
-                        border_color: Some("#393548".to_owned()),
-                        radius: Some(8.0),
-                        border: Some(true),
-                        corner_smoothing: Some(0.35),
-                        shadows: None,
-                    }
-                    .frame(Some(204), Some(30)),
-                ]));
+                fx_rows.push(View::HStack(vec![View::CardStyled {
+                    children: vec![fx_row],
+                    padding: Some(5),
+                    spacing: Some(3),
+                    hover_color: Some("#2B293A".to_owned()),
+                    hover_border_color: Some("#5A526F".to_owned()),
+                    hover_duration_ms: Some(120),
+                    hover_easing: None,
+                    hover_elevation: Some(0.0),
+                    hover_strength: Some(0.0),
+                    hover_scale: None,
+                    background_color: Some("#211F30".to_owned()),
+                    border_color: Some("#393548".to_owned()),
+                    radius: Some(8.0),
+                    border: Some(true),
+                    corner_smoothing: Some(0.35),
+                    shadows: None,
+                }
+                .frame(Some(width), Some(30))]));
             }
         }
         let effects = section(fx_rows);
-        // Render in Place: bounce this track (inserts included) through the
-        // stem bounce and load the result on a new audio track, the way
-        // Cubase's Render in Place freezes edits into editable audio.
-        let render_track_id = track.id;
-        let render_source_name = track.name.clone();
-        let render_core = self.core.clone();
-        let render_tracks = self.tracks.clone();
-        let render_status = self.status.clone();
-        let render_process = std::process::id();
-        let render_button = ButtonView::new("RENDER IN PLACE")
-            .small()
-            .secondary()
-            .action_id(format!("inspector.render.{}", track.id))
-            .tooltip("Bounce this track with its effects to a new audio track")
-            .on_press(move |_| {
-                let Some(core) = &render_core else { return };
-                let dir = std::env::temp_dir().join(format!(
-                    "hirari-render-in-place-{}-{}",
-                    render_process,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos()
-                ));
-                if std::fs::create_dir_all(&dir).is_err() {
-                    render_status.set("RENDER IN PLACE FAILED: COULD NOT CREATE TEMP DIR".to_owned());
-                    return;
-                }
-                let diagnostic = core.bounce_stems_diagnostic_json(
-                    dir.to_string_lossy().as_ref(),
-                    0,
-                    &[render_track_id],
-                    0.5,
-                    false,
-                    true,
-                );
-                let outputs = serde_json::from_str::<serde_json::Value>(&diagnostic)
-                    .ok()
-                    .and_then(|value| {
-                        value.get("outputs").and_then(serde_json::Value::as_array).cloned()
-                    })
-                    .unwrap_or_default();
-                let Some(rendered) = outputs.first().and_then(serde_json::Value::as_str) else {
-                    render_status.set(format!(
-                        "RENDER IN PLACE FAILED: {diagnostic}"
-                    ));
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return;
-                };
-                let new_track = core.add_track(0);
-                if new_track == 0 || !core.add_region(new_track, rendered, 0.0) {
-                    render_status.set("RENDER IN PLACE FAILED: TRACK REJECTED".to_owned());
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return;
-                }
-                let _ = core.set_track_name(
-                    new_track,
-                    &format!("{} RIP", render_source_name),
-                );
-                // Keep the rendered file: the region references the audio on
-                // disk the same way a library import does, so deleting the
-                // temp dir would orphan the new clip.
-                render_tracks.set(parse_arrange_tracks(
-                    &core.get_project_layout_json(),
-                    |samples| core.samples_to_beats(samples),
-                ));
-                render_status.set(format!(
-                    "RENDER IN PLACE: {} -> TRACK {new_track}",
-                    render_source_name
-                ));
-            });
+        let rendering_here = self.render_in_place.borrow().is_some();
+        let render_button = if rendering_here {
+            ButtonView::new("Cancel Render in Place")
+                .content(ame_kit::button_glyph(icon("close")))
+                .action_id("export.cancel")
+                .tooltip("Cancel Render in Place")
+                .disabled(self.audio_export_cancelling.get())
+        } else {
+            ButtonView::new("RENDER IN PLACE")
+                .action_id(format!("inspector.render.{}", track.id))
+                .tooltip("Bounce this track with its effects to a new audio track")
+                .disabled(self.audio_export_busy() || self.recording_active.get()
+                    || self.recording_processing.get())
+        }
+        .small()
+        .secondary();
         let render_row = section(vec![View::from(render_button).frame(None, Some(30))]);
+        let freeze_control = if matches!(track.kind.as_str(), "Audio" | "Vocal" | "Midi" | "Instrument") {
+            let frozen = self.core.as_ref().is_some_and(|core| core.is_track_frozen(track.id));
+            let label = if frozen { "Unfreeze track" } else { "Freeze track" };
+            let button = ButtonView::new(label)
+                .content(icons::centered_button_icon("freeze", 28, 26))
+                .action_id(format!("inspector.freeze.{}", track.id))
+                .tooltip(if self.playing.get() {
+                    "Stop playback to change track freeze"
+                } else if frozen {
+                    "Unfreeze track · return to live processing"
+                } else {
+                    "Freeze track · cache audio and keep clips editable"
+                })
+                .disabled(self.core.is_none() || self.playing.get() || self.audio_export_busy()
+                    || self.recording_active.get() || self.recording_processing.get())
+                .small();
+            let button = if frozen { button.primary() } else { button.ghost() };
+            Some(View::from(button).frame(Some(28), Some(26)))
+        } else {
+            None
+        };
+        let mut heading = vec![
+            tinted_icon(track_glyph, track.color),
+            View::Text(track.name.clone()).font_size(14).grow(1),
+        ];
+        heading.extend(freeze_control);
         let content = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 4,
             children: vec![
-                View::HStack(vec![
-                    View::Spacer.frame(Some(12), None),
-                    tinted_icon(track_glyph, track.color),
-                    View::Text(track.name.clone()).font_size(15),
-                    View::Spacer,
-                    icon("more"),
-                ]),
-                View::Spacer.frame(Some(1), Some(10)),
+                row(heading).frame(Some(width), Some(28)),
                 tabs,
                 input_output,
                 monitor,
-                View::Spacer.frame(Some(1), Some(5)),
                 faders,
-                View::Spacer.frame(Some(1), Some(17)),
                 sends,
-                View::Spacer.frame(Some(1), Some(4)),
-                render_row,
                 effects,
+                render_row,
             ],
         };
         View::ScrollView {
@@ -606,10 +707,7 @@ impl HirariAmeApp {
                         );
                         if accepted {
                             let _ = core.end_undo_transaction();
-                            fade_tracks.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            fade_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                         } else {
                             let _ = core.abort_undo_transaction();
                         }
@@ -633,10 +731,7 @@ impl HirariAmeApp {
                         );
                         if accepted {
                             let _ = core.end_undo_transaction();
-                            fade_out_tracks.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            fade_out_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                         } else {
                             let _ = core.abort_undo_transaction();
                         }
@@ -659,23 +754,27 @@ impl HirariAmeApp {
                         );
                         if accepted {
                             let _ = core.end_undo_transaction();
-                            gain_tracks.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            gain_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                         } else {
                             let _ = core.abort_undo_transaction();
                         }
                     });
-                Some(View::HStack(vec![
-                    icon("waveform"),
-                    View::Text(format!("CLIP {} · {}", clip.id, clip.name)),
-                    View::Caption("Fade In".to_owned()),
-                    fade_in.into(),
-                    View::Caption("Fade Out".to_owned()),
-                    fade_out.into(),
-                    View::Caption("Gain".to_owned()),
-                    gain.into(),
+                let selected = self.selected_clip.clone();
+                let track_view = ButtonView::new("Track")
+                    .content(View::Text("Track".to_owned()))
+                    .small()
+                    .secondary()
+                    .action_id("inspector.track")
+                    .on_press(move |_| selected.set(None));
+                let field = |caption: &str, control: View| {
+                    View::VStack(vec![View::Caption(caption.to_owned()), control])
+                };
+                Some(View::VStack(vec![
+                    View::HStack(vec![icon("waveform"), track_view.into()]),
+                    View::Text(clip.name.clone()).font_size(13),
+                    field("Fade In", fade_in.into()),
+                    field("Fade Out", fade_out.into()),
+                    field("Gain", gain.into()),
                 ]))
             });
 
@@ -738,9 +837,10 @@ fn direct_routing_row(
         })
         .collect();
     let mut chips: Vec<View> = Vec::new();
-    for bus in tracks.iter().filter(|track| {
-        track.kind.trim() == "Bus" || track.kind.trim() == "Aux"
-    }) {
+    for bus in tracks
+        .iter()
+        .filter(|track| track.kind.trim() == "Bus" || track.kind.trim() == "Aux")
+    {
         let active = enabled.contains(&bus.id);
         let bus_id = bus.id;
         let bus_label = bus.name.clone();
@@ -760,11 +860,7 @@ fn direct_routing_row(
                     core.set_route(source_id, bus_id, !active);
                 }
             });
-        let chip = if active {
-            chip.primary()
-        } else {
-            chip.ghost()
-        };
+        let chip = if active { chip.primary() } else { chip.ghost() };
         chips.push(View::from(chip).frame(None, Some(22)));
     }
     if chips.is_empty() {

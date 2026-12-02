@@ -1,14 +1,16 @@
 //! Canvas interaction + drawing helpers for the AmeUI shell.
 use crate::ameui::*;
-use crate::ameui::shell::draw_mixer::{aux_send_dest_ids, send_gain_for};
 use hirari_core_bridge::midi_note_edit::MidiNoteUpsertResult;
 
 impl HirariAmeApp {
-pub(in crate::ameui) fn canvas_pointer_event_impl(
+    pub(in crate::ameui) fn canvas_pointer_event_impl(
         &mut self,
         canvas_id: &str,
         event: CanvasPointerEvent,
     ) -> bool {
+        if canvas_id == "arrange_overview" {
+            return self.on_arrange_overview_pointer(event);
+        }
         if canvas_id == "eq_dock" {
             return self.on_eq_dock_pointer(event);
         }
@@ -16,228 +18,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
             return self.on_tempo_graph_pointer(event);
         }
         if canvas_id == "mixer_dock" {
-            // The strip's EQ thumbnail is a direct-manipulation surface;
-            // it must win before the generic strip rows claim the press.
-            if self.on_strip_eq_pointer(event.clone()) {
-                return true;
-            }
-            let all_tracks = self.tracks.get().clone();
-            let aux_tracks = all_tracks
-                .iter()
-                .filter(|track| {
-                    track.kind.trim() == "Aux"
-                        || track.name == "Room Verb"
-                        || track.name == "Delay 1/4"
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut tracks = all_tracks.clone();
-            tracks.retain(|track| {
-                track.kind.trim() != "Bus"
-                    && track.kind.trim() != "Aux"
-                    && track.name != "Room Verb"
-                    && track.name != "Delay 1/4"
-            });
-            let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.5, 2.2);
-            let logical_x = (event.x - 2.0).max(0.0) / scale_x;
-            let channel = (logical_x / 63.0).floor() as usize;
-            let channel = channel.min(tracks.len() + 2);
-            let local_x = logical_x - channel as f64 * 63.0;
-            let full_mixer = scale_x > 1.15;
-            let fader_top = if full_mixer { 60.0 } else { 62.0 };
-            let fader_bottom = f64::from(self.mixer_canvas_height) - 82.0;
-            let apply_fader = |app: &mut Self, target: usize, y: f64| {
-                let ratio = (1.0 - (y - fader_top) / (fader_bottom - fader_top).max(1.0))
-                    .clamp(0.0, 1.0) as f32;
-                let db =
-                    MIXER_FADER_MIN_DB + ratio as f32 * (MIXER_FADER_MAX_DB - MIXER_FADER_MIN_DB);
-                let gain = 10.0_f32.powf(db / 20.0).clamp(0.0, 2.0);
-                if target < tracks.len() {
-                    if let Some(core) = &app.core {
-                        core.set_track_fader(tracks[target].id, gain);
-                    }
-                } else if target < tracks.len() + 2 {
-                    if let (Some(core), Some(aux)) =
-                        (&app.core, aux_tracks.get(target - tracks.len()))
-                    {
-                        core.set_track_fader(aux.id, gain);
-                    }
-                } else if target == tracks.len() + 2 {
-                    if let Some(core) = &app.core {
-                        if core.set_master_gain(gain) {
-                            app.master_gain.set(gain);
-                        }
-                    }
-                }
-            };
-            // Send-slot interaction: drag vertically to ride the send gain,
-            // click to toggle the send on (unity) or off. The slots and
-            // their hit rects share geometry with the send-row paint so the
-            // drawn and targetable surfaces can never diverge.
-            let send_slot_at = |local_x: f64, y: f64| -> Option<u32> {
-                if !full_mixer || !(62.0..=71.0).contains(&y) {
-                    return None;
-                }
-                if (4.0..=26.0).contains(&local_x) {
-                    Some(0)
-                } else if (32.0..=54.0).contains(&local_x) {
-                    Some(1)
-                } else {
-                    None
-                }
-            };
-            let apply_send_gain = |app: &mut Self, channel: usize, slot: u32, gain: f32| {
-                if let (Some(core), Some(track)) = (&app.core, tracks.get(channel)) {
-                    let Some(dest_id) = aux_send_dest_ids(&all_tracks).get(slot as usize).copied()
-                    else {
-                        return;
-                    };
-                    core.set_route_gain(track.id, dest_id, gain.clamp(0.01, 1.0), true);
-                }
-            };
-            let apply_pan = |app: &mut Self, target: usize, x: f64| {
-                if let (Some(core), Some(track)) = (&app.core, tracks.get(target)) {
-                    // The pan rail is drawn from channel-local x=22..56.
-                    // Clamp while dragging beyond the rail to reach hard L/R.
-                    let pan = (((x - target as f64 * 63.0 - 22.0) / 34.0) * 2.0 - 1.0)
-                        .clamp(-1.0, 1.0) as f32;
-                    core.set_track_pan(track.id, pan);
-                }
-            };
-            match event.phase {
-                CanvasPointerPhase::Down => {
-                    if let Some(slot) = send_slot_at(local_x, event.y) {
-                        if channel < tracks.len() {
-                            let start_gain =
-                                send_gain_for(&all_tracks, tracks[channel].id, slot as usize, self.core.as_ref());
-                            self.mixer_send_drag =
-                                Some((channel, slot, start_gain, event.y));
-                            return true;
-                        }
-                    }
-                    // Insert chips: clicking one selects that plugin on that
-                    // channel in the PARAMETERS strip (Cubase's channel-
-                    // settings behavior), reusing the existing editor state.
-                    if full_mixer
-                        && channel < tracks.len()
-                        && ((f64::from(self.mixer_canvas_height) - 74.0)
-                            ..=(f64::from(self.mixer_canvas_height) - 60.0))
-                            .contains(&event.y)
-                    {
-                        let chip_slot = if local_x >= 4.0 && local_x < 58.0 {
-                            ((local_x - 4.0) / 13.5).floor() as u32
-                        } else {
-                            u32::MAX
-                        };
-                        if (0..4).contains(&chip_slot)
-                            && track_plugin_at(&tracks[channel], chip_slot as usize)
-                        {
-                            self.piano_track.set(tracks[channel].id);
-                            self.selected_plugin.set(chip_slot);
-                            return true;
-                        }
-                    }
-                    if full_mixer && channel < tracks.len() && (21.0..=39.0).contains(&event.y) {
-                        let control = match local_x {
-                            6.0..=20.0 => Some(0),
-                            23.0..=37.0 => Some(1),
-                            40.0..=54.0 => Some(2),
-                            _ => None,
-                        };
-                        if let (Some(control), Some(core)) = (control, &self.core) {
-                            let track = &tracks[channel];
-                            match control {
-                                0 => core.set_mute(track.id, !track.muted),
-                                1 => core.set_solo(track.id, !track.solo),
-                                _ => {
-                                    let _ = core.set_track_armed(track.id, !track.record_armed);
-                                }
-                            }
-                            self.tracks.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
-                            return true;
-                        }
-                    }
-                    if channel < tracks.len()
-                        && (if full_mixer { 52.0..=62.0 } else { 44.0..=54.0 }).contains(&event.y)
-                        && (22.0..=56.0).contains(&local_x)
-                    {
-                        self.mixer_pan_channel = Some(channel);
-                        apply_pan(self, channel, logical_x);
-                        return true;
-                    }
-                    let fader_hit = (fader_top..=fader_bottom).contains(&event.y)
-                        && ((channel < tracks.len() && (22.0..40.0).contains(&local_x))
-                            || ((tracks.len()..tracks.len() + 2).contains(&channel)
-                                && (22.0..40.0).contains(&local_x))
-                            || (channel == tracks.len() + 2 && (78.0..105.0).contains(&local_x)));
-                    if fader_hit {
-                        self.mixer_drag_channel = Some(channel);
-                        apply_fader(self, channel, event.y);
-                        return true;
-                    }
-                    false
-                }
-                CanvasPointerPhase::Moved => {
-                    if let Some((drag_channel, slot, start_gain, press_y)) = self.mixer_send_drag {
-                        // 60px of vertical travel spans the full 0..1 send
-                        // range, so a slot drag feels like a mini fader.
-                        let gain = (start_gain + ((press_y - event.y) / 60.0) as f32)
-                            .clamp(0.0, 1.0);
-                        if gain > 0.004 {
-                            apply_send_gain(self, drag_channel, slot, gain);
-                        }
-                        return true;
-                    }
-                    if let Some(pan_channel) = self.mixer_pan_channel {
-                        apply_pan(self, pan_channel, logical_x);
-                        true
-                    } else if let Some(drag_channel) = self.mixer_drag_channel {
-                        let drag_channel_x = drag_channel as f64 * 63.0;
-                        let local_x = logical_x - drag_channel_x;
-                        if (drag_channel < tracks.len() && (36.0..54.0).contains(&local_x))
-                            || ((tracks.len()..tracks.len() + 2).contains(&drag_channel)
-                                && (36.0..54.0).contains(&local_x))
-                            || (drag_channel == tracks.len() + 2
-                                && (78.0..105.0).contains(&local_x))
-                        {
-                            apply_fader(self, drag_channel, event.y);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
-                    if let Some((drag_channel, slot, start_gain, press_y)) =
-                        self.mixer_send_drag.take()
-                    {
-                        // A click without drag toggles: an active send
-                        // switches off, an idle one starts at unity.
-                        if (event.y - press_y).abs() < 3.0 {
-                            if let (Some(core), Some(track)) = (&self.core, tracks.get(drag_channel))
-                            {
-                                if start_gain > 0.002 {
-                                    if let Some(dest_id) = aux_send_dest_ids(&all_tracks)
-                                        .get(slot as usize)
-                                        .copied()
-                                    {
-                                        let _ = core.set_route(track.id, dest_id, false);
-                                    }
-                                } else {
-                                    apply_send_gain(self, drag_channel, slot, 1.0);
-                                }
-                            }
-                        }
-                        return true;
-                    }
-                    let active = self.mixer_drag_channel.take().is_some()
-                        || self.mixer_pan_channel.take().is_some();
-                    active
-                }
-            }
+            self.on_mixer_pointer(event)
         } else {
             if canvas_id == "piano" {
                 return self.on_piano_pointer(event);
@@ -246,6 +27,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                 return false;
             }
             match event.phase {
+                CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
                 CanvasPointerPhase::Down => {
                     let tool = self.arrange_tool.get();
                     if tool == 8
@@ -295,11 +77,16 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         let Some(track) = tracks.get(lane_index) else {
                             return true;
                         };
-                        if !matches!(track.name.as_str(), "Bass" | "Sub" | "Chords" | "Lead") {
-                            self.status
-                                .set("CHOOSE A MIDI TRACK TO DRAW NOTES".to_owned());
+                        let Some(pitch) = self.arrange_geometry.midi_pencil_pitch(
+                            lane_index, track, event.y as f32,
+                        ) else {
+                            self.status.set(if track.accepts_midi_notes() {
+                                "DRAW ON THE MIDI ROW"
+                            } else {
+                                "CHOOSE A MIDI OR INSTRUMENT TRACK"
+                            }.to_owned());
                             return true;
-                        }
+                        };
                         let Some(core) = self.core.clone() else {
                             return true;
                         };
@@ -307,12 +94,6 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         let raw_beat = self.arrange_geometry.beat_for_x(event.x as f32).max(0.0);
                         let beat = (raw_beat / snap).floor() * snap;
                         let note_length = f64::from(snap.max(0.0625));
-                        let lane_top = self.arrange_geometry.ruler_height
-                            + lane_index as f32 * self.arrange_geometry.lane_height;
-                        let lane_fraction = ((event.y as f32 - lane_top)
-                            / self.arrange_geometry.lane_height.max(1.0))
-                        .clamp(0.0, 1.0);
-                        let pitch = (84.0 - lane_fraction * 36.0).round().clamp(48.0, 84.0) as u8;
                         let start = core.beats_to_samples(f64::from(beat));
                         let end = core.beats_to_samples(f64::from(beat) + note_length);
                         let result = core.set_midi_note_checked(
@@ -445,7 +226,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             event.x as f32,
                             event.y as f32,
                         )
-                        .filter(|(_, clip_id)| *clip_id > 0) else {
+                        .filter(|(_, clip_id)| tool == 3 || *clip_id > 0) else {
                             return true;
                         };
                         let Some(core) = self.core.clone() else {
@@ -455,6 +236,10 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             let beat = f64::from(
                                 self.arrange_geometry.beat_for_x(event.x as f32).max(0.0),
                             );
+                            if clip_id < 0 {
+                                self.duplicate_midi_clip(&core, &tracks, track_id, clip_id);
+                                return true;
+                            }
                             let duplicate_id =
                                 core.duplicate_region(track_id, clip_id as u32, beat);
                             if duplicate_id != 0 {
@@ -524,6 +309,15 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             event.x as f32,
                             event.y as f32,
                         ) {
+                            if clip_id < 0 {
+                                self.selected_midi_onsets.set(tracks.iter()
+                                    .find(|track| track.id == track_id)
+                                    .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                                    .and_then(|clip| clip.midi_onsets));
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                self.piano_track.set(track_id);
+                                return true;
+                            }
                             if let Some(core) = self.core.clone() {
                                 let beat =
                                     f64::from(self.arrange_geometry.beat_for_x(event.x as f32));
@@ -548,24 +342,13 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             .floor() as usize;
                         let tracks = visible_arrange_tracks(self.tracks.get());
                         if let Some(track) = tracks.get(lane) {
-                            let header = f64::from(self.arrange_geometry.header_width);
-                            let button_size = 19.0_f64;
-                            let gap = 4.0_f64;
-                            let buttons_start = header - (button_size * 3.0 + gap * 2.0) - 7.0;
-                            let relative_x = event.x - buttons_start;
-                            let control = if (0.0..button_size).contains(&relative_x) {
-                                Some(0)
-                            } else if (button_size + gap..button_size * 2.0 + gap)
-                                .contains(&relative_x)
-                            {
-                                Some(1)
-                            } else if (button_size * 2.0 + gap * 2.0..button_size * 3.0 + gap * 2.0)
-                                .contains(&relative_x)
-                            {
-                                Some(2)
-                            } else {
-                                None
-                            };
+                            let lane_y = f64::from(self.arrange_geometry.y_for_lane(lane));
+                            let control = (0..3).find(|&index| {
+                                let (left, top, size) =
+                                    self.arrange_geometry.track_control_rect(index);
+                                (left..left + size).contains(&event.x)
+                                    && (lane_y + top..lane_y + top + size).contains(&event.y)
+                            });
                             if let Some(core) = self.core.clone() {
                                 match control {
                                     Some(0) => core.set_mute(track.id, !track.muted),
@@ -598,7 +381,8 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             return true;
                         }
                         let beat = self.arrange_geometry.beat_for_x(event.x as f32);
-                        let edge_beats = 3.0 / f64::from(self.arrange_geometry.px_per_beat.max(1.0));
+                        let edge_beats =
+                            3.0 / f64::from(self.arrange_geometry.px_per_beat.max(1.0));
                         let sections = self.arranger_sections.get();
                         if event.click_count >= 2 {
                             if let Some(hit) = sections.iter().find(|section| {
@@ -607,8 +391,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             }) {
                                 if let Some(core) = &self.core {
                                     if core.delete_arranger_section(hit.id) {
-                                        self.status
-                                            .set(format!("SECTION {} DELETED", hit.name));
+                                        self.status.set(format!("SECTION {} DELETED", hit.name));
                                         self.refresh_arrange_state(core);
                                     }
                                 }
@@ -624,9 +407,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                 <= edge_beats
                             {
                                 1u8
-                            } else if f64::from(section.end_beat) - f64::from(beat)
-                                <= edge_beats
-                            {
+                            } else if f64::from(section.end_beat) - f64::from(beat) <= edge_beats {
                                 2u8
                             } else {
                                 0u8
@@ -686,8 +467,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                     .filter(|next| *next > f64::from(start))
                                     .fold(f64::INFINITY, f64::min);
                                 if end.is_finite() {
-                                    let start_sample =
-                                        core.beats_to_samples(f64::from(start));
+                                    let start_sample = core.beats_to_samples(f64::from(start));
                                     let end_sample = core.beats_to_samples(end);
                                     if end_sample > start_sample
                                         && core.set_cycle_range(start_sample, end_sample, true)
@@ -695,10 +475,8 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                         self.cycle_start_beats.set(start);
                                         self.cycle_end_beats.set(end as f32);
                                         self.loop_enabled.set(true);
-                                        self.status.set(format!(
-                                            "SECTION {}..{:.1} ARMED",
-                                            start, end
-                                        ));
+                                        self.status
+                                            .set(format!("SECTION {}..{:.1} ARMED", start, end));
                                     }
                                 }
                             }
@@ -821,41 +599,56 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         );
                         match self.down_clip {
                             Some((track_id, clip_id)) => {
+                                let previous_selection = self.selected_clip.get();
+                                let handles_visible = previous_selection == Some((track_id, clip_id))
+                                    || (previous_selection.is_none() && self.piano_track.get() == track_id);
                                 self.selected_clip.set(Some((track_id, clip_id)));
-                                let clip =
-                                    tracks.iter().find(|track| track.id == track_id).and_then(
-                                        |track| track.clips.iter().find(|clip| clip.id == clip_id),
-                                    );
-                                let track_kind = tracks
-                                    .iter()
-                                    .find(|track| track.id == track_id)
-                                    .map(|track| track.kind.clone());
+                                let track = tracks.iter().find(|track| track.id == track_id);
+                                let clip = track.and_then(|track| {
+                                    track.clips.iter().find(|clip| clip.id == clip_id)
+                                });
+                                self.selected_midi_onsets.set(clip.and_then(|clip| clip.midi_onsets));
                                 match clip {
                                     Some(_) if self.arrange_locked.get() => {
                                         self.down_mode = LaneDrag::Hold
                                     }
                                     Some(clip) if clip.locked => self.down_mode = LaneDrag::Hold,
-                                    Some(clip) if clip.midi => self.down_mode = LaneDrag::Hold,
+                                    Some(clip) if clip.midi => {
+                                        self.piano_track.set(track_id);
+                                        self.down_mode = LaneDrag::Hold;
+                                        if let Some(onsets) = clip.midi_onsets {
+                                            self.down_mode = LaneDrag::Move;
+                                            self.move_clip = Some((track_id, clip_id));
+                                            self.move_start_beat = clip.start_beat;
+                                            self.move_delta_beats = 0.0;
+                                            self.move_midi_onsets = Some(onsets);
+                                            self.move_destination = Some(track_id);
+                                        }
+                                    }
                                     Some(clip) => {
                                         // Edge zones trim (Audio/Vocal only, as
                                         // in the dock); the body moves.
-                                        let audio_lane = track_kind
-                                            .as_deref()
-                                            .is_some_and(|kind| kind == "Audio" || kind == "Vocal");
+                                        let audio_lane = track
+                                            .is_some_and(|track| matches!(track.kind.as_str(), "Audio" | "Vocal"));
                                         let lane = if self.arrange_geometry.lane_height > 0.0 {
-                                            (((event.y as f32 - self.arrange_geometry.ruler_height)
+                                            (((event.y as f32
+                                                - self.arrange_geometry.ruler_height)
                                                 / self.arrange_geometry.lane_height)
                                                 .floor()
-                                                .max(0.0)) as usize
+                                                .max(0.0))
+                                                as usize
                                         } else {
                                             0
                                         };
-                                        let lane_top = self.arrange_geometry.y_for_lane(lane);
-                                        let lane_height = self.arrange_geometry.lane_height;
+                                        let (lane_top, lane_height) = self.arrange_geometry.clip_lane(
+                                            lane,
+                                            track.is_some_and(ArrangeTrack::has_mixed_clips),
+                                            clip.midi,
+                                        );
                                         // Fade handles sit on the clip's top edge
                                         // and are the first, most precise targets
                                         // (they overlap the trim corners).
-                                        if audio_lane && !self.arrange_locked.get() {
+                                        if audio_lane && handles_visible && !self.arrange_locked.get() {
                                             if let Some(edge) = clip_fade_handle_at(
                                                 &self.arrange_geometry,
                                                 lane_top,
@@ -869,17 +662,13 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                                     track_id,
                                                     clip_id,
                                                     edge,
-                                                    match edge {
-                                                        ClipFadeEdge::In => clip.fade_in,
-                                                        ClipFadeEdge::Out => clip.fade_out,
-                                                    },
+                                                    (clip.fade_in, clip.fade_out),
                                                     event.x,
-                                                    clip.length_beats,
+                                                    (clip.length_beats * self.arrange_geometry.px_per_beat).max(4.0) - 2.0,
                                                 ));
                                                 return true;
                                             }
-                                            if self.selected_clip.get() == Some((track_id, clip_id))
-                                                && clip_gain_handle_at(
+                                            if clip_gain_handle_at(
                                                     &self.arrange_geometry,
                                                     lane_top,
                                                     lane_height,
@@ -890,7 +679,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                             {
                                                 self.down_mode = LaneDrag::GainDrag;
                                                 self.clip_gain_drag =
-                                                    Some((track_id, clip_id, clip.gain, event.y));
+                                                    Some((track_id, clip_id, clip.gain, event.y, (lane_height - 4.0).clamp(2.0, 42.0)));
                                                 return true;
                                             }
                                         }
@@ -926,8 +715,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                                         < 1.0e-9
                                                 {
                                                     self.down_mode = LaneDrag::Slip;
-                                                    self.slip_clip =
-                                                        Some((track_id, clip_id));
+                                                    self.slip_clip = Some((track_id, clip_id));
                                                     self.slip_down_x = event.x;
                                                     self.slip_delta_beats = 0.0;
                                                 } else {
@@ -935,6 +723,8 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                                     self.move_clip = Some((track_id, clip_id));
                                                     self.move_start_beat = clip.start_beat;
                                                     self.move_delta_beats = 0.0;
+                                                    self.move_destination = Some(track_id);
+                                                    self.move_audio_across_tracks = clip.sync_group == 0;
                                                 }
                                             }
                                         }
@@ -984,8 +774,7 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                 }
                                 _ => {
                                     let length = drag.end_beat - drag.start_beat;
-                                    let anchor =
-                                        (snapped - f64::from(drag.grab_offset)) as f32;
+                                    let anchor = (snapped - f64::from(drag.grab_offset)) as f32;
                                     drag.start_beat = anchor.max(0.0);
                                     drag.end_beat = drag.start_beat + length;
                                 }
@@ -1027,19 +816,8 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                 }
                             }
                             LaneDrag::Move => {
-                                if self.click_distance(&event) <= 4.0 {
-                                    true
-                                } else {
-                                    let px_per_beat = self.arrange_geometry.px_per_beat;
-                                    if px_per_beat > 0.0 {
-                                        let raw = ((event.x - self.down_x) / f64::from(px_per_beat))
-                                            as f32;
-                                        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
-                                        let snapped = (raw / step).round() * step;
-                                        self.move_delta_beats = snapped.max(-self.move_start_beat);
-                                    }
-                                    true
-                                }
+                                self.update_clip_move_preview(&event);
+                                true
                             }
                             LaneDrag::Slip => {
                                 if self.click_distance(&event) <= 4.0 {
@@ -1055,69 +833,14 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                                         // Clamp the slip to the media bounds the
                                         // engine enforces: the trim window must
                                         // stay inside the base media.
-                                        self.slip_delta_beats =
-                                            self.clamped_slip_delta(snapped);
+                                        self.slip_delta_beats = self.clamped_slip_delta(snapped);
                                     }
                                     true
                                 }
                             }
-                            LaneDrag::FadeDrag => {
-                                if self.click_distance(&event) <= 4.0 {
-                                    true
-                                } else if let (
-                                    Some((track_id, clip_id, edge, orig, down_x, length_beats)),
-                                    Some(core),
-                                ) = (
-                                    self.clip_fade_drag,
-                                    self.core.as_ref(),
-                                ) {
-                                    let px_per_beat = self.arrange_geometry.px_per_beat;
-                                    if px_per_beat > 0.0 && length_beats > 0.0 {
-                                        let delta_beats =
-                                            ((event.x - down_x) / f64::from(px_per_beat)) as f32;
-                                        let delta = delta_beats / length_beats;
-                                        let (fade_in, fade_out) = match edge {
-                                            ClipFadeEdge::In => (
-                                                (orig + delta).clamp(0.0, 0.95),
-                                                self.clip_fade_preview_out(track_id, clip_id),
-                                            ),
-                                            ClipFadeEdge::Out => (
-                                                self.clip_fade_preview_in(track_id, clip_id),
-                                                (orig - delta).clamp(0.0, 0.95),
-                                            ),
-                                        };
-                                        // Fades apply live: the audible envelope
-                                        // follows the handle, like the engine
-                                        // contract behind the dock's fades.
-                                        if core.set_region_fades(track_id, clip_id.max(0) as u32, fade_in, fade_out)
-                                        {
-                                            self.clip_fade_preview =
-                                                Some((track_id, clip_id, fade_in, fade_out));
-                                        }
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            LaneDrag::GainDrag => {
-                                if self.click_distance(&event) <= 4.0 {
-                                    true
-                                } else if let (
-                                    Some((track_id, clip_id, orig, down_y)),
-                                    Some(core),
-                                ) = (self.clip_gain_drag, self.core.as_ref())
-                                {
-                                    let travel = (down_y - event.y) / 32.0;
-                                    let gain = (orig + travel as f32).clamp(0.0, 2.0);
-                                    if core.set_region_gain(track_id, clip_id.max(0) as u32, gain) {
-                                        self.clip_gain_preview =
-                                            Some((track_id, clip_id, gain));
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
+                            LaneDrag::FadeDrag | LaneDrag::GainDrag => {
+                                self.update_clip_level_preview(&event);
+                                true
                             }
                             LaneDrag::Seek => {
                                 if self.click_distance(&event) <= 4.0 {
@@ -1142,8 +865,13 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                         return true;
                     }
                     if event.phase == CanvasPointerPhase::Up {
+                        self.update_clip_level_preview(&event);
                         match self.down_mode {
-                            LaneDrag::Move => self.commit_clip_move(),
+                            LaneDrag::Move if self.seeking => {
+                                self.update_clip_move_preview(&event);
+                                self.commit_clip_move();
+                            }
+                            LaneDrag::Move => {}
                             LaneDrag::TrimLeft | LaneDrag::TrimRight => self.commit_clip_trim(),
                             LaneDrag::Slip => self.commit_clip_slip(),
                             LaneDrag::FadeDrag => self.commit_clip_fades(),
@@ -1152,11 +880,13 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                             LaneDrag::Seek => {
                                 if self.seeking && self.click_distance(&event) <= 4.0 {
                                     // Click on empty lane space seeks on release.
+                                    self.selected_clip.set(None);
                                     self.seek_arrange(self.down_x);
                                 }
                             }
                         }
                     }
+                    self.clear_clip_level_preview();
                     if self.warp_working.take().is_some() {
                         self.warp_up();
                     }
@@ -1166,7 +896,13 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
                     self.seeking = false;
                     self.panning = false;
                     self.down_clip = None;
+                    if self.move_clip.is_some() {
+                        self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
+                    }
                     self.move_clip = None;
+                    self.move_midi_onsets = None;
+                    self.move_destination = None;
+                    self.move_audio_across_tracks = false;
                     self.move_delta_beats = 0.0;
                     self.trim_clip = None;
                     self.trim_delta_beats = 0.0;
@@ -1201,6 +937,10 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
         }
         if canvas_id == "master_meter" {
             self.draw_master_meter(scene, bounds, context);
+            return;
+        }
+        if canvas_id == "arrange_overview" {
+            self.draw_arrange_overview(scene, bounds);
             return;
         }
         if canvas_id == "arrange" {
@@ -1391,21 +1131,12 @@ pub(in crate::ameui) fn canvas_pointer_event_impl(
     }
 }
 
-/// Whether the track actually has a plugin in the slot (empty slots are
-/// not selectable).
-fn track_plugin_at(track: &crate::ui_shared::arrange_model::ArrangeTrack, slot: usize) -> bool {
-    track.plugin_types.get(slot).is_some()
-}
-
 impl HirariAmeApp {
     /// Commits the arranger-lane gesture: a create names the segment with
     /// the next free letter, a move/resize re-upserts the same id. The
     /// engine upsert is atomic, so an overlap with a different section
     /// refuses with a status line and the gesture simply ends.
-    pub(in crate::ameui) fn commit_arranger_lane_drag(
-        &mut self,
-        drag: ArrangerLaneDrag,
-    ) {
+    pub(in crate::ameui) fn commit_arranger_lane_drag(&mut self, drag: ArrangerLaneDrag) {
         let step = 4.0 / self.arrange_snap_division.get().max(1.0);
         let length = drag.end_beat - drag.start_beat;
         if length < step * 0.5 {
@@ -1447,8 +1178,10 @@ impl HirariAmeApp {
         if end_sample > start_sample
             && core.upsert_arranger_section(id, &name, start_sample, end_sample)
         {
-            self.status
-                .set(format!("SECTION {name} {:.1}..{:.1}", drag.start_beat, drag.end_beat));
+            self.status.set(format!(
+                "SECTION {name} {:.1}..{:.1}",
+                drag.start_beat, drag.end_beat
+            ));
         } else {
             self.status
                 .set("SECTION REFUSED (overlap / locked lane)".to_owned());

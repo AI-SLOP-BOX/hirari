@@ -37,10 +37,7 @@ impl HirariAmeApp {
                             }
                             if let Some(core) = &bypass_core {
                                 if core.set_plugin_bypass(track_id, index as u32, !bypassed) {
-                                    bypass_tracks.set(parse_arrange_tracks(
-                                        &core.get_project_layout_json(),
-                                        |samples| core.samples_to_beats(samples),
-                                    ));
+                                    bypass_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                                 }
                             }
                         });
@@ -57,10 +54,7 @@ impl HirariAmeApp {
                             }
                             if let Some(core) = &remove_core {
                                 if core.remove_plugin(track_id, index as u32) {
-                                    remove_tracks.set(parse_arrange_tracks(
-                                        &core.get_project_layout_json(),
-                                        |samples| core.samples_to_beats(samples),
-                                    ));
+                                    remove_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                                 }
                             }
                         });
@@ -107,10 +101,7 @@ impl HirariAmeApp {
                                 }
                                 if let Some(core) = &add_core {
                                     if core.add_plugin(track_id, add_type) {
-                                        add_tracks.set(parse_arrange_tracks(
-                                            &core.get_project_layout_json(),
-                                            |samples| core.samples_to_beats(samples),
-                                        ));
+                                        add_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                                     }
                                 }
                             }

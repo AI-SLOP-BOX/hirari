@@ -182,6 +182,7 @@ pub(crate) fn set_comp_ranges_with(
         state,
         managed,
         generation: 0,
+        ..Default::default()
     };
     unsafe { apply(host, &payload) }
 }
@@ -235,7 +236,17 @@ pub(crate) fn edit_move_with(
     if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
         return false;
     }
-    let new_start = start as u64;
+    let Some(after) = moved_region_state(state, start as u64) else { return false; };
+    let before = state_payload(track_id, region_id, HIRARI_REGION_EDIT_STATE, state);
+    let redo = state_payload(track_id, region_id, HIRARI_REGION_EDIT_STATE, after);
+    if !unsafe { apply(host, &redo) } {
+        return false;
+    }
+    record(ops, host, b"Move Region\0", &[before], &[redo], true);
+    true
+}
+
+pub(crate) fn moved_region_state(state: HirariRegionState, new_start: u64) -> Option<HirariRegionState> {
     let source_trim = if state.source_offset >= state.base_source_offset {
         state.source_offset - state.base_source_offset
     } else {
@@ -244,22 +255,16 @@ pub(crate) fn edit_move_with(
     let factor = state.source_frames_per_timeline_frame();
     let quotient = source_trim as f64 / factor;
     if !quotient.is_finite() {
-        return false;
+        return None;
     }
     let timeline_trim = quotient.ceil();
     if timeline_trim < 0.0 || timeline_trim > new_start as f64 {
-        return false;
+        return None;
     }
     let mut after = state;
     after.start = new_start;
     after.base_start = new_start - timeline_trim as u64;
-    let before = state_payload(track_id, region_id, HIRARI_REGION_EDIT_STATE, state);
-    let redo = state_payload(track_id, region_id, HIRARI_REGION_EDIT_STATE, after);
-    if !unsafe { apply(host, &redo) } {
-        return false;
-    }
-    record(ops, host, b"Move Region\0", &[before], &[redo], true);
-    true
+    Some(after)
 }
 
 /// Moves every region in the anchor's sync group through an explicit host

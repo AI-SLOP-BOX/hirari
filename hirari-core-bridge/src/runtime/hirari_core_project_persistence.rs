@@ -7,6 +7,7 @@ impl HirariCore {
         let mut document = self.build_project_document_v2(name, bpm)?;
         Self::finalize_project_document_snapshot_v2(path, &mut document)?;
         document.save_atomic(path)?;
+        self.acknowledge_saved_recordings(path, &document);
         Ok(())
     }
 
@@ -251,7 +252,7 @@ impl HirariCore {
             .iter()
             .map(|track| RenderTargetContract {
                 target_id: format!("track:{}", track.id),
-                kind: if track.track_type == "Bus" {
+                kind: if matches!(track.track_type.as_str(), "Bus" | "Aux") {
                     RenderTargetKind::Bus
                 } else {
                     RenderTargetKind::Track

@@ -125,17 +125,30 @@ pub(crate) fn write_stereo_float32_stream(
         Ok(path) => Path::new(path),
         Err(_) => return false,
     };
+    write_freeze_audio(output, sample_rate, left, right, |_| true)
+}
+
+pub(crate) fn write_freeze_audio(
+    output: &Path,
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    mut keep_writing: impl FnMut(usize) -> bool,
+) -> bool {
     let Ok(mut writer) = Float32WavStream::create(output, sample_rate, 2) else {
         return false;
     };
     for offset in (0..left.len()).step_by(4096) {
+        if !keep_writing(offset) {
+            return false;
+        }
         let end = (offset + 4096).min(left.len());
         let channels = [left[offset..end].as_ptr(), right[offset..end].as_ptr()];
         if !writer.write_frames(channels.as_ptr(), (end - offset) as u32) {
             return false;
         }
     }
-    writer.finish()
+    keep_writing(left.len()) && writer.finish()
 }
 
 /// Runs the bounded-memory WAV bounce loop in Rust. The host callback remains

@@ -2,6 +2,29 @@
 //! hirari_core_recording_methods.rs.
 use super::*;
 
+/// Owns a repaired copy until it has been attached to a project.
+pub struct PreparedRecordingRecovery {
+    path: Option<std::path::PathBuf>,
+    frames: u64,
+    managed_source: Option<(PathBuf, recording_stream::CaptureLease)>,
+}
+
+impl Drop for PreparedRecordingRecovery {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(super) struct StoppedRecordingTake {
+    pub(super) region: recording_session::RecordingPreviewRegion,
+    pub(super) path: std::path::PathBuf,
+    pub(super) frames: u64,
+    pub(super) cycle_range: Option<(u64, u64)>,
+    pub(super) lease: recording_stream::CaptureLease,
+}
+
 impl HirariCore {
     /// Prepares a recording session without opening the spool writer yet.
     /// This makes the Armed state observable and lets the UI validate the
@@ -59,34 +82,12 @@ impl HirariCore {
         max_frames: usize,
         start_sample: u64,
     ) -> anyhow::Result<()> {
-        self.ensure_recorder_poller();
-        self.discard_pending_recording_input();
         // Input audio arrives late by the measured I/O latency; start the
         // session early so captured regions align with the playhead.
         let start_sample = start_sample.saturating_sub(self.input_latency_frames(sample_rate));
-        let mut slot = self
-            .recording_session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("recording session lock poisoned"))?;
-        if let Some(session) = slot.as_mut() {
-            if !session.configuration_matches(sample_rate, channels, max_frames) {
-                return Err(anyhow::anyhow!(
-                    "recording format changed; restart the recording session"
-                ));
-            }
-            session
-                .start(start_sample)
-                .map_err(|error| anyhow::anyhow!("recording session start failed: {error:?}"))?;
-            return Ok(());
-        }
-        let mut session =
-            recording_session::RecordingSession::try_new(sample_rate, channels, max_frames)
-                .map_err(|error| anyhow::anyhow!("recording session setup failed: {error:?}"))?;
-        session
-            .start(start_sample)
-            .map_err(|error| anyhow::anyhow!("recording session start failed: {error:?}"))?;
-        *slot = Some(session);
-        Ok(())
+        self.start_capture_session(sample_rate, channels, max_frames, true, |session| {
+            session.start(start_sample)
+        })
     }
 
     /// Appends a validated interleaved block to the active preview session.
@@ -125,11 +126,7 @@ impl HirariCore {
                 "native audio input is unavailable; use an audio device before polling recording"
             ));
         }
-        recorder_poll_once(
-            &self.recording_session,
-            self.driver_handle(),
-            &std::sync::atomic::AtomicBool::new(false),
-        )
+        recorder_poll_once(&self.recording_session, self.driver_handle())
     }
 
     pub(crate) fn discard_pending_recording_input(&self) {
@@ -140,6 +137,10 @@ impl HirariCore {
     pub fn stop_recording_preview(
         &self,
     ) -> anyhow::Result<recording_session::RecordingPreviewRegion> {
+        Ok(self.stop_recording_take()?.region)
+    }
+
+    pub(super) fn stop_recording_take(&self) -> anyhow::Result<StoppedRecordingTake> {
         let mut slot = self
             .recording_session
             .lock()
@@ -147,116 +148,59 @@ impl HirariCore {
         let session = slot
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("recording session is not active"))?;
-        session
-            .stop()
-            .map_err(|error| anyhow::anyhow!("recording session stop failed: {error:?}"))
+        let cycle_range = session.cycle_range();
+        let pending = session.begin_stop()
+            .map_err(|error| anyhow::anyhow!("recording session stop failed: {error:?}"))?;
+        let (completed, lease) = pending.finish();
+        let region = session.complete_stop(completed)
+            .map_err(|error| anyhow::anyhow!("recording session stop failed: {error:?}"))?;
+        let path = session
+            .last_spool_path()
+            .ok_or_else(|| anyhow::anyhow!("finalized recording has no spool path"))?
+            .to_path_buf();
+        let frames = session.captured_frame_count();
+        Ok(StoppedRecordingTake { region, path, frames, cycle_range, lease })
     }
 
-    /// Commits the stopped preview recording as a normal audio region.
-    ///
-    /// This deliberately runs outside the audio callback: PCM conversion and
-    /// file I/O are bounded by the preview length and then the existing native
-    /// decoder/import path owns the region source. The temporary WAV is kept
-    /// in the project-side `Audio Recordings` directory when a project path is
-    /// available, otherwise in the OS temporary directory.
+    /// Publishes the full disk capture as a project region.
     pub fn commit_recording_preview_to_track(
         &self,
         track_id: u32,
         project_path: Option<&str>,
     ) -> anyhow::Result<usize> {
-        let region = self.stop_recording_preview()?;
-        let captured_frame_count = self
-            .recording_capture_frame_count()
-            .max(region.frame_count() as u64);
-        let sample_rate = region.sample_rate;
-        let channels = region.channels;
-        if !sample_rate.is_finite() || !(1.0..=384_000.0).contains(&sample_rate) {
-            return Err(anyhow::anyhow!("recording sample rate is invalid"));
-        }
-        if !(1..=32).contains(&channels) {
-            return Err(anyhow::anyhow!("recording channel count is invalid"));
-        }
-        if region.samples.is_empty() {
-            return Err(anyhow::anyhow!("recording contains no audio frames"));
-        }
-
-        // The disk spool is the authoritative capture when available. This
-        // avoids copying the complete take again merely to publish it as a
-        // project region; the bounded preview remains only for UI feedback.
-        let spool_path = self
-            .recording_capture_spool_path()
-            .filter(|path| Path::new(path).is_file());
+        let take = self.stop_recording_take()?;
 
         let sequence = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| anyhow::anyhow!("recording timestamp unavailable: {error}"))?
             .as_nanos();
         let file_name = format!("hirari-recording-{}-{sequence}.wav", std::process::id());
-        let path: PathBuf = if let (Some(spool), None) = (spool_path.as_deref(), project_path) {
-            PathBuf::from(spool)
-        } else {
-            project_path
-                .filter(|path| !path.trim().is_empty())
-                .map(Path::new)
-                .and_then(Path::parent)
-                .map(|parent| parent.join("Audio Recordings"))
-                .map(|directory| {
-                    std::fs::create_dir_all(&directory)
-                        .map(|()| directory.join(&file_name))
-                        .map_err(|error| {
-                            anyhow::anyhow!(
-                                "recording directory unavailable ({}): {error}",
-                                directory.display()
-                            )
-                        })
-                })
-                .transpose()?
-                .unwrap_or_else(|| std::env::temp_dir().join(file_name))
-        };
-        if let Some(source) = spool_path {
-            if source != path.to_string_lossy() {
-                std::fs::rename(&source, &path)
-                    .map_err(|error| anyhow::anyhow!("recording spool publish failed: {error}"))?;
-                if let Ok(mut slot) = self.recording_session.lock() {
-                    if let Some(session) = slot.as_mut() {
-                        let _ = session.rebase_last_spool_path(path.clone());
-                    }
-                }
-            }
-        } else {
-            export::write_wav_float32(&path, &region.samples, sample_rate.round() as u32, channels)
-                .map_err(|error| anyhow::anyhow!("recording WAV write failed: {error:?}"))?;
-        }
+        let path = recording_stream::recording_output_directory(project_path)?.join(file_name);
+        recording_stream::publish_recording_copy(&take.path, &path)
+            .map_err(|error| anyhow::anyhow!("recording spool publish failed: {error:?}"))?;
 
-        let start_sample = region.start_sample as f64;
-        let imported = self
-            .engine_opt()
-            .map(|engine| {
-                engine.add_region(track_id, path.to_string_lossy().as_ref(), start_sample)
-            })
-            .unwrap_or(false);
+        let imported = self.engine_opt().is_some_and(|engine| {
+            engine.add_region(track_id, &path.to_string_lossy(), take.region.start_sample as f64)
+        });
         if !imported {
             let _ = std::fs::remove_file(&path);
-            return Err(anyhow::anyhow!("recording region import failed"));
+            anyhow::bail!("recording region import failed; original take: {}", take.path.display());
         }
         if let Ok(mut slot) = self.recording_session.lock() {
-            if let Some(session) = slot.as_mut() {
-                let _ = session.mark_committed();
+            if let Some(session) = slot.as_mut().filter(|session| {
+                session.last_spool_path() == Some(take.path.as_path())
+            }) {
+                if session.mark_committed() {
+                    session.rebase_last_spool_path(path.clone());
+                }
             }
         }
-        Ok(captured_frame_count.min(usize::MAX as u64) as usize)
+        self.remember_unsaved_capture(take.path, vec![path], take.lease);
+        Ok(take.frames.min(usize::MAX as u64) as usize)
     }
 
     pub fn recording_preview_active(&self) -> bool {
-        self.recording_session
-            .lock()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref().map(|session| {
-                    session.state() == recording_session::RecordingSessionState::Recording
-                })
-            })
-            .unwrap_or(false)
+        self.capture_bounce_session().recording_reserved()
     }
 
     pub fn recording_preview_waveform(&self, point_count: usize) -> Vec<f32> {
@@ -279,11 +223,20 @@ impl HirariCore {
     }
 
     pub fn recording_recovery_candidates_json(&self) -> String {
-        let candidates = recording_stream::recoverable_spools(std::env::temp_dir())
-            .into_iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_owned())
+        serde_json::to_string(&Self::find_recording_recovery_candidates())
+            .unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    pub fn find_recording_recovery_candidates() -> Vec<std::path::PathBuf> {
+        let mut candidates = recording_stream::recoverable_spools(std::env::temp_dir());
+        if let Ok(root) = recording_stream::recording_storage_root() {
+            let directory = root.join("Capture Spools");
+            candidates.extend(recording_stream::recoverable_spools(&directory));
+            candidates.extend(recording_stream::recoverable_managed_captures(&directory));
+        }
+        candidates.sort();
+        candidates.dedup();
+        candidates
     }
 
     pub fn recover_recording_spool_to_track(
@@ -291,29 +244,41 @@ impl HirariCore {
         spool_path: &str,
         track_id: u32,
     ) -> anyhow::Result<u64> {
-        let requested = std::path::Path::new(spool_path);
-        let temp_root = std::fs::canonicalize(std::env::temp_dir())?;
-        let source = requested
-            .canonicalize()
-            .ok()
-            .filter(|candidate| candidate.starts_with(&temp_root))
-            .filter(|candidate| {
-                candidate
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".wav.part"))
-            })
-            .filter(|candidate| candidate.is_file())
-            .ok_or_else(|| anyhow::anyhow!("recording recovery candidate is invalid"))?;
-        let bytes = std::fs::read(&source)?;
-        let (_channels, data_bytes) = recording_stream::recording_wav_metadata(&bytes)
-            .ok_or_else(|| anyhow::anyhow!("recording recovery candidate is empty"))?;
-        let frame_bytes = u64::from(
-            recording_stream::recording_wav_frame_bytes(&bytes)
-                .ok_or_else(|| anyhow::anyhow!("recording recovery frame format is invalid"))?,
-        );
-        let frames = data_bytes / frame_bytes;
-        let recovered = std::env::temp_dir().join(format!(
+        self.import_prepared_recording(Self::prepare_recording_recovery(spool_path)?, track_id)
+    }
+
+    /// Copies and repairs a spool without touching the live project or engine.
+    pub fn prepare_recording_recovery(spool_path: &str) -> anyhow::Result<PreparedRecordingRecovery> {
+        Self::prepare_recording_recovery_for_project(spool_path, None)
+    }
+
+    /// Places the repaired copy in durable storage for the requesting project.
+    pub fn prepare_recording_recovery_for_project(
+        spool_path: &str,
+        project_path: Option<&str>,
+    ) -> anyhow::Result<PreparedRecordingRecovery> {
+        let requested = Path::new(spool_path);
+        let temp_root = std::env::temp_dir().canonicalize().ok();
+        let managed_root = recording_stream::recording_storage_root()
+            .and_then(|path| path.join("Capture Spools").canonicalize())
+            .ok();
+        let invalid = || anyhow::anyhow!("recording recovery candidate is invalid");
+        let source = requested.canonicalize().map_err(|_| invalid())?;
+        let new_capture = recording_stream::is_managed_capture(&source);
+        let managed = managed_root.as_deref().is_some_and(|root| source.parent() == Some(root));
+        let legacy = source.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".wav.part"))
+            && (managed || temp_root.as_deref().is_some_and(|root| source.starts_with(root)));
+        let managed_source = if new_capture && managed {
+            let lease = recording_stream::lease_managed_capture(&source)
+                .map_err(|error| anyhow::anyhow!("recording recovery is unavailable: {error}"))?;
+            Some((source.clone(), lease))
+        } else if !new_capture && legacy {
+            None
+        } else {
+            return Err(invalid());
+        };
+        let recovered = recording_stream::recording_output_directory(project_path)?.join(format!(
             "hirari-recovered-recording-{}-{}.wav",
             std::process::id(),
             std::time::SystemTime::now()
@@ -321,15 +286,78 @@ impl HirariCore {
                 .map_err(|error| anyhow::anyhow!("clock unavailable: {error}"))?
                 .as_nanos()
         ));
-        std::fs::copy(&source, &recovered)?;
+        let frames = recording_stream::copy_recovered_recording(&source, &recovered)
+            .map_err(|error| anyhow::anyhow!("recording spool recovery failed: {error:?}"))?;
+        Ok(PreparedRecordingRecovery { path: Some(recovered), frames, managed_source })
+    }
+
+    /// Connects the repaired copy to the live engine on its owning thread.
+    pub fn import_prepared_recording(
+        &self,
+        mut prepared: PreparedRecordingRecovery,
+        track_id: u32,
+    ) -> anyhow::Result<u64> {
+        let path = prepared.path.as_ref().expect("prepared recording has a file");
         let imported = self.engine_opt().is_some_and(|engine| {
-            engine.add_region(track_id, recovered.to_string_lossy().as_ref(), 0.0)
+            engine.add_region(track_id, path.to_string_lossy().as_ref(), 0.0)
         });
         if !imported {
-            let _ = std::fs::remove_file(&recovered);
             return Err(anyhow::anyhow!("recovered recording could not be imported"));
         }
-        Ok(frames)
+        self.keep_recovered_recording(&mut prepared);
+        Ok(prepared.frames)
+    }
+
+    /// Queues decode of the repaired copy at an exact captured timeline position.
+    pub fn queue_prepared_recording(
+        &self,
+        prepared: &PreparedRecordingRecovery,
+        track_id: u32,
+        start_sample: u64,
+    ) -> u64 {
+        let Some(path) = prepared.path.as_ref().and_then(|path| path.to_str()) else {
+            return 0;
+        };
+        self.engine_opt()
+            .map_or(0, |engine| engine.queue_region_import(track_id, path, start_sample))
+    }
+
+    /// Keeps the repaired file alive until the decoder has released it.
+    pub fn finish_prepared_recording(
+        &self,
+        prepared: &mut PreparedRecordingRecovery,
+        ticket: u64,
+        commit: bool,
+    ) -> Option<anyhow::Result<u64>> {
+        let Some(engine) = self.engine_opt() else {
+            return Some(Err(anyhow::anyhow!("audio engine is unavailable")));
+        };
+        let status = if commit {
+            engine.complete_region_import(ticket)
+        } else {
+            unsafe {
+                crate::region_jobs::discard_region_import(
+                    crate::get_unified_engine(engine).host(),
+                    ticket,
+                )
+            }
+        };
+        match status {
+            0 => None,
+            1 => {
+                self.keep_recovered_recording(prepared);
+                Some(Ok(prepared.frames))
+            }
+            _ => Some(Err(anyhow::anyhow!("recovered recording could not be imported"))),
+        }
+    }
+
+    fn keep_recovered_recording(&self, prepared: &mut PreparedRecordingRecovery) {
+        if let Some(path) = prepared.path.take() {
+            if let Some((source, lease)) = prepared.managed_source.take() {
+                self.remember_unsaved_capture(source, vec![path], lease);
+            }
+        }
     }
 
     pub fn recording_capture_frame_count(&self) -> u64 {

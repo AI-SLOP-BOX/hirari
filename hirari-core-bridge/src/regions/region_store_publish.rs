@@ -21,6 +21,7 @@ pub(crate) fn finish_insert(
     name: &[u8],
     state: HirariRegionState,
     audio: *mut c_void,
+    audio_revision: u64,
     mut clip: RegionClipEdits,
     mut notes: HirariRegionVariAudioStore,
     history: *mut HirariRegionProcessingHistoryStore,
@@ -45,6 +46,7 @@ pub(crate) fn finish_insert(
     }
     let entry = RegionEntry {
         id,
+        audio_revision,
         path: path.to_vec(),
         name: name.to_vec(),
         state,

@@ -116,12 +116,9 @@ pub(crate) fn prepare_rejected(document: &str) -> Option<String> {
     }
 }
 
-/// Kicks the engine's own bounce thread for an armed stem. Arming already
-/// happened inside `stem_batch_next`, which is the only thing that differs
-/// from the CLI: `render stems` blocks on the engine's synchronous bounce
-/// instead of letting its timer drive the queue.
+/// Queues the batch's next stem on the engine's bounce thread.
 pub(crate) fn kick_stem(core: &HirariCore, output: &PathBuf, format: u32) -> bool {
-    core.start_render_async_to_format(output.to_string_lossy().as_ref(), format)
+    core.start_stem_render_async_to(output.to_string_lossy().as_ref(), format)
 }
 
 pub(crate) fn render_format_label(format: u32) -> &'static str {
@@ -138,21 +135,4 @@ pub(crate) fn render_tail_seconds(index: i32) -> f32 {
         .get(index.clamp(0, 5) as usize)
         .copied()
         .unwrap_or(2.0)
-}
-
-/// Human sentences for a cancel request, used by both surfaces.
-pub(crate) fn cancellation_status(accepted: bool) -> (&'static str, &'static str, &'static str) {
-    if accepted {
-        (
-            "CANCEL_REQUESTED",
-            "CANCELLATION REQUESTED",
-            "RENDER CANCELLATION REQUESTED",
-        )
-    } else {
-        (
-            "CANCEL_REJECTED",
-            "CANCELLATION REJECTED · RENDER CONTINUES",
-            "RENDER CANCELLATION REJECTED",
-        )
-    }
 }

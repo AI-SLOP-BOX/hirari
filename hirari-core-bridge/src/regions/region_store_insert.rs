@@ -2,10 +2,48 @@
 //! header/string/timing, split out of region_store.rs.
 use super::*;
 
+/// Relink the existing entry so the region ID, decoded audio, warp edits and
+/// processing history move together. Both track tables change under one lock.
+pub(crate) fn transfer_region(
+    host: *mut c_void,
+    source: *mut c_void,
+    destination: *mut c_void,
+    edit: &HirariRegionEditPayload,
+) -> bool {
+    let Ok(mut tracks) = store().lock() else { return false; };
+    let (Some(source), Some(destination)) = (
+        track_position(&tracks, source),
+        track_position(&tracks, destination),
+    ) else { return false; };
+    if source == destination || entry_index(&tracks[destination], edit.region_id).is_some() {
+        return false;
+    }
+    let Some(index) = entry_index(&tracks[source], edit.region_id) else { return false; };
+    let state = tracks[source].entries[index].state;
+    if state.locked || state.sync_group != 0
+        || state.len.checked_mul(u64::from(state.loop_count.max(1)))
+            .and_then(|span| edit.state.start.checked_add(span)).is_none()
+    {
+        return false;
+    }
+    let mut entry = tracks[source].entries.remove(index);
+    entry.state.start = edit.state.start;
+    entry.state.base_start = edit.state.base_start;
+    let index = tracks[destination].entries.partition_point(|item| item.state.start < entry.state.start);
+    tracks[destination].entries.insert(index, entry);
+    invalidate_frozen(tracks[source].host);
+    invalidate_frozen(tracks[destination].host);
+    publish(&mut tracks[source]);
+    publish(&mut tracks[destination]);
+    unsafe { hirari_region_waveform_forget(host, edit.region_id) };
+    true
+}
+
 pub(crate) fn region_snapshot(track: &TrackRegions, region_id: u32) -> Option<RegionSnapshot> {
     let index = entry_index(track, region_id)?;
     let entry = track.entries.get(index)?;
     Some(RegionSnapshot {
+        audio_revision: entry.audio_revision,
         path: entry.path.clone(),
         name: entry.name.clone(),
         state: entry.state,
@@ -89,6 +127,7 @@ pub(crate) unsafe extern "C" fn hirari_region_store_insert_region(
         &name,
         state,
         audio,
+        next_region_audio_revision(),
         new_clip_store(),
         new_note_store(),
         empty_history(),
@@ -194,7 +233,7 @@ pub(crate) fn add_snapshot(track: &mut TrackRegions, region_id: u32, snapshot: &
         &snapshot.name,
         snapshot.state,
         retain_audio(snapshot.audio),
-        unsafe { *Box::from_raw(hirari_region_clip_edits_clone(snapshot.clip as *const _)) },
+        snapshot.audio_revision,        unsafe { *Box::from_raw(hirari_region_clip_edits_clone(snapshot.clip as *const _)) },
         unsafe { *Box::from_raw(hirari_region_vari_audio_store_clone(snapshot.notes as *const _)) },
         history,
     )

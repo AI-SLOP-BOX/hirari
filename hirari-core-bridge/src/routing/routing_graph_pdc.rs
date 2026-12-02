@@ -250,6 +250,32 @@ pub unsafe extern "C" fn hirari_routing_graph_remove_connection(
     }
 }
 
+/// Change only the saved gain of a connected send with the same tap point.
+pub(crate) unsafe fn set_existing_send_gain(
+    handle: *const c_void,
+    source: u32,
+    destination: u32,
+    gain: f32,
+    pre_fader: bool,
+) -> bool {
+    let Some(state) = (unsafe { routing_graph_state(handle) }) else {
+        return false;
+    };
+    let Ok(mut data) = state.data.lock() else {
+        return false;
+    };
+    let Some(send) = data.connections.iter_mut().find(|connection| {
+        connection.send
+            && connection.source_id == source
+            && connection.destination_id == destination
+            && connection.pre_fader == pre_fader
+    }) else {
+        return false;
+    };
+    send.gain = gain;
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_routing_graph_add_dependency(
     handle: *const c_void,

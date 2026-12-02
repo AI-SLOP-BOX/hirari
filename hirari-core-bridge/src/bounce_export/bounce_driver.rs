@@ -19,7 +19,7 @@ use crate::bounce_plan::{
 use crate::engine_block_host::hirari_engine_block_device_sample_rate;
 use crate::engine_track_table::{hirari_engine_track_count, hirari_engine_track_ptrs};
 use crate::export::{
-    hirari_bounce_stream_create, hirari_bounce_stream_finish, hirari_bounce_stream_free,
+    finish_bounce_stream, hirari_bounce_stream_create, hirari_bounce_stream_free,
     hirari_bounce_stream_write,
 };
 use crate::log_buffer::{hirari_log_buffer_default_state, hirari_log_buffer_post};
@@ -37,7 +37,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -79,11 +79,38 @@ fn log(level: u32, message: &[u8]) {
 static NEXT_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
+    static STEM_RENDER: Cell<Option<(*mut c_void, StemRenderOptions)>> = const { Cell::new(None) };
     static CALLBACK_THREAD_TOKEN: Cell<u64> = const { Cell::new(0) };
     /// Marks the thread that is deliberately driving an offline bounce.
     static OFFLINE_RENDER_THREAD: Cell<bool> = const { Cell::new(false) };
     /// The flag value the owning render has to restore on exit.
     static OFFLINE_RENDER_THREAD_PREV: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StemRenderOptions {
+    pub track_id: u32,
+    pub tail_millis: u32,
+    pub pre_fader: bool,
+    pub include_inserts: bool,
+}
+
+struct StemRenderScope(Option<(*mut c_void, StemRenderOptions)>);
+
+impl StemRenderScope {
+    fn enter(handle: *mut c_void, stem: StemRenderOptions) -> Self {
+        Self(STEM_RENDER.replace(Some((handle, stem))))
+    }
+}
+
+impl Drop for StemRenderScope {
+    fn drop(&mut self) {
+        STEM_RENDER.set(self.0);
+    }
+}
+
+fn active_stem(handle: *mut c_void) -> Option<StemRenderOptions> {
+    STEM_RENDER.get().filter(|(session, _)| *session == handle).map(|(_, stem)| stem)
 }
 
 fn offline_thread() -> bool {
@@ -149,6 +176,15 @@ fn missing(ops: &HirariBounceHostOps) -> bool {
         || ops.set_transport.is_none()
 }
 
+pub(crate) enum QueuedBounce {
+    Legacy,
+    Stem(StemRenderOptions),
+    Export {
+        range: Option<std::ops::Range<u64>>,
+        tail_millis: u32,
+    },
+}
+
 /// One engine's bounce state. The engine holds the opaque handle and answers
 /// its realtime and control-plane questions from these fields; nothing here is
 /// shared between engines.
@@ -158,14 +194,15 @@ pub struct BounceSession {
     target_active: AtomicBool,
     target_id: AtomicU32,
     tail_millis: AtomicU32,
-    range_active: AtomicBool,
-    range_start: AtomicU64,
-    range_end: AtomicU64,
+    synchronous: AtomicBool,
+    freezing: AtomicBool,
+    recording: Arc<AtomicBool>,
     pre_fader: AtomicBool,
     include_inserts: AtomicBool,
     running: AtomicBool,
     progress: AtomicU32,
     state: AtomicU32,
+    failure: Mutex<Option<&'static str>>,
     cancel: AtomicBool,
     pause: AtomicBool,
     /// Serializes cancellation with the final temporary-file publish so a
@@ -179,6 +216,32 @@ pub struct BounceSession {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+struct SynchronousBounce<'a>(&'a BounceSession);
+
+pub(crate) struct FreezeReservation<'a>(&'a BounceSession);
+
+impl Drop for FreezeReservation<'_> {
+    fn drop(&mut self) {
+        self.0.freezing.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Held by the recording session from count-in or capture start until it
+/// stops accepting input. It can outlive the engine during session teardown.
+pub(crate) struct RecordingReservation(Arc<AtomicBool>);
+
+impl Drop for RecordingReservation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for SynchronousBounce<'_> {
+    fn drop(&mut self) {
+        self.0.synchronous.store(false, Ordering::Release);
+    }
+}
+
 impl BounceSession {
     fn new() -> Self {
         Self {
@@ -187,14 +250,15 @@ impl BounceSession {
             target_active: AtomicBool::new(false),
             target_id: AtomicU32::new(0),
             tail_millis: AtomicU32::new(0),
-            range_active: AtomicBool::new(false),
-            range_start: AtomicU64::new(0),
-            range_end: AtomicU64::new(0),
+            synchronous: AtomicBool::new(false),
+            freezing: AtomicBool::new(false),
+            recording: Arc::new(AtomicBool::new(false)),
             pre_fader: AtomicBool::new(false),
             include_inserts: AtomicBool::new(true),
             running: AtomicBool::new(false),
             progress: AtomicU32::new(0.0_f32.to_bits()),
             state: AtomicU32::new(BOUNCE_STATE_IDLE),
+            failure: Mutex::new(None),
             cancel: AtomicBool::new(false),
             pause: AtomicBool::new(false),
             publish_lock: Mutex::new(()),
@@ -230,6 +294,61 @@ impl BounceSession {
         self.state.store(state, Ordering::Release);
     }
 
+    fn fail(&self, message: &'static str) {
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(message);
+        self.publish(0.0, BOUNCE_STATE_FAILED);
+    }
+
+    fn failure(&self) -> Option<&'static str> {
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reserve_synchronous(&self) -> Option<SynchronousBounce<'_>> {
+        let _guard = self.lifecycle_guard();
+        if self.recording.load(Ordering::Acquire)
+            || self.running.load(Ordering::Acquire)
+            || self.synchronous.load(Ordering::Acquire)
+            || self.freezing.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.synchronous.store(true, Ordering::Release);
+        Some(SynchronousBounce(self))
+    }
+
+    pub(crate) fn reserve_recording(&self) -> Result<RecordingReservation, &'static str> {
+        let _guard = self.lifecycle_guard();
+        if self.recording.load(Ordering::Acquire) {
+            return Err("A recording is already active");
+        }
+        if self.freezing.load(Ordering::Acquire) {
+            return Err("Wait for the track freeze operation to finish before recording");
+        }
+        if self.synchronous.load(Ordering::Acquire) || !self.retire_finished_worker() {
+            return Err("Finish or cancel the audio export before recording");
+        }
+        self.recording.store(true, Ordering::Release);
+        Ok(RecordingReservation(self.recording.clone()))
+    }
+
+    pub(crate) fn recording_reserved(&self) -> bool {
+        self.recording.load(Ordering::Acquire)
+    }
+
+    /// Close callback admission before the caller drains in-flight callbacks.
+    pub(crate) fn reserve_freeze(&self) -> Option<FreezeReservation<'_>> {
+        let _guard = self.lifecycle_guard();
+        if self.recording_reserved()
+            || self.synchronous.load(Ordering::Acquire)
+            || self.freezing.load(Ordering::Acquire)
+            || !self.retire_finished_worker()
+        {
+            return None;
+        }
+        self.freezing.store(true, Ordering::SeqCst);
+        Some(FreezeReservation(self))
+    }
+
     /// Acquires offline-render ownership. `OWNERSHIP_ACQUIRED` means the graph
     /// is ours; both failures already published their terminal state.
     fn begin(&self) -> u8 {
@@ -259,7 +378,7 @@ impl BounceSession {
             }
             if Instant::now() >= deadline {
                 unmark_offline_thread();
-                self.publish(0.0, BOUNCE_STATE_FAILED);
+                self.fail("Could not acquire the audio engine for offline rendering");
                 log(0, b"BOUNCE_OFFLINE_RENDER_BUSY_TIMEOUT");
                 return OWNERSHIP_BUSY;
             }
@@ -278,9 +397,10 @@ impl BounceSession {
     /// True when the calling thread must not touch the shared graph: an offline
     /// render owns it and this thread is neither the owner nor the renderer.
     fn blocks_callback(&self, token: u64) -> bool {
-        self.offline_active.load(Ordering::Acquire)
-            && self.offline_owner.load(Ordering::Acquire) != token
-            && !offline_thread()
+        self.freezing.load(Ordering::SeqCst)
+            || (self.offline_active.load(Ordering::Acquire)
+                && self.offline_owner.load(Ordering::Acquire) != token
+                && !offline_thread())
     }
 
     /// True while an offline render is feeding this engine's graph, either
@@ -303,24 +423,30 @@ impl BounceSession {
     /// A streaming writer only publishes a complete, synced file. The cancel
     /// check and the publish share one lock so a cancel either precedes the
     /// publish or loses to it. 0 = cancelled, 1 = published, 2 = failed.
-    fn finish_stream(&self, stream: *mut c_void) -> u8 {
+    fn finish_stream(&self, stream: StreamGuard, replace_existing: bool) -> u8 {
         let _guard = self.publish_guard();
         if self.cancel.load(Ordering::Acquire) {
+            drop(stream);
+            self.publish(0.0, BOUNCE_STATE_CANCELLED);
             return 0;
         }
         // SAFETY: the driver hands back the stream it opened for this render.
-        if unsafe { hirari_bounce_stream_finish(stream) } != 0 {
+        let published = unsafe { finish_bounce_stream(stream.0, replace_existing) } != 0;
+        drop(stream);
+        if published {
+            self.publish(1.0, BOUNCE_STATE_COMPLETED);
             1
         } else {
+            self.fail("Could not publish the finished audio file");
             2
         }
     }
 
     fn request_cancel(&self) -> bool {
+        let _guard = self.publish_guard();
         if !hirari_bounce_state_cancellable(self.state_value()) {
             return false;
         }
-        let _guard = self.publish_guard();
         self.cancel.store(true, Ordering::Release);
         self.pause.store(false, Ordering::Release);
         true
@@ -350,19 +476,20 @@ impl BounceSession {
         ops: &HirariBounceHostOps,
         path: &[u8],
         format: u32,
+        request: QueuedBounce,
     ) -> bool {
         let _guard = self.lifecycle_guard();
+        if self.recording_reserved()
+            || self.synchronous.load(Ordering::Acquire)
+            || self.freezing.load(Ordering::Acquire)
+            || !self.retire_finished_worker()
+        {
+            return false;
+        }
         let mut slot = self.worker_slot();
-        if self.running.load(Ordering::Acquire) {
-            if !hirari_bounce_state_terminal(self.state_value()) {
-                return false;
-            }
-            if let Some(worker) = slot.take() {
-                let _ = worker.join();
-            }
-            self.running.store(false, Ordering::Release);
-        } else if let Some(worker) = slot.take() {
-            let _ = worker.join();
+        if !unsafe { hirari_bounce_output_path_supported(path.as_ptr(), path.len(), format) } {
+            self.fail("Unsupported audio format or destination");
+            return false;
         }
         self.running.store(true, Ordering::Release);
         self.cancel.store(false, Ordering::Release);
@@ -374,6 +501,7 @@ impl BounceSession {
             ops: ops as *const HirariBounceHostOps,
             path: path.to_vec(),
             format,
+            request,
         };
         match std::thread::Builder::new().spawn(move || job.run()) {
             Ok(worker) => {
@@ -382,10 +510,23 @@ impl BounceSession {
             }
             Err(_) => {
                 self.running.store(false, Ordering::Release);
-                self.publish(0.0, BOUNCE_STATE_FAILED);
+                self.fail("Could not start the audio render worker");
                 false
             }
         }
+    }
+
+    /// Called under the lifecycle lock. A terminal result can precede the
+    /// worker's final cleanup, so wait for it before reassigning the engine.
+    fn retire_finished_worker(&self) -> bool {
+        if self.running.load(Ordering::Acquire) && !hirari_bounce_state_terminal(self.state_value()) {
+            return false;
+        }
+        if let Some(worker) = self.worker_slot().take() {
+            let _ = worker.join();
+        }
+        self.running.store(false, Ordering::Release);
+        true
     }
 
     /// Cancels and joins whatever the session still owns. Teardown must not

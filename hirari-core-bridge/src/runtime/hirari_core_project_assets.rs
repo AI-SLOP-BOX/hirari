@@ -30,6 +30,13 @@ impl HirariCore {
             e.get_region_waveform(tid, rid).into_iter().collect()
         })
     }
+    /// Runtime identities of the track's audio sources. Mixer and geometry
+    /// edits preserve these identities; replacement and project reload do not.
+    pub fn region_audio_revisions(&self, track: u32) -> Vec<(u32, u64)> {
+        self.engine_opt()
+            .map_or_else(Vec::new, |engine| engine.region_audio_revisions(track))
+    }
+
     pub fn queue_region_waveform(&self, tid: u32, rid: u32) -> u64 {
         self.engine_opt()
             .map_or(0, |e| e.queue_region_waveform(tid, rid))
@@ -54,7 +61,24 @@ impl HirariCore {
             return String::new();
         };
         let raw = engine.project_layout_json();
-        Self::normalize_project_layout_json(raw, &self.aux_track_ids_json())
+        let layout = Self::normalize_project_layout_json(raw, &self.aux_track_ids_json());
+        let assignments = self.audio_input_assignments();
+        if assignments.is_empty() {
+            return layout;
+        }
+        let Ok(mut tracks) = serde_json::from_str::<Vec<serde_json::Value>>(&layout) else {
+            return layout;
+        };
+        let by_track: std::collections::HashMap<_, _> = assignments
+            .into_iter()
+            .map(|assignment| (u64::from(assignment.track_id), assignment))
+            .collect();
+        for track in &mut tracks {
+            if let Some(assignment) = track["id"].as_u64().and_then(|id| by_track.get(&id)) {
+                track["audio_input_assignment"] = serde_json::json!(assignment);
+            }
+        }
+        serde_json::to_string(&tracks).unwrap_or(layout)
     }
 
     /// Captures one layout string for persistence while retaining the native

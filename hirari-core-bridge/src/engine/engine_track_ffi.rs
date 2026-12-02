@@ -268,7 +268,6 @@ pub unsafe extern "C" fn hirari_track_get_volume(track: *mut c_void) -> f32 {
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_set_volume(track: *mut c_void, value: f32) {
     if let Some(track) = track_ref(track) {
-        track.begin_edit();
         unsafe { hirari_channel_strip_set_gain(track.strip, value) };
         track.mark_layout();
     }
@@ -279,7 +278,6 @@ pub unsafe extern "C" fn hirari_track_set_volume(track: *mut c_void, value: f32)
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_set_pan(track: *mut c_void, value: f32) {
     if let Some(track) = track_ref(track) {
-        track.begin_edit();
         unsafe { hirari_channel_strip_set_pan(track.strip, value) };
         track.mark_layout();
     }
@@ -290,7 +288,6 @@ pub unsafe extern "C" fn hirari_track_set_pan(track: *mut c_void, value: f32) {
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_set_solo(track: *mut c_void, solo: bool) {
     if let Some(track) = track_ref(track) {
-        track.begin_edit();
         unsafe { hirari_channel_strip_set_solo(track.strip, solo) };
         track.mark_layout();
     }
@@ -301,7 +298,6 @@ pub unsafe extern "C" fn hirari_track_set_solo(track: *mut c_void, solo: bool) {
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_set_muted(track: *mut c_void, muted: bool) {
     if let Some(track) = track_ref(track) {
-        track.begin_edit();
         unsafe { hirari_track_runtime_set_muted(track.runtime, u8::from(muted)) };
         track.mark_layout();
     }

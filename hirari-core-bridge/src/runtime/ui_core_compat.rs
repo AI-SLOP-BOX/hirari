@@ -188,8 +188,17 @@ impl HirariCore {
         .to_string()
     }
     pub fn plugin_parameter_snapshot_json(&self, track: u32, plugin: u32) -> String {
-        let count = self.get_plugin_parameter_count(track, plugin).min(2048);
-        let parameters = (0..count).map(|id| serde_json::json!({"id":id,"name":self.get_plugin_parameter_name(track,plugin,id),"normalized":self.get_plugin_parameter(track,plugin,id)})).collect::<Vec<_>>();
+        let parameters: Vec<_> = self
+            .get_plugin_parameter_controls(track, plugin)
+            .into_iter()
+            .take(2048)
+            .map(|parameter| serde_json::json!({
+                "id": parameter.id,
+                "name": parameter.name,
+                "read_only": parameter.read_only,
+                "normalized": self.get_plugin_parameter(track, plugin, parameter.id),
+            }))
+            .collect();
         let native_editor = false;
         let embedded = self.plugin_native_editor_embedded(track, plugin);
         serde_json::json!({

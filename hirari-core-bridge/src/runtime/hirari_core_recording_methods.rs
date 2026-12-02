@@ -4,63 +4,133 @@
 fn recorder_poll_once(
     session: &std::sync::Arc<std::sync::Mutex<Option<recording_session::RecordingSession>>>,
     driver_handle: usize,
-    failed: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<bool> {
-    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+    // Hold the session lock across the bounded input pull so stopping or
+    // replacing a take cannot redirect an already-dequeued block.
+    let mut slot = session
+        .lock()
+        .map_err(|_| anyhow::anyhow!("recording session lock poisoned"))?;
+    let Some(active) = slot.as_mut().filter(|take| take.accepts_live_input()) else {
         return Ok(false);
-    }
+    };
     let block = crate::audio_driver_host::poll_input(driver_handle);
-    if !block.interleaved.is_empty() {
-        let mut slot = session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("recording session lock poisoned"))?;
-        let Some(active) = slot.as_mut() else {
-            return Ok(false);
-        };
-        if block.channel_count == 0 || active.channel_count() != block.channel_count as u16 {
-            return Err(anyhow::anyhow!(
-                "audio input channel layout changed during recording"
-            ));
-        }
-        active
-            .append_interleaved(block.interleaved.as_slice())
-            .map_err(|error| anyhow::anyhow!("recording input rejected: {error:?}"))?;
-    }
     if block.dropped_blocks > 0 {
-        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        active.stop_live_input();
         anyhow::bail!(
-            "audio input queue dropped {} block(s); capture stopped at the last contiguous input",
+            "Audio input dropped {} block(s); recording stopped at the last contiguous audio",
             block.dropped_blocks
         );
     }
-    Ok(!block.interleaved.is_empty())
+    if block.interleaved.is_empty() {
+        return Ok(false);
+    }
+    if block.channel_count != u32::from(active.channel_count()) {
+        active.stop_live_input();
+        anyhow::bail!("Audio input channel layout changed during recording");
+    }
+    if let Err(error) = active.append_interleaved(&block.interleaved) {
+        active.stop_live_input();
+        anyhow::bail!("Recording input failed: {error:?}");
+    }
+    Ok(true)
+}
+
+struct UnsavedCapture {
+    source: PathBuf,
+    media: Vec<PathBuf>,
+    _lease: recording_stream::CaptureLease,
 }
 
 impl HirariCore {
-    fn recording_take_regions(
+    fn capture_bounce_session(&self) -> &crate::bounce_driver::BounceSession {
+        let handle = self.engine.get_core().bounce_session_state() as *mut std::ffi::c_void;
+        crate::bounce_driver::bounce_session(handle).expect("live engine owns a bounce session")
+    }
+
+    fn start_capture_session(
         &self,
-        published: &[(u32, PathBuf)],
-    ) -> anyhow::Result<Vec<comping::TakeRegion>> {
-        let layout = self
-            .engine_opt()
-            .ok_or_else(|| anyhow::anyhow!("audio engine is unavailable"))?
-            .project_layout_json();
-        let tracks: Vec<NativeLayoutTrack> = serde_json::from_str(&layout)
-            .map_err(|error| anyhow::anyhow!("recorded region layout is invalid: {error}"))?;
-        let mut links = Vec::with_capacity(published.len());
-        for (track_id, path) in published {
-            let path = path.to_string_lossy();
-            let region = tracks
-                .iter()
-                .find(|track| track.id == *track_id)
-                .and_then(|track| track.regions.iter().find(|region| region.path == path))
-                .ok_or_else(|| anyhow::anyhow!("recorded audio region could not be located"))?;
-            links.push(comping::TakeRegion {
-                track_id: *track_id,
-                region_id: region.id,
-            });
+        sample_rate: f32,
+        channels: u16,
+        max_frames: usize,
+        allow_format_change: bool,
+        start: impl FnOnce(&mut recording_session::RecordingSession)
+            -> Result<(), recording_session::RecordingSessionError>,
+    ) -> anyhow::Result<()> {
+        let mut slot = self
+            .recording_session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("recording session lock poisoned"))?;
+        let reservation = self.capture_bounce_session()
+            .reserve_recording()
+            .map_err(anyhow::Error::msg)?;
+        let session = if let Some(session) = slot.as_mut() {
+            if allow_format_change {
+                session.set_preview_format(sample_rate, channels, max_frames)
+                    .map_err(|error| anyhow::anyhow!("recording format rejected: {error:?}"))?;
+            } else {
+                anyhow::ensure!(
+                    session.configuration_matches(sample_rate, channels, max_frames),
+                    "recording format changed; restart the recording session",
+                );
+            }
+            start(session)
+                .map_err(|error| anyhow::anyhow!("recording session start failed: {error:?}"))?;
+            session
+        } else {
+            let mut session =
+                recording_session::RecordingSession::try_new(sample_rate, channels, max_frames)
+                    .map_err(|error| anyhow::anyhow!("recording session setup failed: {error:?}"))?;
+            start(&mut session)
+                .map_err(|error| anyhow::anyhow!("recording session start failed: {error:?}"))?;
+            slot.insert(session)
+        };
+        session.reserve_engine(reservation);
+        // The poller holds this same lock when it dequeues input.
+        self.discard_pending_recording_input();
+        if let Ok(mut error) = self.recorder_error.lock() {
+            error.take();
         }
-        Ok(links)
+        self.ensure_recorder_poller();
+        Ok(())
+    }
+
+    fn remember_unsaved_capture(
+        &self,
+        source: PathBuf,
+        media: Vec<PathBuf>,
+        lease: recording_stream::CaptureLease,
+    ) {
+        if let Ok(mut captures) = self.unsaved_captures.lock() {
+            captures.push(UnsavedCapture { source, media, _lease: lease });
+        }
+    }
+
+    fn acknowledge_saved_recordings(&self, path: &str, document: &ProjectDocument) {
+        let Ok(mut captures) = self.unsaved_captures.lock() else { return };
+        if captures.is_empty() {
+            return;
+        }
+        let parent = crate::support_parent_dir::parent_or_dot(Path::new(path));
+        let parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+        let referenced: HashSet<_> = document.regions.iter()
+            .map(|region| parent.join(&region.path))
+            .collect();
+        captures.retain(|capture| {
+            if !capture.media.iter().all(|media| referenced.contains(media) && media.is_file()) {
+                return true;
+            }
+            if let Err(error) = recording_stream::mark_capture_saved(&capture.source) {
+                log::warn!("Could not acknowledge saved recording {}: {error}", capture.source.display());
+                return true;
+            }
+            false
+        });
+    }
+
+    fn release_unsaved_recordings(&self) {
+        if let Ok(mut captures) = self.unsaved_captures.lock() {
+            captures.clear();
+        }
     }
 
     fn record_comping_history(&self, before: crate::comping::CompingOrchestrator) {
@@ -112,32 +182,10 @@ impl HirariCore {
         start_sample: u64,
         count_in_frames: u64,
     ) -> anyhow::Result<()> {
-        self.ensure_recorder_poller();
-        self.discard_pending_recording_input();
         let start_sample = start_sample.saturating_sub(self.input_latency_frames(sample_rate));
-        let mut slot = self
-            .recording_session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("recording session lock poisoned"))?;
-        if let Some(session) = slot.as_mut() {
-            if !session.configuration_matches(sample_rate, channels, max_frames) {
-                return Err(anyhow::anyhow!(
-                    "recording format changed; restart the recording session"
-                ));
-            }
-            session
-                .start_with_count_in(start_sample, count_in_frames)
-                .map_err(|error| anyhow::anyhow!("recording count-in failed: {error:?}"))?;
-            return Ok(());
-        }
-        let mut session =
-            recording_session::RecordingSession::try_new(sample_rate, channels, max_frames)
-                .map_err(|error| anyhow::anyhow!("recording session setup failed: {error:?}"))?;
-        session
-            .start_with_count_in(start_sample, count_in_frames)
-            .map_err(|error| anyhow::anyhow!("recording count-in failed: {error:?}"))?;
-        *slot = Some(session);
-        Ok(())
+        self.start_capture_session(sample_rate, channels, max_frames, false, |session| {
+            session.start_with_count_in(start_sample, count_in_frames)
+        })
     }
 
     pub fn start_recording_capture_with_punch(
@@ -149,31 +197,9 @@ impl HirariCore {
         punch_in_sample: u64,
         punch_out_sample: u64,
     ) -> anyhow::Result<()> {
-        self.ensure_recorder_poller();
-        self.discard_pending_recording_input();
-        let mut slot = self
-            .recording_session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("recording session lock poisoned"))?;
-        if let Some(session) = slot.as_mut() {
-            if !session.configuration_matches(sample_rate, channels, max_frames) {
-                return Err(anyhow::anyhow!(
-                    "recording format changed; restart the recording session"
-                ));
-            }
-            session
-                .start_with_punch(current_sample, punch_in_sample, punch_out_sample)
-                .map_err(|error| anyhow::anyhow!("recording punch start failed: {error:?}"))?;
-            return Ok(());
-        }
-        let mut session =
-            recording_session::RecordingSession::try_new(sample_rate, channels, max_frames)
-                .map_err(|error| anyhow::anyhow!("recording session setup failed: {error:?}"))?;
-        session
-            .start_with_punch(current_sample, punch_in_sample, punch_out_sample)
-            .map_err(|error| anyhow::anyhow!("recording punch start failed: {error:?}"))?;
-        *slot = Some(session);
-        Ok(())
+        self.start_capture_session(sample_rate, channels, max_frames, false, |session| {
+            session.start_with_punch(current_sample, punch_in_sample, punch_out_sample)
+        })
     }
 
     pub fn poll_recording_capture(&self) -> anyhow::Result<bool> {
@@ -214,20 +240,13 @@ impl HirariCore {
         let handle = self.driver_handle();
         let stop = self.recorder_stop.clone();
         let error = self.recorder_error.clone();
-        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("hirari-recording-poller".to_owned())
             .spawn(move || loop {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let active = session.lock().is_ok_and(|slot| slot.is_some());
-                if !active {
-                    failed.store(false, std::sync::atomic::Ordering::Relaxed);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    continue;
-                }
-                match recorder_poll_once(&session, handle, &failed) {
+                match recorder_poll_once(&session, handle) {
                     Ok(true) => {}
                     Ok(false) => {
                         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -241,6 +260,7 @@ impl HirariCore {
                 }
             })
             .expect("recording poller thread must spawn");
+        *self.recorder_poller.lock().unwrap_or_else(|error| error.into_inner()) = Some(worker);
     }
 
     pub fn recording_capture_auto_stop_requested(&self) -> bool {
@@ -274,429 +294,16 @@ impl HirariCore {
         self.commit_recording_preview_to_track(track_id, project_path)
     }
 
-    /// Publishes each armed track's selected input channel set as one project
-    /// edit. The original multichannel spool is retained as the recoverable
-    /// source take until every region has been imported.
-    pub fn commit_recording_capture_to_tracks(
-        &self,
-        track_input_channels: &[(u32, Vec<u16>)],
-        project_path: Option<&str>,
-    ) -> anyhow::Result<usize> {
-        if track_input_channels.is_empty() || track_input_channels.len() > 32 {
-            return Err(anyhow::anyhow!("recording target count is invalid"));
-        }
-        let mut tracks = std::collections::HashSet::with_capacity(track_input_channels.len());
-        if track_input_channels.iter().any(|(track, inputs)| {
-            *track == 0
-                || !tracks.insert(*track)
-                || !(1..=32).contains(&inputs.len())
-                || inputs.iter().any(|input| *input >= 32)
-                || inputs
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    != inputs.len()
-        }) {
-            return Err(anyhow::anyhow!("multi-track recording route is invalid"));
-        }
-
-        let cycle_range = self.recording_capture_cycle_range();
-        let region = self.stop_recording_preview()?;
-        if !region.sample_rate.is_finite()
-            || !(1.0..=384_000.0).contains(&region.sample_rate)
-            || region.channels == 0
-            || region.channels > 32
-            || track_input_channels
-                .iter()
-                .any(|(_, inputs)| inputs.iter().any(|channel| *channel >= region.channels))
-        {
-            return Err(anyhow::anyhow!(
-                "multi-track recording input format is invalid"
-            ));
-        }
-        let captured_frame_count = self
-            .recording_capture_frame_count()
-            .max(region.frame_count() as u64);
-        region
-            .start_sample
-            .checked_add(captured_frame_count)
-            .ok_or_else(|| anyhow::anyhow!("recorded take sample range overflowed"))?;
-        let source = self
-            .recording_capture_spool_path()
-            .filter(|path| std::path::Path::new(path).is_file())
-            .ok_or_else(|| anyhow::anyhow!("multi-track recording spool is unavailable"))?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| anyhow::anyhow!("recording timestamp unavailable: {error}"))?
-            .as_nanos();
-        let output_dir = project_path
-            .filter(|path| !path.trim().is_empty())
-            .map(std::path::Path::new)
-            .and_then(std::path::Path::parent)
-            .map(|parent| parent.join("Audio Recordings"))
-            .unwrap_or_else(std::env::temp_dir);
-        std::fs::create_dir_all(&output_dir).map_err(|error| {
-            anyhow::anyhow!(
-                "recording directory unavailable ({}): {error}",
-                output_dir.display()
-            )
-        })?;
-
-        let mut published = Vec::with_capacity(track_input_channels.len());
-        let mut temporary_channels = Vec::with_capacity(track_input_channels.len());
-        let split_result = (|| -> anyhow::Result<()> {
-            use std::io::{Read, Seek, SeekFrom};
-
-            let mut source_file = std::fs::File::open(&source)?;
-            let mut header = [0u8; 80];
-            source_file.read_exact(&mut header)?;
-            if (&header[0..4] != b"RIFF" && &header[0..4] != b"RF64")
-                || &header[8..12] != b"WAVE"
-                || &header[48..52] != b"fmt "
-                || &header[72..76] != b"data"
-                || !matches!(
-                    (
-                        u16::from_le_bytes([header[56], header[57]]),
-                        u16::from_le_bytes([header[70], header[71]])
-                    ),
-                    (1, 16) | (3, 32)
-                )
-            {
-                anyhow::bail!("multi-track recording spool format is unsupported");
-            }
-            let source_format = u16::from_le_bytes([header[56], header[57]]);
-            let source_channels = u16::from_le_bytes([header[58], header[59]]);
-            let sample_rate = u32::from_le_bytes([header[60], header[61], header[62], header[63]]);
-            let block_align = u16::from_le_bytes([header[68], header[69]]);
-            let bits_per_sample = u16::from_le_bytes([header[70], header[71]]);
-            let data_bytes = if &header[0..4] == b"RF64" {
-                u64::from_le_bytes(header[28..36].try_into().unwrap())
-            } else {
-                u32::from_le_bytes(header[76..80].try_into().unwrap()) as u64
-            };
-            let bytes_per_sample = match (source_format, bits_per_sample) {
-                (1, 16) => 2usize,
-                (3, 32) => 4usize,
-                _ => 0,
-            };
-            let expected_align = source_channels
-                .checked_mul(bytes_per_sample as u16)
-                .unwrap_or(0);
-            if source_channels != region.channels
-                || !(8_000..=384_000).contains(&sample_rate)
-                || block_align != expected_align
-                || data_bytes == 0
-                || data_bytes % u64::from(block_align.max(1)) != 0
-                || source_file.metadata()?.len() < 80u64.saturating_add(data_bytes)
-            {
-                anyhow::bail!("multi-track recording spool metadata is invalid");
-            }
-            let frame_count = data_bytes / u64::from(block_align);
-            source_file.seek(SeekFrom::Start(80))?;
-
-            let mut writers = Vec::with_capacity(track_input_channels.len());
-            for (route_index, (track_id, input_channels)) in track_input_channels.iter().enumerate()
-            {
-                let path = output_dir.join(format!(
-                    "hirari-recording-{}-track-{}-inputs-{}-{stamp}-{route_index}.wav",
-                    std::process::id(),
-                    track_id,
-                    input_channels
-                        .iter()
-                        .map(|channel| (channel + 1).to_string())
-                        .collect::<Vec<_>>()
-                        .join("-")
-                ));
-                let writer = crate::recording_stream::StreamingRecordingWriter::create_float32(
-                    &path,
-                    sample_rate,
-                    input_channels.len() as u16,
-                )
-                .map_err(|error| {
-                    anyhow::anyhow!("recording channel spool setup failed: {error:?}")
-                })?;
-                let mut temporary_path = path.clone();
-                temporary_path.set_extension("wav.part");
-                temporary_channels.push(temporary_path);
-                writers.push((
-                    *track_id,
-                    path,
-                    input_channels
-                        .iter()
-                        .map(|channel| *channel as usize)
-                        .collect::<Vec<_>>(),
-                    writer,
-                ));
-            }
-
-            const CHUNK_FRAMES: usize = 4096;
-            let source_frame_bytes = source_channels as usize * bytes_per_sample;
-            let mut source_bytes = vec![0u8; CHUNK_FRAMES * source_frame_bytes];
-            let mut channel_samples = writers
-                .iter()
-                .map(|writer| Vec::<u8>::with_capacity(CHUNK_FRAMES * writer.2.len() * 4))
-                .collect::<Vec<_>>();
-            let mut frames_left = frame_count;
-            while frames_left > 0 {
-                let frames = frames_left.min(CHUNK_FRAMES as u64) as usize;
-                let byte_count = frames * source_frame_bytes;
-                source_file.read_exact(&mut source_bytes[..byte_count])?;
-                for route_index in 0..writers.len() {
-                    let input_channels = &writers[route_index].2;
-                    let samples = &mut channel_samples[route_index];
-                    samples.clear();
-                    for frame in 0..frames {
-                        for input_channel in input_channels {
-                            let offset = (frame * source_channels as usize + input_channel)
-                                * bytes_per_sample;
-                            if bytes_per_sample == 2 {
-                                let pcm = i16::from_le_bytes([
-                                    source_bytes[offset],
-                                    source_bytes[offset + 1],
-                                ]);
-                                samples.extend_from_slice(&(pcm as f32 / 32768.0).to_le_bytes());
-                            } else {
-                                samples.extend_from_slice(&source_bytes[offset..offset + 4]);
-                            }
-                        }
-                    }
-                    writers[route_index]
-                        .3
-                        .append_float32_interleaved(samples)
-                        .map_err(|error| {
-                            anyhow::anyhow!("recording channel write failed: {error:?}")
-                        })?;
-                }
-                frames_left -= frames as u64;
-            }
-
-            for (track_id, path, _input_channels, writer) in writers {
-                let final_path = writer.finalize().map_err(|error| {
-                    anyhow::anyhow!("recording channel publish failed: {error:?}")
-                })?;
-                published.push((track_id, final_path));
-                let _ = path;
-            }
-            Ok(())
-        })();
-        if let Err(error) = split_result {
-            for (_, path) in published.drain(..) {
-                let _ = std::fs::remove_file(path);
-            }
-            for path in temporary_channels.drain(..) {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(error);
-        }
-
-        let comping_before = serde_json::from_str::<comping::CompingOrchestrator>(
-            &self.comping_snapshot_json(),
-        ).map_err(|error| anyhow::anyhow!("comping snapshot is invalid before recording: {error}"))?;
-        self.begin_undo_transaction("Record Audio Tracks");
-        let mut imported = true;
-        for (track_id, path) in &published {
-            if !self.engine_opt().is_some_and(|engine| {
-                engine.add_region(
-                    *track_id,
-                    path.to_string_lossy().as_ref(),
-                    region.start_sample as f64,
-                )
-            }) {
-                imported = false;
-                break;
-            }
-        }
-        if !imported {
-            // Keep the media if rollback did not confirm, so an unexpectedly
-            // retained region can never become a dangling reference.
-            if self.abort_undo_transaction() {
-                for (_, path) in published {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            return Err(anyhow::anyhow!(
-                "one or more recorded tracks could not be imported"
-            ));
-        }
-        let initial_regions = match self.recording_take_regions(&published) {
-            Ok(regions) if regions.len() == published.len() => regions,
-            Ok(_) => {
-                if self.abort_undo_transaction() {
-                    for (_, path) in published {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-                return Err(anyhow::anyhow!(
-                    "recorded audio regions could not be linked to the take"
-                ));
-            }
-            Err(error) => {
-                if self.abort_undo_transaction() {
-                    for (_, path) in published {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-                return Err(error);
-            }
-        };
-        let cycle_lengths = if let Some((cycle_start, cycle_end)) = cycle_range {
-            // Cycle playback can begin before the left locator. That first
-            // recording pass still runs to the right locator before looping
-            // back, so retain the pre-cycle section in the first take and
-            // split every later pass at the cycle span.
-            if cycle_start < cycle_end && region.start_sample < cycle_end {
-                let first = (cycle_end - region.start_sample).min(captured_frame_count);
-                let span = cycle_end - cycle_start;
-                let mut lengths = vec![first];
-                let mut remaining = captured_frame_count - first;
-                while remaining > 0 {
-                    if lengths.len() >= 65_536 {
-                        let _ = self.abort_undo_transaction();
-                        return Err(anyhow::anyhow!(
-                            "cycle recording produced too many takes to commit safely"
-                        ));
-                    }
-                    let length = remaining.min(span);
-                    lengths.push(length);
-                    remaining -= length;
-                }
-                lengths
-            } else {
-                vec![captured_frame_count]
-            }
-        } else {
-            vec![captured_frame_count]
-        };
-        let mut region_ids_by_pass = vec![vec![0u32; published.len()]; cycle_lengths.len()];
-        for (track_index, initial) in initial_regions.iter().enumerate() {
-            let mut tail_region_id = initial.region_id;
-            let mut offset = cycle_lengths[0];
-            region_ids_by_pass[0][track_index] = initial.region_id;
-            for pass in 1..cycle_lengths.len() {
-                let Some(split_sample) = region.start_sample.checked_add(offset) else {
-                    let _ = self.abort_undo_transaction();
-                    return Err(anyhow::anyhow!("cycle recording sample range overflowed"));
-                };
-                let Some((track_id, _)) = published.get(track_index) else {
-                    let _ = self.abort_undo_transaction();
-                    return Err(anyhow::anyhow!("cycle recording target was lost"));
-                };
-                let right_region_id = self.split_region_at_sample_with_right_id(
-                    *track_id,
-                    tail_region_id,
-                    split_sample,
-                );
-                if right_region_id == 0 {
-                    let _ = self.abort_undo_transaction();
-                    return Err(anyhow::anyhow!("cycle take lane could not be split"));
-                }
-                region_ids_by_pass[pass][track_index] = right_region_id;
-                tail_region_id = right_region_id;
-                offset = offset.saturating_add(cycle_lengths[pass]);
-            }
-        }
-        if let Some((cycle_start, _)) = cycle_range {
-            for pass in 1..cycle_lengths.len() {
-                for (track_index, (track_id, _)) in published.iter().enumerate() {
-                    if !self.move_region_to_sample(
-                        *track_id,
-                        region_ids_by_pass[pass][track_index],
-                        cycle_start,
-                    ) {
-                        let _ = self.abort_undo_transaction();
-                        return Err(anyhow::anyhow!("cycle take lane could not be positioned"));
-                    }
-                }
-            }
-        }
-        let take_regions_by_pass = region_ids_by_pass
-            .iter()
-            .map(|pass_regions| {
-                published
-                    .iter()
-                    .zip(pass_regions)
-                    .map(|((track_id, _), region_id)| comping::TakeRegion {
-                        track_id: *track_id,
-                        region_id: *region_id,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let first_take_id = self.next_comp_take_id();
-        if first_take_id == 0 {
-            if self.abort_undo_transaction() {
-                for (_, path) in published {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            return Err(anyhow::anyhow!("recorded take identity space is exhausted"));
-        }
-        let mut recorded_takes = Vec::with_capacity(cycle_lengths.len());
-        for (pass, length) in cycle_lengths.iter().enumerate() {
-            let take_start = if pass == 0 {
-                region.start_sample
-            } else {
-                cycle_range.map_or(region.start_sample, |(start, _)| start)
-            };
-            let Some(take_end) = take_start.checked_add(*length) else {
-                if self.abort_undo_transaction() {
-                    for (_, path) in published {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-                return Err(anyhow::anyhow!("recorded take sample range overflowed"));
-            };
-            let Some(take_id) = first_take_id.checked_add(pass as u32) else {
-                if self.abort_undo_transaction() {
-                    for (_, path) in published {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-                return Err(anyhow::anyhow!("recorded take identity space is exhausted"));
-            };
-            recorded_takes.push(comping::Take {
-                id: take_id,
-                name: format!("Take {take_id}"),
-                start_sample: take_start,
-                end_sample: take_end,
-                regions: take_regions_by_pass[pass].clone(),
-            });
-        }
-        if !self.register_recording_cycle_takes(&recorded_takes) {
-            if self.abort_undo_transaction() {
-                for (_, path) in published {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            return Err(anyhow::anyhow!("recorded cycle takes could not be registered atomically"));
-        }
-        if !self.end_undo_transaction() {
-            let _ = self.restore_comping_snapshot_json(
-                &serde_json::to_string(&comping_before).unwrap_or_default(),
-            );
-            if self.abort_undo_transaction() {
-                for (_, path) in published {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            return Err(anyhow::anyhow!("multi-track recording undo transaction failed"));
-        }
-        let undo_depth = self.engine_opt().map(|engine| engine.get_undo_count());
-        self.record_comping_history_with_undo_depth(comping_before, undo_depth);
-        if let Ok(mut slot) = self.recording_session.lock() {
-            if let Some(session) = slot.as_mut() {
-                let _ = session.mark_committed();
-            }
-        }
-        Ok(captured_frame_count.min(usize::MAX as u64) as usize)
-    }
-
     pub fn recording_capture_waveform(&self, point_count: usize) -> Vec<f32> {
         self.recording_preview_waveform(point_count)
     }
 }
 
+#[path = "hirari_core_recording_batch.rs"]
+mod recording_batch;
+pub use recording_batch::PendingRecordingBatch;
+
 #[path = "hirari_core_recording_preview.rs"]
 mod preview_methods;
+pub use preview_methods::PreparedRecordingRecovery;
 include!("hirari_core_comping_methods.rs");

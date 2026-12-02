@@ -66,8 +66,19 @@ fn arranger_section_move_shifts_a_whole_range_atomically() {
     core.undo();
     assert_eq!(regions_of(&core), before);
 
-    // A region crossing the section edge refuses the move atomically.
-    assert!(!core.arranger_section_move(2.0, 6.0, 8.0));
+    // The first region crosses the left edge and the second fits entirely.
+    // The complete edit must be refused, including the second region.
+    assert!(!core.arranger_section_move(2.0, 12.0, 8.0));
+    assert!(!core.arranger_section_delete(2.0, 12.0));
+    assert_eq!(core.arranger_section_repeat(2.0, 12.0, 2), 0);
+    assert_eq!(core.arranger_section_copy(2.0, 12.0, 16.0), 0);
+    assert_eq!(regions_of(&core), before);
+
+    assert!(core.arranger_section_move(8.0, 12.0, -4.0));
+    let after = regions_of(&core);
+    let second = after.iter().find(|r| r.1 == before[1].1).unwrap();
+    assert_eq!(second.2, core.beats_to_samples(4.0));
+    core.undo();
     assert_eq!(regions_of(&core), before);
 
     let _ = std::fs::remove_file(source_path);
@@ -96,7 +107,7 @@ fn arranger_section_delete_removes_inside_regions_and_keeps_the_rest() {
     // A locked region inside the section refuses the delete atomically.
     let second_id = before[1].1;
     assert!(core.set_region_locked(track_id, second_id, true));
-    assert!(!core.arranger_section_delete(2.0, 1.0e6));
+    assert!(!core.arranger_section_delete(4.0, 1.0e6));
     assert_eq!(regions_of(&core).len(), 2);
     assert!(core.set_region_locked(track_id, second_id, false));
 
@@ -254,6 +265,18 @@ fn arranger_flatten_bakes_sections_linearly_in_one_undo_entry() {
 
     // The whole bake rewinds as one undo entry.
     core.undo();
+    assert_eq!(regions_of(&core), before);
+
+    // A later section that cuts through a clip must refuse the entire
+    // operation, including the otherwise valid first section.
+    assert!(core.upsert_arranger_section(
+        2,
+        "B",
+        core.beats_to_samples(8.0),
+        core.beats_to_samples(9.0),
+    ));
+    assert_eq!(core.arranger_flatten(), 0);
+    assert_eq!(core.arranger_flatten_in_place(), 0);
     assert_eq!(regions_of(&core), before);
 
     // No sections = nothing to bake.

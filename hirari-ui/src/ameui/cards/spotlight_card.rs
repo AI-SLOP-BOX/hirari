@@ -13,7 +13,7 @@ impl HirariAmeApp {
             .on_change(move |value| query_state.set(value))
             .on_submit(|| {});
             let spotlight_core = self.core.clone();
-            let play_toggle = self.playing.clone();
+            let transport_commands = self.transport_commands.clone();
             let loop_toggle = self.loop_enabled.clone();
             let metro_toggle = self.metronome_enabled.clone();
             let filter = self.spotlight_query.get().to_lowercase();
@@ -47,12 +47,13 @@ impl HirariAmeApp {
             let mut buttons: Vec<View> = Vec::new();
             for (label, command) in matches {
                 let core = spotlight_core.clone();
-                let playing = play_toggle.clone();
+                let transport_commands = transport_commands.clone();
                 let loop_on = loop_toggle.clone();
                 let metro = metro_toggle.clone();
                 let snap_state = self.arrange_snap_division.clone();
                 let zoom_state = self.arrange_zoom.clone();
                 let lock_state = self.arrange_locked.clone();
+                let lock_layout = self.dirty_layout.clone();
                 let button = ButtonView::new(label.to_owned())
                     .action_id(format!("spotlight.{}", label.to_lowercase()))
                     .secondary()
@@ -60,9 +61,9 @@ impl HirariAmeApp {
                         let Some(core) = &core else { return };
                         match command {
                             SpotlightCommand::TogglePlay => {
-                                let next = !playing.get();
-                                core.set_playing(next);
-                                playing.set(next);
+                                transport_commands
+                                    .borrow_mut()
+                                    .push(TransportCommand::TogglePlay);
                             }
                             SpotlightCommand::ToggleLoop => {
                                 let next = !loop_on.get();
@@ -74,12 +75,7 @@ impl HirariAmeApp {
                                 core.set_metronome_enabled(next);
                                 metro.set(next);
                             }
-                            SpotlightCommand::Save => {
-                                let _ = core.save_project(&core_default_project_path());
-                            }
-                            SpotlightCommand::New => {
-                                core.new_project();
-                            }
+                            SpotlightCommand::Save | SpotlightCommand::New => {}
                             SpotlightCommand::SnapCycle => {
                                 const DIVISIONS: [u32; 5] = [1, 2, 4, 8, 16];
                                 let current = snap_state.get() as u32;
@@ -99,17 +95,13 @@ impl HirariAmeApp {
                             SpotlightCommand::Fit => {
                                 zoom_state.set(1.0);
                             }
-                            SpotlightCommand::RenderMaster => {
-                                let path = default_render_output_path();
-                                core.set_offline_render_tail_seconds(0.0);
-                                let _ =
-                                    core.start_render_async_to_format(&path.to_string_lossy(), 0);
-                            }
+                            SpotlightCommand::RenderMaster => {}
                             SpotlightCommand::ExportMidi => {
                                 let _ = core;
                             }
                             SpotlightCommand::LockToggle => {
                                 lock_state.set(!lock_state.get());
+                                lock_layout.set(lock_layout.get().wrapping_add(1));
                             }
                             SpotlightCommand::Undo => {
                                 let _ = core.undo();

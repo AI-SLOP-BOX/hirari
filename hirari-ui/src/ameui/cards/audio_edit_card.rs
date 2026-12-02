@@ -25,10 +25,7 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 let Some(core) = &edit_core else { return };
                 let _ = core.set_region_reverse(track_id, clip_id as u32, !reverse_current);
-                edit_refresh.set(parse_arrange_tracks(
-                    &core.get_project_layout_json(),
-                    |samples| core.samples_to_beats(samples),
-                ));
+                edit_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
             });
             let pitch_label = format!(
                 "PITCH: {}",
@@ -53,10 +50,7 @@ impl HirariAmeApp {
                         clip_id as u32,
                         pitch_down_current - 1.0,
                     );
-                    pitch_down_refresh.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    pitch_down_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
             let pitch_up_core = self.core.clone();
             let pitch_up_current = selected_clip
@@ -74,10 +68,7 @@ impl HirariAmeApp {
                         clip_id as u32,
                         pitch_up_current + 1.0,
                     );
-                    pitch_up_refresh.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    pitch_up_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
             let split_core = self.core.clone();
             let split_refresh = self.tracks.clone();
@@ -89,10 +80,7 @@ impl HirariAmeApp {
                     let Some(core) = &split_core else { return };
                     let beat = split_playhead.get();
                     let _ = core.split_region(track_id, clip_id as u32, beat);
-                    split_refresh.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    split_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
@@ -118,10 +106,7 @@ impl HirariAmeApp {
                             clamped,
                             fade_out_current,
                         );
-                        fade_in_refresh.set(parse_arrange_tracks(
-                            &core.get_project_layout_json(),
-                            |samples| core.samples_to_beats(samples),
-                        ));
+                        fade_in_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                     }
                 });
             let fade_out_core = self.core.clone();
@@ -138,10 +123,7 @@ impl HirariAmeApp {
                             fade_in_current,
                             clamped,
                         );
-                        fade_out_refresh.set(parse_arrange_tracks(
-                            &core.get_project_layout_json(),
-                            |samples| core.samples_to_beats(samples),
-                        ));
+                        fade_out_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                     }
                 });
             let loop_core = self.core.clone();
@@ -161,10 +143,7 @@ impl HirariAmeApp {
                         _ => 1,
                     };
                     let _ = core.set_region_loop_count(track_id, clip_id as u32, next);
-                    loop_refresh.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    loop_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
             let duplicate_core = self.core.clone();
             let duplicate_refresh = self.tracks.clone();
@@ -176,10 +155,7 @@ impl HirariAmeApp {
                     let Some(core) = &duplicate_core else { return };
                     let beat = duplicate_playhead.get();
                     let _ = core.duplicate_region(track_id, clip_id as u32, beat);
-                    duplicate_refresh.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    duplicate_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
             let delete_core = self.core.clone();
             let delete_refresh = self.tracks.clone();
@@ -189,10 +165,7 @@ impl HirariAmeApp {
                 .on_press(move |_| {
                     let Some(core) = &delete_core else { return };
                     let _ = core.remove_region(track_id, clip_id as u32);
-                    delete_refresh.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    delete_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
             View::Card(vec![View::HStack(vec![
                 icon("audio"),

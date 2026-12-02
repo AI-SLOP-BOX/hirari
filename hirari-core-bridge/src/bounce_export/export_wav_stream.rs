@@ -7,6 +7,18 @@ mod stream_pcm_wave64;
 pub(crate) use stream_float32::*;
 pub(crate) use stream_pcm_wave64::*;
 
+fn publish_wav_stream(temporary: &Path, output: &Path, replace_existing: bool) -> std::io::Result<()> {
+    if replace_existing {
+        fs::rename(temporary, output)?;
+    } else {
+        // Both names are in the same directory. Creating the destination
+        // link fails atomically if any file (including a symlink) owns it.
+        fs::hard_link(temporary, output)?;
+        fs::remove_file(temporary)?;
+    }
+    sync_parent_directory(output)
+}
+
 /// Writes a complete planar buffer through the canonical bounded-memory
 /// stream writers. Format values match the native compatibility facade:
 /// 0=float32 RIFF/RF64, 1=PCM16, 2=PCM24, 3=WAVE64 float32.
@@ -160,9 +172,16 @@ pub unsafe extern "C" fn hirari_bounce_stream_write(
 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_bounce_stream_finish(stream: *mut std::ffi::c_void) -> u8 {
+    unsafe { finish_bounce_stream(stream, true) }
+}
+
+pub(crate) unsafe fn finish_bounce_stream(
+    stream: *mut std::ffi::c_void,
+    replace_existing: bool,
+) -> u8 {
     let Some(stream) = (unsafe { stream.cast::<BounceStream>().as_mut() }) else { return 0 };
     if stream.frames != 0 { return 0; }
-    unsafe { stream.stream.finish() }
+    unsafe { stream.stream.finish_with_policy(replace_existing) }
 }
 
 #[no_mangle]
@@ -180,11 +199,24 @@ impl StreamHandle {
     }
 
     unsafe fn finish(&mut self) -> u8 {
-        match self {
-            Self::Float32(stream) => unsafe { hirari_wav_float32_stream_finish(*stream) },
-            Self::Pcm(stream) => unsafe { hirari_wav_pcm_stream_finish(*stream) },
-            Self::Wave64(stream) => unsafe { hirari_wav_wave64_stream_finish(*stream) },
-        }
+        unsafe { self.finish_with_policy(true) }
+    }
+
+    unsafe fn finish_with_policy(&mut self, replace_existing: bool) -> u8 {
+        let published = unsafe {
+            match self {
+                Self::Float32(stream) => stream
+                    .cast::<Float32WavStream>().as_mut()
+                    .is_some_and(|stream| stream.finish_with_policy(replace_existing)),
+                Self::Pcm(stream) => stream
+                    .cast::<PcmWavStream>().as_mut()
+                    .is_some_and(|stream| stream.finish_with_policy(replace_existing)),
+                Self::Wave64(stream) => stream
+                    .cast::<Wave64FloatStream>().as_mut()
+                    .is_some_and(|stream| stream.finish_with_policy(replace_existing)),
+            }
+        };
+        u8::from(published)
     }
 }
 

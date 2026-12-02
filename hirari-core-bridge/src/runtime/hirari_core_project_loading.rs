@@ -367,6 +367,7 @@ impl HirariCore {
             persisted_control_room,
             &rollback_error,
         )?;
+        self.release_unsaved_recordings();
         Ok(())
     }
 }

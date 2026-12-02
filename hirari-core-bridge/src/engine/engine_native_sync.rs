@@ -37,18 +37,7 @@ impl HirariUnifiedEngine {
     /// channel, as produced by the audio-buffer wrap.
     pub(crate) unsafe fn process_block(&self, output: *mut c_void, offset: u32, size: u32) {
         let _denormal = DenormalGuard::enter();
-        let block = self.block();
-        let mut frames: u32 = 0;
-        unsafe {
-            if crate::engine_block_host::hirari_engine_block_begin(
-                block, output, offset, size, &mut frames,
-            ) == 0
-            {
-                return;
-            }
-            crate::engine_block_host::hirari_engine_block_route(block, output, offset, frames);
-            crate::engine_block_host::hirari_engine_block_finish(block, output, offset, frames);
-        }
+        unsafe { crate::engine_block_host::process_engine_block(self.block(), output, offset, size) };
     }
 
     /// Renders one device callback, slicing an oversized buffer into bounded
@@ -158,6 +147,7 @@ impl HirariUnifiedEngine {
         if !crate::audio_config_rules::hirari_audio_format_valid(sample_rate, block_size) {
             return;
         }
+        let _format = self.freeze_format.lock();
         // Close callback admission before waiting for in-flight callbacks.
         let block = self.block();
         unsafe {

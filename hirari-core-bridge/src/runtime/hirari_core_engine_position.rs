@@ -1,5 +1,138 @@
+#[derive(Clone, Copy, Debug)]
+pub enum MixerDragTarget {
+    TrackFader(u32),
+    TrackPan(u32),
+    MasterFader,
+}
+
+impl MixerDragTarget {
+    fn apply(self, engine: &crate::AudioEngine, value: f32) -> bool {
+        match self {
+            Self::TrackFader(id) => {
+                crate::routing_edit_host::preview_track_mix(engine, id, false, value)
+            }
+            Self::TrackPan(id) => {
+                crate::routing_edit_host::preview_track_mix(engine, id, true, value)
+            }
+            Self::MasterFader => {
+                crate::master_edit_host::admit_master_gain(value) && engine.set_master_gain(value)
+            }
+        }
+    }
+}
+
 impl HirariCore {
+    pub fn mixer_drag_value(&self, target: MixerDragTarget) -> Option<f32> {
+        let engine = self.engine_opt()?;
+        match target {
+            MixerDragTarget::TrackFader(id) => {
+                crate::routing_edit_host::track_mix_value(engine, id, false)
+            }
+            MixerDragTarget::TrackPan(id) => {
+                crate::routing_edit_host::track_mix_value(engine, id, true)
+            }
+            MixerDragTarget::MasterFader => Some(engine.get_master_gain()),
+        }
+    }
+
+    /// Applies a live mixer value without adding a history entry.
+    pub fn preview_mixer_drag(&self, target: MixerDragTarget, value: f32) -> Option<f32> {
+        let engine = self.engine_opt()?;
+        let applied = match target {
+            MixerDragTarget::TrackFader(id) => self.track_fader_values(id, value)?.0,
+            _ => value,
+        };
+        target.apply(engine, applied).then_some(applied)
+    }
+
+    pub fn cancel_mixer_drag(&self, target: MixerDragTarget, before: f32) {
+        if let Some(engine) = self.engine_opt() {
+            let _ = target.apply(engine, before);
+        }
+    }
+
+    /// Records the entire drag once, with the original value captured on press.
+    pub fn finish_mixer_drag(&self, target: MixerDragTarget, before: f32, value: f32) -> bool {
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let (after, base_change, name) = match target {
+            MixerDragTarget::TrackFader(id) => {
+                let Some((after, base)) = self.track_fader_values(id, value) else {
+                    self.cancel_mixer_drag(target, before);
+                    return false;
+                };
+                (after, base.map(|base| (id, base)), format!("Track Volume {id}"))
+            }
+            MixerDragTarget::TrackPan(id) => (value, None, format!("Track Pan {id}")),
+            MixerDragTarget::MasterFader => (value, None, String::from("Master Gain")),
+        };
+        let stack_update = if let Some((id, base)) = base_change {
+            let Ok(bases) = self.track_stack_base_volumes.lock() else {
+                self.cancel_mixer_drag(target, before);
+                return false;
+            };
+            Some((id, bases.get(&id).copied(), base))
+        } else {
+            None
+        };
+        if !target.apply(engine, after) {
+            self.cancel_mixer_drag(target, before);
+            return false;
+        }
+        if before == after
+            && stack_update.is_none_or(|(_, old, new)| old == Some(new) || before == value)
+        {
+            return true;
+        }
+
+        // History is owned by the same engine as the target. Keep the stack
+        // baseline with the effective fader value so replay restores both.
+        let engine_ptr: *const crate::AudioEngine = engine;
+        let bases = self.track_stack_base_volumes.clone();
+        let replay = move |gain, redo| {
+            if !target.apply(unsafe { &*engine_ptr }, gain) {
+                return;
+            }
+            if let Some((id, old, new)) = stack_update {
+                if let Ok(mut bases) = bases.lock() {
+                    if let Some(base) = if redo { Some(new) } else { old } {
+                        bases.insert(id, base);
+                    } else {
+                        bases.remove(&id);
+                    }
+                }
+            }
+        };
+        let undo = replay.clone();
+        if !crate::record_external_action(
+            self.undo_state as *mut std::ffi::c_void,
+            self.log_state as *const std::ffi::c_void,
+            &name,
+            move || undo(before, false),
+            move || replay(after, true),
+        ) {
+            self.cancel_mixer_drag(target, before);
+            return false;
+        }
+        if let Some((id, _, base)) = stack_update {
+            if let Ok(mut bases) = self.track_stack_base_volumes.lock() {
+                bases.insert(id, base);
+            }
+        }
+        if let MixerDragTarget::TrackFader(track_id) = target {
+            self.publish_production_event(crate::production_events::ProductionEvent::TrackGainChanged {
+                track_id,
+                gain: value,
+            });
+        }
+        true
+    }
+
     pub fn set_playhead(&self, pos: u64) {
+        if self.recording_preview_active() {
+            return;
+        }
         if let Some(e) = self.engine_opt() {
             e.set_playhead(pos);
             let sample_rate = self.get_sample_rate().round().max(1.0) as u64;
@@ -14,6 +147,9 @@ impl HirariCore {
     }
 
     pub fn set_playhead_diagnostic_json(&self, pos: u64) -> String {
+        if self.recording_preview_active() {
+            return "{\"code\":\"recording_active\",\"retryable\":true}".to_owned();
+        }
         let Some(engine) = self.engine_opt() else {
             return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
         };

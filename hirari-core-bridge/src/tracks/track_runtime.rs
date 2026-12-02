@@ -89,6 +89,7 @@ pub struct TrackRuntime {
     midi_events: *mut GeneratedMidiEvent,
     plugin_events: *mut NativeTimedParameterEvent,
     muted: AtomicBool,
+    pending_midi_chase: AtomicBool,
     phase_invert: AtomicBool,
     transport_playing: AtomicBool,
     transport_bpm: AtomicU64,
@@ -208,6 +209,7 @@ pub unsafe extern "C" fn hirari_track_runtime_create(
         midi_events,
         plugin_events,
         muted: AtomicBool::new(false),
+        pending_midi_chase: AtomicBool::new(false),
         phase_invert: AtomicBool::new(false),
         transport_playing: AtomicBool::new(false),
         transport_bpm: AtomicU64::new(120.0f64.to_bits()),
@@ -263,7 +265,7 @@ pub unsafe extern "C" fn hirari_track_process_block(
         return false;
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        unsafe { runtime.process(audio, frames, playhead, clear_input != 0) }
+        unsafe { runtime.process(audio, frames, playhead, clear_input != 0, false, false) }
     }))
     .unwrap_or(false)
 }
@@ -460,6 +462,7 @@ pub unsafe extern "C" fn hirari_track_runtime_reset_for_offline_render(state: *m
     unsafe {
         hirari_channel_strip_reset(runtime.channel_strip);
         hirari_effect_chain_reset(runtime.chain);
+        crate::built_in_midi_instrument::reset(runtime.built_in_instrument);
         hirari_track_automation_store_reset_hints(runtime.automation_store);
         hirari_track_pdc_delay_reset(runtime.pdc_delay, bounded);
     }

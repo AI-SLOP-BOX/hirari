@@ -8,10 +8,46 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+
+pub(crate) struct FrozenAudio(*mut c_void);
+
+// After publication neither the callback nor history mutates the planes.
+// The final owner destroys the opaque storage on the control side.
+unsafe impl Send for FrozenAudio {}
+unsafe impl Sync for FrozenAudio {}
+
+impl Drop for FrozenAudio {
+    fn drop(&mut self) {
+        unsafe { crate::audio_buffer_ops::hirari_audio_buffer_storage_destroy(self.0) };
+    }
+}
+
+#[derive(Clone)]
+enum HistoryAudio {
+    Cached(Weak<FrozenAudio>),
+    InMemory(Arc<FrozenAudio>),
+}
+
+#[derive(Clone)]
+pub(crate) struct FrozenHistoryRender {
+    audio: HistoryAudio,
+    pub(crate) path: Vec<u8>,
+    pub(crate) total_samples: u64,
+    pub(crate) sample_rate: u32,
+}
+
+impl FrozenHistoryRender {
+    pub(crate) fn audio(&self) -> Option<Arc<FrozenAudio>> {
+        match &self.audio {
+            HistoryAudio::Cached(weak) => weak.upgrade(),
+            HistoryAudio::InMemory(audio) => Some(audio.clone()),
+        }
+    }
+}
 
 pub struct FrozenStore {
-    retained: Mutex<Vec<*mut c_void>>,
+    retained: Mutex<Vec<Arc<FrozenAudio>>>,
     path: Mutex<Vec<u8>>,
     current: AtomicPtr<c_void>,
     frozen: AtomicBool,
@@ -20,11 +56,6 @@ pub struct FrozenStore {
     project_generation: AtomicU64,
     audio_generation: AtomicU64,
 }
-
-// The storages are only ever handed to the Rust audio-buffer ABI; access to
-// the retained list and the path is serialised by the mutexes.
-unsafe impl Send for FrozenStore {}
-unsafe impl Sync for FrozenStore {}
 
 impl FrozenStore {
     fn reset_publication(&self) {
@@ -38,17 +69,32 @@ impl FrozenStore {
     }
 
     fn retire(&self) {
-        let current = self.current.load(Ordering::Acquire);
         let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
-        let mut kept = Vec::with_capacity(retained.len());
-        for audio in retained.drain(..) {
-            if audio == current {
-                kept.push(audio);
-            } else {
-                unsafe { crate::audio_buffer_ops::hirari_audio_buffer_storage_destroy(audio) };
-            }
+        let current = self.current.load(Ordering::Acquire);
+        retained.retain(|audio| audio.0 == current);
+    }
+
+    fn publish(
+        &self,
+        audio: Arc<FrozenAudio>,
+        total_samples: u64,
+        sample_rate: u32,
+        project_generation: u64,
+        audio_generation: u64,
+        path: &[u8],
+    ) {
+        let handle = audio.0;
+        let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+        if !retained.iter().any(|render| Arc::ptr_eq(render, &audio)) {
+            retained.push(audio);
         }
-        *retained = kept;
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = path.to_vec();
+        self.total_samples.store(total_samples, Ordering::Relaxed);
+        self.sample_rate.store(sample_rate, Ordering::Relaxed);
+        self.project_generation.store(project_generation, Ordering::Relaxed);
+        self.audio_generation.store(audio_generation, Ordering::Relaxed);
+        self.current.store(handle, Ordering::Release);
+        self.frozen.store(true, Ordering::Release);
     }
 }
 
@@ -76,11 +122,7 @@ pub unsafe extern "C" fn hirari_track_frozen_store_destroy(state: *mut c_void) {
     if state.is_null() {
         return;
     }
-    let store = Box::from_raw(state.cast::<FrozenStore>());
-    let retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-    for audio in retained.iter() {
-        crate::audio_buffer_ops::hirari_audio_buffer_storage_destroy(*audio);
-    }
+    drop(Box::from_raw(state.cast::<FrozenStore>()));
 }
 
 /// Takes ownership of `audio` on success. A rejected publication leaves the
@@ -117,18 +159,40 @@ pub unsafe extern "C" fn hirari_track_frozen_store_publish(
     } else {
         std::slice::from_raw_parts(path, path_len)
     };
-    store
-        .retained
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(audio);
-    *store.path.lock().unwrap_or_else(|e| e.into_inner()) = slice.to_vec();
-    store.total_samples.store(total_samples, Ordering::Relaxed);
-    store.sample_rate.store(sample_rate, Ordering::Relaxed);
-    store.project_generation.store(project_generation, Ordering::Relaxed);
-    store.audio_generation.store(audio_generation, Ordering::Relaxed);
-    store.current.store(audio, Ordering::Release);
-    store.frozen.store(true, Ordering::Release);
+    store.publish(Arc::new(FrozenAudio(audio)), total_samples, sample_rate, project_generation, audio_generation, slice);
+    true
+}
+
+/// Capture under the track lock. Cache-backed history does not keep old audio
+/// buffers alive once the track releases them.
+pub(crate) unsafe fn capture_history_render(state: *const c_void) -> Option<FrozenHistoryRender> {
+    let store = store(state)?;
+    let current = store.current.load(Ordering::Acquire);
+    let retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+    let audio = retained.iter().find(|audio| audio.0 == current)?;
+    let path = store.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let audio = if path.is_empty() {
+        HistoryAudio::InMemory(audio.clone())
+    } else {
+        HistoryAudio::Cached(Arc::downgrade(audio))
+    };
+    Some(FrozenHistoryRender {
+        audio,
+        path,
+        total_samples: store.total_samples.load(Ordering::Relaxed),
+        sample_rate: store.sample_rate.load(Ordering::Relaxed),
+    })
+}
+
+pub(crate) unsafe fn republish_history_audio(
+    state: *const c_void,
+    render: &FrozenHistoryRender,
+    audio: Arc<FrozenAudio>,
+) -> bool {
+    let Some(store) = store(state) else {
+        return false;
+    };
+    store.publish(audio, render.total_samples, render.sample_rate, 0, 0, &render.path);
     true
 }
 

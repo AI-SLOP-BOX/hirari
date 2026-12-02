@@ -1,6 +1,16 @@
 //! FFI surface for the engine block, split out of engine_block_host.rs.
 use super::*;
 
+impl EngineBlockState {
+    fn render_playhead(&self, offline: bool) -> &AtomicU64 {
+        if offline {
+            &self.offline_playhead
+        } else {
+            &self.playhead
+        }
+    }
+}
+
 pub unsafe extern "C" fn hirari_engine_block_begin(
     state: *mut c_void,
     output: *mut c_void,
@@ -11,6 +21,18 @@ pub unsafe extern "C" fn hirari_engine_block_begin(
     let Some(state) = block(state) else {
         return 0;
     };
+    let tracks = state.pin_tracks();
+    unsafe { begin_block(state, output, off, frames, frames_out, EngineBlockState::view(tracks.as_ref())) }
+}
+
+unsafe fn begin_block(
+    state: &EngineBlockState,
+    output: *mut c_void,
+    off: u32,
+    frames: u32,
+    frames_out: *mut u32,
+    view: View<'_>,
+) -> u8 {
     let sample_rate = state.sample_rate();
     let (planes, channel_count, capacity) = track_runtime::channels_of(output);
     let capacity = capacity as usize;
@@ -52,30 +74,27 @@ pub unsafe extern "C" fn hirari_engine_block_begin(
         return 0;
     }
     hirari_forensic_scratchpad_reset();
-    let mut playhead = state.playhead.load(Ordering::Relaxed);
-    let cycle_start = state.cycle_start.load(Ordering::Acquire);
-    let cycle_end = state.cycle_end.load(Ordering::Acquire);
-    if state.loop_enabled.load(Ordering::Acquire) && cycle_end > cycle_start && playhead >= cycle_end
-    {
-        playhead = cycle_start;
-        state.playhead.store(cycle_start, Ordering::Relaxed);
+    let mut playhead = state.render_playhead(offline_thread).load(Ordering::Relaxed);
+    if !offline_thread {
+        let cycle_start = state.cycle_start.load(Ordering::Acquire);
+        let cycle_end = state.cycle_end.load(Ordering::Acquire);
+        if state.loop_enabled.load(Ordering::Acquire) && cycle_end > cycle_start && playhead >= cycle_end {
+            playhead = cycle_start;
+            state.playhead.store(cycle_start, Ordering::Relaxed);
+        }
+        if state.live_midi_panic.swap(false, Ordering::AcqRel) {
+            hirari_midi_playback_request_panic(state.midi_clock);
+        }
     }
     // The per-chunk read offset travels with the window this callback renders:
     // the live driver input is addressed at the same offset as the master.
     state.monitor_offset.store(off as u32, Ordering::Relaxed);
     state.talkback_offset.store(off as u32, Ordering::Relaxed);
-    let view = state.view();
-    // Structural publication is double-buffered. Never process a state prepared
+    // Never process a snapshot prepared
     // for a different device format; the next publication carries this one.
     if view.generation != state.generation.load(Ordering::Acquire) && !offline_thread {
         EngineBlockState::clear_window(planes, channel_count, off, frames as usize);
         return 0;
-    }
-    if state
-        .preview_voices_need_reset
-        .swap(false, Ordering::AcqRel)
-    {
-        state.reset_preview_voices(view);
     }
     // A track's MIDI input is its own buffer: it only ever holds the events
     // addressed to it during this block, so the walk cannot replay the last.
@@ -89,11 +108,8 @@ pub unsafe extern "C" fn hirari_engine_block_begin(
     // full graph unless a preview voice, a panic or an offline render owns the
     // path. Commands drain first so fader, pan, mute and solo edits stay
     // visible immediately while stopped.
-    let offline_engaged =
-        hirari_bounce_offline_engaged(state.bounce) != 0;
-    let playing = state.playing.load(Ordering::Acquire);
-    if !offline_engaged
-        && !playing
+    let playing = offline_thread || state.playing.load(Ordering::Acquire);
+    if !playing
         && !state.test_tone.load(Ordering::Relaxed)
         && !hirari_preview_sampler_is_active(state.preview_sampler)
         && !hirari_midi_playback_panic_pending(state.midi_clock)
@@ -112,13 +128,13 @@ pub unsafe extern "C" fn hirari_engine_block_begin(
         frames,
         playhead,
         sample_rate.max(1.0),
-        offline_engaged || playing,
+        playing,
         view,
     );
     let Some((left, right, _, _)) = state.window(output, off as u32, frames) else {
         return 0;
     };
-    state.render_preview(left, right, frames, playhead, sample_rate);
+    state.render_preview(left, right, frames, playhead, sample_rate, offline_thread);
     if !frames_out.is_null() {
         unsafe { *frames_out = frames };
     }
@@ -139,7 +155,7 @@ pub unsafe extern "C" fn hirari_engine_block_chunk_plan(state: *mut c_void, rema
     };
     let plan = hirari_engine_chunk_plan(
         remaining,
-        state.playing.load(Ordering::Acquire),
+        hirari_bounce_offline_active(state.bounce) == 0 && state.playing.load(Ordering::Acquire),
         state.loop_enabled.load(Ordering::Acquire),
         state.cycle_start.load(Ordering::Acquire),
         state.cycle_end.load(Ordering::Acquire),
@@ -171,20 +187,26 @@ pub unsafe extern "C" fn hirari_engine_block_finish(
     let Some(state) = block(state).filter(|_| frames as usize <= MAX_BLOCK_FRAMES) else {
         return;
     };
+    let tracks = state.pin_tracks();
+    unsafe { finish_block(state, output, off, frames, EngineBlockState::view(tracks.as_ref())) };
+}
+
+unsafe fn finish_block(state: &EngineBlockState, output: *mut c_void, off: u32, frames: u32, view: View<'_>) {
     let Some((left, right, planes, channel_count)) = state.window(output, off, frames) else {
         return;
     };
     let sample_rate = state.sample_rate();
     let master_gain = f32::from_bits(state.master_gain.load(Ordering::Acquire));
     let auto_record = state.auto_record_mode.load(Ordering::Relaxed);
-    let view = state.view();
-    let playhead = state.playhead.load(Ordering::Relaxed);
-    let playing = state.playing.load(Ordering::Acquire);
+    let offline = hirari_bounce_offline_thread() != 0;
+    let render_playhead = state.render_playhead(offline);
+    let playhead = render_playhead.load(Ordering::Relaxed);
+    let playing = offline || state.playing.load(Ordering::Acquire);
     let talkback_offset = state.talkback_offset.load(Ordering::Relaxed);
     unsafe {
         state.capture_feedback(frames, view);
         state.publish_peaks(frames, view);
-        let click = state.render_metronome(frames, playhead, sample_rate, playing);
+        let click = state.render_metronome(frames, playhead, sample_rate, playing && !offline);
         hirari_master_output_process(
             left,
             right,
@@ -204,7 +226,7 @@ pub unsafe extern "C" fn hirari_engine_block_finish(
             frames as usize,
         );
         state.render_control_room(planes, channel_count, off, frames, talkback_offset, view);
-        if playing && auto_record > 0 {
+        if !offline && playing && auto_record > 0 {
             for &track in view.active() {
                 if !track.is_null() {
                     state.record(track, playhead);
@@ -218,7 +240,7 @@ pub unsafe extern "C" fn hirari_engine_block_finish(
     if playhead > u64::MAX - u64::from(frames) {
         state.range_overflow.store(true, Ordering::Release);
     } else {
-        state.playhead.fetch_add(u64::from(frames), Ordering::Relaxed);
+        render_playhead.fetch_add(u64::from(frames), Ordering::Relaxed);
     }
 }
 
@@ -239,15 +261,20 @@ pub unsafe extern "C" fn hirari_engine_block_route(
     let Some(state) = block(state).filter(|_| frames as usize <= MAX_BLOCK_FRAMES) else {
         return;
     };
+    let tracks = state.pin_tracks();
+    unsafe { route_block(state, output, off, frames, EngineBlockState::view(tracks.as_ref())) };
+}
+
+unsafe fn route_block(state: &EngineBlockState, output: *mut c_void, off: u32, frames: u32, view: View<'_>) {
     let Some((master_left, master_right, _, _)) = state.window(output, off, frames) else {
         return;
     };
     let sample_rate = state.sample_rate();
     let monitor_offset = state.monitor_offset.load(Ordering::Relaxed);
     let generation = state.generation.load(Ordering::Acquire);
-    let playing = state.playing.load(Ordering::Acquire);
-    let playhead = state.playhead.load(Ordering::Relaxed);
-    let view = state.view();
+    let offline = hirari_bounce_offline_thread() != 0;
+    let playing = offline || state.playing.load(Ordering::Acquire);
+    let playhead = state.render_playhead(offline).load(Ordering::Relaxed);
     let gating = Gating {
         offline_target_active: hirari_bounce_target_active(state.bounce) != 0,
         offline_target_id: hirari_bounce_target_id(state.bounce),
@@ -271,7 +298,9 @@ pub unsafe extern "C" fn hirari_engine_block_route(
         }
         state.stage_tracks(frames, view, playing);
         state.inject_feedback(frames, view);
-        state.feed_monitor_input(frames, monitor_offset, view);
+        if !offline {
+            state.feed_monitor_input(frames, monitor_offset, view);
+        }
         let destination_count = state.publish_destinations(frames, view, &gating);
         let destinations = slice::from_raw_parts(state.destinations.cast(), destination_count);
         // The Send PDC delay histories are Rust-owned; this section keeps a
@@ -292,6 +321,26 @@ pub unsafe extern "C" fn hirari_engine_block_route(
     }
 }
 
+/// Production device and offline entry point. MIDI staging, routing, and
+/// output metering all see the same publication for this audio block.
+pub(crate) unsafe fn process_engine_block(
+    state: *mut c_void,
+    output: *mut c_void,
+    offset: u32,
+    frames: u32,
+) {
+    let Some(state) = block(state) else { return };
+    let tracks = state.pin_tracks();
+    let view = EngineBlockState::view(tracks.as_ref());
+    let mut handled = 0;
+    unsafe {
+        if begin_block(state, output, offset, frames, &mut handled, view) != 0 {
+            route_block(state, output, offset, handled, view);
+            finish_block(state, output, offset, handled, view);
+        }
+    }
+}
+
 /// The transport position the callback last advanced.
 ///
 /// # Safety
@@ -309,6 +358,19 @@ pub unsafe extern "C" fn hirari_engine_block_playhead(state: *const c_void) -> u
 pub unsafe extern "C" fn hirari_engine_block_set_playhead(state: *mut c_void, playhead: u64) {
     if let Some(state) = block(state) {
         state.playhead.store(playhead, Ordering::Relaxed);
+    }
+}
+
+/// The bounce worker sets its private clock and reconciles MIDI at both
+/// handoffs because the live and offline graph share the same voices.
+pub(crate) unsafe fn hirari_engine_block_set_offline_playhead(
+    state: *mut c_void,
+    playhead: u64,
+) {
+    if let Some(state) = block(state) {
+        state.offline_playhead.store(playhead, Ordering::Relaxed);
+        hirari_midi_playback_request_panic(state.midi_clock);
+        state.live_midi_panic.store(true, Ordering::Release);
     }
 }
 
@@ -333,8 +395,7 @@ pub unsafe extern "C" fn hirari_engine_block_set_playing(state: *mut c_void, pla
     let playing = playing != 0;
     state.playing.store(playing, Ordering::Release);
     if !playing {
-        state.preview_voices_need_reset.store(true, Ordering::Release);
-        hirari_midi_playback_request_panic(state.midi_clock);
+        state.live_midi_panic.store(true, Ordering::Release);
     }
 }
 
@@ -528,7 +589,8 @@ pub unsafe extern "C" fn hirari_engine_block_take_shutdown(state: *mut c_void) -
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_block_callback_enter(state: *mut c_void) {
     if let Some(state) = block(state) {
-        state.callbacks_in_flight.fetch_add(1, Ordering::Acquire);
+        // Order callback admission against the freeze gate and its drain.
+        state.callbacks_in_flight.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -553,7 +615,7 @@ pub unsafe extern "C" fn hirari_engine_block_join_callbacks(state: *const c_void
     let Some(state) = block(state) else {
         return;
     };
-    while state.callbacks_in_flight.load(Ordering::Acquire) != 0 {
+    while state.callbacks_in_flight.load(Ordering::SeqCst) != 0 {
         std::thread::yield_now();
     }
 }

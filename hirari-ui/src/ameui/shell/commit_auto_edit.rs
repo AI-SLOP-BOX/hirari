@@ -35,15 +35,18 @@ impl HirariAmeApp {
                     return;
                 };
                 point.beat = (edit.orig_beat + edit.delta_beats).max(0.0);
-                point.value = (point.value + edit.delta_value).clamp(match edit.lane {
-                    0 => 0.0,
-                    1 => -1.0,
-                    _ => 0.0,
-                }, match edit.lane {
-                    0 => 2.0,
-                    1 => 1.0,
-                    _ => 1.0,
-                });
+                point.value = (point.value + edit.delta_value).clamp(
+                    match edit.lane {
+                        0 => 0.0,
+                        1 => -1.0,
+                        _ => 0.0,
+                    },
+                    match edit.lane {
+                        0 => 2.0,
+                        1 => 1.0,
+                        _ => 1.0,
+                    },
+                );
             }
             None => {
                 points.push(crate::ui_shared::arrange_model::AutomationPoint {

@@ -245,6 +245,42 @@ impl ChainNode {
         }
     }
 
+    pub fn parameter_ids(&self) -> Vec<u32> {
+        match &self.kind {
+            NodeKind::Internal(_) => (0..self.num_parameters()).collect(),
+            NodeKind::Sandbox(node) => node.parameter_ids(),
+        }
+    }
+
+    pub(crate) fn parameter_controls(
+        &self,
+        kind: u32,
+    ) -> Vec<crate::plugin_parameters::PluginParameterControl> {
+        use crate::plugin_parameters::PluginParameterControl;
+        match &self.kind {
+            NodeKind::Internal(_) => (0..self.num_parameters())
+                .map(|id| {
+                    let name = crate::builtin_effect_names::internal_plugin_parameter_name(kind, id);
+                    let name = if name.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned()
+                    };
+                    PluginParameterControl { id, name, read_only: false }
+                })
+                .collect(),
+            NodeKind::Sandbox(node) => node
+                .discovered_parameters()
+                .into_iter()
+                .map(|parameter| PluginParameterControl {
+                    id: parameter.id,
+                    name: parameter.name,
+                    read_only: parameter.read_only,
+                })
+                .collect(),
+        }
+    }
+
     /// Display name for one parameter. Built-ins resolve through the effect
     /// table elsewhere; sandbox nodes answer from the discovery probe.
     pub fn parameter_name(&self, parameter_id: u32) -> String {

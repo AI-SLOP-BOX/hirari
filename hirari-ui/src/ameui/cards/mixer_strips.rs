@@ -15,8 +15,6 @@ impl HirariAmeApp {
             .or_else(|| tracks.first());
         let Some(track) = track else {
             return View::CardStyled {
-                top_radius: None,
-                bottom_radius: None,
                 children: vec![View::VStack(vec![
                     View::Text("EQUALIZER".to_owned()),
                     View::Caption("Create a track to add EQ".to_owned()),
@@ -77,10 +75,7 @@ impl HirariAmeApp {
                 .on_press(move |_| {
                     let Some(core) = &core else { return };
                     if core.set_plugin_bypass(track_id, plugin_index as u32, !bypassed) {
-                        tracks_state.set(parse_arrange_tracks(
-                            &core.get_project_layout_json(),
-                            |samples| core.samples_to_beats(samples),
-                        ));
+                        tracks_state.set(HirariAmeApp::read_arrange_tracks(&core));
                         status.set(if bypassed {
                             "PARAMETRIC EQ ENABLED".to_owned()
                         } else {
@@ -111,10 +106,7 @@ impl HirariAmeApp {
                     if core.add_plugin(track_id, eq_type) {
                         selected_track.set(track_id);
                         selected_plugin.set(plugin_index);
-                        tracks_state.set(parse_arrange_tracks(
-                            &core.get_project_layout_json(),
-                            |samples| core.samples_to_beats(samples),
-                        ));
+                        tracks_state.set(HirariAmeApp::read_arrange_tracks(&core));
                         status.set("PARAMETRIC EQ INSERTED".to_owned());
                     } else {
                         status.set("EQ INSERT FAILED".to_owned());
@@ -141,8 +133,6 @@ impl HirariAmeApp {
             expand_eq.into(),
         ]);
         let eq_card = View::CardStyled {
-            top_radius: None,
-            bottom_radius: None,
             children: vec![View::VStack(vec![title, chart])],
             padding: Some(7),
             spacing: Some(0),
@@ -175,7 +165,28 @@ impl HirariAmeApp {
     }
 
     pub(crate) fn mixer_dock_view(&self, width: u32, card_height: u32) -> View {
-        View::canvas("mixer_dock").frame(Some(width), Some(card_height))
+        self.scrollable_mixer_view(width, card_height, false)
+    }
+
+    pub(crate) fn mixer_desk_view(&self, width: u32, height: u32) -> View {
+        // Stay in the full mixer layout when strips outnumber the visible
+        // columns. Its send controls use the full strip geometry.
+        self.scrollable_mixer_view(width, height, true)
+    }
+
+    fn scrollable_mixer_view(&self, width: u32, height: u32, full: bool) -> View {
+        let channels = self.tracks.with(Vec::len);
+        let min_scale_percent = if full { 120 } else { 78 };
+        let content_width = ((channels as u32 * 63 + 144) * min_scale_percent).div_ceil(100) + 4;
+        let scroll_height = height + if full && content_width > width { 9 } else { 0 };
+        View::HorizontalScrollView {
+            width,
+            children: vec![View::canvas("mixer_dock").frame(
+                Some(width.max(content_width).min(32_768)),
+                Some(height),
+            )],
+        }
+        .frame(Some(width), Some(scroll_height))
     }
 
     pub(crate) fn mixer_strips_view(&self) -> View {
@@ -321,7 +332,7 @@ impl HirariAmeApp {
             })
             .collect::<Vec<_>>();
 
-        let width = if self.narrow_layout.get() { 820 } else { 1160 };
+        let width = self.viewport_width.get();
         View::HorizontalScrollView {
             width,
             children: vec![View::HStack(strips)],
@@ -440,10 +451,7 @@ mod eq_dock_tests {
         // where the analytic response actually reaches its peak gain: the
         // node never floats away from the curve the DSP renders.
         let (node_x, node_y) = geometry.band_nodes(&parameters)[0];
-        let (expected_x, expected_y) = (
-            geometry.x_at_freq(200.0),
-            geometry.y_at_gain(12.0),
-        );
+        let (expected_x, expected_y) = (geometry.x_at_freq(200.0), geometry.y_at_gain(12.0));
         assert!(
             (node_x - expected_x).abs() < 1.0 && (node_y - expected_y).abs() < 1.0,
             "node at ({node_x:.1},{node_y:.1}) must match the curve peak ({expected_x:.1},{expected_y:.1})"
@@ -459,14 +467,24 @@ mod eq_dock_tests {
         let geometry = geometry();
         let mut parameters = boosted_parameters();
         parameters[eq::ID_HPF_ENABLED] = 1.0;
-        parameters[eq::ID_HPF_FREQ] = eq::to_normalized_parameter(eq::ID_HPF_FREQ, 80.0).unwrap_or(0.0);
+        parameters[eq::ID_HPF_FREQ] =
+            eq::to_normalized_parameter(eq::ID_HPF_FREQ, 80.0).unwrap_or(0.0);
         parameters[eq::ID_LPF_ENABLED] = 1.0;
-        parameters[eq::ID_LPF_FREQ] = eq::to_normalized_parameter(eq::ID_LPF_FREQ, 18_000.0).unwrap_or(0.0);
+        parameters[eq::ID_LPF_FREQ] =
+            eq::to_normalized_parameter(eq::ID_LPF_FREQ, 18_000.0).unwrap_or(0.0);
         let hpf_x = geometry.x_at_freq(80.0);
         let hit = eq_dock_node_at(&geometry, &parameters, hpf_x, geometry.y_at_gain(-3.0));
-        assert_eq!(hit, Some(EqDockTarget::HighPass), "HPF handle must be grabbable");
+        assert_eq!(
+            hit,
+            Some(EqDockTarget::HighPass),
+            "HPF handle must be grabbable"
+        );
         let lpf_x = geometry.x_at_freq(18_000.0);
         let hit = eq_dock_node_at(&geometry, &parameters, lpf_x, geometry.y_at_gain(-3.0));
-        assert_eq!(hit, Some(EqDockTarget::LowPass), "LPF handle must be grabbable");
+        assert_eq!(
+            hit,
+            Some(EqDockTarget::LowPass),
+            "LPF handle must be grabbable"
+        );
     }
 }

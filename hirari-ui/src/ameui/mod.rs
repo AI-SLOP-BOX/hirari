@@ -45,6 +45,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ame_ui::app::{
@@ -67,24 +68,21 @@ use vello::wgpu;
 use crate::ui_shared::arrange_model::ArrangeSection;
 use crate::ui_shared::arrange_model::{
     arrange_canvas_geometry, arrangement_measure_starts, arrangement_timeline_end, clip_at,
+    clip_fade_handle_at, clip_gain_handle_at, clip_gain_line_y, cycle_range_from_drag,
     last_clip_end, midi_pitch_label, note_at, parse_arrange_tracks, parse_audio_devices,
     parse_comping_takes, parse_markers, parse_midi_notes, parse_preview_catalog,
-    parse_track_stacks, piano_roll_geometry, plugin_name, time_signature_at, trim_edge_at,
-    valid_time_signatures, visible_arrange_tracks, cycle_range_from_drag, snap_beats,
-    ArrangeCanvasGeometry, ArrangeMarker,
-    ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake, LibraryAsset, MeasureStart, PianoNote,
-    PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN, clip_fade_handle_at,
-    clip_gain_handle_at, clip_gain_line_y,
+    parse_track_stacks, piano_roll_geometry, plugin_name, snap_beats, time_signature_at,
+    trim_edge_at, valid_time_signatures, visible_arrange_tracks, ArrangeCanvasGeometry,
+    ArrangeMarker, ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake, LibraryAsset, MeasureStart,
+    PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
 };
 use crate::ui_shared::gpu_canvas::PlotFrameStore;
 use crate::ui_shared::moufu_connection::{load_moufu_address, save_moufu_address};
 use crate::ui_shared::moufu_preview::{accept_moufu_version, linked_project_preview};
 use crate::ui_shared::plot_raster;
 use crate::ui_shared::render_ops::{
-    cancellation_status, kick_stem, prepare_rejected, render_format_label, render_tail_seconds,
-    stem_step, StemStep,
+    kick_stem, prepare_rejected, render_format_label, render_tail_seconds, stem_step, StemStep,
 };
-use crate::ui_shared::render_path::default_render_output_path;
 use crate::ui_shared::template_starter::create_template_project;
 use hirari_core_bridge::project_contracts::MidiLearnMappingContract;
 use hirari_core_bridge::project_contracts::MidiNoteContract;
@@ -92,9 +90,6 @@ use hirari_moufu_adapter::{
     LinkStatus, MoufuEvent, HIRARI_PROJECT_DATA_TYPE, HIRARI_PROJECT_ENTITY,
 };
 use std::sync::atomic::Ordering;
-
-pub(super) const MIXER_FADER_MIN_DB: f32 = -18.0;
-pub(super) const MIXER_FADER_MAX_DB: f32 = 0.0;
 
 mod canvas_impl;
 mod cards;
@@ -113,7 +108,9 @@ impl ButtonView {
         let label = label.into();
         let button = NativeButtonView::new(label.clone());
         match icons::button_icon(&label) {
-            Some(glyph) => button.content(icons::icon(glyph)).tooltip(label),
+            Some(glyph) => button
+                .content(ame_kit::button_glyph(icons::icon(glyph)))
+                .tooltip(label),
             None => button,
         }
     }
@@ -135,13 +132,26 @@ enum SpotlightCommand {
     Undo,
 }
 
-/// Helper used by the spotlight palette to pick a reasonable default save path.
-fn core_default_project_path() -> String {
-    // Mirror a default save: most recent path fallback to a temp dir-derived name.
-    std::env::temp_dir()
-        .join("hirari-spotlight.hirari")
-        .to_string_lossy()
-        .into_owned()
+#[derive(Clone, Copy)]
+enum AudioExportKind {
+    Mix,
+    Cycle,
+    Stems,
+}
+
+struct AudioExportRequest {
+    kind: AudioExportKind,
+    format: u32,
+    tail_seconds: f32,
+    range: Option<std::ops::Range<u64>>,
+}
+
+enum ProjectTransition {
+    Close,
+    New,
+    Open(std::path::PathBuf),
+    Recover(std::path::PathBuf),
+    Template(String),
 }
 
 /// Snap divisions offered by the toolbar picker (`snap_val`
@@ -259,21 +269,21 @@ impl HirariAmeApp {
     /// audio preference when one exists, otherwise the live engine rate (the
     /// headless audit never runs the poll thread that refreshes the state).
     pub(in crate::ameui) fn effective_sample_rate(&self) -> f64 {
-    let stored = self.sample_rate.get();
-    if stored > 0.0 {
-        return stored;
-    }
-    self.core
-        .as_ref()
-        .map(|core| {
-            let live = core.get_sample_rate();
-            if live > 0.0 {
-                live
-            } else {
-                48_000.0
-            }
-        })
-        .unwrap_or(48_000.0)
+        let stored = self.sample_rate.get();
+        if stored > 0.0 {
+            return stored;
+        }
+        self.core
+            .as_ref()
+            .map(|core| {
+                let live = core.get_sample_rate();
+                if live > 0.0 {
+                    live
+                } else {
+                    48_000.0
+                }
+            })
+            .unwrap_or(48_000.0)
     }
 }
 
@@ -331,12 +341,48 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
         .collect()
 }
 
+enum RecordingRecoveryResult {
+    Candidates(Vec<std::path::PathBuf>),
+    Prepared {
+        source: std::path::PathBuf,
+        target: u32,
+        layout_revision: u64,
+        start_sample: u64,
+        result: Result<hirari_core_bridge::PreparedRecordingRecovery, String>,
+    },
+}
+
+struct PendingRecordingRecovery {
+    source: std::path::PathBuf,
+    layout_revision: u64,
+    ticket: u64,
+    prepared: hirari_core_bridge::PreparedRecordingRecovery,
+}
+
+#[derive(Clone, Copy)]
+enum TransportCommand {
+    TogglePlay,
+    Stop,
+    ToggleRecord,
+}
+
 pub struct HirariAmeApp {
     core: Option<Rc<HirariCore>>,
     show_genesis: State<bool>,
     exit_requested: State<bool>,
     plots: PlotFrameStore,
     playing: State<bool>,
+    transport_commands: Rc<RefCell<Vec<TransportCommand>>>,
+    recording_routes: Option<Vec<(u32, Vec<u16>)>>,
+    recording_inputs: State<Vec<hirari_core_bridge::project::TrackAudioInputAssignment>>,
+    recording_active: State<bool>,
+    recording_processing: State<bool>,
+    pending_recording: Option<(
+        hirari_core_bridge::PendingRecordingBatch,
+        usize,
+        Option<String>,
+    )>,
+    transport_feedback: State<Option<String>>,
     /// Transport readout mode: bars/beat/tick (false) or minutes:seconds
     /// (true, tempo-map accurate). Clicking the readout toggles it.
     transport_time_seconds: State<bool>,
@@ -350,6 +396,7 @@ pub struct HirariAmeApp {
     tempo: State<f32>,
     playhead_beats: State<f64>,
     sample_rate: State<f64>,
+    device_sample_rate: State<f64>,
     audio_buffer: State<u32>,
     audio_ready: State<bool>,
     io_latency_ms: State<f32>,
@@ -373,6 +420,7 @@ pub struct HirariAmeApp {
     /// Session-only mixer snapshots: (name, serialized Snapshot JSON).
     mixer_snapshots: State<Vec<(String, String)>>,
     show_snapshots: State<bool>,
+    show_native_mixer_controls: State<bool>,
     master_gain: State<f32>,
     tracks: State<Vec<ArrangeTrack>>,
     markers: State<Vec<ArrangeMarker>>,
@@ -549,9 +597,10 @@ pub struct HirariAmeApp {
     /// Selected clip as `(track_id, clip_id)`, mirroring the dock
     /// selection the later drag/trim slice will mutate through.
     selected_clip: State<Option<(u32, i32)>>,
+    selected_midi_onsets: Cell<Option<(u64, u64)>>,
     /// Decoded peak vectors per clip, keyed by `(track_id, clip_id)`.
     /// Filled asynchronously; see `poll_waveforms`.
-    clip_peaks: State<HashMap<(u32, i32), Vec<f32>>>,
+    clip_peaks: State<HashMap<(u32, i32), Arc<[f32]>>>,
     /// Piano roll track (0 = unset; defaults to the first track with
     /// notes) and its parsed notes.
     piano_track: State<u32>,
@@ -570,6 +619,9 @@ pub struct HirariAmeApp {
     add_plugin_type: State<u32>,
     /// Plugin whose parameters are shown (index into the chain).
     selected_plugin: State<u32>,
+    /// Parameter page for the last explicitly paged track and insert.
+    plugin_parameter_page: State<Option<(u32, u32, usize)>>,
+    plugin_parameter_query: State<String>,
     /// Selected note index into `piano_notes` (for delete).
     selected_note: State<Option<usize>>,
     status: State<String>,
@@ -609,21 +661,25 @@ pub struct HirariAmeApp {
     show_video: State<bool>,
     /// Last drawn arrange layout, used to map pointer x back to a beat.
     arrange_geometry: ArrangeCanvasGeometry,
-    mixer_drag_channel: Option<usize>,
-    mixer_pan_channel: Option<usize>,
-    /// Active send-slot drag: (channel, aux slot, gain at press, press y).
-    mixer_send_drag: Option<(usize, u32, f32, f64)>,
+    /// Active mixer gesture keeps a stable engine target throughout drags.
+    mixer_gesture: Option<crate::ameui::shell::mixer_pointer::MixerGesture>,
     /// EQ dock: the grabbed band/filter handle and the canvas frame the
     /// pointer gestures hit-test against (painted each frame).
     eq_dock_drag: Option<crate::ameui::shell::draw_eq::EqDockDrag>,
     eq_dock_bounds: Option<(f32, f32, f32, f32)>,
     /// Last EQ dock press (target + instant) for double-click detection.
-    eq_dock_click: Option<(crate::ameui::shell::draw_eq::EqDockTarget, std::time::Instant)>,
+    eq_dock_click: Option<(
+        crate::ameui::shell::draw_eq::EqDockTarget,
+        std::time::Instant,
+    )>,
     /// Mixer-strip EQ thumbnail drag: the strip's mini curve is itself a
     /// direct-manipulation surface (nearest node wins; x sets frequency,
     /// y sets gain), separate state from the big dock drag.
     strip_eq_drag: Option<crate::ameui::shell::draw_eq::EqDockDrag>,
-    strip_eq_click: Option<(crate::ameui::shell::draw_eq::EqDockTarget, std::time::Instant)>,
+    strip_eq_click: Option<(
+        crate::ameui::shell::draw_eq::EqDockTarget,
+        std::time::Instant,
+    )>,
     /// Warp tool drag state: working marker list plus the owned index.
     warp_working: Option<crate::ameui::shell::warp_pointer::WarpDrag>,
     /// The live arranger-lane gesture (create / move / resize); None when
@@ -652,6 +708,9 @@ pub struct HirariAmeApp {
     /// the live preview; committed to the engine on release.
     move_clip: Option<(u32, i32)>,
     move_start_beat: f32,
+    move_midi_onsets: Option<(u64, u64)>,
+    move_destination: Option<u32>,
+    move_audio_across_tracks: bool,
     move_delta_beats: f32,
     /// Clip being trimmed, its edge, and the snapped beat delta for the
     /// live preview; committed on release like the move.
@@ -664,28 +723,33 @@ pub struct HirariAmeApp {
     slip_clip: Option<(u32, i32)>,
     slip_down_x: f64,
     slip_delta_beats: f32,
-    /// Fade-handle drag: clip, edge, original fraction, press x, clip
-    /// length in beats. Values apply live; the preview keeps the paint in
-    /// step until the tracks mirror refreshes on release.
-    clip_fade_drag: Option<(u32, i32, ClipFadeEdge, f32, f64, f32)>,
+    /// Clip, edge, original fade pair, press x and clip width in pixels.
+    clip_fade_drag: Option<(u32, i32, ClipFadeEdge, (f32, f32), f64, f32)>,
     clip_fade_preview: Option<(u32, i32, f32, f32)>,
-    /// Gain-line drag: clip, original gain, press y. Applied live.
-    clip_gain_drag: Option<(u32, i32, f32, f64)>,
+    /// Clip, original gain, press y and the gain line's vertical range.
+    clip_gain_drag: Option<(u32, i32, f32, f64, f32)>,
     clip_gain_preview: Option<(u32, i32, f32)>,
-    /// In-flight waveform decodes: request id -> (track, clip, generation).
+    /// In-flight decodes: request id -> (track, region, audio revision).
     waveform_requests: HashMap<u64, (u32, u32, u64)>,
-    failed_waveforms: HashSet<(u64, u32, u32)>,
-    /// Cached project generation, recomputed only when the state revision
-    /// moves (serializing the project every tick stalls the UI thread).
-    gen_revision: u64,
-    gen_value: u64,
-    last_gen: u64,
+    failed_waveforms: HashSet<(u32, u32, u64)>,
+    waveform_sources: HashMap<(u32, i32), u64>,
     /// Last opened/saved project path, for save-without-dialog.
     project_path: Rc<RefCell<Option<String>>>,
+    untitled_project_name: State<&'static str>,
     /// Paths chosen in async native dialogs, delivered to the UI thread
     /// by the poll (the engine is not `Send`, so dialogs never touch it).
     pending_open: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-    pending_save: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    pending_save: std::sync::Arc<std::sync::Mutex<Option<Option<std::path::PathBuf>>>>,
+    save_dialog_open: State<bool>,
+    recovery_results: std::sync::mpsc::Receiver<RecordingRecoveryResult>,
+    recovery_sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
+    recovery_import: RefCell<Option<PendingRecordingRecovery>>,
+    recovery_candidates: State<Vec<std::path::PathBuf>>,
+    recovery_target: State<Option<u32>>,
+    recovery_source: State<Option<usize>>,
+    recovery_busy: State<bool>,
+    recovery_initial_scan: Cell<bool>,
+    recovery_caption: State<String>,
     /// Chosen preset file plus its target track/plugin for load/save.
     pending_preset: std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, bool, u32, u32)>>>,
     /// Chosen library folder; the poll queues a worker-thread scan.
@@ -693,13 +757,23 @@ pub struct HirariAmeApp {
     /// MIDI export path; a .mid save dialog drops its path here and the
     /// poll executes the engine export.
     pending_midi: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-    /// Directory output for a stem export, set by the folder picker; the
-    /// poll arms core's batch on arrival.
-    pending_stems: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    audio_export_request: RefCell<Option<AudioExportRequest>>,
+    render_in_place: RefCell<Option<shell::render_in_place::RenderInPlaceJob>>,
+    freeze_track_name: State<Option<String>>,
+    freeze_progress: State<u8>,
+    freeze_cancelling: State<bool>,
+    audio_export_dialog_result:
+        std::sync::Arc<std::sync::Mutex<Option<Option<std::path::PathBuf>>>>,
+    audio_export_destination: State<Option<std::path::PathBuf>>,
+    audio_export_active: State<bool>,
+    audio_export_cancelling: State<bool>,
     library_assets: State<Vec<LibraryAsset>>,
     library_query: State<String>,
     /// Last arrange canvas bounds, to map a file drop to lane/beat.
     arrange_bounds: (f32, f32, f32, f32),
+    arrange_canvas_scrolls: bool,
+    arrange_overview_width: f32,
+    arrange_overview_grab: Option<f32>,
     /// Last drawn inputs for the dirty-canvas check (see
     /// `canvas_scene_dirty`). Bumped on layout refreshes and piano edits.
     dirty_playhead: Cell<f64>,
@@ -732,11 +806,9 @@ pub struct HirariAmeApp {
     /// Newest crash report from previous sessions, surfaced once at startup.
     crash_notice: Option<std::path::PathBuf>,
     recovery_seen: Cell<bool>,
-    /// Engine project generation captured at the last durable save; the
-    /// close guard compares it against the live generation. Shared so view
-    /// closures can mark the project clean after their own saves.
-    dirty_baseline: Rc<Cell<u64>>,
-    /// Raised while the unsaved-changes confirm overlay is visible.
+    /// A recovered copy has no explicit save baseline.
+    dirty_baseline: Cell<Option<u64>>,
+    project_transition: RefCell<Option<ProjectTransition>>,
     close_confirm: State<bool>,
 }
 
@@ -761,6 +833,7 @@ pub fn create_app(
     recovery_notice: Option<std::path::PathBuf>,
     crash_notice: Option<std::path::PathBuf>,
 ) -> HirariAmeApp {
+    let (recovery_sender, recovery_results) = std::sync::mpsc::channel();
     let preview_screen = std::env::var("HIRARI_PREVIEW_SCREEN").unwrap_or_default();
     let preview_screen = match preview_screen.as_str() {
         "ARRANGE" | "MIXER" | "MIDI" | "AUDIO" | "PLUGINS" | "MASTER" | "PROJECT" => preview_screen,
@@ -804,9 +877,7 @@ pub fn create_app(
                 .unwrap_or(0) as u32;
             Some((stored, index))
         } else {
-            log::warn!(
-                "stored audio settings were rejected by the engine; defaults stay active"
-            );
+            log::warn!("stored audio settings were rejected by the engine; defaults stay active");
             None
         }
     });
@@ -814,6 +885,13 @@ pub fn create_app(
         core,
         plots: PlotFrameStore::default(),
         playing: context.state(false),
+        transport_commands: Rc::new(RefCell::new(Vec::new())),
+        recording_routes: None,
+        recording_inputs: context.state(Vec::new()),
+        recording_active: context.state(false),
+        recording_processing: context.state(false),
+        pending_recording: None,
+        transport_feedback: context.state(None),
         transport_time_seconds: context.state(false),
         loop_enabled: context.state(false),
         arranger_sections: context.state(Vec::<ArrangeSection>::new()),
@@ -822,6 +900,7 @@ pub fn create_app(
         metronome_enabled: context.state(false),
         tempo: context.state(120.0f32),
         playhead_beats: context.state(0.0f64),
+        device_sample_rate: context.state(0.0),
         sample_rate: context.state(
             applied_settings_status
                 .as_ref()
@@ -854,6 +933,7 @@ pub fn create_app(
         show_vca: context.state(false),
         mixer_snapshots: context.state(Vec::<(String, String)>::new()),
         show_snapshots: context.state(false),
+        show_native_mixer_controls: context.state(false),
         master_gain: context.state(1.0f32),
         show_genesis: context.state(true),
         exit_requested: context.state(false),
@@ -957,9 +1037,10 @@ pub fn create_app(
         tempo_taps: std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
         tempo_time_signature: context.state(0u32),
         integrated_lufs: context.state(-120.0f32),
-        true_peak_l: context.state(-120.0f32),
-        true_peak_r: context.state(-120.0f32),
+        true_peak_l: context.state(0.0f32),
+        true_peak_r: context.state(0.0f32),
         selected_clip: context.state(None),
+        selected_midi_onsets: Cell::new(None),
         clip_peaks: context.state(HashMap::new()),
         piano_track: context.state(0u32),
         piano_notes: context.state(Vec::<PianoNote>::new()),
@@ -972,6 +1053,8 @@ pub fn create_app(
         map_articulation_id: context.state(1u32),
         add_plugin_type: context.state(0u32),
         selected_plugin: context.state(0u32),
+        plugin_parameter_page: context.state(None),
+        plugin_parameter_query: context.state(String::new()),
         selected_note: context.state(None),
         status: context.state(status),
         waveform_image: None,
@@ -997,16 +1080,14 @@ pub fn create_app(
         send_enabled: context.state(false),
         show_video: context.state(false),
         arrange_geometry: arrange_canvas_geometry(0.0, 0.0, 128.0, 0, 1.0, 0.0),
-        mixer_drag_channel: None,
-        mixer_pan_channel: None,
-        mixer_send_drag: None,
-    eq_dock_drag: None,
-    eq_dock_bounds: None,
-    eq_dock_click: None,
-    strip_eq_drag: None,
-    strip_eq_click: None,
-    warp_working: None,
-    arranger_lane_drag: None,
+        mixer_gesture: None,
+        eq_dock_drag: None,
+        eq_dock_bounds: None,
+        eq_dock_click: None,
+        strip_eq_drag: None,
+        strip_eq_click: None,
+        warp_working: None,
+        arranger_lane_drag: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),
@@ -1023,6 +1104,9 @@ pub fn create_app(
         down_mode: LaneDrag::Seek,
         move_clip: None,
         move_start_beat: 0.0,
+        move_midi_onsets: None,
+        move_destination: None,
+        move_audio_across_tracks: false,
         move_delta_beats: 0.0,
         trim_clip: None,
         trim_edge: TrimEdge::Left,
@@ -1036,19 +1120,39 @@ pub fn create_app(
         clip_gain_preview: None,
         waveform_requests: HashMap::new(),
         failed_waveforms: HashSet::new(),
-        gen_revision: u64::MAX,
-        gen_value: 0,
-        last_gen: u64::MAX,
+        waveform_sources: HashMap::new(),
         project_path: Rc::new(RefCell::new(None)),
+        untitled_project_name: context.state("UNTITLED SESSION"),
         pending_open: std::sync::Arc::new(std::sync::Mutex::new(None)),
         pending_save: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        save_dialog_open: context.state(false),
+        recovery_results,
+        recovery_sender,
+        recovery_import: RefCell::new(None),
+        recovery_candidates: context.state(Vec::new()),
+        recovery_target: context.state(None),
+        recovery_source: context.state(None),
+        recovery_busy: context.state(false),
+        recovery_initial_scan: Cell::new(false),
+        recovery_caption: context.state("Looking for recordings to recover…".to_owned()),
         pending_preset: std::sync::Arc::new(std::sync::Mutex::new(None)),
         pending_library: std::sync::Arc::new(std::sync::Mutex::new(None)),
         pending_midi: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        pending_stems: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        audio_export_request: RefCell::new(None),
+        render_in_place: RefCell::new(None),
+        freeze_track_name: context.state(None),
+        freeze_progress: context.state(0),
+        freeze_cancelling: context.state(false),
+        audio_export_dialog_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        audio_export_destination: context.state(None),
+        audio_export_active: context.state(false),
+        audio_export_cancelling: context.state(false),
         library_assets: context.state(Vec::<LibraryAsset>::new()),
         library_query: context.state(String::new()),
         arrange_bounds: (0.0, 0.0, 0.0, 0.0),
+        arrange_canvas_scrolls: false,
+        arrange_overview_width: 0.0,
+        arrange_overview_grab: None,
         library_ticket: std::sync::Arc::new(std::sync::Mutex::new(None)),
         dirty_playhead: Cell::new(f64::NAN),
         dirty_zoom: Cell::new(-1.0),
@@ -1067,7 +1171,8 @@ pub fn create_app(
         recovery_notice,
         crash_notice,
         recovery_seen: Cell::new(false),
-        dirty_baseline: Rc::new(Cell::new(0)),
+        dirty_baseline: Cell::new(None),
+        project_transition: RefCell::new(None),
         close_confirm: context.state(false),
     };
     // The initial project state is clean by definition; every later durable
@@ -1083,6 +1188,7 @@ pub fn create_app(
                         core.samples_to_beats(samples)
                     });
                     if template.trim() == "ELECTRONIC" {
+                        app.untitled_project_name.set("Mesa Bloom");
                         let preview_track = if preview_screen == "MIDI" {
                             "Chords"
                         } else {
@@ -1098,7 +1204,11 @@ pub fn create_app(
                             }
                         }
                     }
-                    app.tracks.set(tracks);
+                    app.refresh_arrange_state(core);
+                    app.playhead_beats
+                        .set(core.samples_to_beats(core.get_playhead()));
+                    app.tempo.set(core.get_tempo());
+                    app.sample_rate.set(core.get_sample_rate());
                     app.show_genesis.set(false);
                     app.mark_project_clean();
                     app.status.set(format!("{} PREVIEW", template.trim()));
@@ -1111,16 +1221,9 @@ pub fn create_app(
 }
 
 /// Run the AmeUI shell. Called from `main` under the `ameui` feature.
-pub fn run(
-    recovery_notice: Option<std::path::PathBuf>,
-    crash_notice: Option<std::path::PathBuf>,
-) {
+pub fn run(recovery_notice: Option<std::path::PathBuf>, crash_notice: Option<std::path::PathBuf>) {
     if let Err(error) = ame_ui::app::run_with(move |context| {
-        create_app(
-            context,
-            recovery_notice.clone(),
-            crash_notice.clone(),
-        )
+        create_app(context, recovery_notice.clone(), crash_notice.clone())
     }) {
         eprintln!("Hirari AmeUI event loop failed: {error}");
     }
@@ -1141,6 +1244,69 @@ mod headless_harness_tests {
     use super::*;
 
     #[test]
+    fn workspace_tab_contents_are_centered_at_wide_and_compact_widths() {
+        use ame_ui::testing::UiTestHarness;
+        use ame_ui::view::ViewNode;
+
+        fn content_bounds(
+            harness: &UiTestHarness<HirariAmeApp>,
+            node: &ViewNode,
+            origin: (f32, f32),
+            leaves: &mut Vec<[f32; 4]>,
+        ) {
+            let [x, y, width, height] = harness.layout_bounds(node.id).unwrap();
+            let origin = (origin.0 + x, origin.1 + y);
+            if node.children.is_empty() {
+                leaves.push([origin.0, origin.1, origin.0 + width, origin.1 + height]);
+            }
+            for child in &node.children {
+                content_bounds(harness, child, origin, leaves);
+            }
+        }
+
+        let context = ame_ui::app::StateContext::default();
+        for (width, expected_parts) in [
+            (1586, 2),
+            (1315, 2),
+            (1314, 1),
+            (1100, 1),
+            (1024, 1),
+        ] {
+            let app = create_app(&context, None, None);
+            app.show_genesis.set(false);
+            let viewport = ame_ui::app::Viewport { width, height: 800 };
+            let mut harness = UiTestHarness::new(app, viewport).unwrap();
+            harness.set_full_bleed(true).unwrap();
+            harness.resize(viewport).unwrap();
+            for screen in ["arrange", "mixer", "midi", "audio", "plugins"] {
+                let id = harness.find_button(&format!("workspace.{screen}")).unwrap();
+                let [_, _, button_width, button_height] = harness.layout_bounds(id).unwrap();
+                let mut leaves = Vec::new();
+                for child in &harness.tree().node(id).unwrap().children {
+                    content_bounds(&harness, child, (0.0, 0.0), &mut leaves);
+                }
+                assert_eq!(leaves.len(), expected_parts, "{width}px {screen}");
+                let left = leaves.iter().map(|rect| rect[0]).fold(f32::INFINITY, f32::min);
+                let right = leaves.iter().map(|rect| rect[2]).fold(f32::NEG_INFINITY, f32::max);
+                assert!(
+                    left > 0.0 && right < button_width,
+                    "{width}px {screen}: {leaves:?}",
+                );
+                assert!(
+                    (left + right - button_width).abs() <= 2.0,
+                    "{width}px {screen}: {leaves:?}, width {button_width}",
+                );
+                for [_, top, _, bottom] in leaves {
+                    assert!(
+                        (top + bottom - button_height).abs() <= 2.0,
+                        "{width}px {screen}: {top}..{bottom}, height {button_height}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn eq_dock_shows_chart_when_tracks_exist() {
         let context = ame_ui::app::StateContext::default();
         let mut app = create_app(&context, None, None);
@@ -1148,10 +1314,7 @@ mod headless_harness_tests {
             panic!("headless core must initialize");
         };
         core.add_track(0);
-        app.tracks.set(parse_arrange_tracks(
-            &core.get_project_layout_json(),
-            |samples| core.samples_to_beats(samples),
-        ));
+        app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
         assert!(!app.tracks.get().is_empty());
         let harness = ame_ui::testing::UiTestHarness::new(
             app,

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Creates a placeholder sibling for the private, unpublished `ame-ui` path
-# dependency so `cargo` can load and resolve the workspace (Cargo.lock is
+# Creates placeholders for the unpublished `ame-ui` and `ame-kit` path
+# dependencies so `cargo` can load and resolve the workspace (Cargo.lock is
 # committed; the stub declares the exact same dependency closure so
 # `--locked` keeps working).
 #
@@ -13,6 +13,23 @@ set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 AMEUI_DIR="${AMEUI_DIR:-$ROOT_DIR/../AmeUI}"
+AMEKIT_DIR="$ROOT_DIR/../AmeKit/native"
+
+if [ ! -f "$AMEKIT_DIR/Cargo.toml" ]; then
+    mkdir -p "$AMEKIT_DIR/src"
+    cat > "$AMEKIT_DIR/Cargo.toml" <<'TOML'
+[package]
+name = "ame-kit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+ame-ui = { path = "../../AmeUI" }
+TOML
+    printf '//! Manifest-only placeholder for AmeKit.\n' > "$AMEKIT_DIR/src/lib.rs"
+    echo "Created a placeholder at $AMEKIT_DIR (manifest only; not buildable)"
+fi
 
 if [ -f "$AMEUI_DIR/Cargo.toml" ]; then
     echo "AmeUI sibling already present at $AMEUI_DIR - leaving it alone"
@@ -72,8 +89,25 @@ lines = [
     "",
     "[dependencies]",
 ]
+# Cargo.lock preserves versions but omits feature selections. Mirror the
+# feature union of the real UI dependency so the engine-only lock resolves
+# without adding e.g. Image AVIF codecs or the GTK tray implementation.
+feature_options = {
+    "arboard": 'default-features = false, features = ["wayland-data-control", "image-data"]',
+    "getrandom": 'features = ["wasm_js"]',
+    "image": 'default-features = false, features = ["png", "jpeg", "webp", "gif"]',
+    "muda": "default-features = false",
+    "parley": 'features = ["complex-scripts"]',
+    "serde": 'features = ["derive"]',
+    "tray-icon": 'default-features = false, features = ["ksni"]',
+    "winit": 'default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "android-native-activity"]',
+    "x11rb": "default-features = false",
+}
 for name, pinned in deps:
-    lines.append(f'{name} = "={pinned}"')
+    if name in feature_options:
+        lines.append(f'{name} = {{ version = "={pinned}", {feature_options[name]} }}')
+    else:
+        lines.append(f'{name} = "={pinned}"')
 with open(out_dir + "/Cargo.toml", "w", encoding="utf-8") as fh:
     fh.write("\n".join(lines) + "\n")
 PY

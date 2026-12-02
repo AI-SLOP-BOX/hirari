@@ -92,13 +92,25 @@ impl AudioEngine {
         };
         // Claiming the device is the Rust host's creation policy: it declines
         // for an offline or isolated session and publishes the failure itself.
-        {
-            crate::audio_driver_host::hirari_audio_driver_host_start_at_creation(
-                session.driver,
-                start_device,
-            );
+        let _started = crate::audio_driver_host::hirari_audio_driver_host_start_at_creation(
+            session.driver,
+            start_device,
+        );
+        #[cfg(target_os = "linux")]
+        if _started {
+            let rate = crate::audio_driver_host::hirari_audio_driver_host_sample_rate(session.driver);
+            let frames = crate::audio_driver_host::hirari_audio_driver_host_buffer_size(session.driver);
+            session.prepare_linux_device(rate, frames);
+
         }
         session
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_linux_device(&self, rate: f64, frames: u32) {
+        let _ = crate::audio_driver_host::linux::configure_processing(self.driver as usize, rate as u32, || {
+            self.engine.prepare_to_play(rate, frames);
+        });
     }
 
     pub fn get_core(&self) -> &HirariUnifiedEngine {
@@ -159,7 +171,16 @@ impl AudioEngine {
         }
         let _lock = self.config_guard();
         if !self.driver.is_null() {
+            #[cfg(target_os = "linux")]
+            let was_running = self.is_driver_running();
             crate::audio_driver_host::hirari_audio_driver_host_try_reconnect(self.driver);
+            #[cfg(target_os = "linux")]
+            if !was_running && self.is_driver_running() {
+                self.prepare_linux_device(
+                    self.engine.get_sample_rate(),
+                    crate::engine_config::block_frames(self),
+                );
+            }
             if !self.is_driver_running() {
                 self.engine.set_playing(false);
             }
@@ -267,19 +288,32 @@ impl AudioEngine {
         self.engine.bounce_project_async(path, format)
     }
 
+    pub(crate) fn queue_project_export(
+        &self,
+        path: &str,
+        format: u32,
+        range: Option<std::ops::Range<u64>>,
+        tail_millis: u32,
+    ) -> bool {
+        self.engine.queue_project_export(path, format, range, tail_millis)
+    }
+
+    pub(crate) fn bounce_failure(&self) -> Option<&'static str> {
+        self.engine.bounce_failure()
+    }
+
+    pub(crate) fn region_audio_revisions(&self, track: u32) -> Vec<(u32, u64)> {
+        let Some(session) = crate::track_session::TrackSession::open(self.engine.host(), track) else {
+            return Vec::new();
+        };
+        crate::region_store::region_audio_revisions(session.track())
+    }
+
     pub fn queue_region_waveform(&self, tid: u32, rid: u32) -> u64 {
         if tid == 0 || rid == 0 {
             return 0;
         }
-        unsafe {
-            crate::async_snapshots::hirari_waveform_snapshot_request(
-                self.engine.host(),
-                tid,
-                rid,
-                Some(compute_region_waveform),
-                Some(destroy_noop),
-            )
-        }
+        crate::region_audio::queue_region_waveform(self.engine.host(), tid, rid)
     }
 
     /// Command dispatch. Admission lives in Rust (`command_host.rs`).
@@ -308,8 +342,11 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        // Cancel bridge-owned offline work before the handle disappears, then
-        // stop the device before the graph it drives.
+        // Quiesce the device before shutting down its graph or destroying
+        // the callback context.
+        if !self.driver.is_null() {
+            crate::audio_driver_host::hirari_audio_driver_host_stop(self.driver);
+        }
         self.engine.shutdown();
         if !self.driver.is_null() {
             unsafe { crate::audio_driver_host::hirari_audio_driver_host_destroy(self.driver) };
@@ -317,40 +354,6 @@ impl Drop for AudioEngine {
         }
     }
 }
-
-/// # Safety
-/// `context` must be a live engine host, per the request contract.
-unsafe extern "C" fn compute_region_waveform(
-    context: *mut c_void,
-    track_id: u32,
-    region_id: u32,
-    output: *mut f32,
-    capacity: usize,
-) -> usize {
-    if context.is_null() || output.is_null() {
-        return 0;
-    }
-    let buffer =
-        unsafe { crate::region_audio::hirari_region_waveform(context, track_id, region_id, 128) };
-    if buffer.is_null() {
-        return 0;
-    }
-    let count = unsafe {
-        let data = crate::region_audio::hirari_float_buffer_data(buffer);
-        let count = crate::region_audio::hirari_float_buffer_len(buffer);
-        if data.is_null() {
-            crate::region_audio::hirari_float_buffer_destroy(buffer);
-            return 0;
-        }
-        let copied = count.min(capacity);
-        std::ptr::copy_nonoverlapping(data, output, copied);
-        crate::region_audio::hirari_float_buffer_destroy(buffer);
-        copied
-    };
-    count
-}
-
-unsafe extern "C" fn destroy_noop(_context: *mut c_void) {}
 
 /// The device callback. Validates the caller's buffer contract, stages the
 /// hardware input into the Rust input store and renders the block.
@@ -434,6 +437,11 @@ fn command_code(cmd: crate::ffi::HirariCommand) -> u32 {
 /// Creates the session engine with the device start policy the offline mode
 /// selects.
 pub fn new_audio_engine() -> Box<AudioEngine> {
+    AudioEngine::new(!cfg!(all(test, target_os = "linux")))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn new_audio_engine_with_linux_device_for_test() -> Box<AudioEngine> {
     AudioEngine::new(true)
 }
 

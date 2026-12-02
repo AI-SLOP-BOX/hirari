@@ -1,12 +1,19 @@
 //! CLAP input-event projection machinery and the FFI surface, split out of
 //! clap_events.rs.
 use super::*;
+use crate::clap_loader::{instance_audio_ports, ClapAudioPorts};
+use crate::mailbox::SharedAudioBlock;
 
 pub(crate) struct InputEventContext {
     midi_events: *const MailboxMidiEvent,
     midi_count: usize,
     extended_messages: Vec<ExtendedMessage>,
     parameters: Vec<EventParamValue>,
+    parameter_ranges: Vec<(u32, f64, f64)>,
+    audio_ports: ClapAudioPorts,
+    mono_input: Vec<f32>,
+    mono_sidechain: Vec<f32>,
+    silent_input: Vec<f32>,
     ordered: Vec<EventReference>,
     converted_midi: Vec<EventMidi>,
     converted_midi2: Vec<EventMidi2>,
@@ -42,8 +49,10 @@ const _: () = assert!(core::mem::offset_of!(EventMidiSysex, size) == 32);
 const _: () = assert!(core::mem::size_of::<EventParamValue>() == 56);
 const _: () = assert!(core::mem::offset_of!(EventParamValue, parameter_id) == 16);
 const _: () = assert!(core::mem::offset_of!(EventParamValue, cookie) == 24);
-const _: () = assert!(core::mem::offset_of!(EventParamValue, value) == 32);
-const _: () = assert!(core::mem::offset_of!(EventParamValue, note_id) == 40);
+const _: () = assert!(core::mem::offset_of!(EventParamValue, value) == 48);
+const _: () = assert!(core::mem::offset_of!(EventParamValue, note_id) == 32);
+const _: () = assert!(core::mem::offset_of!(ClapProcess, audio_outputs) == 32);
+const _: () = assert!(core::mem::offset_of!(ClapProcess, audio_inputs_count) == 40);
 const _: () = assert!(core::mem::size_of::<ClapInputEvents>() == 24);
 const _: () = assert!(core::mem::offset_of!(ClapInputEvents, _size) == 8);
 const _: () = assert!(core::mem::offset_of!(ClapInputEvents, _get) == 16);
@@ -69,6 +78,11 @@ impl InputEventContext {
             midi_count: 0,
             extended_messages,
             parameters,
+            parameter_ranges: Vec::new(),
+            audio_ports: ClapAudioPorts::default(),
+            mono_input: vec![0.0; MAX_FRAMES],
+            mono_sidechain: vec![0.0; MAX_FRAMES],
+            silent_input: vec![0.0; MAX_FRAMES],
             ordered,
             converted_midi,
             converted_midi2,
@@ -107,19 +121,30 @@ impl InputEventContext {
             // SAFETY: The caller supplies `parameter_count` initialized mailbox
             // entries and the count is bounded before indexing.
             let source = unsafe { &*parameter_source.add(index) };
+            let Ok(range) = self
+                .parameter_ranges
+                .binary_search_by_key(&source.parameter_id, |&(id, _, _)| id)
+            else {
+                continue;
+            };
+            if !source.value.is_finite() {
+                continue;
+            }
+            let (_, min, max) = self.parameter_ranges[range];
+            let normalized = source.value.clamp(0.0, 1.0);
             let destination = &mut self.parameters[index];
             destination.header = EventHeader {
                 size: core::mem::size_of::<EventParamValue>() as u32,
-                time: source.sample_offset.min(frames),
+                time: source.sample_offset.min(frames.saturating_sub(1)),
                 space_id: CORE_EVENT_SPACE,
                 event_type: EVENT_PARAM_VALUE,
                 flags: 0,
             };
             destination.parameter_id = source.parameter_id;
             destination.cookie = ptr::null_mut();
-            destination.value = source.value;
+            destination.value = min * (1.0 - normalized) + max * normalized;
             destination.note_id = -1;
-            destination.port_index = 0;
+            destination.port_index = -1;
             destination.channel = -1;
             destination.key = -1;
             self.ordered.push(EventReference {
@@ -478,6 +503,28 @@ pub unsafe extern "C" fn hirari_clap_input_context_create(
     Box::into_raw(Box::new(context)).cast()
 }
 
+/// Refreshes the layout and parameter ranges outside the audio callback.
+pub(crate) unsafe fn configure_plugin_io(context: *mut c_void, instance: *const c_void) {
+    use crate::clap_loader::{
+        hirari_clap_instance_parameter_count, hirari_clap_instance_parameter_info,
+    };
+    let context = unsafe { &mut *context.cast::<InputEventContext>() };
+    let count = unsafe { hirari_clap_instance_parameter_count(instance) }.min(65_536);
+    let mut ranges = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let mut info = crate::mailbox::PluginParameterInfo::default();
+        if unsafe { hirari_clap_instance_parameter_info(instance, index, &mut info) }
+            && info.flags & 2 == 0
+        {
+            ranges.push((info.id, info.min_value, info.max_value));
+        }
+    }
+    ranges.sort_by_key(|&(id, _, _)| id);
+    ranges.dedup_by_key(|range| range.0);
+    context.parameter_ranges = ranges;
+    context.audio_ports = unsafe { instance_audio_ports(instance) };
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_clap_input_context_destroy(context: *mut c_void) {
     if !context.is_null() {
@@ -512,70 +559,107 @@ pub unsafe extern "C" fn hirari_clap_input_context_prepare(
     )
 }
 
-/// Projects one shared-mailbox block into CLAP's audio and event ABI, invokes
-/// the plugin, and clears output on a rejected block or plugin error.
-#[no_mangle]
-pub unsafe extern "C" fn hirari_clap_process_block(
+/// Adapts a stereo pair (or a mono source) to the plug-in's input port.
+fn input_planes(
+    source_channels: u32,
+    port_channels: u32,
+    left: &mut [f32],
+    right: &mut [f32],
+    mono: &mut [f32],
+) -> [*mut f32; 2] {
+    if port_channels == 1 && source_channels == 2 {
+        for ((output, &left), &right) in mono.iter_mut().zip(left.iter()).zip(right.iter()) {
+            *output = 0.5 * left + 0.5 * right;
+        }
+        [mono.as_mut_ptr(), ptr::null_mut()]
+    } else {
+        let left = left.as_mut_ptr();
+        let right = if port_channels != 2 {
+            ptr::null_mut()
+        } else if source_channels == 1 {
+            left
+        } else {
+            right.as_mut_ptr()
+        };
+        [left, right]
+    }
+}
+
+fn audio_buffer(planes: &mut [*mut f32; 2], channels: u32) -> ClapAudioBuffer {
+    ClapAudioBuffer {
+        data32: planes.as_mut_ptr(),
+        data64: ptr::null_mut(),
+        channel_count: channels,
+        latency: 0,
+        constant_mask: 0,
+    }
+}
+
+/// Runs a shared-mailbox block with the port layout declared by the plug-in.
+pub(crate) unsafe fn hirari_clap_process_block(
     plugin: *const c_void,
     context: *mut c_void,
-    input_audio: *mut f32,
-    output_audio: *mut f32,
+    block: &mut SharedAudioBlock,
     channels: u32,
     frames: u32,
-    midi_events: *const c_void,
-    midi_count: u32,
-    extended_ring: *mut c_void,
-    parameter_changes: *const c_void,
-    parameter_count: u32,
 ) -> bool {
     if plugin.is_null()
         || context.is_null()
-        || input_audio.is_null()
-        || output_audio.is_null()
-        || channels == 0
-        || channels as usize > MAX_CHANNELS
-        || frames == 0
-        || frames as usize > MAX_FRAMES
+        || !(1..=MAX_CHANNELS as u32).contains(&channels)
+        || !(1..=MAX_FRAMES as u32).contains(&frames)
     {
         return false;
     }
+    let state = unsafe { &mut *context.cast::<InputEventContext>() };
     let prepared = unsafe {
-        hirari_clap_input_context_prepare(
-            context,
-            midi_events,
-            midi_count,
-            extended_ring,
-            parameter_changes,
-            parameter_count,
+        state.prepare(
+            block.midi.as_ptr().cast(),
+            block.midi_events.load(Ordering::Acquire),
+            core::ptr::from_mut(&mut block.extended_midi).cast(),
+            block.parameter_change.as_ptr().cast(),
+            block.parameter_changes.load(Ordering::Acquire),
             frames,
         )
     };
+    let frames = frames as usize;
+    let [input_left, input_right] = &mut block.input.samples;
+    let [output_left, output_right] = &mut block.output.samples;
+    let (output_left, output_right) = (&mut output_left[..frames], &mut output_right[..frames]);
+    output_left.fill(0.0);
+    output_right.fill(0.0);
     if !prepared {
-        unsafe { ptr::write_bytes(output_audio, 0, MAX_CHANNELS * MAX_FRAMES) };
         return false;
     }
 
-    let mut input_channels = [ptr::null_mut(); MAX_CHANNELS];
-    let mut output_channels = [ptr::null_mut(); MAX_CHANNELS];
-    for channel in 0..channels as usize {
-        let offset = channel * MAX_FRAMES;
-        input_channels[channel] = unsafe { input_audio.add(offset) };
-        output_channels[channel] = unsafe { output_audio.add(offset) };
-    }
-    let input = ClapAudioBuffer {
-        data32: input_channels.as_mut_ptr(),
-        data64: ptr::null_mut(),
-        channel_count: channels,
-        latency: 0,
-        constant_mask: 0,
+    let ports = state.audio_ports;
+    let mut main_planes = input_planes(
+        channels,
+        ports.main_input,
+        &mut input_left[..frames],
+        &mut input_right[..frames],
+        &mut state.mono_input[..frames],
+    );
+    let mut sidechain_planes = if ports.sidechain != 0
+        && block.sidechain_frames.load(Ordering::Acquire) as usize == frames
+    {
+        input_planes(
+            2,
+            ports.sidechain,
+            &mut block.sidechain_left[..frames],
+            &mut block.sidechain_right[..frames],
+            &mut state.mono_sidechain[..frames],
+        )
+    } else {
+        // A declared but disconnected sidechain receives silence.
+        [state.silent_input.as_mut_ptr(); 2]
     };
-    let mut output = ClapAudioBuffer {
-        data32: output_channels.as_mut_ptr(),
-        data64: ptr::null_mut(),
-        channel_count: channels,
-        latency: 0,
-        constant_mask: 0,
-    };
+    let inputs = [
+        audio_buffer(&mut main_planes, ports.main_input),
+        audio_buffer(&mut sidechain_planes, ports.sidechain),
+    ];
+    let input_count = u32::from(ports.main_input != 0) + u32::from(ports.sidechain != 0);
+    let mut output_planes = [output_left.as_mut_ptr(), output_right.as_mut_ptr()];
+    let mut output = audio_buffer(&mut output_planes, ports.main_output);
     let input_events = ClapInputEvents {
         context,
         _size: Some(hirari_clap_input_events_size),
@@ -586,13 +670,13 @@ pub unsafe extern "C" fn hirari_clap_process_block(
         _try_push: Some(hirari_clap_output_events_try_push),
     };
     let process = ClapProcess {
-        steady_time: 0,
-        frames_count: frames,
+        steady_time: -1,
+        frames_count: frames as u32,
         transport: ptr::null(),
-        audio_inputs: &input,
-        audio_inputs_count: 1,
-        audio_outputs: &mut output,
-        audio_outputs_count: 1,
+        audio_inputs: if input_count == 0 { ptr::null() } else { inputs.as_ptr() },
+        audio_inputs_count: input_count,
+        audio_outputs: if ports.main_output == 0 { ptr::null_mut() } else { &mut output },
+        audio_outputs_count: u32::from(ports.main_output != 0),
         in_events: &input_events,
         out_events: &mut output_events,
     };
@@ -601,7 +685,25 @@ pub unsafe extern "C" fn hirari_clap_process_block(
         process_plugin(plugin as *const _ as *const c_void, &process) != 0
     });
     if !succeeded {
-        unsafe { ptr::write_bytes(output_audio, 0, MAX_CHANNELS * MAX_FRAMES) };
+        output_left.fill(0.0);
+        output_right.fill(0.0);
+    } else {
+        match (ports.main_output, channels) {
+            (0, _) => {
+                // MIDI-only effects leave the track's audio intact.
+                output_left.copy_from_slice(&input_left[..frames]);
+                if channels == 2 {
+                    output_right.copy_from_slice(&input_right[..frames]);
+                }
+            }
+            (1, 2) => output_right.copy_from_slice(output_left),
+            (2, 1) => {
+                for (left, &right) in output_left.iter_mut().zip(output_right.iter()) {
+                    *left = 0.5 * *left + 0.5 * right;
+                }
+            }
+            _ => {}
+        }
     }
     succeeded
 }

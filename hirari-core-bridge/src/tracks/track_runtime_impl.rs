@@ -8,6 +8,14 @@ impl TrackRuntime {
         self.track_id
     }
 
+    pub(crate) fn request_midi_chase(&self) {
+        self.pending_midi_chase.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_midi_chase_request(&self) -> bool {
+        self.pending_midi_chase.swap(false, Ordering::AcqRel)
+    }
+
     /// Refreshes the sidechain engine handle used for sandbox delivery in
     /// the next track pass. Null disables sidechain input.
     pub(crate) fn set_sidechain_gate(&self, gate: *mut c_void) {
@@ -88,12 +96,14 @@ impl TrackRuntime {
 
     /// Runs the insert chain and output stage over the block that upstream
     /// tracks already accumulated, without clearing it first.
-    pub(crate) fn process_accumulated(&self, frames: u32, playhead: u64) -> bool {
+    pub(crate) fn process_accumulated(
+        &self, frames: u32, playhead: u64, export_pre_insert: bool,
+    ) -> bool {
         let (channels, channel_count, capacity) = channels_of(self.work);
         if channels.is_null() || frames == 0 || channel_count < 2 || capacity < frames {
             return false;
         }
-        unsafe { self.process(self.work, frames, playhead, false) }
+        unsafe { self.process(self.work, frames, playhead, false, false, export_pre_insert) }
     }
 
     /// Retunes the track for a new device format and returns why a block growth
@@ -184,8 +194,16 @@ impl TrackRuntime {
 
     /// Runs one block: input gating, region rendering, MIDI, the insert chain
     /// and the output stage. A false return means the block was fully handled
-    /// here (mute, freeze or an invalid block) and nothing downstream may run.
-    pub(crate) unsafe fn process(&self, audio: *mut c_void, frames: u32, playhead: u64, clear: bool) -> bool {
+    /// here (mute, freeze or an invalid block) and the insert chain was skipped.
+    pub(crate) unsafe fn process(
+        &self,
+        audio: *mut c_void,
+        frames: u32,
+        playhead: u64,
+        clear: bool,
+        freeze_capture: bool,
+        export_pre_insert: bool,
+    ) -> bool {
         let (channels, channel_count, capacity) = channels_of(audio);
         if channels.is_null() || channel_count == 0 {
             return false;
@@ -194,11 +212,40 @@ impl TrackRuntime {
             clear_planes(channels, channel_count, (frames as usize).min(capacity as usize));
             return false;
         }
-        if self.muted.load(Ordering::Relaxed) {
+        if !freeze_capture && self.muted.load(Ordering::Relaxed) {
             clear_planes(channels, channel_count, frames as usize);
+            if audio == self.work {
+                for storage in [self.pre_insert, self.pre_fader, self.send_pre, self.send_post] {
+                    Self::clear_tap(storage, frames);
+                }
+            }
             return false;
         }
+        let live_output = audio == self.work;
+        if live_output {
+            self.update_delay_automation(playhead);
+        }
+        if clear {
+            clear_planes(channels, channel_count, frames as usize);
+        }
         if unsafe { hirari_track_frozen_store_is_frozen(self.frozen_store) } {
+            if live_output {
+                // A freeze replaces the insert output, while Pre-FX consumers
+                // still receive the original input. Rebuild that tap before
+                // replacing the work buffer, keeping incoming routed audio.
+                let gate = self.sidechain_gate.load(Ordering::Acquire);
+                if export_pre_insert || unsafe {
+                    crate::sidechain_manager::needs_pre_fx_source(gate, self.track_id)
+                } {
+                    if let Some(tap) = self.work(frames)
+                        .and_then(|work| self.copy_to_pre_insert(&work, frames))
+                    {
+                        self.render_regions(&tap, frames, playhead);
+                    }
+                } else {
+                    Self::clear_tap(self.pre_insert, frames);
+                }
+            }
             let view = unsafe { hirari_track_frozen_store_current(self.frozen_store) };
             let (sources, source_count, source_capacity) = channels_of(view.cast_mut());
             unsafe {
@@ -214,51 +261,16 @@ impl TrackRuntime {
                     frames,
                 );
             }
-            return false;
-        }
-        if clear {
-            clear_planes(channels, channel_count, frames as usize);
-        }
-        let inputs = self
-            .region_inputs
-            .load(Ordering::Acquire)
-            .cast::<crate::track_region_render::HirariTrackRegionRenderInput>();
-        let region_count = self.region_count.load(Ordering::Acquire);
-        if channel_count < 2
-            || self.region_published.load(Ordering::Acquire) == 0
-            || (region_count != 0 && inputs.is_null())
-        {
-            return false;
-        }
-        let planes = unsafe { slice::from_raw_parts(channels, channel_count as usize) };
-        if planes[0].is_null() || planes[1].is_null() {
-            return false;
-        }
-        unsafe {
-            hirari_track_render_regions(
-                inputs,
-                region_count,
-                playhead,
-                frames,
-                planes[0],
-                planes[1],
-                u8::from(self.phase_invert.load(Ordering::Relaxed)),
-            );
-        }
-
-        let mut delay_count = 0usize;
-        let delay_points = unsafe {
-            hirari_track_automation_store_points(self.automation_store, 2, &mut delay_count)
-        };
-        let delay_hint = unsafe { hirari_track_automation_store_hint(self.automation_store, 2) };
-        if !delay_points.is_null() && delay_count != 0 && !delay_hint.is_null() {
-            let normalized = unsafe {
-                hirari_realtime_automation_evaluate(delay_points.cast(), delay_count, playhead as f64, delay_hint)
+            if live_output {
+                self.finalize(frames, playhead);
             }
-            .clamp(0.0, 1.0);
-            let requested = (normalized * MAX_DELAY_SAMPLES as f32).round() as u32;
-            self.track_delay_samples
-                .store(requested.min(MAX_DELAY_SAMPLES), Ordering::Relaxed);
+            return false;
+        }
+        let Some(output) = self.window(audio, frames) else {
+            return false;
+        };
+        if !self.render_regions(&output, frames, playhead) {
+            return false;
         }
 
         let mut event_count = 0usize;
@@ -279,17 +291,10 @@ impl TrackRuntime {
             };
         }
 
-        self.prepare_midi_block(playhead, frames, planes[0], planes[1]);
+        self.prepare_midi_block(playhead, frames, output.left, output.right);
 
-        let (pre_insert, pre_insert_count, pre_insert_capacity) = channels_of(self.pre_insert);
-        if pre_insert_count >= 2 && pre_insert_capacity >= frames && !pre_insert.is_null() {
-            let destinations = unsafe { slice::from_raw_parts(pre_insert, pre_insert_count as usize) };
-            if !destinations[0].is_null() && !destinations[1].is_null() {
-                unsafe {
-                    ptr::copy_nonoverlapping(planes[0], destinations[0], frames as usize);
-                    ptr::copy_nonoverlapping(planes[1], destinations[1], frames as usize);
-                }
-            }
+        if live_output {
+            self.copy_to_pre_insert(&output, frames);
         }
 
         unsafe {
@@ -298,25 +303,72 @@ impl TrackRuntime {
                 self.plugin_events.cast::<TimedParameterEvent>().cast_const(),
                 event_count,
             );
+            hirari_effect_chain_process(
+                self.chain,
+                audio,
+                self.midi,
+                f64::from_bits(self.transport_bpm.load(Ordering::Relaxed)),
+                self.sidechain_gate.load(Ordering::Acquire),
+                self.track_id,
+            );
+            // Do not leave this block's MIDI for a later render to replay.
+            hirari_midi_buffer_clear(self.midi);
         }
-        if channel_count >= 2 {
-            unsafe {
-                hirari_effect_chain_process(
-                    self.chain,
-                    audio,
-                    self.midi,
-                    f64::from_bits(self.transport_bpm.load(Ordering::Relaxed)),
-                    self.sidechain_gate.load(Ordering::Acquire),
-                    self.track_id,
-                );
-                // Processors share the mutable MIDI buffer for one block, so it
-                // is dropped here rather than left for an alternate render path
-                // to replay.
-                hirari_midi_buffer_clear(self.midi);
-            }
+        if live_output {
+            self.finalize(frames, playhead);
         }
-        self.finalize(frames, playhead);
         true
+    }
+
+    /// Adds the authored regions (and applies input polarity) to a validated
+    /// stereo tap using the same traversal in live and frozen playback.
+    fn render_regions(&self, tap: &Tap, frames: u32, playhead: u64) -> bool {
+        let inputs = self
+            .region_inputs
+            .load(Ordering::Acquire)
+            .cast::<crate::track_region_render::HirariTrackRegionRenderInput>();
+        let count = self.region_count.load(Ordering::Acquire);
+        if self.region_published.load(Ordering::Acquire) == 0 || (count != 0 && inputs.is_null()) {
+            return false;
+        }
+        unsafe {
+            hirari_track_render_regions(
+                inputs, count, playhead, frames, tap.left, tap.right,
+                u8::from(self.phase_invert.load(Ordering::Relaxed)),
+            );
+        }
+        true
+    }
+
+    fn copy_to_pre_insert(&self, source: &Tap, frames: u32) -> Option<Tap> {
+        let tap = self.pre_insert(frames)?;
+        unsafe {
+            ptr::copy_nonoverlapping(source.left, tap.left, frames as usize);
+            ptr::copy_nonoverlapping(source.right, tap.right, frames as usize);
+        }
+        Some(tap)
+    }
+
+    fn clear_tap(storage: *mut c_void, frames: u32) {
+        let (channels, count, capacity) = channels_of(storage);
+        clear_planes(channels, count, frames.min(capacity) as usize);
+    }
+
+    fn update_delay_automation(&self, playhead: u64) {
+        let mut count = 0usize;
+        let points = unsafe {
+            hirari_track_automation_store_points(self.automation_store, 2, &mut count)
+        };
+        let hint = unsafe { hirari_track_automation_store_hint(self.automation_store, 2) };
+        if !points.is_null() && count != 0 && !hint.is_null() {
+            let normalized = unsafe {
+                hirari_realtime_automation_evaluate(points.cast(), count, playhead as f64, hint)
+            }
+            .clamp(0.0, 1.0);
+            let requested = (normalized * MAX_DELAY_SAMPLES as f32).round() as u32;
+            self.track_delay_samples
+                .store(requested.min(MAX_DELAY_SAMPLES), Ordering::Relaxed);
+        }
     }
 
     /// Prepares one block's MIDI before the chain runs: expired expression

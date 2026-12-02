@@ -546,6 +546,31 @@ impl HirariCore {
             engine.get_plugin_parameter_count(track_id, plugin_index)
         })
     }
+    /// Parameter IDs in display order. External plug-ins may use sparse IDs.
+    pub fn get_plugin_parameter_ids(&self, track_id: u32, plugin_index: u32) -> Vec<u32> {
+        self.engine_opt().map_or_else(Vec::new, |engine| {
+            crate::engine_analysis_reads::plugin_parameter_ids(
+                crate::get_unified_engine(engine),
+                track_id,
+                plugin_index,
+            )
+        })
+    }
+
+    pub fn get_plugin_parameter_controls(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+    ) -> Vec<crate::plugin_parameters::PluginParameterControl> {
+        self.engine_opt().map_or_else(Vec::new, |engine| {
+            crate::engine_analysis_reads::plugin_parameter_controls(
+                crate::get_unified_engine(engine),
+                track_id,
+                plugin_index,
+            )
+        })
+    }
+
     pub fn get_plugin_parameter_name(
         &self,
         track_id: u32,

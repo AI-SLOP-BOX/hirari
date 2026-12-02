@@ -89,7 +89,7 @@ struct DynamicLibrary(*mut c_void);
 impl DynamicLibrary {
     unsafe fn open(path: &CStr) -> Option<Self> {
         let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        (!handle.is_null()).then_some(Self(handle))
+        (!handle.is_null()).then(|| Self(handle))
     }
 
     unsafe fn symbol(&self, name: &'static [u8]) -> *mut c_void {
@@ -207,16 +207,16 @@ struct ParamsExtension {
 struct ClapParamInfo {
     id: u32,
     flags: u32,
-    name: *const c_char,
-    module: *const c_char,
-    default_value: f64,
+    cookie: *mut c_void,
+    name: [u8; 256],
+    module: [u8; 1024],
     min_value: f64,
     max_value: f64,
-    cookies: *const c_void,
+    default_value: f64,
 }
 
-const CLAP_PARAM_IS_AUTOMATABLE: u32 = 1;
-const CLAP_PARAM_IS_READ_ONLY: u32 = 2;
+const CLAP_PARAM_IS_READ_ONLY: u32 = 1 << 3;
+const CLAP_PARAM_IS_AUTOMATABLE: u32 = 1 << 5;
 
 const _: () = assert!(core::mem::size_of::<Host>() == 88);
 const _: () = assert!(core::mem::size_of::<Descriptor>() == 72);
@@ -232,6 +232,64 @@ unsafe extern "C" fn no_host_extension(_: *const Host, _: *const c_char) -> *con
     ptr::null()
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClapAudioPorts {
+    pub main_input: u32,
+    pub sidechain: u32,
+    pub main_output: u32,
+}
+
+#[repr(C)]
+struct AudioPortInfo {
+    id: u32,
+    name: [u8; 256],
+    flags: u32,
+    channel_count: u32,
+    port_type: *const c_char,
+    in_place_pair: u32,
+}
+
+#[repr(C)]
+struct AudioPortsExtension {
+    count: Option<unsafe extern "C" fn(*const Plugin, bool) -> u32>,
+    get: Option<unsafe extern "C" fn(*const Plugin, u32, bool, *mut AudioPortInfo) -> bool>,
+}
+
+unsafe fn scan_audio_ports(plugin: *const Plugin) -> Option<ClapAudioPorts> {
+    let Some(get_extension) = (unsafe { (*plugin).get_extension }) else {
+        return Some(ClapAudioPorts::default());
+    };
+    let extension = unsafe { get_extension(plugin, c"clap.audio-ports".as_ptr()) };
+    let Some(extension) = (unsafe { extension.cast::<AudioPortsExtension>().as_ref() }) else {
+        return Some(ClapAudioPorts::default());
+    };
+    let count = extension.count?;
+    let get = extension.get?;
+    let inputs = unsafe { count(plugin, true) };
+    let outputs = unsafe { count(plugin, false) };
+    if inputs > 2 || outputs > 1 {
+        return None;
+    }
+    let channels = |index, input| {
+        let mut info: AudioPortInfo = unsafe { core::mem::zeroed() };
+        if !unsafe { get(plugin, index, input, &mut info) }
+            || !(1..=2).contains(&info.channel_count)
+        {
+            return None;
+        }
+        Some(info.channel_count)
+    };
+    Some(ClapAudioPorts {
+        main_input: if inputs > 0 { channels(0, true)? } else { 0 },
+        sidechain: if inputs > 1 { channels(1, true)? } else { 0 },
+        main_output: if outputs > 0 { channels(0, false)? } else { 0 },
+    })
+}
+
+pub(crate) unsafe fn instance_audio_ports(instance: *const c_void) -> ClapAudioPorts {
+    unsafe { (*instance.cast::<ClapInstance>()).audio_ports }
+}
+
 struct ClapInstance {
     // Field order keeps plugin teardown and entry deinit ahead of the library
     // unload when Drop runs.
@@ -241,6 +299,7 @@ struct ClapInstance {
     activated: bool,
     processing: bool,
     created: bool,
+    audio_ports: ClapAudioPorts,
     host: Box<Host>,
     _library: DynamicLibrary,
 }
@@ -441,6 +500,7 @@ pub unsafe extern "C" fn hirari_clap_instance_load(
         activated: false,
         processing: false,
         created: true,
+        audio_ports: ClapAudioPorts::default(),
         host,
         _library: library,
     };
@@ -461,6 +521,10 @@ pub unsafe extern "C" fn hirari_clap_instance_load(
         drop(instance);
         return 3;
     }
+    let Some(audio_ports) = (unsafe { scan_audio_ports(plugin) }) else {
+        return 3;
+    };
+    instance.audio_ports = audio_ports;
     if !plugin_ref.activate.unwrap()(plugin, sample_rate, min_frames, max_frames) {
         drop(instance);
         return 3;
@@ -568,72 +632,28 @@ pub unsafe extern "C" fn hirari_clap_instance_parameter_info(
     let Some(get_info) = (unsafe { (*extension).get_info }) else {
         return false;
     };
-    // The plugin writes into its own struct size, which may exceed ours
-    // when it was built against a different core-abis minor. A generously
-    // sized zeroed scratch keeps an oversized write off our stack, and
-    // only the fields we understand are read back.
-    let mut scratch = [0u8; 512];
-    let ok = unsafe { get_info(plugin, index, scratch.as_mut_ptr().cast::<ClapParamInfo>()) };
-    if !ok {
+    // CLAP writes the fixed ABI record, including both inline strings.
+    let mut info: ClapParamInfo = unsafe { core::mem::zeroed() };
+    if !unsafe { get_info(plugin, index, &mut info) }
+        || !info.min_value.is_finite()
+        || !info.max_value.is_finite()
+        || info.min_value >= info.max_value
+        || !info.default_value.is_finite()
+    {
         return false;
     }
-    let read_u32 = |offset: usize| -> u32 {
-        let mut bytes = [0u8; 4];
-        bytes.copy_from_slice(&scratch[offset..offset + 4]);
-        u32::from_le_bytes(bytes)
-    };
-    let read_f64 = |offset: usize| -> f64 {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&scratch[offset..offset + 8]);
-        f64::from_le_bytes(bytes)
-    };
-    let read_ptr = |offset: usize| -> *const c_char {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&scratch[offset..offset + 8]);
-        usize::from_le_bytes(bytes) as *const c_char
-    };
-    let filled = unsafe { &mut *out };
-    filled.id = read_u32(0);
-    let flags = read_u32(4);
-    // Some CLAP builds lay their extended fields past the core struct, so
-    // the value slots can hold non-double bytes. Anything non-finite or
-    // absurd falls back to the normalized unit range.
-    let sane = |value: f64| value.is_finite() && value.abs() < 1e6;
-    filled.min_value = read_f64(32);
-    filled.max_value = read_f64(40);
-    filled.default_value = read_f64(24);
-    if !sane(filled.min_value) || !sane(filled.max_value) || filled.min_value >= filled.max_value {
-        filled.min_value = 0.0;
-        filled.max_value = 1.0;
-    }
-    if !sane(filled.default_value) {
-        filled.default_value = 0.0;
-    }
-    filled.default_value = filled
-        .default_value
-        .clamp(filled.min_value, filled.max_value);
-    filled.flags = if flags & CLAP_PARAM_IS_AUTOMATABLE != 0 {
-        1
-    } else if flags & CLAP_PARAM_IS_READ_ONLY != 0 {
-        2
-    } else {
-        0
-    };
-    // Name source: several widely used CLAP builds write the name inline
-    // at offset 16 rather than through the pointer at offset 8 (whose
-    // target is sometimes not dereferenceable after the call). Prefer a
-    // valid inline name; fall back to the pointer only when the inline
-    // bytes are not a clean printable string.
-    let inline = bounded_c_string(scratch[16..64].as_ptr().cast::<c_char>(), 64);
-    let via_pointer =
-        unsafe { bounded_c_string(read_ptr(8), crate::mailbox::PARAMETER_NAME_BYTES) };
-    let name: &[u8] = if inline.len() > 1 {
-        &inline
-    } else {
-        &via_pointer
-    };
-    let take = name.len().min(crate::mailbox::PARAMETER_NAME_BYTES - 1);
-    filled.name[..take].copy_from_slice(&name[..take]);
+
+    let mut filled = crate::mailbox::PluginParameterInfo::default();
+    filled.id = info.id;
+    filled.min_value = info.min_value;
+    filled.max_value = info.max_value;
+    filled.default_value = info.default_value.clamp(info.min_value, info.max_value);
+    filled.flags = u32::from(info.flags & CLAP_PARAM_IS_AUTOMATABLE != 0)
+        | (u32::from(info.flags & CLAP_PARAM_IS_READ_ONLY != 0) << 1);
+    let length = info.name.iter().position(|&byte| byte == 0).unwrap_or(info.name.len());
+    let length = length.min(filled.name.len() - 1);
+    filled.name[..length].copy_from_slice(&info.name[..length]);
+    unsafe { out.write(filled) };
     true
 }
 
@@ -673,6 +693,10 @@ pub unsafe extern "C" fn hirari_clap_instance_reset(
         }
         instance.activated = false;
     }
+    let Some(audio_ports) = (unsafe { scan_audio_ports(instance.plugin) }) else {
+        return false;
+    };
+    instance.audio_ports = audio_ports;
     let Some(activate) = plugin.activate else {
         return false;
     };

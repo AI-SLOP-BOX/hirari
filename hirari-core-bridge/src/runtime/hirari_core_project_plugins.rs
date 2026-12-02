@@ -59,6 +59,9 @@ impl HirariCore {
 mod export_;
 #[path = "hirari_core_project_plugins_stems.rs"]
 mod stems_;
+#[path = "hirari_core_render_in_place.rs"]
+mod render_in_place;
+pub use render_in_place::PreparedRenderedTrack;
 
 
 /// Request validation shared by the diagnostic bounce entry point. Returns

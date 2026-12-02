@@ -67,18 +67,16 @@ impl EngineBlockState {
 
     // ---- the block head: what the callback reads from a Track ----------
 
-    /// The graph window the callback traverses: the published snapshot the Rust
-    /// track table double-buffers, read without a lock exactly as the C++
-    /// `trackView()` did. Publication only fills the buffer this is not reading.
-    pub(super) fn view(&self) -> View {
-        let mut published = HirariTrackSnapshot::default();
-        unsafe { hirari_engine_track_snapshot(self.track_table, &mut published) };
-        View {
-            tracks: published.active_tracks,
-            map: published.track_map,
-            count: published.track_count,
-            generation: published.audio_config_generation,
-        }
+    pub(super) fn pin_tracks(&self) -> Option<crate::engine_track_table::SnapshotRead<'_>> {
+        unsafe { crate::engine_track_table::pin_snapshot(self.track_table) }
+    }
+
+    pub(super) fn view<'a>(tracks: Option<&'a crate::engine_track_table::SnapshotRead<'_>>) -> View<'a> {
+        tracks.map_or_else(View::default, |tracks| View {
+            tracks: tracks.active(),
+            map: tracks.track_map(),
+            generation: tracks.generation(),
+        })
     }
 
     /// Silences the window the device callback owns, the whole buffer's
@@ -309,11 +307,8 @@ impl EngineBlockState {
         }
     }
 
-    /// Writes one drained command to the track's own storage under the control
-    /// edit protocol the track keeps: the fader, pan and solo live on the
-    /// channel strip, mute on the runtime.
+    /// Writes one drained mixer command without invalidating the insert cache.
     pub(super) fn apply_scalar(&self, track: *mut c_void, command: u32, value: f32) {
-        unsafe { hirari_track_begin_edit(track) };
         let strip = self.storage(track, STORAGE_STRIP);
         match command {
             AUDIO_COMMAND_VOLUME => unsafe { hirari_channel_strip_set_gain(strip, value) },
@@ -340,14 +335,30 @@ impl EngineBlockState {
         playback_active: bool,
         view: View,
     ) {
+        let mut tracks_to_chase = [0; MAX_TRACKS];
+        let mut chase_count = 0;
+        if playback_active
+            && hirari_bounce_offline_thread() == 0
+            && self.pending_track_midi_chase.swap(false, Ordering::AcqRel)
+        {
+            for &track in view.active() {
+                let Some(runtime) = self.runtime(track) else { continue };
+                if runtime.take_midi_chase_request() {
+                    self.all_notes_off(track, 0);
+                    tracks_to_chase[chase_count] = runtime.track_id();
+                    chase_count += 1;
+                }
+            }
+        }
         let mut stage = MidiStage {
             state: self,
             view,
             sample_rate,
+            playhead,
         };
         let context = ptr::from_mut(&mut stage).cast();
         unsafe {
-            hirari_midi_playback_prepare_block(
+            prepare_block_with_track_chase(
                 self.midi_clock,
                 self.midi_snapshots,
                 playhead,
@@ -356,6 +367,7 @@ impl EngineBlockState {
                 context,
                 Some(stage_panic),
                 Some(stage_note),
+                &tracks_to_chase[..chase_count],
             )
         };
         // Preview dispatch reads the block in timestamp order, same-sample events
@@ -372,6 +384,7 @@ impl EngineBlockState {
         frames: u32,
         playhead: u64,
         sample_rate: f64,
+        offline: bool,
     ) {
         let events = unsafe { hirari_midi_buffer_event_data(self.block_midi) };
         let count = unsafe { hirari_midi_buffer_event_count(self.block_midi) };
@@ -393,9 +406,11 @@ impl EngineBlockState {
                 rate,
                 self.macro_control,
             );
-            hirari_preview_sampler_render(self.preview_sampler, rate, left, right, frames);
+            if !offline {
+                hirari_preview_sampler_render(self.preview_sampler, rate, left, right, frames);
+            }
         }
-        if self.test_tone.load(Ordering::Relaxed) {
+        if !offline && self.test_tone.load(Ordering::Relaxed) {
             unsafe { hirari_audio_test_tone_render(left, right, frames, playhead, sample_rate) };
         }
     }

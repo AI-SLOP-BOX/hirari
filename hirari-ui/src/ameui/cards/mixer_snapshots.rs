@@ -22,8 +22,7 @@ impl HirariAmeApp {
                 .tooltip("Restore every fader, pan, mute, solo, send and VCA group")
                 .on_press(move |_| {
                     let Some(core) = &restore_core else {
-                        restore_status
-                            .set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
+                        restore_status.set("MIXER SNAPSHOT FAILED: ENGINE UNAVAILABLE".to_owned());
                         return;
                     };
                     let result = core.apply_mix_snapshot_full_json(index);
@@ -32,10 +31,7 @@ impl HirariAmeApp {
                         .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
                         .unwrap_or(false);
                     if ok {
-                        restore_tracks.set(parse_arrange_tracks(
-                            &core.get_project_layout_json(),
-                            |samples| core.samples_to_beats(samples),
-                        ));
+                        restore_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                         restore_vca.set(
                             serde_json::from_str::<
                                 Vec<hirari_core_bridge::project_contracts::VcaGroupContract>,
@@ -108,11 +104,7 @@ impl HirariAmeApp {
                                     core.get_plugin_parameter(track.id, index as u32, parameter_id)
                                 })
                                 .collect(),
-                            bypassed: track
-                                .plugin_bypass
-                                .get(index)
-                                .copied()
-                                .unwrap_or(false),
+                            bypassed: track.plugin_bypass.get(index).copied().unwrap_or(false),
                         });
                         let _ = plugin_type;
                     }
@@ -123,7 +115,10 @@ impl HirariAmeApp {
                 let count = capture_snapshots.get().len();
                 let name = format!("SNAP {:02}", count + 1);
                 let result = core.take_mix_snapshot_with_plugins_and_routing_json(
-                    &name, &states_json, &plugins_json, &routing_json,
+                    &name,
+                    &states_json,
+                    &plugins_json,
+                    &routing_json,
                 );
                 let ok = serde_json::from_str::<serde_json::Value>(&result)
                     .ok()
@@ -138,14 +133,12 @@ impl HirariAmeApp {
                     capture_status.set(format!("MIXER SNAPSHOT FAILED: {result}"));
                 }
             });
-        let mut body = vec![
-            View::HStack(vec![
-                icon("save"),
-                View::Text("MIXER SNAPSHOTS (SESSION)".to_owned()).font_size(14),
-                View::Spacer,
-                View::from(capture_button).frame(Some(78), Some(24)),
-            ]),
-        ];
+        let mut body = vec![View::HStack(vec![
+            icon("save"),
+            View::Text("MIXER SNAPSHOTS (SESSION)".to_owned()).font_size(14),
+            View::Spacer,
+            View::from(capture_button).frame(Some(78), Some(24)),
+        ])];
         if snapshots.is_empty() {
             body.push(View::Caption(
                 "No session snapshots. Capture the desk before a rough balance so you can return to it."

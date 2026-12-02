@@ -17,9 +17,19 @@ pub(crate) fn bounce_ops() -> &'static crate::bounce_driver::HirariBounceHostOps
 
 unsafe extern "C" fn bounce_run(host: *mut c_void, path: *const u8, length: usize, format: u32) -> u8 {
     let engine = unsafe { &*(host as *const HirariUnifiedEngine) };
-    let bytes = unsafe { std::slice::from_raw_parts(path, length) };
-    let Ok(path) = std::str::from_utf8(bytes) else { return 0 };
-    u8::from(engine.bounce_project(path, format))
+    u8::from(unsafe {
+        crate::bounce_driver::render_bounce_request(
+            host,
+            engine.handle(H_BOUNCE_SESSION),
+            bounce_ops(),
+            path,
+            length,
+            format,
+            None,
+            None,
+            true,
+        )
+    })
 }
 
 /// Clears stateful processor history so a bounce is reproducible.
@@ -41,7 +51,15 @@ unsafe extern "C" fn bounce_reset(host: *mut c_void) {
 unsafe extern "C" fn bounce_store(host: *mut c_void, kind: u32) -> *mut c_void {
     let engine = unsafe { &*(host as *const HirariUnifiedEngine) };
     match kind {
-        0 => engine.track_table(),                       // kHirariBounceStoreTrackTable
+        crate::bounce_driver::STORE_TRACK_TABLE => {
+            // Offline ownership closes device admission. Let any callback
+            // already inside the graph drain before touching the same state.
+            unsafe {
+                crate::engine_block_host::hirari_engine_block_join_callbacks(engine.block());
+            }
+            engine.sync_structural_changes();
+            engine.track_table()
+        }
         1 => engine.block(),                             // kHirariBounceStoreEngineBlock
         2 => engine.handle(H_MIDI_SNAPSHOT_STORE),       // kHirariBounceStoreMidiSnapshot
         _ => engine.handle(H_MASTER_LIMITER),            // kHirariBounceStoreMasterLimiter
@@ -88,11 +106,10 @@ unsafe extern "C" fn bounce_read_transport(host: *mut c_void, playhead: *mut u64
     }
 }
 
-unsafe extern "C" fn bounce_set_transport(host: *mut c_void, playhead: u64, playing: u8) {
+unsafe extern "C" fn bounce_set_transport(host: *mut c_void, playhead: u64, _playing: u8) {
     let engine = unsafe { &*(host as *const HirariUnifiedEngine) };
     unsafe {
-        crate::engine_block_host::hirari_engine_block_set_playhead(engine.block(), playhead);
-        crate::engine_block_host::hirari_engine_block_set_playing(engine.block(), playing);
+        crate::engine_block_host::hirari_engine_block_set_offline_playhead(engine.block(), playhead);
     }
 }
 
@@ -147,12 +164,10 @@ unsafe extern "C" fn region_host_sample_rate(host: *mut c_void) -> f64 {
 }
 
 unsafe extern "C" fn region_host_track_identity(host: *mut c_void, track_id: u32) -> usize {
-    if host.is_null() {
+    let Some(session) = crate::track_session::TrackSession::open(host, track_id) else {
         return 0;
-    }
-    let engine = unsafe { &*(host as *const HirariUnifiedEngine) };
-    let _lock = engine.lock_tracks();
-    engine.find_track_locked(track_id) as usize
+    };
+    unsafe { crate::engine_track::track_instance(session.track()) }
 }
 
 unsafe extern "C" fn region_host_retain_track(host: *mut c_void, track_id: u32) -> *mut c_void {
@@ -351,31 +366,15 @@ unsafe extern "C" fn sandbox_maintenance_publish_event(
     }
 }
 
-unsafe extern "C" fn expression_map_track_articulation(host: *mut c_void, track_id: u32) -> *mut c_void {
-    if host.is_null() {
-        return ptr::null_mut();
-    }
-    let engine = unsafe { &*(host as *const HirariUnifiedEngine) };
-    let track = engine.find_published_track(track_id);
-    if track.is_null() {
-        return ptr::null_mut();
-    }
-    unsafe { crate::engine_track::hirari_track_storage(track, 5) } // STORAGE_ARTICULATION
+struct FreezePin {
+    track: *mut c_void,
+    _reservation: Option<crate::bounce_driver::FreezeReservation<'static>>,
 }
 
-unsafe extern "C" fn expression_map_set_map_json(
-    host: *mut c_void,
-    track_id: u32,
-    kind: u8,
-    data: *const u8,
-    length: usize,
-) -> bool {
-    if host.is_null() || (length != 0 && data.is_null()) {
-        return false;
+impl Drop for FreezePin {
+    fn drop(&mut self) {
+        unsafe { crate::engine_track::hirari_track_owner_release(self.track) };
     }
-    let engine = unsafe { &*(host as *const HirariUnifiedEngine) };
-    let track = engine.find_published_track(track_id);
-    unsafe { crate::engine_track::hirari_track_expression_map_set(track, kind, data, length) }
 }
 
 unsafe extern "C" fn freeze_acquire(host: *mut c_void, tid: u32, wait: bool) -> *mut c_void {
@@ -383,10 +382,25 @@ unsafe extern "C" fn freeze_acquire(host: *mut c_void, tid: u32, wait: bool) -> 
         return ptr::null_mut();
     }
     let engine = unsafe { &*(host as *const HirariUnifiedEngine) };
-    if wait {
+    let reservation = if wait {
+        let session = crate::bounce_driver::bounce_session(engine.handle(H_BOUNCE_SESSION));
+        let Some(reservation) = session.and_then(|session| session.reserve_freeze()) else {
+            return ptr::null_mut();
+        };
         engine.join_audio_callbacks();
+        Some(reservation)
+    } else {
+        None
+    };
+    let track = engine.take_track_owner(tid);
+    if track.is_null() {
+        return ptr::null_mut();
     }
-    engine.take_track_owner(tid)
+    Box::into_raw(Box::new(FreezePin { track, _reservation: reservation })).cast()
+}
+
+unsafe extern "C" fn freeze_release(pin: *mut c_void) {
+    unsafe { drop(Box::from_raw(pin.cast::<FreezePin>())) };
 }
 
 unsafe extern "C" fn freeze_block_size(host: *mut c_void) -> u32 {
@@ -439,18 +453,11 @@ pub(crate) fn install_native_host_tables() {
                 engine_block_store: Some(routing_block_store),
             },
         );
-        crate::expression_map_edit_host::hirari_expression_map_edit_host_install(
-            &crate::expression_map_edit_host::HirariExpressionMapEditHostOps {
-                track_articulation: Some(expression_map_track_articulation),
-                set_map_json: Some(expression_map_set_map_json),
-            },
-        );
         crate::track_freeze_host::hirari_track_freeze_host_install(
             &crate::track_freeze_host::HirariTrackFreezeHostOps {
-                // The owner handle is the Rust Arc's boxed clone, so it keeps
-                // the track alive after the topology lock is released.
+                // The pin keeps the track and callback reservation alive.
                 acquire: Some(freeze_acquire),
-                release: Some(crate::engine_track::hirari_track_owner_release),
+                release: Some(freeze_release),
                 block_size: Some(freeze_block_size),
             },
         );

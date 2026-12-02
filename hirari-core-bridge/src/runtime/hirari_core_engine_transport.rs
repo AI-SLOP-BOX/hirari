@@ -40,6 +40,9 @@ impl HirariCore {
         .to_string()
     }
     pub fn set_loop(&self, enabled: bool) {
+        if self.recording_preview_active() {
+            return;
+        }
         if let Some(e) = self.engine_opt() {
             e.set_loop(enabled);
         }
@@ -51,7 +54,8 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
-        if start_sample >= end_sample
+        if self.recording_preview_active()
+            || start_sample >= end_sample
             || !engine.set_cycle_range(start_sample, end_sample, enabled)
         {
             return false;
@@ -86,6 +90,9 @@ impl HirariCore {
     }
 
     pub fn set_loop_diagnostic_json(&self, enabled: bool) -> String {
+        if self.recording_preview_active() {
+            return "{\"code\":\"recording_active\",\"retryable\":true}".to_owned();
+        }
         let Some(engine) = self.engine_opt() else {
             return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
         };

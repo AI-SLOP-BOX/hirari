@@ -447,7 +447,7 @@ fn async_render_cancellation_does_not_publish_a_partial_output() {
         "cancelled render must not publish a partial WAV"
     );
     let temporary_prefix = format!(
-        "{}.tmp-render-",
+        "{}.tmp-hirari-",
         output.file_name().unwrap().to_string_lossy()
     );
     let temporary_outputs = std::fs::read_dir(output.parent().unwrap())

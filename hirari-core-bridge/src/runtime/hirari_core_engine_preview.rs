@@ -1,3 +1,13 @@
+/// The routing edge as it was when the mixer send control was pressed.
+#[derive(Clone, Copy, Debug)]
+pub struct MixerSendDrag(crate::routing_edit_host::HirariRoutingEditPayload);
+
+impl MixerSendDrag {
+    pub fn gain(self) -> f32 {
+        self.0.gain
+    }
+}
+
 impl HirariCore {
     pub fn set_preview_synth_engine(&self, engine: u32) {
         if let Some(audio) = self.engine_opt() {
@@ -59,6 +69,27 @@ impl HirariCore {
         self.engine_opt().is_some_and(|engine| {
             engine.set_send_route(source_id, dest_id, gain, pre_fader, enabled)
         })
+    }
+
+    pub fn begin_mixer_send_drag(&self, source: u32, destination: u32) -> Option<MixerSendDrag> {
+        crate::routing_edit_host::capture_send_route(self.engine_opt()?, source, destination)
+            .map(MixerSendDrag)
+    }
+
+    pub fn preview_mixer_send_drag(&self, drag: MixerSendDrag, gain: f32) -> bool {
+        self.engine_opt().is_some_and(|engine| {
+            crate::routing_edit_host::update_send_drag(engine, drag.0, gain, false)
+        })
+    }
+
+    pub fn finish_mixer_send_drag(&self, drag: MixerSendDrag, gain: f32) -> bool {
+        self.engine_opt().is_some_and(|engine| {
+            crate::routing_edit_host::update_send_drag(engine, drag.0, gain, true)
+        })
+    }
+
+    pub fn cancel_mixer_send_drag(&self, drag: MixerSendDrag) {
+        self.preview_mixer_send_drag(drag, drag.gain());
     }
 
     pub fn set_route_gain_diagnostic_json(
@@ -262,6 +293,16 @@ impl HirariCore {
     pub fn get_sample_rate(&self) -> f64 {
         self.engine_opt().map_or(0.0, |e| e.get_sample_rate())
     }
+    /// The live driver clock, which may differ from the project timeline rate.
+    pub fn audio_device_sample_rate(&self) -> Option<f64> {
+        let engine = self.engine_opt()?;
+        engine.is_driver_running().then(|| {
+            crate::audio_driver_host::hirari_audio_driver_host_sample_rate(
+                self.driver_handle() as *mut std::ffi::c_void,
+            )
+        })
+    }
+
     pub fn get_audio_input_channel_count(&self) -> u16 {
         crate::audio_driver_view::input_channel_count(self.driver_handle())
             .min(u32::from(u16::MAX)) as u16

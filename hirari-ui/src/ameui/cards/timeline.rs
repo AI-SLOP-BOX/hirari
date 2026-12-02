@@ -11,11 +11,8 @@ impl HirariAmeApp {
         // first frame. Derive the same canvas width from the surrounding
         // layout instead of freezing the fallback header indent into the
         // TimelineView's state for the lifetime of the window.
-        let viewport_width = self.viewport_width.get() as f32;
-        let browser_width = (viewport_width * 0.143).clamp(148.0, 224.0);
-        let inspector_width = (viewport_width * 0.14).clamp(209.0, 260.0);
-        let estimated_canvas_width =
-            (viewport_width - browser_width - 8.0 - inspector_width - 6.0 - 20.0).max(1.0);
+        let (_, center_width, _) = self.arrange_desk_widths();
+        let estimated_canvas_width = center_width.saturating_sub(8).max(1) as f32;
         let measured_canvas_width = self.arrange_canvas_width.get();
         let measured_header_width = self.arrange_header_width.get();
         let canvas_width = if measured_canvas_width > 0 {
@@ -26,7 +23,7 @@ impl HirariAmeApp {
         let header_indent = if measured_header_width > 0 {
             measured_header_width as f32
         } else {
-            (estimated_canvas_width * 0.21).round().clamp(90.0, 230.0)
+            arrange_canvas_geometry(estimated_canvas_width, 0.0, 1.0, 0, 1.0, 0.0).header_width
         };
         let last_timeline_width = (canvas_width - header_indent).max(1.0);
         let timeline_end_beats = self.timeline_end_beats.get();
@@ -62,29 +59,38 @@ impl HirariAmeApp {
         let cycle_end_beats = self.cycle_end_beats.clone();
         let loop_enabled = self.loop_enabled.clone();
         let snap_division = self.arrange_snap_division.clone();
-        let cycle_range = (self.cycle_end_beats.get() > self.cycle_start_beats.get())
-            .then(|| {
-                (
-                    f64::from(self.cycle_start_beats.get()),
-                    f64::from(self.cycle_end_beats.get()),
-                )
-            });
+        let cycle_range = (self.cycle_end_beats.get() > self.cycle_start_beats.get()).then(|| {
+            (
+                f64::from(self.cycle_start_beats.get()),
+                f64::from(self.cycle_end_beats.get()),
+            )
+        });
         let marker_add_core = self.core.clone();
         let marker_add_refresh = self.markers.clone();
         let marker_refresh = self.markers.clone();
-        // 36px ruler numbers + a 12px band under them: the loop brace lives
+        // 26px ruler numbers + a 10px band under them: the loop brace lives
         // in the track area the ruler paints below its numbers, so the
         // widget must own that strip for the brace to exist at all.
         let arrange_timeline = TimelineView::new(
             self.playhead_beats.get(),
             f64::from(timeline_end_beats.max(1.0)),
-            48,
+            36,
         )
-        .ruler_height(36)
+        .ruler_height(26)
         .header_indent(header_indent as u32)
         .beats_domain(4, 4)
         .zoom_if(Some(zoom_px_per_beat as f32))
-        .offset_if(Some(f64::from(self.arrange_scroll_beats.get())))
+        .offset_if(Some(f64::from(
+            arrange_canvas_geometry(
+                canvas_width,
+                0.0,
+                timeline_end_beats,
+                0,
+                arrange_zoom,
+                self.arrange_scroll_beats.get(),
+            )
+            .scroll_beats,
+        )))
         .on_scrub(move |beat| {
             if (beat - timeline_playhead.get()).abs() < f64::EPSILON {
                 return;
@@ -121,19 +127,15 @@ impl HirariAmeApp {
         .loop_region_if(cycle_range)
         .on_loop_region_change(move |start, end| {
             let step = 4.0 / snap_division.get().max(1.0);
-            let (start, end) = cycle_range_from_drag(
-                snap_beats(start as f32, step),
-                snap_beats(end as f32, step),
-            )
-            .unwrap_or((start as f32, end as f32));
+            let (start, end) =
+                cycle_range_from_drag(snap_beats(start as f32, step), snap_beats(end as f32, step))
+                    .unwrap_or((start as f32, end as f32));
             let Some(core) = &cycle_core else {
                 return;
             };
             let start_sample = core.beats_to_samples(f64::from(start));
             let end_sample = core.beats_to_samples(f64::from(end));
-            if end_sample > start_sample
-                && core.set_cycle_range(start_sample, end_sample, true)
-            {
+            if end_sample > start_sample && core.set_cycle_range(start_sample, end_sample, true) {
                 loop_enabled.set(true);
                 cycle_start_beats.set(start);
                 cycle_end_beats.set(end);

@@ -87,14 +87,11 @@ struct Engine {
     rings: *mut c_void,
     revision: *mut c_void,
     tracks: Vec<*mut c_void>,
-    /// The revision value the engine started at, so the edit count is relative.
-    start: u64,
 }
 
 impl Engine {
     fn new() -> Self {
         let revision = hirari_layout_revision_create();
-        let start = unsafe { hirari_layout_revision_current(revision) };
         let table = { hirari_engine_track_table_create() };
         let rings = hirari_engine_rings_create();
         let handles = HirariEngineBlockHandles {
@@ -111,12 +108,10 @@ impl Engine {
             rings: rings.cast(),
             revision,
             tracks: Vec::new(),
-            start,
         }
     }
 
-    /// Adds one published track, the same double-buffered snapshot the engine
-    /// hands the head after a structural edit.
+    /// Adds a track and publishes the snapshot the block head reads.
     fn track(&mut self, id: u32) -> usize {
         let name = b"test track";
         let mut track = ptr::null_mut();
@@ -151,12 +146,8 @@ impl Engine {
         unsafe { hirari_track_storage(self.tracks[slot], kind) }
     }
 
-    /// How many control edits this layout has seen. One edit marks it twice: the
-    /// freeze drop before the store write and the publication after it. Building
-    /// a track is itself an edit, so a contract counts from its own baseline.
-    fn edits(&self) -> u64 {
-        let marks = unsafe { hirari_layout_revision_current(self.revision) } - self.start;
-        marks / 2
+    fn layout_revision(&self) -> u64 {
+        unsafe { hirari_layout_revision_current(self.revision) }
     }
 
     fn gain(&self, slot: usize) -> f32 {
@@ -306,21 +297,21 @@ fn only_commands_for_the_published_generation_apply() {
     let mut engine = Engine::new();
     engine.start_playback();
     let slot = engine.track(7);
-    // A fader move admitted before the device rebuild, and one for this format.
+    // A current move followed by commands that waited through a device rebuild.
+    engine.queue(0, 7, 0.25, GENERATION);
     engine.queue(0, 7, 4.0, GENERATION - 1);
     engine.queue(2, 7, 1.0, GENERATION - 1);
-    engine.queue(0, 7, 0.25, GENERATION);
-    let before = engine.edits();
+    let before = engine.layout_revision();
 
     let (admitted, _) = engine.begin(FRAMES);
 
     assert_eq!(admitted, 1);
     assert_eq!(
-        engine.edits() - before,
-        1,
-        "a command that waited through a rebuild never applies"
+        engine.layout_revision(),
+        before + 1,
+        "only the current mixer command publishes a layout revision"
     );
-    assert_eq!(engine.gain(slot), 0.25, "and the value is clamped");
+    assert_eq!(engine.gain(slot), 0.25, "only the current fader move applies");
     assert!(!engine.muted(slot), "no mute command applied");
 }
 

@@ -3,6 +3,10 @@ use super::*;
 /// Hirari's compact DAW icon set. Each icon is a small, authored SVG asset
 /// with the same 24px grid and warm accent used throughout the interface.
 pub(crate) fn icon(name: &str) -> View {
+    sized_icon(name, 20)
+}
+
+pub(crate) fn sized_icon(name: &str, size: u32) -> View {
     let source = match name {
         "play" => include_str!("../../resources/icons/play.svg"),
         "pause" => include_str!("../../resources/icons/pause.svg"),
@@ -43,8 +47,10 @@ pub(crate) fn icon(name: &str) -> View {
         "redo" => include_str!("../../resources/icons/redo.svg"),
         "zoom_in" => include_str!("../../resources/icons/zoom_in.svg"),
         "zoom_out" => include_str!("../../resources/icons/zoom_out.svg"),
+        "grid" => include_str!("../../resources/icons/grid.svg"),
         "snap" => include_str!("../../resources/icons/snap.svg"),
         "lock" => include_str!("../../resources/icons/lock.svg"),
+        "freeze" => include_str!("../../resources/icons/freeze.svg"),
         "automation" => include_str!("../../resources/icons/automation.svg"),
         "delete" => include_str!("../../resources/icons/delete.svg"),
         "save" => include_str!("../../resources/icons/save.svg"),
@@ -96,12 +102,17 @@ pub(crate) fn icon(name: &str) -> View {
     };
     View::Svg {
         source: source.to_owned(),
-        width: 20,
-        height: 20,
+        width: size,
+        height: size,
         fit: ame_ui::view::ImageFit::Contain,
         primary: None,
         secondary: None,
     }
+}
+
+/// Give compact icon buttons a fixed footprint within their toolbar.
+pub(crate) fn centered_button_icon(name: &str, width: u32, height: u32) -> View {
+    ame_kit::fixed_button_glyph(icon(name), width, height)
 }
 
 /// Track-header artwork in the selected lane's channel color.
@@ -230,4 +241,64 @@ pub(crate) fn button_icon(label: &str) -> Option<&'static str> {
     } else {
         return None;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ame_ui::app::{App, Viewport};
+    use ame_ui::testing::UiTestHarness;
+    use ame_ui::view::{ViewKind, ViewNode};
+
+    struct IconButtons;
+
+    impl App for IconButtons {
+        fn view(&mut self) -> View {
+            View::VStack(vec![
+                View::from(ButtonView::new("RENDER IN PLACE").small()).frame(Some(210), Some(30)),
+                View::from(ButtonView::new("Play").content(centered_button_icon("play", 38, 40)))
+                    .frame(Some(38), Some(40)),
+                View::from(ButtonView::new("Export MIDI")),
+            ])
+        }
+    }
+
+    #[test]
+    fn glyphs_stay_centered_in_wide_and_compact_buttons() {
+        fn svg_center(harness: &UiTestHarness<IconButtons>, node: &ViewNode) -> (f32, f32) {
+            let [x, y, width, height] = harness.layout_bounds(node.id).unwrap();
+            if matches!(node.kind, ViewKind::Svg { .. }) {
+                return (x + width / 2.0, y + height / 2.0);
+            }
+            let (child_x, child_y) = svg_center(harness, &node.children[0]);
+            (x + child_x, y + child_y)
+        }
+
+        let harness = UiTestHarness::new(
+            IconButtons,
+            Viewport {
+                width: 320,
+                height: 240,
+            },
+        )
+        .expect("icon buttons lay out");
+        for label in ["RENDER IN PLACE", "Play", "Export MIDI"] {
+            let id = harness.find_button(label).unwrap();
+            let [_, _, width, height] = harness.layout_bounds(id).unwrap();
+            assert!(
+                width >= 20.0 && height >= 20.0,
+                "{label} must fit its glyph"
+            );
+            let button = harness.tree().node(id).unwrap();
+            let (x, y) = svg_center(&harness, &button.children[0]);
+            assert!(
+                (x - width / 2.0).abs() <= 0.5,
+                "{label} horizontal center: {x} of {width}"
+            );
+            assert!(
+                (y - height / 2.0).abs() <= 0.5,
+                "{label} vertical center: {y} of {height}"
+            );
+        }
+    }
 }

@@ -14,9 +14,11 @@ use std::os::raw::c_void;
 use crate::audio_config_rules::apply_config_valid;
 use crate::audio_device_mode::hirari_native_test_isolation;
 use crate::audio_driver_host::{
-    hirari_audio_driver_host_buffer_size, hirari_audio_driver_host_is_running,
-    hirari_audio_driver_host_reconfigure, hirari_audio_driver_host_sample_rate,
-    hirari_audio_driver_host_select_device,
+    hirari_audio_driver_host_is_running, hirari_audio_driver_host_select_device,
+};
+#[cfg(not(target_os = "linux"))]
+use crate::audio_driver_host::{
+    hirari_audio_driver_host_buffer_size, hirari_audio_driver_host_sample_rate,
 };
 use crate::engine_block_host::{
     hirari_engine_block_device_block_frames, hirari_engine_block_generation,
@@ -90,6 +92,7 @@ unsafe fn pinned_core(
 /// run the same quiesce/prepare sequence as any other reconfiguration, so the
 /// sequence lives here once instead of in a per-driver-branch copy. The tempo map
 /// keeps its current tempo; only the format changes.
+#[cfg(not(target_os = "linux"))]
 fn apply_negotiated_driver_config(engine: &crate::AudioEngine) {
     let host = driver_host(engine);
     if host.is_null() || block_state(engine).is_null() {
@@ -123,12 +126,21 @@ fn apply_config_locked(engine: &crate::AudioEngine, tempo: f32, sr: u32, bs: u32
     }
     let host = driver_host(engine);
     if !hirari_native_test_isolation() && hirari_audio_driver_host_is_running(host) {
-        return hirari_audio_driver_host_reconfigure(host, f64::from(sr), bs);
+        #[cfg(not(target_os = "linux"))]
+        return crate::audio_driver_host::hirari_audio_driver_host_reconfigure(host, f64::from(sr), bs);
+        #[cfg(target_os = "linux")]
+        return crate::audio_driver_host::linux::configure_processing(host as usize, sr, || {
+            prepare_engine(engine, tempo, sr, bs);
+        });
     }
+    prepare_engine(engine, tempo, sr, bs);
+    true
+}
+
+fn prepare_engine(engine: &crate::AudioEngine, tempo: f32, sample_rate: u32, block_size: u32) {
     engine.get_core().join_audio_callbacks();
     unsafe { hirari_tempo_map_set_current_bpm(tempo_state(engine), tempo) };
-    unsafe { pinned_core(engine) }.prepare_to_play(f64::from(sr), bs);
-    true
+    unsafe { pinned_core(engine) }.prepare_to_play(f64::from(sample_rate), block_size);
 }
 
 /// The void entry point every caller that does not need the outcome uses. Invalid
@@ -173,10 +185,16 @@ pub fn select_audio_device(
     {
         return false;
     }
-    apply_negotiated_driver_config(engine);
-    let core = engine.get_core();
-    (core.get_sample_rate() - sample_rate).abs() < 0.5
-        && block_frames(engine) == hirari_audio_driver_host_buffer_size(host)
+    #[cfg(target_os = "linux")]
+    return try_apply_config(engine, engine.get_tempo(), sample_rate as u32, buffer_size);
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        apply_negotiated_driver_config(engine);
+        let core = engine.get_core();
+        (core.get_sample_rate() - sample_rate).abs() < 0.5
+            && block_frames(engine) == hirari_audio_driver_host_buffer_size(host)
+    }
 }
 
 impl crate::AudioEngine {

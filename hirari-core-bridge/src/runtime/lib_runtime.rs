@@ -145,8 +145,10 @@ pub struct HirariCore {
     /// the driver queue off the UI timer keeps takes from dropping blocks
     /// while the UI is busy. The worker owns the input queue while it runs.
     recorder_poller_started: std::sync::atomic::AtomicBool,
+    recorder_poller: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     recorder_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recorder_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    unsaved_captures: std::sync::Mutex<Vec<UnsavedCapture>>,
     comping: RevisionedMutex<comping::CompingOrchestrator>,
     aux_track_ids: RevisionedMutex<HashSet<u32>>,
     midi_events: RevisionedMutex<Vec<midi::MIDIEvent>>,
@@ -179,7 +181,8 @@ pub struct HirariCore {
     plugin_parameter_events: std::sync::Mutex<Vec<PluginParameterEvent>>,
     /// Serializes project save/load and plugin-state hydration on the
     /// control plane. Audio processing remains native and lock-free.
-    project_transaction: std::sync::Mutex<()>,
+    project_transaction: std::sync::Arc<std::sync::Mutex<()>>,
+    freeze_worker: std::sync::Mutex<Option<TrackFreezeWorker>>,
     /// Step-sequencer pattern display settings: track-scoped (region_id == 0)
     /// or region-bound. The MIDI/instrument note content is the real data; this
     /// contract only records the lane pitches, resolution and feel a user last
@@ -199,7 +202,7 @@ pub struct HirariCore {
     track_stacks: RevisionedMutex<Vec<TrackStackContract>>,
     /// Per-member fader baselines used to apply stack gain without repeatedly
     /// multiplying an already-scaled native fader.
-    track_stack_base_volumes: std::sync::Mutex<HashMap<u32, f32>>,
+    track_stack_base_volumes: std::sync::Arc<std::sync::Mutex<HashMap<u32, f32>>>,
     markers: RevisionedMutex<Vec<MarkerContract>>,
     arranger_sections: RevisionedMutex<Vec<crate::project_contracts::ArrangerSectionContract>>,
     /// Persisted macro fan-out edges.  The native engine owns DSP execution;
@@ -617,11 +620,20 @@ include!("lib_runtime_sandbox.rs");
 
 impl Drop for HirariCore {
     fn drop(&mut self) {
+        if let Some(job) = self.freeze_worker.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            job.progress.cancel();
+            let _ = job.thread.join();
+        }
         // Cancel bridge-owned offline work before the handle disappears. The
         // native singleton remains alive for other bridge handles, while this
         // handle's driver and render requests are stopped deterministically.
         self.recorder_stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(slot) = self.recorder_poller.get_mut() {
+            if let Some(worker) = slot.take() {
+                let _ = worker.join();
+            }
+        }
         self.cancel_render();
         if let Some(engine) = self.engine_opt() {
             engine.shutdown();

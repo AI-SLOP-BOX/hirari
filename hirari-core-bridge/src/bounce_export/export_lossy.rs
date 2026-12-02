@@ -150,26 +150,77 @@ fn io_error(error: std::io::Error) -> WavExportError {
 }
 
 struct OutputPublicationLock {
+    #[cfg(unix)]
     path: std::path::PathBuf,
+    _file: File,
 }
 
 impl OutputPublicationLock {
+    fn lock_path(output: &Path) -> std::path::PathBuf {
+        let mut path = output.as_os_str().to_owned();
+        path.push(".export.lock");
+        path.into()
+    }
+
     fn acquire(output: &Path) -> Result<Self, WavExportError> {
-        let path = std::path::PathBuf::from(format!("{}.export.lock", output.display()));
-        File::options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| {
-                WavExportError::Io(format!("output is already being rendered: {error}"))
-            })?;
-        Ok(Self { path })
+        let path = Self::lock_path(output);
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+
+        for _ in 0..4 {
+            let file = options.open(&path).map_err(io_error)?;
+            if !file.metadata().map_err(io_error)?.is_file() {
+                return Err(WavExportError::Io("invalid export lock file".to_owned()));
+            }
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(WavExportError::Io("output is already being rendered".to_owned()));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(io_error(error)),
+            }
+
+            // Another owner may have removed the name after this process
+            // opened the file but before it acquired the lock. On Unix,
+            // verify that we locked the current inode before doing any work.
+            #[cfg(unix)]
+            if !Self::matches_path(&file, &path) {
+                continue;
+            }
+            return Ok(Self {
+                #[cfg(unix)]
+                path,
+                _file: file,
+            });
+        }
+        Err(WavExportError::Io("export lock changed while opening".to_owned()))
+    }
+
+    #[cfg(unix)]
+    fn matches_path(file: &File, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let (Ok(open), Ok(named)) = (file.metadata(), fs::symlink_metadata(path)) else {
+            return false;
+        };
+        open.dev() == named.dev() && open.ino() == named.ino()
     }
 }
 
+// Unix can remove the name before releasing the lock on its inode. Other
+// platforms keep the lock file so contenders always open the same object;
+// the OS releases the lock itself when the handle closes or the process exits.
+#[cfg(unix)]
 impl Drop for OutputPublicationLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if Self::matches_path(&self._file, &self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

@@ -28,7 +28,7 @@ use crate::audio_buffer_ops::{
 };
 use crate::audio_test_tone::hirari_audio_test_tone_render;
 use crate::bounce_driver::{
-    hirari_bounce_offline_active, hirari_bounce_offline_blocks, hirari_bounce_offline_engaged,
+    hirari_bounce_offline_active, hirari_bounce_offline_blocks,
     hirari_bounce_offline_thread, hirari_bounce_include_inserts, hirari_bounce_pre_fader,
     hirari_bounce_target_active, hirari_bounce_target_id, hirari_callback_thread_token,
 };
@@ -54,14 +54,11 @@ use crate::engine_input_block::{hirari_input_blocks_take_monitor, hirari_input_b
 use crate::engine_rings::{hirari_engine_command_ring_pop, CommandRecord, EngineRings};
 use crate::engine_clock::{hirari_engine_chunk_plan, CHUNK_RESTART_PLAYHEAD};
 use crate::engine_track::{
-    hirari_track_begin_edit, hirari_track_end_edit, hirari_track_prepare,
+    hirari_track_end_edit, hirari_track_prepare,
     hirari_track_record_state, hirari_track_storage, hirari_track_type_byte,
     STORAGE_ARTICULATION, STORAGE_BUS_STATE, STORAGE_PLUGIN_MIDI, STORAGE_RUNTIME, STORAGE_STRIP,
 };
-use crate::engine_track_table::{
-    hirari_engine_track_count, hirari_engine_track_ptrs, hirari_engine_track_snapshot,
-    HirariTrackSnapshot,
-};
+use crate::engine_track_table::{hirari_engine_track_count, hirari_engine_track_ptrs};
 use crate::forensic_scratchpad::hirari_forensic_scratchpad_reset;
 use crate::hot_swap_state::{
     hirari_hot_swap_default_acknowledge, hirari_hot_swap_default_quiesce_requested,
@@ -81,8 +78,8 @@ use crate::midi_orchestration::{
     hirari_midi_apply_articulations_from_state, hirari_midi_process_mpe, MpeState,
 };
 use crate::midi_playback_clock::{
-    hirari_midi_playback_panic_pending, hirari_midi_playback_prepare_block,
-    hirari_midi_playback_request_panic,
+    hirari_midi_playback_panic_pending, hirari_midi_playback_request_panic,
+    prepare_block_with_track_chase,
 };
 use crate::mixer_telemetry::hirari_mixer_track_peaks;
 use crate::preview_sampler::{hirari_preview_sampler_is_active, hirari_preview_sampler_render};
@@ -114,8 +111,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 /// `HirariUnifiedEngine::kMaxTracks`, and the width of one metering payload.
 const MAX_TRACKS: usize = 256;
-/// `HirariUnifiedEngine::kMaxTrackMap`; the width of the id-indexed track map.
-const MAX_TRACK_MAP: usize = 2_048;
 /// `HirariUnifiedEngine::TelemetryData::spectrum` bins.
 const SPECTRUM_BINS: usize = 512;
 /// `HirariUnifiedEngine::kMaxAudioBlockSize`; the click scratch holds one block.
@@ -228,34 +223,22 @@ unsafe extern "C" fn add_bus_pre_fx(
 /// resolved it. A hot-swap can publish a different table mid-block, so the tail
 /// never re-reads it.
 #[derive(Clone, Copy, Default)]
-struct View {
-    tracks: *const *mut c_void,
-    map: *const *mut c_void,
-    count: u32,
+struct View<'a> {
+    tracks: &'a [*mut c_void],
+    map: &'a [*mut c_void],
     /// The device generation this snapshot was published for.
     generation: u64,
 }
 
-impl View {
-    fn active(self) -> &'static [*mut c_void] {
-        if self.tracks.is_null() {
-            return &[];
-        }
-        unsafe {
-            slice::from_raw_parts(
-                self.tracks,
-                (self.count as usize).min(MAX_TRACKS),
-            )
-        }
+impl<'a> View<'a> {
+    fn active(self) -> &'a [*mut c_void] {
+        self.tracks
     }
 
     /// The id-indexed track map the published snapshot carries, or null when the
     /// window was handed over without one.
     fn track_id(self, id: u32) -> *mut c_void {
-        if self.map.is_null() || id as usize >= MAX_TRACK_MAP {
-            return ptr::null_mut();
-        }
-        unsafe { *self.map.add(id as usize) }
+        self.map.get(id as usize).copied().unwrap_or(ptr::null_mut())
     }
 }
 
@@ -294,7 +277,10 @@ pub struct EngineBlockState {
     root_note: AtomicI32,
     scale_type: AtomicI32,
     playhead: AtomicU64,
+    offline_playhead: AtomicU64,
     playing: AtomicBool,
+    live_midi_panic: AtomicBool,
+    pending_track_midi_chase: AtomicBool,
     loop_enabled: AtomicBool,
     cycle_start: AtomicU64,
     cycle_end: AtomicU64,
@@ -308,7 +294,6 @@ pub struct EngineBlockState {
     device_block_frames: AtomicU32,
     config_transition: AtomicBool,
     range_overflow: AtomicBool,
-    preview_voices_need_reset: AtomicBool,
     monitor_offset: AtomicU32,
     talkback_offset: AtomicU32,
     /// The callback's own event collection between timeline scheduling and the
@@ -341,14 +326,28 @@ fn block(state: *const c_void) -> Option<&'static EngineBlockState> {
     unsafe { state.cast::<EngineBlockState>().as_ref() }
 }
 
+pub(crate) fn request_live_midi_reconciliation(state: *const c_void) {
+    if let Some(state) = block(state) {
+        state.live_midi_panic.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn request_track_midi_chase(state: *const c_void, runtime: *mut c_void) {
+    if let (Some(state), Some(runtime)) = (block(state), track_runtime::runtime(runtime)) {
+        runtime.request_midi_chase();
+        state.pending_track_midi_chase.store(true, Ordering::Release);
+    }
+}
+
 
 
 /// The one-block context the playback clock's two callbacks need.
 #[derive(Clone, Copy)]
-struct MidiStage {
+struct MidiStage<'a> {
     state: *const EngineBlockState,
-    view: View,
+    view: View<'a>,
     sample_rate: f64,
+    playhead: u64,
 }
 
 unsafe extern "C" fn stage_panic(opaque: *mut c_void) {
@@ -373,10 +372,11 @@ unsafe extern "C" fn stage_note(
     let state = unsafe { &*stage.state };
     let channel = note.midi_channel + 1;
     let target = stage.view.track_id(note.track_id);
+    if !target.is_null() {
+        stage.track_note(target, note, offset, note_off != 0);
+        return;
+    }
     if note_off != 0 {
-        if !target.is_null() {
-            state.note_off(target, channel, note.pitch, offset, note.articulation_id);
-        }
         let held = state.held_note(note.midi_channel, note.pitch);
         if !held.is_null() && unsafe { *held } > 0
             && unsafe { hirari_midi_buffer_remaining_capacity(state.block_midi) } > 0
@@ -386,16 +386,36 @@ unsafe extern "C" fn stage_note(
         }
         return;
     }
-    if !target.is_null() {
+    if unsafe { hirari_midi_buffer_remaining_capacity(state.block_midi) } > 0 {
+        unsafe {
+            hirari_midi_buffer_add_note_on(
+                state.block_midi, channel, note.pitch, note.velocity, offset, 0,
+            )
+        };
+        let held = state.held_note(note.midi_channel, note.pitch);
+        if !held.is_null() {
+            unsafe { *held += 1 };
+        }
+    }
+}
+
+impl MidiStage<'_> {
+    fn track_note(&self, target: *mut c_void, note: &ScheduledMidiNoteFfi, offset: u64, off: bool) {
+        let state = unsafe { &*self.state };
+        let channel = note.midi_channel + 1;
+        if off {
+            state.note_off(target, channel, note.pitch, offset, note.articulation_id);
+            return;
+        }
         let start_beat = unsafe {
-            hirari_tempo_map_samples_to_beats(state.tempo, note.start_sample, stage.sample_rate)
+            hirari_tempo_map_samples_to_beats(state.tempo, self.playhead + offset, self.sample_rate)
         };
         state.schedule_key_switches(
             target,
             note.articulation_id,
             true,
             start_beat,
-            stage.sample_rate,
+            self.sample_rate,
             offset,
         );
         state.note_on(
@@ -411,24 +431,77 @@ unsafe extern "C" fn stage_note(
             note.articulation_id,
             false,
             start_beat,
-            stage.sample_rate,
+            self.sample_rate,
             offset,
         );
-    } else if unsafe { hirari_midi_buffer_remaining_capacity(state.block_midi) } > 0 {
-        unsafe {
-            hirari_midi_buffer_add_note_on(
-                state.block_midi,
-                channel,
-                note.pitch,
-                note.velocity,
-                offset,
-                0,
-            )
-        };
-        let held = state.held_note(note.midi_channel, note.pitch);
-        if !held.is_null() {
-            unsafe { *held += 1 };
+    }
+}
+
+/// Track-local offline MIDI staging. The caller owns the freeze pin, which
+/// keeps the track alive and excludes live processing until staging is done.
+pub(crate) struct FreezePlayback<'a> {
+    state: &'a EngineBlockState,
+    track: *mut c_void,
+    track_id: u32,
+    sample_rate: f64,
+    notes: crate::midi_note_edit::PinnedMidiSnapshot<'a>,
+}
+
+impl FreezePlayback<'_> {
+    /// Handles must belong to the same live engine and outlive the render.
+    pub(crate) unsafe fn new(
+        host: *mut c_void,
+        track: *mut c_void,
+        track_id: u32,
+        sample_rate: u32,
+    ) -> Option<Self> {
+        let state = block(crate::engine_session::handle_of_host(
+            host,
+            crate::engine_session::H_ENGINE_BLOCK,
+        ))?;
+        let store = unsafe {
+            state.midi_snapshots.cast::<crate::midi_note_edit::MidiSnapshotStore>().as_ref()
+        }?;
+        Some(Self {
+            state,
+            track,
+            track_id,
+            sample_rate: f64::from(sample_rate),
+            notes: store.pin_snapshot()?,
+        })
+    }
+
+    pub(crate) fn track_end(&self) -> u64 {
+        self.notes.track_end(self.track_id)
+    }
+
+    pub(crate) fn notes_are_current(&self) -> bool {
+        self.notes.track_is_current(self.track_id)
+    }
+
+    pub(crate) fn reset_notes(&self) {
+        self.state.clear_midi(self.track);
+        self.state.all_notes_off(self.track, 0);
+    }
+
+    pub(crate) fn stage(&self, runtime: *mut c_void, playhead: u64, frames: u32) {
+        if playhead != 0 {
+            self.state.clear_midi(self.track);
         }
+        let bpm = unsafe { crate::tempo::bpm_at_sample(self.state.tempo, playhead) };
+        unsafe { track_runtime::hirari_track_runtime_set_transport(runtime, bpm, 1) };
+        let stage = MidiStage {
+            state: self.state,
+            view: View::default(), // Freeze supplies the target track directly.
+            sample_rate: self.sample_rate,
+            playhead,
+        };
+        let end = playhead + u64::from(frames);
+        self.notes.schedule(playhead..end, crate::midi_note_edit::MidiChase::None, 1, |note, offset, off| {
+            if note.track_id == self.track_id {
+                stage.track_note(self.track, note, offset, off);
+            }
+        });
     }
 }
 

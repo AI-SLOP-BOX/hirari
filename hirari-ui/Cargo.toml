@@ -11,6 +11,7 @@ description = "Rust and AmeUI desktop application for the Hirari DAW."
 # vello must match AmeUI's own vello so the Canvas scene / device types are
 # the same crate instance across the boundary.
 ame-ui.workspace = true
+ame-kit.workspace = true
 vello.workspace = true
 
 # 🟢 ENGINE BRIDGE

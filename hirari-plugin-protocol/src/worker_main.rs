@@ -50,7 +50,7 @@ extern "C" {
     fn hirari_worker_vst3_state(instance: *mut c_void, opaque: *mut c_void, mode: u8) -> u16;
 }
 use crate::clap_events::{
-    hirari_clap_input_context_create, hirari_clap_input_context_destroy, hirari_clap_process_block,
+    configure_plugin_io, hirari_clap_input_context_create, hirari_clap_input_context_destroy, hirari_clap_process_block,
     hirari_clap_state_block,
 };
 use crate::clap_loader::{
@@ -168,12 +168,16 @@ extern "C" fn backend_reset(opaque: *mut c_void) -> bool {
     let mut reset_ok = true;
     if !context.clap_plugin.is_null() {
         reset_ok = unsafe {
-            hirari_clap_instance_reset(
+            let reset = hirari_clap_instance_reset(
                 context.clap_instance,
                 context.sample_rate,
                 context.min_frames,
                 context.max_frames,
-            )
+            );
+            if reset {
+                configure_plugin_io(context.clap_input, context.clap_instance);
+            }
+            reset
         } && reset_ok;
     }
     #[cfg(target_os = "macos")]
@@ -277,23 +281,14 @@ extern "C" fn backend_process(
     let output = block.output.samples.as_mut_ptr().cast::<f32>();
     let samples = (channels as usize).saturating_mul(frames as usize);
     unsafe { core::ptr::copy_nonoverlapping(input, output, samples) };
-    let midi_count = block.midi_events.load(Ordering::Acquire);
-    let parameter_count = block.parameter_changes.load(Ordering::Acquire);
+    #[cfg(target_os = "macos")]
+    let (midi_count, parameter_count) = (
+        block.midi_events.load(Ordering::Acquire),
+        block.parameter_changes.load(Ordering::Acquire),
+    );
     match context.format {
         FORMAT_CLAP => unsafe {
-            hirari_clap_process_block(
-                context.clap_plugin,
-                context.clap_input,
-                input,
-                output,
-                channels,
-                frames,
-                core::ptr::from_mut(&mut block.midi).cast::<c_void>(),
-                midi_count,
-                core::ptr::from_mut(&mut block.extended_midi).cast::<c_void>(),
-                core::ptr::from_mut(&mut block.parameter_change).cast::<c_void>(),
-                parameter_count,
-            )
+            hirari_clap_process_block(context.clap_plugin, context.clap_input, block, channels, frames)
         },
         #[cfg(target_os = "macos")]
         FORMAT_AUDIO_UNIT => {
@@ -754,6 +749,7 @@ pub unsafe fn worker_entry(argc: i32, argv: *const *const c_char) -> i32 {
             }
             return 10;
         }
+        unsafe { configure_plugin_io(context.clap_input, context.clap_instance) };
     }
     context.format = if !context.clap_plugin.is_null() {
         FORMAT_CLAP

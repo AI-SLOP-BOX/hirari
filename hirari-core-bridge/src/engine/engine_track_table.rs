@@ -9,24 +9,22 @@
 //!
 //! Lock discipline: every mutator and every control-thread reader runs while
 //! the engine's tracks lock is held, exactly as the C++ container did. The
-//! published snapshot is read lock-free by the realtime callback, so a
-//! publication fills the buffer the callback is not reading and only then flips
-//! the index.
+//! realtime callback pins an immutable published snapshot without locking.
+//! Superseded snapshots are reclaimed by the control thread.
 
 use crate::bus_audio::MAX_BUSES;
 use crate::engine_track::{Track, NO_BUS_ID, TRACK_TYPE_BUS};
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Matches `HirariUnifiedEngine::kMaxTracks`.
-const MAX_ACTIVE_TRACKS: usize = 256;
+pub(crate) const MAX_ACTIVE_TRACKS: usize = 256;
 /// Matches `HirariUnifiedEngine::kMaxTrackMap`.
 const TRACK_MAP_LEN: usize = 2048;
 
-/// One published generation of the graph the realtime callback traverses. The
-/// fields are plain because the writer only touches the inactive buffer, then
-/// releases the index that selects it.
+/// One immutable generation of the graph the realtime callback traverses.
 struct Snapshot {
     active: Vec<*mut c_void>,
     track_map: Vec<*mut c_void>,
@@ -46,20 +44,40 @@ impl Snapshot {
 }
 
 pub struct EngineTrackTable {
+    graph: UnsafeCell<TrackGraph>,
+    publication: Publication,
+}
+
+struct Publication {
+    current: AtomicPtr<Snapshot>,
+    readers: AtomicUsize,
+}
+
+// Keep the published allocation behind a raw owner. Taking a mutable borrow
+// of the control graph must not create an exclusive borrow of a pinned view.
+struct OwnedSnapshot(*mut Snapshot);
+
+impl Drop for OwnedSnapshot {
+    fn drop(&mut self) {
+        unsafe { drop(Box::from_raw(self.0)) };
+    }
+}
+
+struct TrackGraph {
     /// The graph, in order. Holding the arc is what runs the track's drop order
     /// once its last reference goes.
     owners: Vec<Arc<Track>>,
     /// The object pointer behind each arc, kept parallel to `owners` so a
     /// control-thread walk and the published snapshot need no dereference.
     raws: Vec<*mut c_void>,
-    /// Retired tracks. A device callback may still hold their pointers, so the
-    /// engine releases them at shutdown instead of at detach time.
+    /// Retired tracks awaiting a drained callback. The table's references are
+    /// separate from owners held by history, background jobs and editors.
     deferred: Vec<Arc<Track>>,
-    snapshots: [Snapshot; 2],
-    active_index: AtomicUsize,
+    snapshot: OwnedSnapshot,
+    retired_snapshots: Vec<OwnedSnapshot>,
 }
 
-impl EngineTrackTable {
+impl TrackGraph {
     fn index_of(&self, track_id: u32) -> Option<usize> {
         self.owners.iter().position(|track| track.id() == track_id)
     }
@@ -75,18 +93,13 @@ impl EngineTrackTable {
     /// supplied device generation travels with this publication: a structural
     /// edit that does not change the audio format keeps the previous value, so
     /// a command queued for the old generation is never applied to a new one.
-    fn publish(&mut self, generation: u64, stamp: bool) {
-        let current = self.active_index.load(Ordering::Acquire);
-        let next = 1 - current;
+    fn publish(&mut self, publication: &Publication, generation: u64, stamp: bool) {
         let generation = if stamp {
             generation
         } else {
-            self.snapshots[current].generation
+            unsafe { (*self.snapshot.0).generation }
         };
-        let buffer = &mut self.snapshots[next];
-        buffer.active.fill(std::ptr::null_mut());
-        buffer.track_map.fill(std::ptr::null_mut());
-        buffer.count = 0;
+        let mut buffer = Box::new(Snapshot::new());
         buffer.generation = generation;
         for (&track, owner) in self.raws.iter().zip(&self.owners).take(MAX_ACTIVE_TRACKS) {
             buffer.active[buffer.count as usize] = track;
@@ -96,7 +109,19 @@ impl EngineTrackTable {
                 buffer.track_map[id] = track;
             }
         }
-        self.active_index.store(next, Ordering::Release);
+        let next = Box::into_raw(buffer);
+        let old = std::mem::replace(&mut self.snapshot, OwnedSnapshot(next));
+        publication.current.store(next, Ordering::SeqCst);
+        self.retired_snapshots.push(old);
+        self.reclaim_snapshots(publication);
+    }
+
+    fn reclaim_snapshots(&mut self, publication: &Publication) {
+        // A reader that saw an old pointer incremented the count before
+        // publication. A reader entering after this zero sees the new pointer.
+        if publication.readers.load(Ordering::SeqCst) == 0 {
+            self.retired_snapshots.clear();
+        }
     }
 
     /// The one control walk that has to be ordered against publication: mark
@@ -106,6 +131,7 @@ impl EngineTrackTable {
     /// solver never had for them, exactly as before.
     fn sync_structure(
         &mut self,
+        publication: &Publication,
         bus_system: *mut c_void,
         routing: *mut c_void,
         pdc: *mut c_void,
@@ -131,7 +157,7 @@ impl EngineTrackTable {
             )
         };
         unsafe { crate::routing_engine_core::hirari_routing_engine_build(routing) };
-        self.publish(generation, true);
+        self.publish(publication, generation, true);
 
         let mut configs = Vec::with_capacity(live.len());
         let mut compensated = Vec::with_capacity(live.len());
@@ -156,10 +182,9 @@ impl EngineTrackTable {
     }
 
     /// The project-load commit point, in the order the audio path needs: the
-    /// outgoing graph loses its sidechain entries by id, every project-scoped
-    /// manager is reset, then the old tracks are released because the
-    /// replacement graph is already validated. The caller inserts the new tracks
-    /// after this returns.
+    /// outgoing graph loses its sidechain entries by id and every project-scoped
+    /// manager is reset. The old tracks stay alive until the caller publishes
+    /// the replacement and drains readers.
     fn reset_project(
         &mut self,
         rings: *mut c_void,
@@ -185,16 +210,8 @@ impl EngineTrackTable {
             crate::control_room_runtime::hirari_control_room_reset(control_room);
             crate::sidechain_route_store::hirari_sidechain_routes_clear(sidechain_routes.cast());
         }
-        self.owners.clear();
+        self.deferred.append(&mut self.owners);
         self.raws.clear();
-    }
-}
-
-impl Drop for EngineTrackTable {
-    fn drop(&mut self) {
-        self.owners.clear();
-        self.raws.clear();
-        self.deferred.clear();
     }
 }
 
@@ -208,12 +225,19 @@ fn owner_handle(track: Arc<Track>) -> *mut c_void {
 /// entry points, or be null.
 #[no_mangle]
 pub extern "C" fn hirari_engine_track_table_create() -> *mut c_void {
+    let initial = Box::into_raw(Box::new(Snapshot::new()));
     let table = EngineTrackTable {
-        owners: Vec::new(),
-        raws: Vec::new(),
-        deferred: Vec::new(),
-        snapshots: [Snapshot::new(), Snapshot::new()],
-        active_index: AtomicUsize::new(0),
+        graph: UnsafeCell::new(TrackGraph {
+            owners: Vec::new(),
+            raws: Vec::new(),
+            deferred: Vec::new(),
+            snapshot: OwnedSnapshot(initial),
+            retired_snapshots: Vec::new(),
+        }),
+        publication: Publication {
+            current: AtomicPtr::new(initial),
+            readers: AtomicUsize::new(0),
+        },
     };
     Box::into_raw(Box::new(table)).cast()
 }
@@ -233,8 +257,12 @@ fn as_table<'a>(handle: *const c_void) -> Option<&'a EngineTrackTable> {
     unsafe { (handle as *mut EngineTrackTable).as_ref() }
 }
 
-fn as_table_mut<'a>(handle: *mut c_void) -> Option<&'a mut EngineTrackTable> {
-    unsafe { handle.cast::<EngineTrackTable>().as_mut() }
+fn as_graph<'a>(handle: *const c_void) -> Option<&'a TrackGraph> {
+    unsafe { as_table(handle)?.graph.get().as_ref() }
+}
+
+fn as_graph_mut<'a>(handle: *mut c_void) -> Option<&'a mut TrackGraph> {
+    unsafe { as_table(handle)?.graph.get().as_mut() }
 }
 
 /// Number of live tracks.
@@ -243,7 +271,7 @@ fn as_table_mut<'a>(handle: *mut c_void) -> Option<&'a mut EngineTrackTable> {
 /// `table` must be null or a pointer from [`hirari_engine_track_table_create`].
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_track_count(table: *const c_void) -> usize {
-    as_table(table).map_or(0, |table| table.owners.len())
+    as_graph(table).map_or(0, |graph| graph.owners.len())
 }
 
 /// The live track object list in graph order. The pointer is the vector's
@@ -254,7 +282,7 @@ pub unsafe extern "C" fn hirari_engine_track_count(table: *const c_void) -> usiz
 /// `table` must be null or a pointer from [`hirari_engine_track_table_create`].
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_track_ptrs(table: *const c_void) -> *const *mut c_void {
-    as_table(table).map_or_else(std::ptr::null, |table| table.raws.as_ptr())
+    as_graph(table).map_or_else(std::ptr::null, |graph| graph.raws.as_ptr())
 }
 
 /// Resolves a track id to its object pointer, or null when the id is not in the
@@ -267,7 +295,7 @@ pub unsafe extern "C" fn hirari_engine_track_find(
     table: *const c_void,
     track_id: u32,
 ) -> *mut c_void {
-    let Some(table) = as_table(table) else {
+    let Some(table) = as_graph(table) else {
         return std::ptr::null_mut();
     };
     table
@@ -284,7 +312,7 @@ pub unsafe extern "C" fn hirari_engine_track_index_of(
     table: *const c_void,
     track_id: u32,
 ) -> usize {
-    let Some(table) = as_table(table) else {
+    let Some(table) = as_graph(table) else {
         return usize::MAX;
     };
     table.index_of(track_id).unwrap_or(usize::MAX)
@@ -300,7 +328,7 @@ pub unsafe extern "C" fn hirari_engine_track_retain(
     table: *const c_void,
     track_id: u32,
 ) -> *mut c_void {
-    let Some(table) = as_table(table) else {
+    let Some(table) = as_graph(table) else {
         return std::ptr::null_mut();
     };
     table
@@ -327,7 +355,7 @@ pub unsafe extern "C" fn hirari_engine_track_insert(
     if owner.is_null() {
         return false;
     }
-    let Some(table) = as_table_mut(table) else {
+    let Some(table) = as_graph_mut(table) else {
         return false;
     };
     let track = unsafe { *Box::from_raw(owner.cast::<Arc<Track>>()) };
@@ -348,7 +376,7 @@ pub unsafe extern "C" fn hirari_engine_track_detach(
     table: *mut c_void,
     track_id: u32,
 ) -> *mut c_void {
-    let Some(table) = as_table_mut(table) else {
+    let Some(table) = as_graph_mut(table) else {
         return std::ptr::null_mut();
     };
     let Some(index) = table.index_of(track_id) else {
@@ -370,7 +398,7 @@ pub unsafe extern "C" fn hirari_engine_track_detach(
 /// tracks lock must be held.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_track_defer_all(table: *mut c_void) {
-    if let Some(table) = as_table_mut(table) {
+    if let Some(table) = as_graph_mut(table) {
         table.deferred.append(&mut table.owners);
         table.raws.clear();
     }
@@ -385,9 +413,29 @@ pub unsafe extern "C" fn hirari_engine_track_publish(
     generation: u64,
     stamp: bool,
 ) {
-    if let Some(table) = as_table_mut(table) {
-        table.publish(generation, stamp);
+    if let (Some(table), Some(graph)) = (as_table(table), as_graph_mut(table)) {
+        graph.publish(&table.publication, generation, stamp);
     }
+}
+
+/// Move the table's retired ownership out at a quiescent point. Publishing
+/// the live graph first ensures the next reader cannot acquire old pointers.
+///
+/// The caller holds the graph lock and has blocked and drained device and
+/// offline readers. It may drop the returned owners after unlocking.
+pub(crate) unsafe fn take_retired_tracks(table: *mut c_void) -> Vec<Arc<Track>> {
+    let (Some(table), Some(graph)) = (as_table(table), as_graph_mut(table)) else {
+        return Vec::new();
+    };
+    if graph.deferred.is_empty() {
+        graph.reclaim_snapshots(&table.publication);
+        return Vec::new();
+    }
+    graph.publish(&table.publication, 0, false);
+    if table.publication.readers.load(Ordering::SeqCst) != 0 {
+        return Vec::new();
+    }
+    std::mem::take(&mut graph.deferred)
 }
 
 /// Runs the engine's structural sync over the graph: see
@@ -405,8 +453,8 @@ pub unsafe extern "C" fn hirari_engine_sync_structure(
     pdc: *mut c_void,
     generation: u64,
 ) {
-    if let Some(table) = as_table_mut(table) {
-        table.sync_structure(bus_system, routing, pdc, generation);
+    if let (Some(table), Some(graph)) = (as_table(table), as_graph_mut(table)) {
+        graph.sync_structure(&table.publication, bus_system, routing, pdc, generation);
     }
 }
 
@@ -428,7 +476,7 @@ pub unsafe extern "C" fn hirari_engine_reset_project(
     control_room: *mut c_void,
     sidechain_routes: *mut c_void,
 ) {
-    if let Some(table) = as_table_mut(table) {
+    if let Some(table) = as_graph_mut(table) {
         table.reset_project(
             rings,
             pdc,
@@ -441,9 +489,8 @@ pub unsafe extern "C" fn hirari_engine_reset_project(
     }
 }
 
-/// Mirrors the C++ view the realtime callback walks: the published buffers keep
-/// their addresses for the table's lifetime, so only their contents change and
-/// only under a publication.
+/// Raw view for a caller holding the graph lock or otherwise excluding
+/// publication. Realtime readers use `pin_snapshot` instead.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HirariTrackSnapshot {
@@ -455,7 +502,7 @@ pub struct HirariTrackSnapshot {
 
 /// # Safety
 /// `table` must be null or a pointer from [`hirari_engine_track_table_create`]
-/// and `out` must be writable.
+/// and `out` must be writable. Exclude publication while using the pointers.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_track_snapshot(
     table: *const c_void,
@@ -468,13 +515,54 @@ pub unsafe extern "C" fn hirari_engine_track_snapshot(
         *out = HirariTrackSnapshot::default();
         return;
     };
-    let snapshot = &table.snapshots[table.active_index.load(Ordering::Acquire)];
+    let snapshot = unsafe { &*table.publication.current.load(Ordering::SeqCst) };
     *out = HirariTrackSnapshot {
         active_tracks: snapshot.active.as_ptr(),
         track_map: snapshot.track_map.as_ptr(),
         track_count: snapshot.count,
         audio_config_generation: snapshot.generation,
     };
+}
+
+pub(crate) struct SnapshotRead<'a> {
+    publication: &'a Publication,
+    snapshot: *const Snapshot,
+}
+
+impl SnapshotRead<'_> {
+    fn snapshot(&self) -> &Snapshot {
+        unsafe { &*self.snapshot }
+    }
+
+    pub(crate) fn active(&self) -> &[*mut c_void] {
+        let snapshot = self.snapshot();
+        &snapshot.active[..snapshot.count as usize]
+    }
+
+    pub(crate) fn track_map(&self) -> &[*mut c_void] {
+        &self.snapshot().track_map
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.snapshot().generation
+    }
+}
+
+impl Drop for SnapshotRead<'_> {
+    fn drop(&mut self) {
+        self.publication.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Pin before loading the pointer. The device path only touches atomics
+/// here, and the final reader never frees snapshot memory.
+///
+/// The table must remain alive until the returned read guard is dropped.
+pub(crate) unsafe fn pin_snapshot<'a>(table: *const c_void) -> Option<SnapshotRead<'a>> {
+    let publication = &as_table(table)?.publication;
+    publication.readers.fetch_add(1, Ordering::SeqCst);
+    let snapshot = publication.current.load(Ordering::SeqCst);
+    Some(SnapshotRead { publication, snapshot })
 }
 
 #[cfg(test)]

@@ -184,21 +184,41 @@
     }
 
     #[test]
-    fn publication_writes_the_buffer_the_callback_is_not_reading() {
+    fn pinned_callback_view_survives_repeated_publications_and_retirement() {
         let table = Table::new();
-        table.add(31, TRACK_TYPE_AUDIO);
+        let (_, witness) = table.add(31, TRACK_TYPE_AUDIO);
         table.add(32, TRACK_TYPE_AUDIO);
-        table.publish(1, true);
-        let held = table.snapshot();
-        assert_eq!(published_ids(&held), vec![31, 32]);
+        table.publish(7, true);
+        let address = table.get() as usize;
+        let (pinned, ready) = std::sync::mpsc::channel();
+        let (check, published) = std::sync::mpsc::channel();
+        let callback = std::thread::spawn(move || {
+            let held = unsafe { pin_snapshot(address as *const c_void) }.unwrap();
+            pinned.send(()).unwrap();
+            published.recv().unwrap();
+            assert_eq!(held.generation(), 7);
+            assert_eq!(ids(held.active()), vec![31, 32]);
+            assert_eq!(held.track_map()[31], held.active()[0]);
+            assert!(held.track_map()[33].is_null());
+        });
+        ready.recv().unwrap();
         unsafe {
             hirari_track_owner_release(hirari_engine_track_detach(table.get(), 31));
             hirari_track_owner_release(hirari_engine_track_detach(table.get(), 32));
         }
-        table.publish(2, true);
-        assert_eq!(published_ids(&table.snapshot()), Vec::<u32>::new());
-        // The realtime callback may still be traversing the buffer it read.
-        assert_eq!(published_ids(&held), vec![31, 32]);
+        table.add(33, TRACK_TYPE_AUDIO);
+        for generation in 8..32 {
+            table.publish(generation, true);
+        }
+        assert_eq!(published_ids(&table.snapshot()), vec![33]);
+        assert!(unsafe { take_retired_tracks(table.get()) }.is_empty());
+        assert!(retained(&witness));
+        check.send(()).unwrap();
+        callback.join().unwrap();
+
+        drop(unsafe { take_retired_tracks(table.get()) });
+        assert!(!retained(&witness));
+        assert!(as_graph(table.get()).unwrap().retired_snapshots.is_empty());
     }
 
     #[test]
@@ -265,8 +285,11 @@
         unsafe {
             hirari_engine_reset_project(table.get(), null, null, null, null, buses, null, null)
         };
-        // The outgoing graph is released here rather than deferred to shutdown.
         assert_eq!(unsafe { hirari_engine_track_count(table.get()) }, 0);
+        assert!(retained(&bus.witness), "a reader may still hold the previous snapshot");
+        let retired = unsafe { take_retired_tracks(table.get()) };
+        assert_eq!(table.snapshot().track_count, 0);
+        drop(retired);
         assert!(!retained(&bus.witness));
         assert!(!unsafe { crate::bus_audio::hirari_bus_system_is_present(buses, 2) });
         unsafe { crate::bus_audio::hirari_bus_system_destroy(buses) };

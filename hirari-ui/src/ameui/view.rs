@@ -1,8 +1,6 @@
 //! View composition for the AmeUI shell.
 use super::*;
-use crate::ameui::shell::draw_piano::{
-    lane_y_for_velocity, velocity_bar_x,
-};
+use crate::ameui::shell::draw_piano::{lane_y_for_velocity, velocity_bar_x};
 
 fn frosted_glass(radius: f32) -> ame_ui::view::MaterialSpec {
     ame_ui::view::MaterialSpec {
@@ -28,44 +26,52 @@ fn frosted_frame(
     spacing: u32,
     blur: u32,
 ) -> View {
-    let panel = View::CardStyled {
-        top_radius: None,
-        bottom_radius: None,
+    ame_kit::glass_panel(
         children,
-        padding: Some(padding),
-        spacing: Some(spacing),
-        hover_color: Some("#211F31".to_owned()),
-        hover_border_color: Some("#5A516F".to_owned()),
-        hover_duration_ms: Some(220),
-        hover_easing: Some(ame_ui::view::Easing::EaseOutCubic),
-        hover_elevation: Some(4.0),
-        hover_strength: Some(0.10),
-        hover_scale: None,
-        background_color: Some(background.to_owned()),
-        border_color: Some(border.to_owned()),
-        radius: Some(radius),
-        border: Some(true),
-        corner_smoothing: Some(0.35),
-        shadows: Some(ame_ui::view::ShadowEffects {
-            inner: None,
-            soft: Some(ame_ui::view::SoftShadowSpec::new(
-                [0.0, 2.0],
-                4.0,
-                12,
-                10.0,
-                7,
-            )),
-        }),
-    };
-    View::backdrop_blur(blur, panel).material(frosted_glass(radius))
+        ame_kit::GlassPanelStyle {
+            background,
+            border,
+            hover_colors: ["#211F31", "#5A516F"],
+            padding,
+            spacing,
+            blur,
+            material: frosted_glass(radius),
+        },
+    )
+}
+
+fn stereo_output_meter(width: u32, left: f32, right: f32) -> View {
+    ame_kit::segmented_stereo_meter(
+        [width, 25],
+        [left, right],
+        ame_kit::StereoMeterPalette {
+            background: "#171522",
+            unlit: "#262539",
+            signal: "#6bd9af",
+            high: "#e9c66a",
+            peak: "#ef8774",
+        },
+    )
 }
 
 fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: State<bool>) -> View {
-    let button = ButtonView::new(label)
-        .content(View::HStack(vec![
-            icon(glyph).frame(Some(16), Some(16)),
+    let content = View::AlignedStack {
+        axis: ame_ui::view::StackAxis::Horizontal,
+        spacing: 6,
+        align_items: ame_ui::view::CrossAlignment::Center,
+        children: vec![
+            icons::sized_icon(glyph, 16),
             View::Text(label.to_owned()).font_size(11),
-        ]))
+        ],
+    }
+    .padding_insets(ame_ui::view::EdgeInsets {
+        left: 9,
+        right: 9,
+        top: 0,
+        bottom: 0,
+    });
+    let button = ButtonView::new(label)
+        .content(ame_kit::button_glyph(content))
         .tooltip(label)
         .action_id(action)
         .on_press(move |_| state.set(!state.get()));
@@ -77,67 +83,32 @@ fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: Sta
 }
 
 impl HirariAmeApp {
+    pub(in crate::ameui) fn arrange_desk_widths(&self) -> (u32, u32, u32) {
+        let width = self.viewport_width.get();
+        let browser = (width * 143 / 1000).clamp(132, 224);
+        let inspector = (width * 16 / 100).clamp(174, 228);
+        let center = width.saturating_sub(browser + inspector + 16);
+        (browser, center, inspector)
+    }
+
     fn describe(&mut self) -> View {
         let project_bar = self.project_bar_view();
         if self.show_genesis.get() {
             let mut template_buttons = Vec::new();
-            for (label, template) in [
-                ("ELECTRONIC", "ELECTRONIC"),
-                ("CINEMATIC SCORE", "CINEMATIC SCORE"),
-                ("ATMOS MASTERING", "ATMOS MASTERING"),
-                ("VOICE-OVER PRO", "VOICE-OVER PRO"),
+            for label in [
+                "ELECTRONIC",
+                "CINEMATIC SCORE",
+                "ATMOS MASTERING",
+                "VOICE-OVER PRO",
+                "BLANK",
             ] {
-                let template_core = self.core.clone();
-                let template_selected = self.selected_clip.clone();
-                let template_track = self.piano_track.clone();
-                let template_status = self.status.clone();
-                let template_show = self.show_genesis.clone();
-                let template_name = template.to_string();
-                let button = ButtonView::new(label)
-                    .action_id(format!("genesis.template.{label}"))
-                    .secondary()
-                    .on_press(move |_| {
-                        let Some(core) = &template_core else { return };
-                        match create_template_project(core, &template_name) {
-                            Ok(()) => {
-                                template_selected.set(None);
-                                if template_name == "ELECTRONIC" {
-                                    if let Some(track) = parse_arrange_tracks(
-                                        &core.get_project_layout_json(),
-                                        |samples| core.samples_to_beats(samples),
-                                    )
-                                    .into_iter()
-                                    .find(|track| track.name == "Vocals")
-                                    {
-                                        template_track.set(track.id);
-                                    }
-                                }
-                                template_show.set(false);
-                                template_status.set(format!("STARTED {template_name}"));
-                            }
-                            Err(error) => {
-                                template_status.set(format!("TEMPLATE FAILED: {error}"));
-                            }
-                        }
-                    });
-                template_buttons.push(button.into());
+                template_buttons.push(
+                    ButtonView::new(label)
+                        .action_id(format!("genesis.template.{label}"))
+                        .secondary()
+                        .into(),
+                );
             }
-            let blank_core = self.core.clone();
-            let blank_selected = self.selected_clip.clone();
-            let blank_status = self.status.clone();
-            let blank_show = self.show_genesis.clone();
-            let blank_button = ButtonView::new("BLANK")
-                .action_id("genesis.template.BLANK")
-                .secondary()
-                .on_press(move |_| {
-                    if let Some(core) = &blank_core {
-                        core.new_project();
-                        blank_selected.set(None);
-                        blank_show.set(false);
-                        blank_status.set("NEW PROJECT".to_owned());
-                    }
-                });
-            template_buttons.push(blank_button.into());
             let mut recent_buttons: Vec<View> = Vec::new();
             for project in crate::ui_shared::recent_projects::load_recent_projects() {
                 let open_pending = self.pending_open.clone();
@@ -170,7 +141,11 @@ impl HirariAmeApp {
                 View::Caption("RECENT PROJECTS".to_owned()),
                 View::HStack(recent_buttons),
             ]);
-            return View::VStack(vec![project_bar, genesis]);
+            return self.with_project_confirmation(View::VStack(vec![
+                project_bar,
+                genesis,
+                self.recording_recovery_card(),
+            ]));
         }
         let export_card = self.export_card_view();
         let diagnostics_card = self.diagnostics_card_view();
@@ -188,10 +163,8 @@ impl HirariAmeApp {
         let flex_card = self.flex_card_view();
         let stacks_card = self.stacks_card_view();
         let comping_card = self.comping_card_view();
-        let (transport, transport_accessories) = self.transport_view();
         let master_card = self.master_card_view();
         let audio_card = self.audio_settings_view();
-        let arrange_toolbar = self.arrange_toolbar_view();
         let mut inspector = self.clip_inspector_view();
         let plugin_strip = self.plugin_strip_view();
         let piano_selector = self.piano_selector_view();
@@ -202,17 +175,17 @@ impl HirariAmeApp {
         // Each major DAW area gets its own page so secondary tools do not
         // stretch the arrangement into one endless dashboard.
         let active_screen = self.workspace_screen.get();
+        let transport_feedback = self.transport_feedback.get();
         let viewport_height = self.viewport_height.get().max(480);
-        let arrange_page_height = viewport_height.saturating_sub(132).max(535);
-        let mixer_dock_height = viewport_height
-            .saturating_mul(248)
-            .checked_div(1000)
-            .unwrap_or(208)
-            .clamp(215, 323);
-        let upper_height = arrange_page_height
-            .saturating_sub(mixer_dock_height.saturating_add(9))
-            .max(323);
-        let mixer_card_height = mixer_dock_height.saturating_sub(20).max(160);
+        let notice_height = 28;
+        let arrange_page_height = viewport_height.saturating_sub(105 + notice_height);
+        let mixer_dock_height = (arrange_page_height * 29 / 100).clamp(188, 294);
+        let upper_height = arrange_page_height.saturating_sub(mixer_dock_height + 8);
+        let mixer_card_height = mixer_dock_height.saturating_sub(12);
+        let viewport_width = self.viewport_width.get();
+        // Keep the labeled workspace tabs only once the transport has enough
+        // room for its full set of controls and readouts.
+        let compact_header = viewport_width < 1_315;
         let mut tabs = Vec::new();
         for (screen, label, glyph) in [
             ("ARRANGE", "Arrange", "arrangement"),
@@ -222,24 +195,25 @@ impl HirariAmeApp {
             ("PLUGINS", "Browse", "library"),
         ] {
             let is_active = active_screen == screen;
-            // Explicit spacing 0 and a 16px glyph: the HStack default 10px
-            // gap made "Arrange" overflow its grown slot and truncate.
-            let content = if !label.is_empty() {
-                View::Stack {
+            // Keep the narrow workspace bar icon-only. In the wide bar the
+            // icon and label share one centered group within each tab.
+            let content = if !compact_header {
+                View::AlignedStack {
                     axis: ame_ui::view::StackAxis::Horizontal,
                     spacing: 4,
+                    align_items: ame_ui::view::CrossAlignment::Center,
                     children: vec![
-                        icon(glyph).frame(Some(16), Some(16)),
+                        icons::sized_icon(glyph, 16),
                         View::Text(label.to_owned()).font_size(13),
                     ],
                 }
             } else {
-                icon(glyph)
+                icons::sized_icon(glyph, 18)
             };
-            let button = ButtonView::new(if label.is_empty() { screen } else { label })
-                .content(content)
+            let button = ButtonView::new(label)
+                .content(ame_kit::button_glyph(content))
                 .small()
-                .tooltip(if label.is_empty() { screen } else { label })
+                .tooltip(label)
                 .action_id(format!("workspace.{}", screen.to_ascii_lowercase()));
             let button = if is_active {
                 button.primary()
@@ -290,13 +264,20 @@ impl HirariAmeApp {
                 "arrangement",
             ),
         };
-        // 44%: the readout row (see transport.rs) needs ~640px of content
-        // width; anything smaller wrapped the BAR·BEAT·TICK caption. The 540
-        // floor keeps the fixed top row (nav + transport + output plus
-        // spacers) inside a 1240px window: with the old 680 floor the row
-        // over-constrained and flex-crushed the LINK button under the
-        // neighboring tab (its icon then painted across the tab label).
-        let transport_width = (self.viewport_width.get().saturating_mul(44) / 100).clamp(540, 840);
+        let nav_width = if compact_header {
+            174
+        } else {
+            (viewport_width * 26 / 100).clamp(344, 416)
+        };
+        let output_width = if compact_header {
+            124
+        } else {
+            (viewport_width * 16 / 100).clamp(158, 234)
+        };
+        let transport_width = viewport_width
+            .saturating_sub(nav_width + output_width + 112)
+            .min(680);
+        let (transport, transport_accessories) = self.transport_view(transport_width);
         let transport_surface = View::Svg {
             source: include_str!("../../resources/transport/transport_surface.svg").to_owned(),
             width: transport_width,
@@ -309,25 +290,14 @@ impl HirariAmeApp {
         let transport_content = View::Padding {
             insets: ame_ui::view::EdgeInsets {
                 top: 3,
-                right: 14,
+                right: 10,
                 bottom: 3,
-                left: 14,
+                left: 10,
             },
             child: Box::new(transport),
         };
         let transport_frame = View::ZStack(vec![transport_surface, transport_content])
             .frame(Some(transport_width), Some(56));
-        // 470px: five labeled tabs (icon + text, ~90px each) must fit without
-        // truncating "Arrange"; the old 410px cap flex-compressed the labels
-        // into "Arra…".
-        let nav_width = self
-            .viewport_width
-            .get()
-            .saturating_mul(26)
-            .checked_div(100)
-            .unwrap_or(313)
-            .clamp(320, 470);
-        // Explicit spacing: the HStack default 10px gap truncated tab labels.
         let workspace_frame = frosted_frame(
             vec![View::Stack {
                 axis: ame_ui::view::StackAxis::Horizontal,
@@ -342,11 +312,6 @@ impl HirariAmeApp {
             14,
         )
         .frame(Some(nav_width), Some(40));
-        let link_button = ButtonView::new("LINK")
-            .content(icon("link").frame(Some(18), Some(18)))
-            .small()
-            .secondary();
-        let output_width = (self.viewport_width.get().saturating_mul(16) / 100).clamp(200, 280);
         let master_page = self.workspace_screen.clone();
         let master_button = ButtonView::new("MASTER")
             .content(View::Svg {
@@ -360,72 +325,36 @@ impl HirariAmeApp {
             .tooltip("Open master and monitoring")
             .secondary()
             .on_press(move |_| master_page.set("MASTER".to_owned()));
-        let output_meter = View::HStack(vec![
-            View::Svg {
-                source: include_str!("../../resources/icons/output_meter.svg").to_owned(),
-                width: 180,
-                height: 28,
-                fit: ame_ui::view::ImageFit::Contain,
-                primary: None,
-                secondary: None,
-            },
-            master_button.into(),
-        ])
-        .frame(Some(output_width), Some(48));
-        // Explicit spacing 0: View::HStack carries a default 10px gap which
-        // added 70px across this row and flex-crushed the zero-min-width
-        // LINK button to 14px, painting its 18px icon over the Browse tab.
-        // The fixed spacers below own all separation.
-        let top_controls = View::Stack {
+        let output_meter = View::Stack {
             axis: ame_ui::view::StackAxis::Horizontal,
-            spacing: 0,
+            spacing: 5,
             children: vec![
-            View::Padding {
-                insets: ame_ui::view::EdgeInsets {
-                    top: 10,
-                    right: 0,
-                    bottom: 0,
-                    left: 14,
-                },
-                child: Box::new(workspace_frame),
-            },
-            View::Spacer.frame(Some(24), None),
-            View::Padding {
-                insets: ame_ui::view::EdgeInsets {
-                    top: 10,
-                    right: 0,
-                    bottom: 0,
-                    left: 0,
-                },
-                // Framed slot: a Frame keeps flex_shrink 0, so an
-                // over-constrained row cannot crush the button below its
-                // 18px icon (which would then paint over the neighboring
-                // tab). The crush bit us at narrow window widths.
-                child: Box::new(View::from(link_button).frame(Some(34), Some(28))),
-            },
-            View::Spacer.frame(Some(19), None),
-            transport_frame,
-            View::Padding {
-                insets: ame_ui::view::EdgeInsets {
-                    top: 10,
-                    right: 0,
-                    bottom: 0,
-                    left: 8,
-                },
-                child: Box::new(transport_accessories),
-            },
-            View::Spacer,
-            View::Padding {
-                insets: ame_ui::view::EdgeInsets {
-                    top: 10,
-                    right: 0,
-                    bottom: 0,
-                    left: 0,
-                },
-                child: Box::new(output_meter),
-            },
+                stereo_output_meter(
+                    output_width.saturating_sub(47),
+                    self.true_peak_l.get(),
+                    self.true_peak_r.get(),
+                ),
+                View::from(master_button).frame(Some(42), Some(42)),
             ],
         }
+        .frame(Some(output_width), Some(44));
+        let top_controls = View::Stack {
+            axis: ame_ui::view::StackAxis::Horizontal,
+            spacing: 8,
+            children: vec![
+                workspace_frame,
+                transport_frame,
+                transport_accessories,
+                View::Spacer,
+                output_meter,
+            ],
+        }
+        .padding_insets(ame_ui::view::EdgeInsets {
+            top: 0,
+            right: 8,
+            bottom: 0,
+            left: 8,
+        })
         .frame(None, Some(58));
         let project_frame =
             frosted_frame(vec![project_bar], "#1B1728E8", "#45405D", 14.0, 5, 8, 18)
@@ -434,8 +363,38 @@ impl HirariAmeApp {
             project_frame,
             View::Spacer.frame(None, Some(7)),
             top_controls,
-            View::Spacer.frame(None, Some(11)),
         ];
+        let notice_visible = transport_feedback.is_some();
+        let feedback = self.transport_feedback.clone();
+        let dismiss = ButtonView::new("Dismiss")
+            .action_id("transport.feedback.dismiss")
+            .small()
+            .ghost()
+            .disabled(
+                !notice_visible || self.recording_active.get() || self.recording_processing.get(),
+            )
+            .on_press(move |_| feedback.set(None));
+        let notice = View::HStack(vec![
+            icon("waveform").frame(Some(16), Some(16)),
+            View::Caption(transport_feedback.unwrap_or_default()).font_size(12),
+            View::Spacer,
+            View::from(dismiss)
+                .opacity(
+                    if self.recording_active.get() || self.recording_processing.get() {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                )
+                .into(),
+        ]);
+        // Keep the same layout nodes while recording feedback changes.
+        shell_views.push(
+            frosted_frame(vec![notice], "#2B2236F5", "#594866", 8.0, 0, 12, 8)
+                .frame(None, Some(notice_height))
+                .opacity(if notice_visible { 1.0 } else { 0.0 })
+                .into(),
+        );
         let page_heading = View::Card(vec![View::HStack(vec![
             icon(screen_icon),
             // Title and summary on one baseline row: the stacked layout spent
@@ -450,71 +409,83 @@ impl HirariAmeApp {
         ])]);
         let mut page_views = vec![page_heading];
 
-        let add_track_core = self.core.clone();
-        let add_track_tracks = self.tracks.clone();
-        let add_track_selection = self.piano_track.clone();
-        let add_track_clip = self.selected_clip.clone();
-        let add_track_status = self.status.clone();
-        let add_track_locked = self.arrange_locked.get();
-        let add_track_button = ButtonView::new("")
-            .content(icon("add").frame(Some(16), Some(16)))
-            .small()
-            .ghost()
-            .tooltip(if add_track_locked {
-                "Unlock arrangement to add a track"
-            } else {
-                "Add audio track"
-            })
-            .action_id("arrange.add_track")
-            .on_press(move |_| {
-                if add_track_locked {
-                    return;
-                }
-                let Some(core) = &add_track_core else { return };
-                let track_id = core.add_track(0);
-                if track_id == 0 {
-                    return;
-                }
-                add_track_tracks.set(parse_arrange_tracks(
-                    &core.get_project_layout_json(),
-                    |samples| core.samples_to_beats(samples),
-                ));
-                add_track_selection.set(track_id);
-                add_track_clip.set(None);
-                add_track_status.set("TRACK ADDED".to_owned());
-            });
-        let add_track_header_width = if self.arrange_geometry.header_width > 0.0 {
-            self.arrange_geometry.header_width.round() as u32
+        let add_track = |instrument| {
+            let core = self.core.clone();
+            let tracks = self.tracks.clone();
+            let selection = self.piano_track.clone();
+            let clip = self.selected_clip.clone();
+            let status = self.status.clone();
+            let locked = self.arrange_locked.clone();
+            let label = if instrument { "Add instrument track" } else { "Add audio track" };
+            ButtonView::new(label)
+                .content(icons::centered_button_icon(
+                    if instrument { "piano" } else { "add" },
+                    28,
+                    23,
+                ))
+                .small()
+                .ghost()
+                .disabled(locked.get())
+                .tooltip(label)
+                .action_id(if instrument { "arrange.add_instrument" } else { "arrange.add_track" })
+                .on_press(move |_| {
+                    if locked.get() {
+                        return;
+                    }
+                    let Some(core) = &core else { return };
+                    let track_id = if instrument { core.add_instrument_track() } else { core.add_audio_track() };
+                    if track_id == 0 {
+                        status.set("TRACK COULD NOT BE ADDED".to_owned());
+                        return;
+                    }
+                    tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                    selection.set(track_id);
+                    clip.set(None);
+                    status.set(if instrument { "INSTRUMENT TRACK ADDED" } else { "AUDIO TRACK ADDED" }.to_owned());
+                })
+        };
+        let measured = self.arrange_header_width.get();
+        let add_track_header_width = if measured > 0 {
+            measured
         } else {
-            230
+            let (_, center, _) = self.arrange_desk_widths();
+            arrange_canvas_geometry(center.saturating_sub(8) as f32, 0.0, 1.0, 0, 1.0, 0.0)
+                .header_width as u32
         };
         let add_track_footer = View::HStack(vec![
-            View::HStack(vec![View::Spacer, add_track_button.into(), View::Spacer])
-                .frame(Some(add_track_header_width), Some(28)),
+            View::Stack {
+                axis: ame_ui::view::StackAxis::Horizontal,
+                spacing: 3,
+                children: vec![View::Spacer, add_track(false).into(), add_track(true).into(), View::Spacer],
+            }
+                .frame(Some(add_track_header_width), Some(23)),
             View::Spacer,
         ])
-        .frame(None, Some(28));
+        .frame(None, Some(23));
+        let lane_view_height = upper_height.saturating_sub(113).max(100);
+        let lane_count = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .filter(|track| !matches!(track.kind.trim(), "Bus" | "Aux"))
+                .count()
+        }) as u32;
+        let lane_content_height = (32 + lane_count * 24).clamp(lane_view_height, 32_768);
+        self.arrange_canvas_scrolls = lane_content_height > lane_view_height;
+        let canvas = View::canvas("arrange").frame(None, Some(lane_content_height));
+        let arrange_lanes = if self.arrange_canvas_scrolls {
+            View::ScrollView {
+                height: lane_view_height,
+                follow_bottom: false,
+                scroll_to: None,
+                children: vec![canvas],
+            }
+        } else {
+            canvas
+        };
         let arrange_workspace = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 2,
-            children: vec![
-                arrange_timeline,
-                View::canvas("arrange").frame(
-                    None,
-                    Some(if viewport_height > 800 {
-                        upper_height.saturating_sub(117).max(300)
-                    } else if self.compact_layout.get() {
-                        if self.narrow_layout.get() {
-                            152
-                        } else {
-                            212
-                        }
-                    } else {
-                        282
-                    }),
-                ),
-                add_track_footer,
-            ],
+            children: vec![arrange_timeline, arrange_lanes, add_track_footer],
         };
         let waveform_card = View::Card(vec![View::VStack(vec![
             View::HStack(vec![
@@ -561,17 +532,20 @@ impl HirariAmeApp {
                         self.show_snapshots.get(),
                         self.show_snapshots.clone(),
                     ),
+                    panel_toggle(
+                        "CHANNEL CONTROLS",
+                        "automation",
+                        "mixer.controls.toggle",
+                        self.show_native_mixer_controls.get(),
+                        self.show_native_mixer_controls.clone(),
+                    ),
                 ]));
-                // The full mixer is the same editable vector desk used by
-                // the arrange dock, expanded to use the entire page height
-                // and width. On narrow windows keep the native scrollable
-                // controls so every fader remains comfortably targetable.
-                if self.narrow_layout.get() {
+                if self.show_native_mixer_controls.get() {
                     page_views.push(self.mixer_strips_view());
                     page_views.push(master_card);
                 } else {
                     let mixer_height = viewport_height.saturating_sub(288).max(360);
-                    page_views.push(View::canvas("mixer_dock").frame(None, Some(mixer_height)));
+                    page_views.push(self.mixer_desk_view(viewport_width, mixer_height));
                 }
                 if self.show_sends.get() {
                     page_views.push(sends_card);
@@ -636,6 +610,7 @@ impl HirariAmeApp {
             }
             "AUDIO" => {
                 page_views.extend([waveform_card, audio_edit_card, flex_card, comping_card]);
+                page_views.push(self.recording_recovery_card());
                 page_views.push(openutau_card);
             }
             "PLUGINS" => {
@@ -754,9 +729,11 @@ impl HirariAmeApp {
                     ),
                 ]));
                 page_views.extend([
+                    export_card,
+                    self.recording_recovery_card(),
                     View::grid(2, 12, vec![tempo_card, markers_card]),
-                    View::grid(2, 12, vec![export_card, stacks_card]),
                     View::grid(2, 12, vec![audio_card, video_card]),
+                    stacks_card,
                 ]);
                 if self.show_diagnostics.get() {
                     page_views.push(diagnostics_card);
@@ -782,16 +759,39 @@ impl HirariAmeApp {
         if let Some(core) = &self.core {
             let params_track = tracks
                 .iter()
-                .find(|track| track.id == self.piano_track.get());
+                .find(|track| active_screen == "PLUGINS" && track.id == self.piano_track.get());
             if let Some(track) = params_track {
                 let params_track_id = track.id;
                 let plugin_count = track.plugin_types.len() as u32;
                 if plugin_count > 0 {
                     let plugin_index = self.selected_plugin.get().min(plugin_count - 1);
-                    let count = core
-                        .get_plugin_parameter_count(params_track_id, plugin_index)
-                        .min(32);
-                    if count > 0 {
+                    let mut parameters =
+                        core.get_plugin_parameter_controls(params_track_id, plugin_index);
+                    if !parameters.is_empty() {
+                        for parameter in &mut parameters {
+                            if parameter.name.trim().is_empty() {
+                                parameter.name = format!("Parameter {}", parameter.id);
+                            }
+                        }
+                        let query = self.plugin_parameter_query.get();
+                        let needle = query.trim().to_lowercase();
+                        if !needle.is_empty() {
+                            parameters.retain(|parameter| {
+                                parameter.name.to_lowercase().contains(&needle)
+                            });
+                        }
+                        let count = parameters.len();
+                        const PARAMETERS_PER_PAGE: usize = 20;
+                        let last_page = count.saturating_sub(1) / PARAMETERS_PER_PAGE;
+                        let page = self
+                            .plugin_parameter_page
+                            .get()
+                            .filter(|&(track, insert, _)| {
+                                track == params_track_id && insert == plugin_index
+                            })
+                            .map_or(0, |(_, _, page)| page.min(last_page));
+                        let first = page * PARAMETERS_PER_PAGE;
+                        let end = (first + PARAMETERS_PER_PAGE).min(count);
                         let param_locked = self.arrange_locked.get();
                         let param_title = format!(
                             "PARAMETERS · {}",
@@ -801,17 +801,13 @@ impl HirariAmeApp {
                             )
                         );
                         let mut param_rows: Vec<View> = Vec::new();
-                        for parameter_id in 0..count {
-                            let name = core.get_plugin_parameter_name(
-                                params_track_id,
-                                plugin_index,
-                                parameter_id,
-                            );
-                            let label = if name.trim().is_empty() {
-                                format!("Parameter {parameter_id}")
-                            } else {
-                                name
-                            };
+                        for parameter in &parameters[first..end] {
+                            let parameter_id = parameter.id;
+                            let label = parameter.name.clone();
+                            if parameter.read_only {
+                                param_rows.push(View::Caption(format!("{label} · Read only")));
+                                continue;
+                            }
                             let value = core
                                 .get_plugin_parameter(params_track_id, plugin_index, parameter_id)
                                 .clamp(0.0, 1.0);
@@ -963,17 +959,59 @@ impl HirariAmeApp {
                                 });
                             preset_buttons.push(preset_button.into());
                         }
-                        if active_screen == "PLUGINS" {
-                            page_views.push(View::Card(vec![View::VStack(vec![
-                                View::HStack(vec![
-                                    icon("tuning"),
-                                    View::Text(param_title),
-                                    View::Spacer,
-                                    View::HStack(preset_buttons),
-                                ]),
-                                View::grid(2, 10, param_rows),
-                            ])]));
+                        let mut panel = vec![View::HStack(vec![
+                            icon("tuning"),
+                            View::Text(param_title),
+                            View::Spacer,
+                            View::HStack(preset_buttons),
+                        ])];
+                        let search_query = self.plugin_parameter_query.clone();
+                        let search_page = self.plugin_parameter_page.clone();
+                        let search = TextFieldView::new(query, "Find a parameter")
+                            .change_action_id("plugin.params.search")
+                            .on_change(move |value| {
+                                search_query.set(value);
+                                search_page.set(None);
+                            });
+                        panel.push(search.into());
+                        if last_page > 0 {
+                            let previous_page = self.plugin_parameter_page.clone();
+                            let next_page = self.plugin_parameter_page.clone();
+                            let previous = ButtonView::new("Previous")
+                                .action_id("plugin.params.previous")
+                                .secondary()
+                                .disabled(page == 0)
+                                .on_press(move |_| {
+                                    previous_page.set(Some((
+                                        params_track_id,
+                                        plugin_index,
+                                        page.saturating_sub(1),
+                                    )));
+                                });
+                            let next = ButtonView::new("Next")
+                                .action_id("plugin.params.next")
+                                .secondary()
+                                .disabled(page == last_page)
+                                .on_press(move |_| {
+                                    next_page.set(Some((
+                                        params_track_id,
+                                        plugin_index,
+                                        (page + 1).min(last_page),
+                                    )));
+                                });
+                            panel.push(View::HStack(vec![
+                                View::Caption(format!("{}–{end} / {count}", first + 1)),
+                                View::Spacer,
+                                previous.into(),
+                                next.into(),
+                            ]));
                         }
+                        if param_rows.is_empty() {
+                            panel.push(View::Caption("No matching parameters".to_owned()));
+                        } else {
+                            panel.push(View::grid(2, 10, param_rows));
+                        }
+                        page_views.push(View::Card(vec![View::VStack(panel)]));
                     }
                 }
             }
@@ -1089,8 +1127,6 @@ impl HirariAmeApp {
                     .ghost();
                 let button: View = if label == "Library" {
                     View::CardStyled {
-                        top_radius: None,
-                        bottom_radius: None,
                         children: vec![button.ghost().into()],
                         padding: Some(1),
                         spacing: Some(0),
@@ -1269,13 +1305,7 @@ impl HirariAmeApp {
                 spacing: 3,
                 children: browser_items,
             };
-            let browser_width = self
-                .viewport_width
-                .get()
-                .saturating_mul(143)
-                .checked_div(1000)
-                .unwrap_or(152)
-                .clamp(148, 224);
+            let (browser_width, center_width, inspector_width) = self.arrange_desk_widths();
             let browser_scroll = View::ScrollView {
                 height: arrange_page_height.saturating_sub(44),
                 follow_bottom: false,
@@ -1293,8 +1323,6 @@ impl HirariAmeApp {
             let inspector_panel = inspector
                 .take()
                 .unwrap_or_else(|| self.arrange_track_inspector_view(upper_height));
-            let inspector_width = self.viewport_width.get().saturating_mul(14) / 100;
-            let inspector_width = inspector_width.clamp(209, 260);
             let inspector_panel = frosted_frame(
                 vec![inspector_panel],
                 "#151522E8",
@@ -1305,75 +1333,44 @@ impl HirariAmeApp {
                 18,
             )
             .frame(Some(inspector_width), Some(upper_height));
-            let center = View::Stack {
-                axis: ame_ui::view::StackAxis::Vertical,
-                spacing: 0,
-                children: vec![
-                    frosted_frame(
-                        vec![arrange_toolbar],
-                        "#201A31E8",
-                        "#49435F",
-                        12.0,
-                        6,
-                        6,
-                        14,
-                    )
-                    .frame(None, Some(44)),
-                    frosted_frame(
-                        vec![View::Padding {
-                            insets: ame_ui::view::EdgeInsets {
-                                top: 2,
-                                right: 14,
-                                bottom: 4,
-                                left: 6,
-                            },
-                            child: Box::new(arrange_workspace),
-                        }],
-                        "#171522E8",
-                        "#4B4465",
-                        18.0,
-                        0,
-                        8,
-                        18,
-                    )
-                    .frame(None, Some(upper_height.saturating_sub(44))),
-                ],
+            let center = frosted_frame(
+                vec![View::Stack {
+                    axis: ame_ui::view::StackAxis::Vertical,
+                    spacing: 0,
+                    children: vec![self.arrange_toolbar_view(center_width), arrange_workspace],
+                }],
+                "#171522EE",
+                "#49435F",
+                12.0,
+                4,
+                0,
+                12,
+            )
+            .frame(Some(center_width), Some(upper_height));
+            let upper_desk = View::Stack {
+                axis: ame_ui::view::StackAxis::Horizontal,
+                spacing: 8,
+                children: vec![center, inspector_panel],
             }
-            .grow(1);
-            let upper_desk = View::HStack(vec![
-                center,
-                inspector_panel,
-                View::Spacer.frame(Some(6), Some(upper_height)),
-            ])
             .frame(None, Some(upper_height));
-            let mixer_empty_width = if self.narrow_layout.get() {
-                160
-            } else {
-                (self.viewport_width.get().saturating_mul(223) / 1000).clamp(320, 380)
-            };
-            let mixer_width = self.viewport_width.get().saturating_sub(browser_width + 8);
-            let mixer_channel_width = mixer_width.saturating_sub(mixer_empty_width + 43).max(420);
+            let mixer_width = center_width + inspector_width + 8;
+            let eq_width = (mixer_width * 255 / 1000).clamp(154, 368);
+            let mixer_channel_width = mixer_width.saturating_sub(eq_width + 20);
             let mixer_body = View::Stack {
                 axis: ame_ui::view::StackAxis::Horizontal,
-                spacing: 7,
+                spacing: 8,
                 children: vec![
-                    self.eq_dock_view(mixer_empty_width, mixer_card_height)
-                        .frame(Some(mixer_empty_width), Some(mixer_card_height)),
+                    self.eq_dock_view(eq_width, mixer_card_height)
+                        .frame(Some(eq_width), Some(mixer_card_height)),
                     self.mixer_dock_view(mixer_channel_width, mixer_card_height),
                 ],
-            }
-            .frame(
-                Some(mixer_width.saturating_sub(36)),
-                Some(mixer_card_height),
-            );
+            };
             let mixer_dock =
-                frosted_frame(vec![mixer_body], "#241E35E4", "#49415F", 16.0, 10, 18, 22).frame(
-                    Some(mixer_width.saturating_sub(16)),
-                    Some(mixer_dock_height),
-                );
+                frosted_frame(vec![mixer_body], "#211D30EE", "#49415F", 12.0, 6, 0, 12)
+                    .frame(Some(mixer_width), Some(mixer_dock_height));
             let right_desk = View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
-                spacing: 6,
+                spacing: 8,
                 children: vec![upper_desk, mixer_dock],
             }
             .frame(Some(mixer_width), Some(arrange_page_height));
@@ -1397,52 +1394,22 @@ impl HirariAmeApp {
             children: vec![View::VStack(page_views)],
         };
         // Keep the fixed shell shared; each workspace page owns its scroll state.
+        let page_key = if active_screen == "MIXER" && self.show_native_mixer_controls.get() {
+            "hirari.workspace.MIXER.controls".to_owned()
+        } else {
+            format!("hirari.workspace.{active_screen}")
+        };
         shell_views.push(View::keyed_zstack(vec![(
-            ame_ui::view::StableKey::from(format!("hirari.workspace.{active_screen}")),
+            ame_ui::view::StableKey::from(page_key),
             page,
         )]));
-        if self.close_confirm.get() {
-            let shell = View::Stack {
-                axis: ame_ui::view::StackAxis::Vertical,
-                spacing: 0,
-                children: shell_views,
-            };
-            // Modal unsaved-changes confirm: backdrop clicks cancel, the
-            // buttons decide. Buttons carry action ids only — the single
-            // implementations live in close_guard and run through on_event,
-            // so there is no duplicated save/exit logic in the view layer.
-            let save_button = ButtonView::new("SAVE").action_id("close.save");
-            let discard_button =
-                ButtonView::new("DISCARD").action_id("close.discard").secondary();
-            let cancel_button = ButtonView::new("CANCEL").action_id("close.cancel").secondary();
-            let dialog = View::Card(vec![View::VStack(vec![
-                View::Text("Unsaved changes".to_owned()).font_size(16),
-                View::Caption(
-                    "The project has edits that are not saved yet. Save them before closing?"
-                        .to_owned(),
-                ),
-                View::HStack(vec![
-                    View::Spacer,
-                    cancel_button.into(),
-                    discard_button.into(),
-                    save_button.into(),
-                ]),
-            ])]);
-            return View::Overlay {
-                base: Box::new(shell),
-                foreground: Box::new(dialog),
-                dismiss_action_id: Some("close.cancel".to_owned()),
-            };
-        }
-        View::Stack {
+        self.with_project_confirmation(View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
             children: shell_views,
-        }
+        })
     }
 }
-
-
 
 impl App for HirariAmeApp {
     fn window_config(&self) -> WindowConfig {
@@ -1466,7 +1433,7 @@ impl App for HirariAmeApp {
     /// overlay instead of discarding work.
     fn on_close_requested(&mut self) -> bool {
         self.request_close();
-        !self.close_confirm.get()
+        self.exit_requested.get()
     }
 
     fn full_bleed_layout(&self) -> bool {
@@ -1518,24 +1485,59 @@ impl App for HirariAmeApp {
     }
 
     fn on_event(&mut self, event: &AmeEvent) {
+        if self.freeze_track_name.get().is_some() {
+            match event {
+                AmeEvent::ActionInvoked { action_id, .. } if action_id == "freeze.cancel" => {
+                    self.cancel_freeze();
+                    return;
+                }
+                AmeEvent::AppMessage(_) | AmeEvent::Resized { .. } => {}
+                _ => return,
+            }
+        }
         match event {
             AmeEvent::AppMessage(message) => {
                 if message == "tick" {
                     self.poll_engine();
                 }
             }
-            // The close-confirm overlay: backdrop click and the CANCEL
-            // button both arrive as close.cancel; SAVE and DISCARD route
-            // through close_guard's single implementations.
-            AmeEvent::ActionInvoked { action_id, .. } if action_id == "close.cancel" => {
-                self.confirm_close_cancel();
-            }
-            AmeEvent::ActionInvoked { action_id, .. } if action_id == "close.save" => {
-                self.confirm_close_save();
-            }
-            AmeEvent::ActionInvoked { action_id, .. } if action_id == "close.discard" => {
-                self.confirm_close_discard();
-            }
+            AmeEvent::ActionInvoked { action_id, .. } => match action_id.as_str() {
+                "close.cancel" => self.confirm_close_cancel(),
+                "close.save" => self.confirm_close_save(),
+                "close.discard" => self.confirm_close_discard(),
+                "window.close" => self.request_close(),
+                "project.new" | "spotlight.new project" => {
+                    self.request_project_transition(ProjectTransition::New);
+                }
+                "export.render" | "spotlight.render master" => {
+                    self.choose_audio_export(AudioExportKind::Mix);
+                }
+                "export.bounce_selection" => self.choose_audio_export(AudioExportKind::Cycle),
+                "export.stems" => self.choose_audio_export(AudioExportKind::Stems),
+                "export.cancel" => self.cancel_audio_export(),
+                "project.save" | "spotlight.save project" => self.request_project_save(),
+                "arrange.delete_clip" => self.delete_arrange_clip(),
+                "project.recover" => {
+                    if let Some(path) = self.recovery_notice.clone() {
+                        self.request_project_transition(ProjectTransition::Recover(path));
+                    }
+                }
+                action => {
+                    if let Some(template) = action.strip_prefix("genesis.template.") {
+                        self.request_project_transition(ProjectTransition::Template(
+                            template.to_owned(),
+                        ));
+                    } else if let Some(track) = action.strip_prefix("inspector.render.") {
+                        if let Ok(track) = track.parse() {
+                            self.start_render_in_place(track);
+                        }
+                    } else if let Some(track) = action.strip_prefix("inspector.freeze.") {
+                        if let Ok(track) = track.parse() {
+                            self.toggle_track_freeze(track);
+                        }
+                    }
+                }
+            },
             AmeEvent::FileDropped { path, x, y } => {
                 self.on_file_dropped(path, *x, *y);
             }
@@ -1553,10 +1555,31 @@ impl App for HirariAmeApp {
         }
     }
 
+    fn has_global_shortcuts(&self) -> bool {
+        true
+    }
+
     /// App-wide shortcuts (parity: Space plays, L loops). The
     /// framework only calls this with no text editor focused, so the
     /// lyric field keeps Space/L as text input.
     fn on_shortcut(&mut self, key: &str, modifiers: KeyModifiers) -> bool {
+        if self.freeze_track_name.get().is_some() {
+            if key == "Named(Escape)" {
+                self.cancel_freeze();
+            }
+            return true;
+        }
+        if (modifiers.control || modifiers.super_key) && matches!(key, "s" | "S") {
+            if modifiers.shift {
+                if !self.close_confirm.get() {
+                    self.request_project_save_as();
+                }
+            } else {
+                self.request_project_save();
+            }
+            return true;
+        }
+
         if (modifiers.control || modifiers.super_key) && matches!(key, "k" | "K") {
             self.show_spotlight.set(!self.show_spotlight.get());
             return true;
@@ -1577,6 +1600,16 @@ impl App for HirariAmeApp {
         if modifiers.control || modifiers.alt || modifiers.super_key {
             return false;
         }
+        if matches!(key, "Named(Delete)" | "Named(Backspace)")
+            && self.workspace_screen.get() == "ARRANGE"
+            && self.selected_clip.get().is_some()
+            && !self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.delete_arrange_clip();
+            return true;
+        }
         // Click toggle, as Cubase's C.
         if matches!(key, "c" | "C") {
             if let Some(core) = &self.core {
@@ -1596,13 +1629,24 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        if self.recording_active.get()
+            && matches!(
+                key,
+                "l" | "L"
+                    | "Named(Left)"
+                    | "Named(Right)"
+                    | "Named(Return)"
+                    | "Named(Home)"
+                    | "Named(End)"
+            )
+        {
+            return true;
+        }
         match key {
             "Named(Space)" => {
-                if let Some(core) = &self.core {
-                    let playing = !self.playing.get();
-                    core.set_playing(playing);
-                    self.playing.set(playing);
-                }
+                self.transport_commands
+                    .borrow_mut()
+                    .push(TransportCommand::TogglePlay);
                 true
             }
             "l" | "L" => {
@@ -1661,10 +1705,7 @@ impl App for HirariAmeApp {
                     if let Some(track) = self.tracks.get().iter().find(|t| t.id == selected) {
                         if let Some(core) = &self.core {
                             core.set_mute(selected, !track.muted);
-                            self.tracks.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                         }
                     }
                 }
@@ -1676,10 +1717,7 @@ impl App for HirariAmeApp {
                     if let Some(track) = self.tracks.get().iter().find(|t| t.id == selected) {
                         if let Some(core) = &self.core {
                             core.set_solo(selected, !track.solo);
-                            self.tracks.set(parse_arrange_tracks(
-                                &core.get_project_layout_json(),
-                                |samples| core.samples_to_beats(samples),
-                            ));
+                            self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                         }
                     }
                 }
@@ -1706,8 +1744,15 @@ impl App for HirariAmeApp {
             let factor = (1.0 - event.delta_y / 400.0).clamp(0.25, 4.0) as f32;
             self.zoom_arrange_at(event.x as f32, factor);
         } else {
-            // Plain wheel scrolls the timeline (DAW convention), matching
-            // the timeline ruler's scroll direction and units.
+            if self.arrange_canvas_scrolls
+                && !event.modifiers.shift
+                && event.delta_y.abs() > event.delta_x.abs()
+            {
+                // Let the lane viewport consume vertical wheel input when
+                // the project has more rows than can be edited at this height.
+                return false;
+            }
+            // Horizontal or Shift-wheel pans time without moving the lanes.
             let timeline_end = self.timeline_end_beats.get();
             let slot_width = (self.arrange_bounds.2 - geometry.header_width).max(0.0);
             let visible = if geometry.px_per_beat > 0.0 {
@@ -1752,7 +1797,16 @@ impl App for HirariAmeApp {
     }
 
     fn view(&mut self) -> View {
-        self.describe()
+        let workspace = self.describe();
+        if let Some(name) = self.freeze_track_name.get() {
+            View::Overlay {
+                base: Box::new(workspace),
+                foreground: Box::new(View::Center(vec![self.freeze_progress_view(name)])),
+                dismiss_action_id: None,
+            }
+        } else {
+            workspace
+        }
     }
 
     /// Redraws canvases only when their inputs changed, using the landed
@@ -1765,21 +1819,42 @@ impl App for HirariAmeApp {
     fn canvas_cursor(&self, canvas_id: &str, x: f64, y: f64) -> Option<ame_ui::CursorIcon> {
         match canvas_id {
             "notation" => None,
+            "arrange_overview" => Some(ame_ui::CursorIcon::EwResize),
             "arrange" => {
+                if self.move_clip.is_some() {
+                    return Some(if self.clip_drop_track(y).is_some() && !self.arrange_locked.get() {
+                        ame_ui::CursorIcon::Grabbing
+                    } else {
+                        ame_ui::CursorIcon::NotAllowed
+                    });
+                }
                 let geometry = self.arrange_geometry;
                 if geometry.lane_height <= 0.0 || (y as f32) < geometry.ruler_height {
                     return None;
                 }
                 let lane = ((y as f32 - geometry.ruler_height) / geometry.lane_height) as usize;
                 let tracks = visible_arrange_tracks(self.tracks.get());
-                let track = tracks.get(lane)?.clone();
+                let track = tracks.get(lane)?;
+                if self.arrange_tool.get() == 1 && x >= f64::from(geometry.header_width) {
+                    return Some(if !self.arrange_locked.get()
+                        && geometry.midi_pencil_pitch(lane, track, y as f32).is_some()
+                    {
+                        ame_ui::CursorIcon::Crosshair
+                    } else {
+                        ame_ui::CursorIcon::NotAllowed
+                    });
+                }
                 let hit = clip_at(&tracks, &geometry, x as f32, y as f32);
                 let Some((_, clip_id)) = hit else {
                     return None;
                 };
                 let clip = track.clips.iter().find(|clip| clip.id == clip_id)?;
                 if clip.midi {
-                    return Some(ame_ui::CursorIcon::Pointer);
+                    return Some(if clip.midi_onsets.is_some() && !self.arrange_locked.get() {
+                        ame_ui::CursorIcon::Grab
+                    } else {
+                        ame_ui::CursorIcon::Pointer
+                    });
                 }
                 if (track.kind == "Audio" || track.kind == "Vocal")
                     && trim_edge_at(&geometry, clip, x as f32).is_some()
@@ -1827,7 +1902,6 @@ impl App for HirariAmeApp {
                     items.push(CanvasAccessibilityItem {
                         tooltip: None,
                         action: None,
-                        hovered: false,
                         label: track.name.clone(),
                         role: CanvasItemRole::Label,
                         x: 0.0,
@@ -1837,19 +1911,20 @@ impl App for HirariAmeApp {
                         value: Some(format!("{} · {} clips", track.kind, track.clips.len())),
                         selected: None,
                     });
+                    let mixed = track.has_mixed_clips();
                     for clip in &track.clips {
                         if items.len() >= MAX_ITEMS {
                             return items;
                         }
                         let start = geometry.x_for_beat(clip.start_beat);
                         let width = (clip.length_beats * geometry.px_per_beat).max(4.0) - 2.0;
-                        let height = (geometry.lane_height - 4.0).clamp(2.0, 42.0);
-                        let y = top + (geometry.lane_height - height) / 2.0;
+                        let (clip_top, clip_lane_height) = geometry.clip_lane(index, mixed, clip.midi);
+                        let height = (clip_lane_height - 4.0).clamp(2.0, 42.0);
+                        let y = clip_top + (clip_lane_height - height) / 2.0;
                         items.push(CanvasAccessibilityItem {
                             tooltip: None,
                             action: None,
-                            hovered: false,
-                            label: clip.name.clone(),
+                            label: if clip.midi { "MIDI clip".to_owned() } else { clip.name.clone() },
                             role: CanvasItemRole::Button,
                             x: start,
                             y,
@@ -1863,8 +1938,10 @@ impl App for HirariAmeApp {
                 items
             }
             "eq_dock" => {
+                use crate::ameui::shell::draw_eq::{
+                    eq_dock_parameters, EqDockGeometry, EqDockTarget,
+                };
                 use hirari_core_bridge::parametric_eq as eq_params;
-                use crate::ameui::shell::draw_eq::{eq_dock_parameters, EqDockGeometry, EqDockTarget};
                 let track_id = self
                     .selected_clip
                     .get()
@@ -1896,14 +1973,14 @@ impl App for HirariAmeApp {
                 let mut items = Vec::new();
                 for (band, (x, y)) in geometry.band_nodes(&parameters).iter().enumerate() {
                     let base = 2 + band * 4;
-                    let frequency = eq_params::from_normalized_parameter(base + 1, parameters[base + 1])
-                        .unwrap_or(100.0);
+                    let frequency =
+                        eq_params::from_normalized_parameter(base + 1, parameters[base + 1])
+                            .unwrap_or(100.0);
                     let gain = eq_params::from_normalized_parameter(base + 2, parameters[base + 2])
                         .unwrap_or(0.0);
                     items.push(CanvasAccessibilityItem {
                         tooltip: None,
                         action: None,
-                        hovered: false,
                         label: format!("EQ band {} {}", band + 1, describe(frequency, gain)),
                         role: CanvasItemRole::Button,
                         x: *x as f32,
@@ -1911,9 +1988,7 @@ impl App for HirariAmeApp {
                         width: 18.0,
                         height: 18.0,
                         value: None,
-                        selected: Some(
-                            dragged == Some(EqDockTarget::Band(band as u8)),
-                        ),
+                        selected: Some(dragged == Some(EqDockTarget::Band(band as u8))),
                     });
                 }
                 for (target, enabled_id, freq_id, label) in [
@@ -1939,7 +2014,6 @@ impl App for HirariAmeApp {
                     items.push(CanvasAccessibilityItem {
                         tooltip: None,
                         action: None,
-                        hovered: false,
                         label: format!(
                             "{label} {}{}",
                             describe(frequency, 0.0),
@@ -1973,7 +2047,6 @@ impl App for HirariAmeApp {
                     .map(|note| CanvasAccessibilityItem {
                         tooltip: None,
                         action: None,
-                        hovered: false,
                         label: format!(
                             "Note {} velocity {}",
                             midi_pitch_label(note.pitch),
@@ -2011,7 +2084,6 @@ impl App for HirariAmeApp {
                         items.push(CanvasAccessibilityItem {
                             tooltip: None,
                             action: None,
-                            hovered: false,
                             label: format!("Velocity bar {}", note.velocity),
                             role: CanvasItemRole::Button,
                             x: x as f32,
@@ -2057,7 +2129,19 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_pointer_event(&mut self, canvas_id: &str, event: CanvasPointerEvent) -> bool {
+        if self.freeze_track_name.get().is_some() {
+            return false;
+        }
         self.canvas_pointer_event_impl(canvas_id, event)
+    }
+
+    fn canvas_move_coalescing_ms(&self) -> Option<f64> {
+        // A held preview must paint even when the pointer moves just once.
+        if self.move_clip.is_some() || self.clip_fade_drag.is_some() || self.clip_gain_drag.is_some() {
+            None
+        } else {
+            Some(8.0)
+        }
     }
 
     fn draw_canvas(

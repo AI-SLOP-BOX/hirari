@@ -187,6 +187,7 @@ pub unsafe extern "C" fn hirari_region_store_draft_add(
         &draft.name,
         draft.state,
         audio,
+        next_region_audio_revision(),
         draft.clip,
         draft.notes,
         draft.history,

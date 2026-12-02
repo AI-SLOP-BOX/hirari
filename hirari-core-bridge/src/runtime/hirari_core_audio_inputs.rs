@@ -1,13 +1,14 @@
 impl HirariCore {
-    /// Canonical physical input assignments for recordable tracks. Device
-    /// identity and channel lists live outside the native graph, so this JSON is
-    /// the authoritative runtime view as well as the project persistence input.
-    pub fn audio_input_assignments_json(&self) -> String {
+    /// Canonical physical input assignments mirrored in the project document.
+    pub fn audio_input_assignments(&self) -> Vec<crate::project::TrackAudioInputAssignment> {
         self.audio_input_assignments
             .lock()
-            .ok()
-            .and_then(|assignments| serde_json::to_string(&*assignments).ok())
-            .unwrap_or_else(|| "[]".to_owned())
+            .map(|assignments| assignments.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn audio_input_assignments_json(&self) -> String {
+        serde_json::to_string(&self.audio_input_assignments()).unwrap_or_else(|_| "[]".to_owned())
     }
 
     /// Replace the complete assignment set after validating it against the
@@ -106,6 +107,7 @@ impl HirariCore {
         };
         if *current != candidate {
             *current = candidate;
+            engine.mark_project_layout_changed();
         }
         true
     }

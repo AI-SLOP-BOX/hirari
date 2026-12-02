@@ -1,7 +1,6 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 
-
 /// Velocity controller lane height, reserved at the bottom of the roll
 /// so note rows never extend into it. Piano-editor-local geometry: the
 /// engine-facing shared modules stay free of editor-specific layout.
@@ -253,8 +252,10 @@ impl HirariAmeApp {
             if x < x0 - 6.0 || x > x0 + width + 6.0 {
                 continue;
             }
-            let top_y =
-                f64::from(lane_y_for_velocity(f64::from(bounds.height) as f32, note.velocity)) + y0;
+            let top_y = f64::from(lane_y_for_velocity(
+                f64::from(bounds.height) as f32,
+                note.velocity,
+            )) + y0;
             let is_selected = selected == Some(global_index);
             let bar_alpha = if is_selected { 235_u8 } else { 150_u8 };
             scene.fill(
@@ -276,7 +277,11 @@ impl HirariAmeApp {
         context.draw_text_in_rect(
             scene,
             &bounds,
-            if self.piano_velocity_drag.is_some() { "VEL · DRAG" } else { "VELOCITY" },
+            if self.piano_velocity_drag.is_some() {
+                "VEL · DRAG"
+            } else {
+                "VELOCITY"
+            },
             x0 + 4.0,
             y0 + height - 12.0,
             64.0,

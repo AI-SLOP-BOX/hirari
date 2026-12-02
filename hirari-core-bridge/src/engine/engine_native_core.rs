@@ -4,6 +4,9 @@ use super::*;
 
 pub struct HirariUnifiedEngine {
     tracks_mutex: Box<Mutex<()>>,
+    /// Prevents format changes from reallocating buffers during freeze DSP.
+    pub(crate) freeze_format: Mutex<()>,
+    pub(crate) freeze_history_rejected: std::sync::atomic::AtomicBool,
     session: *mut c_void,
 }
 
@@ -16,6 +19,8 @@ impl HirariUnifiedEngine {
         install_native_host_tables();
         let mut engine = Box::new(HirariUnifiedEngine {
             tracks_mutex: Box::default(),
+            freeze_format: Mutex::default(),
+            freeze_history_rejected: Default::default(),
             session: ptr::null_mut(),
         });
         // SAFETY: `engine`'s address is stable inside its box and the mutex
@@ -27,6 +32,10 @@ impl HirariUnifiedEngine {
             )
         };
         engine.session = session;
+        let midi = engine.handle(H_MIDI_SNAPSHOT_STORE).cast::<crate::midi_note_edit::MidiSnapshotStore>();
+        if let Some(store) = unsafe { midi.as_ref() } {
+            store.bind_engine(engine.host());
+        }
         unsafe {
             crate::sandbox_recovery_runtime::hirari_sandbox_recovery_start(
                 engine.host(),
@@ -64,17 +73,30 @@ impl HirariUnifiedEngine {
         unsafe { crate::engine_track_table::hirari_engine_track_find(self.track_table(), tid) }
     }
 
-    /// The track in the published snapshot, read without the graph lock.
-    pub(crate) fn find_published_track(&self, tid: u32) -> *mut c_void {
-        let published = self.published_tracks();
-        if published.track_map.is_null() || tid >= MAX_TRACK_MAP {
-            return ptr::null_mut();
+    pub(crate) fn invalidate_midi_freezes(&self, tracks: &[u32]) {
+        let _lock = self.lock_tracks();
+        let mut invalidated = false;
+        for &id in tracks {
+            let track = self.find_track_locked(id);
+            let frozen = unsafe { crate::engine_track::hirari_track_storage(
+                track, crate::engine_track::STORAGE_FROZEN,
+            ) };
+            if unsafe { crate::track_frozen_store::hirari_track_frozen_store_is_frozen(frozen) } {
+                unsafe { crate::engine_track::hirari_track_begin_edit(track) };
+                invalidated = true;
+            }
         }
-        unsafe { *published.track_map.add(tid as usize) }
+        if invalidated {
+            // The device may already have staged the new events against the
+            // old freeze. Reconcile sustained notes on the next live block.
+            crate::engine_block_host::request_live_midi_reconciliation(self.block());
+        }
     }
 
-    /// The lock-free window onto the published graph.
+    /// Copies the metadata of the published graph under the graph lock.
+    /// The raw pointers may expire on the next publication.
     pub fn published_tracks(&self) -> crate::engine_track_table::HirariTrackSnapshot {
+        let _lock = self.lock_tracks();
         let mut published = crate::engine_track_table::HirariTrackSnapshot::default();
         unsafe {
             crate::engine_track_table::hirari_engine_track_snapshot(self.track_table(), &mut published)
@@ -210,9 +232,7 @@ impl HirariUnifiedEngine {
             crate::sidechain_route_store::hirari_sidechain_routes_clear(
                 self.handle(H_SIDECHAIN_ROUTES),
             );
-            // Keep old Track objects alive while a device callback may still
-            // hold the previous published pointers; the table destroys them at
-            // shutdown.
+            // Keep the previous graph alive through publication of the new one.
             crate::engine_track_table::hirari_engine_track_defer_all(self.track_table());
         }
         self.mark_project_layout_changed();
@@ -244,6 +264,8 @@ impl HirariUnifiedEngine {
             }
         }
         self.publish_track_snapshot_locked(true);
+        drop(_lock);
+        crate::engine_transport::stop_at_host(self.host());
     }
 
     /// Imports one region under the given track; the import policy and the
@@ -306,10 +328,9 @@ impl HirariUnifiedEngine {
         parameter: f32,
         enabled: bool,
     ) -> bool {
-        let track = self.find_published_track(tid);
-        if track.is_null() {
+        let Some(session) = crate::track_session::TrackSession::open(self.host(), tid) else {
             return false;
-        }
+        };
         let step = crate::region_processing_history::HirariEventStep {
             id: step_id,
             operation: operation.as_ptr(),
@@ -318,15 +339,15 @@ impl HirariUnifiedEngine {
             enabled,
         };
         unsafe {
-            crate::region_store::hirari_region_store_append_processing(track, rid, step)
+            crate::region_store::hirari_region_store_append_processing(session.track(), rid, step)
         }
     }
 
     /// Clears a region's processing history.
     pub fn clear_region_processing(&self, tid: u32, rid: u32) -> bool {
-        let track = self.find_published_track(tid);
-        !track.is_null()
-            && crate::region_store::hirari_region_store_clear_processing(track, rid)
+        crate::track_session::TrackSession::open(self.host(), tid).is_some_and(|session| {
+            crate::region_store::hirari_region_store_clear_processing(session.track(), rid)
+        })
     }
 
     /// The project's rendered waveform peaks for one region.
@@ -351,7 +372,6 @@ impl HirariUnifiedEngine {
     /// Runs one synchronous bounce after rebuilding the published snapshot, so
     /// a bounce can never observe an empty or stale track graph.
     pub fn bounce_project(&self, path: &str, format: u32) -> bool {
-        self.sync_structural_changes();
         unsafe {
             crate::bounce_driver::hirari_bounce_render_driver(
                 self.host(),
@@ -364,9 +384,7 @@ impl HirariUnifiedEngine {
         }
     }
 
-    /// Renders one sample range [start, end) to a file. The range is
-    /// armed on the session, consumed by the plan, and cleared after the
-    /// render so the session returns to whole-arrangement semantics.
+    /// Renders exactly one sample range [start, end) to a WAV file.
     pub fn bounce_project_range(
         &self,
         path: &str,
@@ -380,30 +398,42 @@ impl HirariUnifiedEngine {
         if !path_ok || end_sample <= start_sample {
             return false;
         }
-        self.sync_structural_changes();
-        let session = self.handle(H_BOUNCE_SESSION);
         unsafe {
-            crate::bounce_driver::hirari_bounce_session_set_range(
-                session,
-                1,
-                start_sample,
-                end_sample,
-            );
-        }
-        let completed = unsafe {
-            crate::bounce_driver::hirari_bounce_render_driver(
+            crate::bounce_driver::render_bounce_request(
                 self.host(),
-                session,
+                self.handle(H_BOUNCE_SESSION),
                 bounce_ops(),
                 path.as_ptr(),
                 path.len(),
                 format,
+                Some(start_sample..end_sample),
+                None,
+                false,
             )
-        };
-        unsafe {
-            crate::bounce_driver::hirari_bounce_session_set_range(session, 0, 0, 0);
         }
-        completed
+    }
+
+    pub(crate) fn bounce_stem(
+        &self,
+        path: &str,
+        format: u32,
+        stem: crate::bounce_driver::StemRenderOptions,
+        asynchronous: bool,
+    ) -> bool {
+        if crate::layout_gather::with_track_storage(self.host().cast_const(), stem.track_id, 0, |_| ())
+            .is_none()
+        {
+            return false;
+        }
+        crate::bounce_driver::render_stem(
+            self.handle(H_BOUNCE_SESSION),
+            self.host(),
+            bounce_ops(),
+            path,
+            format,
+            stem,
+            asynchronous,
+        )
     }
 
     /// Starts one bounce on the offline worker.
@@ -418,6 +448,22 @@ impl HirariUnifiedEngine {
                 format,
             )
         }
+    }
+
+    pub(crate) fn queue_project_export(
+        &self,
+        path: &str,
+        format: u32,
+        range: Option<std::ops::Range<u64>>,
+        tail_millis: u32,
+    ) -> bool {
+        crate::bounce_driver::queue_project_export(
+            self.handle(H_BOUNCE_SESSION), self.host(), bounce_ops(), path, format, range, tail_millis,
+        )
+    }
+
+    pub(crate) fn bounce_failure(&self) -> Option<&'static str> {
+        crate::bounce_driver::bounce_failure(self.handle(H_BOUNCE_SESSION))
     }
 
     pub fn get_bounce_progress(&self) -> f32 {
@@ -453,7 +499,7 @@ impl HirariUnifiedEngine {
     }
 
     pub fn set_articulation_map(&self, track_id: u32, _map_hash: u32) -> bool {
-        !self.find_published_track(track_id).is_null()
+        crate::track_session::TrackSession::open(self.host(), track_id).is_some()
     }
 
     /// The AI arrangement pass: project extent and section analysis are
@@ -521,6 +567,17 @@ impl HirariUnifiedEngine {
         let track = self.find_track_locked(bus_track_id);
         !track.is_null()
             && unsafe { crate::engine_track::hirari_track_type(track) } == TRACK_TYPE_BUS
+    }
+
+    pub(crate) fn midi_track_exists(&self, track_id: u32) -> bool {
+        matches!(self.track_type_for_id(track_id),
+            Some(crate::engine_track::TRACK_TYPE_MIDI | crate::engine_track::TRACK_TYPE_INSTRUMENT))
+    }
+
+    pub(crate) fn track_type_for_id(&self, track_id: u32) -> Option<u32> {
+        let _lock = self.lock_tracks();
+        let track = self.find_track_locked(track_id);
+        (!track.is_null()).then(|| unsafe { crate::engine_track::hirari_track_type(track) })
     }
 
     pub fn mark_project_state_changed(&self) {

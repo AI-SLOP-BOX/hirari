@@ -1,6 +1,6 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use super::draw_piano::{
-    PIANO_VELOCITY_LANE, velocity_at_lane_y, velocity_bar_x, velocity_note_at,
+    velocity_at_lane_y, velocity_bar_x, velocity_note_at, PIANO_VELOCITY_LANE,
 };
 use crate::ameui::*;
 
@@ -26,6 +26,7 @@ impl HirariAmeApp {
             && self.piano_canvas_height > 0.0
             && event.y <= f64::from(self.piano_canvas_height);
         match event.phase {
+            CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
             CanvasPointerPhase::Down => {
                 if in_lane {
                     let canvas_height = self.piano_canvas_height;
@@ -36,24 +37,18 @@ impl HirariAmeApp {
                     let visible: Vec<PianoNote> = notes
                         .iter()
                         .filter(|note| {
-                            note.track_id == track_id
-                                && !(drum && !(35..=81).contains(&note.pitch))
+                            note.track_id == track_id && !(drum && !(35..=81).contains(&note.pitch))
                         })
                         .cloned()
                         .collect();
-                    let Some(index) = velocity_note_at(
-                        &geometry,
-                        &visible,
-                        event.x as f32,
-                    ) else {
+                    let Some(index) = velocity_note_at(&geometry, &visible, event.x as f32) else {
                         return false;
                     };
-                    let Some(global_index) = notes
-                        .iter()
-                        .position(|note| {
-                            note.track_id == track_id && note.start_beat == visible[index].start_beat && note.pitch == visible[index].pitch
-                        })
-                    else {
+                    let Some(global_index) = notes.iter().position(|note| {
+                        note.track_id == track_id
+                            && note.start_beat == visible[index].start_beat
+                            && note.pitch == visible[index].pitch
+                    }) else {
                         return false;
                     };
                     let velocity = velocity_at_lane_y(canvas_height, event.y as f32);
@@ -172,10 +167,7 @@ impl HirariAmeApp {
             CanvasPointerPhase::Cancelled => {
                 if self.piano_velocity_drag.take().is_some() {
                     if let Some(core) = self.core.clone() {
-                        republish_notes_from_engine(
-                            &core,
-                            &self.piano_notes,
-                        );
+                        republish_notes_from_engine(&core, &self.piano_notes);
                     }
                 }
                 self.piano_edit = None;

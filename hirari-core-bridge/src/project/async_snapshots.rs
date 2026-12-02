@@ -18,9 +18,6 @@ type DestroyObject = unsafe extern "C" fn(*mut c_void);
 type SetCancelled = unsafe extern "C" fn(*mut c_void);
 type IsCancelled = unsafe extern "C" fn(*const c_void) -> bool;
 type VisitBytes = unsafe extern "C" fn(*mut c_void, *const u8, usize);
-type ComputeWaveform = unsafe extern "C" fn(
-    *mut c_void, u32, u32, *mut f32, usize,
-) -> usize;
 type VisitWaveform = unsafe extern "C" fn(*mut c_void, *const f32, usize);
 
 struct ActiveLayout {
@@ -211,37 +208,17 @@ pub extern "C" fn hirari_layout_snapshot_owner_create() -> u64 {
     next_id()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn hirari_waveform_snapshot_request(
-    context: *mut c_void,
-    track_id: u32,
-    region_id: u32,
-    compute: Option<ComputeWaveform>,
-    destroy_context: Option<DestroyObject>,
-) -> u64 {
-    let (Some(compute), Some(destroy_context)) = (compute, destroy_context) else { return 0 };
-    if context.is_null() || track_id == 0 || region_id == 0 {
-        if !context.is_null() { unsafe { destroy_context(context) } };
-        return 0;
-    }
+pub(crate) fn queue_waveform_snapshot(compute: impl FnOnce() -> Vec<f32> + Send + 'static) -> u64 {
     let id = next_id();
-    let context_id = context as usize;
     waveforms().lock().unwrap_or_else(|e| e.into_inner()).pending.insert(id);
     let worker = thread::Builder::new().name("hirari-waveform-snapshot".into()).spawn(move || {
-        let _context = ContextGuard { context: context_id, destroy: destroy_context };
-        let mut samples = vec![0.0f32; 128];
-        let count = unsafe {
-            compute(context_id as *mut c_void, track_id, region_id, samples.as_mut_ptr(), samples.len())
-        }.min(samples.len());
-        samples.truncate(count);
+        let samples = compute();
         let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
         state.pending.remove(&id);
         state.results.insert(id, samples);
     });
     if worker.is_err() {
-        let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
-        state.pending.remove(&id);
-        unsafe { destroy_context(context_id as *mut c_void) };
+        waveforms().lock().unwrap_or_else(|e| e.into_inner()).pending.remove(&id);
         return 0;
     }
     id

@@ -1,10 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::midi_note_edit::{
-    hirari_midi_schedule_block, hirari_midi_snapshot_store_pin,
-    hirari_midi_snapshot_store_release, MidiSnapshotView, ScheduledMidiEventCallback,
-};
+use crate::midi_note_edit::{MidiChase, MidiSnapshotStore, ScheduledMidiEventCallback};
 
 pub type MidiPanicCallback = unsafe extern "C" fn(*mut c_void);
 
@@ -78,6 +75,25 @@ pub unsafe extern "C" fn hirari_midi_playback_prepare_block(
     panic_callback: Option<MidiPanicCallback>,
     note_callback: Option<ScheduledMidiEventCallback>,
 ) -> u8 {
+    unsafe {
+        prepare_block_with_track_chase(
+            clock, store, playhead, frames, playback_active, context, panic_callback,
+            note_callback, &[],
+        )
+    }
+}
+
+pub(crate) unsafe fn prepare_block_with_track_chase(
+    clock: *mut c_void,
+    store: *const c_void,
+    playhead: u64,
+    frames: u32,
+    playback_active: u8,
+    context: *mut c_void,
+    panic_callback: Option<MidiPanicCallback>,
+    note_callback: Option<ScheduledMidiEventCallback>,
+    tracks_to_chase: &[u32],
+) -> u8 {
     let Some(clock) = (unsafe { clock.cast::<MidiPlaybackClock>().as_mut() }) else {
         return 0;
     };
@@ -89,44 +105,39 @@ pub unsafe extern "C" fn hirari_midi_playback_prepare_block(
     };
     let active = playback_active != 0;
 
-    let mut snapshot = MidiSnapshotView::default();
-    let pinned = unsafe { hirari_midi_snapshot_store_pin(store, &mut snapshot) };
-    let revision = snapshot.revision;
+    let snapshot = unsafe { store.cast::<MidiSnapshotStore>().as_ref() }
+        .and_then(MidiSnapshotStore::pin_snapshot);
+    let pinned = snapshot.is_some();
+    let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
 
     let discontinuity = active
         && (!clock.has_previous_block
             || !clock.previous_playback_active
             || playhead != clock.previous_block_end);
     if discontinuity {
-        clock.playback_pass += 1;
+        clock.playback_pass = clock.playback_pass.wrapping_add(1);
     }
-    let snapshot_changed = pinned
-        && clock.has_previous_block
-        && revision != clock.previous_snapshot_revision;
+    let snapshot_changed =
+        pinned && clock.has_previous_block && revision != clock.previous_snapshot_revision;
     let requested_panic = clock.panic_requested.swap(false, Ordering::AcqRel);
-    let reconcile = discontinuity || snapshot_changed || requested_panic || !pinned;
+    let stopped = clock.previous_playback_active && !active;
+    let reconcile = discontinuity || stopped || snapshot_changed || requested_panic || !pinned;
     if reconcile {
         if let Some(panic) = panic_callback {
             unsafe { panic(context) };
         }
     }
 
-    if pinned {
-        unsafe {
-            hirari_midi_schedule_block(
-                snapshot.notes,
-                snapshot.note_count,
-                snapshot.indices_by_end,
-                snapshot.end_count,
-                playhead,
-                frames,
-                active as u8,
-                reconcile as u8,
+    if let Some(snapshot) = snapshot {
+        if active {
+            snapshot.schedule(
+                playhead..block_end,
+                if reconcile { MidiChase::All } else { MidiChase::Tracks(tracks_to_chase) },
                 clock.playback_pass,
-                context,
-                Some(note_callback),
+                |note, offset, off| {
+                    unsafe { note_callback(context, note, offset, u8::from(off)) };
+                },
             );
-            hirari_midi_snapshot_store_release(store, snapshot.slot);
         }
     } else {
         // Under sustained concurrent edits, never risk traversing a mutable
@@ -157,7 +168,7 @@ mod tests {
     struct Recorded {
         panics: u32,
         ons: Vec<(u64, u8)>,
-        offsets: Vec<u64>,
+        events: Vec<(u64, u8, bool)>,
     }
 
     thread_local! {
@@ -179,7 +190,9 @@ mod tests {
             if note_off == 0 {
                 recorded.ons.push((offset, unsafe { (*note).pitch }));
             }
-            recorded.offsets.push(offset);
+            recorded
+                .events
+                .push((offset, unsafe { (*note).pitch }, note_off != 0));
         });
     }
 
@@ -195,7 +208,9 @@ mod tests {
     impl Fixture {
         fn new(notes: &[ScheduledMidiNoteFfi]) -> Self {
             let store = hirari_midi_snapshot_store_create();
-            assert!(unsafe { hirari_midi_snapshot_store_publish(store, notes.as_ptr(), notes.len()) });
+            assert!(unsafe {
+                hirari_midi_snapshot_store_publish(store, notes.as_ptr(), notes.len())
+            });
             let clock = hirari_midi_playback_clock_create();
             Self { store, clock }
         }
@@ -280,6 +295,43 @@ mod tests {
     }
 
     #[test]
+    fn retrigger_releases_the_previous_note_at_the_same_sample() {
+        let _ = take_recorded();
+        let fixture = Fixture::new(&[note_at(60, 100, 600), note_at(60, 700, 120)]);
+        assert_eq!(fixture.block(0, true), 3);
+        let _ = take_recorded();
+        assert_eq!(fixture.block(512, true), 1);
+        assert_eq!(
+            take_recorded().events,
+            vec![(188, 60, true), (188, 60, false), (308, 60, true)]
+        );
+    }
+
+    #[test]
+    fn seek_at_a_retrigger_skips_the_end_of_the_note_already_released_by_panic() {
+        let _ = take_recorded();
+        let fixture = Fixture::new(&[note_at(60, 100, 600), note_at(60, 700, 120)]);
+        assert_eq!(fixture.block(700, true), 3);
+        let recorded = take_recorded();
+        assert_eq!(recorded.panics, 1);
+        assert_eq!(recorded.events, vec![(0, 60, false), (120, 60, true)]);
+    }
+
+    #[test]
+    fn active_to_stopped_reconciles_once() {
+        let _ = take_recorded();
+        let fixture = Fixture::new(&[note_at(60, 0, 4096)]);
+        assert_eq!(fixture.block(0, true), 3);
+        let _ = take_recorded();
+        assert_eq!(fixture.block(512, false), 3);
+        let stopped = take_recorded();
+        assert_eq!(stopped.panics, 1);
+        assert!(stopped.events.is_empty());
+        assert_eq!(fixture.block(512, false), 1);
+        assert_eq!(take_recorded().panics, 0);
+    }
+
+    #[test]
     fn stopped_transport_pins_without_dispatching_or_reconciling() {
         let _ = take_recorded();
         let fixture = Fixture::new(&[note_at(60, 0, 4096)]);
@@ -303,6 +355,39 @@ mod tests {
         let _ = take_recorded();
         assert_eq!(fixture.block(1024, true) >> 1, 0);
         assert_eq!(take_recorded().panics, 0);
+    }
+
+    #[test]
+    fn late_seek_in_max_size_project_chases_only_overlapping_notes_in_start_order() {
+        let _ = take_recorded();
+        let playhead = 900_000;
+        let mut notes: Vec<_> = (0..99_995).map(|index| note_at(48, index * 8, 2)).collect();
+        // Place sustained notes near opposite ends of the start index, and
+        // include a note that ends exactly on the seek boundary.
+        notes.extend([
+            note_at(60, 8, playhead + 1_016),
+            note_at(64, playhead - 100, 200),
+            note_at(65, playhead - 36, 36),
+            note_at(67, playhead, 128),
+            note_at(69, playhead + 600, 128),
+        ]);
+        let fixture = Fixture::new(&notes);
+        assert_eq!(fixture.block(playhead, true), 3);
+        assert_eq!(
+            take_recorded().events,
+            vec![
+                (0, 60, false),
+                (0, 64, false),
+                (0, 67, false),
+                (100, 64, true),
+                (128, 67, true)
+            ]
+        );
+        assert_eq!(fixture.block(playhead + 512, true), 1);
+        assert_eq!(
+            take_recorded().events,
+            vec![(88, 69, false), (216, 69, true)]
+        );
     }
 
     #[test]

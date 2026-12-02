@@ -1,7 +1,7 @@
 //! Tests split out of recording_stream.rs.
 
     use super::{
-        recording_wav_metadata, recoverable_spools, write_header, RecordingStreamError,
+        copy_recovered_recording, recording_wav_metadata, recoverable_spools, write_header, RecordingStreamError,
         StreamingRecordingWriter,
     };
     use std::io::Write;
@@ -183,6 +183,40 @@
         drop(writer);
         assert!(!path.with_extension("wav.part").exists());
     }
+    #[test]
+    fn float_spool_recovery_keeps_complete_frames_beyond_the_header() {
+        let final_path = std::env::temp_dir().join(format!(
+            "hirari-capture-recovery-{}-{}.wav",
+            std::process::id(),
+            TEST_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut writer = StreamingRecordingWriter::create_float32(&final_path, 48_000, 2).unwrap();
+        writer.append_interleaved(&[0.25, -0.25]).unwrap();
+        // Simulate a process stopping before it could update the header.
+        writer.file.write_all(&0.5_f32.to_le_bytes()).unwrap();
+        writer.file.write_all(&(-0.5_f32).to_le_bytes()).unwrap();
+        writer.file.write_all(&[0xff]).unwrap();
+        let spool = final_path.with_extension("wav.part");
+        assert!(!recoverable_spools(std::env::temp_dir()).contains(&spool));
+        assert!(copy_recovered_recording(&spool, &final_path).is_err());
+        writer.preserve_partial_spool();
+        drop(writer);
+        let original = std::fs::read(&spool).unwrap();
+
+        assert!(recoverable_spools(std::env::temp_dir()).contains(&spool));
+        let output = unique_test_path("recovered");
+        assert_eq!(copy_recovered_recording(&spool, &output).unwrap(), 2);
+        let recovered = std::fs::read(&output).unwrap();
+        assert_eq!(recording_wav_metadata(&recovered), Some((2, 16)));
+        assert_eq!(&recovered[80..], &original[80..96]);
+        assert!(copy_recovered_recording(&spool, &output).is_err());
+        assert_eq!(std::fs::read(&spool).unwrap(), original);
+        assert_eq!(std::fs::read(&output).unwrap(), recovered);
+        let _ = std::fs::remove_file(spool);
+        let _ = std::fs::remove_file(output.with_extension("wav.part"));
+        let _ = std::fs::remove_file(output);
+    }
+
     #[test]
     fn crash_surviving_spools_are_detected_and_invalid_files_are_ignored() {
         let path = std::env::temp_dir().join(format!(

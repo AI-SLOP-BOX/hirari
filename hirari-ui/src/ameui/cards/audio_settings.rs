@@ -12,9 +12,16 @@ impl HirariAmeApp {
         let rate_state = self.audio_buffer.clone();
         let rate_sample_rate = self.sample_rate.clone();
         let rate_status = self.status.clone();
-        let rate_button = ButtonView::new(format!("{:.0} kHz", sample_rate / 1000.0))
+        let jack_manages_device = cfg!(target_os = "linux") && audio_ready;
+        let rate_button = ButtonView::new(format!("{:.1} kHz", sample_rate / 1000.0))
             .action_id("audio.sample_rate_cycle")
+            .tooltip(if jack_manages_device {
+                "Project rate follows the loaded session. JACK controls the device rate."
+            } else {
+                "Cycle the sample rate"
+            })
             .secondary()
+            .disabled(jack_manages_device)
             .on_press(move |_| {
                 const RATES: [u32; 5] = [44_100, 48_000, 88_200, 96_000, 192_000];
                 let Some(core) = &rate_core else { return };
@@ -136,6 +143,12 @@ impl HirariAmeApp {
                     use_status.set("DEVICE SELECTION FAILED".to_owned());
                 }
             });
+        let device_rate = self.device_sample_rate.get();
+        let io_rate = if device_rate > 0.0 && (device_rate - sample_rate).abs() >= 1.0 {
+            format!(" · {:.1} kHz I/O", device_rate / 1000.0)
+        } else {
+            String::new()
+        };
         let audio_card = View::Card(vec![View::HStack(vec![
             icon("audio"),
             View::Text("AUDIO".to_owned()),
@@ -145,7 +158,7 @@ impl HirariAmeApp {
             buffer_button.into(),
             reconnect_button.into(),
             View::Caption(format!(
-                "{} devices · {} · {:.1}ms",
+                "{} devices · {} · {:.1}ms{io_rate}",
                 audio_devices,
                 if audio_ready { "READY" } else { "NO DEVICE" },
                 self.io_latency_ms.get()

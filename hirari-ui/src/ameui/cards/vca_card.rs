@@ -85,9 +85,9 @@ impl HirariAmeApp {
                 if let Some(core) = &add_core {
                     // Deterministic ids keep the rack stable across reloads.
                     let next = 9000
-                        + serde_json::from_str::<Vec<
-                            hirari_core_bridge::project_contracts::VcaGroupContract,
-                        >>(&core.get_vca_snapshot_json())
+                        + serde_json::from_str::<
+                            Vec<hirari_core_bridge::project_contracts::VcaGroupContract>,
+                        >(&core.get_vca_snapshot_json())
                         .unwrap_or_default()
                         .len() as u32
                         + 1;
@@ -97,14 +97,12 @@ impl HirariAmeApp {
                     }
                 }
             });
-        let mut body = vec![
-            View::HStack(vec![
-                icon("audio"),
-                View::Text("VCA GROUPS".to_owned()).font_size(14),
-                View::Spacer,
-                View::from(add_button).frame(Some(72), Some(24)),
-            ]),
-        ];
+        let mut body = vec![View::HStack(vec![
+            icon("audio"),
+            View::Text("VCA GROUPS".to_owned()).font_size(14),
+            View::Spacer,
+            View::from(add_button).frame(Some(72), Some(24)),
+        ])];
         if groups.is_empty() {
             body.push(View::Caption(
                 "No VCA groups. Add one and assign tracks to drive every fader from one master."

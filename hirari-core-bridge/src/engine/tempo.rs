@@ -484,6 +484,20 @@ pub unsafe extern "C" fn hirari_tempo_map_get_current_bpm(state: *const std::ffi
     })
 }
 
+/// Reads the authored tempo at an offline block's position.
+/// `state` must be null or a live tempo map.
+pub(crate) unsafe fn bpm_at_sample(state: *const std::ffi::c_void, sample: u64) -> f64 {
+    let Some(map) = (unsafe { tempo_map_from_ptr(state) }) else {
+        return 120.0;
+    };
+    let events = map.events.load();
+    if events.is_empty() {
+        f64::from(unsafe { hirari_tempo_map_get_current_bpm(state) })
+    } else {
+        unsafe { hirari_tempo_bpm_at_sample(events.as_ptr().cast(), events.len(), sample) }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_tempo_map_set_current_bpm(state: *mut std::ffi::c_void, bpm: f32) {
     if let Some(map) = unsafe { state.cast::<NativeTempoMap>().as_ref() } {

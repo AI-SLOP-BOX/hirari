@@ -192,9 +192,8 @@ fn read_points(
     (points.len() <= MAX_READ_POINTS).then_some(points)
 }
 
-/// Replaces the target's curve in the track's store, then runs the track's own
-/// drop-the-frozen-render and bump-the-layout protocol, which is what makes an
-/// automation edit audible and visible to the layout snapshot.
+/// Replaces the target's curve and marks the layout. Only insert automation
+/// changes the signal stored in a freeze cache.
 fn apply(
     host: *mut c_void,
     track_id: u32,
@@ -227,7 +226,11 @@ fn apply(
         },
         _ => return false,
     }
-    session.commit_edit(true)
+    if kind == HIRARI_AUTOMATION_PLUGIN {
+        session.commit_edit(true)
+    } else {
+        session.commit_layout(true)
+    }
 }
 
 /// One edit kept by the undo history. The point buffers are owned so a replay

@@ -29,6 +29,7 @@ impl Drop for StretchHandle {
 /// An owned region copy handed to the undo history. Audio is retained rather
 /// than shared, so the copy stays valid after the live region moves on.
 pub(crate) struct RegionSnapshot {
+    pub(crate) audio_revision: u64,
     pub(crate) path: Vec<u8>,
     pub(crate) name: Vec<u8>,
     pub(crate) state: HirariRegionState,
@@ -48,11 +49,18 @@ impl Drop for RegionSnapshot {
     }
 }
 
+pub(crate) fn next_region_audio_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// One region as the store holds it. `audio` is the C++ handle for the decoded
 /// buffer: the store releases it through the host table and never reads it.
 /// The tables are mutated only while the store lock is held.
 pub(crate) struct RegionEntry {
     pub(crate) id: u32,
+    pub(crate) audio_revision: u64,
     pub(crate) path: Vec<u8>,
     pub(crate) name: Vec<u8>,
     pub(crate) state: HirariRegionState,

@@ -529,6 +529,20 @@ pub unsafe extern "C" fn hirari_sidechain_refresh_source(
     refreshed
 }
 
+/// Checks routing metadata only. The audio thread never waits for a route
+/// edit, and a newly published link is visible by the next block.
+unsafe fn gate_has_pre_fx_source(state: *const c_void, track_id: u32) -> bool {
+    let Some(gate) = (unsafe { gate_ref(state) }) else {
+        return false;
+    };
+    gate.slots.iter().any(|slot| {
+        slot.key.load(Ordering::Acquire) != EMPTY_SIDECHAIN_KEY
+            && slot.source_track.load(Ordering::Relaxed) == track_id
+            && slot.tap_point.load(Ordering::Relaxed) == 0
+            && slot.owned.load(Ordering::Relaxed)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_sidechain_publish_source(
     state: *const c_void,

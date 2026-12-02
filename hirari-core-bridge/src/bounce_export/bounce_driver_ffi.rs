@@ -17,9 +17,26 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
     path_len: usize,
     format: u32,
 ) -> bool {
+    unsafe { render_bounce_request(host, session, ops, path, path_len, format, None, None, false) }
+}
+
+/// Runs a single request. A queued request already owns the session through
+/// the async worker's lifecycle reservation.
+pub(crate) unsafe fn render_bounce_request(
+    host: *mut c_void,
+    session: *mut c_void,
+    ops: *const HirariBounceHostOps,
+    path: *const u8,
+    path_len: usize,
+    format: u32,
+    range: Option<std::ops::Range<u64>>,
+    export_tail_millis: Option<u32>,
+    queued: bool,
+) -> bool {
     if host.is_null() || ops.is_null() {
         return false;
     }
+    let replace_existing = export_tail_millis.is_none() && active_stem(session).is_none();
     let Some(session) = bounce_session(session) else {
         return false;
     };
@@ -36,8 +53,16 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
     );
     let (read_transport, set_transport) = (ops.read_transport.unwrap(), ops.set_transport.unwrap());
 
+    let _reservation = if queued {
+        None
+    } else {
+        let Some(reservation) = session.reserve_synchronous() else {
+            return false;
+        };
+        Some(reservation)
+    };
     if !hirari_bounce_output_path_supported(path, path_len, format) {
-        session.publish(0.0, BOUNCE_STATE_FAILED);
+        session.fail("Unsupported audio format or destination");
         log(1, b"BOUNCE_UNSUPPORTED_FORMAT_OR_PATH");
         return false;
     }
@@ -51,7 +76,7 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
         _ => return false,
     }
 
-    let plan_result = match gather_plan(host, store, session) {
+    let plan_result = match gather_plan(host, store, session, range, export_tail_millis) {
         Ok(plan) => plan,
         Err(reason) => {
             log(
@@ -62,7 +87,11 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
                     b"BOUNCE_INVALID_SAMPLE_RATE"
                 },
             );
-            session.publish(0.0, BOUNCE_STATE_FAILED);
+            session.fail(if reason == BOUNCE_PLAN_INVALID_RANGE {
+                "The selected range is empty or out of bounds"
+            } else {
+                "The project uses an unsupported sample rate"
+            });
             session.end();
             return false;
         }
@@ -81,7 +110,7 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
         )
     });
     if stream.0.is_null() {
-        session.publish(0.0, BOUNCE_STATE_FAILED);
+        session.fail("Could not create a temporary audio file in the destination folder");
         log(0, b"BOUNCE_STREAM_OPEN_FAILED");
         session.end();
         return false;
@@ -111,6 +140,7 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
         let bits = session.control_bits();
         if bits & CONTROL_CANCEL != 0 {
             unsafe { set_transport(host, original_playhead, original_playing) };
+            drop(stream);
             session.end();
             session.publish(0.0, BOUNCE_STATE_CANCELLED);
             return false;
@@ -136,8 +166,9 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
         let channels: [*const f32; 2] = [left.as_ptr(), right.as_ptr()];
         if unsafe { hirari_bounce_stream_write(stream.0, channels.as_ptr(), frames) } == 0 {
             unsafe { set_transport(host, original_playhead, original_playing) };
+            drop(stream);
             session.end();
-            session.publish(0.0, BOUNCE_STATE_FAILED);
+            session.fail("Could not write the audio data");
             log(0, b"BOUNCE_STREAM_WRITE_FAILED");
             return false;
         }
@@ -146,15 +177,13 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
     }
 
     unsafe { set_transport(host, original_playhead, original_playing) };
-    match session.finish_stream(stream.0) {
+    match session.finish_stream(stream, replace_existing) {
         1 => {
             session.end();
-            session.publish(1.0, BOUNCE_STATE_COMPLETED);
             true
         }
         published => {
             session.end();
-            session.publish(0.0, BOUNCE_STATE_FAILED);
             log(
                 0,
                 if published == 0 {
@@ -171,28 +200,6 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
 #[no_mangle]
 pub extern "C" fn hirari_bounce_session_create() -> *mut c_void {
     Box::into_raw(Box::new(BounceSession::new())).cast()
-}
-
-/// Arms the next render to a sample range: the plan bounds the file to
-/// `end - start` samples and the offline transport starts at `start`.
-/// `active == 0` clears the range (whole-arrangement render).
-///
-/// # Safety
-/// `session` must be a live bounce session handle.
-#[no_mangle]
-pub unsafe extern "C" fn hirari_bounce_session_set_range(
-    session: *mut c_void,
-    active: u32,
-    start: u64,
-    end: u64,
-) {
-    if session.is_null() {
-        return;
-    }
-    let session = &*(session as *const BounceSession);
-    session.range_active.store(active != 0, Ordering::Release);
-    session.range_start.store(start, Ordering::Release);
-    session.range_end.store(end, Ordering::Release);
 }
 
 /// # Safety
@@ -213,7 +220,9 @@ pub extern "C" fn hirari_bounce_offline_thread() -> u8 {
 
 #[no_mangle]
 pub extern "C" fn hirari_bounce_offline_active(handle: *mut c_void) -> u8 {
-    u8::from(bounce_session(handle).is_some_and(|s| s.offline_active.load(Ordering::Acquire)))
+    u8::from(bounce_session(handle).is_some_and(|s| {
+        s.freezing.load(Ordering::SeqCst) || s.offline_active.load(Ordering::Acquire)
+    }))
 }
 
 #[no_mangle]
@@ -228,21 +237,31 @@ pub extern "C" fn hirari_bounce_offline_blocks(handle: *mut c_void, token: u64) 
 
 #[no_mangle]
 pub extern "C" fn hirari_bounce_target_active(handle: *mut c_void) -> u8 {
-    u8::from(bounce_session(handle).is_some_and(|s| s.target_active.load(Ordering::Acquire)))
+    u8::from(active_stem(handle).is_some()
+        || bounce_session(handle).is_some_and(|session| session.target_active.load(Ordering::Acquire)))
 }
 
 #[no_mangle]
 pub extern "C" fn hirari_bounce_target_id(handle: *mut c_void) -> u32 {
+    if let Some(stem) = active_stem(handle) {
+        return stem.track_id;
+    }
     bounce_session(handle).map_or(0, |s| s.target_id.load(Ordering::Acquire))
 }
 
 #[no_mangle]
 pub extern "C" fn hirari_bounce_pre_fader(handle: *mut c_void) -> u8 {
+    if let Some(stem) = active_stem(handle) {
+        return u8::from(stem.pre_fader);
+    }
     u8::from(bounce_session(handle).is_some_and(|s| s.pre_fader.load(Ordering::Acquire)))
 }
 
 #[no_mangle]
 pub extern "C" fn hirari_bounce_include_inserts(handle: *mut c_void) -> u8 {
+    if let Some(stem) = active_stem(handle) {
+        return u8::from(stem.include_inserts);
+    }
     u8::from(
         bounce_session(handle)
             .map_or(true, |s| s.include_inserts.load(Ordering::Acquire)),
@@ -251,6 +270,9 @@ pub extern "C" fn hirari_bounce_include_inserts(handle: *mut c_void) -> u8 {
 
 #[no_mangle]
 pub extern "C" fn hirari_bounce_tail_millis(handle: *mut c_void) -> u32 {
+    if let Some(stem) = active_stem(handle) {
+        return stem.tail_millis;
+    }
     bounce_session(handle).map_or(0, |s| s.tail_millis.load(Ordering::Acquire))
 }
 
@@ -355,13 +377,51 @@ pub unsafe extern "C" fn hirari_bounce_start_async(
     if ops.run.is_none() {
         return false;
     }
-    if format > 3 || path_len == 0 {
-        session.publish(0.0, BOUNCE_STATE_FAILED);
-        return false;
+    // A null path is rejected under the lifecycle lock without changing
+    // the state of another request. Never form a slice from a null pointer.
+    let path = if path.is_null() {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(path, path_len) }
+    };
+    session.start_async(host, ops, path, format, QueuedBounce::Legacy)
+}
+
+pub(crate) fn queue_project_export(
+    session: *mut c_void,
+    host: *mut c_void,
+    ops: &'static HirariBounceHostOps,
+    path: &str,
+    format: u32,
+    range: Option<std::ops::Range<u64>>,
+    tail_millis: u32,
+) -> bool {
+    bounce_session(session).is_some_and(|session| {
+        session.start_async(host, ops, path.as_bytes(), format, QueuedBounce::Export { range, tail_millis })
+    })
+}
+
+pub(crate) fn bounce_failure(handle: *mut c_void) -> Option<&'static str> {
+    let session = bounce_session(handle)?;
+    (session.state_value() == BOUNCE_STATE_FAILED).then(|| session.failure()).flatten()
+}
+
+pub(crate) fn render_stem(
+    session: *mut c_void,
+    host: *mut c_void,
+    ops: &'static HirariBounceHostOps,
+    path: &str,
+    format: u32,
+    stem: StemRenderOptions,
+    asynchronous: bool,
+) -> bool {
+    if asynchronous {
+        return bounce_session(session).is_some_and(|session| {
+            session.start_async(host, ops, path.as_bytes(), format, QueuedBounce::Stem(stem))
+        });
     }
-    // SAFETY: the caller passes `path_len` readable bytes for this call.
-    let path = unsafe { slice::from_raw_parts(path, path_len) };
-    session.start_async(host, ops, path, format)
+    let _stem = StemRenderScope::enter(session, stem);
+    unsafe { render_bounce_request(host, session, ops, path.as_ptr(), path.len(), format, None, None, false) }
 }
 
 #[no_mangle]

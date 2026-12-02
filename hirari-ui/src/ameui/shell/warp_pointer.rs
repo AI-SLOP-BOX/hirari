@@ -43,8 +43,8 @@ impl HirariAmeApp {
             return 0;
         };
         let start = core.beats_to_samples(f64::from(clip.start_beat.max(0.0)));
-        let single_pass = f64::from(clip.start_beat) + f64::from(clip.length_beats)
-            / f64::from(clip.loop_count.max(1));
+        let single_pass = f64::from(clip.start_beat)
+            + f64::from(clip.length_beats) / f64::from(clip.loop_count.max(1));
         let end = core.beats_to_samples(single_pass.max(f64::from(clip.start_beat)));
         end.saturating_sub(start)
     }
@@ -69,7 +69,11 @@ impl HirariAmeApp {
         let mut sorted: Vec<(u64, u64)> = markers.to_vec();
         sorted.sort_by_key(|marker| marker.1);
         let mut points: Vec<(u64, u64)> = Vec::with_capacity(sorted.len() + 2);
-        if sorted.first().map(|(source, _)| *source != 0).unwrap_or(true) {
+        if sorted
+            .first()
+            .map(|(source, _)| *source != 0)
+            .unwrap_or(true)
+        {
             points.push((0, 0));
         }
         points.extend(sorted);
@@ -84,7 +88,8 @@ impl HirariAmeApp {
             let (source_a, timeline_a) = pair[0];
             let (source_b, timeline_b) = pair[1];
             if (timeline as i128) < (timeline_a as i128)
-                || ((timeline as i128) > (timeline_b as i128) && (timeline_b as i128) < (timeline as i128))
+                || ((timeline as i128) > (timeline_b as i128)
+                    && (timeline_b as i128) < (timeline as i128))
             {
                 // Not in this segment unless timeline <= b; handled below.
             }
@@ -92,8 +97,7 @@ impl HirariAmeApp {
                 if timeline_b == timeline_a {
                     return source_a;
                 }
-                let fraction =
-                    (timeline - timeline_a) as f64 / ((timeline_b - timeline_a) as f64);
+                let fraction = (timeline - timeline_a) as f64 / ((timeline_b - timeline_a) as f64);
                 return (source_a as f64 + fraction * ((source_b - source_a) as f64)).round()
                     as u64;
             }
@@ -119,12 +123,9 @@ impl HirariAmeApp {
             return false;
         };
         let tracks = visible_arrange_tracks(self.tracks.get());
-        let Some((track_id, clip_id)) = clip_at(
-            &tracks,
-            &self.arrange_geometry,
-            x as f32,
-            y as f32,
-        ) else {
+        let Some((track_id, clip_id)) =
+            clip_at(&tracks, &self.arrange_geometry, x as f32, y as f32)
+        else {
             return false;
         };
         if clip_id <= 0 {
@@ -155,7 +156,10 @@ impl HirariAmeApp {
             core.samples_to_beats(start + sample)
         };
         let x_of = |sample: u64| -> f64 {
-            f64::from(self.arrange_geometry.x_for_beat(beat_for_sample(sample) as f32))
+            f64::from(
+                self.arrange_geometry
+                    .x_for_beat(beat_for_sample(sample) as f32),
+            )
         };
         // Grab an existing marker within 7px, otherwise create one here.
         let pressed = self.warp_rel_sample(&clip, x);
@@ -238,16 +242,9 @@ impl HirariAmeApp {
             return false;
         }
         let drag_index = drag_index.min(deduped.len() - 1);
-        let (sources, timelines): (Vec<u64>, Vec<u64>) =
-            deduped.iter().copied().unzip();
+        let (sources, timelines): (Vec<u64>, Vec<u64>) = deduped.iter().copied().unzip();
         let flags = vec![0u8; deduped.len()];
-        if !core.set_region_warp_markers(
-            track_id,
-            clip_id as u32,
-            &sources,
-            &timelines,
-            &flags,
-        ) {
+        if !core.set_region_warp_markers(track_id, clip_id as u32, &sources, &timelines, &flags) {
             return false;
         }
         self.selected_clip.set(Some((track_id, clip_id)));
@@ -268,7 +265,12 @@ impl HirariAmeApp {
             return;
         };
         let Some(drag_meta) = self.warp_working.as_ref().map(|drag| {
-            (drag.track_id, drag.clip_id, drag.drag_index, drag.span_samples)
+            (
+                drag.track_id,
+                drag.clip_id,
+                drag.drag_index,
+                drag.span_samples,
+            )
         }) else {
             return;
         };
@@ -343,8 +345,7 @@ impl HirariAmeApp {
         };
         let count = drag.markers.len();
         core.begin_undo_transaction("Set Region Warp Markers");
-        let (sources, timelines): (Vec<u64>, Vec<u64>) =
-            drag.markers.iter().copied().unzip();
+        let (sources, timelines): (Vec<u64>, Vec<u64>) = drag.markers.iter().copied().unzip();
         let flags = vec![0u8; drag.markers.len()];
         let accepted = core.set_region_warp_markers(
             drag.track_id,

@@ -46,9 +46,13 @@ pub unsafe extern "C" fn hirari_region_pitch_analysis_start(
     let Some(ops) = host_ops() else {
         return false;
     };
+    let identity = RetainedTrack::identity(&ops, host, track_id);
     let Some(track) = RetainedTrack::retain(&ops, host, track_id) else {
         return false;
     };
+    if identity == 0 || RetainedTrack::identity(&ops, host, track_id) != identity {
+        return false;
+    }
     if !track.pitch_begin() {
         return false;
     }
@@ -58,7 +62,7 @@ pub unsafe extern "C" fn hirari_region_pitch_analysis_start(
     };
     let key = region_key(track_id, region_id);
     let job = Arc::new(PitchJob {
-        identity: RetainedTrack::identity(&ops, host, track_id),
+        identity,
         status: AtomicU8::new(STATUS_DECODING),
         track,
         before: Mutex::new(Some(before)),

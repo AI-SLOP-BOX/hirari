@@ -144,7 +144,7 @@ use crate::plugin_sandbox_status_text::{
             self.host.latency_samples()
         }
 
-        fn discovered_parameters(&self) -> Vec<crate::plugin_parameters::PluginParameter> {
+        pub(crate) fn discovered_parameters(&self) -> Vec<crate::plugin_parameters::PluginParameter> {
             if let Some(cached) = self.parameters.lock().ok().and_then(|guard| guard.clone()) {
                 return cached;
             }
@@ -170,6 +170,13 @@ use crate::plugin_sandbox_status_text::{
 
         pub fn parameter_count(&self) -> u32 {
             self.discovered_parameters().len() as u32
+        }
+
+        pub fn parameter_ids(&self) -> Vec<u32> {
+            self.discovered_parameters()
+                .into_iter()
+                .map(|parameter| parameter.id)
+                .collect()
         }
 
         pub fn parameter_name(&self, parameter_id: u32) -> String {

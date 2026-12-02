@@ -7,7 +7,7 @@ impl HirariAmeApp {
         let open_score_source = self.openutau_source.clone();
         let open_score_caption = self.openutau_caption.clone();
         let open_score_button = ButtonView::new("OPEN USTX")
-            .content(icon("open"))
+            .content(icons::centered_button_icon("open", 40, 36))
             .tooltip("Open vocal score")
             .action_id("openutau.open")
             .secondary()
@@ -32,7 +32,7 @@ impl HirariAmeApp {
         let open_score_source = self.openutau_source.clone();
         let open_score_caption = self.openutau_caption.clone();
         let launch_openutau = ButtonView::new("LAUNCH OPENUTAU")
-            .content(icon("vocal"))
+            .content(icons::centered_button_icon("vocal", 40, 36))
             .tooltip("Launch OpenUtau")
             .action_id("openutau.launch")
             .secondary()
@@ -83,7 +83,7 @@ impl HirariAmeApp {
         let open_render_source = self.openutau_render.clone();
         let open_render_caption = self.openutau_caption.clone();
         let pick_render_button = ButtonView::new("PICK RENDER")
-            .content(icon("folder"))
+            .content(icons::centered_button_icon("folder", 40, 36))
             .tooltip("Choose vocal render")
             .action_id("openutau.pick_render")
             .secondary()
@@ -110,7 +110,7 @@ impl HirariAmeApp {
         let import_pending = self.pending_openutau.clone();
         let import_caption = self.openutau_caption.clone();
         let import_button = ButtonView::new("IMPORT VOCAL")
-            .content(icon("import"))
+            .content(icons::centered_button_icon("import", 40, 36))
             .tooltip("Import rendered vocal audio")
             .action_id("openutau.import")
             .primary()
@@ -166,7 +166,7 @@ impl HirariAmeApp {
         let apply_consonants = self.openutau_consonants.clone();
         let apply_caption = self.openutau_caption.clone();
         let apply_button = ButtonView::new("APPLY TUNING")
-            .content(icon("check"))
+            .content(icons::centered_button_icon("check", 40, 36))
             .tooltip("Apply vocal tuning")
             .action_id("openutau.apply_tuning")
             .primary()

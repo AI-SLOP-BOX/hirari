@@ -162,14 +162,18 @@ impl HirariAmeApp {
             .secondary()
             .tooltip("Snap the selected note's start to the grid (one undo entry)")
             .on_press(move |_| {
-                let Some(index) = qsel_selected.get() else { return };
+                let Some(index) = qsel_selected.get() else {
+                    return;
+                };
                 let Some(core) = &qsel_core else { return };
                 let track_id = qsel_track.get();
                 if track_id == 0 {
                     return;
                 }
                 let mut notes = qsel_notes.get();
-                let Some(note) = notes.get_mut(index) else { return };
+                let Some(note) = notes.get_mut(index) else {
+                    return;
+                };
                 if note.track_id != track_id {
                     return;
                 }
@@ -188,14 +192,18 @@ impl HirariAmeApp {
                 .secondary()
                 .tooltip("Transpose the selected note by one semitone")
                 .on_press(move |_| {
-                    let Some(index) = transpose_selected.get() else { return };
+                    let Some(index) = transpose_selected.get() else {
+                        return;
+                    };
                     let Some(core) = &transpose_core else { return };
                     let track_id = transpose_track.get();
                     if track_id == 0 {
                         return;
                     }
                     let mut notes = transpose_notes.get();
-                    let Some(note) = notes.get_mut(index) else { return };
+                    let Some(note) = notes.get_mut(index) else {
+                        return;
+                    };
                     if note.track_id != track_id {
                         return;
                     }
@@ -613,10 +621,7 @@ impl HirariAmeApp {
                 let accepted =
                     core.set_midi_expression_map(track_id, entries, articulation_id as u8);
                 if accepted {
-                    ks_tracks.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    ks_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             });
         piano_tool_buttons.push(ks_button.into());
@@ -682,10 +687,7 @@ impl HirariAmeApp {
                 }
                 entries.sort_by_key(|entry| entry.articulation_id);
                 if core.set_midi_expression_map(track_id, entries, articulation_id as u8) {
-                    name_tracks.set(parse_arrange_tracks(
-                        &core.get_project_layout_json(),
-                        |samples| core.samples_to_beats(samples),
-                    ));
+                    name_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             });
         piano_tool_buttons.push(name_field.into());

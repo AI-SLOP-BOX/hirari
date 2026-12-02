@@ -470,3 +470,60 @@ fn minimal_clap_fixture_processes_continuous_audio_blocks_without_stale_output()
         .into_iter()
         .all(|snapshot| snapshot.alive));
 }
+
+#[test]
+#[ignore = "requires the repository CLAP fixture and sandbox worker"]
+fn minimal_clap_fixture_parameter_uses_its_native_range() {
+    let _guard = native_engine_test_guard();
+    let fixture = std::env::var("HIRARI_CLAP_FIXTURE").expect("fixture path must be configured");
+    let core = HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 128));
+    let track = core.add_track(0);
+    assert!(
+        core.add_sandboxed_plugin(track, &fixture),
+        "sandbox admission failed: {}",
+        core.last_sandbox_failure_text(track)
+    );
+
+    let controls = core.get_plugin_parameter_controls(track, 0);
+    assert_eq!(controls.len(), 1);
+    assert_eq!(controls[0].id, 401);
+    assert_eq!(controls[0].name, "Gain");
+    assert!(!controls[0].read_only);
+    assert!(core.set_plugin_parameter(track, 0, 401, 0.75));
+    let input_left = [1.0; 32];
+    let input_right = [-1.0; 32];
+    let mut left = [0.0; 32];
+    let mut right = [0.0; 32];
+    wait_for_audio_block(&core, track, &input_left, &input_right, &mut left, &mut right);
+    assert_eq!(left, [1.5; 32]);
+    assert_eq!(right, [-1.5; 32]);
+}
+
+#[test]
+#[ignore = "requires the repository CLAP fixture and sandbox worker"]
+fn minimal_clap_fixture_audio_ports_match_declared_layout() {
+    let _guard = native_engine_test_guard();
+    let fixture = std::path::PathBuf::from(
+        std::env::var_os("HIRARI_CLAP_FIXTURE").expect("fixture path must be configured"),
+    );
+    let core = HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 128));
+    for (layout, expected) in [("mono", 0.375), ("generator", 0.5), ("sidechain", 0.0)] {
+        let track = core.add_track(0);
+        let variant = fixture.with_file_name(format!("hirari-{}-{layout}.clap", std::process::id()));
+        std::fs::copy(&fixture, &variant).expect("copy the layout fixture");
+        let loaded = core.add_sandboxed_plugin(track, variant.to_str().unwrap());
+        let _ = std::fs::remove_file(variant);
+        assert!(
+            loaded,
+            "{layout} sandbox admission failed: {}",
+            core.last_sandbox_failure_text(track)
+        );
+        let mut left = [0.0; 32];
+        let mut right = [0.0; 32];
+        wait_for_audio_block(&core, track, &[1.0; 32], &[0.5; 32], &mut left, &mut right);
+        assert_eq!(left, [expected; 32], "{layout} left");
+        assert_eq!(right, [expected; 32], "{layout} right");
+    }
+}

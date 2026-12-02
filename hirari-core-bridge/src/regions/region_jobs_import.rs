@@ -66,7 +66,7 @@ pub(crate) fn commit_import(
     start_sample: u64,
     audio: AudioHandle,
     source_rate: f64,
-) -> bool {
+) -> Option<u32> {
     let (Some(insert), Some(identity_fn), Some(sample_rate), Some(snapshot), Some(view)) = (
         ops.insert_region,
         ops.track_identity,
@@ -74,28 +74,28 @@ pub(crate) fn commit_import(
         ops.snapshot_region,
         ops.audio_view,
     ) else {
-        return false;
+        return None;
     };
     if identity == 0 || unsafe { identity_fn(host, track_id) } != identity {
-        return false;
+        return None;
     }
     let timeline_rate = unsafe { sample_rate(host) };
     if !valid_sample_rate(source_rate) || !valid_sample_rate(timeline_rate) {
-        return false;
+        return None;
     }
     let mut samples = 0u64;
     let channels = unsafe { view(audio.raw(), ptr::null_mut(), 0, &mut samples) };
     if channels == 0 || samples == 0 {
-        return false;
+        return None;
     }
     // Round up so a trailing partial source frame is never dropped.
     let length = ((samples as f64) * timeline_rate / source_rate).ceil();
     if !length.is_finite() || length < 1.0 || length >= u64::MAX as f64 {
-        return false;
+        return None;
     }
     let new_region_id = crate::id_host::next_region_id(ops.list_tracks, ops.list_regions, host);
     if new_region_id == 0 {
-        return false;
+        return None;
     }
     let region_id = unsafe {
         insert(
@@ -113,13 +113,13 @@ pub(crate) fn commit_import(
         )
     };
     if region_id == 0 {
-        return false;
+        return None;
     }
     let snapshot_handle = unsafe { snapshot(host, track_id, region_id) };
     if snapshot_handle.is_null() {
         // The region exists; without a snapshot the edit cannot be undone,
         // but the import itself succeeded.
-        return true;
+        return Some(region_id);
     }
     let undo = [edit_payload(
         track_id,
@@ -134,7 +134,41 @@ pub(crate) fn commit_import(
         snapshot_handle as *const u8,
     )];
     record(ops, host, b"Add Region\0", &undo, &redo, false);
-    true
+    Some(region_id)
+}
+
+/// Detached decode result. No session or native track pointer is accessed by
+/// the worker. Only the control thread can attach it using the captured identity.
+pub(crate) struct PreparedRegionAudio {
+    audio: AudioHandle,
+    source_rate: f64,
+}
+
+impl PreparedRegionAudio {
+    pub(crate) fn decode(path: &str) -> Option<Self> {
+        let ops = host_ops()?;
+        let (audio, source_rate) = AudioHandle::decode(&ops, path.as_bytes())?;
+        Some(Self { audio, source_rate })
+    }
+
+    pub(crate) fn commit(
+        self,
+        host: *mut c_void,
+        track_id: u32,
+        identity: usize,
+        path: &str,
+        start_sample: u64,
+    ) -> Option<u32> {
+        let ops = self.audio.ops;
+        commit_import(
+            &ops, host, track_id, identity, path.as_bytes(), start_sample,
+            self.audio, self.source_rate,
+        )
+    }
+}
+
+pub(crate) fn recording_track_identity(host: *mut c_void, track_id: u32) -> usize {
+    host_ops().map_or(0, |ops| RetainedTrack::identity(&ops, host, track_id))
 }
 
 pub(crate) fn import_commit_job(job: &ImportJob) -> bool {
@@ -159,7 +193,7 @@ pub(crate) fn import_commit_job(job: &ImportJob) -> bool {
         job.start_sample,
         audio,
         source_rate,
-    )
+    ).is_some()
 }
 
 /// Starts a synchronous import. Returns one of the `IMPORT_*` codes.
@@ -197,7 +231,7 @@ pub unsafe extern "C" fn hirari_region_import_add(
     } else {
         start_sample as u64
     };
-    if commit_import(&ops, host, track_id, identity, path, start, audio, source_rate) {
+    if commit_import(&ops, host, track_id, identity, path, start, audio, source_rate).is_some() {
         IMPORT_OK
     } else {
         IMPORT_COMMIT_REFUSED
@@ -318,6 +352,16 @@ pub unsafe extern "C" fn hirari_region_import_queue(
 /// `host` must be the handle the installed region host ops expect.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_region_import_complete(host: *mut c_void, ticket: u64) -> u8 {
+    unsafe { settle_import(host, ticket, true) }
+}
+
+/// Retires a decoded import without attaching it. A decoder still reading
+/// its source must finish before its caller can remove the file.
+pub(crate) unsafe fn discard_region_import(host: *mut c_void, ticket: u64) -> u8 {
+    unsafe { settle_import(host, ticket, false) }
+}
+
+unsafe fn settle_import(host: *mut c_void, ticket: u64, commit: bool) -> u8 {
     if host.is_null() {
         return 3;
     }
@@ -333,7 +377,7 @@ pub unsafe extern "C" fn hirari_region_import_complete(host: *mut c_void, ticket
         };
         match existing.status() {
             STATUS_DECODING => return 0,
-            STATUS_READY if transaction_active(&ops, host) => return 0,
+            STATUS_READY if commit && transaction_active(&ops, host) => return 0,
             STATUS_READY => {}
             _ => {
                 registry.remove(&(host_key(host), ticket));
@@ -343,7 +387,7 @@ pub unsafe extern "C" fn hirari_region_import_complete(host: *mut c_void, ticket
         registry.remove(&(host_key(host), ticket));
         existing
     };
-    if import_commit_job(&job) {
+    if commit && import_commit_job(&job) {
         1
     } else {
         2

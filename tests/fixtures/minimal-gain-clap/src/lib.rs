@@ -10,14 +10,17 @@
 
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 const PROCESS_ERROR: i32 = 0;
 const PROCESS_CONTINUE: i32 = 1;
 const CORE_EVENT_SPACE: u16 = 0;
-const EVENT_MIDI: u16 = 2;
-const EVENT_SYSEX: u16 = 6;
-const EVENT_MIDI2: u16 = 10;
+const EVENT_MIDI: u16 = 10;
+const EVENT_SYSEX: u16 = 11;
+const EVENT_MIDI2: u16 = 12;
+const EVENT_PARAM_VALUE: u16 = 5;
+const GAIN_PARAMETER_ID: u32 = 401;
 // Compared against `CStr::to_bytes()` of the identifier the host passes in, so
 // these carry no terminator.
 const PLUGIN_FACTORY_ID: &[u8] = b"clap.plugin-factory";
@@ -91,11 +94,153 @@ struct Process {
     frames_count: u32,
     transport: *const c_void,
     audio_inputs: *const AudioBuffer,
-    audio_inputs_count: u32,
     audio_outputs: *mut AudioBuffer,
+    audio_inputs_count: u32,
     audio_outputs_count: u32,
     in_events: *const InputEvents,
     out_events: *mut OutputEvents,
+}
+
+const LAYOUT_STEREO: u8 = 0;
+const LAYOUT_MONO: u8 = 1;
+const LAYOUT_GENERATOR: u8 = 2;
+const LAYOUT_SIDECHAIN: u8 = 3;
+static LAYOUT: AtomicU8 = AtomicU8::new(LAYOUT_STEREO);
+
+#[repr(C)]
+struct AudioPortInfo {
+    id: u32,
+    name: [u8; 256],
+    flags: u32,
+    channels: u32,
+    port_type: *const c_char,
+    in_place_pair: u32,
+}
+
+#[repr(C)]
+struct AudioPorts {
+    count: unsafe extern "C" fn(*const Plugin, bool) -> u32,
+    get: unsafe extern "C" fn(*const Plugin, u32, bool, *mut AudioPortInfo) -> bool,
+}
+
+static AUDIO_PORTS: AudioPorts = AudioPorts {
+    count: audio_port_count,
+    get: audio_port_info,
+};
+
+fn port_count(layout: u8, input: bool) -> u32 {
+    match (layout, input) {
+        (LAYOUT_GENERATOR, true) => 0,
+        (LAYOUT_SIDECHAIN, true) => 2,
+        _ => 1,
+    }
+}
+
+unsafe extern "C" fn audio_port_count(_: *const Plugin, input: bool) -> u32 {
+    port_count(LAYOUT.load(Ordering::Relaxed), input)
+}
+
+unsafe extern "C" fn audio_port_info(
+    _: *const Plugin,
+    index: u32,
+    input: bool,
+    info: *mut AudioPortInfo,
+) -> bool {
+    let layout = LAYOUT.load(Ordering::Relaxed);
+    if index >= port_count(layout, input) || info.is_null() {
+        return false;
+    }
+    let mut name = [0; 256];
+    let label: &[u8] = if index == 0 { b"Main" } else { b"Sidechain" };
+    name[..label.len()].copy_from_slice(label);
+    let mono = layout == LAYOUT_MONO;
+    unsafe {
+        info.write(AudioPortInfo {
+            id: index,
+            name,
+            flags: u32::from(index == 0),
+            channels: if mono { 1 } else { 2 },
+            port_type: if mono { c"mono".as_ptr() } else { c"stereo".as_ptr() },
+            in_place_pair: u32::MAX,
+        });
+    }
+    true
+}
+
+#[repr(C)]
+struct ParameterEvent {
+    header: EventHeader,
+    id: u32,
+    cookie: *mut c_void,
+    note_id: i32,
+    port: i16,
+    channel: i16,
+    key: i16,
+    value: f64,
+}
+
+#[repr(C)]
+struct ParameterInfo {
+    id: u32,
+    flags: u32,
+    cookie: *mut c_void,
+    name: [u8; 256],
+    module: [u8; 1024],
+    min: f64,
+    max: f64,
+    default: f64,
+}
+
+#[repr(C)]
+struct ParamsExtension {
+    count: unsafe extern "C" fn(*const Plugin) -> u32,
+    get_info: unsafe extern "C" fn(*const Plugin, u32, *mut ParameterInfo) -> bool,
+    get_value: unsafe extern "C" fn(*const Plugin, u32, *mut f64) -> bool,
+    value_to_text: Option<unsafe extern "C" fn(*const Plugin, u32, f64, *mut c_char, u32) -> bool>,
+    text_to_value: Option<unsafe extern "C" fn(*const Plugin, u32, *const c_char, *mut f64) -> bool>,
+    flush: Option<unsafe extern "C" fn(*const Plugin, *const InputEvents, *const OutputEvents)>,
+}
+
+static PARAMS: ParamsExtension = ParamsExtension {
+    count: parameter_count,
+    get_info: parameter_info,
+    get_value: parameter_value,
+    value_to_text: None,
+    text_to_value: None,
+    flush: None,
+};
+
+unsafe extern "C" fn parameter_count(_: *const Plugin) -> u32 {
+    1
+}
+
+unsafe extern "C" fn parameter_info(_: *const Plugin, index: u32, info: *mut ParameterInfo) -> bool {
+    if index != 0 || info.is_null() {
+        return false;
+    }
+    let mut name = [0; 256];
+    name[..4].copy_from_slice(b"Gain");
+    unsafe {
+        info.write(ParameterInfo {
+            id: GAIN_PARAMETER_ID,
+            flags: 1 << 5,
+            cookie: ptr::null_mut(),
+            name,
+            module: [0; 1024],
+            min: 0.0,
+            max: 2.0,
+            default: f64::from(DEFAULT_GAIN),
+        });
+    }
+    true
+}
+
+unsafe extern "C" fn parameter_value(plugin: *const Plugin, id: u32, value: *mut f64) -> bool {
+    if id != GAIN_PARAMETER_ID || value.is_null() {
+        return false;
+    }
+    unsafe { value.write(f64::from(state_of(plugin).value)) };
+    true
 }
 
 #[repr(C)]
@@ -178,9 +323,9 @@ const _: () = assert!(core::mem::size_of::<EventHeader>() == 16);
 const _: () = assert!(core::mem::size_of::<EventMidi>() == 24);
 const _: () = assert!(core::mem::size_of::<EventSysex>() == 40);
 const _: () = assert!(core::mem::size_of::<AudioBuffer>() == 32);
-const _: () = assert!(core::mem::size_of::<Process>() == 72);
-const _: () = assert!(core::mem::offset_of!(Process, in_events) == 56);
-const _: () = assert!(core::mem::offset_of!(Process, out_events) == 64);
+const _: () = assert!(core::mem::size_of::<Process>() == 64);
+const _: () = assert!(core::mem::offset_of!(Process, in_events) == 48);
+const _: () = assert!(core::mem::offset_of!(Process, out_events) == 56);
 const _: () = assert!(core::mem::size_of::<Descriptor>() == 80);
 const _: () = assert!(core::mem::size_of::<Plugin>() == 96);
 const _: () = assert!(core::mem::offset_of!(Plugin, process) == 72);
@@ -325,10 +470,12 @@ unsafe extern "C" fn process(plugin: *const Plugin, request: *const Process) -> 
         return PROCESS_ERROR;
     }
     let request = unsafe { &*request };
-    if request.audio_inputs.is_null()
+    let layout = LAYOUT.load(Ordering::Relaxed);
+    let inputs = port_count(layout, true);
+    if request.audio_inputs_count != inputs
+        || request.audio_inputs.is_null() != (inputs == 0)
         || request.audio_outputs.is_null()
-        || request.audio_inputs_count == 0
-        || request.audio_outputs_count == 0
+        || request.audio_outputs_count != 1
         || request.frames_count == 0
     {
         return PROCESS_ERROR;
@@ -343,6 +490,18 @@ unsafe extern "C" fn process(plugin: *const Plugin, request: *const Process) -> 
             let Some(header) = header_of(events, index) else {
                 continue;
             };
+            if header.space_id == CORE_EVENT_SPACE
+                && header.event_type == EVENT_PARAM_VALUE
+                && header.size as usize >= core::mem::size_of::<ParameterEvent>()
+            {
+                let event = unsafe { &*ptr::from_ref(header).cast::<ParameterEvent>() };
+                if event.id == GAIN_PARAMETER_ID
+                    && event.port == -1
+                    && (0.0..=2.0).contains(&event.value)
+                {
+                    state.value = event.value as f32;
+                }
+            }
             if header.event_type != EVENT_SYSEX
                 || header.size < core::mem::size_of::<EventSysex>() as u32
             {
@@ -355,32 +514,42 @@ unsafe extern "C" fn process(plugin: *const Plugin, request: *const Process) -> 
         }
     }
 
-    let input = unsafe { &*request.audio_inputs };
     let output = unsafe { &mut *request.audio_outputs };
-    if input.data32.is_null()
-        || output.data32.is_null()
-        || input.channel_count == 0
-        || output.channel_count == 0
-    {
+    let channels = if layout == LAYOUT_MONO { 1 } else { 2 };
+    if output.data32.is_null() || output.channel_count != channels {
         return PROCESS_ERROR;
     }
-    let channels = input.channel_count.min(output.channel_count);
-    for channel in 0..channels {
-        let source = unsafe { *input.data32.add(channel as usize) };
-        let destination = unsafe { *output.data32.add(channel as usize) };
-        if source.is_null() || destination.is_null() {
+    let input = if inputs == 0 {
+        None
+    } else {
+        let port = usize::from(layout == LAYOUT_SIDECHAIN);
+        let input = unsafe { &*request.audio_inputs.add(port) };
+        if input.data32.is_null() || input.channel_count != channels {
             return PROCESS_ERROR;
         }
-        let samples = unsafe {
-            std::slice::from_raw_parts(source, request.frames_count as usize)
-                .iter()
-                .zip(std::slice::from_raw_parts_mut(
-                    destination,
-                    request.frames_count as usize,
-                ))
+        Some(input)
+    };
+    for channel in 0..channels as usize {
+        let destination = unsafe { *output.data32.add(channel) };
+        if destination.is_null() {
+            return PROCESS_ERROR;
+        }
+        let output_samples = unsafe {
+            std::slice::from_raw_parts_mut(destination, request.frames_count as usize)
         };
-        for (sample, out) in samples {
-            *out = *sample * state.value;
+        if let Some(input) = input {
+            let source = unsafe { *input.data32.add(channel) };
+            if source.is_null() {
+                return PROCESS_ERROR;
+            }
+            let input_samples = unsafe {
+                std::slice::from_raw_parts(source, request.frames_count as usize)
+            };
+            for (out, &sample) in output_samples.iter_mut().zip(input_samples) {
+                *out = sample * state.value;
+            }
+        } else {
+            output_samples.fill(state.value);
         }
     }
 
@@ -476,6 +645,10 @@ unsafe extern "C" fn get_extension(
     let requested = unsafe { CStr::from_ptr(identifier) }.to_bytes();
     if requested == STATE_EXTENSION_ID {
         &raw const STATE_EXTENSION as *const c_void
+    } else if requested == b"clap.audio-ports" {
+        &raw const AUDIO_PORTS as *const c_void
+    } else if requested == b"clap.params" {
+        &raw const PARAMS as *const c_void
     } else {
         ptr::null()
     }
@@ -516,7 +689,21 @@ unsafe extern "C" fn create_plugin(
     Box::into_raw(plugin)
 }
 
-unsafe extern "C" fn entry_init(_: *const c_char) -> bool {
+unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
+    if path.is_null() {
+        return false;
+    }
+    let path = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let layout = if path.ends_with(b"-mono.clap") {
+        LAYOUT_MONO
+    } else if path.ends_with(b"-generator.clap") {
+        LAYOUT_GENERATOR
+    } else if path.ends_with(b"-sidechain.clap") {
+        LAYOUT_SIDECHAIN
+    } else {
+        LAYOUT_STEREO
+    };
+    LAYOUT.store(layout, Ordering::Relaxed);
     true
 }
 

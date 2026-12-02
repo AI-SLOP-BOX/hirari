@@ -211,6 +211,31 @@ use super::*;
     }
 
     #[test]
+    fn send_gain_write_leaves_structural_publication_to_topology_edits() {
+        let mut host = TestHost::new();
+        let ops = test_ops();
+        let context = (&mut host as *mut TestHost).cast();
+        seed_connection(&host, 1, 3, 0.25, true);
+        let edit = route_payload(HIRARI_ROUTING_EDIT_SEND, 1, 3, 0.75, true, false);
+
+        assert!(try_update_send_gain(&ops, context, &edit));
+        assert_eq!(edge(&host, 1, 3).send_gain, 0.75);
+        assert_eq!(host.publishes, 0);
+        assert_eq!(host.layouts, 1);
+
+        let pre_fader = HirariRoutingEditPayload { pre_fader: true, ..edit };
+        let disconnect = HirariRoutingEditPayload { enabled: false, gain: 0.0, ..edit };
+        let other_bus = HirariRoutingEditPayload { dest_id: 4, ..edit };
+        for structural_edit in [pre_fader, disconnect, other_bus] {
+            assert!(!try_update_send_gain(&ops, context, &structural_edit));
+        }
+        assert_eq!(edge(&host, 1, 3).send_gain, 0.75);
+        assert!(!edge(&host, 1, 3).send_pre_fader);
+        assert_eq!(edge(&host, 1, 4).send_gain, 0.0);
+        assert_eq!(host.layouts, 1);
+    }
+
+    #[test]
     fn sidechain_rejects_feedback_cycle_without_applying() {
         let ops = test_ops();
         let mut host = TestHost::new();

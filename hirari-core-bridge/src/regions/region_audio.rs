@@ -23,6 +23,8 @@ const MAX_CHANNELS: u32 = 32;
 const MAX_PATH_BYTES: usize = 1 << 20;
 /// The cache stores one fixed-resolution envelope per region.
 const CACHED_PEAK_COUNT: u32 = 2048;
+/// Enough source detail for a zoomed timeline or a repeated phrase.
+const TIMELINE_PEAK_COUNT: u32 = 1024;
 
 /// Owned `Vec<f32>` returned to the native caller, which copies it into a
 /// `rust::Vec` and destroys the handle.
@@ -364,6 +366,37 @@ fn spawn_build(key: (usize, u32), generation: u64, audio: RetainedAudio) {
     if spawned.is_err() {
         publish_build(key, generation, None);
     }
+}
+
+/// Retain the buffer used for playback while the engine is alive. For an
+/// unloaded region give the worker an owned path to try instead.
+pub(crate) fn queue_region_waveform(host: *mut c_void, track_id: u32, region_id: u32) -> u64 {
+    let Some(ops) = host_ops() else {
+        return 0;
+    };
+    let audio = ops.retain_audio.and_then(|retain| {
+        let handle = unsafe { retain(host, track_id, region_id) };
+        (!handle.is_null()).then(|| RetainedAudio { ops, handle })
+    });
+    let path = if audio.is_none() {
+        region_path(&ops, host, track_id, region_id)
+    } else {
+        None
+    };
+    if audio.is_none() && path.is_none() {
+        return 0;
+    }
+    crate::async_snapshots::queue_waveform_snapshot(move || {
+        let Some(audio) = audio.or_else(|| decode(&ops, path.as_deref()?).map(|(audio, _)| audio)) else {
+            return Vec::new();
+        };
+        let Some((channels, samples, pointers)) = audio.view() else {
+            return Vec::new();
+        };
+        let slices = channel_slices(&pointers, samples);
+        let right = if channels > 1 { slices[1] } else { slices[0] };
+        analysis_waveform_peak_envelope(slices[0], right, TIMELINE_PEAK_COUNT)
+    })
 }
 
 fn waveform_with(
