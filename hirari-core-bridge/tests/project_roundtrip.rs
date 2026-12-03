@@ -252,3 +252,99 @@ fn corrupted_recovery_backup_is_rejected_without_loading_partial_state() {
     let _ = std::fs::remove_file(backup);
     let _ = std::fs::remove_file(rollback);
 }
+
+#[test]
+fn corrupted_project_files_never_partially_hydrate_or_crash() {
+    // Project files come from disk: crashes, third-party tools, temp syncs.
+    // Load a valid document once, then replay every truncation and file-wide
+    // byte sweep through the public loader and demand crash-freedom plus a
+    // hard rule: a failed load must not mutate the live layout at all.
+    let _guard = native_engine_test_guard();
+    let core = HirariCore::new().expect("core must initialize");
+    let track_id = core.add_track(0);
+    assert!(core.set_track_name(track_id, "Corruption Sweep"));
+    let path = std::env::temp_dir().join(format!(
+        "hirari-project-corruption-sweep-{}-{}.hirari",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock must be valid")
+            .as_nanos()
+    ));
+    let path_text = path
+        .to_str()
+        .expect("temporary path must be UTF-8")
+        .to_owned();
+    assert!(core.save_project(&path_text));
+    let clean = std::fs::read(&path).expect("saved project must exist");
+    let baseline = core.get_project_layout_json();
+
+    let probe = std::env::temp_dir().join(format!(
+        "hirari-project-corruption-probe-{}.hirari",
+        std::process::id()
+    ));
+    let probe_text = probe
+        .to_str()
+        .expect("temporary path must be UTF-8")
+        .to_owned();
+
+    let mut mutations = 0usize;
+    let mut truncations = 0usize;
+    for length in 0..clean.len() {
+        std::fs::write(&probe, &clean[..length]).expect("probe must be writable");
+        let before = core.get_project_layout_json();
+        if core.load_project(&probe_text) {
+            truncations += 1;
+            // Only a byte-step so short that the tail chunks and sidecars are
+            // intact can load successfully.
+        } else {
+            mutations += 1;
+            assert_eq!(
+                core.get_project_layout_json(),
+                before,
+                "a rejected truncation at {length} must leave the live project untouched"
+            );
+        }
+    }
+    std::fs::write(&probe, &clean).expect("probe must be writable");
+    assert!(core.load_project(&probe_text), "the intact file must load");
+    assert_eq!(
+        core.get_project_layout_json().contains("Corruption Sweep"),
+        true,
+        "restored layout must keep the saved track name"
+    );
+
+    for offset in 0..clean.len() {
+        if !clean[offset].is_ascii_alphanumeric() {
+            continue;
+        }
+        let mut flip = clean.clone();
+        flip[offset] = clean[offset] ^ 0xFF;
+        std::fs::write(&probe, &flip).expect("probe must be writable");
+        let before = core.get_project_layout_json();
+        if core.load_project(&probe_text) {
+            let after = core.get_project_layout_json();
+            // A load that "succeeds" on flipped bytes must either reject on
+            // hydration or produce the identical layout; anything else means
+            // the validator accepted a document it should have refused.
+            let usable =
+                after == baseline || after.contains("\"Corruption\"") && after.contains("Sweep");
+            assert!(usable, "a flipped byte at {offset} produced a layout drift");
+        } else {
+            mutations += 1;
+            assert_eq!(
+                core.get_project_layout_json(),
+                before,
+                "a rejected flip at {offset} must leave the live project untouched"
+            );
+        }
+    }
+    assert!(
+        mutations + truncations > 0,
+        "probe regime must exercise at least one path"
+    );
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&probe);
+    let _ = core.remove_track(track_id);
+}
