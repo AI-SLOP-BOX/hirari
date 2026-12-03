@@ -1,4 +1,10 @@
 impl HirariCore {
+    /// Load-only plugin restore: skips the undo history and the per-instance
+    /// structural walk. Callers finish hydration with one broadcast sync.
+    pub fn add_plugin_during_load(&self, track_id: u32, plugin_type: u32) -> bool {
+        self.engine_opt()
+            .is_some_and(|engine| engine.add_plugin_silent(track_id, plugin_type))
+    }
     pub fn add_plugin(&self, track_id: u32, plugin_type: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.add_plugin(track_id, plugin_type))

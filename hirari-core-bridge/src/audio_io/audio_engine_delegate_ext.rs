@@ -125,6 +125,14 @@ impl crate::AudioEngine {
         unsafe { plugin_edit_host::hirari_plugin_edit_add(host(self), tid, plugin_type) }
     }
 
+    /// Project-load variant: no undo entry and no structural rebuild per
+    /// instance; the loader broadcasts one sync after hydration finishes.
+    pub fn add_plugin_silent(&self, tid: u32, plugin_type: u32) -> bool {
+        unsafe {
+            plugin_edit_host::hirari_plugin_edit_add_silent(host(self), tid, plugin_type)
+        }
+    }
+
     pub fn remove_plugin(&self, tid: u32, plugin_index: u32) -> bool {
         unsafe { plugin_edit_host::hirari_plugin_edit_remove(host(self), tid, plugin_index) }
     }

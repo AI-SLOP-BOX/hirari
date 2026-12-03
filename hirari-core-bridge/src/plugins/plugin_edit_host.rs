@@ -640,6 +640,20 @@ pub unsafe extern "C" fn hirari_plugin_edit_add(
     true
 }
 
+/// Appends a built-in plugin while the portable loader hydrates a project:
+/// no undo entry, no per-instance structural publish. The loader syncs a
+/// track once after all of its plugins are restored and never wants the
+/// load itself in the undo history.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_plugin_edit_add_silent(
+    host: *mut c_void,
+    track_id: u32,
+    plugin_type: u32,
+) -> bool {
+    insert_plugin(host, track_id, &AppendKind::Builtin(plugin_type), true)
+        .is_some()
+}
+
 /// Appends a sandboxed bundle and records one `Add Sandboxed Plugin` entry.
 ///
 /// The accepted bundle formats are checked before the track is touched, exactly

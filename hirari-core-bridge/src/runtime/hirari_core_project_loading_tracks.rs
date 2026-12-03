@@ -218,7 +218,7 @@ impl HirariCore {
                 } else {
                     if plugin_type
                         > crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE
-                        || !engine.add_plugin(native_id, plugin_type)
+                        || !engine.add_plugin_silent(native_id, plugin_type)
                     {
                         return Err(rollback_error(anyhow::anyhow!(
                             "native engine failed to restore unsupported plugin {plugin_index} on track {}",
@@ -324,6 +324,9 @@ impl HirariCore {
             }
             native_track_ids.insert(track.id, native_id);
         }
+        // One ordered rebuild for the whole hydration: the silent plugin
+        // inserts skipped their per-instance structural walk.
+        engine.sync_structure_after_load();
         Ok(native_track_ids)
     }
 }

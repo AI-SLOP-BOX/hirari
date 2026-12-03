@@ -12,6 +12,12 @@ impl HirariUnifiedEngine {
         }
     }
 
+    /// One ordered control walk owned by the project loader: identity to
+    /// `sync_structural_changes`, named so an audit can find the load path.
+    pub fn sync_structure_after_load(&self) {
+        self.sync_structural_changes();
+    }
+
     /// One ordered control walk, owned by Rust: the bus slots the graph
     /// occupies, the routing rebuild, the snapshot publication and the solved
     /// PDC offsets.
@@ -232,5 +238,13 @@ impl HirariUnifiedEngine {
                 crate::region_store::hirari_region_store_trim_retired(track);
             }
         }
+    }
+}
+
+impl AudioEngine {
+    /// The project loader broadcasts one structural rebuild after its silent
+    /// (no-undo, no-walk) plugin restores.
+    pub fn sync_structure_after_load(&self) {
+        self.engine.sync_structure_after_load();
     }
 }

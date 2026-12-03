@@ -107,7 +107,7 @@ fn two_hundred_fifty_six_tracks_round_trip_inside_budget() {
     let (save_budget, load_budget) = if cfg!(debug_assertions) {
         (8_000, 8_000)
     } else {
-        (600, 900)
+        (600, 450)
     };
     assert!(
         save_elapsed.as_millis() < save_budget,
