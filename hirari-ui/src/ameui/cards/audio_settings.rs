@@ -149,21 +149,44 @@ impl HirariAmeApp {
         } else {
             String::new()
         };
-        let audio_card = View::Card(vec![View::HStack(vec![
-            icon("audio"),
-            View::Text("AUDIO".to_owned()),
-            device_button.into(),
-            use_button.into(),
-            rate_button.into(),
-            buffer_button.into(),
-            reconnect_button.into(),
-            View::Caption(format!(
-                "{} devices · {} · {:.1}ms{io_rate}",
-                audio_devices,
-                if audio_ready { "READY" } else { "NO DEVICE" },
-                self.io_latency_ms.get()
-            )),
-        ])]);
+        // Metronome count-in (pre-count) length for record starts.
+        let precount_state = self.precount_bars.clone();
+        let bars = self.precount_bars.get().min(4);
+        let mut precount_options = vec![SelectOption::new("0", "No count-in")];
+        for value in 1..=4u32 {
+            precount_options.push(SelectOption::new(
+                value.to_string(),
+                format!("{value} bar{} click", if value == 1 { "" } else { "s" }),
+            ));
+        }
+        let precount_selector = SelectView::new(bars.to_string(), precount_options)
+            .action_id("audio.precount")
+            .on_change(move |value| {
+                let bars = value.parse::<u32>().unwrap_or(1).clamp(0, 4);
+                precount_state.set(bars);
+            });
+
+        let audio_card = View::Card(vec![
+            View::HStack(vec![
+                icon("audio"),
+                View::Text("AUDIO".to_owned()),
+                device_button.into(),
+                use_button.into(),
+                rate_button.into(),
+                buffer_button.into(),
+                reconnect_button.into(),
+                View::Caption(format!(
+                    "{} devices · {} · {:.1}ms{io_rate}",
+                    audio_devices,
+                    if audio_ready { "READY" } else { "NO DEVICE" },
+                    self.io_latency_ms.get()
+                )),
+            ]),
+            View::HStack(vec![
+                View::Caption("RECORD COUNT-IN".to_owned()),
+                View::from(precount_selector).frame(Some(160), Some(32)),
+            ]),
+        ]);
 
         audio_card
     }

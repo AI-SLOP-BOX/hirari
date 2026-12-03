@@ -110,6 +110,14 @@ impl HirariAmeApp {
         let cycle_end = core.cycle_end_sample();
         let punching =
             core.is_loop_enabled() && cycle_start < cycle_end && core.get_playhead() < cycle_start;
+        let playhead = core.get_playhead();
+        let precount_bars = self.precount_bars.get().min(4);
+        let precount_frames = if core.is_metronome_enabled() && precount_bars > 0 {
+            core.beats_to_samples(f64::from(precount_bars * 4))
+        } else {
+            0
+        };
+        let precount_frames = precount_frames.min(playhead);
         if punching {
             // Cycle punch: the pre-roll until the cycle start is consumed as
             // count-in and nothing outside the range lands in the take.
@@ -120,6 +128,20 @@ impl HirariAmeApp {
                 core.get_playhead(),
                 cycle_start,
                 cycle_end,
+            )
+            .map_err(|error| error.to_string())?;
+        } else if precount_frames > 0 {
+            // Metronome count-in: rewind the transport so the click bars run
+            // before the record position, then open the take exactly at the
+            // requested position and keep recording until the user stops.
+            core.set_playhead(playhead - precount_frames);
+            core.start_recording_capture_with_punch(
+                core.get_sample_rate() as f32,
+                channels,
+                PREVIEW_FRAMES,
+                playhead - precount_frames,
+                playhead,
+                u64::MAX,
             )
             .map_err(|error| error.to_string())?;
         } else {

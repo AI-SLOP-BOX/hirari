@@ -393,6 +393,8 @@ pub struct HirariAmeApp {
     cycle_start_beats: State<f32>,
     cycle_end_beats: State<f32>,
     metronome_enabled: State<bool>,
+    /// Bars of metronome count-in before a record start (0 disables it).
+    precount_bars: State<u32>,
     tempo: State<f32>,
     playhead_beats: State<f64>,
     sample_rate: State<f64>,
@@ -898,6 +900,7 @@ pub fn create_app(
         cycle_start_beats: context.state(0.0f32),
         cycle_end_beats: context.state(0.0f32),
         metronome_enabled: context.state(false),
+        precount_bars: context.state(1u32),
         tempo: context.state(120.0f32),
         playhead_beats: context.state(0.0f64),
         device_sample_rate: context.state(0.0),
