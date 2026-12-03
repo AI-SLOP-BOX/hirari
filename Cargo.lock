@@ -146,6 +146,7 @@ name = "ame-kit"
 version = "0.1.0"
 dependencies = [
  "ame-ui",
+ "libc",
 ]
 
 [[package]]

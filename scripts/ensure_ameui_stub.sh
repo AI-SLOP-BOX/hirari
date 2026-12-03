@@ -26,6 +26,7 @@ license = "MIT"
 
 [dependencies]
 ame-ui = { path = "../../AmeUI" }
+libc = "0.2"
 TOML
     printf '//! Manifest-only placeholder for AmeKit.\n' > "$AMEKIT_DIR/src/lib.rs"
     echo "Created a placeholder at $AMEKIT_DIR (manifest only; not buildable)"
