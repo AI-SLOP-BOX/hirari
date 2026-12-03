@@ -1,5 +1,29 @@
 use crate::ameui::*;
 
+/// AmeUI pickers reject a select with more than 256 options, and a machine
+/// with weeks of crash spools can exceed that. Keep the picker usable by
+/// listing only the newest candidates first.
+const MAX_RECOVERY_OPTIONS: usize = 200;
+
+/// Orders candidates from newest to oldest so the picker keeps the most
+/// recent spools when the list must be truncated.
+fn prioritize_recovery_candidates(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut paths = paths;
+    paths.sort_by(|left, right| {
+        let age = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        match (age(right), age(left)) {
+            (Some(a), Some(b)) => a.cmp(&b).then_with(|| left.cmp(right)),
+            _ => left.cmp(right),
+        }
+    });
+    paths.truncate(MAX_RECOVERY_OPTIONS);
+    paths
+}
+
 fn start_scan(
     sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
     busy: &State<bool>,
@@ -205,15 +229,22 @@ impl HirariAmeApp {
             match message {
                 RecordingRecoveryResult::Candidates(paths) => {
                     self.recovery_busy.set(false);
-                    self.recovery_caption.set(if paths.is_empty() {
+                    let total = paths.len();
+                    let newest = prioritize_recovery_candidates(paths);
+                    self.recovery_caption.set(if total == 0 {
                         "No recordings to recover".to_owned()
-                    } else if paths.len() == 1 {
+                    } else if newest.len() < total {
+                        format!(
+                            "Showing {} newest of {total} recordings to recover",
+                            newest.len()
+                        )
+                    } else if newest.len() == 1 {
                         "1 recording to recover".to_owned()
                     } else {
-                        format!("{} recordings to recover", paths.len())
+                        format!("{} recordings to recover", newest.len())
                     });
                     self.recovery_source.set(None);
-                    self.recovery_candidates.set(paths);
+                    self.recovery_candidates.set(newest);
                 }
                 RecordingRecoveryResult::Prepared {
                     source,
@@ -286,6 +317,60 @@ impl HirariAmeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_picker_prefers_recent_and_stays_under_the_option_limit() {
+        let old = {
+            let path = std::env::temp_dir().join("hirari-recovery-old");
+            std::fs::write(&path, b"x").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(10_000)),
+            )
+            .unwrap();
+            drop(file);
+            path
+        };
+        let new = {
+            let path = std::env::temp_dir().join("hirari-recovery-new");
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        // Give the bulk files strictly older timestamps than `new` so the
+        // expected order is independent of creation pace or filesystem clock
+        // granularity.
+        let set_mtime = |path: &std::path::Path, seconds_ago: u64| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds_ago)),
+            )
+            .unwrap();
+        };
+        let many = (0..MAX_RECOVERY_OPTIONS + 50).map(|index| {
+            let path = std::env::temp_dir().join(format!("hirari-recovery-bulk-{index}"));
+            std::fs::write(&path, b"x").unwrap();
+            set_mtime(&path, 2_000 + u64::try_from(index).unwrap());
+            path
+        });
+        let paths = std::iter::once(old.clone())
+            .chain(std::iter::once(new.clone()))
+            .chain(many)
+            .collect::<Vec<_>>();
+        let newest = prioritize_recovery_candidates(paths);
+        assert_eq!(newest.len(), MAX_RECOVERY_OPTIONS);
+        assert_eq!(newest[0], new, "newest file must surface first");
+        assert!(!newest.contains(&old), "oldest file must be dropped first");
+        let _ = std::fs::remove_file(old);
+        let _ = std::fs::remove_file(new);
+        for index in 0..MAX_RECOVERY_OPTIONS + 50 {
+            let _ = std::fs::remove_file(
+                std::env::temp_dir().join(format!("hirari-recovery-bulk-{index}")),
+            );
+        }
+    }
+
     use std::time::{Duration, Instant};
 
     #[test]
