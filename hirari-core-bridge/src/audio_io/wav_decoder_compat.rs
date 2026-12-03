@@ -253,6 +253,55 @@ mod tests {
     }
 
     #[test]
+    fn every_single_byte_mutation_keeps_the_decoder_crash_free_and_invariant_clean() {
+        // The import path is a plain file reader: a mid-production DAW will
+        // eventually meet truncated downloads, bit-rot, or junk from third
+        // party tools. Sweep every byte of a minimal valid file against four
+        // stress values and demand two properties: no crash, and a success
+        // that still respects the reader's own output contract.
+        let path = temp_path("sweep");
+        let frames = 3usize;
+        assert_eq!(0, write_planes(&path, &[vec![0.5, -0.5, 0.0]], 48_000, 0));
+        let bytes = std::fs::read(&path).expect("written file must exist");
+        let samples = [0x00u8, 0xFF, 0x7F, 0x01];
+        for offset in 0..bytes.len() {
+            for &value in &samples {
+                if bytes[offset] == value {
+                    continue;
+                }
+                let mut probe = bytes.clone();
+                probe[offset] = value;
+                std::fs::write(&path, &probe).expect("probe file must be writable");
+                if let Some((decoded, channels, sample_rate)) = decode(&path) {
+                    assert!((1..=32).contains(&channels), "offset {offset} value {value:#x}: channels {channels}");
+                    assert!((8_000..=384_000).contains(&sample_rate), "offset {offset} value {value:#x}: rate {sample_rate}");
+                    assert_eq!(decoded.len() % channels as usize, 0);
+                    assert!(decoded.iter().all(|sample| sample.is_finite()));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn every_truncation_is_rejected_or_internally_consistent() {
+        let path = temp_path("trunc");
+        assert_eq!(0, write_planes(&path, &[vec![1.0, 0.0, -1.0, 0.25]], 44_100, 0));
+        let bytes = std::fs::read(&path).expect("written file must exist");
+        for length in 0..bytes.len() {
+        std::fs::write(&path, &bytes[..length]).expect("probe file must be writable");
+            if let Some((decoded, channels, sample_rate)) = decode(&path) {
+                assert!((1..=32).contains(&channels), "length {length}: channels {channels}");
+                assert!((8_000..=384_000).contains(&sample_rate), "length {length}: rate {sample_rate}");
+                assert_ne!(decoded.len(), 0);
+                assert_eq!(decoded.len() % channels as usize, 0);
+                assert!(decoded.iter().all(|sample| sample.is_finite()));
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn float32_round_trip_preserves_short_buffer_frames() {
         // Short buffers are where a frame-count bug would hide.
         for frames in [1usize, 2, 4, 6, 64, 512] {
