@@ -67,6 +67,69 @@ fn disk_capture_continues_after_bounded_preview_is_full() {
 }
 
 #[test]
+fn punch_discards_preroll_and_stops_at_punch_out() {
+    let mut session = RecordingSession::try_new(48_000.0, 1, 64).unwrap();
+    session.start_with_punch(0, 3, 6).unwrap();
+    // Input before the punch-in point is consumed while counting in:
+    // two frames leave one count-in frame open, so the take must not start.
+    session.append_interleaved(&[9.0, 9.0]).unwrap();
+    assert_eq!(session.state(), RecordingSessionState::Idle);
+    // This frame closes the count-in: the take opens at sample 3.
+    session.append_interleaved(&[9.0, 1.0, 2.0]).unwrap();
+    assert_eq!(session.state(), RecordingSessionState::Recording);
+    // Punch-out at 6 admits only three more frames; the rest is dropped
+    // and the session requests an automatic stop.
+    session.append_interleaved(&[3.0, 4.0, 5.0, 6.0, 7.0]).unwrap();
+    assert!(session.auto_stop_requested());
+    let region = session.stop().unwrap();
+    assert_eq!(region.start_sample, 3);
+    assert_eq!(region.frame_count(), 3);
+    assert!(session.audit());
+    let _ = std::fs::remove_file(session.last_spool_path().unwrap());
+}
+
+#[test]
+fn punch_starting_inside_the_window_records_the_remainder() {
+    let mut session = RecordingSession::try_new(48_000.0, 1, 64).unwrap();
+    // Playhead already past the punch-in point.
+    session.start_with_punch(4, 3, 8).unwrap();
+    assert_eq!(session.state(), RecordingSessionState::Recording);
+    session.append_interleaved(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    assert!(session.auto_stop_requested());
+    let region = session.stop().unwrap();
+    assert_eq!(region.start_sample, 4);
+    assert_eq!(region.frame_count(), 4);
+    assert!(session.audit());
+    let _ = std::fs::remove_file(session.last_spool_path().unwrap());
+}
+
+#[test]
+fn punch_rejects_inverted_and_expired_windows_without_mutating_state() {
+    let mut session = RecordingSession::try_new(48_000.0, 1, 64).unwrap();
+    assert_eq!(
+        session.start_with_punch(0, 8, 8),
+        Err(RecordingSessionError::InvalidPunchRange)
+    );
+    assert_eq!(
+        session.start_with_punch(0, 8, 4),
+        Err(RecordingSessionError::InvalidPunchRange)
+    );
+    assert_eq!(
+        session.start_with_punch(9, 3, 8),
+        Err(RecordingSessionError::PunchRangeExpired)
+    );
+    assert_eq!(session.state(), RecordingSessionState::Idle);
+    // A rejected punch must not disable a plain start afterwards.
+    session.start(0).unwrap();
+    session.append_interleaved(&[1.0, 2.0]).unwrap();
+    assert!(!session.auto_stop_requested());
+    let region = session.stop().unwrap();
+    assert_eq!(region.frame_count(), 2);
+    assert!(session.audit());
+    let _ = std::fs::remove_file(session.last_spool_path().unwrap());
+}
+
+#[test]
 fn invalid_audio_is_rejected_without_state_corruption() {
     let mut session = RecordingSession::try_new(44_100.0, 2, 2).unwrap();
     session.start(0).unwrap();

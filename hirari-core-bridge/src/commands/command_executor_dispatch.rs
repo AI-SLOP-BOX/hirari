@@ -739,13 +739,23 @@ pub(super) fn execute_action(
                 .arm_recording_capture(*sample_rate, *channels, *max_frames as usize)
                 .map(|_| json!({"ok":true,"operation":"record_arm"}))
                 .map_err(|error| BridgeError::new("record_arm_failed", error.to_string())),
-            CommandAction::RecordStart { sample_rate, channels, max_frames, start_sample, count_in_frames } => core
-                .start_recording_capture_with_count_in(
-                    *sample_rate, *channels, *max_frames as usize,
-                    *start_sample, *count_in_frames,
-                )
-                .map(|_| json!({"ok":true,"operation":"record_start","start_sample":start_sample,"count_in_frames":count_in_frames}))
-                .map_err(|error| BridgeError::new("record_start_failed", error.to_string())),
+            CommandAction::RecordStart { sample_rate, channels, max_frames, start_sample, count_in_frames, punch_in_sample, punch_out_sample } => {
+                let result = match (punch_in_sample, punch_out_sample) {
+                    (Some(punch_in), Some(punch_out)) => core
+                        .start_recording_capture_with_punch(
+                            *sample_rate, *channels, *max_frames as usize,
+                            *start_sample, *punch_in, *punch_out,
+                        ),
+                    _ => core
+                        .start_recording_capture_with_count_in(
+                            *sample_rate, *channels, *max_frames as usize,
+                            *start_sample, *count_in_frames,
+                        ),
+                };
+                result
+                    .map(|_| json!({"ok":true,"operation":"record_start","start_sample":start_sample,"count_in_frames":count_in_frames,"punch_in_sample":punch_in_sample,"punch_out_sample":punch_out_sample}))
+                    .map_err(|error| BridgeError::new("record_start_failed", error.to_string()))
+            }
             CommandAction::RecordStop => core
                 .stop_recording_preview()
                 .map(|region| json!({"ok":true,"operation":"record_stop","frames":region.frame_count()}))

@@ -545,6 +545,12 @@ pub enum CommandAction {
         /// Defaults to zero for the legacy immediate-start behavior.
         #[serde(default)]
         count_in_frames: u64,
+        /// Sample-accurate punch window; input before punch_in_sample and
+        /// at or after punch_out_sample never lands in the take.
+        #[serde(default)]
+        punch_in_sample: Option<u64>,
+        #[serde(default)]
+        punch_out_sample: Option<u64>,
     },
     RecordStop,
     SelectRecordingTake {

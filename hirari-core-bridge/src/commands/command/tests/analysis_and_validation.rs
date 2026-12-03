@@ -270,6 +270,8 @@
                 max_frames: 48_000 * 60 * 5,
                 start_sample: 0,
                 count_in_frames: 0,
+                punch_in_sample: None,
+                punch_out_sample: None,
             }],
         })
         .unwrap();
@@ -287,9 +289,43 @@
                 max_frames: 16_777_217,
                 start_sample: 0,
                 count_in_frames: 0,
+                punch_in_sample: None,
+                punch_out_sample: None,
             }],
         })
         .is_err());
+    }
+
+    #[test]
+    fn validates_punch_recording_window_edges() {
+        let edges = [
+            (Some(48000), Some(96_000), true),
+            (Some(96_000), Some(96_000), false),
+            (Some(96_000), Some(48_000), false),
+            (Some(48_000), None, false),
+            (None, Some(48_000), false),
+            (None, None, true),
+        ];
+        for (punch_in_sample, punch_out_sample, accepted) in edges {
+            let command = validate(CommandDocument {
+                transaction: "punch-record".into(),
+                schema_version: 1,
+                command_version: 1,
+                permission: Permission::ProjectWrite,
+                expected_generation: None,
+                expected_audio_generation: None,
+                actions: vec![CommandAction::RecordStart {
+                    sample_rate: 48_000.0,
+                    channels: 2,
+                    max_frames: 48_000 * 5,
+                    start_sample: 0,
+                    count_in_frames: 0,
+                    punch_in_sample,
+                    punch_out_sample,
+                }],
+            });
+            assert_eq!(command.is_ok(), accepted, "{punch_in_sample:?}..{punch_out_sample:?}");
+        }
     }
 
     #[test]

@@ -106,19 +106,35 @@ impl HirariAmeApp {
         // Capture writes the full take to disk; this budget only caps the
         // in-memory preview retained per take.
         const PREVIEW_FRAMES: usize = 16_384;
-        core.start_recording_capture(
-            core.get_sample_rate() as f32,
-            channels,
-            PREVIEW_FRAMES,
-            core.get_playhead(),
-        )
-        .map_err(|error| error.to_string())?;
+        let cycle_start = core.cycle_start_sample();
+        let cycle_end = core.cycle_end_sample();
+        let punching =
+            core.is_loop_enabled() && cycle_start < cycle_end && core.get_playhead() < cycle_start;
+        if punching {
+            // Cycle punch: the pre-roll until the cycle start is consumed as
+            // count-in and nothing outside the range lands in the take.
+            core.start_recording_capture_with_punch(
+                core.get_sample_rate() as f32,
+                channels,
+                PREVIEW_FRAMES,
+                core.get_playhead(),
+                cycle_start,
+                cycle_end,
+            )
+            .map_err(|error| error.to_string())?;
+        } else {
+            core.start_recording_capture(
+                core.get_sample_rate() as f32,
+                channels,
+                PREVIEW_FRAMES,
+                core.get_playhead(),
+            )
+            .map_err(|error| error.to_string())?;
 
-        if core.is_loop_enabled() {
-            let start = core.cycle_start_sample();
-            let end = core.cycle_end_sample();
-            if start < end && core.get_playhead() < end {
-                core.set_recording_capture_cycle_range(Some((start, end)));
+            if core.is_loop_enabled() {
+                if cycle_start < cycle_end && core.get_playhead() < cycle_end {
+                    core.set_recording_capture_cycle_range(Some((cycle_start, cycle_end)));
+                }
             }
         }
 

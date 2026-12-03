@@ -202,6 +202,8 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
                     channels,
                     max_frames,
                     count_in_frames,
+                    punch_in_sample,
+                    punch_out_sample,
                     ..
                 } => {
                     if !sample_rate.is_finite()
@@ -213,6 +215,14 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
                         || *count_in_frames > 16_777_216
                     {
                         return Err("recording format is outside supported limits".into());
+                    }
+                    if punch_in_sample.is_some() != punch_out_sample.is_some() {
+                        return Err("punch recording needs both window edges".into());
+                    }
+                    if let (Some(punch_in), Some(punch_out)) = (punch_in_sample, punch_out_sample) {
+                        if punch_out <= punch_in {
+                            return Err("punch window must be ordered and non-empty".into());
+                        }
                     }
                 }
                 CommandAction::SetCycleRange {

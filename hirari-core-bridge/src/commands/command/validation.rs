@@ -142,7 +142,7 @@ pub fn diff(command: &ValidatedCommand) -> Vec<CommandDiff> {
                 CommandAction::SetMetronome { enabled } => format!("{} metronome", if *enabled { "enable" } else { "disable" }),
                 CommandAction::SetCycleRange { start_sample, end_sample, enabled } => format!("{} cycle range {start_sample}..{end_sample}", if *enabled { "enable" } else { "disable" }),
                 CommandAction::RecordArm { sample_rate, channels, max_frames } => format!("arm recording: {sample_rate} Hz, {channels} ch, {max_frames} frames"),
-                CommandAction::RecordStart { sample_rate, channels, max_frames, start_sample, count_in_frames } => format!("start recording: {sample_rate} Hz, {channels} ch from {start_sample} for {max_frames} frames (count-in {count_in_frames})"),
+                CommandAction::RecordStart { sample_rate, channels, max_frames, start_sample, count_in_frames, punch_in_sample, punch_out_sample } => format!("start recording: {sample_rate} Hz, {channels} ch from {start_sample} for {max_frames} frames (count-in {count_in_frames}, punch {punch_in_sample:?}..{punch_out_sample:?})"),
                 CommandAction::RecordStop => "stop recording capture".into(),
                 CommandAction::SelectRecordingTake { index } => format!("select recording take {index}"),
                 CommandAction::RegisterCompTake { take_id, name, .. } => format!("register comp take {take_id}: {name}"),
