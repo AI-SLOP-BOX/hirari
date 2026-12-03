@@ -1245,6 +1245,19 @@ mod headless_harness_tests {
 
     #[test]
     fn workspace_tab_contents_are_centered_at_wide_and_compact_widths() {
+        // Five viewports times five screens each lay out the full application
+        // tree; the recursive bounds walk needs more stack than the 8 MiB
+        // default test thread provides on Linux.
+        let handle = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(centering_scenario_run)
+            .unwrap();
+        if let Err(panic) = handle.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn centering_scenario_run() {
         use ame_ui::testing::UiTestHarness;
         use ame_ui::view::ViewNode;
 

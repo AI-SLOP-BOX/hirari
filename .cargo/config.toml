@@ -1,0 +1,4 @@
+# The headless UI harness stacks the full application tree several levels
+# deep; recursion exceeds the 8 MiB default thread stack on Linux CI.
+[env]
+RUST_MIN_STACK = "16777216"
