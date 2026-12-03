@@ -39,7 +39,8 @@ pub fn log_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    let home = std::env::var("HOME")
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
     #[cfg(target_os = "macos")]
     {
         PathBuf::from(home).join("Library/Logs/Hirari")
@@ -84,7 +85,11 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let mp = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { year + 1 } else { year }, month as u32, day as u32)
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
 }
 
 fn epoch_seconds() -> u64 {
@@ -133,7 +138,11 @@ fn latest_crash_report_in(dir: &std::path::Path) -> Option<PathBuf> {
 
 fn open_log_file() -> Option<File> {
     std::fs::create_dir_all(log_dir()).ok()?;
-    OpenOptions::new().create(true).append(true).open(log_file_path()).ok()
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path())
+        .ok()
 }
 
 /// Installs the file logger and the panic hook. Call once, before any other
@@ -144,17 +153,18 @@ pub fn install() {
         file: Mutex::new(open_log_file()),
     });
     let _ = log::set_boxed_logger(Box::new(
-        LOGGER
-            .get()
-            .expect("logger just installed")
-            .clone_handle(),
+        LOGGER.get().expect("logger just installed").clone_handle(),
     ));
     log::set_max_level(LevelFilter::Info);
     install_panic_hook();
     log::info!(
         "Hirari {} starting (profile={}, target={} {}, pid={})",
         env!("CARGO_PKG_VERSION"),
-        if cfg!(debug_assertions) { "debug" } else { "release" },
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
         std::env::consts::OS,
         std::env::consts::ARCH,
         std::process::id()
@@ -185,7 +195,10 @@ impl Log for FileLogger {
             record.module_path().unwrap_or("hirari"),
             record.args()
         );
-        let mut guard = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(file) = guard.as_mut() else {
             return;
         };
@@ -193,7 +206,10 @@ impl Log for FileLogger {
     }
 
     fn flush(&self) {
-        let mut guard = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(file) = guard.as_mut() {
             let _ = file.flush();
         }
@@ -242,12 +258,18 @@ fn write_crash_report(info: &std::panic::PanicHookInfo<'_>) {
          payload:    {}\n\
          \nbacktrace:\n{}\n",
         env!("CARGO_PKG_VERSION"),
-        if cfg!(debug_assertions) { "debug" } else { "release" },
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
         std::env::consts::OS,
         std::env::consts::ARCH,
         std::process::id(),
         thread.name().unwrap_or("<unnamed>"),
-        info.location().map(|location| location.file()).unwrap_or("<unknown>"),
+        info.location()
+            .map(|location| location.file())
+            .unwrap_or("<unknown>"),
         info.location().map(|location| location.line()).unwrap_or(0),
         format_utc_timestamp(epoch_seconds()),
         payload,
@@ -269,7 +291,12 @@ fn prune_crash_reports(dir: &std::path::Path) {
     };
     let mut reports: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
-        .map(|entry| (entry.path(), entry.metadata().and_then(|meta| meta.modified())))
+        .map(|entry| {
+            (
+                entry.path(),
+                entry.metadata().and_then(|meta| meta.modified()),
+            )
+        })
         .filter_map(|(path, modified)| modified.ok().map(|modified| (modified, path)))
         .collect();
     if reports.len() <= MAX_CRASH_REPORTS {
@@ -313,10 +340,7 @@ mod tests {
     fn timestamps_render_as_utc_iso8601() {
         assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
         // 2026-11-28T00:00:00Z is 1_795_824_000 epoch seconds.
-        assert_eq!(
-            format_utc_timestamp(1_795_824_000),
-            "2026-11-28T00:00:00Z"
-        );
+        assert_eq!(format_utc_timestamp(1_795_824_000), "2026-11-28T00:00:00Z");
         assert_eq!(format_utc_timestamp(1_795_824_061), "2026-11-28T00:01:01Z");
         // Leap-year boundary: 2024-02-29.
         assert_eq!(format_utc_timestamp(1_709_164_800), "2024-02-29T00:00:00Z");
@@ -363,7 +387,11 @@ mod tests {
             let file = dir.join(crash_report_name(index as u64));
             std::fs::write(&file, b"report").unwrap();
             let stamp = stamp.into();
-            let _ = std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp);
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(stamp);
         }
         prune_crash_reports(&dir);
         let remaining = std::fs::read_dir(&dir).unwrap().count();
@@ -374,7 +402,8 @@ mod tests {
             "the newest report must survive"
         );
         assert!(
-            !dir.join(crash_report_name(MAX_CRASH_REPORTS as u64 + 4)).exists(),
+            !dir.join(crash_report_name(MAX_CRASH_REPORTS as u64 + 4))
+                .exists(),
             "the oldest report must be removed first"
         );
         let _ = std::fs::remove_dir_all(&sandbox);
@@ -392,7 +421,10 @@ mod tests {
         ));
         let dir = sandbox.join(CRASH_DIR_NAME);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(latest_crash_report_in(&dir).is_none(), "empty dir yields none");
+        assert!(
+            latest_crash_report_in(&dir).is_none(),
+            "empty dir yields none"
+        );
         let older = dir.join("hirari-crash-1.log");
         let newer = dir.join("hirari-crash-2.log");
         std::fs::write(&older, b"old").unwrap();

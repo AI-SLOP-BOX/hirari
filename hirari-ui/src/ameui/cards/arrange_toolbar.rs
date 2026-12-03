@@ -259,7 +259,8 @@ impl HirariAmeApp {
             toolbar_items.push(View::from(section).frame(Some(94), Some(30)));
         }
         if width >= 620 || auto_on {
-            toolbar_items.push(View::from(auto_lane_button.disabled(!auto_on)).frame(Some(39), Some(32)));
+            toolbar_items
+                .push(View::from(auto_lane_button.disabled(!auto_on)).frame(Some(39), Some(32)));
         }
         let delete = if auto_on {
             auto_del_button.disabled(self.auto_point.get().is_none() || locked)

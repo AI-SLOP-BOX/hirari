@@ -38,7 +38,9 @@ fn published_take_path_can_be_rebased_without_breaking_audit() {
     let original = session.stop().unwrap();
     let old_path = session.last_spool_path().unwrap().to_path_buf();
     assert!(old_path.is_file());
-    let published = std::env::temp_dir().join(format!(
+    // Publish inside the spool directory so the rename never crosses a
+    // filesystem boundary (EXDEV on setups where /tmp is a separate mount).
+    let published = old_path.with_file_name(format!(
         "hirari-recording-published-{}-{}.wav",
         std::process::id(),
         NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed)

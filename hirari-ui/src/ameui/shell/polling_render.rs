@@ -169,7 +169,12 @@ impl HirariAmeApp {
     pub(in crate::ameui) fn cancel_audio_export(&self) {
         let Some(core) = &self.core else { return };
         let stems = self.stem_export_active.get();
-        if self.render_in_place.borrow().as_ref().is_some_and(|job| job.decoding.is_some()) {
+        if self
+            .render_in_place
+            .borrow()
+            .as_ref()
+            .is_some_and(|job| job.decoding.is_some())
+        {
             self.audio_export_cancelling.set(true);
             self.set_transport_feedback("Cancelling render in place…".to_owned());
             return;

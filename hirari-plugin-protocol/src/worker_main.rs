@@ -50,8 +50,8 @@ extern "C" {
     fn hirari_worker_vst3_state(instance: *mut c_void, opaque: *mut c_void, mode: u8) -> u16;
 }
 use crate::clap_events::{
-    configure_plugin_io, hirari_clap_input_context_create, hirari_clap_input_context_destroy, hirari_clap_process_block,
-    hirari_clap_state_block,
+    configure_plugin_io, hirari_clap_input_context_create, hirari_clap_input_context_destroy,
+    hirari_clap_process_block, hirari_clap_state_block,
 };
 use crate::clap_loader::{
     hirari_clap_instance_destroy, hirari_clap_instance_latency, hirari_clap_instance_load,
@@ -288,7 +288,13 @@ extern "C" fn backend_process(
     );
     match context.format {
         FORMAT_CLAP => unsafe {
-            hirari_clap_process_block(context.clap_plugin, context.clap_input, block, channels, frames)
+            hirari_clap_process_block(
+                context.clap_plugin,
+                context.clap_input,
+                block,
+                channels,
+                frames,
+            )
         },
         #[cfg(target_os = "macos")]
         FORMAT_AUDIO_UNIT => {

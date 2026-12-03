@@ -34,14 +34,20 @@ impl HirariAmeApp {
                 continue;
             }
             for (index, (start, end)) in group_midi_spans(spans).into_iter().enumerate() {
-                let first = track_notes.partition_point(|(note, _)| f64::from(note.start_beat) < start);
-                let after = track_notes.partition_point(|(note, _)| f64::from(note.start_beat) < end);
+                let first =
+                    track_notes.partition_point(|(note, _)| f64::from(note.start_beat) < start);
+                let after =
+                    track_notes.partition_point(|(note, _)| f64::from(note.start_beat) < end);
                 let group = &track_notes[first..after];
                 // Region-linked notes follow their owning region. Only a
                 // group of independent notes can move as a standalone clip.
                 let midi_onsets = if group.iter().all(|(note, _)| note.region_id == 0) {
                     group.iter().map(|(_, sample)| *sample).min().zip(
-                        group.iter().map(|(_, sample)| *sample).max().and_then(|last| last.checked_add(1)),
+                        group
+                            .iter()
+                            .map(|(_, sample)| *sample)
+                            .max()
+                            .and_then(|last| last.checked_add(1)),
                     )
                 } else {
                     None
@@ -89,11 +95,20 @@ impl HirariAmeApp {
                 let selected = tracks
                     .iter()
                     .find(|track| track.id == track_id)
-                    .and_then(|track| track.clips.iter().find(|clip| clip.midi_onsets == Some(onsets)))
+                    .and_then(|track| {
+                        track
+                            .clips
+                            .iter()
+                            .find(|clip| clip.midi_onsets == Some(onsets))
+                    })
                     .map(|clip| (track_id, clip.id));
                 self.selected_clip.set(selected);
             } else if !tracks.iter().any(|track| {
-                track.id == track_id && track.clips.iter().any(|clip| clip.id == id && clip.midi_onsets.is_none())
+                track.id == track_id
+                    && track
+                        .clips
+                        .iter()
+                        .any(|clip| clip.id == id && clip.midi_onsets.is_none())
             }) {
                 self.selected_clip.set(None);
             }

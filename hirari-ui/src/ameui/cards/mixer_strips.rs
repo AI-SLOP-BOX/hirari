@@ -181,10 +181,8 @@ impl HirariAmeApp {
         let scroll_height = height + if full && content_width > width { 9 } else { 0 };
         View::HorizontalScrollView {
             width,
-            children: vec![View::canvas("mixer_dock").frame(
-                Some(width.max(content_width).min(32_768)),
-                Some(height),
-            )],
+            children: vec![View::canvas("mixer_dock")
+                .frame(Some(width.max(content_width).min(32_768)), Some(height))],
         }
         .frame(Some(width), Some(scroll_height))
     }

@@ -188,14 +188,21 @@ impl HirariAmeApp {
             6,
             vec![
                 brand_mark(),
-                View::Text("HIRARI".to_owned()).font_size(18).frame(Some(70), None),
+                View::Text("HIRARI".to_owned())
+                    .font_size(18)
+                    .frame(Some(70), None),
                 View::Caption("DAW".to_owned()).frame(Some(32), None),
             ],
-        ).frame(Some(BRAND_WIDTH), None)];
+        )
+        .frame(Some(BRAND_WIDTH), None)];
         if show_menu {
             let menu = menu_items
                 .into_iter()
-                .map(|(label, width)| View::Text(label.to_owned()).font_size(13).frame(Some(width), None))
+                .map(|(label, width)| {
+                    View::Text(label.to_owned())
+                        .font_size(13)
+                        .frame(Some(width), None)
+                })
                 .collect();
             header_items.push(row(12, menu).frame(Some(menu_width), None));
         }

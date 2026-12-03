@@ -22,7 +22,8 @@ impl HirariAmeApp {
         if delta != self.move_delta_beats || destination != self.move_destination {
             self.move_delta_beats = delta;
             self.move_destination = destination;
-            self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
+            self.dirty_layout
+                .set(self.dirty_layout.get().wrapping_add(1));
         }
     }
 
@@ -32,16 +33,24 @@ impl HirariAmeApp {
         if !y.is_finite() || y < f64::from(geometry.ruler_height) || geometry.lane_height <= 0.0 {
             return None;
         }
-        let lane = ((y - f64::from(geometry.ruler_height)) / f64::from(geometry.lane_height)) as usize;
-        self.tracks.with(|tracks| tracks.iter()
-            .filter(|track| !matches!(track.kind.trim(), "Bus" | "Aux"))
-            .nth(lane)
-            .filter(|track| track.id == source || if self.move_midi_onsets.is_some() {
-                track.is_midi_track()
-            } else {
-                self.move_audio_across_tracks && matches!(track.kind.trim(), "Audio" | "Vocal")
-            })
-            .map(|track| track.id))
+        let lane =
+            ((y - f64::from(geometry.ruler_height)) / f64::from(geometry.lane_height)) as usize;
+        self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .filter(|track| !matches!(track.kind.trim(), "Bus" | "Aux"))
+                .nth(lane)
+                .filter(|track| {
+                    track.id == source
+                        || if self.move_midi_onsets.is_some() {
+                            track.is_midi_track()
+                        } else {
+                            self.move_audio_across_tracks
+                                && matches!(track.kind.trim(), "Audio" | "Vocal")
+                        }
+                })
+                .map(|track| track.id)
+        })
     }
 
     /// Clamps a trim beat delta through the dock fraction math, so
@@ -128,7 +137,8 @@ impl HirariAmeApp {
             let delta = 2.0 * ((down_y - event.y) / f64::from(height)) as f32;
             self.clip_gain_preview = Some((track, clip, (original + delta).clamp(0.0, 2.0)));
         }
-        self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
+        self.dirty_layout
+            .set(self.dirty_layout.get().wrapping_add(1));
     }
 
     pub(in crate::ameui) fn clear_clip_level_preview(&mut self) {
@@ -137,7 +147,8 @@ impl HirariAmeApp {
         let faded = self.clip_fade_preview.take().is_some();
         let gained = self.clip_gain_preview.take().is_some();
         if faded || gained {
-            self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
+            self.dirty_layout
+                .set(self.dirty_layout.get().wrapping_add(1));
         }
     }
 
@@ -154,7 +165,11 @@ impl HirariAmeApp {
         if let Some(core) = &self.core {
             if core.set_region_fades(track, clip as u32, fade_in, fade_out) {
                 self.refresh_arrange_state(core);
-                self.status.set(format!("FADES IN {:.0}% OUT {:.0}%", fade_in * 100.0, fade_out * 100.0));
+                self.status.set(format!(
+                    "FADES IN {:.0}% OUT {:.0}%",
+                    fade_in * 100.0,
+                    fade_out * 100.0
+                ));
             } else {
                 self.status.set("CLIP FADE CHANGE REJECTED".to_owned());
             }
@@ -378,13 +393,20 @@ impl HirariAmeApp {
             return;
         }
         if destination != track_id {
-            if core.move_audio_region_to_track(track_id, destination, clip_id as u32, f64::from(delta)) {
+            if core.move_audio_region_to_track(
+                track_id,
+                destination,
+                clip_id as u32,
+                f64::from(delta),
+            ) {
                 self.selected_clip.set(Some((destination, clip_id)));
                 self.piano_track.set(destination);
                 self.refresh_arrange_state(&core);
                 self.status.set("AUDIO CLIP MOVED".to_owned());
             } else {
-                self.set_transport_feedback("The audio clip could not be moved to that track".to_owned());
+                self.set_transport_feedback(
+                    "The audio clip could not be moved to that track".to_owned(),
+                );
             }
             return;
         }
@@ -416,8 +438,11 @@ impl HirariAmeApp {
         if self.arrange_locked.get() {
             return;
         }
-        let Some(clip) = tracks.iter().find(|track| track.id == track_id)
-            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id)) else {
+        let Some(clip) = tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+        else {
             return;
         };
         let Some((first, after)) = clip.midi_onsets else {
@@ -427,7 +452,10 @@ impl HirariAmeApp {
         let end = f64::from(clip.start_beat + clip.length_beats);
         let target = (end / step).ceil() * step;
         let copied = core.reposition_midi_notes(
-            track_id, first..after, target - core.samples_to_beats(first), true,
+            track_id,
+            first..after,
+            target - core.samples_to_beats(first),
+            true,
         );
         self.select_edited_midi_clip(core, track_id, copied, "MIDI CLIP DUPLICATED");
     }
@@ -444,11 +472,22 @@ impl HirariAmeApp {
             return;
         };
         self.refresh_arrange_state(core);
-        let selected = self.tracks.with(|tracks| tracks.iter().find(|track| track.id == track_id)
-            .and_then(|track| track.clips.iter().find(|clip| clip.midi_onsets.is_some_and(|(first, after)| (first..after).contains(&start))))
-            .map(|clip| (clip.id, clip.midi_onsets)));
-        self.selected_midi_onsets.set(selected.and_then(|(_, onsets)| onsets));
-        self.selected_clip.set(selected.map(|(id, _)| (track_id, id)));
+        let selected = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| {
+                    track.clips.iter().find(|clip| {
+                        clip.midi_onsets
+                            .is_some_and(|(first, after)| (first..after).contains(&start))
+                    })
+                })
+                .map(|clip| (clip.id, clip.midi_onsets))
+        });
+        self.selected_midi_onsets
+            .set(selected.and_then(|(_, onsets)| onsets));
+        self.selected_clip
+            .set(selected.map(|(id, _)| (track_id, id)));
         self.piano_track.set(track_id);
         self.status.set(success.to_owned());
     }
@@ -458,17 +497,28 @@ impl HirariAmeApp {
             && !self.auto_mode.get()
             && self.selected_clip.get().is_some_and(|(track_id, id)| {
                 self.tracks.with(|tracks| {
-                    tracks.iter().find(|track| track.id == track_id)
+                    tracks
+                        .iter()
+                        .find(|track| track.id == track_id)
                         .and_then(|track| track.clips.iter().find(|clip| clip.id == id))
-                        .is_some_and(|clip| !clip.locked && (!clip.midi
-                            || self.selected_midi_onsets.get().is_some_and(|onsets| clip.midi_onsets == Some(onsets))))
+                        .is_some_and(|clip| {
+                            !clip.locked
+                                && (!clip.midi
+                                    || self
+                                        .selected_midi_onsets
+                                        .get()
+                                        .is_some_and(|onsets| clip.midi_onsets == Some(onsets)))
+                        })
                 })
             })
     }
 
     pub(in crate::ameui) fn delete_arrange_clip(&self) {
-        if self.show_genesis.get() || self.close_confirm.get() || self.show_spotlight.get()
-            || self.workspace_screen.get() != "ARRANGE" || !self.can_delete_arrange_clip()
+        if self.show_genesis.get()
+            || self.close_confirm.get()
+            || self.show_spotlight.get()
+            || self.workspace_screen.get() != "ARRANGE"
+            || !self.can_delete_arrange_clip()
         {
             return;
         }
@@ -482,7 +532,11 @@ impl HirariAmeApp {
             // selected group so a new note joining it cannot widen this edit.
             let current_tracks = Self::read_arrange_tracks(core);
             let range_matches = current_tracks.iter().any(|track| {
-                track.id == track_id && track.clips.iter().any(|clip| clip.midi_onsets == Some((first, after)))
+                track.id == track_id
+                    && track
+                        .clips
+                        .iter()
+                        .any(|clip| clip.midi_onsets == Some((first, after)))
             });
             range_matches && core.remove_unassigned_midi_notes(track_id, first..after)
         } else {

@@ -30,7 +30,11 @@ pub(in crate::ameui) enum MixerGesture {
 
 impl HirariAmeApp {
     fn preview_mixer_value(&self, target: MixerDragTarget, value: f32) {
-        let Some(applied) = self.core.as_ref().and_then(|core| core.preview_mixer_drag(target, value)) else {
+        let Some(applied) = self
+            .core
+            .as_ref()
+            .and_then(|core| core.preview_mixer_drag(target, value))
+        else {
             return;
         };
         let (id, pan) = match target {
@@ -92,7 +96,8 @@ impl HirariAmeApp {
                     bottom,
                     initial_gain,
                 } => {
-                    let target = track_id.map_or(MixerDragTarget::MasterFader, MixerDragTarget::TrackFader);
+                    let target =
+                        track_id.map_or(MixerDragTarget::MasterFader, MixerDragTarget::TrackFader);
                     let position = 1.0 - (event.y - top) / (bottom - top).max(1.0);
                     self.update_mixer_drag(event.phase, target, initial_gain, fader_gain(position));
                 }
@@ -105,7 +110,12 @@ impl HirariAmeApp {
                     // The rail is x=22..56 in channel-local strip units.
                     let local = (event.x - origin_x) / scale_x;
                     let pan = (((local - 22.0) / 34.0) * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
-                    self.update_mixer_drag(event.phase, MixerDragTarget::TrackPan(track_id), initial_pan, pan);
+                    self.update_mixer_drag(
+                        event.phase,
+                        MixerDragTarget::TrackPan(track_id),
+                        initial_pan,
+                        pan,
+                    );
                 }
                 MixerGesture::Send {
                     drag,
@@ -137,7 +147,9 @@ impl HirariAmeApp {
                                 };
                                 core.finish_mixer_send_drag(drag, gain);
                             }
-                            CanvasPointerPhase::Cancelled if moved => core.cancel_mixer_send_drag(drag),
+                            CanvasPointerPhase::Cancelled if moved => {
+                                core.cancel_mixer_send_drag(drag)
+                            }
                             _ => {}
                         }
                     }
@@ -188,8 +200,10 @@ impl HirariAmeApp {
         };
 
         // The two compact send cells are only painted on the tall Mix page.
-        if full && (62.0..=71.0).contains(&event.y)
-            && column < master_column && !is_mixer_return(columns[column].1)
+        if full
+            && (62.0..=71.0).contains(&event.y)
+            && column < master_column
+            && !is_mixer_return(columns[column].1)
         {
             let slot = if (4.0..=26.0).contains(&local_x) {
                 Some(0)
@@ -200,7 +214,9 @@ impl HirariAmeApp {
             };
             if let Some(drag) = slot.and_then(|slot| {
                 let destination = aux_send_dest_ids(&all_tracks).get(slot).copied()?;
-                self.core.as_ref()?.begin_mixer_send_drag(columns[column].1.id, destination)
+                self.core
+                    .as_ref()?
+                    .begin_mixer_send_drag(columns[column].1.id, destination)
             }) {
                 self.mixer_gesture = Some(MixerGesture::Send {
                     drag,
@@ -242,7 +258,11 @@ impl HirariAmeApp {
         {
             let track = columns[column].1;
             let target = MixerDragTarget::TrackPan(track.id);
-            let Some(initial_pan) = self.core.as_ref().and_then(|core| core.mixer_drag_value(target)) else {
+            let Some(initial_pan) = self
+                .core
+                .as_ref()
+                .and_then(|core| core.mixer_drag_value(target))
+            else {
                 return false;
             };
             let pan = (((local_x - 22.0) / 34.0) * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
@@ -268,8 +288,13 @@ impl HirariAmeApp {
                 None
             };
             if let Some(track_id) = target {
-                let target = track_id.map_or(MixerDragTarget::MasterFader, MixerDragTarget::TrackFader);
-                let Some(initial_gain) = self.core.as_ref().and_then(|core| core.mixer_drag_value(target)) else {
+                let target =
+                    track_id.map_or(MixerDragTarget::MasterFader, MixerDragTarget::TrackFader);
+                let Some(initial_gain) = self
+                    .core
+                    .as_ref()
+                    .and_then(|core| core.mixer_drag_value(target))
+                else {
                     return false;
                 };
                 self.mixer_gesture = Some(MixerGesture::Fader {
@@ -362,24 +387,33 @@ mod tests {
         app.mixer_canvas_height = 700.0;
         let master_x = 2.0 + (columns.len() as f64 * 63.0 + 78.0) * scale;
         let gestures = [
-            (MixerDragTarget::TrackFader(track_id), [
-                (2.0 + 28.0 * scale, 90.0),
-                (2.0 + 28.0 * scale, 225.0),
-                (2.0 + 28.0 * scale, 380.0),
-                (2.0 + 28.0 * scale, 540.0),
-            ]),
-            (MixerDragTarget::TrackPan(track_id), [
-                (2.0 + 24.0 * scale, 57.0),
-                (2.0 + 29.0 * scale, 57.0),
-                (2.0 + 44.0 * scale, 57.0),
-                (2.0 + 53.0 * scale, 57.0),
-            ]),
-            (MixerDragTarget::MasterFader, [
-                (master_x, 90.0),
-                (master_x, 225.0),
-                (master_x, 380.0),
-                (master_x, 540.0),
-            ]),
+            (
+                MixerDragTarget::TrackFader(track_id),
+                [
+                    (2.0 + 28.0 * scale, 90.0),
+                    (2.0 + 28.0 * scale, 225.0),
+                    (2.0 + 28.0 * scale, 380.0),
+                    (2.0 + 28.0 * scale, 540.0),
+                ],
+            ),
+            (
+                MixerDragTarget::TrackPan(track_id),
+                [
+                    (2.0 + 24.0 * scale, 57.0),
+                    (2.0 + 29.0 * scale, 57.0),
+                    (2.0 + 44.0 * scale, 57.0),
+                    (2.0 + 53.0 * scale, 57.0),
+                ],
+            ),
+            (
+                MixerDragTarget::MasterFader,
+                [
+                    (master_x, 90.0),
+                    (master_x, 225.0),
+                    (master_x, 380.0),
+                    (master_x, 540.0),
+                ],
+            ),
         ];
         for (target, [first, second, third, last]) in gestures {
             let before = core.mixer_drag_value(target).unwrap();
@@ -410,7 +444,10 @@ mod tests {
             assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, last.0, last.1)));
             let after = core.mixer_drag_value(target);
             assert_ne!(after, Some(before));
-            assert_ne!(after, last_preview, "the release position is the final value");
+            assert_ne!(
+                after, last_preview,
+                "the release position is the final value"
+            );
             assert_eq!(core.undo_depth(), history + 1);
             core.undo();
             assert_eq!(core.mixer_drag_value(target), Some(before));
@@ -440,7 +477,10 @@ mod tests {
         let routes = || {
             let json = core.audio_routes_json();
             let routes: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
-            routes.into_iter().filter(|route| route["send"] == true).collect::<Vec<_>>()
+            routes
+                .into_iter()
+                .filter(|route| route["send"] == true)
+                .collect::<Vec<_>>()
         };
         let before = routes();
         assert_eq!(before.len(), 1);
@@ -475,7 +515,11 @@ mod tests {
         assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, delay_x, press)));
         assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, delay_x, press - 15.0)));
         assert_eq!(routes().len(), 2);
-        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Cancelled, delay_x, press - 15.0)));
+        assert!(app.on_mixer_pointer(pointer(
+            CanvasPointerPhase::Cancelled,
+            delay_x,
+            press - 15.0
+        )));
         assert_eq!(routes(), before);
         assert_eq!(core.redo_depth(), 1);
         core.redo();
@@ -485,7 +529,10 @@ mod tests {
         assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, delay_x, press)));
         assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, delay_x, press - 15.0)));
         assert_eq!(routes().len(), 2);
-        assert_eq!(core.begin_mixer_send_drag(source, delay).unwrap().gain(), 0.25);
+        assert_eq!(
+            core.begin_mixer_send_drag(source, delay).unwrap().gain(),
+            0.25
+        );
         assert_eq!(core.undo_depth(), depth + 2);
         core.undo();
         assert_eq!(routes(), after);
@@ -541,7 +588,10 @@ mod tests {
         app.show_genesis.set(false);
         app.workspace_screen.set("MIXER".to_owned());
         app.refresh_arrange_state(&core);
-        let viewport = ame_ui::app::Viewport { width: 1024, height: 900 };
+        let viewport = ame_ui::app::Viewport {
+            width: 1024,
+            height: 900,
+        };
         let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
         harness.set_full_bleed(true).unwrap();
         harness.resize(viewport).unwrap();
@@ -550,26 +600,45 @@ mod tests {
         assert!(width > f64::from(viewport.width));
         let before = harness.capture_snapshot().unwrap();
         assert!(harness.app().mixer_canvas_scale_x >= 1.19);
-        let columns = harness.app().tracks.with(|tracks| mixer_columns(tracks).len());
+        let columns = harness
+            .app()
+            .tracks
+            .with(|tracks| mixer_columns(tracks).len());
         let distance = width - f64::from(viewport.width);
-        assert!(harness.scroll_at(x + 12.0, y + height / 2.0, -distance, 0.0, false).unwrap());
+        assert!(harness
+            .scroll_at(x + 12.0, y + height / 2.0, -distance, 0.0, false)
+            .unwrap());
         let after = harness.capture_snapshot().unwrap();
         assert_ne!(before, after, "the visible channels must move");
-        let master_x = 2.0 + (columns as f64 * 63.0 + 78.0)
-            * f64::from(harness.app().mixer_canvas_scale_x);
+        let master_x =
+            2.0 + (columns as f64 * 63.0 + 78.0) * f64::from(harness.app().mixer_canvas_scale_x);
         assert!(master_x - distance < f64::from(viewport.width));
-        assert!(harness.canvas_pointer(
-            "mixer_dock", CanvasPointerPhase::Down, master_x, 80.0, Default::default(),
-        ).unwrap());
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                master_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap());
         assert!(harness.app().master_gain.get() > 1.7);
-        assert!(harness.canvas_pointer(
-            "mixer_dock", CanvasPointerPhase::Up, master_x, 80.0, Default::default(),
-        ).unwrap());
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Up,
+                master_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap());
         // This harness version reuses retained layout on full-bleed clicks
         // even when the click replaces the view tree. Native redraw checks
         // tree identity before reusing, so exercise the toggle with reuse off.
         harness.set_full_bleed(false).unwrap();
-        let controls = harness.find_button("mixer.controls.toggle").expect("channel controls button");
+        let controls = harness
+            .find_button("mixer.controls.toggle")
+            .expect("channel controls button");
         assert!(harness.click_button(controls).unwrap());
         assert!(harness.app().show_native_mixer_controls.get());
         assert!(canvas_id(&harness.tree().root).is_none());

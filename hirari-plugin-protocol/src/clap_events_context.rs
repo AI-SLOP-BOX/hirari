@@ -673,9 +673,17 @@ pub(crate) unsafe fn hirari_clap_process_block(
         steady_time: -1,
         frames_count: frames as u32,
         transport: ptr::null(),
-        audio_inputs: if input_count == 0 { ptr::null() } else { inputs.as_ptr() },
+        audio_inputs: if input_count == 0 {
+            ptr::null()
+        } else {
+            inputs.as_ptr()
+        },
         audio_inputs_count: input_count,
-        audio_outputs: if ports.main_output == 0 { ptr::null_mut() } else { &mut output },
+        audio_outputs: if ports.main_output == 0 {
+            ptr::null_mut()
+        } else {
+            &mut output
+        },
         audio_outputs_count: u32::from(ports.main_output != 0),
         in_events: &input_events,
         out_events: &mut output_events,
@@ -874,10 +882,10 @@ mod tests {
         // the full `RingState` layout and aligned to its cache-line contract
         // so the pop path's bounds and alignment checks are both satisfied.
         let ring = unsafe {
-            std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(
-                crate::RING_STORAGE_BYTES,
-                64,
-            ).expect("ring layout must fit address space"))
+            std::alloc::alloc_zeroed(
+                std::alloc::Layout::from_size_align(crate::RING_STORAGE_BYTES, 64)
+                    .expect("ring layout must fit address space"),
+            )
         };
         assert!(!ring.is_null());
         assert!(unsafe {

@@ -25,11 +25,18 @@ impl HirariAmeApp {
             );
             return;
         }
-        let Some(name) = self.tracks.with(|tracks| tracks.iter()
-            .find(|track| track.id == track_id
-                && matches!(track.kind.as_str(), "Audio" | "Vocal" | "Midi" | "Instrument"))
-            .map(|track| track.name.clone()))
-        else {
+        let Some(name) = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| {
+                    track.id == track_id
+                        && matches!(
+                            track.kind.as_str(),
+                            "Audio" | "Vocal" | "Midi" | "Instrument"
+                        )
+                })
+                .map(|track| track.name.clone())
+        }) else {
             return;
         };
         if core.is_track_frozen(track_id) {
@@ -69,7 +76,11 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn cancel_freeze(&self) {
-        if self.core.as_ref().is_some_and(|core| core.cancel_track_freeze()) {
+        if self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.cancel_track_freeze())
+        {
             self.freeze_cancelling.set(true);
         }
     }
@@ -81,18 +92,23 @@ impl HirariAmeApp {
                 format!("Cancelling freeze for {name}…")
             } else {
                 format!("Freezing {name}…")
-            }).font_size(15),
+            })
+            .font_size(15),
             View::ProgressBar(self.freeze_progress.get()),
             View::HStack(vec![
                 View::Spacer,
                 ButtonView::new("Cancel")
-                    .content(View::Center(vec![View::Text("Cancel".to_owned())]).frame(Some(64), Some(20)))
+                    .content(
+                        View::Center(vec![View::Text("Cancel".to_owned())])
+                            .frame(Some(64), Some(20)),
+                    )
                     .action_id("freeze.cancel")
                     .secondary()
                     .disabled(cancelling)
                     .into(),
             ]),
-        ]).frame(Some(400), None)
+        ])
+        .frame(Some(400), None)
     }
 
     pub(in crate::ameui) fn start_render_in_place(&self, track_id: u32) {
@@ -183,7 +199,8 @@ impl HirariAmeApp {
             if handle.is_ok() {
                 job.decoding = Some(receiver);
                 self.render_in_place.replace(Some(job));
-                self.render_caption.set("Preparing the rendered clip…".to_owned());
+                self.render_caption
+                    .set("Preparing the rendered clip…".to_owned());
                 self.set_transport_feedback("Preparing the rendered clip…".to_owned());
                 return;
             }
@@ -281,12 +298,16 @@ mod tests {
         app.show_genesis.set(false);
         app.piano_track.set(track);
         app.refresh_arrange_state(&core);
-        let directory = std::env::temp_dir().join(format!("hirari-ui-freeze-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("hirari-ui-freeze-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let project = directory.join("Session.hirari");
         let path = project.to_str().unwrap();
         app.project_path.replace(Some(path.to_owned()));
-        let viewport = ame_ui::app::Viewport { width: 1586, height: 984 };
+        let viewport = ame_ui::app::Viewport {
+            width: 1586,
+            height: 984,
+        };
         let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
         harness.set_full_bleed(true).unwrap();
         harness.resize(viewport).unwrap();
@@ -301,20 +322,39 @@ mod tests {
         assert!(core.is_track_frozen(track));
         harness.resize(viewport).unwrap();
         assert!(harness.find_button("Unfreeze track").is_some());
-        let undo = KeyModifiers { control: true, ..Default::default() };
+        let undo = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
         assert!(harness.press_key("z", undo).unwrap());
         assert!(!core.is_track_frozen(track));
-        assert!(harness.press_key("z", KeyModifiers { shift: true, ..undo }).unwrap());
+        assert!(harness
+            .press_key(
+                "z",
+                KeyModifiers {
+                    shift: true,
+                    ..undo
+                }
+            )
+            .unwrap());
         assert!(core.is_track_frozen(track));
         core.save_project_v2(path, "Session", 120.0).unwrap();
         core.load_project_v2(path).unwrap();
         let app = harness.app_mut();
         app.refresh_arrange_state(&core);
-        let reloaded = app.tracks.get().iter().find(|track| track.is_midi_track()).unwrap().id;
+        let reloaded = app
+            .tracks
+            .get()
+            .iter()
+            .find(|track| track.is_midi_track())
+            .unwrap()
+            .id;
         assert!(core.is_track_frozen(reloaded));
         app.piano_track.set(reloaded);
         harness.resize(viewport).unwrap();
-        let unfreeze = harness.find_button("Unfreeze track").expect("unfreeze control");
+        let unfreeze = harness
+            .find_button("Unfreeze track")
+            .expect("unfreeze control");
         assert!(harness.click_button(unfreeze).unwrap());
         assert!(!core.is_track_frozen(reloaded));
         assert!(harness.find_button("Freeze track").is_some());

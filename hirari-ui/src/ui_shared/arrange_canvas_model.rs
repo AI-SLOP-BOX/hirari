@@ -47,8 +47,7 @@ impl ArrangeCanvasGeometry {
             _ => 13.0,
         };
         let size = size.min((f64::from(self.lane_height) - 2.0).max(0.0));
-        let left = f64::from(self.header_width) - (3.0 * size + 14.0)
-            + index as f64 * (size + 3.0);
+        let left = f64::from(self.header_width) - (3.0 * size + 14.0) + index as f64 * (size + 3.0);
         let top = (f64::from(self.lane_height) - size) * 0.5;
         (left, top, size)
     }
@@ -408,24 +407,27 @@ pub(crate) fn parse_midi_notes_with_onsets(
             if !start_beat.is_finite() || !end_beat.is_finite() {
                 return None;
             }
-            Some((PianoNote {
-                track_id: layout.track_id,
-                region_id: layout.region_id,
-                pitch: layout.pitch.min(127),
-                midi_channel: layout.midi_channel.min(15),
-                articulation: layout.articulation.min(127),
-                velocity: layout.velocity.clamp(1, 127),
-                start_beat: start_beat.max(0.0) as f32,
-                length_beats: ((end_beat - start_beat).max(0.015625)) as f32,
-                lyric: layout.lyric,
-                phoneme: layout.phoneme,
-                pitch_curve_cents: layout.pitch_curve_cents,
-                vibrato_depth_cents: layout.vibrato_depth_cents,
-                vibrato_rate_millihz: layout.vibrato_rate_millihz.clamp(500, 20_000),
-                portamento_samples: layout.portamento_samples,
-                probability: layout.probability.min(100),
-                repeat_count: layout.repeat_count.max(1),
-            }, layout.start_sample))
+            Some((
+                PianoNote {
+                    track_id: layout.track_id,
+                    region_id: layout.region_id,
+                    pitch: layout.pitch.min(127),
+                    midi_channel: layout.midi_channel.min(15),
+                    articulation: layout.articulation.min(127),
+                    velocity: layout.velocity.clamp(1, 127),
+                    start_beat: start_beat.max(0.0) as f32,
+                    length_beats: ((end_beat - start_beat).max(0.015625)) as f32,
+                    lyric: layout.lyric,
+                    phoneme: layout.phoneme,
+                    pitch_curve_cents: layout.pitch_curve_cents,
+                    vibrato_depth_cents: layout.vibrato_depth_cents,
+                    vibrato_rate_millihz: layout.vibrato_rate_millihz.clamp(500, 20_000),
+                    portamento_samples: layout.portamento_samples,
+                    probability: layout.probability.min(100),
+                    repeat_count: layout.repeat_count.max(1),
+                },
+                layout.start_sample,
+            ))
         })
         .collect::<Vec<_>>();
     notes.sort_by(|a, b| {

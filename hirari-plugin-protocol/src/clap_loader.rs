@@ -650,7 +650,11 @@ pub unsafe extern "C" fn hirari_clap_instance_parameter_info(
     filled.default_value = info.default_value.clamp(info.min_value, info.max_value);
     filled.flags = u32::from(info.flags & CLAP_PARAM_IS_AUTOMATABLE != 0)
         | (u32::from(info.flags & CLAP_PARAM_IS_READ_ONLY != 0) << 1);
-    let length = info.name.iter().position(|&byte| byte == 0).unwrap_or(info.name.len());
+    let length = info
+        .name
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(info.name.len());
     let length = length.min(filled.name.len() - 1);
     filled.name[..length].copy_from_slice(&info.name[..length]);
     unsafe { out.write(filled) };

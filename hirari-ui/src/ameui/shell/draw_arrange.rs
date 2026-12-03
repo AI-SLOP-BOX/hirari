@@ -288,8 +288,12 @@ impl HirariAmeApp {
         let pencil_active = self.arrange_tool.get() == 1 && !self.arrange_locked.get();
         let cross_track_preview = self.move_clip.and_then(|(source, id)| {
             let destination = self.move_destination.filter(|track| *track != source)?;
-            let clip = tracks.iter().find(|track| track.id == source)?
-                .clips.iter().find(|clip| clip.id == id)?;
+            let clip = tracks
+                .iter()
+                .find(|track| track.id == source)?
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)?;
             Some((destination, clip))
         });
         let selected_clip = self.selected_clip.get();
@@ -727,11 +731,18 @@ impl HirariAmeApp {
             if pencil_active && track.accepts_midi_notes() {
                 let (row_y, row_height) = geometry.clip_lane(index, mixed, true);
                 let row_y = y0 + f64::from(row_y);
-                let shape = Rect::new(x0 + header, row_y + 1.0, x0 + width, row_y + f64::from(row_height) - 1.0);
+                let shape = Rect::new(
+                    x0 + header,
+                    row_y + 1.0,
+                    x0 + width,
+                    row_y + f64::from(row_height) - 1.0,
+                );
                 scene.fill(
-                    Fill::NonZero, Affine::IDENTITY,
+                    Fill::NonZero,
+                    Affine::IDENTITY,
                     Color::from_rgba8(track.color[0], track.color[1], track.color[2], 24),
-                    None, &shape,
+                    None,
+                    &shape,
                 );
             }
             for clip in &track.clips {
@@ -762,7 +773,8 @@ impl HirariAmeApp {
                     }
                     clip_width = clip_width.max(2.0);
                 }
-                let clip_y = y0 + f64::from(clip_lane_top)
+                let clip_y = y0
+                    + f64::from(clip_lane_top)
                     + (f64::from(clip_lane_height) - clip_height) / 2.0;
                 let clip_paths = clip_body_paths();
                 let clip_fit = Affine::translate((clip_x, clip_y))
@@ -970,8 +982,9 @@ impl HirariAmeApp {
                         let pitch_span = f64::from(high.saturating_sub(low).max(1));
                         for note in notes {
                             let left = x_for_beat(note.start_beat + drag_delta).max(clip_x + 2.0);
-                            let right = x_for_beat(note.start_beat + note.length_beats + drag_delta)
-                                .min(clip_x + clip_width - 2.0);
+                            let right =
+                                x_for_beat(note.start_beat + note.length_beats + drag_delta)
+                                    .min(clip_x + clip_width - 2.0);
                             if right <= left {
                                 continue;
                             }
@@ -1043,8 +1056,8 @@ impl HirariAmeApp {
                             // The same source envelope covers each repetition.
                             // Limit work by screen pixels, not by the number of
                             // source bins across all repetitions combined.
-                            let visible_bins = ((clip_width - 10.0) / 1.25)
-                                .clamp(1.0, 8192.0) as usize;
+                            let visible_bins =
+                                ((clip_width - 10.0) / 1.25).clamp(1.0, 8192.0) as usize;
                             let bin_width = (clip_width - 10.0) / visible_bins as f64;
                             // Warp markers redistribute where each source
                             // moment lands on the timeline. The draw maps
@@ -1290,11 +1303,8 @@ impl HirariAmeApp {
                         // The gain line: position maps gain 0..2 to the
                         // body, unity at the middle; the right end carries
                         // the grab handle.
-                        let line_y = f64::from(clip_gain_line_y(
-                            clip_lane_top,
-                            clip_lane_height,
-                            gain,
-                        )) + y0;
+                        let line_y =
+                            f64::from(clip_gain_line_y(clip_lane_top, clip_lane_height, gain)) + y0;
                         let dragging = matches!(self.clip_gain_preview, Some((id, cid, _)) if id == track.id && cid == clip.id);
                         scene.stroke(
                             &Stroke::new(if dragging { 1.4 } else { 0.9 }),
@@ -1423,23 +1433,46 @@ impl HirariAmeApp {
         }
 
         if let Some((destination, clip)) = cross_track_preview {
-            if let Some((lane, track)) = tracks.iter().enumerate().find(|(_, track)| track.id == destination) {
+            if let Some((lane, track)) = tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.id == destination)
+            {
                 let mixed = track.clips.iter().any(|item| item.midi != clip.midi);
                 let (row_top, row_height) = geometry.clip_lane(lane, mixed, clip.midi);
                 let [red, green, blue] = track.color;
                 let top = y0 + f64::from(row_top);
                 let bottom = top + f64::from(row_height);
                 let row = Rect::new(x0 + header, top, x0 + width, bottom);
-                scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(red, green, blue, 35), None, &row);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(red, green, blue, 35),
+                    None,
+                    &row,
+                );
                 let start = clip.start_beat + self.move_delta_beats;
                 let left = x_for_beat(start).max(x0 + header);
                 let right = x_for_beat(start + clip.length_beats).min(x0 + width);
                 if right > left && row_height > 6.0 {
                     let inner_height = f64::from((row_height - 4.0).clamp(2.0, 42.0));
                     let inner_top = top + (f64::from(row_height) - inner_height) / 2.0;
-                    let ghost = RoundedRect::new(left, inner_top, right, inner_top + inner_height, 4.0);
-                    scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(red, green, blue, 62), None, &ghost);
-                    scene.stroke(&Stroke::new(1.5), Affine::IDENTITY, Color::from_rgb8(red, green, blue), None, &ghost);
+                    let ghost =
+                        RoundedRect::new(left, inner_top, right, inner_top + inner_height, 4.0);
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(red, green, blue, 62),
+                        None,
+                        &ghost,
+                    );
+                    scene.stroke(
+                        &Stroke::new(1.5),
+                        Affine::IDENTITY,
+                        Color::from_rgb8(red, green, blue),
+                        None,
+                        &ghost,
+                    );
                 }
             }
         }
@@ -1734,11 +1767,20 @@ mod navigation_tests {
         assert!(core.add_region_at_beat(track_id, audio.to_str().unwrap(), 0.0));
         let note_length = core.beats_to_samples(0.5);
         for (beat, pitch) in [(0.0, 60), (0.5, 64), (1.0, 67), (140.0, 72)] {
-            core.set_midi_note(track_id, pitch, 100, core.beats_to_samples(beat), note_length);
+            core.set_midi_note(
+                track_id,
+                pitch,
+                100,
+                core.beats_to_samples(beat),
+                note_length,
+            );
         }
         app.refresh_arrange_state(&core);
         let tracks = visible_arrange_tracks(app.tracks.get());
-        let lane = tracks.iter().position(|track| track.id == track_id).unwrap();
+        let lane = tracks
+            .iter()
+            .position(|track| track.id == track_id)
+            .unwrap();
         let track = &tracks[lane];
         let audio_clip = track.clips.iter().find(|clip| !clip.midi).unwrap();
         let midi_clip = track.clips.iter().find(|clip| clip.midi).unwrap();
@@ -1747,17 +1789,30 @@ mod navigation_tests {
         let overlap_start = audio_clip.start_beat.max(midi_clip.start_beat);
         let overlap_end = (audio_clip.start_beat + audio_clip.length_beats)
             .min(midi_clip.start_beat + midi_clip.length_beats);
-        assert!(overlap_end > overlap_start, "clips should overlap: {audio_clip:?}, {midi_clip:?}");
+        assert!(
+            overlap_end > overlap_start,
+            "clips should overlap: {audio_clip:?}, {midi_clip:?}"
+        );
         let overlap_beat = (overlap_start + overlap_end) / 2.0;
         assert!(app.timeline_end_beats.get() >= 140.5);
 
-        let geometry = arrange_canvas_geometry(1100.0, 400.0, app.timeline_end_beats.get(), tracks.len(), 1.0, 0.0);
+        let geometry = arrange_canvas_geometry(
+            1100.0,
+            400.0,
+            app.timeline_end_beats.get(),
+            tracks.len(),
+            1.0,
+            0.0,
+        );
         app.arrange_geometry = geometry;
         for (midi, id) in [(false, audio_id), (true, midi_id)] {
             let (top, height) = geometry.clip_lane(lane, true, midi);
             let x = f64::from(geometry.x_for_beat(overlap_beat));
             let y = f64::from(top + height / 2.0);
-            assert_eq!(clip_at(&tracks, &geometry, x as f32, y as f32), Some((track_id, id)));
+            assert_eq!(
+                clip_at(&tracks, &geometry, x as f32, y as f32),
+                Some((track_id, id))
+            );
             assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x, y)));
             assert_eq!(app.selected_clip.get(), Some((track_id, id)));
             app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Up, x, y));
@@ -1767,16 +1822,27 @@ mod navigation_tests {
             app.show_genesis.set(false);
             app.arrange_zoom.set(4.0);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !app.clip_peaks.with(|peaks| peaks.contains_key(&(track_id, audio_id))) {
+            while !app
+                .clip_peaks
+                .with(|peaks| peaks.contains_key(&(track_id, audio_id)))
+            {
                 app.poll_waveforms(&core);
-                assert!(std::time::Instant::now() < deadline, "missing preview waveform");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "missing preview waveform"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let viewport = Viewport { width: 1400, height: 760 };
+            let viewport = Viewport {
+                width: 1400,
+                height: 760,
+            };
             let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
             harness.set_full_bleed(true).unwrap();
             harness.resize(viewport).unwrap();
-            harness.render_frame_png(std::path::Path::new(&path)).unwrap();
+            harness
+                .render_frame_png(std::path::Path::new(&path))
+                .unwrap();
         }
     }
 
@@ -1798,7 +1864,10 @@ mod navigation_tests {
         app.mark_project_clean();
         let mut harness = ame_ui::testing::UiTestHarness::new(
             app,
-            Viewport { width: 1586, height: 984 },
+            Viewport {
+                width: 1586,
+                height: 984,
+            },
         )
         .unwrap();
         for label in ["Add instrument track", "Draw MIDI notes"] {
@@ -1819,17 +1888,21 @@ mod navigation_tests {
         app.arrange_geometry = geometry;
         let lock = app.arrange_locked.clone();
         let mut draw = |track_id, midi_row, beat| {
-            let lane = tracks.iter().position(|track| track.id == track_id).unwrap();
+            let lane = tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .unwrap();
             let (top, height) = geometry.clip_lane(lane, tracks[lane].has_mixed_clips(), midi_row);
             let x = f64::from(geometry.x_for_beat(beat));
             let y = f64::from(top + height / 2.0);
-            assert!(app.on_canvas_pointer_event(
-                "arrange",
-                pointer(CanvasPointerPhase::Down, x, y),
-            ));
+            assert!(
+                app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x, y),)
+            );
         };
         let read_notes = |core: &HirariCore| {
-            parse_midi_notes(&core.midi_notes_json(), |sample| core.samples_to_beats(sample))
+            parse_midi_notes(&core.midi_notes_json(), |sample| {
+                core.samples_to_beats(sample)
+            })
         };
         let original = read_notes(&core);
         assert_eq!(original.len(), 1);
@@ -1857,7 +1930,8 @@ mod navigation_tests {
         core.redo();
         assert_eq!(read_notes(&core), edited);
 
-        let path = std::env::temp_dir().join(format!("hirari-pencil-{}.hirari", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("hirari-pencil-{}.hirari", std::process::id()));
         let path_text = path.to_str().unwrap();
         app.project_path.replace(Some(path_text.to_owned()));
         app.request_project_save();
@@ -1892,16 +1966,26 @@ mod navigation_tests {
         let lane = tracks.iter().position(|item| item.id == track).unwrap();
         let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
         app.arrange_geometry = geometry;
-        let event_at = |phase, beat| pointer(
-            phase,
-            f64::from(geometry.x_for_beat(beat)),
-            f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0),
-        );
-        let notes = || parse_midi_notes(&core.midi_notes_json(), |sample| core.samples_to_beats(sample));
+        let event_at = |phase, beat| {
+            pointer(
+                phase,
+                f64::from(geometry.x_for_beat(beat)),
+                f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0),
+            )
+        };
+        let notes = || {
+            parse_midi_notes(&core.midi_notes_json(), |sample| {
+                core.samples_to_beats(sample)
+            })
+        };
         let original = notes();
         for phase in [CanvasPointerPhase::Cancelled, CanvasPointerPhase::Up] {
-            assert!(app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Down, 1.25)));
-            assert!(app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Moved, 9.25)));
+            assert!(
+                app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Down, 1.25))
+            );
+            assert!(
+                app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Moved, 9.25))
+            );
             assert_eq!(app.move_delta_beats, 8.0);
             assert_eq!(notes(), original, "drag preview must not write notes");
             assert!(app.on_canvas_pointer_event("arrange", event_at(phase, 9.25)));
@@ -1955,7 +2039,10 @@ mod navigation_tests {
         let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
         app.arrange_geometry = geometry;
         let event_on = |phase, track_id| {
-            let lane = tracks.iter().position(|track| track.id == track_id).unwrap();
+            let lane = tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .unwrap();
             pointer(
                 phase,
                 f64::from(geometry.x_for_beat(2.2)),
@@ -1963,16 +2050,30 @@ mod navigation_tests {
             )
         };
         let original = core.midi_notes_json();
-        assert!(core.move_midi_notes_to_track(source, audio, first..first + 1, 0.0).is_none());
-        let collision = core.samples_to_beats(core.beats_to_samples(10.0)) - core.samples_to_beats(first);
-        assert!(core.move_midi_notes_to_track(source, destination, first..first + 1, collision).is_none());
+        assert!(core
+            .move_midi_notes_to_track(source, audio, first..first + 1, 0.0)
+            .is_none());
+        let collision =
+            core.samples_to_beats(core.beats_to_samples(10.0)) - core.samples_to_beats(first);
+        assert!(core
+            .move_midi_notes_to_track(source, destination, first..first + 1, collision)
+            .is_none());
         assert_eq!(core.midi_notes_json(), original);
         for drop_track in [audio, destination] {
-            assert!(app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Down, source)));
-            assert!(app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Moved, drop_track)));
-            assert_eq!(app.move_destination, (drop_track == destination).then_some(destination));
+            assert!(
+                app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Down, source))
+            );
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                event_on(CanvasPointerPhase::Moved, drop_track)
+            ));
+            assert_eq!(
+                app.move_destination,
+                (drop_track == destination).then_some(destination)
+            );
             assert_eq!(core.midi_notes_json(), original);
-            assert!(app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Up, drop_track)));
+            assert!(app
+                .on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Up, drop_track)));
             if drop_track == audio {
                 assert_eq!(core.midi_notes_json(), original);
             }
@@ -1981,7 +2082,9 @@ mod navigation_tests {
         let notes: Vec<MidiNoteContract> = serde_json::from_str(&shifted).unwrap();
         assert_eq!(notes.len(), 3);
         assert!(notes.iter().all(|note| note.track_id == destination));
-        assert!(notes[..2].iter().all(|note| note.start_sample == first && note.length_samples == duration));
+        assert!(notes[..2]
+            .iter()
+            .all(|note| note.start_sample == first && note.length_samples == duration));
         assert_eq!(app.selected_clip.get(), Some((destination, -1)));
         assert_eq!(app.piano_track.get(), destination);
         core.undo();
@@ -1989,13 +2092,17 @@ mod navigation_tests {
         core.redo();
         assert_eq!(core.midi_notes_json(), shifted);
 
-        let path = std::env::temp_dir().join(format!("hirari-midi-transfer-{}.wav", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("hirari-midi-transfer-{}.wav", std::process::id()));
         let path_str = path.to_str().unwrap();
         for (silent, muted) in [(true, destination), (false, source)] {
             core.set_mute(source, muted == source);
             core.set_mute(destination, muted == destination);
             assert!(core.bounce_project_range(
-                path_str, 2, core.beats_to_samples(1.0), core.beats_to_samples(4.0),
+                path_str,
+                2,
+                core.beats_to_samples(1.0),
+                core.beats_to_samples(4.0),
             ));
             assert!(core.validate_render_output(path_str, false));
             assert_eq!(core.validate_render_output(path_str, true), !silent);
@@ -2014,8 +2121,13 @@ mod navigation_tests {
             .join("resources/demo_audio/drums_short.wav");
         assert!(core.add_region_at_beat(source, media.to_str().unwrap(), 4.0));
         let read_clip = |track_id| {
-            HirariAmeApp::read_arrange_tracks(&core).into_iter()
-                .find(|track| track.id == track_id).unwrap().clips.into_iter().find(|clip| !clip.midi)
+            HirariAmeApp::read_arrange_tracks(&core)
+                .into_iter()
+                .find(|track| track.id == track_id)
+                .unwrap()
+                .clips
+                .into_iter()
+                .find(|clip| !clip.midi)
         };
         let id = read_clip(source).unwrap().id;
         assert!(core.set_region_trim(source, id as u32, 0.1, 0.85));
@@ -2031,16 +2143,31 @@ mod navigation_tests {
         let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
         app.arrange_geometry = geometry;
         let event_on = |phase, track_id| {
-            let lane = tracks.iter().position(|track| track.id == track_id).unwrap();
-            pointer(phase, f64::from(geometry.x_for_beat(original.start_beat + original.length_beats * 0.5)),
-                f64::from(geometry.y_for_lane(lane) + geometry.lane_height * 0.5))
+            let lane = tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .unwrap();
+            pointer(
+                phase,
+                f64::from(geometry.x_for_beat(original.start_beat + original.length_beats * 0.5)),
+                f64::from(geometry.y_for_lane(lane) + geometry.lane_height * 0.5),
+            )
         };
         for target in [invalid, destination] {
-            assert!(app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Down, source)));
-            assert!(app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Moved, target)));
-            assert_eq!(app.move_destination, (target == destination).then_some(destination));
+            assert!(
+                app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Down, source))
+            );
+            assert!(
+                app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Moved, target))
+            );
+            assert_eq!(
+                app.move_destination,
+                (target == destination).then_some(destination)
+            );
             assert_eq!(read_clip(source).as_ref(), Some(&original));
-            assert!(app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Up, target)));
+            assert!(
+                app.on_canvas_pointer_event("arrange", event_on(CanvasPointerPhase::Up, target))
+            );
         }
         assert_eq!(read_clip(source), None);
         assert_eq!(read_clip(destination).as_ref(), Some(&original));
@@ -2051,18 +2178,25 @@ mod navigation_tests {
         core.redo();
         assert_eq!(read_clip(destination).as_ref(), Some(&original));
 
-        let path = std::env::temp_dir().join(format!("hirari-audio-transfer-{}.wav", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("hirari-audio-transfer-{}.wav", std::process::id()));
         let path_str = path.to_str().unwrap();
         for audible in [false, true] {
             core.set_mute(destination, !audible);
-            assert!(core.bounce_project_range(path_str, 2, core.beats_to_samples(4.0), core.beats_to_samples(8.0)));
+            assert!(core.bounce_project_range(
+                path_str,
+                2,
+                core.beats_to_samples(4.0),
+                core.beats_to_samples(8.0)
+            ));
             assert!(core.validate_render_output(path_str, false));
             assert_eq!(core.validate_render_output(path_str, true), audible);
             std::fs::remove_file(&path).unwrap();
         }
         let start = core.beats_to_samples(f64::from(original.start_beat));
         core.set_midi_note(destination, 60, 92, start, core.beats_to_samples(0.25));
-        let mut linked: Vec<MidiNoteContract> = serde_json::from_str(&core.midi_notes_json()).unwrap();
+        let mut linked: Vec<MidiNoteContract> =
+            serde_json::from_str(&core.midi_notes_json()).unwrap();
         linked[0].region_id = id as u32;
         assert!(core.replace_midi_note_contracts(linked, false));
         let before_link_transfer = core.midi_notes_json();
@@ -2071,7 +2205,11 @@ mod navigation_tests {
         let moved: Vec<MidiNoteContract> = serde_json::from_str(&after_link_transfer).unwrap();
         assert_eq!(moved[0].track_id, source);
         assert_eq!(moved[0].region_id, id as u32);
-        assert!((core.samples_to_beats(moved[0].start_sample) - core.samples_to_beats(start) - 2.0).abs() < 0.001);
+        assert!(
+            (core.samples_to_beats(moved[0].start_sample) - core.samples_to_beats(start) - 2.0)
+                .abs()
+                < 0.001
+        );
         core.undo();
         assert_eq!(core.midi_notes_json(), before_link_transfer);
         core.redo();
@@ -2090,20 +2228,35 @@ mod navigation_tests {
             .join("resources/demo_audio/drums_short.wav");
         assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 3.0));
         let duration = core.beats_to_samples(0.5);
-        for (track_id, pitch, beat) in [(track, 60, 4.0), (track, 64, 4.5), (track, 72, 8.0), (neighbor, 67, 4.0)] {
+        for (track_id, pitch, beat) in [
+            (track, 60, 4.0),
+            (track, 64, 4.5),
+            (track, 72, 8.0),
+            (neighbor, 67, 4.0),
+        ] {
             core.set_midi_note(track_id, pitch, 100, core.beats_to_samples(beat), duration);
         }
         app.refresh_arrange_state(&core);
         let tracks = visible_arrange_tracks(app.tracks.get());
         let lane = tracks.iter().position(|item| item.id == track).unwrap();
-        let audio_id = tracks[lane].clips.iter().find(|clip| !clip.midi).unwrap().id;
+        let audio_id = tracks[lane]
+            .clips
+            .iter()
+            .find(|clip| !clip.midi)
+            .unwrap()
+            .id;
         let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
         app.arrange_geometry = geometry;
         let (top, height) = geometry.clip_lane(lane, true, true);
         for phase in [CanvasPointerPhase::Down, CanvasPointerPhase::Up] {
-            assert!(app.on_canvas_pointer_event("arrange", pointer(
-                phase, f64::from(geometry.x_for_beat(4.25)), f64::from(top + height / 2.0),
-            )));
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                pointer(
+                    phase,
+                    f64::from(geometry.x_for_beat(4.25)),
+                    f64::from(top + height / 2.0),
+                )
+            ));
         }
         assert_eq!(app.selected_clip.get(), Some((track, -1)));
         // An earlier group changes the selected clip's transient index.
@@ -2112,22 +2265,49 @@ mod navigation_tests {
         assert_eq!(app.selected_clip.get(), Some((track, -2)));
         let original = core.midi_notes_json();
         let mut harness = ame_ui::testing::UiTestHarness::new(
-            app, Viewport { width: 1586, height: 984 },
-        ).unwrap();
+            app,
+            Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
         harness.app_mut().arrange_locked.set(true);
-        assert!(harness.press_key("Named(Delete)", Default::default()).unwrap());
+        assert!(harness
+            .press_key("Named(Delete)", Default::default())
+            .unwrap());
         assert_eq!(core.midi_notes_json(), original);
         harness.app_mut().arrange_locked.set(false);
-        assert!(harness.press_key("Named(Delete)", Default::default()).unwrap());
+        assert!(harness
+            .press_key("Named(Delete)", Default::default())
+            .unwrap());
         assert_eq!(harness.app().selected_clip.get(), None);
-        let remaining = parse_midi_notes(&core.midi_notes_json(), |sample| core.samples_to_beats(sample));
-        assert_eq!(remaining.iter().map(|note| (note.track_id, note.pitch)).collect::<Vec<_>>(),
-            vec![(track, 48), (track, 72), (neighbor, 67)]);
+        let remaining = parse_midi_notes(&core.midi_notes_json(), |sample| {
+            core.samples_to_beats(sample)
+        });
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|note| (note.track_id, note.pitch))
+                .collect::<Vec<_>>(),
+            vec![(track, 48), (track, 72), (neighbor, 67)]
+        );
         let after_delete = core.midi_notes_json();
-        let undo = KeyModifiers { control: true, ..Default::default() };
+        let undo = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
         assert!(harness.press_key("z", undo).unwrap());
         assert_eq!(core.midi_notes_json(), original);
-        assert!(harness.press_key("z", KeyModifiers { shift: true, ..undo }).unwrap());
+        assert!(harness
+            .press_key(
+                "z",
+                KeyModifiers {
+                    shift: true,
+                    ..undo
+                }
+            )
+            .unwrap());
         assert_eq!(core.midi_notes_json(), after_delete);
         let delete = harness.find_button("Delete selected clip").unwrap();
         let app = harness.app_mut();
@@ -2138,7 +2318,13 @@ mod navigation_tests {
             value: None,
         });
         let tracks = HirariAmeApp::read_arrange_tracks(&core);
-        assert!(tracks.iter().find(|item| item.id == track).unwrap().clips.iter().all(|clip| clip.midi));
+        assert!(tracks
+            .iter()
+            .find(|item| item.id == track)
+            .unwrap()
+            .clips
+            .iter()
+            .all(|clip| clip.midi));
         assert_eq!(core.midi_notes_json(), after_delete);
     }
 
@@ -2154,8 +2340,14 @@ mod navigation_tests {
             .join("resources/demo_audio/drums_short.wav");
         assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 4.0));
         app.refresh_arrange_state(&core);
-        let read_clip = || HirariAmeApp::read_arrange_tracks(&core)
-            .into_iter().find(|lane| lane.id == track).unwrap().clips.remove(0);
+        let read_clip = || {
+            HirariAmeApp::read_arrange_tracks(&core)
+                .into_iter()
+                .find(|lane| lane.id == track)
+                .unwrap()
+                .clips
+                .remove(0)
+        };
         let before = read_clip();
         app.selected_clip.set(Some((track, before.id)));
         let geometry = arrange_canvas_geometry(1100.0, 200.0, 128.0, 1, 1.0, 0.0);
@@ -2164,16 +2356,35 @@ mod navigation_tests {
         let (left, top, width, height) = clip_body_rect(&geometry, top, lane_height, &before);
 
         for (fade, x, y, dx, dy) in [
-            (true, f64::from(left + 2.0), f64::from(top + 2.0), f64::from(width * 0.25), 0.0),
-            (false, f64::from(left + width / 2.0), f64::from(top + height / 2.0), 0.0, -10.0),
+            (
+                true,
+                f64::from(left + 2.0),
+                f64::from(top + 2.0),
+                f64::from(width * 0.25),
+                0.0,
+            ),
+            (
+                false,
+                f64::from(left + width / 2.0),
+                f64::from(top + height / 2.0),
+                0.0,
+                -10.0,
+            ),
         ] {
             let original = read_clip();
             let depth = core.undo_depth();
             let drag = |app: &mut HirariAmeApp, finish| {
-                assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x, y)));
+                assert!(
+                    app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x, y))
+                );
                 for fraction in [0.5, 1.0] {
                     assert!(app.on_canvas_pointer_event(
-                        "arrange", pointer(CanvasPointerPhase::Moved, x + dx * fraction, y + dy * fraction),
+                        "arrange",
+                        pointer(
+                            CanvasPointerPhase::Moved,
+                            x + dx * fraction,
+                            y + dy * fraction
+                        ),
                     ));
                 }
                 assert_eq!(read_clip(), original);

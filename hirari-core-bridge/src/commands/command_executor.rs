@@ -122,7 +122,8 @@ pub fn execute(
                 }
                 let stack_rolled_back = core.restore_track_stacks_json(&stack_snapshot_before);
                 let markers_rolled_back = core.restore_markers_json(&marker_snapshot_before);
-                let arranger_rolled_back = core.restore_arranger_sections_json(&arranger_snapshot_before);
+                let arranger_rolled_back =
+                    core.restore_arranger_sections_json(&arranger_snapshot_before);
                 let mut extensions_rolled_back = true;
                 for (root, extension_id, enabled) in &extension_activation_before {
                     if crate::extensions::set_enabled(root, extension_id, *enabled).is_err() {

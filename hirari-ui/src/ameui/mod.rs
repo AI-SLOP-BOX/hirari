@@ -1265,13 +1265,7 @@ mod headless_harness_tests {
         }
 
         let context = ame_ui::app::StateContext::default();
-        for (width, expected_parts) in [
-            (1586, 2),
-            (1315, 2),
-            (1314, 1),
-            (1100, 1),
-            (1024, 1),
-        ] {
+        for (width, expected_parts) in [(1586, 2), (1315, 2), (1314, 1), (1100, 1), (1024, 1)] {
             let app = create_app(&context, None, None);
             app.show_genesis.set(false);
             let viewport = ame_ui::app::Viewport { width, height: 800 };
@@ -1286,8 +1280,14 @@ mod headless_harness_tests {
                     content_bounds(&harness, child, (0.0, 0.0), &mut leaves);
                 }
                 assert_eq!(leaves.len(), expected_parts, "{width}px {screen}");
-                let left = leaves.iter().map(|rect| rect[0]).fold(f32::INFINITY, f32::min);
-                let right = leaves.iter().map(|rect| rect[2]).fold(f32::NEG_INFINITY, f32::max);
+                let left = leaves
+                    .iter()
+                    .map(|rect| rect[0])
+                    .fold(f32::INFINITY, f32::min);
+                let right = leaves
+                    .iter()
+                    .map(|rect| rect[2])
+                    .fold(f32::NEG_INFINITY, f32::max);
                 assert!(
                     left > 0.0 && right < button_width,
                     "{width}px {screen}: {leaves:?}",

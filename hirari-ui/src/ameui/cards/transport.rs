@@ -7,11 +7,7 @@ impl HirariAmeApp {
         // viewport can still be wide while the workspace and output strips
         // leave a narrow transport column.
         let compact = content_width < 622;
-        let show_sample_rate = if compact {
-            content_width >= 487
-        } else {
-            true
-        };
+        let show_sample_rate = if compact { content_width >= 487 } else { true };
         let button_size = if compact { 31 } else { 38 };
         let playing = self.playing.get();
         let tempo = self.tempo.get();

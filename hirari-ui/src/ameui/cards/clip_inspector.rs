@@ -614,15 +614,28 @@ impl HirariAmeApp {
             ButtonView::new("RENDER IN PLACE")
                 .action_id(format!("inspector.render.{}", track.id))
                 .tooltip("Bounce this track with its effects to a new audio track")
-                .disabled(self.audio_export_busy() || self.recording_active.get()
-                    || self.recording_processing.get())
+                .disabled(
+                    self.audio_export_busy()
+                        || self.recording_active.get()
+                        || self.recording_processing.get(),
+                )
         }
         .small()
         .secondary();
         let render_row = section(vec![View::from(render_button).frame(None, Some(30))]);
-        let freeze_control = if matches!(track.kind.as_str(), "Audio" | "Vocal" | "Midi" | "Instrument") {
-            let frozen = self.core.as_ref().is_some_and(|core| core.is_track_frozen(track.id));
-            let label = if frozen { "Unfreeze track" } else { "Freeze track" };
+        let freeze_control = if matches!(
+            track.kind.as_str(),
+            "Audio" | "Vocal" | "Midi" | "Instrument"
+        ) {
+            let frozen = self
+                .core
+                .as_ref()
+                .is_some_and(|core| core.is_track_frozen(track.id));
+            let label = if frozen {
+                "Unfreeze track"
+            } else {
+                "Freeze track"
+            };
             let button = ButtonView::new(label)
                 .content(icons::centered_button_icon("freeze", 28, 26))
                 .action_id(format!("inspector.freeze.{}", track.id))
@@ -633,10 +646,19 @@ impl HirariAmeApp {
                 } else {
                     "Freeze track · cache audio and keep clips editable"
                 })
-                .disabled(self.core.is_none() || self.playing.get() || self.audio_export_busy()
-                    || self.recording_active.get() || self.recording_processing.get())
+                .disabled(
+                    self.core.is_none()
+                        || self.playing.get()
+                        || self.audio_export_busy()
+                        || self.recording_active.get()
+                        || self.recording_processing.get(),
+                )
                 .small();
-            let button = if frozen { button.primary() } else { button.ghost() };
+            let button = if frozen {
+                button.primary()
+            } else {
+                button.ghost()
+            };
             Some(View::from(button).frame(Some(28), Some(26)))
         } else {
             None

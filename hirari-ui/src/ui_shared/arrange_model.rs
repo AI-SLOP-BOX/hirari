@@ -664,7 +664,12 @@ pub fn parse_arrange_tracks(
                     .map(|lane| PluginAutoLane {
                         plugin_index: lane.plugin_index,
                         parameter_id: lane.parameter_id,
-                        points: parse_automation(lane.points, |sample| samples_to_beats(sample), 0.0, 1.0),
+                        points: parse_automation(
+                            lane.points,
+                            |sample| samples_to_beats(sample),
+                            0.0,
+                            1.0,
+                        ),
                     })
                     .collect(),
             }

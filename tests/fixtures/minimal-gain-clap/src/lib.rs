@@ -160,7 +160,11 @@ unsafe extern "C" fn audio_port_info(
             name,
             flags: u32::from(index == 0),
             channels: if mono { 1 } else { 2 },
-            port_type: if mono { c"mono".as_ptr() } else { c"stereo".as_ptr() },
+            port_type: if mono {
+                c"mono".as_ptr()
+            } else {
+                c"stereo".as_ptr()
+            },
             in_place_pair: u32::MAX,
         });
     }
@@ -197,7 +201,8 @@ struct ParamsExtension {
     get_info: unsafe extern "C" fn(*const Plugin, u32, *mut ParameterInfo) -> bool,
     get_value: unsafe extern "C" fn(*const Plugin, u32, *mut f64) -> bool,
     value_to_text: Option<unsafe extern "C" fn(*const Plugin, u32, f64, *mut c_char, u32) -> bool>,
-    text_to_value: Option<unsafe extern "C" fn(*const Plugin, u32, *const c_char, *mut f64) -> bool>,
+    text_to_value:
+        Option<unsafe extern "C" fn(*const Plugin, u32, *const c_char, *mut f64) -> bool>,
     flush: Option<unsafe extern "C" fn(*const Plugin, *const InputEvents, *const OutputEvents)>,
 }
 
@@ -214,7 +219,11 @@ unsafe extern "C" fn parameter_count(_: *const Plugin) -> u32 {
     1
 }
 
-unsafe extern "C" fn parameter_info(_: *const Plugin, index: u32, info: *mut ParameterInfo) -> bool {
+unsafe extern "C" fn parameter_info(
+    _: *const Plugin,
+    index: u32,
+    info: *mut ParameterInfo,
+) -> bool {
     if index != 0 || info.is_null() {
         return false;
     }
@@ -534,17 +543,15 @@ unsafe extern "C" fn process(plugin: *const Plugin, request: *const Process) -> 
         if destination.is_null() {
             return PROCESS_ERROR;
         }
-        let output_samples = unsafe {
-            std::slice::from_raw_parts_mut(destination, request.frames_count as usize)
-        };
+        let output_samples =
+            unsafe { std::slice::from_raw_parts_mut(destination, request.frames_count as usize) };
         if let Some(input) = input {
             let source = unsafe { *input.data32.add(channel) };
             if source.is_null() {
                 return PROCESS_ERROR;
             }
-            let input_samples = unsafe {
-                std::slice::from_raw_parts(source, request.frames_count as usize)
-            };
+            let input_samples =
+                unsafe { std::slice::from_raw_parts(source, request.frames_count as usize) };
             for (out, &sample) in output_samples.iter_mut().zip(input_samples) {
                 *out = sample * state.value;
             }

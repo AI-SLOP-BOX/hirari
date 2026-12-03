@@ -388,10 +388,10 @@ fn trim_edge_only_on_wide_clip_edges() {
         warp_ratio: 1.0,
         pitch_preserve_warp: false,
         loop_count: 1,
-                muted: false,
-                locked: false,
-                warp_markers: Vec::new(),
-                source_length: 0,
+        muted: false,
+        locked: false,
+        warp_markers: Vec::new(),
+        source_length: 0,
         gain: 1.0,
     };
     assert_eq!(trim_edge_at(&geometry, &clip, 137.0), Some(TrimEdge::Left));
@@ -557,7 +557,8 @@ fn parses_automation_points_clamped_and_filtered() {
 
 #[test]
 fn parses_audio_devices() {
-    let json = r#"[{"id":12,"name":"Built-in Output"},{"id":13,"name":"USB Mic","uid":"coreaudio:0x1f"}]"#;
+    let json =
+        r#"[{"id":12,"name":"Built-in Output"},{"id":13,"name":"USB Mic","uid":"coreaudio:0x1f"}]"#;
     let devices = parse_audio_devices(json);
     assert_eq!(devices.len(), 2);
     assert_eq!(devices[1].id, 13);
@@ -712,21 +713,50 @@ fn clip_fade_handles_hit_only_at_the_boundary() {
         pitch_preserve_warp: true,
         gain: 1.0,
         loop_count: 1,
-                muted: false,
-                locked: false,
-                warp_markers: Vec::new(),
-                source_length: 0,
+        muted: false,
+        locked: false,
+        warp_markers: Vec::new(),
+        source_length: 0,
         pitch_semitones: 0.0,
     };
     let (clip_x, clip_y, clip_width, _) =
         clip_body_rect(&geometry, lane_top, geometry.lane_height, &clip);
     let fade_in_x = clip_x + clip.fade_in * clip_width;
-    let hit = clip_fade_handle_at(&geometry, lane_top, geometry.lane_height, &clip, fade_in_x, clip_y + 2.0);
-    assert_eq!(hit, Some(ClipFadeEdge::In), "fade-in handle must be grabbable");
+    let hit = clip_fade_handle_at(
+        &geometry,
+        lane_top,
+        geometry.lane_height,
+        &clip,
+        fade_in_x,
+        clip_y + 2.0,
+    );
+    assert_eq!(
+        hit,
+        Some(ClipFadeEdge::In),
+        "fade-in handle must be grabbable"
+    );
     let fade_out_x = clip_x + clip_width - clip.fade_out * clip_width;
-    let hit = clip_fade_handle_at(&geometry, lane_top, geometry.lane_height, &clip, fade_out_x, clip_y + 2.0);
-    assert_eq!(hit, Some(ClipFadeEdge::Out), "fade-out handle must be grabbable");
-    let miss = clip_fade_handle_at(&geometry, lane_top, geometry.lane_height, &clip, clip_x + clip_width * 0.5, clip_y + 2.0);
+    let hit = clip_fade_handle_at(
+        &geometry,
+        lane_top,
+        geometry.lane_height,
+        &clip,
+        fade_out_x,
+        clip_y + 2.0,
+    );
+    assert_eq!(
+        hit,
+        Some(ClipFadeEdge::Out),
+        "fade-out handle must be grabbable"
+    );
+    let miss = clip_fade_handle_at(
+        &geometry,
+        lane_top,
+        geometry.lane_height,
+        &clip,
+        clip_x + clip_width * 0.5,
+        clip_y + 2.0,
+    );
     assert_eq!(miss, None, "the clip middle is not a fade handle");
     // The gain line of the selected clip is a grab target across its width.
     assert!(

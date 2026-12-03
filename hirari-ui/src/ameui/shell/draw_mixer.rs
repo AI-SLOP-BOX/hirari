@@ -1289,13 +1289,8 @@ impl HirariAmeApp {
                 14.0,
                 Color::from_rgb8(250, 248, 255),
             );
-            let badge_text = context.elide_text(
-                name,
-                (regular - 10.0 * scale_x) as f32,
-                12.0,
-                &bounds,
-                None,
-            );
+            let badge_text =
+                context.elide_text(name, (regular - 10.0 * scale_x) as f32, 12.0, &bounds, None);
             draw_centered_text_in_rect(
                 context,
                 scene,
@@ -1516,10 +1511,7 @@ impl HirariAmeApp {
                 Affine::IDENTITY,
                 Color::from_rgb8(190, 183, 220),
                 None,
-                &Circle::new(
-                    (rail_x, badge_icon_center + knob_y),
-                    2.8,
-                ),
+                &Circle::new((rail_x, badge_icon_center + knob_y), 2.8),
             );
         }
         draw_centered_text_in_rect(

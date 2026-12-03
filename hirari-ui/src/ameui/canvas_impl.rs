@@ -78,13 +78,18 @@ impl HirariAmeApp {
                             return true;
                         };
                         let Some(pitch) = self.arrange_geometry.midi_pencil_pitch(
-                            lane_index, track, event.y as f32,
+                            lane_index,
+                            track,
+                            event.y as f32,
                         ) else {
-                            self.status.set(if track.accepts_midi_notes() {
-                                "DRAW ON THE MIDI ROW"
-                            } else {
-                                "CHOOSE A MIDI OR INSTRUMENT TRACK"
-                            }.to_owned());
+                            self.status.set(
+                                if track.accepts_midi_notes() {
+                                    "DRAW ON THE MIDI ROW"
+                                } else {
+                                    "CHOOSE A MIDI OR INSTRUMENT TRACK"
+                                }
+                                .to_owned(),
+                            );
                             return true;
                         };
                         let Some(core) = self.core.clone() else {
@@ -310,10 +315,15 @@ impl HirariAmeApp {
                             event.y as f32,
                         ) {
                             if clip_id < 0 {
-                                self.selected_midi_onsets.set(tracks.iter()
-                                    .find(|track| track.id == track_id)
-                                    .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
-                                    .and_then(|clip| clip.midi_onsets));
+                                self.selected_midi_onsets.set(
+                                    tracks
+                                        .iter()
+                                        .find(|track| track.id == track_id)
+                                        .and_then(|track| {
+                                            track.clips.iter().find(|clip| clip.id == clip_id)
+                                        })
+                                        .and_then(|clip| clip.midi_onsets),
+                                );
                                 self.selected_clip.set(Some((track_id, clip_id)));
                                 self.piano_track.set(track_id);
                                 return true;
@@ -600,14 +610,17 @@ impl HirariAmeApp {
                         match self.down_clip {
                             Some((track_id, clip_id)) => {
                                 let previous_selection = self.selected_clip.get();
-                                let handles_visible = previous_selection == Some((track_id, clip_id))
-                                    || (previous_selection.is_none() && self.piano_track.get() == track_id);
+                                let handles_visible = previous_selection
+                                    == Some((track_id, clip_id))
+                                    || (previous_selection.is_none()
+                                        && self.piano_track.get() == track_id);
                                 self.selected_clip.set(Some((track_id, clip_id)));
                                 let track = tracks.iter().find(|track| track.id == track_id);
                                 let clip = track.and_then(|track| {
                                     track.clips.iter().find(|clip| clip.id == clip_id)
                                 });
-                                self.selected_midi_onsets.set(clip.and_then(|clip| clip.midi_onsets));
+                                self.selected_midi_onsets
+                                    .set(clip.and_then(|clip| clip.midi_onsets));
                                 match clip {
                                     Some(_) if self.arrange_locked.get() => {
                                         self.down_mode = LaneDrag::Hold
@@ -628,8 +641,9 @@ impl HirariAmeApp {
                                     Some(clip) => {
                                         // Edge zones trim (Audio/Vocal only, as
                                         // in the dock); the body moves.
-                                        let audio_lane = track
-                                            .is_some_and(|track| matches!(track.kind.as_str(), "Audio" | "Vocal"));
+                                        let audio_lane = track.is_some_and(|track| {
+                                            matches!(track.kind.as_str(), "Audio" | "Vocal")
+                                        });
                                         let lane = if self.arrange_geometry.lane_height > 0.0 {
                                             (((event.y as f32
                                                 - self.arrange_geometry.ruler_height)
@@ -640,15 +654,19 @@ impl HirariAmeApp {
                                         } else {
                                             0
                                         };
-                                        let (lane_top, lane_height) = self.arrange_geometry.clip_lane(
-                                            lane,
-                                            track.is_some_and(ArrangeTrack::has_mixed_clips),
-                                            clip.midi,
-                                        );
+                                        let (lane_top, lane_height) =
+                                            self.arrange_geometry.clip_lane(
+                                                lane,
+                                                track.is_some_and(ArrangeTrack::has_mixed_clips),
+                                                clip.midi,
+                                            );
                                         // Fade handles sit on the clip's top edge
                                         // and are the first, most precise targets
                                         // (they overlap the trim corners).
-                                        if audio_lane && handles_visible && !self.arrange_locked.get() {
+                                        if audio_lane
+                                            && handles_visible
+                                            && !self.arrange_locked.get()
+                                        {
                                             if let Some(edge) = clip_fade_handle_at(
                                                 &self.arrange_geometry,
                                                 lane_top,
@@ -664,22 +682,29 @@ impl HirariAmeApp {
                                                     edge,
                                                     (clip.fade_in, clip.fade_out),
                                                     event.x,
-                                                    (clip.length_beats * self.arrange_geometry.px_per_beat).max(4.0) - 2.0,
+                                                    (clip.length_beats
+                                                        * self.arrange_geometry.px_per_beat)
+                                                        .max(4.0)
+                                                        - 2.0,
                                                 ));
                                                 return true;
                                             }
                                             if clip_gain_handle_at(
-                                                    &self.arrange_geometry,
-                                                    lane_top,
-                                                    lane_height,
-                                                    clip,
-                                                    event.x as f32,
-                                                    event.y as f32,
-                                                )
-                                            {
+                                                &self.arrange_geometry,
+                                                lane_top,
+                                                lane_height,
+                                                clip,
+                                                event.x as f32,
+                                                event.y as f32,
+                                            ) {
                                                 self.down_mode = LaneDrag::GainDrag;
-                                                self.clip_gain_drag =
-                                                    Some((track_id, clip_id, clip.gain, event.y, (lane_height - 4.0).clamp(2.0, 42.0)));
+                                                self.clip_gain_drag = Some((
+                                                    track_id,
+                                                    clip_id,
+                                                    clip.gain,
+                                                    event.y,
+                                                    (lane_height - 4.0).clamp(2.0, 42.0),
+                                                ));
                                                 return true;
                                             }
                                         }
@@ -724,7 +749,8 @@ impl HirariAmeApp {
                                                     self.move_start_beat = clip.start_beat;
                                                     self.move_delta_beats = 0.0;
                                                     self.move_destination = Some(track_id);
-                                                    self.move_audio_across_tracks = clip.sync_group == 0;
+                                                    self.move_audio_across_tracks =
+                                                        clip.sync_group == 0;
                                                 }
                                             }
                                         }
@@ -897,7 +923,8 @@ impl HirariAmeApp {
                     self.panning = false;
                     self.down_clip = None;
                     if self.move_clip.is_some() {
-                        self.dirty_layout.set(self.dirty_layout.get().wrapping_add(1));
+                        self.dirty_layout
+                            .set(self.dirty_layout.get().wrapping_add(1));
                     }
                     self.move_clip = None;
                     self.move_midi_onsets = None;

@@ -416,7 +416,11 @@ impl HirariAmeApp {
             let clip = self.selected_clip.clone();
             let status = self.status.clone();
             let locked = self.arrange_locked.clone();
-            let label = if instrument { "Add instrument track" } else { "Add audio track" };
+            let label = if instrument {
+                "Add instrument track"
+            } else {
+                "Add audio track"
+            };
             ButtonView::new(label)
                 .content(icons::centered_button_icon(
                     if instrument { "piano" } else { "add" },
@@ -427,13 +431,21 @@ impl HirariAmeApp {
                 .ghost()
                 .disabled(locked.get())
                 .tooltip(label)
-                .action_id(if instrument { "arrange.add_instrument" } else { "arrange.add_track" })
+                .action_id(if instrument {
+                    "arrange.add_instrument"
+                } else {
+                    "arrange.add_track"
+                })
                 .on_press(move |_| {
                     if locked.get() {
                         return;
                     }
                     let Some(core) = &core else { return };
-                    let track_id = if instrument { core.add_instrument_track() } else { core.add_audio_track() };
+                    let track_id = if instrument {
+                        core.add_instrument_track()
+                    } else {
+                        core.add_audio_track()
+                    };
                     if track_id == 0 {
                         status.set("TRACK COULD NOT BE ADDED".to_owned());
                         return;
@@ -441,7 +453,14 @@ impl HirariAmeApp {
                     tracks.set(HirariAmeApp::read_arrange_tracks(core));
                     selection.set(track_id);
                     clip.set(None);
-                    status.set(if instrument { "INSTRUMENT TRACK ADDED" } else { "AUDIO TRACK ADDED" }.to_owned());
+                    status.set(
+                        if instrument {
+                            "INSTRUMENT TRACK ADDED"
+                        } else {
+                            "AUDIO TRACK ADDED"
+                        }
+                        .to_owned(),
+                    );
                 })
         };
         let measured = self.arrange_header_width.get();
@@ -456,9 +475,14 @@ impl HirariAmeApp {
             View::Stack {
                 axis: ame_ui::view::StackAxis::Horizontal,
                 spacing: 3,
-                children: vec![View::Spacer, add_track(false).into(), add_track(true).into(), View::Spacer],
+                children: vec![
+                    View::Spacer,
+                    add_track(false).into(),
+                    add_track(true).into(),
+                    View::Spacer,
+                ],
             }
-                .frame(Some(add_track_header_width), Some(23)),
+            .frame(Some(add_track_header_width), Some(23)),
             View::Spacer,
         ])
         .frame(None, Some(23));
@@ -1822,11 +1846,13 @@ impl App for HirariAmeApp {
             "arrange_overview" => Some(ame_ui::CursorIcon::EwResize),
             "arrange" => {
                 if self.move_clip.is_some() {
-                    return Some(if self.clip_drop_track(y).is_some() && !self.arrange_locked.get() {
-                        ame_ui::CursorIcon::Grabbing
-                    } else {
-                        ame_ui::CursorIcon::NotAllowed
-                    });
+                    return Some(
+                        if self.clip_drop_track(y).is_some() && !self.arrange_locked.get() {
+                            ame_ui::CursorIcon::Grabbing
+                        } else {
+                            ame_ui::CursorIcon::NotAllowed
+                        },
+                    );
                 }
                 let geometry = self.arrange_geometry;
                 if geometry.lane_height <= 0.0 || (y as f32) < geometry.ruler_height {
@@ -1836,13 +1862,15 @@ impl App for HirariAmeApp {
                 let tracks = visible_arrange_tracks(self.tracks.get());
                 let track = tracks.get(lane)?;
                 if self.arrange_tool.get() == 1 && x >= f64::from(geometry.header_width) {
-                    return Some(if !self.arrange_locked.get()
-                        && geometry.midi_pencil_pitch(lane, track, y as f32).is_some()
-                    {
-                        ame_ui::CursorIcon::Crosshair
-                    } else {
-                        ame_ui::CursorIcon::NotAllowed
-                    });
+                    return Some(
+                        if !self.arrange_locked.get()
+                            && geometry.midi_pencil_pitch(lane, track, y as f32).is_some()
+                        {
+                            ame_ui::CursorIcon::Crosshair
+                        } else {
+                            ame_ui::CursorIcon::NotAllowed
+                        },
+                    );
                 }
                 let hit = clip_at(&tracks, &geometry, x as f32, y as f32);
                 let Some((_, clip_id)) = hit else {
@@ -1850,11 +1878,13 @@ impl App for HirariAmeApp {
                 };
                 let clip = track.clips.iter().find(|clip| clip.id == clip_id)?;
                 if clip.midi {
-                    return Some(if clip.midi_onsets.is_some() && !self.arrange_locked.get() {
-                        ame_ui::CursorIcon::Grab
-                    } else {
-                        ame_ui::CursorIcon::Pointer
-                    });
+                    return Some(
+                        if clip.midi_onsets.is_some() && !self.arrange_locked.get() {
+                            ame_ui::CursorIcon::Grab
+                        } else {
+                            ame_ui::CursorIcon::Pointer
+                        },
+                    );
                 }
                 if (track.kind == "Audio" || track.kind == "Vocal")
                     && trim_edge_at(&geometry, clip, x as f32).is_some()
@@ -1918,13 +1948,18 @@ impl App for HirariAmeApp {
                         }
                         let start = geometry.x_for_beat(clip.start_beat);
                         let width = (clip.length_beats * geometry.px_per_beat).max(4.0) - 2.0;
-                        let (clip_top, clip_lane_height) = geometry.clip_lane(index, mixed, clip.midi);
+                        let (clip_top, clip_lane_height) =
+                            geometry.clip_lane(index, mixed, clip.midi);
                         let height = (clip_lane_height - 4.0).clamp(2.0, 42.0);
                         let y = clip_top + (clip_lane_height - height) / 2.0;
                         items.push(CanvasAccessibilityItem {
                             tooltip: None,
                             action: None,
-                            label: if clip.midi { "MIDI clip".to_owned() } else { clip.name.clone() },
+                            label: if clip.midi {
+                                "MIDI clip".to_owned()
+                            } else {
+                                clip.name.clone()
+                            },
                             role: CanvasItemRole::Button,
                             x: start,
                             y,
@@ -2137,7 +2172,10 @@ impl App for HirariAmeApp {
 
     fn canvas_move_coalescing_ms(&self) -> Option<f64> {
         // A held preview must paint even when the pointer moves just once.
-        if self.move_clip.is_some() || self.clip_fade_drag.is_some() || self.clip_gain_drag.is_some() {
+        if self.move_clip.is_some()
+            || self.clip_fade_drag.is_some()
+            || self.clip_gain_drag.is_some()
+        {
             None
         } else {
             Some(8.0)

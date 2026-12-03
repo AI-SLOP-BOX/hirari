@@ -311,7 +311,11 @@ fn only_commands_for_the_published_generation_apply() {
         before + 1,
         "only the current mixer command publishes a layout revision"
     );
-    assert_eq!(engine.gain(slot), 0.25, "only the current fader move applies");
+    assert_eq!(
+        engine.gain(slot),
+        0.25,
+        "only the current fader move applies"
+    );
     assert!(!engine.muted(slot), "no mute command applied");
 }
 

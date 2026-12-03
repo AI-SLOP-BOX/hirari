@@ -104,18 +104,16 @@ fn save_audio_at(path: &PathBuf, settings: &AudioSettings) -> bool {
         return false;
     }
     match serde_json::to_value(settings) {
-        Ok(value) => {
-            match crate::ui_shared::preferences::merge_key(path, AUDIO_KEY, &value) {
-                Ok(()) => {
-                    log::info!("audio settings persisted to {}", path.display());
-                    true
-                }
-                Err(error) => {
-                    log::warn!("audio settings write failed ({}); not persisted", error);
-                    false
-                }
+        Ok(value) => match crate::ui_shared::preferences::merge_key(path, AUDIO_KEY, &value) {
+            Ok(()) => {
+                log::info!("audio settings persisted to {}", path.display());
+                true
             }
-        }
+            Err(error) => {
+                log::warn!("audio settings write failed ({}); not persisted", error);
+                false
+            }
+        },
         Err(error) => {
             log::warn!("audio settings serialization failed ({error}); not persisted");
             false
@@ -174,7 +172,11 @@ mod tests {
         let root = sandbox("corrupt");
         let path = root.join("hirari-ui").join("project-path.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, br#"{"audio":{"sample_rate":123456,"buffer_size":7}}"#).unwrap();
+        std::fs::write(
+            &path,
+            br#"{"audio":{"sample_rate":123456,"buffer_size":7}}"#,
+        )
+        .unwrap();
         assert!(load_audio_at(&path).is_none(), "out-of-range values refuse");
         std::fs::write(&path, br#"{"audio":[1,2,3]}"#).unwrap();
         assert!(load_audio_at(&path).is_none(), "wrong shape refuses");
@@ -194,7 +196,10 @@ mod tests {
             device_uid: String::new(),
         };
         assert!(!save_audio_at(&path, &bad));
-        assert!(std::fs::read_to_string(&path).is_err(), "no file must appear");
+        assert!(
+            std::fs::read_to_string(&path).is_err(),
+            "no file must appear"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

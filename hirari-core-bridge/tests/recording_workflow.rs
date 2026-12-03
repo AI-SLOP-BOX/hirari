@@ -9,10 +9,14 @@ use support::*;
 fn export_waits_for_recording_and_cancelled_count_in() {
     let _guard = native_engine_test_guard();
     let core = HirariCore::new_offline().unwrap();
-    let output = std::env::temp_dir().join(format!("hirari-recording-export-{}.wav", std::process::id()));
+    let output = std::env::temp_dir().join(format!(
+        "hirari-recording-export-{}.wav",
+        std::process::id()
+    ));
     let path = output.to_str().unwrap();
 
-    core.start_recording_capture_with_count_in(48_000.0, 2, 128, 256, 256).unwrap();
+    core.start_recording_capture_with_count_in(48_000.0, 2, 128, 256, 256)
+        .unwrap();
     assert!(core.recording_preview_active());
     assert!(!core.start_render_async_to(path));
     assert!(core.stop_recording_preview().is_err());
@@ -20,13 +24,18 @@ fn export_waits_for_recording_and_cancelled_count_in() {
     assert!(core.append_recording_preview(&[0.5; 1024]).is_err());
     assert_eq!(core.recording_lifecycle_label(), "Idle");
 
-    assert!(core.start_recording_capture_with_punch(48_000.0, 2, 128, 0, 512, 256).is_err());
+    assert!(core
+        .start_recording_capture_with_punch(48_000.0, 2, 128, 0, 512, 256)
+        .is_err());
     assert!(!core.recording_preview_active());
     core.start_recording_capture(48_000.0, 2, 128, 0).unwrap();
     core.append_recording_preview(&[0.25, -0.25]).unwrap();
     assert!(!core.bounce_project_range(path, 2, 0, 512));
-    assert!(core.queue_audio_export(&output, 2, Some(0..512), 0.0)
-        .unwrap_err().to_string().contains("Finish recording"));
+    assert!(core
+        .queue_audio_export(&output, 2, Some(0..512), 0.0)
+        .unwrap_err()
+        .to_string()
+        .contains("Finish recording"));
     assert!(!output.exists());
     core.append_recording_preview(&[0.5, -0.5]).unwrap();
     let captured = core.stop_recording_preview().unwrap();
@@ -206,20 +215,33 @@ fn crash_recovered_recording_can_be_imported_as_a_region() {
         Some(project_path),
     )
     .expect("recovery should prepare the audio in project storage");
-    assert_eq!(core.import_prepared_recording(prepared, track_id).unwrap(), 4096);
+    assert_eq!(
+        core.import_prepared_recording(prepared, track_id).unwrap(),
+        4096
+    );
     let media = directory.join("Audio Recordings");
     assert_eq!(std::fs::read_dir(&media).unwrap().count(), 1);
-    core.save_project_v2(project_path, "Recovered", 120.0).unwrap();
+    core.save_project_v2(project_path, "Recovered", 120.0)
+        .unwrap();
 
-    assert!(source.is_file(), "recovery must leave the original spool in place");
+    assert!(
+        source.is_file(),
+        "recovery must leave the original spool in place"
+    );
     remove_test_file(source);
     core.new_project();
     core.load_project_v2(project_path).unwrap();
     let render = directory.join("Recovered mix.wav");
     assert!(core.bounce_project(render.to_str().unwrap(), 0));
     let rendered = std::fs::read(render).unwrap();
-    let peak = pcm16_samples(&rendered).into_iter().map(i16::unsigned_abs).max();
-    assert!(peak.is_some_and(|value| value > 2000), "restored take must be audible");
+    let peak = pcm16_samples(&rendered)
+        .into_iter()
+        .map(i16::unsigned_abs)
+        .max();
+    assert!(
+        peak.is_some_and(|value| value > 2000),
+        "restored take must be audible"
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -229,7 +251,9 @@ fn rejected_recording_import_preserves_the_original_capture() {
     let core = HirariCore::new().unwrap();
     core.start_recording_capture(48_000.0, 1, 128, 0).unwrap();
     core.append_recording_preview(&[0.25, -0.25]).unwrap();
-    assert!(core.commit_recording_capture_to_track(u32::MAX, None).is_err());
+    assert!(core
+        .commit_recording_capture_to_track(u32::MAX, None)
+        .is_err());
     let spool = core.recording_capture_spool_path().unwrap();
     assert!(std::path::Path::new(&spool).is_file());
     assert_eq!(core.recording_lifecycle_label(), "Stopped");
@@ -243,7 +267,8 @@ fn takes_stay_on_disk_when_they_leave_the_take_list() {
     let track = core.add_track(0);
     let mut paths = Vec::new();
     for index in 0..17 {
-        core.start_recording_capture(48_000.0, 1, 128, index * 128).unwrap();
+        core.start_recording_capture(48_000.0, 1, 128, index * 128)
+            .unwrap();
         core.append_recording_preview(&[0.25, -0.25]).unwrap();
         if index == 0 {
             core.commit_recording_capture_to_track(track, None).unwrap();
@@ -311,27 +336,43 @@ fn async_recording_keeps_raw_audio_when_a_target_is_removed() {
     let first = core.add_audio_track();
     let second = core.add_audio_track();
     core.start_recording_capture(48_000.0, 2, 16, 0).unwrap();
-    core.append_recording_preview(&[0.2, -0.3].repeat(512)).unwrap();
+    core.append_recording_preview(&[0.2, -0.3].repeat(512))
+        .unwrap();
     let directory = std::env::temp_dir().join(format!("hirari-stale-take-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
-    let batch = core.queue_recording_batch(
-        vec![(first, vec![0]), (second, vec![1])],
-        Some(directory.join("Test.hirari").to_str().unwrap().to_owned()),
-    ).unwrap();
+    let batch = core
+        .queue_recording_batch(
+            vec![(first, vec![0]), (second, vec![1])],
+            Some(directory.join("Test.hirari").to_str().unwrap().to_owned()),
+        )
+        .unwrap();
     assert!(core.remove_track(second));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let error = loop {
         if let Some(result) = core.poll_recording_batch(&batch) {
             break result.unwrap_err();
         }
-        assert!(std::time::Instant::now() < deadline, "recording batch did not complete");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recording batch did not complete"
+        );
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
     assert!(error.to_string().contains("removed or replaced"));
     let layout: serde_json::Value = serde_json::from_str(&core.get_project_layout_json()).unwrap();
-    let track = layout.as_array().unwrap().iter().find(|track| track["id"] == first).unwrap();
+    let track = layout
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|track| track["id"] == first)
+        .unwrap();
     assert!(track["regions"].as_array().unwrap().is_empty());
-    assert_eq!(std::fs::read_dir(directory.join("Audio Recordings")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(directory.join("Audio Recordings"))
+            .unwrap()
+            .count(),
+        0
+    );
     let original = core.recording_capture_spool_path().unwrap();
     assert!(std::path::Path::new(&original).is_file());
     remove_test_file(original);
@@ -347,14 +388,19 @@ fn async_cycle_recording_places_passes_as_one_undo_step() {
     core.start_recording_capture(48_000.0, 1, 32, 0).unwrap();
     assert!(core.set_recording_capture_cycle_range(Some((256, 512))));
     core.append_recording_preview(&[0.2; 768]).unwrap();
-    let batch = core.queue_recording_batch(vec![(track, vec![0])], None).unwrap();
+    let batch = core
+        .queue_recording_batch(vec![(track, vec![0])], None)
+        .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Some(result) = core.poll_recording_batch(&batch) {
             assert_eq!(result.unwrap(), 768);
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "cycle placement timed out");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cycle placement timed out"
+        );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let comping: serde_json::Value = serde_json::from_str(&core.comping_snapshot_json()).unwrap();
@@ -364,10 +410,18 @@ fn async_cycle_recording_places_passes_as_one_undo_step() {
     assert_eq!(takes[0]["end_sample"], 512);
     assert_eq!(takes[1]["start_sample"], 256);
     assert_eq!(takes[1]["end_sample"], 512);
-    assert_ne!(takes[0]["regions"][0]["region_id"], takes[1]["regions"][0]["region_id"]);
+    assert_ne!(
+        takes[0]["regions"][0]["region_id"],
+        takes[1]["regions"][0]["region_id"]
+    );
     core.undo();
     let layout: serde_json::Value = serde_json::from_str(&core.get_project_layout_json()).unwrap();
-    let track = layout.as_array().unwrap().iter().find(|item| item["id"] == track).unwrap();
+    let track = layout
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == track)
+        .unwrap();
     assert!(track["regions"].as_array().unwrap().is_empty());
     let comping: serde_json::Value = serde_json::from_str(&core.comping_snapshot_json()).unwrap();
     assert!(comping["takes"].as_array().unwrap().is_empty());
@@ -376,14 +430,17 @@ fn async_cycle_recording_places_passes_as_one_undo_step() {
 #[test]
 fn finalized_take_remains_recoverable_until_an_explicit_save() {
     let _guard = native_engine_test_guard();
-    let directory = std::env::temp_dir().join(format!("hirari-finalized-recovery-{}", std::process::id()));
+    let directory =
+        std::env::temp_dir().join(format!("hirari-finalized-recovery-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let project = directory.join("Recovered.hirari");
     let project_path = project.to_str().unwrap();
 
     let original = HirariCore::new().unwrap();
     assert!(original.apply_audio_config(48_000, 256));
-    original.start_recording_capture(48_000.0, 1, 128, 0).unwrap();
+    original
+        .start_recording_capture(48_000.0, 1, 128, 0)
+        .unwrap();
     original.append_recording_preview(&[0.4; 256]).unwrap();
     original.stop_recording_preview().unwrap();
     let raw = std::path::PathBuf::from(original.recording_capture_spool_path().unwrap());
@@ -392,32 +449,56 @@ fn finalized_take_remains_recoverable_until_an_explicit_save() {
     let available = || HirariCore::find_recording_recovery_candidates().contains(&raw);
     assert!(available(), "finalized WAV must be visible after restart");
     let prepared = HirariCore::prepare_recording_recovery_for_project(
-        raw.to_str().unwrap(), Some(project_path),
-    ).unwrap();
-    assert!(!available(), "another session must not recover an in-flight take");
+        raw.to_str().unwrap(),
+        Some(project_path),
+    )
+    .unwrap();
+    assert!(
+        !available(),
+        "another session must not recover an in-flight take"
+    );
     drop(prepared);
     assert!(available(), "a dropped preparation must release its lease");
 
     let reopened = HirariCore::new().unwrap();
     let track = reopened.add_audio_track();
     let prepared = HirariCore::prepare_recording_recovery_for_project(
-        raw.to_str().unwrap(), Some(project_path),
-    ).unwrap();
-    assert_eq!(reopened.import_prepared_recording(prepared, track).unwrap(), 256);
+        raw.to_str().unwrap(),
+        Some(project_path),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.import_prepared_recording(prepared, track).unwrap(),
+        256
+    );
     assert!(reopened.save_project_autosave(directory.join("Autosave.hirari").to_str().unwrap()));
     drop(reopened);
-    assert!(available(), "a rotating autosave must not retire the original");
+    assert!(
+        available(),
+        "a rotating autosave must not retire the original"
+    );
 
     let reopened = HirariCore::new().unwrap();
     let track = reopened.add_audio_track();
     let prepared = HirariCore::prepare_recording_recovery_for_project(
-        raw.to_str().unwrap(), Some(project_path),
-    ).unwrap();
-    assert_eq!(reopened.import_prepared_recording(prepared, track).unwrap(), 256);
+        raw.to_str().unwrap(),
+        Some(project_path),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.import_prepared_recording(prepared, track).unwrap(),
+        256
+    );
     assert!(reopened.save_project(project_path));
     drop(reopened);
-    assert!(!available(), "an explicit save must retire the take from recovery");
-    assert!(raw.is_file(), "saving must not delete the original recording");
+    assert!(
+        !available(),
+        "an explicit save must retire the take from recovery"
+    );
+    assert!(
+        raw.is_file(),
+        "saving must not delete the original recording"
+    );
     remove_test_file(raw.with_extension("wav.saved"));
     remove_test_file(raw.with_extension("wav.lease"));
     remove_test_file(raw);
@@ -433,13 +514,16 @@ fn recording_process_exit_leaves_unplaced_finalized_media_discoverable() {
         let track = child.add_audio_track();
         child.start_recording_capture(48_000.0, 1, 128, 0).unwrap();
         child.append_recording_preview(&[0.3; 512]).unwrap();
-        let batch = child.queue_recording_batch(vec![(track, vec![0])], None).unwrap();
+        let batch = child
+            .queue_recording_batch(vec![(track, vec![0])], None)
+            .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if let Some(raw) = child.recording_capture_spool_path() {
                 let path = std::path::Path::new(&raw);
                 if path.extension().is_some_and(|extension| extension == "wav") && path.is_file() {
-                    assert!(!HirariCore::find_recording_recovery_candidates().contains(&path.to_path_buf()));
+                    assert!(!HirariCore::find_recording_recovery_candidates()
+                        .contains(&path.to_path_buf()));
                     std::fs::write(&handoff_path, raw).unwrap();
                     // Stop the process with the finalized source leased and the
                     // placement handle still live. Drop handlers do not run.
@@ -447,24 +531,38 @@ fn recording_process_exit_leaves_unplaced_finalized_media_discoverable() {
                     std::process::exit(71);
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "recording did not finalize");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recording did not finalize"
+            );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
     let _guard = native_engine_test_guard();
-    let handoff = std::env::temp_dir().join(format!("hirari-recording-exit-{}", std::process::id()));
+    let handoff =
+        std::env::temp_dir().join(format!("hirari-recording-exit-{}", std::process::id()));
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "recording_process_exit_leaves_unplaced_finalized_media_discoverable"])
+        .args([
+            "--exact",
+            "recording_process_exit_leaves_unplaced_finalized_media_discoverable",
+        ])
         .env(CHILD_PATH, &handoff)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(71), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(71),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let raw = std::path::PathBuf::from(std::fs::read_to_string(&handoff).unwrap());
     assert!(HirariCore::find_recording_recovery_candidates().contains(&raw));
     let core = HirariCore::new_offline().unwrap();
     let track = core.add_audio_track();
-    let frames = core.recover_recording_spool_to_track(raw.to_str().unwrap(), track).unwrap();
+    let frames = core
+        .recover_recording_spool_to_track(raw.to_str().unwrap(), track)
+        .unwrap();
     assert_eq!(frames, 512);
     drop(core);
     remove_test_file(&handoff);
