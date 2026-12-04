@@ -205,6 +205,11 @@ impl ProjectDocument {
                 || artifact.total_samples == 0
                 || artifact.total_samples > MAX_FREEZE_SAMPLES
                 || artifact.sample_rate == 0
+                // Hydration restores the cache at the project's sample rate,
+                // and the WAV decoder rejects a file that differs by more than
+                // half a hertz. A mismatched artifact would save and then
+                // abort the whole load.
+                || (f64::from(artifact.sample_rate) - self.sample_rate).abs() > 0.5
                 || artifact.path.trim().is_empty()
                 || artifact.path.len() > 4096
                 || artifact.path.contains('\0')
@@ -866,6 +871,33 @@ impl ProjectDocument {
             &self.warp_markers,
             &self.render_targets,
         )?;
+        // Render targets are rebuilt from the live track list on hydration and
+        // on every canonical save. Refuse a hand-edited target that would be
+        // silently replaced by that rebuild instead of round-tripping.
+        for target in &self.render_targets {
+            match &target.kind {
+                crate::project_contracts::RenderTargetKind::Master => {
+                    if target.target_id != "master" || target.source_id != 0 {
+                        bail!("master render target has an invalid identity");
+                    }
+                }
+                crate::project_contracts::RenderTargetKind::Track
+                | crate::project_contracts::RenderTargetKind::Bus => {
+                    if target.target_id != format!("track:{}", target.source_id)
+                        || !track_ids.contains(&target.source_id)
+                    {
+                        bail!("render target {} has an invalid source", target.target_id);
+                    }
+                    let is_bus_kind = matches!(
+                        &target.kind,
+                        crate::project_contracts::RenderTargetKind::Bus
+                    );
+                    if is_bus_kind != bus_track_ids.contains(&target.source_id) {
+                        bail!("render target {} has the wrong kind", target.target_id);
+                    }
+                }
+            }
+        }
         // Hydration remaps every persisted target through the strict
         // `track:N:slot:M` parser, and runtime fan-out skips non-numeric
         // plugin parameters and malformed macro targets. Admission has to
@@ -993,6 +1025,39 @@ impl ProjectDocument {
                 .is_none()
             {
                 bail!("project contains malformed mixer snapshot routing state");
+            }
+        }
+        Ok(())
+    }
+
+    /// File-backed admission that `save_atomic` applies before writing. The
+    /// path-free `validate` also runs on load, where the cache path is resolved
+    /// against the project being opened instead.
+    pub(crate) fn validate_freeze_cache_files(&self, project_path: &str) -> Result<()> {
+        let project_parent = std::path::Path::new(project_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        for artifact in &self.freeze_artifacts {
+            let cache_path = std::path::Path::new(&artifact.path);
+            let resolved = if cache_path.is_absolute() || cache_path.is_file() {
+                cache_path.to_path_buf()
+            } else {
+                project_parent.join(cache_path)
+            };
+            let bytes = std::fs::read(&resolved).map_err(|error| {
+                anyhow::anyhow!(
+                    "freeze cache missing for track {} ({}): {}",
+                    artifact.track_id,
+                    resolved.display(),
+                    error
+                )
+            })?;
+            let checksum = crate::persistence::PersistenceOrchestrator::calculate_checksum(&bytes);
+            if checksum != artifact.content_checksum {
+                bail!(
+                    "freeze cache checksum mismatch for track {}",
+                    artifact.track_id
+                );
             }
         }
         Ok(())

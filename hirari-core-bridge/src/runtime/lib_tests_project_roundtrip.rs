@@ -1811,3 +1811,90 @@ fn duplicate_mixer_snapshot_names_are_refused_before_the_write() {
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// Hydration restores a freeze cache at the project sample rate and the WAV
+// decoder hard-fails on a mismatched file. Do not let such metadata be saved.
+#[test]
+fn a_freeze_artifact_with_a_mismatched_sample_rate_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("freeze-bad-rate");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    document.sample_rate = 48_000.0;
+    document
+        .freeze_artifacts
+        .push(crate::project_contracts::FreezeArtifactContract {
+            track_id: audio,
+            project_generation: 1,
+            audio_generation: 1,
+            total_samples: 4_800,
+            sample_rate: 44_100,
+            path: "freeze.wav".into(),
+            content_checksum: 1,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a mismatched freeze sample rate must be refused");
+    assert!(
+        error.to_string().contains("freeze artifact"),
+        "the refusal must name the artifact: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_freeze_artifact_with_a_stale_checksum_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("freeze-bad-checksum");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let rate = document.sample_rate as u32;
+    let wav = fixture.directory.join("freeze.wav");
+    write_test_tone_wav(&wav, rate, 4_800);
+    document
+        .freeze_artifacts
+        .push(crate::project_contracts::FreezeArtifactContract {
+            track_id: audio,
+            project_generation: 1,
+            audio_generation: 1,
+            total_samples: 4_800,
+            sample_rate: rate,
+            path: wav.to_string_lossy().into_owned(),
+            content_checksum: 1,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a stale freeze checksum must be refused");
+    assert!(
+        error.to_string().contains("checksum"),
+        "the refusal must name the checksum: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn an_inconsistent_render_target_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("render-target-identity");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let master = document
+        .render_targets
+        .iter_mut()
+        .find(|target| {
+            matches!(
+                &target.kind,
+                crate::project_contracts::RenderTargetKind::Master
+            )
+        })
+        .expect("a saved document carries the master target");
+    master.source_id = audio;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an inconsistent master target must be refused");
+    assert!(
+        error.to_string().contains("master render target"),
+        "the refusal must name the target: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
