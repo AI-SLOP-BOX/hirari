@@ -1133,3 +1133,199 @@ fn pan_automation_left_of_centre_survives_a_project_reload() {
     assert_eq!(track.pan_automation[0].value, -1.0);
     assert_eq!(track.pan_automation[1].value, 1.0);
 }
+
+// A track name longer than the name store accepts must be refused when the
+// document is written. Accepting it produced a file that saved cleanly and then
+// failed to open, because the loader cannot fit the name into the store.
+#[test]
+fn a_track_name_longer_than_the_name_store_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("long-name");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the new track must be in the document");
+    track.name = "x".repeat(crate::track_name_store::MAX_TRACK_NAME_BYTES + 1);
+
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an over-long track name must be refused at save time");
+    assert!(
+        error.to_string().contains("name"),
+        "the refusal must name the field: {error}"
+    );
+    assert!(
+        !std::path::Path::new(&fixture.path).exists(),
+        "a refused document must not be written"
+    );
+}
+
+// A document that loads and is saved again must produce the same bytes. Any
+// field the loader defaults, rewrites, or drops is data the user only loses on
+// their *next* save, so the round trip is asserted directly instead of being
+// inferred from individual fields. This is the cheapest guard against the whole
+// class of "saves fine, opens different" defects.
+#[test]
+fn a_loaded_document_saves_back_byte_for_byte() {
+    use crate::project_contracts::MarkerContract;
+    let fixture = CoreProjectLoadFixture::new("save-idempotent");
+    let audio = fixture.core.add_audio_track();
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the new track must be in the document");
+    // Non-ASCII and a space exercise the UTF-8 path the layout writer takes.
+    track.name = "Lead Vox ✨".to_string();
+    track.volume = 0.62;
+    track.pan = -0.35;
+    document.markers.push(MarkerContract {
+        id: u32::MAX,
+        label: "Verse".to_string(),
+        beat: 4.0,
+        color: "#ff8800".to_string(),
+    });
+    document.save_atomic(&fixture.path).unwrap();
+    let first = std::fs::read(&fixture.path).expect("the first save must write a file");
+
+    let loaded = crate::project::ProjectDocument::load(&fixture.path)
+        .expect("the document just written must load");
+    let second_path = fixture.directory.join("resaved.hirari").to_string_lossy().into_owned();
+    loaded.save_atomic(&second_path).unwrap();
+    let second = std::fs::read(&second_path).expect("the second save must write a file");
+
+    assert_eq!(
+        String::from_utf8_lossy(&second),
+        String::from_utf8_lossy(&first),
+        "loading and saving again changed the document"
+    );
+}
+
+// The round trip a user actually performs: edit, save, quit, open, save again.
+// That path goes through full hydration, so a field the loader forgets to
+// restore into the engine disappears from the next snapshot. Comparing the
+// saved bytes after a real `load_project_v2` catches those losses that a pure
+// JSON parse/serialize pass cannot see.
+#[test]
+fn hydration_preserves_every_field_the_document_carries() {
+    use crate::project_contracts::{AutomationPointContract, MarkerContract, TempoEventContract};
+    let fixture = CoreProjectLoadFixture::new("hydrate-idempotent");
+    let audio = fixture.core.add_audio_track();
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the new track must be in the document");
+    track.name = "Lead Vox ✨".to_string();
+    track.volume = 0.62;
+    track.pan = -0.35;
+    track.volume_automation = vec![
+        AutomationPointContract {
+            time: 0.0,
+            value: 0.25,
+            curve: Default::default(),
+        },
+        AutomationPointContract {
+            time: 2_400.0,
+            value: 1.5,
+            curve: Default::default(),
+        },
+    ];
+    let midi_track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == midi)
+        .expect("the MIDI track must be in the document");
+    midi_track.name = "Keys".to_string();
+    midi_track.muted = true;
+    document.markers.push(MarkerContract {
+        id: u32::MAX,
+        label: "Verse".to_string(),
+        beat: 4.0,
+        color: "#ff8800".to_string(),
+    });
+    // A tempo map with an explicit opening event, which is the shape any project
+    // has after the first tempo edit. A brand-new engine map is empty and
+    // hydration seeds one event, so without this the comparison would report
+    // that seeding as a change.
+    document.tempo_events = vec![
+        TempoEventContract {
+            beat: 0.0,
+            bpm: 120.0,
+            ramp: false,
+        },
+        TempoEventContract {
+            beat: 8.0,
+            bpm: 140.0,
+            ramp: false,
+        },
+    ];
+    // Save the way the application does: the snapshot is finalized against the
+    // file it replaces, which is what keeps the project identity stable.
+    crate::HirariCore::finalize_project_document_snapshot_v2(&fixture.path, &mut document)
+        .expect("finalizing against a missing file must be a no-op");
+    document.save_atomic(&fixture.path).unwrap();
+    let first = std::fs::read(&fixture.path).expect("the first save must write a file");
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project just written must hydrate");
+    let mut resaved = fixture.document();
+    crate::HirariCore::finalize_project_document_snapshot_v2(&fixture.path, &mut resaved)
+        .expect("finalizing against the existing file must succeed");
+    // Overwrite the same path, exactly like File > Save after opening a project.
+    resaved.save_atomic(&fixture.path).unwrap();
+    let second = std::fs::read(&fixture.path).expect("the second save must write a file");
+
+    // `render_targets[].offline_generation` is the engine's live block
+    // generation, not project content: it advances whenever the audio graph is
+    // reconfigured, including on every open. Strip that one counter and compare
+    // everything else, so a real change to routing still fails this test.
+    let stripped = |bytes: &[u8]| {
+        let mut document: serde_json::Value =
+            serde_json::from_slice(bytes).expect("a saved document must be JSON");
+        if let Some(targets) = document
+            .get_mut("render_targets")
+            .and_then(|value| value.as_array_mut())
+        {
+            for target in targets {
+                if let Some(object) = target.as_object_mut() {
+                    object.remove("offline_generation");
+                }
+            }
+        }
+        document
+    };
+    let first_json = stripped(&first);
+    let second_json = stripped(&second);
+    let first_object = first_json.as_object().expect("a document is a JSON object");
+    let second_object = second_json.as_object().expect("a document is a JSON object");
+    let mut changed: Vec<&str> = first_object
+        .keys()
+        .filter(|key| first_object[*key] != second_object[*key])
+        .map(String::as_str)
+        .collect();
+    changed.sort_unstable();
+    assert!(
+        changed.is_empty(),
+        "opening and saving again changed {changed:?}"
+    );
+    // The identity and the tempo map specifically must survive, because losing
+    // either one silently breaks history links or the tempo the user hears.
+    assert_eq!(first_object["project_id"], second_object["project_id"]);
+    assert_eq!(first_object["tempo_events"], second_object["tempo_events"]);
+}

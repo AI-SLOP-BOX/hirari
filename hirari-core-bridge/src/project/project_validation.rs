@@ -412,9 +412,23 @@ impl ProjectDocument {
             {
                 bail!("track {} contains an invalid sandbox plugin path", track.id);
             }
-            if track.name.trim().is_empty()
-                || track.name.contains('\0')
-                || !track.volume.is_finite()
+            // The name store is the only writer a live track name has, and it
+            // refuses anything over `MAX_TRACK_NAME_BYTES`. A document carrying
+            // a longer name would save cleanly and then load with an empty
+            // name, because `EngineTrack::bind` hands the name to a store that
+            // rejects it. Admission applies the store's own limit instead, so
+            // the refusal happens while the caller can still see the error.
+            if track.name.trim().is_empty() || track.name.contains('\0') {
+                bail!("track {} name is empty or contains a NUL byte", track.id);
+            }
+            if track.name.len() > crate::track_name_store::MAX_TRACK_NAME_BYTES {
+                bail!(
+                    "track {} name is longer than the {} byte limit",
+                    track.id,
+                    crate::track_name_store::MAX_TRACK_NAME_BYTES
+                );
+            }
+            if !track.volume.is_finite()
                 || !(0.0..=2.0).contains(&track.volume)
                 || !track.pan.is_finite()
                 || !(-1.0..=1.0).contains(&track.pan)
