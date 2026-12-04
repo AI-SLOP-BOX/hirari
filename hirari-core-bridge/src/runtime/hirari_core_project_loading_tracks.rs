@@ -81,8 +81,9 @@ impl HirariCore {
         rollback_error: &dyn Fn(anyhow::Error) -> anyhow::Error,
     ) -> anyhow::Result<std::collections::HashMap<u32, u32>> {
         let _ = sample_rate; // kept for signature stability
-        // The silent built-in inserts below skip their per-instance structural
-        // publish, so the graph must be re-published on the way out of this
+        // The silent built-in and sandboxed inserts below skip their
+        // per-instance structural publish, so the graph must be re-published
+        // on the way out of this
         // function — including the failure paths, where a half-restored track
         // table would otherwise stay unpublished until something else happens
         // to sync it. Declared first so it drops last, after every track
@@ -146,7 +147,7 @@ impl HirariCore {
                             track.id
                         )));
                     };
-                    if !engine.add_sandboxed_plugin(native_id, path) {
+                    if !self.add_sandboxed_plugin_silent(native_id, path) {
                         let (_, admission) = crate::plugin_sandbox_maintenance::last_sandbox_failure(
                             crate::audio_engine_delegate_ext::host(engine),
                             native_id,

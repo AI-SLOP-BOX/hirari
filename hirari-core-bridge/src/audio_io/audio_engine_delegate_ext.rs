@@ -143,6 +143,19 @@ impl crate::AudioEngine {
         }
     }
 
+    /// Project-load variant: no undo entry and no structural rebuild per
+    /// instance; the loader publishes one rebuild after hydration finishes.
+    pub fn add_sandboxed_plugin_silent(&self, tid: u32, path: &str) -> bool {
+        unsafe {
+            plugin_edit_host::hirari_plugin_edit_add_sandboxed_silent(
+                host(self),
+                tid,
+                bytes(path),
+                path.len(),
+            )
+        }
+    }
+
     pub fn set_phase_invert(&self, tid: u32, inverted: bool) -> bool {
         unsafe { hirari_routing_edit_set_phase_invert(host(self), tid, inverted) }
     }

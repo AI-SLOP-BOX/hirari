@@ -513,15 +513,19 @@ fn resolve_helper_path() -> Option<String> {
         }
     }
     // Match the previous `_NSGetExecutablePath` behavior on macOS and the
-    // sibling-lookup contract on other Unix targets.
+    // sibling-lookup contract on other Unix targets. Cargo integration and
+    // unit tests run out of `target/<profile>/deps`, one level below the
+    // worker binary; without the parent lookup every sandbox test reports
+    // `missing-helper` even though the binary was built next to it.
     let executable = std::env::current_exe().ok()?;
-    let bundled = executable.with_file_name("hirari-plugin-host-worker");
-    let bundled = bundled.to_str()?;
-    if is_executable(bundled) {
-        Some(bundled.to_string())
-    } else {
-        None
+    let siblings = [executable.parent()?, executable.parent()?.parent()?];
+    for directory in siblings {
+        let bundled = directory.join("hirari-plugin-host-worker");
+        if let Some(bundled) = bundled.to_str().filter(|path| is_executable(path)) {
+            return Some(bundled.to_string());
+        }
     }
+    None
 }
 
 #[cfg(unix)]

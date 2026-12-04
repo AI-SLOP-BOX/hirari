@@ -1523,3 +1523,82 @@ fn duplicate_comp_take_names_are_refused_before_the_write() {
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// Sandboxed inserts during hydration use the same silent path as built-ins:
+// no history entry, no structural publish per instance. `builtin://` URIs are
+// worker-backed nodes that need no third-party fixture, so two different URIs
+// let this run in CI while exercising the real sandbox worker.
+#[test]
+fn a_project_with_two_sandboxed_plugins_hydrates_both_with_one_structural_sync() {
+    let fixture = CoreProjectLoadFixture::new("sandbox-hydrate");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the new track must be in the document");
+    let schema = crate::project::PLUGIN_STATE_SCHEMA_VERSION;
+    track.plugin_types = vec![u32::MAX, u32::MAX];
+    track.plugin_bypasses = vec![false, false];
+    track.plugin_parameter_values = vec![Vec::new(), Vec::new()];
+    track.plugin_states = vec![Vec::new(), Vec::new()];
+    track.plugin_gui_states = vec![Vec::new(), Vec::new()];
+    track.plugin_state_versions = vec![schema, schema];
+    track.sandbox_plugin_paths = vec![
+        "builtin://passthrough".to_string(),
+        "builtin://passthrough-two".to_string(),
+    ];
+    track.sandbox_plugin_states = vec![Vec::new(), Vec::new()];
+    track.sandbox_plugin_state_versions = vec![schema, schema];
+    document.save_atomic(&fixture.path).unwrap();
+
+    let drain_syncs = || {
+        let state = crate::log_buffer::hirari_log_buffer_default_state();
+        let mut count = 0usize;
+        loop {
+            let mut entry = crate::log_buffer::LogEntry::default();
+            if !unsafe { crate::log_buffer::hirari_log_buffer_pop(state, &mut entry) } {
+                break;
+            }
+            let length = entry
+                .message
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(entry.message.len());
+            let text = String::from_utf8_lossy(&entry.message[..length]);
+            if text.contains("Structural Sync") {
+                count += 1;
+            }
+        }
+        count
+    };
+    let _ = drain_syncs();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("a project with two sandboxed worker nodes must hydrate");
+    let syncs = drain_syncs();
+    // The interactive insert published once per plugin (six walks for this
+    // two-plugin document); the silent path publishes only the loader's own
+    // walks (four). A regression back to the interactive path fails here.
+    assert!(
+        syncs <= 4,
+        "sandbox hydration published {syncs} structural rebuilds"
+    );
+
+    let engine = fixture.core.engine_opt().expect("engine must exist");
+    let host = crate::audio_engine_delegate_ext::host(engine);
+    let session = crate::track_session::TrackSession::open(host, audio)
+        .expect("the hydrated track must resolve");
+    let chain = session.chain() as *const std::ffi::c_void;
+    let count = unsafe { crate::effect_chain_host::hirari_effect_chain_count(chain) };
+    assert_eq!(count, 2, "both sandbox nodes must survive hydration");
+    for index in 0..count {
+        let kind = unsafe {
+            crate::effect_chain_host::hirari_effect_chain_node_kind(chain, index)
+        };
+        assert_eq!(kind, u32::MAX, "slot {index} must hold a sandbox node");
+    }
+}

@@ -173,7 +173,12 @@ impl HirariCore {
         }
     }
 
-    pub fn add_sandboxed_plugin(&self, track_id: u32, path: &str) -> bool {
+    fn add_sandboxed_plugin_impl(
+        &self,
+        track_id: u32,
+        path: &str,
+        insert: impl FnOnce(&crate::AudioEngine, u32, &str) -> bool,
+    ) -> bool {
         let admission = Self::plugin_path_admission(path);
         if matches!(
             admission,
@@ -198,7 +203,23 @@ impl HirariCore {
             }
         }
         self.engine_opt()
-            .is_some_and(|engine| engine.add_sandboxed_plugin(track_id, path))
+            .is_some_and(|engine| insert(engine, track_id, path))
+    }
+
+    pub fn add_sandboxed_plugin(&self, track_id: u32, path: &str) -> bool {
+        self.add_sandboxed_plugin_impl(track_id, path, |engine, track_id, path| {
+            engine.add_sandboxed_plugin(track_id, path)
+        })
+    }
+
+    /// Portable-loader path: the same admission rules as the interactive
+    /// insert, but the silent edit host records no undo entry and publishes no
+    /// per-instance structural rebuild. The loader publishes once for the
+    /// whole hydration and clears the history as its last step.
+    pub(crate) fn add_sandboxed_plugin_silent(&self, track_id: u32, path: &str) -> bool {
+        self.add_sandboxed_plugin_impl(track_id, path, |engine, track_id, path| {
+            engine.add_sandboxed_plugin_silent(track_id, path)
+        })
     }
 
     /// Structured admission result for automation callers. Keep the legacy

@@ -581,3 +581,37 @@ fn input_monitor_focus_needs_a_track_that_exists() {
     assert!(monitor(track, false, 0, 1), "releasing the monitor is accepted");
     assert!(monitor(u32::MAX, false, 0, 1), "even for a track that is gone");
 }
+
+
+// Hydration uses this path for sandboxed plugins. A `builtin://` URI is a real
+// worker-backed node that needs no third-party bundle, so the insert can be
+// exercised in CI: the node must appear in the chain with no undo entry and no
+// structural sync of its own.
+#[test]
+fn a_silent_sandbox_insert_builds_the_node_without_a_history_entry() {
+    let fixture = PluginEditEngine::new();
+    let track = fixture.audio_track;
+    assert!(
+        fixture
+            .engine()
+            .add_sandboxed_plugin_silent(track, "builtin://passthrough")
+    );
+    assert_eq!(fixture.kinds(track), vec![u32::MAX]);
+    assert_eq!(fixture.engine().get_undo_count(), 0);
+}
+
+// The interactive path must keep the undo entry the loader deliberately skips.
+#[test]
+fn an_interactive_sandbox_insert_keeps_its_undo_entry() {
+    let fixture = PluginEditEngine::new();
+    let track = fixture.audio_track;
+    assert!(
+        fixture
+            .engine()
+            .add_sandboxed_plugin(track, "builtin://passthrough")
+    );
+    assert_eq!(fixture.kinds(track), vec![u32::MAX]);
+    assert_eq!(fixture.engine().get_undo_count(), 1);
+    fixture.engine().undo();
+    assert_eq!(fixture.kinds(track), Vec::<u32>::new());
+}
