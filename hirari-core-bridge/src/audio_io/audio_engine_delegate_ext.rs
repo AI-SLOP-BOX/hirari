@@ -126,7 +126,7 @@ impl crate::AudioEngine {
     }
 
     /// Project-load variant: no undo entry and no structural rebuild per
-    /// instance; the loader broadcasts one sync after hydration finishes.
+    /// instance; the loader publishes one rebuild after hydration finishes.
     pub fn add_plugin_silent(&self, tid: u32, plugin_type: u32) -> bool {
         unsafe {
             plugin_edit_host::hirari_plugin_edit_add_silent(host(self), tid, plugin_type)

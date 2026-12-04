@@ -153,6 +153,12 @@ impl PluginEditEngine {
         unsafe { crate::plugin_edit_host::hirari_plugin_edit_add(self.host(), track_id, plugin_type) }
     }
 
+    fn edit_add_silent(&self, track_id: u32, plugin_type: u32) -> bool {
+        unsafe {
+            crate::plugin_edit_host::hirari_plugin_edit_add_silent(self.host(), track_id, plugin_type)
+        }
+    }
+
     fn edit_get_state(&self, track_id: u32, index: u32, out: *mut u8, capacity: usize) -> usize {
         unsafe {
             crate::plugin_edit_host::hirari_plugin_edit_get_state(
@@ -247,6 +253,35 @@ fn adding_a_plugin_records_one_entry_the_history_replays_both_ways() {
     assert_eq!(fixture.engine().get_undo_count(), 1);
     assert_eq!(fixture.engine().get_redo_count(), 0);
     assert!(!fixture.frozen(track));
+}
+
+#[test]
+fn the_silent_insert_builds_the_same_chain_without_a_history_entry() {
+    let fixture = PluginEditEngine::new();
+    let track = fixture.audio_track;
+
+    assert!(fixture.edit_add(track, 2));
+    let interactive_history = fixture.engine().get_undo_count();
+    assert_eq!(interactive_history, 1);
+
+    assert!(fixture.edit_add_silent(track, 6));
+    assert_eq!(
+        fixture.kinds(track),
+        vec![2, 6],
+        "the silent insert appends the same slot the interactive path would"
+    );
+    assert_eq!(
+        fixture.engine().get_undo_count(),
+        interactive_history,
+        "a load-time insert must not record an undo entry"
+    );
+    assert!(!fixture.bypassed(track, 1), "a fresh insert is not bypassed");
+
+    // The chain the silent path built is still a normal, editable chain: the
+    // interactive entry points address it by the same index.
+    assert!(fixture.edit_bypass(track, 1, true));
+    assert!(fixture.bypassed(track, 1));
+    assert_eq!(fixture.engine().get_undo_count(), interactive_history + 1);
 }
 
 #[test]

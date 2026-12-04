@@ -81,6 +81,13 @@ impl HirariCore {
         rollback_error: &dyn Fn(anyhow::Error) -> anyhow::Error,
     ) -> anyhow::Result<std::collections::HashMap<u32, u32>> {
         let _ = sample_rate; // kept for signature stability
+        // The silent built-in inserts below skip their per-instance structural
+        // publish, so the graph must be re-published on the way out of this
+        // function — including the failure paths, where a half-restored track
+        // table would otherwise stay unpublished until something else happens
+        // to sync it. Declared first so it drops last, after every track
+        // session is gone.
+        let _publish_structure = PublishStructureOnExit(engine);
         let mut native_track_ids = std::collections::HashMap::with_capacity(document.tracks.len());
         let mut used_native_track_ids =
             std::collections::HashSet::with_capacity(document.tracks.len());
@@ -324,9 +331,17 @@ impl HirariCore {
             }
             native_track_ids.insert(track.id, native_id);
         }
-        // One ordered rebuild for the whole hydration: the silent plugin
-        // inserts skipped their per-instance structural walk.
-        engine.sync_structure_after_load();
         Ok(native_track_ids)
+    }
+}
+
+/// Publishes the hydrated graph once, whichever way the track restore leaves.
+/// The silent plugin inserts deliberately skip the per-instance structural walk,
+/// so exactly one rebuild belongs to the loader.
+struct PublishStructureOnExit<'a>(&'a crate::AudioEngine);
+
+impl Drop for PublishStructureOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.sync_structure_after_load();
     }
 }

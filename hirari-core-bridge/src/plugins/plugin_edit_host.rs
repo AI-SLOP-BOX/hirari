@@ -641,9 +641,9 @@ pub unsafe extern "C" fn hirari_plugin_edit_add(
 }
 
 /// Appends a built-in plugin while the portable loader hydrates a project:
-/// no undo entry, no per-instance structural publish. The loader syncs a
-/// track once after all of its plugins are restored and never wants the
-/// load itself in the undo history.
+/// no undo entry, no per-instance structural publish. The loader publishes
+/// one structural rebuild for the whole hydration once every track is
+/// restored, and clears the history as the last step of the load.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_plugin_edit_add_silent(
     host: *mut c_void,

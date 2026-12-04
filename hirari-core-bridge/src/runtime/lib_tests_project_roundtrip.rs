@@ -995,3 +995,47 @@ fn corrupt_mixer_snapshots_fail_closed_before_hydration() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+// Project hydration drives the same edit hosts the UI uses, and those hosts
+// record reversible entries. Opening a document must not leave the load in the
+// history: the user would be able to undo a plugin insert or a track rename
+// that the freshly loaded document already describes. The silent insert path
+// also has to restore the same chain the interactive path would have built.
+#[test]
+fn project_hydration_stays_out_of_the_undo_history() {
+    let fixture = CoreProjectLoadFixture::new("load-undo-clean");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_track_name(audio, "Hydrated Audio"));
+    assert!(fixture.core.add_plugin(audio, 1));
+    assert!(fixture.core.set_plugin_bypass(audio, 0, true));
+    let document = fixture.document();
+    document.save_atomic(&fixture.path).unwrap();
+    let depth_before = fixture.core.undo_depth();
+    assert!(depth_before > 0, "precondition: edits before the load are recorded");
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("project must hydrate");
+
+    assert_eq!(
+        fixture.core.undo_depth(),
+        0,
+        "hydration must not record undo entries"
+    );
+    assert_eq!(fixture.core.redo_depth(), 0);
+
+    let loaded = fixture.document();
+    let track = loaded
+        .tracks
+        .iter()
+        .find(|track| track.name == "Hydrated Audio")
+        .expect("the renamed track must survive the load");
+    assert_eq!(track.plugin_types, vec![1], "silent insert kept the slot order");
+    assert_eq!(
+        track.plugin_bypasses,
+        vec![true],
+        "the silent insert must still restore the bypass flag"
+    );
+}
