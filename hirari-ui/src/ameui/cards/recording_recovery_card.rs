@@ -448,12 +448,24 @@ mod tests {
             .expect("recover button");
         assert!(harness.click_button(recover).unwrap());
         core.set_playhead(core.beats_to_samples(12.0));
-        wait(harness.app());
-        assert!(harness
-            .app()
-            .recovery_caption
-            .get()
-            .contains("Recovered 256 frames"));
+        // Recovery is a two-stage asynchronous operation: the copy worker
+        // produces a prepared take, then `poll_recording_recovery` queues and
+        // finishes that take. Waiting only for `recovery_busy` to clear can
+        // observe the idle state before the caption is published, so wait for
+        // the observable result and report the actual caption on timeout.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            harness.app().poll_recording_recovery(&core);
+            let caption = harness.app().recovery_caption.get();
+            if caption.contains("Recovered 256 frames") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recovery did not report 256 frames, caption was {caption:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(!harness.app().show_genesis.get());
         assert_eq!(harness.app().workspace_screen.get(), "ARRANGE");
         let tracks = harness.app().tracks.get();
