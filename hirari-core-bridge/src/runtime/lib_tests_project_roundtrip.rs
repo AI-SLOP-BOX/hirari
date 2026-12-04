@@ -1602,3 +1602,61 @@ fn a_project_with_two_sandboxed_plugins_hydrates_both_with_one_structural_sync()
         assert_eq!(kind, u32::MAX, "slot {index} must hold a sandbox node");
     }
 }
+
+// Control Room Cue buses are resolved to native Bus/Aux ids during hydration;
+// a cue pointing at a normal track used to save and then abort the whole load.
+#[test]
+fn a_control_room_cue_on_a_normal_track_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("cue-non-bus");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let control_room = document
+        .control_room
+        .as_mut()
+        .expect("a new document carries control room state");
+    control_room.cues.push(crate::control_room::ControlRoomCueState {
+        id: 1,
+        gain: 1.0,
+        enabled: true,
+        bus_track_id: Some(audio),
+        output_channel: None,
+        click_enabled: false,
+    });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a cue bus on a normal track must be refused");
+    assert!(
+        error.to_string().contains("bus"),
+        "the refusal must name the bus: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// The routing engine removes a route when its enabled flag clears, so a
+// zero-gain route has no native representation. Hydration restores persisted
+// routes as enabled and used to fail the whole project instead.
+#[test]
+fn a_zero_gain_audio_route_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("route-zero-gain");
+    let source = fixture.core.add_audio_track();
+    let destination = fixture.core.add_audio_track();
+    assert_ne!(source, 0);
+    assert_ne!(destination, 0);
+    let mut document = fixture.document();
+    document.audio_routes.push(crate::project_contracts::AudioRouteContract {
+        source_id: source,
+        destination_id: destination,
+        gain: 0.0,
+        send: false,
+        pre_fader: false,
+    });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a zero-gain route must be refused");
+    assert!(
+        error.to_string().contains("route"),
+        "the refusal must name the route: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}

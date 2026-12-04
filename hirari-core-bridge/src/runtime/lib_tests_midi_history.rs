@@ -428,9 +428,11 @@ fn failed_project_load_restores_realtime_and_authoring_midi_state() {
         click_enabled: false,
     });
     candidate.control_room = Some(control_room);
-    candidate
-        .save_atomic(candidate_path.to_str().unwrap())
-        .expect("candidate must pass document validation");
+    // Save admission now refuses a Cue on a non-bus track. Write the hand-
+    // crafted invalid document directly so this test still exercises the
+    // candidate-publication rollback on the loader's late validation.
+    let bytes = serde_json::to_vec_pretty(&candidate).expect("candidate must serialize");
+    std::fs::write(&candidate_path, bytes).expect("candidate file must be writable");
 
     // Enter an authoring transaction so rollback also has to discard its
     // baseline rather than attaching the old project to candidate history.
@@ -445,8 +447,9 @@ fn failed_project_load_restores_realtime_and_authoring_midi_state() {
     let error = core
         .load_project_v2(candidate_path.to_str().unwrap())
         .expect_err("unknown Cue bus must fail after candidate MIDI publication");
+    let message = error.to_string();
     assert!(
-        error.to_string().contains("Control Room Cue bus"),
+        message.contains("Control Room Cue") && message.contains("non-bus track"),
         "unexpected load error: {error:#}"
     );
     assert_eq!(core.midi_notes_snapshot(), old_native);

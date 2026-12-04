@@ -273,16 +273,19 @@ fn late_project_load_failure_restores_the_complete_editable_session() {
         .expect("old Control Room must be persisted")
         .cues[0]
         .bus_track_id = Some(999_999);
-    candidate
-        .save_atomic(&fixture.path)
-        .expect("unknown Cue bus must pass document validation");
+    // Save admission refuses an unknown Cue bus, so write this hand-crafted
+    // invalid document directly to keep exercising the loader's late failure
+    // and the rollback that follows it.
+    let bytes = serde_json::to_vec_pretty(&candidate).expect("candidate must serialize");
+    std::fs::write(&fixture.path, bytes).expect("candidate file must be writable");
     let before = rollback_snapshot(&fixture);
 
     let error = core
         .load_project_v2(&fixture.path)
         .expect_err("unknown Cue bus must fail after candidate MIDI publication");
+    let message = error.to_string();
     assert!(
-        error.to_string().contains("Control Room Cue bus"),
+        message.contains("Control Room Cue") && message.contains("non-bus track"),
         "unexpected load error: {error:#}"
     );
     let after = rollback_snapshot(&fixture);

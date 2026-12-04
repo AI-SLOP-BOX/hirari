@@ -127,6 +127,22 @@ impl ProjectDocument {
             .filter(|track| matches!(track.track_type.as_str(), "Bus" | "Aux"))
             .map(|track| track.id)
             .collect();
+        // `ControlRoomRuntimeSnapshot::from_state` resolves every Cue bus to
+        // a native Bus/Aux id and aborts the whole load when the persisted id
+        // names a normal track. Admission has to know the track topology.
+        if let Some(control_room) = &self.control_room {
+            for cue in &control_room.cues {
+                if cue
+                    .bus_track_id
+                    .is_some_and(|bus_id| !bus_track_ids.contains(&bus_id))
+                {
+                    bail!(
+                        "Control Room Cue {} bus references a non-bus track",
+                        cue.id
+                    );
+                }
+            }
+        }
         validate_audio_input_assignments(&self.audio_input_assignments, &track_ids)?;
         if self.audio_routes.len() > MAX_PROJECT_TRACKS {
             bail!("project contains too many audio routes");
@@ -137,7 +153,12 @@ impl ProjectDocument {
                 || !track_ids.contains(&route.source_id)
                 || !track_ids.contains(&route.destination_id)
                 || !route.gain.is_finite()
-                || !(0.0..=2.0).contains(&route.gain)
+                // Hydration restores every persisted route with `enabled=true`,
+                // and the routing engine has no zero-gain edge: disabling a
+                // route removes it entirely. A zero gain would save cleanly
+                // and then fail the whole load, so it is not representable.
+                || route.gain <= 0.0
+                || route.gain > 2.0
                 || (route.send && !bus_track_ids.contains(&route.destination_id))
                 || (!route.send && route.pre_fader)
                 || !audio_route_keys.insert((route.source_id, route.destination_id, route.send))
@@ -651,6 +672,14 @@ impl ProjectDocument {
             warp_markers_by_region.entry(marker.region_id).or_default().push(marker);
         }
         for (region_id, markers) in &mut warp_markers_by_region {
+            // `set_warp_markers_with` refuses more than MAX_WARP_MARKER_EDITS
+            // for a single region and the loader treats that refusal as a
+            // rollback error.
+            if markers.len()
+                > crate::region_edit_host::MAX_WARP_MARKER_EDITS
+            {
+                bail!("region {region_id} contains too many warp markers");
+            }
             markers.sort_by_key(|marker| marker.timeline_sample);
             if markers.windows(2).any(|pair| {
                 pair[0].timeline_sample >= pair[1].timeline_sample ||

@@ -61,7 +61,7 @@ pub(in crate::region_edit_host) fn same_markers(left: &[HirariWarpMarker], right
 }
 
 /// The previous engine setter rejected edits above this order of magnitude.
-pub(super) const MAX_WARP_MARKER_EDITS: usize = 100_000;
+pub(crate) const MAX_WARP_MARKER_EDITS: usize = 100_000;
 
 /// Replaces a region's warp markers. The previous engine setter rejected any
 /// list that normalization would shorten, so callers can rely on a marker
