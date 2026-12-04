@@ -984,7 +984,7 @@ fn corrupt_mixer_snapshots_fail_closed_before_hydration() {
         assert!(fresh.apply_audio_config(48_000, 1_024));
         let layout_before = fresh.get_project_layout_json();
         assert!(
-            !fresh.load_project(&path_text),
+            !fresh.load_project(path.to_string_lossy().as_ref()),
             "{label}: corrupted snapshot must be rejected"
         );
         assert_eq!(
@@ -1657,6 +1657,157 @@ fn a_zero_gain_audio_route_is_refused_before_the_write() {
     assert!(
         error.to_string().contains("route"),
         "the refusal must name the route: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Hydration parses every persisted mapping target as `track:N:slot:M` (or a
+// bounded `macro:N`). A malformed target used to save and then abort the load.
+#[test]
+fn a_macro_mapping_to_an_unparseable_plugin_instance_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("macro-bad-target");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    let mut document = fixture.document();
+    assert_eq!(document.plugin_instances.len(), 1);
+    document.plugin_instances[0].instance_id = "not-a-plugin".into();
+    document
+        .macro_mappings
+        .push(crate::project_contracts::MacroMappingContract {
+            mapping_id: "bad-target".into(),
+            macro_index: 0,
+            target_instance_id: "not-a-plugin".into(),
+            target_parameter_id: "0".into(),
+            min: 0.0,
+            max: 1.0,
+            curve: 0.0,
+            invert: false,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a malformed plugin instance target must be refused");
+    assert!(
+        error.to_string().contains("invalid plugin instance"),
+        "the refusal must name the target: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Macro fan-out parses the target parameter as u32 and silently skips the
+// edge otherwise. The saved document must not carry a dead parameter name.
+#[test]
+fn a_macro_mapping_with_a_non_numeric_parameter_id_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("macro-bad-parameter");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    let mut document = fixture.document();
+    document
+        .macro_mappings
+        .push(crate::project_contracts::MacroMappingContract {
+            mapping_id: "bad-parameter".into(),
+            macro_index: 1,
+            target_instance_id: format!("track:{audio}:slot:0"),
+            target_parameter_id: "gain".into(),
+            min: 0.0,
+            max: 1.0,
+            curve: 0.0,
+            invert: false,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a non-numeric plugin parameter must be refused");
+    assert!(
+        error.to_string().contains("unrepresentable target"),
+        "the refusal must name the target: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_midi_learn_mapping_to_an_out_of_range_macro_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("midi-bad-macro");
+    let mut document = fixture.document();
+    document
+        .midi_learn_mappings
+        .push(crate::project_contracts::MidiLearnMappingContract {
+            mapping_id: "bad-macro".into(),
+            device_id: "controller".into(),
+            channel: 0,
+            controller: 21,
+            target_instance_id: format!("macro:{}", crate::macro_mapping::MAX_MACROS),
+            target_parameter_id: "value".into(),
+            min: 0.0,
+            max: 1.0,
+            curve: 0.0,
+            pickup: false,
+            macro_group: None,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an out-of-range Macro target must be refused");
+    assert!(
+        error.to_string().contains("invalid macro"),
+        "the refusal must name the macro: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_midi_learn_mapping_to_an_unknown_plugin_slot_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("midi-bad-plugin");
+    let mut document = fixture.document();
+    document
+        .midi_learn_mappings
+        .push(crate::project_contracts::MidiLearnMappingContract {
+            mapping_id: "bad-plugin".into(),
+            device_id: "controller".into(),
+            channel: 0,
+            controller: 22,
+            target_instance_id: "track:999:slot:0".into(),
+            target_parameter_id: "0".into(),
+            min: 0.0,
+            max: 1.0,
+            curve: 0.0,
+            pickup: false,
+            macro_group: None,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an unknown plugin slot must be refused");
+    assert!(
+        error.to_string().contains("unrepresentable target"),
+        "the refusal must name the target: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Snapshot recall resolves names case-insensitively after trimming. A saved
+// document with two names that collide under that rule used to load cleanly
+// while making the second snapshot unreachable.
+#[test]
+fn duplicate_mixer_snapshot_names_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("snapshot-duplicate-name");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    for name in ["BASE", " base "] {
+        document
+            .mix_snapshots
+            .push(crate::snapshots::MixSnapshot {
+                name: name.into(),
+                parameter_states: [(audio * 4, 0.5)].into_iter().collect(),
+                plugin_states: Vec::new(),
+                routing_state: "[]".into(),
+            });
+    }
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("duplicate snapshot names must be refused");
+    assert!(
+        error.to_string().contains("duplicate mixer snapshot names"),
+        "the refusal must name the duplicate: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }

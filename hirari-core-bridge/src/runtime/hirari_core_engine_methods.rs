@@ -19,7 +19,7 @@ const MAX_NATIVE_AUDIO_BLOCK: usize = 16_384;
 // widening the Rust admission check beyond the IPC allocation.
 const MAX_SANDBOX_AUDIO_BLOCK: usize = 8_192;
 
-fn parse_plugin_instance_id(value: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_plugin_instance_id(value: &str) -> Option<(u32, u32)> {
     // Keep the accepted persisted form strict without accepting arbitrary
     // path-like identifiers.
     let parts: Vec<_> = value.split(':').collect();

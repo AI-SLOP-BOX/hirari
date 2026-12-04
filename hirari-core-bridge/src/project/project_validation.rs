@@ -866,6 +866,68 @@ impl ProjectDocument {
             &self.warp_markers,
             &self.render_targets,
         )?;
+        // Hydration remaps every persisted target through the strict
+        // `track:N:slot:M` parser, and runtime fan-out skips non-numeric
+        // plugin parameters and malformed macro targets. Admission has to
+        // reject those states before the write, or the project opens with
+        // silently dead mappings (or fails to open at all).
+        let plugin_slots: HashSet<(u32, u32)> = self
+            .plugin_instances
+            .iter()
+            .filter_map(|plugin| {
+                (plugin.track_id != 0 && track_ids.contains(&plugin.track_id))
+                    .then_some((plugin.track_id, plugin.slot_index))
+            })
+            .collect();
+        for mapping in &self.macro_mappings {
+            let Some((track_id, slot)) =
+                crate::parse_plugin_instance_id(&mapping.target_instance_id)
+            else {
+                bail!(
+                    "macro mapping {} targets an invalid plugin instance",
+                    mapping.mapping_id
+                );
+            };
+            if !plugin_slots.contains(&(track_id, slot))
+                || mapping.target_parameter_id.parse::<u32>().is_err()
+            {
+                bail!(
+                    "macro mapping {} has an unrepresentable target",
+                    mapping.mapping_id
+                );
+            }
+        }
+        for mapping in &self.midi_learn_mappings {
+            if let Some(macro_index) = mapping.target_instance_id.strip_prefix("macro:") {
+                if macro_index
+                    .parse::<u32>()
+                    .is_ok_and(|index| index < crate::macro_mapping::MAX_MACROS as u32)
+                    && mapping.target_parameter_id == "value"
+                {
+                    continue;
+                }
+                bail!(
+                    "MIDI mapping {} targets an invalid macro",
+                    mapping.mapping_id
+                );
+            }
+            let Some((track_id, slot)) =
+                crate::parse_plugin_instance_id(&mapping.target_instance_id)
+            else {
+                bail!(
+                    "MIDI mapping {} targets an invalid plugin instance",
+                    mapping.mapping_id
+                );
+            };
+            if !plugin_slots.contains(&(track_id, slot))
+                || mapping.target_parameter_id.parse::<u32>().is_err()
+            {
+                bail!(
+                    "MIDI mapping {} has an unrepresentable target",
+                    mapping.mapping_id
+                );
+            }
+        }
         if self.macro_values.len() > crate::macro_mapping::MAX_MACROS
             || self
                 .macro_values
@@ -883,6 +945,7 @@ impl ProjectDocument {
         if self.mix_snapshots.len() > MAX_PROJECT_TRACKS {
             bail!("project contains too many mixer snapshots");
         }
+        let mut snapshot_names = HashSet::with_capacity(self.mix_snapshots.len());
         for snapshot in &self.mix_snapshots {
             let name = snapshot.name.trim();
             if name.is_empty()
@@ -890,6 +953,11 @@ impl ProjectDocument {
                 || snapshot.name.len() > 128
             {
                 bail!("project contains a mixer snapshot with an invalid name");
+            }
+            // `restore_snapshot` resolves by trimmed, ASCII-case-insensitive
+            // name, so a duplicate would make the second snapshot unreachable.
+            if !snapshot_names.insert(name.to_ascii_lowercase()) {
+                bail!("project contains duplicate mixer snapshot names");
             }
             if snapshot.parameter_states.len() > MAX_PROJECT_PLUGIN_INSTANCES {
                 bail!("project contains too many mixer snapshot parameters");
@@ -907,10 +975,17 @@ impl ProjectDocument {
             }
             for plugin in &snapshot.plugin_states {
                 if plugin.track_id == 0
+                    || plugin.parameters.len() > 65_536
                     || plugin.parameters.iter().any(|value| !value.is_finite())
                 {
                     bail!("project contains an invalid mixer snapshot plugin state");
                 }
+            }
+            // `SnapshotOrchestrator::audit` refuses oversized or NUL-bearing
+            // routing state; hydration installs the store directly instead of
+            // calling the orchestrator, so the save gate has to carry the rule.
+            if snapshot.routing_state.len() > 1_048_576 || snapshot.routing_state.contains('\0') {
+                bail!("project contains malformed mixer snapshot routing state");
             }
             if serde_json::from_str::<serde_json::Value>(&snapshot.routing_state)
                 .ok()
