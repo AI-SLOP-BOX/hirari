@@ -99,30 +99,54 @@ pub(crate) const LANE_BAKE_SUBDIVISIONS: usize = 16;
 /// to linear sub-samples so authored curves survive the FFI without loss of
 /// audible accuracy (sub-1% of segment span).
 ///
+/// The lane is sample-indexed and accepts only integer times that strictly
+/// increase — `automation_edit_host::packed_points` rejects the whole lane
+/// otherwise, which fails the entire project load. Every emitted time is
+/// therefore rounded to its sample and the segment end is left to the next
+/// point, so a bake can never repeat or straddle a timestamp.
+///
 /// `points` are carried as `(time, value, curve)` triples.
 pub(crate) fn pack_lane_triples(points: &[(f64, f64, crate::project_contracts::Curve)]) -> Vec<f64> {
     let mut out = Vec::with_capacity(points.len() * 3 * LANE_BAKE_SUBDIVISIONS);
     if points.is_empty() {
         return out;
     }
+    let mut last_time = f64::NEG_INFINITY;
     for (index, &(time, value, curve)) in points.iter().enumerate() {
         match points.get(index + 1) {
-            None => out.extend_from_slice(&[time, value, 0.0]),
+            None => push_lane_point(&mut out, &mut last_time, time.round(), value, 0.0),
             Some(&(next_time, next_value, _)) => {
                 use crate::project_contracts::{Curve, Shape};
                 match curve {
-                    Curve::Shortcut(weight) => {
-                        out.extend_from_slice(&[time, value, f64::from(weight)])
+                    Curve::Shortcut(weight) => push_lane_point(
+                        &mut out,
+                        &mut last_time,
+                        time.round(),
+                        value,
+                        f64::from(weight),
+                    ),
+                    Curve::Shaped(Shape::Linear) => {
+                        push_lane_point(&mut out, &mut last_time, time.round(), value, 0.0)
                     }
-                    Curve::Shaped(Shape::Linear) => out.extend_from_slice(&[time, value, 0.0]),
                     Curve::Shaped(_) => {
-                        out.extend_from_slice(&[time, value, 0.0]);
-                        for subdivision in 1..=LANE_BAKE_SUBDIVISIONS {
+                        push_lane_point(&mut out, &mut last_time, time.round(), value, 0.0);
+                        // One sample short of the segment end: the next point
+                        // owns that time, and a repeated time is rejected.
+                        let ceiling = next_time.round() - 1.0;
+                        for subdivision in 1..LANE_BAKE_SUBDIVISIONS {
                             let amount = subdivision as f32 / LANE_BAKE_SUBDIVISIONS as f32;
                             let ease = f64::from(evaluate_ease(&curve, amount));
-                            let t = time + (next_time - time) * f64::from(amount);
-                            let v = value + (next_value - value) * ease;
-                            out.extend_from_slice(&[t, v, 0.0]);
+                            let baked_time = (time + (next_time - time) * f64::from(amount))
+                                .round()
+                                .min(ceiling);
+                            let baked_value = value + (next_value - value) * ease;
+                            push_lane_point(
+                                &mut out,
+                                &mut last_time,
+                                baked_time,
+                                baked_value,
+                                0.0,
+                            );
                         }
                     }
                 }
@@ -130,6 +154,19 @@ pub(crate) fn pack_lane_triples(points: &[(f64, f64, crate::project_contracts::C
         }
     }
     out
+}
+
+/// Appends one lane point, dropping anything the native lane would reject:
+/// a non-finite time or value, or a time that does not advance. Values are
+/// passed through untouched — the accepted range is per lane kind (gain is
+/// `0..=2`, pan is `-1..=1`) and belongs to the store's own validation, not to
+/// the bake.
+fn push_lane_point(out: &mut Vec<f64>, last_time: &mut f64, time: f64, value: f64, curve: f64) {
+    if !time.is_finite() || !value.is_finite() || time <= *last_time {
+        return;
+    }
+    *last_time = time;
+    out.extend_from_slice(&[time, value, curve]);
 }
 
 #[cfg(test)]
@@ -229,10 +266,41 @@ mod tests {
         ];
         let packed = pack_lane_triples(&lane);
         // First segment (shortcut) passes through unchanged; the step segment
-        // expands into the baked subdivision count.
+        // expands into the baked subdivision count minus its endpoint, which
+        // the next point already owns.
         assert_eq!(packed[0..6], [0.0, 0.0, 0.5, 100.0, 1.0, 0.5]);
-        assert_eq!(packed.len(), 3 * (2 + LANE_BAKE_SUBDIVISIONS + 2));
         assert_eq!(packed[packed.len() - 3], 300.0);
         assert_eq!(packed[packed.len() - 2], 1.0);
+        // The native lane is sample-indexed and strictly increasing: a single
+        // fractional or repeated time rejects the whole lane on load.
+        let times: Vec<f64> = packed.chunks(3).map(|triple| triple[0]).collect();
+        assert!(
+            times.windows(2).all(|pair| pair[1] > pair[0]),
+            "lane times must strictly increase: {times:?}"
+        );
+        assert!(
+            times.iter().all(|time| time.trunc() == *time),
+            "lane times must be whole samples: {times:?}"
+        );
+        assert_eq!(times.first().copied(), Some(0.0));
+        assert_eq!(times.last().copied(), Some(300.0));
+        assert!(
+            times.iter().all(|time| *time < 300.0 || *time == 300.0),
+            "no baked point may pass the segment end"
+        );
+    }
+
+    #[test]
+    fn a_short_shaped_segment_still_packs_whole_advancing_samples() {
+        // A three-sample segment cannot carry sixteen subdivisions; the bake
+        // must degrade to the samples that exist instead of emitting repeated
+        // times that would reject the lane.
+        let lane = [
+            (0.0, 0.0f64, Curve::Shaped(Shape::Step)),
+            (3.0, 1.0f64, Curve::default()),
+        ];
+        let packed = pack_lane_triples(&lane);
+        let times: Vec<f64> = packed.chunks(3).map(|triple| triple[0]).collect();
+        assert_eq!(times, vec![0.0, 1.0, 2.0, 3.0]);
     }
 }

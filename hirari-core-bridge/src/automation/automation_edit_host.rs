@@ -72,6 +72,9 @@ fn packed_points(
         HIRARI_AUTOMATION_PLUGIN => MAX_PLUGIN_POINTS,
         _ => return None,
     };
+    let Some((value_min, value_max)) = value_range(kind) else {
+        return None;
+    };
     let point_count = packed_len / 3;
     if point_count > point_limit {
         return None;
@@ -96,7 +99,7 @@ fn packed_points(
         if kind == HIRARI_AUTOMATION_PLUGIN && time > MAX_PLUGIN_TIME {
             return None;
         }
-        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        if !value.is_finite() || !(value_min..=value_max).contains(&value) {
             return None;
         }
         if !curve.is_finite() || !(-1.0..=1.0).contains(&curve) {
@@ -110,6 +113,24 @@ fn packed_points(
         });
     }
     Some(points)
+}
+
+/// The value range one lane may carry, per target kind.
+///
+/// These are the ranges the consumers actually read, not a single normalized
+/// interval: the realtime renderer clamps gain automation to `0.0..=2.0` and
+/// pan automation to `-1.0..=1.0` (`realtime_automation`), the static mixer
+/// admits the same two ranges (`set_track_volume_with` / `set_track_pan_with`),
+/// and the project validator stores them in exactly this shape. Validating every
+/// lane as `0.0..=1.0` used to reject every pan curve left of centre and every
+/// gain curve above unity, which also failed the project load that carries them.
+fn value_range(kind: i32) -> Option<(f64, f64)> {
+    match kind {
+        HIRARI_AUTOMATION_VOLUME => Some((0.0, 2.0)),
+        HIRARI_AUTOMATION_PAN => Some((-1.0, 1.0)),
+        HIRARI_AUTOMATION_TRACK_DELAY | HIRARI_AUTOMATION_PLUGIN => Some((0.0, 1.0)),
+        _ => None,
+    }
 }
 
 fn action_name(kind: i32, track_id: u32) -> Vec<u8> {

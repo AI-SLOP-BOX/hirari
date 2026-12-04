@@ -273,7 +273,9 @@ fn a_malformed_or_oversized_curve_is_refused() {
     let fixture = AutomationEditEngine::new();
     for curve in [
         vec![(f64::NAN, 0.5, 0.0)],
-        vec![(10.0, 2.0, 0.0)],
+        // 2.0 is the ceiling of the gain lane, so the out-of-range probe has to
+        // be past it; 2.5 is what the renderer would have had to clamp.
+        vec![(10.0, 2.5, 0.0)],
         vec![(10.0, 0.5, 4.0)],
         vec![(20.0, 0.5, 0.0), (10.0, 0.5, 0.0)],
         vec![(10.0, 0.5, 0.0), (10.0, 0.6, 0.0)],
@@ -319,4 +321,58 @@ fn one_edit_records_exactly_one_history_entry() {
         fixture.track_points(fixture.audio_track, 0),
         AutomationEditEngine::points(&fixture.curve(0))
     );
+}
+
+// A lane's accepted value range is the range its consumer reads, and it is not
+// the same for every lane: the realtime renderer clamps gain automation to
+// 0..=2 and pan automation to -1..=1. Validating both as 0..=1 rejected every
+// pan curve left of centre and every gain curve above unity, which also made a
+// project that carries one impossible to open.
+#[test]
+fn each_lane_accepts_the_value_range_its_renderer_reads() {
+    let fixture = AutomationEditEngine::new();
+    let track = fixture.audio_track;
+
+    // Hard left is the ordinary case, not an outlier.
+    let pan = [(10.0, -1.0, 0.0), (20.0, 0.0, 0.0), (30.0, 1.0, 0.0)];
+    assert!(fixture.edit_track(
+        track,
+        crate::automation_edit_host::HIRARI_AUTOMATION_PAN,
+        1,
+        &pan
+    ));
+    let stored = fixture.track_points(track, 1);
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[0].value, -1.0);
+
+    // Gain automation above unity is a fader ride, not an error.
+    let gain = [(10.0, 0.5, 0.0), (20.0, 1.75, 0.0)];
+    assert!(fixture.edit_track(
+        track,
+        crate::automation_edit_host::HIRARI_AUTOMATION_VOLUME,
+        0,
+        &gain
+    ));
+    assert_eq!(fixture.track_points(track, 0)[1].value, 1.75);
+
+    // The same ranges still reject values the renderer would have to clamp.
+    assert!(!fixture.edit_track(
+        track,
+        crate::automation_edit_host::HIRARI_AUTOMATION_PAN,
+        1,
+        &[(10.0, 1.5, 0.0)]
+    ));
+    assert!(!fixture.edit_track(
+        track,
+        crate::automation_edit_host::HIRARI_AUTOMATION_VOLUME,
+        0,
+        &[(10.0, 2.5, 0.0)]
+    ));
+    // Delay stays normalized, so its own ceiling is still 1.0.
+    assert!(!fixture.edit_track(
+        track,
+        crate::automation_edit_host::HIRARI_AUTOMATION_TRACK_DELAY,
+        0,
+        &[(10.0, 1.5, 0.0)]
+    ));
 }

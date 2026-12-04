@@ -1039,3 +1039,97 @@ fn project_hydration_stays_out_of_the_undo_history() {
         "the silent insert must still restore the bypass flag"
     );
 }
+
+// The document format carries explicit curve shapes (step, Bézier), and the
+// loader has to bake them onto the native lane. That lane only accepts
+// integer, strictly increasing sample times, so the bake must not emit a
+// fractional or duplicated timestamp: one bad point rejects the whole lane and
+// fails the entire project load.
+#[test]
+fn a_step_shaped_automation_curve_survives_a_project_reload() {
+    use crate::project_contracts::{AutomationPointContract, Curve, Shape};
+    let fixture = CoreProjectLoadFixture::new("step-curve");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the new track must be in the document");
+    track.volume_automation = vec![
+        AutomationPointContract {
+            time: 0.0,
+            value: 0.0,
+            curve: Curve::Shaped(Shape::Step),
+        },
+        AutomationPointContract {
+            time: 4_800.0,
+            value: 1.0,
+            curve: Curve::default(),
+        },
+    ];
+    document.save_atomic(&fixture.path).unwrap();
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("a project with a step automation curve must hydrate");
+
+    let loaded = fixture.document();
+    let track = loaded
+        .tracks
+        .iter()
+        .find(|track| track.id == audio || !track.volume_automation.is_empty())
+        .expect("the automation track must survive");
+    assert!(
+        !track.volume_automation.is_empty(),
+        "the step lane must still be there after the reload"
+    );
+    assert_eq!(track.volume_automation[0].time, 0.0);
+    assert_eq!(track.volume_automation[0].value, 0.0);
+}
+
+// Pan automation left of centre is ordinary project data. The store used to
+// accept only 0..=1 for every lane, so a document holding a pan curve at -1.0
+// saved cleanly and then failed the whole load.
+#[test]
+fn pan_automation_left_of_centre_survives_a_project_reload() {
+    use crate::project_contracts::AutomationPointContract;
+    let fixture = CoreProjectLoadFixture::new("pan-curve");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the new track must be in the document");
+    track.pan_automation = vec![
+        AutomationPointContract {
+            time: 0.0,
+            value: -1.0,
+            curve: Default::default(),
+        },
+        AutomationPointContract {
+            time: 9_600.0,
+            value: 1.0,
+            curve: Default::default(),
+        },
+    ];
+    document.save_atomic(&fixture.path).unwrap();
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("a project with a hard-left pan curve must hydrate");
+
+    let loaded = fixture.document();
+    let track = loaded
+        .tracks
+        .iter()
+        .find(|track| !track.pan_automation.is_empty())
+        .expect("the pan lane must survive the load");
+    assert_eq!(track.pan_automation[0].value, -1.0);
+    assert_eq!(track.pan_automation[1].value, 1.0);
+}
