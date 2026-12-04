@@ -96,7 +96,10 @@ impl ProjectDocument {
         if self.regions.len() > MAX_PROJECT_REGIONS {
             bail!("project contains too many regions");
         }
-        if self.step_sequencer_patterns.len() > MAX_PROJECT_REGIONS {
+        // The step-sequencer store restores at most 1,024 patterns and rejects
+        // the whole snapshot past that, so the save gate must be at least as
+        // strict or the file will not open again.
+        if self.step_sequencer_patterns.len() > 1_024 {
             bail!("project contains too many step-sequencer patterns");
         }
         if self.plugin_instances.len() > MAX_PROJECT_PLUGIN_INSTANCES {
@@ -196,18 +199,37 @@ impl ProjectDocument {
             }
         }
         let mut comp_take_ids = HashSet::with_capacity(self.comp_takes.len());
+        let mut comp_take_bounds = std::collections::HashMap::with_capacity(self.comp_takes.len());
+        let mut comp_take_names = HashSet::with_capacity(self.comp_takes.len());
         for take in &self.comp_takes {
             take.validate()?;
             if !comp_take_ids.insert(take.id) {
                 bail!("duplicate comp take id {}", take.id);
             }
+            // `CompingOrchestrator::add_take` trims the name and compares it
+            // case-insensitively, refusing a duplicate without telling the
+            // caller. The loader ignores that refusal, so a document with two
+            // such takes would open with the second one silently missing.
+            if !comp_take_names.insert(take.name.trim().to_ascii_lowercase()) {
+                bail!("duplicate comp take name {:?}", take.name);
+            }
+            comp_take_bounds.insert(take.id, (take.start_sample, take.end_sample));
         }
         let mut sorted_segments = self.comp_segments.clone();
         sorted_segments.sort_by_key(|segment| segment.start_sample);
         for segment in &sorted_segments {
             segment.validate()?;
-            if !comp_take_ids.contains(&segment.take_id) {
+            let Some(&(take_start, take_end)) = comp_take_bounds.get(&segment.take_id) else {
                 bail!("comp segment references unknown take {}", segment.take_id);
+            };
+            // `set_segments` silently refuses a segment that is not wholly
+            // inside its take, and the loader ignores that refusal before its
+            // audit passes on the empty result. Refuse such a document here so
+            // a saved comp cannot disappear on the next open.
+            if segment.start_sample < take_start
+                || segment.start_sample.saturating_add(segment.length_samples) > take_end
+            {
+                bail!("comp segment falls outside take {}", segment.take_id);
             }
         }
         if sorted_segments.windows(2).any(|pair| {
@@ -445,6 +467,10 @@ impl ProjectDocument {
             if stack.id == 0 || !stack_ids.insert(stack.id) || stack.name.trim().is_empty()
                 || stack.name.len() > 256 || !stack.master_gain.is_finite()
                 || !(0.0..=2.0).contains(&stack.master_gain)
+                // The hydration path rejects a stack with no members; without
+                // this check the document saves and then fails to load.
+                || stack.member_track_ids.is_empty()
+                || stack.member_track_ids.len() > 65_536
             {
                 bail!("track stack metadata is invalid");
             }
@@ -492,6 +518,27 @@ impl ProjectDocument {
             if !marker_ids.insert(marker.id) {
                 bail!("duplicate arrangement marker id {}", marker.id);
             }
+        }
+        // `restore_arranger_sections_json` rejects the whole snapshot for any
+        // of these, and hydration rolls back the project when it does. Apply
+        // the same admission rules while saving instead of at open time.
+        if self.arranger_sections.len() > 256 {
+            bail!("too many arranger sections");
+        }
+        let mut section_ids = HashSet::with_capacity(self.arranger_sections.len());
+        for section in &self.arranger_sections {
+            section.validate()?;
+            if !section_ids.insert(section.id) {
+                bail!("duplicate arranger section id {}", section.id);
+            }
+        }
+        let mut sorted_sections = self.arranger_sections.clone();
+        sorted_sections.sort_by_key(|section| (section.start_sample, section.end_sample));
+        if sorted_sections
+            .windows(2)
+            .any(|pair| pair[1].start_sample < pair[0].end_sample)
+        {
+            bail!("arranger sections overlap");
         }
         if self.vca_groups.len() > 2048 {
             bail!("too many VCA groups");
@@ -718,7 +765,9 @@ impl ProjectDocument {
                 }
             }
         }
-        if self.midi_notes.len() > MAX_PROJECT_REGIONS {
+        // The realtime note store restores at most 100,000 notes and refuses
+        // the whole batch above that, which aborts the project load.
+        if self.midi_notes.len() > 100_000 {
             bail!("project contains too many MIDI notes");
         }
         for note in &self.midi_notes {

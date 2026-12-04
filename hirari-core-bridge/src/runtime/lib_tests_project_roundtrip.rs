@@ -1273,6 +1273,45 @@ fn hydration_preserves_every_field_the_document_carries() {
             ramp: false,
         },
     ];
+    // Control-plane state that lives in its own store on the engine side, so a
+    // hydration that forgets to restore it would still look correct in the
+    // audio path.
+    document.master_gain = 0.75;
+    document.metronome_enabled = true;
+    document.cycle_enabled = true;
+    document.cycle_start_sample = 4_800;
+    document.cycle_end_sample = 96_000;
+    document.vca_groups = vec![crate::project_contracts::VcaGroupContract {
+        id: 9,
+        gain: 1.25,
+        track_ids: vec![audio],
+    }];
+    document.arranger_sections = vec![crate::project_contracts::ArrangerSectionContract {
+        id: 5,
+        name: "Intro".to_string(),
+        start_sample: 0,
+        end_sample: 19_200,
+    }];
+    document.track_stacks = vec![crate::project_contracts::TrackStackContract {
+        id: 3,
+        name: "Rhythm".to_string(),
+        member_track_ids: vec![audio, midi],
+        master_gain: 1.0,
+        collapsed: false,
+    }];
+    // Persisted explicitly because an empty list means "legacy document" and
+    // hydration then derives the values from the post-stack faders.
+    document.track_stack_base_volumes =
+        vec![
+            crate::project_contracts::TrackStackBaseVolumeContract {
+                track_id: audio,
+                base_volume: 0.62,
+            },
+            crate::project_contracts::TrackStackBaseVolumeContract {
+                track_id: midi,
+                base_volume: 1.0,
+            },
+        ];
     // Save the way the application does: the snapshot is finalized against the
     // file it replaces, which is what keeps the project identity stable.
     crate::HirariCore::finalize_project_document_snapshot_v2(&fixture.path, &mut document)
@@ -1328,4 +1367,159 @@ fn hydration_preserves_every_field_the_document_carries() {
     // either one silently breaks history links or the tempo the user hears.
     assert_eq!(first_object["project_id"], second_object["project_id"]);
     assert_eq!(first_object["tempo_events"], second_object["tempo_events"]);
+}
+
+// Expression-map IDs go up to 255 (see the packed map admission in
+// `expression_map_validation.rs`), and the note contract stores them as u8.
+// The packed-note codec used by hydration used to accept only 0..=127, so a
+// note using a legitimate high articulation ID saved cleanly and then failed
+// the entire project load.
+#[test]
+fn an_expression_map_articulation_above_127_survives_a_project_reload() {
+    use crate::project_contracts::MidiNoteContract;
+    let fixture = CoreProjectLoadFixture::new("articulation-200");
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(midi, 0);
+    let mut document = fixture.document();
+    document.midi_notes.push(MidiNoteContract {
+        track_id: midi,
+        region_id: 0,
+        pitch: 60,
+        midi_channel: 0,
+        articulation: 200,
+        velocity: 100,
+        start_sample: 0,
+        length_samples: 4_800,
+        lyric: String::new(),
+        phoneme: String::new(),
+        pitch_curve_cents: Vec::new(),
+        vibrato_depth_cents: 0,
+        vibrato_rate_millihz: 5_000,
+        portamento_samples: 0,
+        probability: 100,
+        repeat_count: 1,
+    });
+    document.save_atomic(&fixture.path).unwrap();
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("a note with an expression-map articulation ID above 127 must load");
+    let loaded = fixture.document();
+    assert_eq!(loaded.midi_notes.len(), 1, "the note must survive hydration");
+    assert_eq!(loaded.midi_notes[0].articulation, 200);
+}
+
+// `CompingOrchestrator::set_segments` silently refuses a segment that is not
+// inside its take, and the loader ignores that refusal: the document used to
+// save and then reopen with the entire comp lost. Admission has to apply the
+// runtime's bounds rule instead.
+#[test]
+fn a_comp_segment_outside_its_take_is_refused_before_the_write() {
+    use crate::project_contracts::{CompSegmentContract, CompTakeContract};
+    let fixture = CoreProjectLoadFixture::new("comp-outside-take");
+    let mut document = fixture.document();
+    document.comp_takes.push(CompTakeContract {
+        id: 1,
+        name: "Take 1".to_string(),
+        start_sample: 0,
+        end_sample: 1_000,
+        regions: Vec::new(),
+    });
+    document.comp_segments.push(CompSegmentContract {
+        take_id: 1,
+        start_sample: 2_000,
+        length_samples: 100,
+        crossfade_samples: 0,
+    });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a segment outside its take must be refused");
+    assert!(
+        error.to_string().contains("take"),
+        "the refusal must name the take: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Hydration rejects an overlapping section snapshot and rolls back the whole
+// project, so this must be refused while the caller can still fix it.
+#[test]
+fn overlapping_arranger_sections_are_refused_before_the_write() {
+    use crate::project_contracts::ArrangerSectionContract;
+    let fixture = CoreProjectLoadFixture::new("section-overlap");
+    let mut document = fixture.document();
+    document.arranger_sections = vec![
+        ArrangerSectionContract {
+            id: 1,
+            name: "A".to_string(),
+            start_sample: 0,
+            end_sample: 1_000,
+        },
+        ArrangerSectionContract {
+            id: 2,
+            name: "B".to_string(),
+            start_sample: 500,
+            end_sample: 1_500,
+        },
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("overlapping sections must be refused");
+    assert!(
+        error.to_string().contains("overlap"),
+        "the refusal must name the overlap: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// A stack with no members is rejected by `restore_track_stacks_json`; the
+// document used to accept it and then fail to open.
+#[test]
+fn an_empty_track_stack_is_refused_before_the_write() {
+    use crate::project_contracts::TrackStackContract;
+    let fixture = CoreProjectLoadFixture::new("empty-stack");
+    let mut document = fixture.document();
+    document.track_stacks.push(TrackStackContract {
+        id: 1,
+        name: "Empty".to_string(),
+        member_track_ids: Vec::new(),
+        master_gain: 1.0,
+        collapsed: false,
+    });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an empty track stack must be refused");
+    assert!(
+        error.to_string().contains("stack"),
+        "the refusal must name the stack: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// `add_take` silently refuses a name that duplicates another take when trimmed
+// and compared case-insensitively. The loader ignores that refusal too, so the
+// second take disappeared from the comp after a reload.
+#[test]
+fn duplicate_comp_take_names_are_refused_before_the_write() {
+    use crate::project_contracts::CompTakeContract;
+    let fixture = CoreProjectLoadFixture::new("comp-duplicate-take");
+    let mut document = fixture.document();
+    for (id, name) in [(1, "Verse"), (2, " VERSE ")] {
+        document.comp_takes.push(CompTakeContract {
+            id,
+            name: name.to_string(),
+            start_sample: 0,
+            end_sample: 4_800,
+            regions: Vec::new(),
+        });
+    }
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("duplicate comp take names must be refused");
+    assert!(
+        error.to_string().contains("take"),
+        "the refusal must name the take: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
 }

@@ -16,7 +16,11 @@ pub(crate) fn decode_packed_note(fields: &[u64]) -> Option<ScheduledMidiNoteFfi>
         || length == 0
         || probability > 100
         || region > u64::from(u32::MAX)
-        || articulation > 127
+        // Articulation is an expression-map ID, not a MIDI data byte. The map
+        // admission rule accepts IDs up to 255 and the note contract stores one
+        // as u8, so the packed codec must accept the whole range too. Rejecting
+        // 128..=255 here made a saved note fail the entire project load.
+        || articulation > u64::from(u8::MAX)
         || start.checked_add(length).is_none()
     {
         return None;

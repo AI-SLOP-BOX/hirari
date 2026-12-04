@@ -58,7 +58,9 @@
             (5, 0),
             (6, 101),
             (7, u64::from(u32::MAX) + 1),
-            (8, 128),
+            // Articulation is an expression-map ID (0..=255), not a MIDI data
+            // byte. 128 is a valid ID, so the boundary is one past u8::MAX.
+            (8, 256),
             (4, u64::MAX),
         ] {
             let mut packed = valid();
@@ -78,8 +80,10 @@
         packed[5] = 1;
         packed[6] = 0;
         packed[7] = u64::from(u32::MAX);
-        packed[8] = 127;
-        assert_eq!(unpack(&packed).expect("edge values are valid").len(), 1);
+        packed[8] = 255;
+        let notes = unpack(&packed).expect("edge values are valid");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].articulation_id, 255);
     }
 
     #[test]
