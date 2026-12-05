@@ -19,6 +19,10 @@ fn append_entity_changes(
         "openutau_vocals" => "source_path",
         "freeze_artifacts" => "track_id",
         "audio_routes" | "feedback_routes" => "source_destination",
+        "markers" | "arranger_sections" | "vca_groups" | "comp_takes" | "track_stacks" => "id",
+        "mix_snapshots" => "name",
+        "audio_input_assignments" | "track_stack_base_volumes" => "track_id",
+        "hardware_inserts" => "input_output",
         _ => return,
     };
     let (Some(before_items), Some(after_items)) = (before.as_array(), after.as_array()) else {
@@ -81,6 +85,14 @@ fn append_entity_changes(
 }
 
 fn entity_id(item: &serde_json::Value, key: &str) -> Option<String> {
+    if key == "input_output" {
+        let object = item.as_object()?;
+        return Some(format!(
+            "{}:{}",
+            object.get("input_bus")?.as_u64()?,
+            object.get("output_bus")?.as_u64()?
+        ));
+    }
     if key == "source_destination" {
         let object = item.as_object()?;
         return Some(format!(

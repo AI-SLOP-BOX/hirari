@@ -81,18 +81,29 @@ impl ProjectHistoryStore {
         let after = serde_json::to_value(self.load_commit(to)?)?;
         let mut changed_sections = Vec::new();
         let mut changes = Vec::new();
+        // Every persisted section except identity fields (schema/contract
+        // version, project_id): a diff that silently drops a changed
+        // section makes history review lie about what a commit contains.
         for section in [
             "metadata",
             "sample_rate",
+            "master_gain",
+            "cycle_start_sample",
+            "cycle_end_sample",
+            "cycle_enabled",
+            "metronome_enabled",
             "tempo_events",
             "time_signature_events",
             "tracks",
+            "aux_track_ids",
             "regions",
             "plugin_instances",
             "midi_learn_mappings",
             "midi_notes",
             "chord_track",
+            "midi_events",
             "macro_mappings",
+            "macro_values",
             "warp_markers",
             "render_targets",
             "openutau_vocals",
@@ -100,6 +111,18 @@ impl ProjectHistoryStore {
             "sidechain_routes",
             "feedback_routes",
             "audio_routes",
+            "audio_input_assignments",
+            "step_sequencer_patterns",
+            "comp_takes",
+            "comp_segments",
+            "track_stacks",
+            "track_stack_base_volumes",
+            "markers",
+            "arranger_sections",
+            "vca_groups",
+            "hardware_inserts",
+            "control_room",
+            "mix_snapshots",
         ] {
             if before.get(section) != after.get(section) {
                 let before_hash = content_hash(&serde_json::to_vec(&before[section])?);
@@ -159,6 +182,34 @@ impl ProjectHistoryStore {
                 "sidechain_routes" => result.sidechain_routes = source.sidechain_routes.clone(),
                 "feedback_routes" => result.feedback_routes = source.feedback_routes.clone(),
                 "audio_routes" => result.audio_routes = source.audio_routes.clone(),
+                "master_gain" => result.master_gain = source.master_gain,
+                "cycle_start_sample" => result.cycle_start_sample = source.cycle_start_sample,
+                "cycle_end_sample" => result.cycle_end_sample = source.cycle_end_sample,
+                "cycle_enabled" => result.cycle_enabled = source.cycle_enabled,
+                "metronome_enabled" => result.metronome_enabled = source.metronome_enabled,
+                "aux_track_ids" => result.aux_track_ids = source.aux_track_ids.clone(),
+                "midi_events" => result.midi_events = source.midi_events.clone(),
+                "macro_values" => result.macro_values = source.macro_values.clone(),
+                "audio_input_assignments" => {
+                    result.audio_input_assignments = source.audio_input_assignments.clone()
+                }
+                "step_sequencer_patterns" => {
+                    result.step_sequencer_patterns = source.step_sequencer_patterns.clone()
+                }
+                "comp_takes" => result.comp_takes = source.comp_takes.clone(),
+                "comp_segments" => result.comp_segments = source.comp_segments.clone(),
+                "track_stacks" => result.track_stacks = source.track_stacks.clone(),
+                "track_stack_base_volumes" => {
+                    result.track_stack_base_volumes = source.track_stack_base_volumes.clone()
+                }
+                "markers" => result.markers = source.markers.clone(),
+                "arranger_sections" => {
+                    result.arranger_sections = source.arranger_sections.clone()
+                }
+                "vca_groups" => result.vca_groups = source.vca_groups.clone(),
+                "hardware_inserts" => result.hardware_inserts = source.hardware_inserts.clone(),
+                "control_room" => result.control_room = source.control_room.clone(),
+                "mix_snapshots" => result.mix_snapshots = source.mix_snapshots.clone(),
                 other => bail!("unknown cherry-pick section: {other}"),
             }
         }

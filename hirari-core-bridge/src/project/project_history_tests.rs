@@ -242,6 +242,88 @@ mod tests {
     }
 
     #[test]
+    fn diff_and_cherry_pick_cover_every_persisted_section() {
+        let root = std::env::temp_dir().join(format!("hirari-history-sections-{}", unique_nonce()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let project_file = root.join("Song.hirari");
+        let store = ProjectHistoryStore::open_project_file(&project_file).unwrap();
+        let layout = r#"[{"id":7,"name":"Vocal","regions":[]}]"#;
+        let first = ProjectDocument::from_layout_json("Sections", 120.0, 48_000.0, layout).unwrap();
+        let first_commit = store.commit(&first, "initial").unwrap();
+
+        let mut second = first.clone();
+        second.master_gain = 0.5;
+        second.metronome_enabled = true;
+        second.markers = vec![crate::project_contracts::MarkerContract {
+            id: 3,
+            label: "Chorus".to_string(),
+            beat: 8.0,
+            color: "#ff8800".to_string(),
+        }];
+        second.arranger_sections = vec![crate::project_contracts::ArrangerSectionContract {
+            id: 1,
+            name: "Intro".to_string(),
+            start_sample: 0,
+            end_sample: 19_200,
+        }];
+        second.vca_groups = vec![crate::project_contracts::VcaGroupContract {
+            id: 4,
+            gain: 1.25,
+            track_ids: vec![7],
+        }];
+        second.mix_snapshots = vec![crate::snapshots::MixSnapshot {
+            name: "Scene".to_string(),
+            parameter_states: [(28, 0.75)].into_iter().collect(),
+            plugin_states: Vec::new(),
+            routing_state: "[]".to_string(),
+        }];
+        let second_commit = store.commit(&second, "sections edit").unwrap();
+
+        let diff = store
+            .diff_commits(&first_commit.commit_id, &second_commit.commit_id)
+            .unwrap();
+        for section in [
+            "master_gain",
+            "metronome_enabled",
+            "markers",
+            "arranger_sections",
+            "vca_groups",
+            "mix_snapshots",
+        ] {
+            assert!(
+                diff.changed_sections.contains(&section.to_owned()),
+                "diff must report section {section}: {:?}",
+                diff.changed_sections
+            );
+        }
+        assert!(diff.changes.iter().any(|change| {
+            change.section == "markers"
+                && change.entity_id.as_deref() == Some("3")
+                && change.operation == "added"
+        }));
+        assert!(diff.changes.iter().any(|change| {
+            change.section == "mix_snapshots"
+                && change.entity_id.as_deref() == Some("Scene")
+                && change.operation == "added"
+        }));
+
+        let picked = store
+            .cherry_pick(
+                &first,
+                &second_commit.commit_id,
+                &["markers".into(), "master_gain".into(), "vca_groups".into()],
+            )
+            .unwrap();
+        assert_eq!(picked.markers, second.markers);
+        assert_eq!(picked.master_gain, second.master_gain);
+        assert_eq!(picked.vca_groups, second.vca_groups);
+        assert_eq!(picked.mix_snapshots, first.mix_snapshots);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn checkout_and_restore_publishes_head_only_after_project_restore() {
         let root = std::env::temp_dir().join(format!("hirari-history-restore-{}", unique_nonce()));
         let _ = std::fs::remove_dir_all(&root);
