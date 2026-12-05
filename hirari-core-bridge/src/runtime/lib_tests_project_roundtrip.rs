@@ -1610,6 +1610,32 @@ fn out_of_order_track_stack_members_are_refused_before_the_write() {
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
 
+// Hydration remaps Aux IDs through the document track order and then sorts
+// them, so a reversed list would be rewritten on the next save.
+#[test]
+fn out_of_order_aux_track_ids_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("aux-order");
+    let first_bus = fixture.core.add_bus_track();
+    let second_bus = fixture.core.add_bus_track();
+    assert_ne!(first_bus, 0);
+    assert_ne!(second_bus, 0);
+    let mut document = fixture.document();
+    assert_eq!(
+        document.tracks.iter().map(|track| track.id).collect::<Vec<_>>(),
+        vec![first_bus, second_bus],
+        "the fixture must create buses in document order"
+    );
+    document.aux_track_ids = vec![second_bus, first_bus];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a list the loader would sort must be refused");
+    assert!(
+        error.to_string().contains("Aux track IDs"),
+        "the refusal must name the Aux order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
 // `add_take` silently refuses a name that duplicates another take when trimmed
 // and compared case-insensitively. The loader ignores that refusal too, so the
 // second take disappeared from the comp after a reload.

@@ -704,6 +704,10 @@ impl ProjectDocument {
             bail!("too many VCA groups");
         }
         let mut aux_ids = HashSet::with_capacity(self.aux_track_ids.len());
+        // Hydration remaps Aux IDs through the document track order and then
+        // sorts the native IDs. A list in any other order would be rewritten
+        // on the next save.
+        let mut previous_aux_position = None;
         for aux_id in &self.aux_track_ids {
             if *aux_id == 0 || !aux_ids.insert(*aux_id) || !track_ids.contains(aux_id) {
                 bail!("Aux track metadata references an invalid or duplicate track");
@@ -711,6 +715,11 @@ impl ProjectDocument {
             if !bus_track_ids.contains(aux_id) {
                 bail!("Aux metadata references a non-bus track {}", aux_id);
             }
+            let position = track_document_order[aux_id];
+            if previous_aux_position.is_some_and(|previous| position <= previous) {
+                bail!("Aux track IDs are not in canonical document order");
+            }
+            previous_aux_position = Some(position);
         }
         let mut vca_ids = HashSet::with_capacity(self.vca_groups.len());
         for group in &self.vca_groups {
