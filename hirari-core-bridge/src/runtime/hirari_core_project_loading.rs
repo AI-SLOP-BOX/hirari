@@ -105,11 +105,22 @@ impl HirariCore {
                     if let Some(state) = track.plugin_states.get_mut(plugin.slot_index as usize) {
                         state.clear();
                     }
-                    if let Some(state) = track
-                        .sandbox_plugin_states
-                        .get_mut(plugin.slot_index as usize)
-                    {
-                        state.clear();
+                    // Sandbox state is stored by sandbox ordinal, not by the
+                    // track slot. Using `slot_index` here left a stale blob on
+                    // every sandbox that followed a builtin insert.
+                    if track.plugin_types.get(slot_index) == Some(&u32::MAX) {
+                        let sandbox_ordinal = track
+                            .plugin_types
+                            .iter()
+                            .take(slot_index)
+                            .filter(|plugin_type| **plugin_type == u32::MAX)
+                            .count();
+                        if let Some(state) = track
+                            .sandbox_plugin_states
+                            .get_mut(sandbox_ordinal)
+                        {
+                            state.clear();
+                        }
                     }
                     if let Some(values) = track.plugin_parameter_values.get_mut(slot_index) {
                         values.clear();

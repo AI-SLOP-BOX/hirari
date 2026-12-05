@@ -1662,16 +1662,16 @@ fn a_zero_gain_audio_route_is_refused_before_the_write() {
 }
 
 // Hydration parses every persisted mapping target as `track:N:slot:M` (or a
-// bounded `macro:N`). A malformed target used to save and then abort the load.
+// bounded `macro:N`). A target that names no real plugin used to save and then
+// abort the load.
 #[test]
-fn a_macro_mapping_to_an_unparseable_plugin_instance_is_refused_before_the_write() {
+fn a_macro_mapping_to_an_unknown_plugin_instance_is_refused_before_the_write() {
     let fixture = CoreProjectLoadFixture::new("macro-bad-target");
     let audio = fixture.core.add_audio_track();
     assert_ne!(audio, 0);
     assert!(fixture.core.add_plugin(audio, 1));
     let mut document = fixture.document();
     assert_eq!(document.plugin_instances.len(), 1);
-    document.plugin_instances[0].instance_id = "not-a-plugin".into();
     document
         .macro_mappings
         .push(crate::project_contracts::MacroMappingContract {
@@ -1686,10 +1686,10 @@ fn a_macro_mapping_to_an_unparseable_plugin_instance_is_refused_before_the_write
         });
     let error = document
         .save_atomic(&fixture.path)
-        .expect_err("a malformed plugin instance target must be refused");
+        .expect_err("a macro target that names no plugin must be refused");
     assert!(
-        error.to_string().contains("invalid plugin instance"),
-        "the refusal must name the target: {error}"
+        error.to_string().contains("unknown plugin"),
+        "the refusal must name the unknown plugin: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
@@ -2288,6 +2288,52 @@ fn an_unsupported_sandbox_plugin_path_is_refused_before_the_write() {
     assert!(
         error.to_string().contains("sandbox plugin path"),
         "the refusal must name the sandbox path: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_plugin_instance_with_a_mismatched_identity_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("plugin-identity");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    let mut document = fixture.document();
+    let instance = document
+        .plugin_instances
+        .iter_mut()
+        .find(|plugin| plugin.track_id == audio)
+        .expect("the plugin instance must be in the document");
+    instance.instance_id = format!("track:{audio}:slot:9");
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a mismatched plugin identity must be refused");
+    assert!(
+        error.to_string().contains("identity"),
+        "the refusal must name the identity: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_plugin_instance_with_state_the_track_does_not_carry_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("plugin-state-mismatch");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    let mut document = fixture.document();
+    let instance = document
+        .plugin_instances
+        .iter_mut()
+        .find(|plugin| plugin.track_id == audio)
+        .expect("the plugin instance must be in the document");
+    instance.state_blob = vec![7];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("plugin state must match the track slot");
+    assert!(
+        error.to_string().contains("builtin slot state"),
+        "the refusal must name the slot state: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }

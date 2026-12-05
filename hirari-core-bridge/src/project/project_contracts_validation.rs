@@ -75,7 +75,13 @@ pub fn validate_contracts(
                 plugin.instance_id
             );
         }
-        if !plugin.binary_hash.is_empty() && plugin.binary_hash.len() != 64 {
+        if !plugin.binary_hash.is_empty()
+            && (plugin.binary_hash.len() != 64
+                || !plugin
+                    .binary_hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()))
+        {
             bail!(
                 "plugin instance {} has invalid binary hash",
                 plugin.instance_id
@@ -91,7 +97,7 @@ pub fn validate_contracts(
                 plugin.instance_id
             );
         }
-        if plugin.state_schema_version > 1 {
+        if plugin.state_schema_version != crate::project::PLUGIN_STATE_SCHEMA_VERSION {
             bail!(
                 "plugin instance {} has unsupported state schema",
                 plugin.instance_id

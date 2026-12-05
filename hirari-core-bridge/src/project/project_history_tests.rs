@@ -192,6 +192,7 @@ mod tests {
         second.tracks[0].name = "Lead Vocal".to_owned();
         second.tracks[0].volume = 0.75;
         second.tracks[0].track_delay_samples = 2400;
+        second.tracks[0].plugin_bypasses[0] = true;
         second.plugin_instances[0].bypassed = true;
         second
             .freeze_artifacts

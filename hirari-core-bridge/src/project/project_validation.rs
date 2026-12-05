@@ -845,29 +845,75 @@ impl ProjectDocument {
         }
         let mut plugin_slots = HashSet::with_capacity(self.plugin_instances.len());
         for plugin in &self.plugin_instances {
-            if plugin.track_id != 0 {
-                let Some(track) = self.tracks.iter().find(|track| track.id == plugin.track_id) else {
+            let Some(track) = self.tracks.iter().find(|track| track.id == plugin.track_id) else {
+                bail!(
+                    "plugin instance {} references unknown track {}",
+                    plugin.instance_id,
+                    plugin.track_id
+                );
+            };
+            if plugin.track_id == 0 {
+                bail!("plugin instance {} has no track", plugin.instance_id);
+            }
+            if crate::parse_plugin_instance_id(&plugin.instance_id)
+                != Some((plugin.track_id, plugin.slot_index))
+            {
+                bail!(
+                    "plugin instance {} has an identity that does not match its track slot",
+                    plugin.instance_id
+                );
+            }
+            let slot_index = plugin.slot_index as usize;
+            if slot_index >= track.plugin_types.len() {
+                bail!(
+                    "plugin instance {} references missing slot {} on track {}",
+                    plugin.instance_id,
+                    plugin.slot_index,
+                    plugin.track_id
+                );
+            }
+            if !plugin_slots.insert((plugin.track_id, plugin.slot_index)) {
+                bail!(
+                    "duplicate plugin slot {} on track {}",
+                    plugin.slot_index,
+                    plugin.track_id
+                );
+            }
+            let is_sandbox = track.plugin_types[slot_index] == u32::MAX;
+            if is_sandbox {
+                let sandbox_ordinal = track
+                    .plugin_types
+                    .iter()
+                    .take(slot_index)
+                    .filter(|plugin_type| **plugin_type == u32::MAX)
+                    .count();
+                if track.sandbox_plugin_paths.get(sandbox_ordinal)
+                    != Some(&plugin.bundle_path)
+                    || track.sandbox_plugin_states.get(sandbox_ordinal)
+                        != Some(&plugin.state_blob)
+                {
                     bail!(
-                        "plugin instance {} references unknown track {}",
-                        plugin.instance_id,
-                        plugin.track_id
-                    );
-                };
-                if plugin.slot_index as usize >= track.plugin_types.len() {
-                    bail!(
-                        "plugin instance {} references missing slot {} on track {}",
-                        plugin.instance_id,
-                        plugin.slot_index,
-                        plugin.track_id
+                        "plugin instance {} disagrees with its sandbox slot state",
+                        plugin.instance_id
                     );
                 }
-                if !plugin_slots.insert((plugin.track_id, plugin.slot_index)) {
-                    bail!(
-                        "duplicate plugin slot {} on track {}",
-                        plugin.slot_index,
-                        plugin.track_id
-                    );
-                }
+            } else if plugin.format != crate::project_contracts::PluginFormat::BuiltIn
+                || track.plugin_states.get(slot_index) != Some(&plugin.state_blob)
+            {
+                bail!(
+                    "plugin instance {} disagrees with its builtin slot state",
+                    plugin.instance_id
+                );
+            }
+            if track.plugin_parameter_values.get(slot_index)
+                != Some(&plugin.parameter_values)
+                || track.plugin_bypasses.get(slot_index) != Some(&plugin.bypassed)
+                || track.plugin_gui_states.get(slot_index) != Some(&plugin.gui_state)
+            {
+                bail!(
+                    "plugin instance {} disagrees with its slot controls",
+                    plugin.instance_id
+                );
             }
         }
         let automation_points = self.tracks.iter().try_fold(0usize, |total, track| {
