@@ -4054,6 +4054,57 @@ fn load_cancelled_mid_import_rolls_back_to_the_previous_project() {
     );
 }
 
+// Load progress reporting: monotonic (done,total) pairs ending exactly
+// at the document-derived total, and no reports when pre-cancelled.
+#[test]
+fn load_progress_reports_monotonically_to_completion() {
+    let fixture = CoreProjectLoadFixture::new("load-progress");
+    let audio = fixture.core.add_audio_track();
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+    let wav = fixture.directory.join("progress-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    assert!(fixture
+        .core
+        .add_region(midi, wav.to_string_lossy().as_ref(), 0.0));
+    let document = fixture.document();
+    document.save_atomic(&fixture.path).unwrap();
+    let expected_total = (3 * document.regions.len() + document.tracks.len() + 1) as u32;
+
+    let events = std::sync::Mutex::new(Vec::new());
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    fixture
+        .core
+        .load_project_v2_cancellable_with_progress(&fixture.path, &cancel, &|done, total| {
+            events.lock().unwrap().push((done, total));
+        })
+        .expect("progress load must succeed");
+    let events = events.lock().unwrap();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|&(_, total)| total == expected_total));
+    let dones: Vec<u32> = events.iter().map(|(done, _)| *done).collect();
+    assert_eq!(*dones.last().unwrap(), expected_total);
+    assert!(
+        dones.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "progress must advance by one per unit: {dones:?}"
+    );
+
+    let events = std::sync::Mutex::new(Vec::new());
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let error = fixture
+        .core
+        .load_project_v2_cancellable_with_progress(&fixture.path, &cancel, &|done, total| {
+            events.lock().unwrap().push((done, total));
+        })
+        .expect_err("pre-cancelled load must abort");
+    assert!(error.to_string().contains("cancelled"));
+    assert!(events.lock().unwrap().is_empty(), "no progress before the first unit");
+}
+
 // Segment split: one segment becomes two at the cut, anchors partition
 // across the halves, out-of-range cuts are refused, and the split is a
 // single undo step.

@@ -3,6 +3,24 @@ mod tracks_;
 #[path = "hirari_core_project_loading_regions.rs"]
 mod regions_;
 
+/// Monotonic load progress: handlers bump once per unit of work
+/// (region asset resolved, track restored, region imported/restored,
+/// finalize) against a total computed from the document up front, so
+/// hosts running hydration off the UI thread can render a determinate
+/// progress bar.
+pub(crate) struct LoadProgress<'a> {
+    step: std::sync::atomic::AtomicU32,
+    total: u32,
+    report: &'a (dyn Fn(u32, u32) + Send + Sync),
+}
+
+impl<'a> LoadProgress<'a> {
+    pub(crate) fn bump(&self) {
+        let done = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        (self.report)(done.min(self.total), self.total);
+    }
+}
+
 impl HirariCore {
     pub fn load_project_v2(&self, path: &str) -> anyhow::Result<()> {
         self.load_project_v2_cancellable(
@@ -22,6 +40,20 @@ impl HirariCore {
         path: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> anyhow::Result<()> {
+        self.load_project_v2_cancellable_with_progress(path, cancel, &|_, _| {})
+    }
+
+    /// Cancellable load with progress reporting: `progress(done, total)`
+    /// is called monotonically as units complete (region assets, tracks,
+    /// region imports/restores, finalize). The total is computed from
+    /// the loaded document before any mutation, so it is stable for the
+    /// whole load; an aborted load simply stops reporting.
+    pub fn load_project_v2_cancellable_with_progress(
+        &self,
+        path: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        report: &(dyn Fn(u32, u32) + Send + Sync),
+    ) -> anyhow::Result<()> {
         let _project_transaction = self
             .project_transaction
             .lock()
@@ -30,6 +62,19 @@ impl HirariCore {
             return Err(anyhow::anyhow!("project load cancelled"));
         }
         let document = ProjectDocument::load(path)?;
+        // Three counted units per region (asset resolution, import,
+        // restore), one per track, and one for finalize.
+        let total = document
+            .regions
+            .len()
+            .saturating_mul(3)
+            .saturating_add(document.tracks.len())
+            .saturating_add(1);
+        let progress = LoadProgress {
+            step: std::sync::atomic::AtomicU32::new(0),
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+            report,
+        };
         let project_parent = std::path::Path::new(path)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -187,6 +232,7 @@ impl HirariCore {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(anyhow::anyhow!("project load cancelled"));
             }
+            progress.bump();
             let path = std::path::Path::new(&region.path);
             if !path.is_absolute()
                 && path
@@ -367,7 +413,7 @@ impl HirariCore {
         }
 
         let native_track_ids = self.restore_project_track_index(
-            &document, engine, sample_rate, &rollback_error, cancel,
+            &document, engine, sample_rate, &rollback_error, cancel, &progress,
         )?;
 
         let mut native_aux_ids = Vec::with_capacity(document.aux_track_ids.len());
@@ -398,7 +444,7 @@ impl HirariCore {
         }
 
         let native_region_ids = self.restore_project_elements(
-            &document, engine, sample_rate, &resolved_region_paths, &native_track_ids, &project_parent, &rollback_error, cancel,
+            &document, engine, sample_rate, &resolved_region_paths, &native_track_ids, &project_parent, &rollback_error, cancel, &progress,
         )?;
 
         self.finalize_loaded_project(
@@ -410,6 +456,7 @@ impl HirariCore {
             persisted_control_room,
             &rollback_error,
             cancel,
+            &progress,
         )?;
         self.release_unsaved_recordings();
         Ok(())

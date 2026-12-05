@@ -80,6 +80,7 @@ impl HirariCore {
         sample_rate: u32,
         rollback_error: &dyn Fn(anyhow::Error) -> anyhow::Error,
         cancel: &std::sync::atomic::AtomicBool,
+        progress: &super::LoadProgress,
     ) -> anyhow::Result<std::collections::HashMap<u32, u32>> {
         let _ = sample_rate; // kept for signature stability
         // The silent built-in and sandboxed inserts below skip their
@@ -97,6 +98,7 @@ impl HirariCore {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(rollback_error(anyhow::anyhow!("project load cancelled")));
             }
+            progress.bump();
             let native_id = match ProjectDocument::native_track_type_code(&track.track_type) {
                 Ok(track_type) => engine.add_track(track_type),
                 Err(error) => {

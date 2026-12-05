@@ -13,6 +13,7 @@ impl HirariCore {
         project_parent: &std::path::Path,
         rollback_error: &dyn Fn(anyhow::Error) -> anyhow::Error,
         cancel: &std::sync::atomic::AtomicBool,
+        progress: &super::LoadProgress,
     ) -> anyhow::Result<std::collections::HashMap<u32, u32>> {
         // Region IDs are allocated by the native engine. Since the project was
         // reset immediately above, the first imported region is deterministic;
@@ -37,6 +38,7 @@ impl HirariCore {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(rollback_error(anyhow::anyhow!("project load cancelled")));
             }
+            progress.bump();
             if native_region_ids.contains_key(&region.id) {
                 return Err(rollback_error(anyhow::anyhow!(
                     "project contains duplicate region id {}",
@@ -66,6 +68,7 @@ impl HirariCore {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(rollback_error(anyhow::anyhow!("project load cancelled")));
             }
+            progress.bump();
             let region = &document.regions[index];
             let region_path = resolved_region_paths[index].as_str();
             let native_region = native_regions
