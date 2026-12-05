@@ -806,10 +806,13 @@ impl ProjectDocument {
             // past the region end, a non-finite or out-of-range gain, and
             // fades longer than the span. It upserts by (start, end), so a
             // saved duplicate would silently come back as a single entry.
+            // It also sorts the table by start, so a document that is out of
+            // order would be rewritten on the next save.
             if region.range_edits.len() > crate::region_processing::MAX_RANGE_EDITS {
                 bail!("region {} has too many range edits", region.id);
             }
             let mut range_bounds = HashSet::with_capacity(region.range_edits.len());
+            let mut previous_range_start = None;
             for edit in &region.range_edits {
                 if edit.start >= edit.end
                     || edit.end > region.length
@@ -819,9 +822,11 @@ impl ProjectDocument {
                     || edit.fade_in > edit.end - edit.start
                     || edit.fade_out > edit.end - edit.start
                     || !range_bounds.insert((edit.start, edit.end))
+                    || previous_range_start.is_some_and(|previous| edit.start < previous)
                 {
                     bail!("region {} has an invalid range edit", region.id);
                 }
+                previous_range_start = Some(edit.start);
             }
             // The note store's load normalizes a table instead of rejecting
             // it: it truncates to the cap, drops invalid segments and anchors,

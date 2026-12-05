@@ -2587,6 +2587,43 @@ fn an_invalid_range_edit_is_refused_before_the_write() {
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
 
+#[test]
+fn out_of_order_range_edits_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("range-edits-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("range-edits-order-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].range_edits = vec![
+        crate::project::ProjectRangeEdit {
+            start: 400,
+            end: 600,
+            gain: 1.0,
+            fade_in: 0,
+            fade_out: 0,
+        },
+        crate::project::ProjectRangeEdit {
+            start: 100,
+            end: 300,
+            gain: 1.0,
+            fade_in: 0,
+            fade_out: 0,
+        },
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a table the native store would sort must be refused");
+    assert!(
+        error.to_string().contains("range edit"),
+        "the refusal must name the range edit order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
 // VariAudio curves were carried by the native layout but not by the project
 // file, so a reload dropped every pitch/formant edit the user had drawn.
 #[test]
