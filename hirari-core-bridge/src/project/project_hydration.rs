@@ -162,6 +162,7 @@ impl ProjectDocument {
                     sync_group: region.sync_group,
                     processing_history: region.processing_history.clone(),
                     range_edits: region.range_edits.clone(),
+                    audio_note_segments: region.audio_note_segments.clone(),
                 });
             }
         }

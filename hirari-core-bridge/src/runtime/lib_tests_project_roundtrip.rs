@@ -2545,3 +2545,82 @@ fn an_invalid_range_edit_is_refused_before_the_write() {
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// VariAudio curves were carried by the native layout but not by the project
+// file, so a reload dropped every pitch/formant edit the user had drawn.
+#[test]
+fn audio_note_segments_survive_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("vari-audio");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("vari-audio-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].audio_note_segments = vec![crate::project::ProjectAudioNoteSegment {
+        start_seconds: 0.0,
+        end_seconds: 0.1,
+        detected_pitch_cents: 440.0,
+        pitch_offset_cents: -25.0,
+        formant_offset_cents: 10.0,
+        anchors: vec![crate::project::ProjectAudioNoteAnchor {
+            position_seconds: 0.05,
+            pitch_cents: 100.0,
+            formant_cents: 20.0,
+        }],
+    }];
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let layout = fixture.layout();
+    let segments = layout
+        .as_array()
+        .and_then(|tracks| tracks.iter().find(|track| track["id"].as_u64() == Some(u64::from(audio))))
+        .and_then(|track| track["regions"].as_array())
+        .and_then(|regions| regions.first())
+        .and_then(|region| region["audio_note_segments"].as_array())
+        .expect("the saved VariAudio table must be restored");
+    assert_eq!(segments.len(), 1);
+    assert!((segments[0]["detected_pitch_cents"].as_f64().unwrap() - 440.0).abs() < 0.001);
+    assert!((segments[0]["pitch_offset_cents"].as_f64().unwrap() + 25.0).abs() < 0.001);
+    let anchors = segments[0]["anchors"].as_array().expect("anchors must survive");
+    assert_eq!(anchors.len(), 1);
+    assert!((anchors[0]["pitch_cents"].as_f64().unwrap() - 100.0).abs() < 0.001);
+}
+
+#[test]
+fn an_out_of_bounds_audio_note_anchor_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("vari-audio-invalid");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("vari-audio-invalid-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].audio_note_segments = vec![crate::project::ProjectAudioNoteSegment {
+        start_seconds: 0.0,
+        end_seconds: 0.1,
+        detected_pitch_cents: 440.0,
+        pitch_offset_cents: 0.0,
+        formant_offset_cents: 0.0,
+        anchors: vec![crate::project::ProjectAudioNoteAnchor {
+            position_seconds: 1.0,
+            pitch_cents: 0.0,
+            formant_cents: 0.0,
+        }],
+    }];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an anchor outside its segment must be refused");
+    assert!(
+        error.to_string().contains("audio note anchor"),
+        "the refusal must name the anchor: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}

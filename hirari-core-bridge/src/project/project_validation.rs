@@ -811,6 +811,34 @@ impl ProjectDocument {
                     bail!("region {} has an invalid range edit", region.id);
                 }
             }
+            // The note store's load normalizes a table instead of rejecting
+            // it: it truncates to the cap and drops invalid segments and
+            // anchors. A saved table must already be in that shape or those
+            // curves would come back silently shorter.
+            if region.audio_note_segments.len() > crate::vari_audio::MAX_NOTE_SEGMENTS {
+                bail!("region {} has too many audio note segments", region.id);
+            }
+            for segment in &region.audio_note_segments {
+                if segment.anchors.len() > crate::audio_note_curve::MAX_NOTE_ANCHORS_PER_SEGMENT
+                    || !segment.start_seconds.is_finite()
+                    || !segment.end_seconds.is_finite()
+                    || segment.end_seconds <= segment.start_seconds
+                    || !segment.detected_pitch_cents.is_finite()
+                    || !segment.pitch_offset_cents.is_finite()
+                    || !segment.formant_offset_cents.is_finite()
+                {
+                    bail!("region {} has an invalid audio note segment", region.id);
+                }
+                if segment.anchors.iter().any(|anchor| {
+                    !anchor.position_seconds.is_finite()
+                        || !anchor.pitch_cents.is_finite()
+                        || !anchor.formant_cents.is_finite()
+                        || !(segment.start_seconds..=segment.end_seconds)
+                            .contains(&anchor.position_seconds)
+                }) {
+                    bail!("region {} has an invalid audio note anchor", region.id);
+                }
+            }
             region_track_ids.insert(region.id, region.track_id);
         }
         if self.warp_markers.len() > MAX_PROJECT_WARP_MARKERS {

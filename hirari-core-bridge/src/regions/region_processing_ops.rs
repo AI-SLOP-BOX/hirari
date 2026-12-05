@@ -75,3 +75,16 @@ pub fn set_region_processing(
         )
     }
 }
+
+/// Replaces a region's VariAudio note table in one store publication.
+pub fn set_region_audio_note_segments(
+    host: *mut c_void,
+    tid: u32,
+    rid: u32,
+    segments: &Vec<crate::ffi::NativeNoteSegment>,
+) -> bool {
+    let Some(session) = TrackSession::open(host, tid) else {
+        return false;
+    };
+    crate::region_store::replace_notes(session.track(), rid, segments)
+}

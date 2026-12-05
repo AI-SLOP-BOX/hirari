@@ -737,6 +737,35 @@ pub unsafe extern "C" fn hirari_region_store_set_processing(
     true
 }
 
+/// Replaces one region's VariAudio table with a single batch load.
+///
+/// The note store's load path normalizes a saved table (drops malformed
+/// entries, orders anchors) rather than rejecting it, which is exactly what
+/// the native project hydration does. Publishing once matters here because a
+/// table can hold thousands of anchors.
+pub fn replace_notes(
+    key: *mut c_void,
+    region_id: u32,
+    segments: &Vec<crate::ffi::NativeNoteSegment>,
+) -> bool {
+    let Ok(mut tracks) = store().lock() else {
+        return false;
+    };
+    let Some(track) = tracks.iter_mut().find(|stored| stored.host == key) else {
+        return false;
+    };
+    let Some(index) = entry_index(track, region_id) else {
+        return false;
+    };
+    let notes = ptr::from_mut(&mut track.entries[index].notes) as usize;
+    if !crate::region_hydration::hirari_region_note_store_load_native(notes, segments) {
+        return false;
+    }
+    invalidate_frozen(track.host);
+    publish(track);
+    true
+}
+
 #[cfg(test)]
 
 #[path = "region_store_tests.rs"]

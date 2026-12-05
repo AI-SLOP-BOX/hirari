@@ -522,6 +522,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             // an empty history keeps the field honest.
                             processing_history: Vec::new(),
                             range_edits: Vec::new(),
+                            audio_note_segments: Vec::new(),
                         });
                     }
                 }

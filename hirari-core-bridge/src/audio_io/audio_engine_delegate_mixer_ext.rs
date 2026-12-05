@@ -425,6 +425,16 @@ impl crate::AudioEngine {
     pub fn clear_region_processing(&self, tid: u32, rid: u32) -> bool {
         crate::region_processing_ops::clear_region_processing(host(self), tid, rid)
     }
+    /// Installs a saved VariAudio table in one publication. The note store
+    /// normalizes the batch exactly as it does on the native load path.
+    pub fn set_region_audio_note_segments(
+        &self,
+        tid: u32,
+        rid: u32,
+        segments: &Vec<crate::ffi::NativeNoteSegment>,
+    ) -> bool {
+        crate::region_processing_ops::set_region_audio_note_segments(host(self), tid, rid, segments)
+    }
     /// Installs a saved processing history in one publication. Load owns the
     /// whole table for a region, so the per-step entry point above would
     /// publish the track once per step.

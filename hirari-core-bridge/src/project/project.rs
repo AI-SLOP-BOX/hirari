@@ -323,6 +323,10 @@ pub struct ProjectRegion {
     /// did not, so every save dropped them.
     #[serde(default)]
     pub range_edits: Vec<ProjectRangeEdit>,
+    /// VariAudio pitch/formant curves. The engine's note store owns them and
+    /// the native layout persisted them, but the project document did not.
+    #[serde(default)]
+    pub audio_note_segments: Vec<ProjectAudioNoteSegment>,
 }
 
 /// A gain/fade envelope over `[start, end)` of a region's source timeline.
@@ -333,6 +337,31 @@ pub struct ProjectRangeEdit {
     pub gain: f32,
     pub fade_in: u64,
     pub fade_out: u64,
+}
+
+/// One VariAudio note segment, in seconds from the region source start.
+///
+/// The field names match the native layout JSON so one decoder serves both.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectAudioNoteSegment {
+    #[serde(rename = "start")]
+    pub start_seconds: f64,
+    #[serde(rename = "end")]
+    pub end_seconds: f64,
+    pub detected_pitch_cents: f64,
+    pub pitch_offset_cents: f64,
+    pub formant_offset_cents: f64,
+    #[serde(default)]
+    pub anchors: Vec<ProjectAudioNoteAnchor>,
+}
+
+/// One point on a VariAudio pitch or formant curve.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectAudioNoteAnchor {
+    #[serde(rename = "position")]
+    pub position_seconds: f64,
+    pub pitch_cents: f64,
+    pub formant_cents: f64,
 }
 
 /// One non-destructive processing step recorded on a region.
@@ -547,6 +576,8 @@ struct LayoutRegion {
     processing_history: Vec<ProjectEventStep>,
     #[serde(default)]
     range_edits: Vec<ProjectRangeEdit>,
+    #[serde(default)]
+    audio_note_segments: Vec<ProjectAudioNoteSegment>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -304,6 +304,39 @@ impl HirariCore {
                     )
                 );
             }
+            // VariAudio pitch/formant curves live in the region's note store.
+            // The native load path restored them; the JSON path did not, so a
+            // project with hand-tuned pitch lost every curve on the next save.
+            if !region.audio_note_segments.is_empty() {
+                let segments = region
+                    .audio_note_segments
+                    .iter()
+                    .map(|segment| crate::ffi::NativeNoteSegment {
+                        startSeconds: segment.start_seconds,
+                        endSeconds: segment.end_seconds,
+                        detectedPitchCents: segment.detected_pitch_cents,
+                        pitchOffsetCents: segment.pitch_offset_cents,
+                        formantOffsetCents: segment.formant_offset_cents,
+                        anchors: segment
+                            .anchors
+                            .iter()
+                            .map(|anchor| crate::ffi::NativeNoteAnchor {
+                                positionSeconds: anchor.position_seconds,
+                                pitchCents: anchor.pitch_cents,
+                                formantCents: anchor.formant_cents,
+                            })
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>();
+                restore_step!(
+                    "audio_note_segments",
+                    engine.set_region_audio_note_segments(
+                        native_track_id,
+                        native_region.id,
+                        &segments
+                    )
+                );
+            }
             // The lock goes last: a locked region refuses the geometry edits
             // above, so restoring it first would make every other step fail.
             restore_step!(

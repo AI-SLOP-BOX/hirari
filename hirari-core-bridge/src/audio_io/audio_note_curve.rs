@@ -1,5 +1,8 @@
 use std::slice;
 
+/// Shared with project admission and the note store's normalizer.
+pub(crate) const MAX_NOTE_ANCHORS_PER_SEGMENT: usize = 4096;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HirariAudioNoteAnchor {
@@ -48,7 +51,7 @@ pub unsafe extern "C" fn hirari_audio_note_curve_normalize_anchors(
     segment_start: f64,
     segment_end: f64,
 ) -> usize {
-    if anchor_count > 4096
+    if anchor_count > MAX_NOTE_ANCHORS_PER_SEGMENT
         || (anchor_count > 0 && anchors.is_null())
         || !segment_start.is_finite()
         || !segment_end.is_finite()

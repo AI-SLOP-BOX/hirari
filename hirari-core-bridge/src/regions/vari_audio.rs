@@ -80,6 +80,9 @@ use std::slice;
 
 /// Upper bound on the number of note segments a store may hold.
 const STORE_CAP: usize = 4096;
+/// Shared with project admission: a saved table past this cap would be
+/// truncated on the way back in.
+pub(crate) const MAX_NOTE_SEGMENTS: usize = STORE_CAP;
 
 /// Canonical representation of a VariAudio note segment.
 #[repr(C)]
