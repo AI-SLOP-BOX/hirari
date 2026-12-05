@@ -591,6 +591,43 @@ pub(crate) unsafe fn vari_store_smooth_formant_anchors(
     changed
 }
 
+/// Scales every segment's anchor pitch deviations by `factor`
+/// (clamped to the pitch-offset limit), so a curve's depth can be
+/// reduced (factor < 1, e.g. taming vibrato) or exaggerated (> 1).
+/// Formant anchors are untouched. Returns the number of segments whose
+/// anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_scale_pitch_deviations(
+    store: *mut HirariRegionVariAudioStore,
+    factor: f64,
+) -> usize {
+    if store.is_null() || !factor.is_finite() {
+        return 0;
+    }
+    let limit = crate::dsp_limits::MAX_PITCH_CENTS;
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        let mut moved = false;
+        for anchor in &mut segment.anchors {
+            if !anchor.pitch_cents.is_finite() {
+                continue;
+            }
+            let scaled = (anchor.pitch_cents * factor).clamp(-limit, limit);
+            if (scaled - anchor.pitch_cents).abs() > 1e-12 {
+                anchor.pitch_cents = scaled;
+                moved = true;
+            }
+        }
+        if moved {
+            segment.rebuild_prefix();
+            changed += 1;
+        }
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

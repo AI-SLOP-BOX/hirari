@@ -785,6 +785,53 @@ pub(in crate::region_edit_host) fn note_smooth_formant_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct ScalePitchContext {
+    factor: f64,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_scale_pitch(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut ScalePitchContext);
+    context.changed = crate::vari_audio::vari_store_scale_pitch_deviations(store, context.factor);
+    true
+}
+
+pub(in crate::region_edit_host) fn note_scale_pitch_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    factor: f64,
+) -> Option<usize> {
+    if track_id == 0
+        || region_id == 0
+        || !factor.is_finite()
+        || !(0.0..=4.0).contains(&factor)
+    {
+        return None;
+    }
+    let name = note_action_name("Scale Audio Pitch Curve", track_id, region_id);
+    let mut context = ScalePitchContext { factor, changed: 0 };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut ScalePitchContext as *mut c_void,
+        mutate_scale_pitch,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -1254,6 +1301,28 @@ pub unsafe extern "C" fn hirari_region_edit_note_smooth_formant(
         return false;
     };
     match note_smooth_formant_with(&ops, host, track_id, region_id) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_scale_pitch(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    factor: f64,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    match note_scale_pitch_with(&ops, host, track_id, region_id, factor) {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };

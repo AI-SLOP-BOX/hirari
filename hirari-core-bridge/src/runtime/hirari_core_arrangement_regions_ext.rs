@@ -702,6 +702,44 @@ impl HirariCore {
         }
     }
 
+    /// Scales every segment's anchor pitch deviations on the region by
+    /// `factor` (0 = flatten, 1 = unchanged, >1 = exaggerated), as one
+    /// undo step. Returns the number of segments whose anchors moved,
+    /// or `None` when unavailable or the factor is out of range.
+    pub fn scale_region_audio_note_pitch_deviations(
+        &self,
+        tid: u32,
+        rid: u32,
+        factor: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !factor.is_finite()
+            || !(0.0..=4.0).contains(&factor)
+        {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.scale_region_audio_note_pitch_deviations(tid, rid, factor))
+    }
+
+    pub fn scale_region_audio_note_pitch_deviations_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        factor: f64,
+    ) -> String {
+        match self.scale_region_audio_note_pitch_deviations(tid, rid, factor) {
+            Some(scaled) => format!(
+                "{{\"ok\":true,\"operation\":\"scale_region_audio_note_pitch_deviations\",\"track_id\":{},\"region_id\":{},\"scaled\":{}}}",
+                tid, rid, scaled
+            ),
+            None => {
+                "{\"code\":\"audio_note_pitch_scale_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))
