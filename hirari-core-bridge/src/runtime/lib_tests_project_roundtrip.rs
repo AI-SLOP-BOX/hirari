@@ -1228,12 +1228,12 @@ fn a_loaded_document_saves_back_byte_for_byte() {
     track.name = "Lead Vox ✨".to_string();
     track.volume = 0.62;
     track.pan = -0.35;
-    document.markers.push(MarkerContract {
+    document.markers = vec![MarkerContract {
         id: u32::MAX,
         label: "Verse".to_string(),
         beat: 4.0,
         color: "#ff8800".to_string(),
-    });
+    }];
     document.save_atomic(&fixture.path).unwrap();
     let first = std::fs::read(&fixture.path).expect("the first save must write a file");
 
@@ -1292,12 +1292,12 @@ fn hydration_preserves_every_field_the_document_carries() {
         .expect("the MIDI track must be in the document");
     midi_track.name = "Keys".to_string();
     midi_track.muted = true;
-    document.markers.push(MarkerContract {
+    document.markers = vec![MarkerContract {
         id: u32::MAX,
         label: "Verse".to_string(),
         beat: 4.0,
         color: "#ff8800".to_string(),
-    });
+    }];
     // A tempo map with an explicit opening event, which is the shape any project
     // has after the first tempo edit. A brand-new engine map is empty and
     // hydration seeds one event, so without this the comparison would report
@@ -3538,4 +3538,85 @@ fn mix_snapshot_parameter_keys_serialize_in_ascending_order() {
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "snapshot keys must serialize ascending: {before}"
     );
+}
+
+// Markers are kept sorted by (beat, id): upserts sort, and restore now
+// canonicalizes too, so an out-of-order table would be rewritten.
+#[test]
+fn out_of_order_markers_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("marker-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let marker = |id, beat| crate::project_contracts::MarkerContract {
+        id,
+        label: format!("M{id}"),
+        beat,
+        color: "#646496".to_string(),
+    };
+    document.markers = vec![marker(2, 8.0), marker(1, 2.0)];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an out-of-order marker table must be refused");
+    assert!(
+        error.to_string().contains("canonical beat order"),
+        "the refusal must name the marker order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn out_of_order_arranger_sections_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("arranger-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let section = |id, start_sample, end_sample| {
+        crate::project_contracts::ArrangerSectionContract {
+            id,
+            name: format!("S{id}"),
+            start_sample,
+            end_sample,
+        }
+    };
+    document.arranger_sections = vec![section(2, 100, 200), section(1, 0, 100)];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an out-of-order arranger table must be refused");
+    assert!(
+        error.to_string().contains("canonical timeline order"),
+        "the refusal must name the arranger order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// The restore paths canonicalize like the upserts do, which is what
+// makes the admission rules above sound: file order cannot smuggle an
+// unsorted table into the session store.
+#[test]
+fn restore_canonicalizes_marker_and_arranger_order() {
+    let fixture = CoreProjectLoadFixture::new("restore-order");
+    assert!(fixture.core.restore_markers_json(
+        "[{\"id\":2,\"label\":\"B\",\"beat\":8.0,\"color\":\"#646496\"},\
+         {\"id\":1,\"label\":\"A\",\"beat\":2.0,\"color\":\"#646496\"}]"
+    ));
+    let markers: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.markers_json()).unwrap();
+    let beats: Vec<f64> = markers
+        .iter()
+        .map(|marker| marker["beat"].as_f64().unwrap())
+        .collect();
+    assert_eq!(beats, vec![2.0, 8.0]);
+
+    assert!(fixture.core.restore_arranger_sections_json(
+        "[{\"id\":2,\"name\":\"B\",\"start_sample\":100,\"end_sample\":200},\
+         {\"id\":1,\"name\":\"A\",\"start_sample\":0,\"end_sample\":100}]"
+    ));
+    let sections: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.arranger_sections_json()).unwrap();
+    let ids: Vec<u64> = sections
+        .iter()
+        .map(|section| section["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![1, 2]);
 }

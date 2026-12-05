@@ -110,7 +110,7 @@ impl HirariCore {
     }
 
     pub fn restore_markers_json(&self, snapshot: &str) -> bool {
-        let Ok(candidate) = serde_json::from_str::<Vec<MarkerContract>>(snapshot) else {
+        let Ok(mut candidate) = serde_json::from_str::<Vec<MarkerContract>>(snapshot) else {
             return false;
         };
         let mut ids = HashSet::with_capacity(candidate.len());
@@ -121,6 +121,10 @@ impl HirariCore {
         {
             return false;
         }
+        // Canonical order is (beat, id), matching `upsert_marker`. Storing
+        // the file's order verbatim let an unsorted hand-edited table
+        // survive until the next upsert re-sorted the whole list on save.
+        candidate.sort_by(|a, b| a.beat.total_cmp(&b.beat).then_with(|| a.id.cmp(&b.id)));
         let Ok(mut current) = self.markers.lock() else {
             return false;
         };
@@ -555,7 +559,7 @@ impl HirariCore {
     }
 
     pub fn restore_arranger_sections_json(&self, snapshot: &str) -> bool {
-        let Ok(candidate) =
+        let Ok(mut candidate) =
             serde_json::from_str::<Vec<crate::project_contracts::ArrangerSectionContract>>(snapshot)
         else {
             return false;
@@ -577,6 +581,10 @@ impl HirariCore {
                 return false;
             }
         }
+        // Canonical order is timeline order, matching
+        // `upsert_arranger_section`; store the sorted table (the overlap
+        // check above already produced it) instead of the file's order.
+        candidate.sort_by_key(|section| (section.start_sample, section.end_sample));
         let Ok(mut current) = self.arranger_sections.lock() else {
             return false;
         };

@@ -217,6 +217,9 @@ mod media_;
         }
     }
     warp_markers.sort_by_key(|marker| (marker.region_id, marker.timeline_sample));
+    // Canonical Hirari marker order is (beat, id); a DAWproject lists
+    // markers in file order, which need not agree.
+    markers.sort_by(|a, b| a.beat.total_cmp(&b.beat).then_with(|| a.id.cmp(&b.id)));
     // Canonical Hirari region order is track document order, then start.
     // A DAWproject lists clips in file order, which need not agree, and
     // the document validator would refuse the unsorted table.

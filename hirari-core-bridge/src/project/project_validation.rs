@@ -746,11 +746,25 @@ impl ProjectDocument {
             bail!("too many arrangement markers");
         }
         let mut marker_ids = HashSet::with_capacity(self.markers.len());
+        // `upsert_marker` keeps the table sorted by (beat, id) and the
+        // restore path now canonicalizes the same way, so a table in any
+        // other order would come back reordered on the next save.
+        let mut previous_marker: Option<&MarkerContract> = None;
         for marker in &self.markers {
             marker.validate()?;
             if !marker_ids.insert(marker.id) {
                 bail!("duplicate arrangement marker id {}", marker.id);
             }
+            if let Some(previous) = previous_marker {
+                let descending = marker.beat.total_cmp(&previous.beat)
+                    == std::cmp::Ordering::Less
+                    || (marker.beat.total_cmp(&previous.beat) == std::cmp::Ordering::Equal
+                        && marker.id <= previous.id);
+                if descending {
+                    bail!("arrangement markers are not in canonical beat order");
+                }
+            }
+            previous_marker = Some(marker);
         }
         // `restore_arranger_sections_json` rejects the whole snapshot for any
         // of these, and hydration rolls back the project when it does. Apply
@@ -772,6 +786,14 @@ impl ProjectDocument {
             .any(|pair| pair[1].start_sample < pair[0].end_sample)
         {
             bail!("arranger sections overlap");
+        }
+        // Restore now stores the timeline-sorted table (as upserts do), so
+        // an out-of-order document would be rewritten on reload.
+        if self.arranger_sections.windows(2).any(|pair| {
+            (pair[1].start_sample, pair[1].end_sample)
+                < (pair[0].start_sample, pair[0].end_sample)
+        }) {
+            bail!("arranger sections are not in canonical timeline order");
         }
         if self.vca_groups.len() > 2048 {
             bail!("too many VCA groups");
