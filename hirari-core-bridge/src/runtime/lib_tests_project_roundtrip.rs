@@ -4085,3 +4085,52 @@ fn flatten_region_audio_note_pitch_zeroes_deviations_keeps_formants() {
         .collect();
     assert_eq!(pitches, vec![0.0, 100.0, 0.0], "flatten must undo in one step");
 }
+
+// Whole-region formant shift: every segment offset moves by the delta
+// with clamping at the formant limit, as one undo step.
+#[test]
+fn shift_region_audio_note_formant_clamps_and_counts() {
+    let fixture = CoreProjectLoadFixture::new("segment-formant-shift");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("formant-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 1.0, 2.0, 0.0, 2300.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 4.0, 0.0, -2300.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 0.0, 30.0));
+
+    let formants = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.formant_offset_cents)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fixture.core.shift_region_audio_note_formant(audio, region_id, f64::NAN), None);
+    assert_eq!(fixture.core.shift_region_audio_note_formant(audio, region_id, 3000.0), None);
+    assert_eq!(
+        fixture.core.shift_region_audio_note_formant(audio, region_id, 500.0),
+        Some(3)
+    );
+    assert_eq!(formants(&fixture), vec![500.0, 2400.0, -1800.0]);
+    // Anchor formant deviations are relative and ride along unchanged.
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].formant_cents, 30.0);
+
+    assert_eq!(
+        fixture.core.shift_region_audio_note_formant(audio, region_id, 500.0),
+        Some(2),
+        "the saturated segment must not count again"
+    );
+    assert_eq!(formants(&fixture), vec![1000.0, 2400.0, -1300.0]);
+
+    fixture.core.undo();
+    assert_eq!(formants(&fixture), vec![500.0, 2400.0, -1800.0]);
+}

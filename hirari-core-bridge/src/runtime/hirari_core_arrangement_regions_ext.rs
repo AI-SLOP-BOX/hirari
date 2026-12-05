@@ -537,6 +537,45 @@ impl HirariCore {
         }
     }
 
+    /// Shifts every segment's formant offset on the region by
+    /// `delta_cents` (clamped to the formant limit), as one undo step.
+    /// Anchor deviations are relative and ride along. Returns the
+    /// number of segments whose formant offset moved, or `None` when
+    /// the region/engine is unavailable or the delta is out of range.
+    pub fn shift_region_audio_note_formant(
+        &self,
+        tid: u32,
+        rid: u32,
+        delta_cents: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !delta_cents.is_finite()
+            || delta_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
+        {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.shift_region_audio_note_formant(tid, rid, delta_cents))
+    }
+
+    pub fn shift_region_audio_note_formant_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        delta_cents: f64,
+    ) -> String {
+        match self.shift_region_audio_note_formant(tid, rid, delta_cents) {
+            Some(shifted) => format!(
+                "{{\"ok\":true,\"operation\":\"shift_region_audio_note_formant\",\"track_id\":{},\"region_id\":{},\"shifted\":{}}}",
+                tid, rid, shifted
+            ),
+            None => {
+                "{\"code\":\"audio_note_formant_shift_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

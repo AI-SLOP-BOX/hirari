@@ -497,6 +497,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn shift_region_audio_note_formant(&self, tid: u32, rid: u32, delta_cents: f64) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_shift_formant(host(self), tid, rid, delta_cents, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn flatten_region_audio_note_pitch(&self, tid: u32, rid: u32) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {
