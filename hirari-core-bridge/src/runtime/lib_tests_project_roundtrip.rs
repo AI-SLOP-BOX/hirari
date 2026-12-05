@@ -3991,3 +3991,49 @@ fn join_region_audio_note_segment_merges_contiguous_segments() {
     assert_eq!(segments[0].pitch_offset_cents, 100.0);
     assert_eq!(segments[1].pitch_offset_cents, 200.0);
 }
+
+// Pitch-curve smoothing: one [1,2,1]/4 pass over anchor deviations per
+// segment (endpoints fixed), as one undo step.
+#[test]
+fn smooth_region_audio_note_pitch_softens_anchor_jitter() {
+    let fixture = CoreProjectLoadFixture::new("segment-smooth");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("smooth-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 0.0));
+    // A lone 2-anchor segment must stay untouched by smoothing.
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 4.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 3.0, 3.5, 80.0, 0.0));
+    for (position, cents) in [(0.5, 0.0), (1.0, 100.0), (1.5, 0.0)] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, 0.0, position, cents, 0.0));
+    }
+
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_pitch(audio, region_id),
+        Some(1)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let pitches: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    assert_eq!(pitches, vec![0.0, 50.0, 0.0]);
+    assert_eq!(segments[1].anchors.len(), 1, "short segments are untouched");
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let pitches: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    assert_eq!(pitches, vec![0.0, 100.0, 0.0], "smooth must undo in one step");
+}

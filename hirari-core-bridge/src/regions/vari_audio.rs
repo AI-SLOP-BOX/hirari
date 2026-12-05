@@ -384,6 +384,50 @@ pub(crate) unsafe fn vari_store_join_segment(
     true
 }
 
+/// Smooths every segment's anchor pitch deviations with one pass of
+/// [1, 2, 1] / 4 binomial filtering over consecutive anchors in
+/// position order (endpoints fixed, formant anchors untouched).
+/// Segments with fewer than three anchors cannot change. Returns the
+/// number of segments whose anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_smooth_pitch_anchors(
+    store: *mut HirariRegionVariAudioStore,
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        if segment.anchors.len() < 3 {
+            continue;
+        }
+        let current: Vec<f64> = segment
+            .anchors
+            .iter()
+            .map(|anchor| anchor.pitch_cents)
+            .collect();
+        let mut smoothed = current.clone();
+        for index in 1..current.len() - 1 {
+            smoothed[index] =
+                (current[index - 1] + 2.0 * current[index] + current[index + 1]) / 4.0;
+        }
+        if smoothed
+            .iter()
+            .zip(&current)
+            .any(|(next, previous)| (next - previous).abs() > 1e-12)
+        {
+            for (anchor, value) in segment.anchors.iter_mut().zip(smoothed) {
+                anchor.pitch_cents = value;
+            }
+            segment.rebuild_prefix();
+            changed += 1;
+        }
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,
