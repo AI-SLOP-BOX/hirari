@@ -2475,3 +2475,73 @@ fn a_locked_region_stays_locked_across_a_reload() {
         .and_then(|region| region["locked"].as_bool());
     assert_eq!(locked, Some(true), "the region lock must survive the reload");
 }
+
+// Range edits (per-range clip gain and fades) are written to the native
+// layout JSON, but the project document had no field for them. They were
+// dropped on the first save after they were made.
+#[test]
+fn range_edits_survive_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("range-edits");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("range-edits-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].range_edits = vec![crate::project::ProjectRangeEdit {
+        start: 400,
+        end: 2_000,
+        gain: 0.25,
+        fade_in: 100,
+        fade_out: 200,
+    }];
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let layout = fixture.layout();
+    let edits = layout
+        .as_array()
+        .and_then(|tracks| tracks.iter().find(|track| track["id"].as_u64() == Some(u64::from(audio))))
+        .and_then(|track| track["regions"].as_array())
+        .and_then(|regions| regions.first())
+        .and_then(|region| region["range_edits"].as_array())
+        .expect("the saved range edits must be restored");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["start"].as_u64(), Some(400));
+    assert_eq!(edits[0]["end"].as_u64(), Some(2_000));
+    assert!((edits[0]["gain"].as_f64().unwrap() - 0.25).abs() < 0.0001);
+    assert_eq!(edits[0]["fade_in"].as_u64(), Some(100));
+    assert_eq!(edits[0]["fade_out"].as_u64(), Some(200));
+}
+
+#[test]
+fn an_invalid_range_edit_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("range-edits-invalid");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("range-edits-invalid-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].range_edits = vec![crate::project::ProjectRangeEdit {
+        start: 400,
+        end: 200,
+        gain: 1.0,
+        fade_in: 0,
+        fade_out: 0,
+    }];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a reversed range edit must be refused");
+    assert!(
+        error.to_string().contains("range edit"),
+        "the refusal must name the range edit: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}

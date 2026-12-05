@@ -1,6 +1,11 @@
 //! Region processor orchestrator, split out of region_processing.rs.
 use super::*;
 
+/// Shared with project admission: a saved table that crosses this cap is
+/// refused by the native apply before it can be restored.
+pub(crate) const MAX_RANGE_EDITS: usize = 4096;
+pub(crate) const MAX_RANGE_EDIT_GAIN: f32 = 16.0;
+
 pub struct RegionProcessorOrchestrator {
     pub gain: f32,
     pub fade_in: FadeInfo,
@@ -185,7 +190,7 @@ pub unsafe extern "C" fn hirari_region_range_edits_apply(
     const OP_UPSERT: u32 = 1;
     const OP_REMOVE: u32 = 2;
     const OP_REPLACE: u32 = 3;
-    if out_count.is_null() || count_in > 4096 {
+    if out_count.is_null() || count_in > MAX_RANGE_EDITS {
         return std::ptr::null_mut();
     }
     let source: &[NativeRangeEdit] = if count_in == 0 {
@@ -197,7 +202,7 @@ pub unsafe extern "C" fn hirari_region_range_edits_apply(
     };
 
     let gain_is_valid =
-        |value: f32| value.is_finite() && (0.0..=16.0).contains(&value);
+        |value: f32| value.is_finite() && (0.0..=MAX_RANGE_EDIT_GAIN).contains(&value);
 
     let mut result: Vec<NativeRangeEdit> = match op {
         OP_NORMALIZE => {

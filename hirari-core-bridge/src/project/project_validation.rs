@@ -790,6 +790,27 @@ impl ProjectDocument {
                     bail!("region {} has an invalid processing step", region.id);
                 }
             }
+            // `hirari_region_range_edits_apply` refuses a reversed range, one
+            // past the region end, a non-finite or out-of-range gain, and
+            // fades longer than the span. It upserts by (start, end), so a
+            // saved duplicate would silently come back as a single entry.
+            if region.range_edits.len() > crate::region_processing::MAX_RANGE_EDITS {
+                bail!("region {} has too many range edits", region.id);
+            }
+            let mut range_bounds = HashSet::with_capacity(region.range_edits.len());
+            for edit in &region.range_edits {
+                if edit.start >= edit.end
+                    || edit.end > region.length
+                    || !edit.gain.is_finite()
+                    || !(0.0..=crate::region_processing::MAX_RANGE_EDIT_GAIN)
+                        .contains(&edit.gain)
+                    || edit.fade_in > edit.end - edit.start
+                    || edit.fade_out > edit.end - edit.start
+                    || !range_bounds.insert((edit.start, edit.end))
+                {
+                    bail!("region {} has an invalid range edit", region.id);
+                }
+            }
             region_track_ids.insert(region.id, region.track_id);
         }
         if self.warp_markers.len() > MAX_PROJECT_WARP_MARKERS {

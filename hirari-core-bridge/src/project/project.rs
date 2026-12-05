@@ -318,6 +318,21 @@ pub struct ProjectRegion {
     /// appended; the id is the project-facing identity of each step.
     #[serde(default)]
     pub processing_history: Vec<ProjectEventStep>,
+    /// Per-range clip gain and fades. These live in the region's clip-edit
+    /// store; the native layout already carried them, but the project file
+    /// did not, so every save dropped them.
+    #[serde(default)]
+    pub range_edits: Vec<ProjectRangeEdit>,
+}
+
+/// A gain/fade envelope over `[start, end)` of a region's source timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectRangeEdit {
+    pub start: u64,
+    pub end: u64,
+    pub gain: f32,
+    pub fade_in: u64,
+    pub fade_out: u64,
 }
 
 /// One non-destructive processing step recorded on a region.
@@ -530,6 +545,8 @@ struct LayoutRegion {
     /// is the transport representation.
     #[serde(default)]
     processing_history: Vec<ProjectEventStep>,
+    #[serde(default)]
+    range_edits: Vec<ProjectRangeEdit>,
 }
 
 #[derive(Debug, Deserialize)]

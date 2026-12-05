@@ -286,6 +286,24 @@ impl HirariCore {
                     )
                 );
             }
+            // Clip gain/fade envelopes live in the region's clip-edit store.
+            // The project document had no field for them, so every save
+            // dropped the user's range edits. Upsert them before the lock
+            // goes on: a locked region refuses edits.
+            for edit in &region.range_edits {
+                restore_step!(
+                    "range_edits",
+                    engine.set_region_range_edit(
+                        native_track_id,
+                        native_region.id,
+                        edit.start,
+                        edit.end,
+                        edit.gain,
+                        edit.fade_in,
+                        edit.fade_out,
+                    )
+                );
+            }
             // The lock goes last: a locked region refuses the geometry edits
             // above, so restoring it first would make every other step fail.
             restore_step!(

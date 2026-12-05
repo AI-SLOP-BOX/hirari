@@ -161,6 +161,7 @@ impl ProjectDocument {
                     loop_count: region.loop_count,
                     sync_group: region.sync_group,
                     processing_history: region.processing_history.clone(),
+                    range_edits: region.range_edits.clone(),
                 });
             }
         }

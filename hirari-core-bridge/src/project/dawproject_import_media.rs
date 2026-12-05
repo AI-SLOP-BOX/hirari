@@ -521,6 +521,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             // DAWproject import has no processing-step concept;
                             // an empty history keeps the field honest.
                             processing_history: Vec::new(),
+                            range_edits: Vec::new(),
                         });
                     }
                 }
