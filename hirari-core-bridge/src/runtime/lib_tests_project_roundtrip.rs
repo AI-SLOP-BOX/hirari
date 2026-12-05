@@ -119,6 +119,25 @@ fn vari_segment(
     }
 }
 
+fn warp_marker(
+    marker_id: &str,
+    region_id: u32,
+    source_sample: u64,
+    timeline_sample: u64,
+) -> crate::project_contracts::WarpMarkerContract {
+    crate::project_contracts::WarpMarkerContract {
+        marker_id: marker_id.to_owned(),
+        region_id,
+        source_sample,
+        timeline_sample,
+        algorithm: "linear-anchor-map".to_owned(),
+        pitch_semitones: 0.0,
+        transient: false,
+        analysis_generation: 0,
+        cache_generation: 0,
+    }
+}
+
 #[test]
 fn hardware_inserts_fail_closed_before_project_mutation() {
     let fixture = CoreProjectLoadFixture::new("hardware-insert");
@@ -2716,6 +2735,70 @@ fn out_of_order_vari_audio_anchors_are_refused_before_the_write() {
     assert!(
         error.to_string().contains("audio note anchor"),
         "the refusal must name the anchor order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn unsorted_warp_markers_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("warp-marker-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("warp-marker-order-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    let region_id = document.regions[0].id;
+    document.warp_markers = vec![
+        warp_marker("late", region_id, 1_000, 1_000),
+        warp_marker("early", region_id, 500, 500),
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a marker table the native setter would sort must be refused");
+    assert!(
+        error.to_string().contains("warp marker"),
+        "the refusal must name the marker order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn warp_markers_from_multiple_regions_must_follow_document_order() {
+    let fixture = CoreProjectLoadFixture::new("warp-marker-region-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("warp-marker-region-order-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    let path = wav.to_string_lossy();
+    assert!(fixture.core.add_region(audio, path.as_ref(), 0.0));
+    assert!(fixture.core.add_region(audio, path.as_ref(), 0.1));
+    let mut document = fixture.document();
+    assert_eq!(document.regions.len(), 2);
+    let first = document.regions[0].clone();
+    let second = document.regions[1].clone();
+    document.warp_markers = vec![
+        warp_marker(
+            "second",
+            second.id,
+            second.source_offset + 500,
+            second.start + 500,
+        ),
+        warp_marker(
+            "first",
+            first.id,
+            first.source_offset + 500,
+            first.start + 500,
+        ),
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an interleaved marker table must be refused");
+    assert!(
+        error.to_string().contains("canonical region order"),
+        "the refusal must name the canonical order: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }

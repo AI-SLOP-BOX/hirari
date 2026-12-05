@@ -875,7 +875,8 @@ impl ProjectDocument {
         }
         let regions_by_id = self.regions.iter().map(|region| (region.id, region))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut warp_markers_by_region = std::collections::HashMap::<u32, Vec<&WarpMarkerContract>>::new();
+        let mut warp_markers_by_region = std::collections::HashMap::<u32, usize>::new();
+        let mut last_warp_marker = std::collections::HashMap::<u32, (u64, u64)>::new();
         for marker in &self.warp_markers {
             let region = regions_by_id.get(&marker.region_id).copied()
                 .ok_or_else(|| anyhow::anyhow!("warp marker references unknown region {}", marker.region_id))?;
@@ -888,23 +889,49 @@ impl ProjectDocument {
                 marker.timeline_sample < region.start || marker.timeline_sample > timeline_end {
                 bail!("warp marker {} falls outside region {}", marker.marker_id, region.id);
             }
-            warp_markers_by_region.entry(marker.region_id).or_default().push(marker);
+            // The native setter sorts each region's markers by timeline and
+            // drops any that do not advance in both timelines. Checking a
+            // sorted copy let an unsaved document through and the next save
+            // then followed the store's order instead of the file's.
+            if let Some((previous_timeline, previous_source)) =
+                last_warp_marker.get(&marker.region_id).copied()
+            {
+                if marker.timeline_sample <= previous_timeline
+                    || marker.source_sample <= previous_source
+                {
+                    bail!(
+                        "region {} warp markers are not strictly monotonic in document order",
+                        region.id
+                    );
+                }
+            }
+            last_warp_marker.insert(
+                marker.region_id,
+                (marker.timeline_sample, marker.source_sample),
+            );
+            *warp_markers_by_region.entry(marker.region_id).or_default() += 1;
         }
-        for (region_id, markers) in &mut warp_markers_by_region {
+        // A canonical save writes regions in track order and each region's
+        // markers in store order. Any other global arrangement is silently
+        // regrouped on load, so the next save would rewrite the file.
+        let canonical_order = self
+            .regions
+            .iter()
+            .flat_map(|region| {
+                self.warp_markers
+                    .iter()
+                    .filter(move |marker| marker.region_id == region.id)
+            })
+            .collect::<Vec<_>>();
+        if canonical_order != self.warp_markers.iter().collect::<Vec<_>>() {
+            bail!("project warp markers are not in canonical region order");
+        }
+        for (region_id, count) in warp_markers_by_region {
             // `set_warp_markers_with` refuses more than MAX_WARP_MARKER_EDITS
             // for a single region and the loader treats that refusal as a
             // rollback error.
-            if markers.len()
-                > crate::region_edit_host::MAX_WARP_MARKER_EDITS
-            {
+            if count > crate::region_edit_host::MAX_WARP_MARKER_EDITS {
                 bail!("region {region_id} contains too many warp markers");
-            }
-            markers.sort_by_key(|marker| marker.timeline_sample);
-            if markers.windows(2).any(|pair| {
-                pair[0].timeline_sample >= pair[1].timeline_sample ||
-                    pair[0].source_sample >= pair[1].source_sample
-            }) {
-                bail!("region {region_id} warp markers are not strictly monotonic");
             }
         }
         let mut pattern_regions = HashSet::with_capacity(self.step_sequencer_patterns.len()); // set of (track_id, region_id)
