@@ -1055,6 +1055,109 @@ impl HirariCore {
         }
     }
 
+    /// Trims or extends one segment's bounds to `[new_start, new_end]`
+    /// (source seconds), as one undo step. Unlike warp, anchors keep
+    /// their absolute positions and those outside the new bounds drop.
+    /// Refuses disjoint moves (use warp for those), overlaps with
+    /// neighbouring segments, and unknown segments.
+    pub fn trim_region_audio_note_segment(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        new_start: f64,
+        new_end: f64,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !new_start.is_finite()
+            || new_start < 0.0
+            || !new_end.is_finite()
+            || new_end <= new_start
+        {
+            return false;
+        }
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let layout: serde_json::Value =
+            match serde_json::from_str(&self.get_project_layout_json()) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+        let Some(region) = layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))
+            })
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| {
+                regions
+                    .iter()
+                    .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))
+            })
+        else {
+            return false;
+        };
+        let Some(segments) = region.get("audio_note_segments").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        let mut bounds: Vec<(f64, f64)> = Vec::new();
+        for segment in segments {
+            if let (Some(start), Some(end)) = (
+                segment.get("start").and_then(serde_json::Value::as_f64),
+                segment.get("end").and_then(serde_json::Value::as_f64),
+            ) {
+                if start.is_finite() && end.is_finite() && end > start {
+                    bounds.push((start, end));
+                }
+            }
+        }
+        let Some(index) = bounds
+            .iter()
+            .position(|(start, _)| (start - segment_start).abs() < 1e-9)
+        else {
+            return false;
+        };
+        let (orig_start, orig_end) = bounds[index];
+        // A trim must keep overlapping the original span; disjoint
+        // moves are warp's job (which rescales anchors instead).
+        if new_start >= orig_end || new_end <= orig_start {
+            return false;
+        }
+        if let Some(previous_end) = bounds.get(index.wrapping_sub(1)).map(|prev| prev.1) {
+            if index > 0 && new_start < previous_end - 1e-9 {
+                return false;
+            }
+        }
+        if let Some(next_start) = bounds.get(index + 1).map(|next| next.0) {
+            if new_end > next_start + 1e-9 {
+                return false;
+            }
+        }
+        engine.trim_region_audio_note_segment(tid, rid, orig_start, new_start, new_end)
+    }
+
+    pub fn trim_region_audio_note_segment_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        new_start: f64,
+        new_end: f64,
+    ) -> String {
+        if self.trim_region_audio_note_segment(tid, rid, segment_start, new_start, new_end) {
+            format!("{{\"ok\":true,\"operation\":\"trim_region_audio_note_segment\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_segment_trim_rejected\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

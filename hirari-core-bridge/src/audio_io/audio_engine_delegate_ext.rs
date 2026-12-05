@@ -513,6 +513,10 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn trim_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, new_start: f64, new_end: f64) -> bool {
+        self.quantize_region_audio_note_timing(tid, rid, &[(segment_start, new_start, new_end)]) == Some(1)
+    }
+
     pub fn quantize_region_audio_note_timing(&self, tid: u32, rid: u32, plan: &[(f64, f64, f64)]) -> Option<usize> {
         let flat: Vec<f64> = plan.iter().flat_map(|(a, b, c)| [*a, *b, *c]).collect();
         let mut changed = 0usize;

@@ -4132,6 +4132,42 @@ fn quantize_region_audio_note_timing_snaps_to_beat_grid() {
     assert_eq!(segments[0].anchors.len(), 2, "undo must restore dropped anchors");
 }
 
+// Segment trim: bounds move without rescaling anchors (out-of-bounds
+// anchors drop), neighbour overlaps and disjoint moves refuse, and the
+// trim is one undo step.
+#[test]
+fn trim_region_audio_note_segment_moves_bounds() {
+    let fixture = CoreProjectLoadFixture::new("segment-trim");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("trim-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 1.0, 2.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.25, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.75, 20.0, 0.0));
+
+    // Overlapping the neighbour and disjoint moves refuse.
+    assert!(!fixture.core.trim_region_audio_note_segment(audio, region_id, 0.0, 0.1, 1.5));
+    assert!(!fixture.core.trim_region_audio_note_segment(audio, region_id, 0.0, 1.5, 1.8));
+    assert!(fixture.core.trim_region_audio_note_segment(audio, region_id, 0.0, 0.1, 0.6));
+
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!((segments[0].start_seconds, segments[0].end_seconds), (0.1, 0.6));
+    assert_eq!(segments[0].anchors.len(), 1, "the 0.75 anchor must drop");
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.25);
+    assert_eq!((segments[1].start_seconds, segments[1].end_seconds), (1.0, 2.0));
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!((segments[0].start_seconds, segments[0].end_seconds), (0.0, 1.0));
+    assert_eq!(segments[0].anchors.len(), 2, "trim must undo in one step");
+}
+
 // Anchor removal completes the anchor trio (set/move/remove): deleting
 // one anchor leaves the rest, refuses unknown positions, and undoes
 // as one step.
