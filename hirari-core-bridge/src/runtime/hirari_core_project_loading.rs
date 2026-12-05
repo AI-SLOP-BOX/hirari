@@ -5,10 +5,30 @@ mod regions_;
 
 impl HirariCore {
     pub fn load_project_v2(&self, path: &str) -> anyhow::Result<()> {
+        self.load_project_v2_cancellable(
+            path,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// Cancellable project load for hosts that run hydration off the UI
+    /// thread: setting `cancel` aborts at the next phase boundary.
+    /// Before the rollback snapshot exists the abort is a plain error
+    /// (nothing was mutated); afterwards it flows through the same
+    /// rollback as any hydration failure, so the previous project stays
+    /// fully open.
+    pub fn load_project_v2_cancellable(
+        &self,
+        path: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<()> {
         let _project_transaction = self
             .project_transaction
             .lock()
             .map_err(|_| anyhow::anyhow!("project transaction lock poisoned"))?;
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("project load cancelled"));
+        }
         let document = ProjectDocument::load(path)?;
         let project_parent = std::path::Path::new(path)
             .parent()
@@ -164,6 +184,9 @@ impl HirariCore {
         // Validate all filesystem inputs before mutating the current project.
         let mut resolved_region_paths = Vec::with_capacity(document.regions.len());
         for region in &document.regions {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("project load cancelled"));
+            }
             let path = std::path::Path::new(&region.path);
             if !path.is_absolute()
                 && path
@@ -323,6 +346,9 @@ impl HirariCore {
         self.tempo_clear_events(document.metadata.bpm as f64);
         self.tempo_clear_signatures();
         for event in &document.tempo_events {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(rollback_error(anyhow::anyhow!("project load cancelled")));
+            }
             if !self.tempo_write_event(event.beat, event.bpm, event.ramp) {
                 return Err(rollback_error(anyhow::anyhow!(
                     "loaded project contains an invalid tempo event"
@@ -330,6 +356,9 @@ impl HirariCore {
             }
         }
         for event in &document.time_signature_events {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(rollback_error(anyhow::anyhow!("project load cancelled")));
+            }
             if !self.tempo_write_signature(event.beat, event.numerator, event.denominator) {
                 return Err(rollback_error(anyhow::anyhow!(
                     "loaded project contains an invalid time signature event"
@@ -338,11 +367,14 @@ impl HirariCore {
         }
 
         let native_track_ids = self.restore_project_track_index(
-            &document, engine, sample_rate, &rollback_error,
+            &document, engine, sample_rate, &rollback_error, cancel,
         )?;
 
         let mut native_aux_ids = Vec::with_capacity(document.aux_track_ids.len());
         for persisted_id in &document.aux_track_ids {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(rollback_error(anyhow::anyhow!("project load cancelled")));
+            }
             let Some(native_id) = native_track_ids.get(persisted_id).copied() else {
                 return Err(rollback_error(anyhow::anyhow!(
                     "loaded Aux metadata references an unknown track"
@@ -366,7 +398,7 @@ impl HirariCore {
         }
 
         let native_region_ids = self.restore_project_elements(
-            &document, engine, sample_rate, &resolved_region_paths, &native_track_ids, &project_parent, &rollback_error,
+            &document, engine, sample_rate, &resolved_region_paths, &native_track_ids, &project_parent, &rollback_error, cancel,
         )?;
 
         self.finalize_loaded_project(
@@ -377,6 +409,7 @@ impl HirariCore {
             &rollback_path,
             persisted_control_room,
             &rollback_error,
+            cancel,
         )?;
         self.release_unsaved_recordings();
         Ok(())

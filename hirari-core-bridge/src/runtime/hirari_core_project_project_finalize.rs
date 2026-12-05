@@ -26,10 +26,14 @@ impl HirariCore {
         rollback_path: &std::path::Path,
         persisted_control_room: Option<crate::control_room::ControlRoomState>,
         rollback_error: F,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> anyhow::Result<()>
     where
         F: Fn(anyhow::Error) -> anyhow::Error,
     {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(rollback_error(anyhow::anyhow!("project load cancelled")));
+        }
         if (engine.get_sample_rate() - document.sample_rate).abs() > 0.5 {
             return Err(rollback_error(anyhow::anyhow!(
                 "loaded engine sample rate differs from project"

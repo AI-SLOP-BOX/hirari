@@ -3697,3 +3697,81 @@ fn expression_map_pro_order_survives_a_reload() {
         .collect();
     assert_eq!(slot_ids, vec!["pizz-slot", "legato-slot"]);
 }
+
+// A host running hydration off the UI thread can cancel a load; the
+// previous project must stay fully open either way, and an unset flag
+// must not change the ordinary load path.
+#[test]
+fn cancelled_project_load_leaves_the_previous_project_intact() {
+    let fixture = CoreProjectLoadFixture::new("load-cancelled-early");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_track_name(audio, "keep-me"));
+    let before = fixture.layout();
+    let document = fixture.document();
+    document.save_atomic(&fixture.path).unwrap();
+
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let error = fixture
+        .core
+        .load_project_v2_cancellable(&fixture.path, &cancel)
+        .expect_err("a pre-cancelled load must abort");
+    assert!(
+        error.to_string().contains("cancelled"),
+        "the refusal must name the cancellation: {error}"
+    );
+    assert_eq!(fixture.layout(), before, "nothing may have been mutated");
+
+    cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    fixture
+        .core
+        .load_project_v2_cancellable(&fixture.path, &cancel)
+        .expect("an unset flag must load normally");
+    assert_eq!(fixture.layout(), before);
+}
+
+#[test]
+fn load_cancelled_mid_import_rolls_back_to_the_previous_project() {
+    let fixture = CoreProjectLoadFixture::new("load-cancelled-mid");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_track_name(audio, "keep-me"));
+    let previous = fixture.document();
+    previous.save_atomic(&fixture.path).unwrap();
+    let wav = fixture.directory.join("load-cancel-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    for index in 0..300u32 {
+        assert!(fixture.core.add_region(
+            audio,
+            wav.to_string_lossy().as_ref(),
+            f64::from(index) * 0.01,
+        ));
+    }
+    let candidate_path = fixture.directory.join("candidate.hirari");
+    fixture.document().save_atomic(candidate_path.to_str().unwrap()).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("previous project must reload");
+    let before = fixture.layout();
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        fixture
+            .core
+            .load_project_v2_cancellable(candidate_path.to_str().unwrap(), &cancel)
+    });
+    let error = result.expect_err("the load must abort once cancelled");
+    assert!(
+        error.to_string().contains("cancelled"),
+        "the refusal must name the cancellation: {error}"
+    );
+    assert_eq!(
+        fixture.layout(),
+        before,
+        "a cancelled load must roll back to the previous project"
+    );
+}
