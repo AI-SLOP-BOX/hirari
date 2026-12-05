@@ -628,6 +628,41 @@ pub(crate) unsafe fn vari_store_scale_pitch_deviations(
     changed
 }
 
+/// Scales every segment's anchor formant deviations by `factor`
+/// (clamped to the formant limit). Pitch anchors are untouched and no
+/// integral prefix rebuild is needed (formant does not feed it).
+/// Returns the number of segments whose anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_scale_formant_deviations(
+    store: *mut HirariRegionVariAudioStore,
+    factor: f64,
+) -> usize {
+    if store.is_null() || !factor.is_finite() {
+        return 0;
+    }
+    let limit = crate::dsp_limits::MAX_FORMANT_CENTS;
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        let mut moved = false;
+        for anchor in &mut segment.anchors {
+            if !anchor.formant_cents.is_finite() {
+                continue;
+            }
+            let scaled = (anchor.formant_cents * factor).clamp(-limit, limit);
+            if (scaled - anchor.formant_cents).abs() > 1e-12 {
+                anchor.formant_cents = scaled;
+                moved = true;
+            }
+        }
+        if moved {
+            changed += 1;
+        }
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

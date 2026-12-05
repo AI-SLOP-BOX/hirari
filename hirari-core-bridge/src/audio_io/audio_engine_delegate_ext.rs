@@ -513,6 +513,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn scale_region_audio_note_formant_deviations(&self, tid: u32, rid: u32, factor: f64) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_scale_formant(host(self), tid, rid, factor, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn scale_region_audio_note_pitch_deviations(&self, tid: u32, rid: u32, factor: f64) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {

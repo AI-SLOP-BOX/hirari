@@ -812,7 +812,7 @@ pub use note_edits::{
     hirari_region_edit_note_flatten, hirari_region_edit_note_shift_formant,
     hirari_region_edit_note_shift_pitch, hirari_region_edit_note_flatten_formant,
     hirari_region_edit_note_smooth_formant, hirari_region_edit_note_scale_pitch,
-    hirari_region_note_store_restore,
+    hirari_region_edit_note_scale_formant, hirari_region_note_store_restore,
 };
 
 #[cfg(test)]
