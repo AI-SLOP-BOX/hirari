@@ -221,6 +221,32 @@ pub(crate) unsafe fn vari_store_release(store: *mut HirariRegionVariAudioStore) 
 ///
 /// # Safety
 /// `store` must be null or a valid store pointer.
+/// Nearest scale tone (in cents) to `effective_cents`; ties resolve
+/// upward, matching `TonalOrchestrator::quantize_note`.
+fn nearest_scale_tone_cents(effective_cents: f64, root_note: i32, scale_mask: u16) -> Option<f64> {
+    let root = root_note.rem_euclid(12);
+    let mut best: Option<(f64, f64)> = None;
+    for semitone in 0..=127i32 {
+        let relative = (semitone - root).rem_euclid(12) as u32;
+        if scale_mask & (1u16 << relative) == 0 {
+            continue;
+        }
+        let target = f64::from(semitone) * 100.0;
+        let distance = (target - effective_cents).abs();
+        match best {
+            None => best = Some((distance, target)),
+            Some((best_distance, best_target))
+                if distance < best_distance
+                    || (distance == best_distance && target > best_target) =>
+            {
+                best = Some((distance, target));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, target)| target)
+}
+
 pub(crate) unsafe fn vari_store_quantize_pitch(
     store: *mut HirariRegionVariAudioStore,
     root_note: i32,
@@ -229,7 +255,6 @@ pub(crate) unsafe fn vari_store_quantize_pitch(
     if store.is_null() {
         return 0;
     }
-    let root = root_note.rem_euclid(12);
     let mut changed = 0;
     for segment in &mut (*store).segments {
         let value = segment.value;
@@ -240,28 +265,10 @@ pub(crate) unsafe fn vari_store_quantize_pitch(
         if !effective.is_finite() {
             continue;
         }
-        let mut best: Option<(f64, f64)> = None;
-        for semitone in 0..=127i32 {
-            let relative = (semitone - root).rem_euclid(12) as u32;
-            if scale_mask & (1u16 << relative) == 0 {
-                continue;
-            }
-            let target = f64::from(semitone) * 100.0;
-            let distance = (target - effective).abs();
-            match best {
-                None => best = Some((distance, target)),
-                Some((best_distance, best_target))
-                    if distance < best_distance
-                        || (distance == best_distance && target > best_target) =>
-                {
-                    best = Some((distance, target));
-                }
-                _ => {}
-            }
-        }
-        let Some((distance, target)) = best else {
+        let Some(target) = nearest_scale_tone_cents(effective, root_note, scale_mask) else {
             continue;
         };
+        let distance = (target - effective).abs();
         if distance < 1e-9 {
             continue;
         }
@@ -753,6 +760,60 @@ pub(crate) unsafe fn vari_store_remove_anchor(
     segment.anchors.remove(index);
     segment.rebuild_prefix();
     true
+}
+
+/// Snaps every anchor's effective pitch (detected + offset + anchor
+/// deviation) to the nearest scale tone by adjusting only the anchor
+/// deviation, so curve peaks land on the scale even when the segment
+/// base already does. Returns the number of segments whose anchors
+/// moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_quantize_anchor_pitch(
+    store: *mut HirariRegionVariAudioStore,
+    root_note: i32,
+    scale_mask: u16,
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let limit = crate::dsp_limits::MAX_PITCH_CENTS;
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        let value = segment.value;
+        if !value.valid() {
+            continue;
+        }
+        let base = value.detected_pitch_cents + value.pitch_offset_cents;
+        if !base.is_finite() {
+            continue;
+        }
+        let mut moved = false;
+        for anchor in &mut segment.anchors {
+            if !anchor.pitch_cents.is_finite() {
+                continue;
+            }
+            let effective = base + anchor.pitch_cents;
+            let Some(target) = nearest_scale_tone_cents(effective, root_note, scale_mask) else {
+                continue;
+            };
+            let delta = target - effective;
+            if delta.abs() < 1e-9 {
+                continue;
+            }
+            let adjusted = (anchor.pitch_cents + delta).clamp(-limit, limit);
+            if (adjusted - anchor.pitch_cents).abs() > 1e-12 {
+                anchor.pitch_cents = adjusted;
+                moved = true;
+            }
+        }
+        if moved {
+            segment.rebuild_prefix();
+            changed += 1;
+        }
+    }
+    changed
 }
 
 pub(crate) unsafe fn vari_store_view(

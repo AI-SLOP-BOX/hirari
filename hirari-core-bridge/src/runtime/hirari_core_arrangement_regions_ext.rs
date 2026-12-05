@@ -294,6 +294,50 @@ impl HirariCore {
             .and_then(|engine| engine.quantize_region_audio_note_pitch(tid, rid, 0, 0xFFF))
     }
 
+    /// Snaps every anchor's effective pitch to the project scale by
+    /// adjusting anchor deviations (segment bases stay put), as one
+    /// undo step. Returns the number of segments whose anchors moved.
+    pub fn quantize_region_audio_note_anchors(&self, tid: u32, rid: u32) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        let (root_note, scale_mask) = {
+            let tonal = self.tonal.lock().ok()?;
+            (tonal.root_note, tonal.scale_type.scale_mask())
+        };
+        self.engine_opt()
+            .and_then(|engine| engine.quantize_region_audio_note_anchors(tid, rid, root_note, scale_mask))
+    }
+
+    /// Chromatic-grid variant of [`Self::quantize_region_audio_note_anchors`].
+    pub fn quantize_region_audio_note_anchors_chromatic(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.quantize_region_audio_note_anchors(tid, rid, 0, 0xFFF))
+    }
+
+    pub fn quantize_region_audio_note_anchors_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.quantize_region_audio_note_anchors(tid, rid) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_anchors\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_anchor_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn quantize_region_audio_note_pitch_chromatic_diagnostic_json(
         &self,
         tid: u32,

@@ -4125,6 +4125,49 @@ fn remove_region_audio_note_anchor_deletes_one_point() {
     assert_eq!(positions(&fixture), vec![0.5, 1.0, 1.5], "removal must undo in one step");
 }
 
+// Anchor-level quantization: curve peaks snap to the scale (or the
+// chromatic grid) by adjusting anchor deviations only.
+#[test]
+fn quantize_region_audio_note_anchors_snaps_peaks() {
+    let fixture = CoreProjectLoadFixture::new("anchor-quantize");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("anchor-quantize-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 0.0));
+    for (position, cents) in [(0.5, 40.0), (1.0, 1300.0), (1.5, 0.0)] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, 0.0, position, cents, 0.0));
+    }
+    let pitches = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0].audio_note_segments[0]
+            .anchors
+            .iter()
+            .map(|anchor| anchor.pitch_cents)
+            .collect::<Vec<_>>()
+    };
+    // Scale (C major): +40c -> C (0), +1300c (C#) -> E (1400, tie up).
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_anchors(audio, region_id),
+        Some(1)
+    );
+    assert_eq!(pitches(&fixture), vec![0.0, 1400.0, 0.0]);
+
+    fixture.core.undo();
+    assert_eq!(pitches(&fixture), vec![40.0, 1300.0, 0.0]);
+    // Chromatic: +1300c is already on-grid and stays; +40c snaps to C.
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_anchors_chromatic(audio, region_id),
+        Some(1)
+    );
+    assert_eq!(pitches(&fixture), vec![0.0, 1300.0, 0.0]);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.
