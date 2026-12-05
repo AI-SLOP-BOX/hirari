@@ -322,10 +322,15 @@ impl ProjectDocument {
             }
             comp_take_bounds.insert(take.id, (take.start_sample, take.end_sample));
         }
-        let mut sorted_segments = self.comp_segments.clone();
-        sorted_segments.sort_by_key(|segment| segment.start_sample);
-        for segment in &sorted_segments {
+        // `CompingOrchestrator::set_segments` sorts the table by start on
+        // hydration, so a document with a different order would come back
+        // rewritten. Require the canonical order at admission time.
+        let mut previous_comp_start = None;
+        for segment in &self.comp_segments {
             segment.validate()?;
+            if previous_comp_start.is_some_and(|previous| segment.start_sample < previous) {
+                bail!("comp segments are not in document order");
+            }
             let Some(&(take_start, take_end)) = comp_take_bounds.get(&segment.take_id) else {
                 bail!("comp segment references unknown take {}", segment.take_id);
             };
@@ -338,7 +343,10 @@ impl ProjectDocument {
             {
                 bail!("comp segment falls outside take {}", segment.take_id);
             }
+            previous_comp_start = Some(segment.start_sample);
         }
+        let mut sorted_segments = self.comp_segments.clone();
+        sorted_segments.sort_by_key(|segment| segment.start_sample);
         if sorted_segments.windows(2).any(|pair| {
             pair[0].start_sample.checked_add(pair[0].length_samples)
                 .is_none_or(|end| end > pair[1].start_sample)
@@ -596,6 +604,15 @@ impl ProjectDocument {
         if self.track_stacks.len() > MAX_TRACK_STACKS {
             bail!("project contains too many track stacks");
         }
+        // Hydration recreates native tracks in document order, then sorts each
+        // stack's member IDs numerically. A persisted list that does not follow
+        // this order would be rewritten on the next save.
+        let track_document_order = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (track.id, index))
+            .collect::<std::collections::HashMap<u32, usize>>();
         let mut stack_ids = HashSet::with_capacity(self.track_stacks.len());
         let mut stack_member_track_ids = HashSet::new();
         for stack in &self.track_stacks {
@@ -616,6 +633,14 @@ impl ProjectDocument {
                     || !members.insert(*track_id)
             }) {
                 bail!("track stack {} contains invalid or duplicate members", stack.id);
+            }
+            if stack.member_track_ids.windows(2).any(|pair| {
+                track_document_order[&pair[0]] >= track_document_order[&pair[1]]
+            }) {
+                bail!(
+                    "track stack {} members are not in canonical document order",
+                    stack.id
+                );
             }
             // A track may belong to more than one Stack. Only duplicates
             // within this Stack are invalid; the outer set records the union

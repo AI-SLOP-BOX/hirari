@@ -1483,6 +1483,44 @@ fn a_comp_segment_outside_its_take_is_refused_before_the_write() {
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
 
+// `CompingOrchestrator::set_segments` sorts by `start_sample` on hydration, so
+// a saved table in a different order would be rewritten on the next save.
+#[test]
+fn out_of_order_comp_segments_are_refused_before_the_write() {
+    use crate::project_contracts::{CompSegmentContract, CompTakeContract};
+    let fixture = CoreProjectLoadFixture::new("comp-order");
+    let mut document = fixture.document();
+    document.comp_takes.push(CompTakeContract {
+        id: 1,
+        name: "Take 1".to_string(),
+        start_sample: 0,
+        end_sample: 1_000,
+        regions: Vec::new(),
+    });
+    document.comp_segments = vec![
+        CompSegmentContract {
+            take_id: 1,
+            start_sample: 500,
+            length_samples: 100,
+            crossfade_samples: 0,
+        },
+        CompSegmentContract {
+            take_id: 1,
+            start_sample: 100,
+            length_samples: 100,
+            crossfade_samples: 0,
+        },
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a table the native setter would sort must be refused");
+    assert!(
+        error.to_string().contains("comp segment"),
+        "the refusal must name the comp segment order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
 // Hydration rejects an overlapping section snapshot and rolls back the whole
 // project, so this must be refused while the caller can still fix it.
 #[test]
@@ -1534,6 +1572,40 @@ fn an_empty_track_stack_is_refused_before_the_write() {
     assert!(
         error.to_string().contains("stack"),
         "the refusal must name the stack: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Hydration recreates native tracks in document order and then sorts each
+// stack's member IDs, so a list with a different order would be rewritten on
+// the next save.
+#[test]
+fn out_of_order_track_stack_members_are_refused_before_the_write() {
+    use crate::project_contracts::TrackStackContract;
+    let fixture = CoreProjectLoadFixture::new("stack-order");
+    let first = fixture.core.add_audio_track();
+    let second = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    let mut document = fixture.document();
+    assert_eq!(
+        document.tracks.iter().map(|track| track.id).collect::<Vec<_>>(),
+        vec![first, second],
+        "the fixture must create tracks in document order"
+    );
+    document.track_stacks.push(TrackStackContract {
+        id: 1,
+        name: "Out of order".to_string(),
+        member_track_ids: vec![second, first],
+        master_gain: 1.0,
+        collapsed: false,
+    });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a member list the loader would sort must be refused");
+    assert!(
+        error.to_string().contains("track stack"),
+        "the refusal must name the stack order: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
