@@ -4044,6 +4044,51 @@ fn set_region_audio_note_segment_pitch_target_solves_offset() {
     assert_eq!(offset(&fixture), 200.0);
 }
 
+// Exact formant targeting mirrors pitch targeting: the segment offset
+// becomes the requested value, out-of-limit targets refuse, and the
+// edit is one undo step.
+#[test]
+fn set_region_audio_note_segment_formant_target_sets_offset() {
+    let fixture = CoreProjectLoadFixture::new("segment-formant-target");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("formant-target-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 1.0, 0.0, 30.0));
+
+    let formant = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0].audio_note_segments[0].formant_offset_cents
+    };
+    assert!(
+        fixture
+            .core
+            .set_region_audio_note_segment_formant_target(audio, region_id, 0.0, -500.0)
+    );
+    assert_eq!(formant(&fixture), -500.0);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].formant_cents, 30.0, "anchor deviation rides along");
+    assert!(
+        !fixture
+            .core
+            .set_region_audio_note_segment_formant_target(audio, region_id, 0.0, 3000.0),
+        "out-of-limit targets must refuse"
+    );
+    assert_eq!(formant(&fixture), -500.0);
+    assert!(
+        !fixture
+            .core
+            .set_region_audio_note_segment_formant_target(audio, region_id, 9.0, 0.0)
+    );
+
+    fixture.core.undo();
+    assert_eq!(formant(&fixture), 100.0, "targeting must undo in one step");
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.

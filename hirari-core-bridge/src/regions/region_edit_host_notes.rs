@@ -930,6 +930,56 @@ pub(in crate::region_edit_host) fn note_target_pitch_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct TargetFormantContext {
+    segment_start: f64,
+    target_cents: f64,
+}
+
+unsafe extern "C" fn mutate_target_formant(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    let context = &*(context as *const TargetFormantContext);
+    crate::vari_audio::vari_store_set_segment_formant_target(
+        store,
+        context.segment_start,
+        context.target_cents,
+    )
+}
+
+pub(in crate::region_edit_host) fn note_target_formant_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    target_cents: f64,
+) -> bool {
+    if !segment_start.is_finite()
+        || segment_start < 0.0
+        || !target_cents.is_finite()
+        || target_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
+    {
+        return false;
+    }
+    let name = note_action_name("Set Audio Formant Segment", track_id, region_id);
+    let mut context = TargetFormantContext {
+        segment_start,
+        target_cents,
+    };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut TargetFormantContext as *mut c_void,
+        mutate_target_formant,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -1465,6 +1515,20 @@ pub unsafe extern "C" fn hirari_region_edit_note_set_pitch_target(
         return false;
     };
     note_target_pitch_with(&ops, host, track_id, region_id, segment_start, target_pitch)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_set_formant_target(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    target_cents: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    note_target_formant_with(&ops, host, track_id, region_id, segment_start, target_cents)
 }
 
 #[no_mangle]

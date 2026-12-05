@@ -817,6 +817,43 @@ impl HirariCore {
         }
     }
 
+    /// Sets one segment's formant offset to exactly `target_cents`
+    /// (clamped range ±2400), as one undo step. Anchor deviations are
+    /// relative and ride along. Refuses out-of-limit targets.
+    pub fn set_region_audio_note_segment_formant_target(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        target_cents: f64,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !target_cents.is_finite()
+            || target_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
+        {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.set_region_audio_note_segment_formant_target(tid, rid, segment_start, target_cents))
+    }
+
+    pub fn set_region_audio_note_segment_formant_target_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        target_cents: f64,
+    ) -> String {
+        if self.set_region_audio_note_segment_formant_target(tid, rid, segment_start, target_cents) {
+            format!("{{\"ok\":true,\"operation\":\"set_region_audio_note_segment_formant_target\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_segment_formant_target_rejected\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

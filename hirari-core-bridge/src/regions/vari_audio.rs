@@ -694,6 +694,34 @@ pub(crate) unsafe fn vari_store_set_segment_pitch_target(
     true
 }
 
+/// Sets the named segment's formant offset to exactly
+/// `target_cents`, refusing out-of-limit targets without changes.
+/// Anchor deviations are relative and ride along.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_set_segment_formant_target(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    target_cents: f64,
+) -> bool {
+    if store.is_null() || !segment_start.is_finite() || !target_cents.is_finite() {
+        return false;
+    }
+    if target_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS {
+        return false;
+    }
+    let segments = &mut (*store).segments;
+    let Some(segment) = segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return false;
+    };
+    segment.value.formant_offset_cents = target_cents;
+    true
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,
