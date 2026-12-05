@@ -3846,6 +3846,56 @@ fn flatten_region_audio_note_formant_zeroes_deviations_keeps_pitch() {
     assert_eq!(formants, vec![10.0, 30.0, 10.0], "flatten must undo in one step");
 }
 
+// Formant smoothing: one [1,2,1]/4 pass over anchor formant deviations
+// (endpoints fixed), pitch anchors untouched, one undo step.
+#[test]
+fn smooth_region_audio_note_formant_softens_anchor_jitter() {
+    let fixture = CoreProjectLoadFixture::new("segment-smooth-formant");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("smooth-formant-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 4.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 3.0, 3.5, 0.0, 80.0));
+    for (position, pitch, formant) in [(0.5, 100.0, 10.0), (1.0, 0.0, 50.0), (1.5, 100.0, 10.0)] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, 0.0, position, pitch, formant));
+    }
+
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_formant(audio, region_id),
+        Some(1)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let formants: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.formant_cents)
+        .collect();
+    assert_eq!(formants, vec![10.0, 30.0, 10.0]);
+    let pitches: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    assert_eq!(pitches, vec![100.0, 0.0, 100.0], "pitch anchors must survive");
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let formants: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.formant_cents)
+        .collect();
+    assert_eq!(formants, vec![10.0, 50.0, 10.0], "smooth must undo in one step");
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.

@@ -513,6 +513,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn smooth_region_audio_note_formant(&self, tid: u32, rid: u32) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_smooth_formant(host(self), tid, rid, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn flatten_region_audio_note_formant(&self, tid: u32, rid: u32) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {

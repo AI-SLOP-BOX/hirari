@@ -674,6 +674,34 @@ impl HirariCore {
         }
     }
 
+    /// Smooths every segment's anchor formant curve on the region with
+    /// one [1, 2, 1] / 4 pass (endpoints and pitch anchors untouched),
+    /// as one undo step. Returns the number of segments whose anchors
+    /// moved, or `None` when unavailable.
+    pub fn smooth_region_audio_note_formant(&self, tid: u32, rid: u32) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.smooth_region_audio_note_formant(tid, rid))
+    }
+
+    pub fn smooth_region_audio_note_formant_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.smooth_region_audio_note_formant(tid, rid) {
+            Some(smoothed) => format!(
+                "{{\"ok\":true,\"operation\":\"smooth_region_audio_note_formant\",\"track_id\":{},\"region_id\":{},\"smoothed\":{}}}",
+                tid, rid, smoothed
+            ),
+            None => {
+                "{\"code\":\"audio_note_formant_smooth_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))
