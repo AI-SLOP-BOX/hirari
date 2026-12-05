@@ -66,6 +66,7 @@ pub trait TrackEditExt {
     fn freeze_track_to_project_end(&self, tid: u32, sample_rate: u32) -> bool;
     fn get_plugin_state(&self, tid: u32, plugin_index: u32) -> Vec<u8>;
     fn set_plugin_state(&self, tid: u32, plugin_index: u32, state: &[u8]) -> bool;
+    fn set_plugin_gui_state(&self, tid: u32, plugin_index: u32, state: &[u8]) -> bool;
     fn set_plugin_automation(
         &self,
         tid: u32,
@@ -224,6 +225,18 @@ impl TrackEditExt for crate::AudioEngine {
     fn set_plugin_state(&self, tid: u32, plugin_index: u32, state: &[u8]) -> bool {
         unsafe {
             plugin_edit_host::hirari_plugin_edit_set_state(
+                host(self),
+                tid,
+                plugin_index,
+                state.as_ptr(),
+                state.len(),
+            )
+        }
+    }
+
+    fn set_plugin_gui_state(&self, tid: u32, plugin_index: u32, state: &[u8]) -> bool {
+        unsafe {
+            plugin_edit_host::hirari_plugin_edit_set_gui_state(
                 host(self),
                 tid,
                 plugin_index,

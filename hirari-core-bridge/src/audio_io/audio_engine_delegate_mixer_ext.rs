@@ -425,6 +425,17 @@ impl crate::AudioEngine {
     pub fn clear_region_processing(&self, tid: u32, rid: u32) -> bool {
         crate::region_processing_ops::clear_region_processing(host(self), tid, rid)
     }
+    /// Installs a saved processing history in one publication. Load owns the
+    /// whole table for a region, so the per-step entry point above would
+    /// publish the track once per step.
+    pub fn set_region_processing_history(
+        &self,
+        tid: u32,
+        rid: u32,
+        steps: &[(u32, &str, f32, bool)],
+    ) -> bool {
+        crate::region_processing_ops::set_region_processing(host(self), tid, rid, steps)
+    }
     pub fn set_automation_record_mode(&self, mode: u32) -> bool {
         let host = crate::engine_event_ops::host_from_core(self.get_core());
         crate::engine_event_ops::set_automation_record_mode(host, mode)

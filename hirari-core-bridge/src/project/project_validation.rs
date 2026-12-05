@@ -771,6 +771,25 @@ impl ProjectDocument {
             if !region_ids.insert(region.id) {
                 bail!("duplicate region id {}", region.id,);
             }
+            // A reload installs the saved table through the native history
+            // store, which refuses a zero id, an empty or oversized
+            // operation, a non-finite parameter, and a table past its cap.
+            // The step id is the project-facing identity, so it has to be
+            // unique inside its region for an edit to name one step.
+            if region.processing_history.len() > crate::region_processing_history::STEP_CAP {
+                bail!("region {} has too many processing steps", region.id);
+            }
+            let mut step_ids = HashSet::with_capacity(region.processing_history.len());
+            for step in &region.processing_history {
+                if step.id == 0
+                    || step.operation.is_empty()
+                    || step.operation.len() > crate::region_processing_history::OPERATION_MAX
+                    || !step.parameter.is_finite()
+                    || !step_ids.insert(step.id)
+                {
+                    bail!("region {} has an invalid processing step", region.id);
+                }
+            }
             region_track_ids.insert(region.id, region.track_id);
         }
         if self.warp_markers.len() > MAX_PROJECT_WARP_MARKERS {

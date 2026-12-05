@@ -259,6 +259,33 @@ impl HirariCore {
                     &warp_transients
                 )
             );
+            // The processing history is the record of the destructive steps
+            // already applied to this region's audio. The native path
+            // (`native_project_hydrate_regions`) restored it; this one did
+            // not, so every save after a reload wrote the table back empty and
+            // silently erased the user's step list.
+            if !region.processing_history.is_empty() {
+                let steps = region
+                    .processing_history
+                    .iter()
+                    .map(|step| {
+                        (
+                            step.id,
+                            step.operation.as_str(),
+                            step.parameter,
+                            step.enabled,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                restore_step!(
+                    "processing_history",
+                    engine.set_region_processing_history(
+                        native_track_id,
+                        native_region.id,
+                        &steps
+                    )
+                );
+            }
         }
 
         // Sidechain routes are logical project data; their runtime buffers

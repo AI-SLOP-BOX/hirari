@@ -12,8 +12,8 @@
 // header carried a third copy with a 128-byte limit instead of 256.
 // ============================================================
 
-const STEP_CAP: usize = 4096;
-const OPERATION_MAX: usize = 256;
+pub(crate) const STEP_CAP: usize = 4096;
+pub(crate) const OPERATION_MAX: usize = 256;
 
 /// One processing step as it crosses the boundary. `operation` is borrowed for
 /// the duration of the call and copied into the store.

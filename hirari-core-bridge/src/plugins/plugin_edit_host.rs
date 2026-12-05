@@ -23,9 +23,9 @@ use crate::effect_chain_host::{
     hirari_effect_chain_add_builtin, hirari_effect_chain_add_sandbox, hirari_effect_chain_bypass,
     hirari_effect_chain_buffer_free, hirari_effect_chain_count, hirari_effect_chain_move,
     hirari_effect_chain_node_kind, hirari_effect_chain_parameter,
-    hirari_effect_chain_processor_state, hirari_effect_chain_processor_state_restore,
-    hirari_effect_chain_remove, hirari_effect_chain_restore, hirari_effect_chain_set_bypass,
-    hirari_effect_chain_set_parameter,
+    hirari_effect_chain_processor_gui_state_restore, hirari_effect_chain_processor_state,
+    hirari_effect_chain_processor_state_restore, hirari_effect_chain_remove,
+    hirari_effect_chain_restore, hirari_effect_chain_set_bypass, hirari_effect_chain_set_parameter,
 };
 use crate::engine_session::{handle_of_host, H_UNDO};
 use crate::track_session::TrackSession;
@@ -595,6 +595,47 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_state(
     chain_edit(host, track_id, |chain, _| {
         let applied = unsafe {
             hirari_effect_chain_processor_state_restore(chain, plugin_index, bytes.as_ptr(), bytes.len())
+        };
+        (applied, applied)
+    })
+    .unwrap_or(false)
+}
+
+/// Restores a processor's editor-only state without touching its audio state.
+///
+/// A saved project keeps two blobs per insert: the processor state, which the
+/// plugin owns, and the GUI state, which is the editor's own layout. Project
+/// load restores the first through `hirari_plugin_edit_set_state` and used to
+/// drop the second, so every save after a reload wrote it back empty.
+///
+/// # Safety
+/// `state` is readable for `size` bytes when `size` is non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_plugin_edit_set_gui_state(
+    host: *mut c_void,
+    track_id: u32,
+    plugin_index: u32,
+    state: *const u8,
+    size: usize,
+) -> bool {
+    // Matches the chain host's own ceiling, so the refusal happens here rather
+    // than after the pointer has been handed across.
+    if size > 1024 * 1024 || (size != 0 && state.is_null()) {
+        return false;
+    }
+    let bytes = if size == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(state, size) }
+    };
+    chain_edit(host, track_id, |chain, _| {
+        let applied = unsafe {
+            hirari_effect_chain_processor_gui_state_restore(
+                chain,
+                plugin_index,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
         };
         (applied, applied)
     })

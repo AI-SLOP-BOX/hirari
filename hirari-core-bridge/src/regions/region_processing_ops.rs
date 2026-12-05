@@ -40,3 +40,38 @@ pub fn clear_region_processing(host: *mut c_void, tid: u32, rid: u32) -> bool {
     };
     hirari_region_store_clear_processing(session.track(), rid)
 }
+
+/// Replaces a region's whole processing history with a saved table.
+///
+/// Project load owns every step for a region, so it installs the table in one
+/// call: appending one at a time would publish the track's render inputs once
+/// per step. The store still applies its own admissibility policy to each
+/// entry and rejects the whole call if any step fails it.
+pub fn set_region_processing(
+    host: *mut c_void,
+    tid: u32,
+    rid: u32,
+    steps: &[(u32, &str, f32, bool)],
+) -> bool {
+    let Some(session) = TrackSession::open(host, tid) else {
+        return false;
+    };
+    let entries: Vec<HirariEventStep> = steps
+        .iter()
+        .map(|(id, operation, parameter, enabled)| HirariEventStep {
+            id: *id,
+            operation: operation.as_ptr(),
+            operation_len: operation.len(),
+            parameter: *parameter,
+            enabled: *enabled,
+        })
+        .collect();
+    unsafe {
+        crate::region_store::hirari_region_store_set_processing(
+            session.track(),
+            rid,
+            entries.as_ptr(),
+            entries.len(),
+        )
+    }
+}

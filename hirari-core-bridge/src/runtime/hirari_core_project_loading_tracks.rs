@@ -277,6 +277,18 @@ impl HirariCore {
                         }
                     }
                 }
+                // The editor's own state is positional by slot for both kinds
+                // of insert, so it is offered once here rather than in each
+                // branch above. This is best-effort on purpose: the blob is
+                // editor layout, never audio state, so a processor that will
+                // not take it must not cost the user the project. The native
+                // load path (`native_project_hydrate_plugins`) hands it over
+                // the same way and ignores the result for the same reason.
+                if let Some(state) = track.plugin_gui_states.get(plugin_index) {
+                    if !state.is_empty() {
+                        let _ = engine.set_plugin_gui_state(native_id, plugin_index as u32, state);
+                    }
+                }
             }
             for (parameter_id, points) in [
                 (0u32, &track.volume_automation),

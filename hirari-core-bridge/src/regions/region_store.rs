@@ -688,7 +688,54 @@ pub unsafe extern "C" fn hirari_region_store_append_processing(
 
 }
 
-
+/// Installs a whole processing history, replacing whatever the region carries.
+///
+/// Project load owns the entire table for a region, so appending step by step
+/// through `hirari_region_store_append_processing` would publish the track's
+/// render inputs once per step. The admissibility policy is unchanged because
+/// every step still goes through the same `append`; only the publication is
+/// batched, so a region with N steps costs one publish instead of N.
+///
+/// # Safety
+/// `steps` is readable for `count` `HirariEventStep` values. Each step's
+/// `operation` is readable for its own length.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_store_set_processing(
+    key: *mut c_void,
+    region_id: u32,
+    steps: *const HirariEventStep,
+    count: usize,
+) -> bool {
+    if count != 0 && steps.is_null() {
+        return false;
+    }
+    let Ok(mut tracks) = store().lock() else {
+        return false;
+    };
+    let Some(track) = tracks.iter_mut().find(|stored| stored.host == key) else {
+        return false;
+    };
+    let Some(index) = entry_index(track, region_id) else {
+        return false;
+    };
+    let history = track.entries[index].history;
+    unsafe { hirari_region_processing_history_reset(history) };
+    let incoming = unsafe { slice::from_raw_parts(steps, count) };
+    for step in incoming {
+        if unsafe { !hirari_region_processing_history_append(history, *step) } {
+            // Leave the region empty rather than half restored: the loader
+            // treats a rejected history as a failed project and discards the
+            // whole transaction.
+            unsafe { hirari_region_processing_history_reset(history) };
+            return false;
+        }
+    }
+    if count > 0 {
+        invalidate_frozen(track.host);
+        publish(track);
+    }
+    true
+}
 
 #[cfg(test)]
 

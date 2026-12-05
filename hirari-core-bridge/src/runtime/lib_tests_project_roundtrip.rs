@@ -2337,3 +2337,106 @@ fn a_plugin_instance_with_state_the_track_does_not_carry_is_refused_before_the_w
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// The native load path (`native_project_hydrate_regions`) restores a region's
+// processing history, but the JSON project path did not. Since the save path
+// reads the table back out of the native store, the first save after a reload
+// wrote it out empty: the user's step list disappeared without a diagnostic.
+#[test]
+fn region_processing_history_survives_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("region-history");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-history-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].processing_history = vec![
+        crate::project::ProjectEventStep {
+            id: 11,
+            operation: "normalize".into(),
+            parameter: 0.75,
+            enabled: true,
+        },
+        crate::project::ProjectEventStep {
+            id: 12,
+            operation: "reverse".into(),
+            parameter: 0.0,
+            enabled: false,
+        },
+    ];
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let resaved = fixture.document();
+    let steps = &resaved.regions[0].processing_history;
+    assert_eq!(steps.len(), 2, "both steps must come back");
+    assert_eq!(steps[0].id, 11);
+    assert_eq!(steps[0].operation, "normalize");
+    assert_eq!(steps[0].parameter, 0.75);
+    assert!(steps[0].enabled);
+    assert_eq!(steps[1].id, 12);
+    assert_eq!(steps[1].operation, "reverse");
+    assert!(!steps[1].enabled);
+}
+
+#[test]
+fn an_invalid_region_processing_step_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("region-history-invalid");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-history-invalid-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].processing_history = vec![crate::project::ProjectEventStep {
+        id: 0,
+        operation: "normalize".into(),
+        parameter: 0.5,
+        enabled: true,
+    }];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a zero step id must be refused");
+    assert!(
+        error.to_string().contains("processing step"),
+        "the refusal must name the processing step: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// The editor state blob is layout, never audio state. The chain's node kinds
+// currently hold none, so the restore is a no-op, but a project that carries
+// one must still open: a processor that refuses the blob cannot be allowed to
+// cost the user the whole project.
+#[test]
+fn a_saved_plugin_gui_state_does_not_block_the_reload() {
+    let fixture = CoreProjectLoadFixture::new("plugin-gui-state");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the track must be in the document");
+    track.plugin_gui_states[0] = b"editor-layout".to_vec();
+    let instance = document
+        .plugin_instances
+        .iter_mut()
+        .find(|plugin| plugin.track_id == audio)
+        .expect("the plugin instance must be in the document");
+    instance.gui_state = b"editor-layout".to_vec();
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("an editor state blob must not block the reload");
+}
