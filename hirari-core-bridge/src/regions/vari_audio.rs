@@ -898,6 +898,55 @@ pub(crate) unsafe fn vari_store_move_segment(
     true
 }
 
+/// Applies planned anchor position moves `(old_position, new_position)`
+/// to the segment starting at `segment_start`, then renormalizes the
+/// segment's anchors (sort/dedup/drop out-of-bounds) and rebuilds its
+/// integral prefix. Moves landing outside the segment bounds or naming
+/// unknown anchors are skipped. Returns the number of anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_snap_anchor_positions(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    moves: &[(f64, f64)],
+) -> usize {
+    if store.is_null() || !segment_start.is_finite() {
+        return 0;
+    }
+    let segments = &mut (*store).segments;
+    let Some(segment) = segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return 0;
+    };
+    let mut moved = 0;
+    for &(old_position, new_position) in moves {
+        if !old_position.is_finite() || !new_position.is_finite() {
+            continue;
+        }
+        if new_position < segment.value.start_seconds || new_position > segment.value.end_seconds {
+            continue;
+        }
+        if let Some(anchor) = segment
+            .anchors
+            .iter_mut()
+            .find(|anchor| (anchor.position_seconds - old_position).abs() < 1e-9)
+        {
+            if (anchor.position_seconds - new_position).abs() > 1e-12 {
+                anchor.position_seconds = new_position;
+                moved += 1;
+            }
+        }
+    }
+    if moved > 0 {
+        segment.normalize();
+        segment.rebuild_prefix();
+    }
+    moved
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

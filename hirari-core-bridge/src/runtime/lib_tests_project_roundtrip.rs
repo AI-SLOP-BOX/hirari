@@ -4207,6 +4207,49 @@ fn move_region_audio_note_segment_translates_anchors() {
     assert_eq!(segments[0].anchors[0].position_seconds, 0.25);
 }
 
+// Anchor timing quantization: anchor positions snap to the beat grid
+// through the tempo map as one undo step.
+#[test]
+fn quantize_region_audio_note_anchor_timing_snaps_positions() {
+    let fixture = CoreProjectLoadFixture::new("anchor-timing-quantize");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_tempo(120.0));
+    let wav = fixture.directory.join("anchor-timing-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 0.0));
+    for position in [0.12, 0.28, 0.9] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, 0.0, position, 10.0, 0.0));
+    }
+    let positions = |fixture: &CoreProjectLoadFixture| {
+        // Anchors at the segment start (0.0 after snapping) may be
+        // merged by normalization; read through the layout instead.
+        fixture.document().regions[0].audio_note_segments[0]
+            .anchors
+            .iter()
+            .map(|anchor| anchor.position_seconds)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_anchor_timing(audio, region_id, 0.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_anchor_timing(audio, region_id, 0.5),
+        Some(3)
+    );
+    assert_eq!(positions(&fixture), vec![0.0, 0.25, 1.0]);
+
+    fixture.core.undo();
+    assert_eq!(positions(&fixture), vec![0.12, 0.28, 0.9], "quantize must undo in one step");
+}
+
 // Anchor removal completes the anchor trio (set/move/remove): deleting
 // one anchor leaves the rest, refuses unknown positions, and undoes
 // as one step.

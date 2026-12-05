@@ -513,6 +513,19 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn snap_region_audio_note_anchor_positions(&self, tid: u32, rid: u32, plan: &[(f64, f64, f64)]) -> Option<usize> {
+        let flat: Vec<f64> = plan.iter().flat_map(|(a, b, c)| [*a, *b, *c]).collect();
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_snap_anchor_positions(
+                host(self), tid, rid,
+                if flat.is_empty() { std::ptr::null() } else { flat.as_ptr() },
+                plan.len(), &mut changed,
+            )
+        };
+        applied.then_some(changed)
+    }
+
     pub fn move_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, delta_seconds: f64) -> bool {
         unsafe { region_edit_host::hirari_region_edit_note_move_segment(host(self), tid, rid, segment_start, delta_seconds) }
     }
