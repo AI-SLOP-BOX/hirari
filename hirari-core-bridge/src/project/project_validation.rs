@@ -211,6 +211,16 @@ impl ProjectDocument {
             bail!("project contains too many feedback routes");
         }
         let track_ids: HashSet<u32> = self.tracks.iter().map(|track| track.id).collect();
+        // Several persisted tables are rebuilt by hydration in document
+        // track order (layout routes are written per track, freeze
+        // artifacts are collected per track). Their canonical order is
+        // defined by this map, so it is built once up front.
+        let track_document_order = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (track.id, index))
+            .collect::<std::collections::HashMap<u32, usize>>();
         let bus_track_ids: HashSet<u32> = self
             .tracks
             .iter()
@@ -272,6 +282,19 @@ impl ProjectDocument {
                 bail!("invalid or duplicate sidechain route");
             }
         }
+        // The layout writer emits sidechain routes grouped by destination
+        // track in document order, and `from_layout_json` collects them in
+        // that order. An interleaved table would be applied to the native
+        // store in file order and then written back regrouped, so require
+        // the canonical grouping at admission time.
+        let mut previous_sidechain_destination = None;
+        for route in &self.sidechain_routes {
+            let position = track_document_order[&route.destination_id];
+            if previous_sidechain_destination.is_some_and(|previous| position < previous) {
+                bail!("sidechain routes are not in canonical destination-track order");
+            }
+            previous_sidechain_destination = Some(position);
+        }
         let mut feedback_keys = HashSet::with_capacity(self.feedback_routes.len());
         for route in &self.feedback_routes {
             if route.source_id == 0
@@ -285,6 +308,17 @@ impl ProjectDocument {
             {
                 bail!("invalid or duplicate feedback route");
             }
+        }
+        // Feedback routes are written per source track, mirroring the
+        // sidechain grouping above: an interleaved table would come back
+        // regrouped by source track on the next save.
+        let mut previous_feedback_source = None;
+        for route in &self.feedback_routes {
+            let position = track_document_order[&route.source_id];
+            if previous_feedback_source.is_some_and(|previous| position < previous) {
+                bail!("feedback routes are not in canonical source-track order");
+            }
+            previous_feedback_source = Some(position);
         }
         // Audio connections and sidechain dependencies share one native PDC
         // graph. A cycle that only appears when both lists are combined would
@@ -330,6 +364,17 @@ impl ProjectDocument {
             if total_freeze_bytes > MAX_FREEZE_CACHE_BYTES {
                 bail!("freeze cache budget exceeded");
             }
+        }
+        // Freeze artifacts are derived from the native layout one per
+        // frozen track, in document track order. A table in any other
+        // order would be rewritten by the next save's derivation.
+        let mut previous_freeze_position = None;
+        for artifact in &self.freeze_artifacts {
+            let position = track_document_order[&artifact.track_id];
+            if previous_freeze_position.is_some_and(|previous| position <= previous) {
+                bail!("freeze artifacts are not in canonical track order");
+            }
+            previous_freeze_position = Some(position);
         }
         let mut comp_take_ids = HashSet::with_capacity(self.comp_takes.len());
         let mut comp_take_bounds = std::collections::HashMap::with_capacity(self.comp_takes.len());
@@ -633,12 +678,6 @@ impl ProjectDocument {
         // Hydration recreates native tracks in document order, then sorts each
         // stack's member IDs numerically. A persisted list that does not follow
         // this order would be rewritten on the next save.
-        let track_document_order = self
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(index, track)| (track.id, index))
-            .collect::<std::collections::HashMap<u32, usize>>();
         let mut stack_ids = HashSet::with_capacity(self.track_stacks.len());
         let mut stack_member_track_ids = HashSet::new();
         for stack in &self.track_stacks {
@@ -756,11 +795,23 @@ impl ProjectDocument {
             previous_aux_position = Some(position);
         }
         let mut vca_ids = HashSet::with_capacity(self.vca_groups.len());
+        let mut previous_vca_id = None;
         for group in &self.vca_groups {
             group.validate()?;
             if !vca_ids.insert(group.id) || group.track_ids.iter().any(|id| !track_ids.contains(id)) {
                 bail!("VCA group {} contains an invalid or duplicate track", group.id);
             }
+            // The native VCA snapshot sorts groups by id, and the save
+            // snapshot drops groups with no member tracks. A table in any
+            // other order (or with an empty group) would come back
+            // rewritten after a reload.
+            if group.track_ids.is_empty() {
+                bail!("VCA group {} has no member tracks", group.id);
+            }
+            if previous_vca_id.is_some_and(|previous| group.id <= previous) {
+                bail!("VCA groups are not in canonical id order");
+            }
+            previous_vca_id = Some(group.id);
         }
 
         // Region IDs cross the FFI boundary without a track namespace. Keep
@@ -768,6 +819,11 @@ impl ProjectDocument {
         // wrong region when tracks are reordered or hydrated incrementally.
         let mut region_ids = HashSet::with_capacity(self.regions.len());
         let mut region_track_ids = std::collections::HashMap::with_capacity(self.regions.len());
+        // A canonical save writes regions grouped by track in document
+        // order, each track's regions sorted by start (the region store
+        // inserts sorted by timeline start). Any other arrangement is
+        // regrouped/re-sorted on load and the next save would rewrite it.
+        let mut previous_region_order = None;
         for region in &self.regions {
             if region.id == 0 {
                 bail!("region id must be non-zero");
@@ -775,6 +831,11 @@ impl ProjectDocument {
             if !track_ids.contains(&region.track_id) {
                 bail!("region {} references an unknown track", region.id);
             }
+            let region_order = (track_document_order[&region.track_id], region.start);
+            if previous_region_order.is_some_and(|previous| region_order < previous) {
+                bail!("project regions are not in canonical track/start order");
+            }
+            previous_region_order = Some(region_order);
             let region_path = std::path::Path::new(&region.path);
             if region.path.trim().is_empty()
                 || region.path.contains('\0')

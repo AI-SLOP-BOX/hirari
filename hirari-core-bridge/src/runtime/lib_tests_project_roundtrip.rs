@@ -3247,3 +3247,247 @@ fn engine_made_region_edits_survive_the_full_save_load_cycle() {
         Some(1)
     );
 }
+
+// The native VCA snapshot sorts groups by id, so a table in any other
+// order would come back reordered from a reload and rewrite the file.
+#[test]
+fn vca_groups_out_of_id_order_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("vca-order");
+    let audio = fixture.core.add_audio_track();
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+    let mut document = fixture.document();
+    document.vca_groups = vec![
+        crate::project_contracts::VcaGroupContract {
+            id: 20,
+            gain: 1.0,
+            track_ids: vec![audio],
+        },
+        crate::project_contracts::VcaGroupContract {
+            id: 9,
+            gain: 1.0,
+            track_ids: vec![midi],
+        },
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a VCA table the native snapshot would sort must be refused");
+    assert!(
+        error.to_string().contains("canonical id order"),
+        "the refusal must name the VCA order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// The save snapshot drops memberless VCA groups, so one in a saved
+// document would silently vanish on the next save.
+#[test]
+fn a_vca_group_with_no_members_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("vca-empty");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    document.vca_groups = vec![crate::project_contracts::VcaGroupContract {
+        id: 9,
+        gain: 1.0,
+        track_ids: vec![],
+    }];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a memberless VCA group must be refused");
+    assert!(
+        error.to_string().contains("VCA group 9"),
+        "the refusal must name the VCA group: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// The layout writer emits sidechain routes grouped by destination track
+// in document order and the loader collects them back in that order, so
+// an interleaved table would be rewritten by a reload.
+#[test]
+fn interleaved_sidechain_routes_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("sidechain-order");
+    let first = fixture.core.add_audio_track();
+    let second = fixture.core.add_audio_track();
+    let third = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    assert_ne!(third, 0);
+    let mut document = fixture.document();
+    let route = |source_id, destination_id, plugin_index| {
+        crate::project_contracts::SidechainRouteContract {
+            source_id,
+            destination_id,
+            plugin_index,
+            tap_point: 2,
+        }
+    };
+    document.sidechain_routes = vec![
+        route(first, second, 0),
+        route(first, third, 0),
+        route(third, second, 1),
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an interleaved sidechain table must be refused");
+    assert!(
+        error.to_string().contains("canonical destination-track order"),
+        "the refusal must name the sidechain order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Same regrouping for feedback routes, grouped by source track.
+#[test]
+fn interleaved_feedback_routes_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("feedback-order");
+    let first = fixture.core.add_audio_track();
+    let second = fixture.core.add_audio_track();
+    let third = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    assert_ne!(third, 0);
+    let mut document = fixture.document();
+    let route = |source_id, destination_id| crate::project_contracts::FeedbackRouteContract {
+        source_id,
+        destination_id,
+        gain: 1.0,
+    };
+    document.feedback_routes = vec![
+        route(second, first),
+        route(first, second),
+        route(second, third),
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an interleaved feedback table must be refused");
+    assert!(
+        error.to_string().contains("canonical source-track order"),
+        "the refusal must name the feedback order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Freeze artifacts are derived one per frozen track in document order,
+// so a table in any other order would be rewritten by the next save.
+#[test]
+fn freeze_artifacts_out_of_track_order_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("freeze-order");
+    let first = fixture.core.add_audio_track();
+    let second = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    let mut document = fixture.document();
+    let sample_rate = document.sample_rate.round() as u32;
+    let artifact = |track_id| crate::project_contracts::FreezeArtifactContract {
+        track_id,
+        project_generation: 1,
+        audio_generation: 1,
+        total_samples: 4_800,
+        sample_rate,
+        path: format!("freeze-{track_id}.wav"),
+        content_checksum: 1,
+    };
+    document.freeze_artifacts = vec![artifact(second), artifact(first)];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an out-of-order freeze table must be refused");
+    assert!(
+        error.to_string().contains("canonical track order"),
+        "the refusal must name the freeze order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// A canonical save writes regions grouped by track in document order,
+// each track's regions sorted by start (the region store inserts sorted
+// by timeline start). A reversed table would be regrouped and re-sorted
+// on load, rewriting the file on the next save.
+#[test]
+fn regions_out_of_canonical_order_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("region-order");
+    let first = fixture.core.add_audio_track();
+    let second = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    let wav = fixture.directory.join("region-order-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    let path = wav.to_string_lossy();
+    assert!(fixture.core.add_region(second, path.as_ref(), 0.0));
+    assert!(fixture.core.add_region(first, path.as_ref(), 0.0));
+    let mut document = fixture.document();
+    assert_eq!(document.regions.len(), 2);
+    document.regions.reverse();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a reversed region table must be refused");
+    assert!(
+        error.to_string().contains("canonical track/start order"),
+        "the refusal must name the region order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn regions_out_of_start_order_within_a_track_are_refused() {
+    let fixture = CoreProjectLoadFixture::new("region-start-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-start-order-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    let path = wav.to_string_lossy();
+    assert!(fixture.core.add_region(audio, path.as_ref(), 0.0));
+    assert!(fixture.core.add_region(audio, path.as_ref(), 1.0));
+    let mut document = fixture.document();
+    assert_eq!(document.regions.len(), 2);
+    document.regions.reverse();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a start-reversed region table must be refused");
+    assert!(
+        error.to_string().contains("canonical track/start order"),
+        "the refusal must name the region order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Two regions can share a start on one track. The store inserts sorted
+// by start, and equal starts must keep insertion order: a binary-search
+// insert lands at an arbitrary equal position, so the pair swapped on
+// every reload and the region table never reached a fixed point.
+#[test]
+fn same_start_regions_keep_their_order_across_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("region-same-start");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let long_wav = fixture.directory.join("region-same-start-long.wav");
+    write_test_tone_wav(&long_wav, 48_000, 4_800);
+    let short_wav = fixture.directory.join("region-same-start-short.wav");
+    write_test_tone_wav(&short_wav, 48_000, 2_400);
+    assert!(fixture
+        .core
+        .add_region(audio, long_wav.to_string_lossy().as_ref(), 0.0));
+    assert!(fixture
+        .core
+        .add_region(audio, short_wav.to_string_lossy().as_ref(), 0.0));
+    let lengths = |document: &crate::project::ProjectDocument| {
+        document
+            .regions
+            .iter()
+            .map(|region| region.length)
+            .collect::<Vec<_>>()
+    };
+    let document = fixture.document();
+    let before = lengths(&document);
+    assert_eq!(before.len(), 2);
+    assert!(before[0] > before[1], "long region must come first: {before:?}");
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let reloaded = fixture.document();
+    assert_eq!(lengths(&reloaded), before);
+}

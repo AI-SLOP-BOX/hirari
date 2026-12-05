@@ -161,7 +161,7 @@ mod media_;
         time_signature_events,
     )?;
 
-    let MediaImportOutcome { regions, mut warp_markers, midi_notes, embedded_media_count } =
+    let MediaImportOutcome { mut regions, mut warp_markers, midi_notes, embedded_media_count } =
         import_content(
             &mut archive,
             arrangement,
@@ -217,6 +217,20 @@ mod media_;
         }
     }
     warp_markers.sort_by_key(|marker| (marker.region_id, marker.timeline_sample));
+    // Canonical Hirari region order is track document order, then start.
+    // A DAWproject lists clips in file order, which need not agree, and
+    // the document validator would refuse the unsorted table.
+    let track_positions = tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| (track.id, index))
+        .collect::<std::collections::HashMap<u32, usize>>();
+    regions.sort_by_key(|region| {
+        (
+            track_positions.get(&region.track_id).copied().unwrap_or(usize::MAX),
+            region.start,
+        )
+    });
     let document = ProjectDocument {
         schema_version: crate::project::PROJECT_SCHEMA_VERSION,
         contract_version: crate::project_contracts::PROJECT_CONTRACT_VERSION,

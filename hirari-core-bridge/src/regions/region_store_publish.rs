@@ -56,10 +56,13 @@ pub(crate) fn finish_insert(
         history,
         stretch: None,
     };
+    // Insert after any regions starting at the same sample. A plain
+    // binary search lands at an arbitrary equal-start position, so two
+    // regions sharing a start would swap order on every reload and the
+    // saved region table would never reach a fixed point.
     let position = track
         .entries
-        .binary_search_by_key(&entry.state.start, |region| region.state.start)
-        .unwrap_or_else(|position| position);
+        .partition_point(|region| region.state.start <= entry.state.start);
     track.entries.insert(position, entry);
     true
 }

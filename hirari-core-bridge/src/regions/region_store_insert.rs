@@ -29,7 +29,9 @@ pub(crate) fn transfer_region(
     let mut entry = tracks[source].entries.remove(index);
     entry.state.start = edit.state.start;
     entry.state.base_start = edit.state.base_start;
-    let index = tracks[destination].entries.partition_point(|item| item.state.start < entry.state.start);
+    // Same stable-insert rule as `finish_insert`: land after equal starts
+    // so a transferred region does not leapfrog existing ones on reload.
+    let index = tracks[destination].entries.partition_point(|item| item.state.start <= entry.state.start);
     tracks[destination].entries.insert(index, entry);
     invalidate_frozen(tracks[source].host);
     invalidate_frozen(tracks[destination].host);
