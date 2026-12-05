@@ -880,6 +880,56 @@ pub(in crate::region_edit_host) fn note_scale_formant_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct TargetPitchContext {
+    segment_start: f64,
+    target_pitch_cents: f64,
+}
+
+unsafe extern "C" fn mutate_target_pitch(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    let context = &*(context as *const TargetPitchContext);
+    crate::vari_audio::vari_store_set_segment_pitch_target(
+        store,
+        context.segment_start,
+        context.target_pitch_cents,
+    )
+}
+
+pub(in crate::region_edit_host) fn note_target_pitch_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    target_pitch: f64,
+) -> bool {
+    if !segment_start.is_finite()
+        || segment_start < 0.0
+        || !target_pitch.is_finite()
+        || !(0.0..=127.0).contains(&target_pitch)
+    {
+        return false;
+    }
+    let name = note_action_name("Set Audio Pitch Segment Pitch", track_id, region_id);
+    let mut context = TargetPitchContext {
+        segment_start,
+        target_pitch_cents: target_pitch * 100.0,
+    };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut TargetPitchContext as *mut c_void,
+        mutate_target_pitch,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -1401,6 +1451,20 @@ pub unsafe extern "C" fn hirari_region_edit_note_scale_formant(
         }
         None => false,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_set_pitch_target(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    target_pitch: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    note_target_pitch_with(&ops, host, track_id, region_id, segment_start, target_pitch)
 }
 
 #[no_mangle]

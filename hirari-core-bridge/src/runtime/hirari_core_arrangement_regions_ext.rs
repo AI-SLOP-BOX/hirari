@@ -779,6 +779,44 @@ impl HirariCore {
         }
     }
 
+    /// Sets one segment's pitch offset so its base pitch
+    /// (detected + offset) lands exactly on `target_pitch` (a MIDI
+    /// note number, fractional values allowed), as one undo step.
+    /// Refuses when the required offset would exceed the pitch limit.
+    pub fn set_region_audio_note_segment_pitch_target(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        target_pitch: f64,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !target_pitch.is_finite()
+            || !(0.0..=127.0).contains(&target_pitch)
+        {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.set_region_audio_note_segment_pitch_target(tid, rid, segment_start, target_pitch))
+    }
+
+    pub fn set_region_audio_note_segment_pitch_target_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        target_pitch: f64,
+    ) -> String {
+        if self.set_region_audio_note_segment_pitch_target(tid, rid, segment_start, target_pitch) {
+            format!("{{\"ok\":true,\"operation\":\"set_region_audio_note_segment_pitch_target\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_segment_pitch_target_rejected\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

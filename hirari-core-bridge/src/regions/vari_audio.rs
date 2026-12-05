@@ -663,6 +663,37 @@ pub(crate) unsafe fn vari_store_scale_formant_deviations(
     changed
 }
 
+/// Sets the named segment's pitch offset so its base pitch
+/// (detected + offset) lands exactly on `target_pitch_cents`.
+/// Refuses when the segment is unknown or the required offset would
+/// exceed the pitch-offset limit, leaving the segment untouched.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_set_segment_pitch_target(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    target_pitch_cents: f64,
+) -> bool {
+    if store.is_null() || !segment_start.is_finite() || !target_pitch_cents.is_finite() {
+        return false;
+    }
+    let segments = &mut (*store).segments;
+    let Some(segment) = segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return false;
+    };
+    let new_offset = target_pitch_cents - segment.value.detected_pitch_cents;
+    if !new_offset.is_finite() || new_offset.abs() > crate::dsp_limits::MAX_PITCH_CENTS {
+        return false;
+    }
+    segment.value.pitch_offset_cents = new_offset;
+    segment.rebuild_prefix();
+    true
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

@@ -4002,6 +4002,48 @@ fn scale_region_audio_note_formant_deviations_scales_depth() {
     assert_eq!(formants(&fixture), vec![0.0, 60.0, -30.0]);
 }
 
+// Exact pitch targeting: a segment's offset is solved so its base
+// pitch (detected + offset) equals the requested note, refusing
+// out-of-limit targets without changes.
+#[test]
+fn set_region_audio_note_segment_pitch_target_solves_offset() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-target");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("pitch-target-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    // Singular edits start with detected pitch 0.
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 40.0, 0.0));
+    let offset = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0].audio_note_segments[0].pitch_offset_cents
+    };
+    assert!(fixture.core.set_region_audio_note_segment_pitch_target(audio, region_id, 0.0, 12.0));
+    assert_eq!(offset(&fixture), 1200.0);
+    assert!(
+        !fixture.core.set_region_audio_note_segment_pitch_target(audio, region_id, 0.0, 60.0),
+        "a target needing +6000c must refuse"
+    );
+    assert_eq!(offset(&fixture), 1200.0);
+    assert!(!fixture.core.set_region_audio_note_segment_pitch_target(audio, region_id, 9.0, 12.0));
+
+    fixture.core.undo();
+    assert_eq!(offset(&fixture), 40.0, "targeting must undo in one step");
+
+    // With a real detected pitch (via document load), the solver
+    // accounts for it: detected A4 (6900c) targeting B4 (7100c) needs
+    // only +200c.
+    let mut document = fixture.document();
+    document.regions[0].audio_note_segments[0].detected_pitch_cents = 6900.0;
+    document.save_atomic(&fixture.path).unwrap();
+    fixture.core.load_project_v2(&fixture.path).unwrap();
+    assert!(fixture.core.set_region_audio_note_segment_pitch_target(audio, region_id, 0.0, 71.0));
+    assert_eq!(offset(&fixture), 200.0);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.
