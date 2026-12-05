@@ -513,6 +513,10 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn move_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, delta_seconds: f64) -> bool {
+        unsafe { region_edit_host::hirari_region_edit_note_move_segment(host(self), tid, rid, segment_start, delta_seconds) }
+    }
+
     pub fn trim_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, new_start: f64, new_end: f64) -> bool {
         self.quantize_region_audio_note_timing(tid, rid, &[(segment_start, new_start, new_end)]) == Some(1)
     }

@@ -1143,6 +1143,101 @@ impl HirariCore {
         engine.trim_region_audio_note_segment(tid, rid, orig_start, new_start, new_end)
     }
 
+    /// Moves one segment by `delta_seconds` (anchors translate with
+    /// it), as one undo step. Refuses moves that would start before
+    /// zero or overlap a neighbouring segment.
+    pub fn move_region_audio_note_segment(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        delta_seconds: f64,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !delta_seconds.is_finite()
+            || delta_seconds == 0.0
+        {
+            return false;
+        }
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let layout: serde_json::Value =
+            match serde_json::from_str(&self.get_project_layout_json()) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+        let Some(region) = layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))
+            })
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| {
+                regions
+                    .iter()
+                    .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))
+            })
+        else {
+            return false;
+        };
+        let Some(segments) = region.get("audio_note_segments").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        let mut bounds: Vec<(f64, f64)> = Vec::new();
+        for segment in segments {
+            if let (Some(start), Some(end)) = (
+                segment.get("start").and_then(serde_json::Value::as_f64),
+                segment.get("end").and_then(serde_json::Value::as_f64),
+            ) {
+                if start.is_finite() && end.is_finite() && end > start {
+                    bounds.push((start, end));
+                }
+            }
+        }
+        let Some(index) = bounds
+            .iter()
+            .position(|(start, _)| (start - segment_start).abs() < 1e-9)
+        else {
+            return false;
+        };
+        let (orig_start, orig_end) = bounds[index];
+        let new_start = orig_start + delta_seconds;
+        let new_end = orig_end + delta_seconds;
+        if !new_start.is_finite() || new_start < 0.0 {
+            return false;
+        }
+        if index > 0 && new_start < bounds[index - 1].1 - 1e-9 {
+            return false;
+        }
+        if let Some(next_start) = bounds.get(index + 1).map(|next| next.0) {
+            if new_end > next_start + 1e-9 {
+                return false;
+            }
+        }
+        engine.move_region_audio_note_segment(tid, rid, orig_start, delta_seconds)
+    }
+
+    pub fn move_region_audio_note_segment_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        delta_seconds: f64,
+    ) -> String {
+        if self.move_region_audio_note_segment(tid, rid, segment_start, delta_seconds) {
+            format!("{{\"ok\":true,\"operation\":\"move_region_audio_note_segment\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_segment_move_rejected\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn trim_region_audio_note_segment_diagnostic_json(
         &self,
         tid: u32,

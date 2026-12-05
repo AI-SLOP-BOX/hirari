@@ -1126,6 +1126,52 @@ pub(in crate::region_edit_host) fn note_timing_quantize_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct MoveSegmentContext {
+    segment_start: f64,
+    delta_seconds: f64,
+}
+
+unsafe extern "C" fn mutate_move_segment(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    let context = &*(context as *const MoveSegmentContext);
+    crate::vari_audio::vari_store_move_segment(store, context.segment_start, context.delta_seconds)
+}
+
+pub(in crate::region_edit_host) fn note_move_segment_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    delta_seconds: f64,
+) -> bool {
+    if !segment_start.is_finite()
+        || segment_start < 0.0
+        || !delta_seconds.is_finite()
+        || delta_seconds == 0.0
+    {
+        return false;
+    }
+    let name = note_action_name("Move Audio Pitch Segment", track_id, region_id);
+    let mut context = MoveSegmentContext {
+        segment_start,
+        delta_seconds,
+    };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut MoveSegmentContext as *mut c_void,
+        mutate_move_segment,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -1746,6 +1792,20 @@ pub unsafe extern "C" fn hirari_region_edit_note_quantize_timing(
         }
         None => false,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_move_segment(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    delta_seconds: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    note_move_segment_with(&ops, host, track_id, region_id, segment_start, delta_seconds)
 }
 
 #[no_mangle]

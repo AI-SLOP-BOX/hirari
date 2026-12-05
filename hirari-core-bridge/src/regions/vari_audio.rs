@@ -864,6 +864,40 @@ pub(crate) unsafe fn vari_store_apply_timing_plan(
     changed
 }
 
+/// Moves the named segment by `delta_seconds`, shifting its anchors by
+/// the same amount so the curve translates rigidly. Refuses moves that
+/// would start before zero. Returns false when the segment is missing.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_move_segment(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    delta_seconds: f64,
+) -> bool {
+    if store.is_null() || !segment_start.is_finite() || !delta_seconds.is_finite() {
+        return false;
+    }
+    let segments = &mut (*store).segments;
+    let Some(segment) = segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return false;
+    };
+    let new_start = segment.value.start_seconds + delta_seconds;
+    if !new_start.is_finite() || new_start < 0.0 {
+        return false;
+    }
+    segment.value.start_seconds = new_start;
+    segment.value.end_seconds += delta_seconds;
+    for anchor in &mut segment.anchors {
+        anchor.position_seconds += delta_seconds;
+    }
+    segment.rebuild_prefix();
+    true
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,
