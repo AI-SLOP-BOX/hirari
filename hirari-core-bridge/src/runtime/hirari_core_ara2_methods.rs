@@ -150,6 +150,124 @@ impl HirariCore {
         }
     }
 
+    /// Publishes the region's VariAudio pitch segments as the bound
+    /// ARA2 document's note segments (replacing any previous list).
+    /// Segment times are source seconds converted with the region's
+    /// source sample rate; pitch is the detected-plus-offset base in
+    /// semitones and formant the offset ratio. Requires a bound
+    /// document (`ara2_bind_region_document_json`).
+    pub fn ara2_publish_region_pitch_segments_json(
+        &self,
+        track_id: u32,
+        region_id: u32,
+    ) -> String {
+        if track_id == 0 || region_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let layout: serde_json::Value =
+            match serde_json::from_str(&self.get_project_layout_json()) {
+                Ok(value) => value,
+                Err(_) => return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string(),
+            };
+        let Some(region) = layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(track_id)))
+            })
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| {
+                regions
+                    .iter()
+                    .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(region_id)))
+            })
+        else {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        };
+        let source_rate = region
+            .get("source_sample_rate")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .unwrap_or_else(|| engine.get_region_sample_rate(track_id, region_id));
+        if !source_rate.is_finite() || source_rate <= 0.0 {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        }
+        let mut segments: Vec<crate::ara2_protocol::Ara2NoteSegment> = Vec::new();
+        if let Some(items) = region.get("audio_note_segments").and_then(|v| v.as_array()) {
+            for (index, segment) in items.iter().enumerate() {
+                let (Some(start_s), Some(end_s)) = (
+                    segment.get("start").and_then(serde_json::Value::as_f64),
+                    segment.get("end").and_then(serde_json::Value::as_f64),
+                ) else {
+                    continue;
+                };
+                let detected = segment
+                    .get("detected_pitch_cents")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                let offset = segment
+                    .get("pitch_offset_cents")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                let formant_offset = segment
+                    .get("formant_offset_cents")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                if !start_s.is_finite()
+                    || !end_s.is_finite()
+                    || start_s < 0.0
+                    || end_s <= start_s
+                    || !detected.is_finite()
+                    || !offset.is_finite()
+                    || !formant_offset.is_finite()
+                {
+                    continue;
+                }
+                let to_sample = |seconds: f64| -> Option<u64> {
+                    let sample = (seconds * source_rate).round();
+                    if !sample.is_finite() || sample < 0.0 || sample > u64::MAX as f64 {
+                        return None;
+                    }
+                    Some(sample as u64)
+                };
+                let (Some(start_sample), Some(end_sample)) =
+                    (to_sample(start_s), to_sample(end_s))
+                else {
+                    continue;
+                };
+                if end_sample <= start_sample {
+                    continue;
+                }
+                segments.push(crate::ara2_protocol::Ara2NoteSegment {
+                    id: format!("seg-{index}"),
+                    start_sample,
+                    end_sample,
+                    pitch: ((detected + offset) / 100.0) as f32,
+                    gain_db: 0.0,
+                    formant: (2.0f64).powf(formant_offset / 1200.0) as f32,
+                });
+            }
+        }
+        let count = segments.len();
+        let result = self.ara2_protocol.lock().map_err(|_| "ARA2 state unavailable".to_owned())
+            .and_then(|mut endpoint| endpoint.set_note_segments(segments));
+        match result {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "ara2_publish_region_pitch_segments",
+                "track_id": track_id,
+                "region_id": region_id,
+                "segments": count,
+            }).to_string(),
+            Err(error) => serde_json::json!({"ok": false, "code": "ara2_note_segments_failed", "message": error}).to_string(),
+        }
+    }
+
     pub fn ara2_document_snapshot_json(&self) -> String {
         match self.ara2_protocol.lock() {
             Ok(endpoint) => serde_json::json!({"ok": true, "document": endpoint.snapshot()}).to_string(),

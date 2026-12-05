@@ -4330,6 +4330,50 @@ fn ara2_bind_region_document_uses_engine_metadata() {
     assert_eq!(missing["code"], "ara2_source_unavailable");
 }
 
+// ARA2 pitch publishing: VariAudio segments become the bound
+// document's note segments with sample-domain bounds and semitone
+// pitches; publishing before binding refuses.
+#[test]
+fn ara2_publish_region_pitch_segments_from_vari_audio() {
+    let fixture = CoreProjectLoadFixture::new("ara2-publish");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-publish-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 0.05, 1200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.05, 0.1, 1300.0, 1200.0));
+
+    let unbound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_publish_region_pitch_segments_json(audio, region_id))
+            .unwrap();
+    assert_eq!(unbound["ok"], false, "publish before bind must refuse: {unbound}");
+
+    let bound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_region_document_json("melodyne", audio, region_id))
+            .unwrap();
+    assert_eq!(bound["ok"], true, "bind must succeed: {bound}");
+    let published: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_publish_region_pitch_segments_json(audio, region_id))
+            .unwrap();
+    assert_eq!(published["ok"], true, "publish must succeed: {published}");
+    assert_eq!(published["segments"], 2);
+
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_document_snapshot_json()).unwrap();
+    let segments = snapshot["document"]["note_segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0]["start_sample"], 0);
+    assert_eq!(segments[0]["end_sample"], 2_400);
+    assert_eq!(segments[0]["pitch"], 12.0);
+    assert_eq!(segments[1]["start_sample"], 2_400);
+    assert_eq!(segments[1]["pitch"], 13.0);
+    assert_eq!(segments[1]["formant"], 2.0);
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]
