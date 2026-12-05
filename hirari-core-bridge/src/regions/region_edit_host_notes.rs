@@ -1223,6 +1223,52 @@ pub(in crate::region_edit_host) fn note_snap_anchors_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct DuplicateSegmentContext {
+    segment_start: f64,
+    new_start: f64,
+}
+
+unsafe extern "C" fn mutate_duplicate_segment(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    let context = &*(context as *const DuplicateSegmentContext);
+    crate::vari_audio::vari_store_duplicate_segment(store, context.segment_start, context.new_start)
+}
+
+pub(in crate::region_edit_host) fn note_duplicate_segment_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    new_start: f64,
+) -> bool {
+    if !segment_start.is_finite()
+        || segment_start < 0.0
+        || !new_start.is_finite()
+        || new_start < 0.0
+    {
+        return false;
+    }
+    let name = note_action_name("Duplicate Audio Pitch Segment", track_id, region_id);
+    let mut context = DuplicateSegmentContext {
+        segment_start,
+        new_start,
+    };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut DuplicateSegmentContext as *mut c_void,
+        mutate_duplicate_segment,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -1893,6 +1939,20 @@ pub unsafe extern "C" fn hirari_region_edit_note_snap_anchor_positions(
         }
         None => false,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_duplicate_segment(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    new_start: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    note_duplicate_segment_with(&ops, host, track_id, region_id, segment_start, new_start)
 }
 
 #[no_mangle]

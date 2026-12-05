@@ -4207,6 +4207,44 @@ fn move_region_audio_note_segment_translates_anchors() {
     assert_eq!(segments[0].anchors[0].position_seconds, 0.25);
 }
 
+// Segment duplication: a tuned segment copies to a new position with
+// its curve shifted, overlaps refuse, one undo step.
+#[test]
+fn duplicate_region_audio_note_segment_copies_curve() {
+    let fixture = CoreProjectLoadFixture::new("segment-duplicate");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("duplicate-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, 0.0));
+
+    // Overlapping the [2,3] neighbour and duplicating in place refuse.
+    assert!(!fixture.core.duplicate_region_audio_note_segment(audio, region_id, 0.0, 1.5));
+    assert!(!fixture.core.duplicate_region_audio_note_segment(audio, region_id, 0.0, 0.0));
+    assert!(fixture.core.duplicate_region_audio_note_segment(audio, region_id, 0.0, 4.0));
+
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 3);
+    let copy = segments
+        .iter()
+        .find(|segment| segment.start_seconds == 4.0)
+        .expect("the copy must exist");
+    assert_eq!(copy.end_seconds, 5.0);
+    assert_eq!(copy.pitch_offset_cents, 100.0);
+    assert_eq!(copy.anchors.len(), 1);
+    assert_eq!(copy.anchors[0].position_seconds, 4.5);
+    assert_eq!(copy.anchors[0].pitch_cents, 25.0);
+
+    fixture.core.undo();
+    assert_eq!(fixture.document().regions[0].audio_note_segments.len(), 2);
+}
+
 // Anchor timing quantization: anchor positions snap to the beat grid
 // through the tempo map as one undo step.
 #[test]

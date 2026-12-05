@@ -1492,6 +1492,43 @@ impl HirariCore {
         }
     }
 
+    /// Duplicates one segment to `new_start` (duration and curve
+    /// preserved, anchors shifted), as one undo step. Refuses copies
+    /// that would overlap any existing segment.
+    pub fn duplicate_region_audio_note_segment(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        new_start: f64,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !new_start.is_finite()
+            || new_start < 0.0
+        {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.duplicate_region_audio_note_segment(tid, rid, segment_start, new_start))
+    }
+
+    pub fn duplicate_region_audio_note_segment_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        new_start: f64,
+    ) -> String {
+        if self.duplicate_region_audio_note_segment(tid, rid, segment_start, new_start) {
+            format!("{{\"ok\":true,\"operation\":\"duplicate_region_audio_note_segment\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_segment_duplicate_rejected\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

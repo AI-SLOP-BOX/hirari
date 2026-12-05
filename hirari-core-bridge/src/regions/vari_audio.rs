@@ -947,6 +947,51 @@ pub(crate) unsafe fn vari_store_snap_anchor_positions(
     moved
 }
 
+/// Duplicates the segment starting at `segment_start` to `new_start`
+/// (duration and curve preserved, anchors shifted by the same delta).
+/// Refuses when the copy would overlap any existing segment (including
+/// the source itself at delta 0).
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_duplicate_segment(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    new_start: f64,
+) -> bool {
+    if store.is_null() || !segment_start.is_finite() || !new_start.is_finite() || new_start < 0.0 {
+        return false;
+    }
+    let segments = &mut (*store).segments;
+    let Some(index) = segments
+        .iter()
+        .position(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return false;
+    };
+    let source = &segments[index];
+    let delta = new_start - source.value.start_seconds;
+    let new_end = source.value.end_seconds + delta;
+    if segments.iter().any(|segment| {
+        new_start < segment.value.end_seconds && segment.value.start_seconds < new_end
+    }) {
+        return false;
+    }
+    let mut copy = source.clone();
+    copy.value.start_seconds = new_start;
+    copy.value.end_seconds = new_end;
+    for anchor in &mut copy.anchors {
+        anchor.position_seconds += delta;
+    }
+    copy.rebuild_prefix();
+    let insert_at = segments
+        .iter()
+        .position(|segment| segment.value.start_seconds > new_start)
+        .unwrap_or(segments.len());
+    segments.insert(insert_at, copy);
+    true
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,
