@@ -113,6 +113,52 @@
     }
 
     #[test]
+    fn packages_are_byte_reproducible_with_fixed_entry_timestamps() {
+        // The zip writer default stamps entries with the current time, so
+        // re-packaging an unchanged project used to produce different
+        // bytes every run. Entries now carry a fixed DOS-epoch stamp.
+        let root = std::env::temp_dir().join(format!("hirari-package-deterministic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("take.wav"), b"audio").unwrap();
+        let first = root.join("one.hirari-package");
+        let second = root.join("two.hirari-package");
+        for package in [&first, &second] {
+            ProjectArchive::create_single_file(
+                root.join("song.hirari"),
+                b"{}",
+                &project("take.wav"),
+                package,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read(&first).unwrap(),
+            fs::read(&second).unwrap(),
+            "identical content must package byte-identically"
+        );
+        let mut archive = ReadZipArchive::new(File::open(&first).unwrap()).unwrap();
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).unwrap();
+            let stamp = entry.last_modified().expect("entries carry a timestamp");
+            assert_eq!(
+                (
+                    stamp.year(),
+                    stamp.month(),
+                    stamp.day(),
+                    stamp.hour(),
+                    stamp.minute(),
+                    stamp.second()
+                ),
+                (1980, 1, 1, 0, 0, 0),
+                "entry {} must not embed wall-clock time",
+                entry.name().unwrap_or_default()
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn gives_same_named_dependencies_unique_package_paths() {
         let root =
             std::env::temp_dir().join(format!("hirari-archive-collision-{}", std::process::id()));

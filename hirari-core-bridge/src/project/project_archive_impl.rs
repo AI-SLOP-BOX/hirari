@@ -203,8 +203,9 @@ impl ProjectArchive {
                 .open(&temp)
                 .with_context(|| format!("could not create archive {}", temp.display()))?;
             let mut archive = ZipWriter::new(output);
-            let json_options =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let json_options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(super::fixed_zip_time());
             archive.start_file("project.json", json_options)?;
             archive.write_all(&packaged_project)?;
             archive.start_file("manifest.json", json_options)?;
@@ -212,8 +213,9 @@ impl ProjectArchive {
 
             // Audio is commonly already compressed. Store it directly to
             // avoid spending minutes recompressing large recordings.
-            let media_options =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let media_options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .last_modified_time(super::fixed_zip_time());
             let mut buffer = vec![0u8; 1024 * 1024];
             for entry in &manifest.entries {
                 archive.start_file(&entry.package_path, media_options)?;

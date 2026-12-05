@@ -100,7 +100,7 @@ pub(in crate::dawproject) fn build_project_xml(
         };
         let (device_xml, plugin_parameter_refs) = plugin_devices_xml(track, document);
         structure.push_str(&format!(
-            "<Track id=\"{track_id}\" name=\"{}\" contentType=\"{content_type}\" loaded=\"true\"><Channel id=\"{channel_id}\" role=\"regular\" audioChannels=\"2\" solo=\"{}\"><Devices>{device_xml}</Devices><Mute id=\"mute-{}\" name=\"Mute\" value=\"{}\"/><Pan id=\"pan-{}\" name=\"Pan\" unit=\"normalized\" min=\"0\" max=\"1\" value=\"{:.6}\"/><Volume id=\"volume-{}\" name=\"Volume\" unit=\"linear\" min=\"0\" max=\"2\" value=\"{:.6}\"/></Channel></Track>",
+            "<Track id=\"{track_id}\" name=\"{}\" contentType=\"{content_type}\" loaded=\"true\"><Channel id=\"{channel_id}\" role=\"regular\" audioChannels=\"2\" solo=\"{}\"><Devices>{device_xml}</Devices><Mute id=\"mute-{}\" name=\"Mute\" value=\"{}\"/><Pan id=\"pan-{}\" name=\"Pan\" unit=\"normalized\" min=\"0\" max=\"1\" value=\"{:.9}\"/><Volume id=\"volume-{}\" name=\"Volume\" unit=\"linear\" min=\"0\" max=\"2\" value=\"{:.9}\"/></Channel></Track>",
             escape_xml(&track.name),
             track.solo,
             track.id,
@@ -229,6 +229,10 @@ pub(in crate::dawproject) fn build_project_xml(
                     note,
                 ));
             }
+            // Document note order is user/import order; the exported clip
+            // reads chronologically, so sort by start (stable) to keep the
+            // archive identical for equivalent documents.
+            positioned.sort_by(|left, right| left.0.total_cmp(&right.0));
             let clip_start = positioned
                 .iter()
                 .map(|(start, _, _)| *start)
@@ -394,7 +398,9 @@ pub(in crate::dawproject) fn write_archive<W: Write + Seek>(
     media: &HashMap<String, EmbeddedMedia>,
 ) -> Result<W> {
     let mut archive = ZipWriter::new(output);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(crate::project_archive::fixed_zip_time());
     archive.start_file("project.xml", options)?;
     archive.write_all(project_xml.as_bytes())?;
     archive.start_file("metadata.xml", options)?;
@@ -595,4 +601,77 @@ pub(in crate::dawproject) fn automation_points_xml(
         ));
     }
     Ok(xml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(track_id: u32, pitch: u8, start_sample: u64) -> crate::project_contracts::MidiNoteContract {
+        crate::project_contracts::MidiNoteContract {
+            track_id,
+            region_id: 0,
+            pitch,
+            midi_channel: 0,
+            articulation: 0,
+            velocity: 100,
+            start_sample,
+            length_samples: 4_800,
+            lyric: String::new(),
+            phoneme: String::new(),
+            pitch_curve_cents: Vec::new(),
+            vibrato_depth_cents: 0,
+            vibrato_rate_millihz: 5_000,
+            portamento_samples: 0,
+            probability: 100,
+            repeat_count: 1,
+        }
+    }
+
+    #[test]
+    fn exports_are_byte_reproducible_and_notes_read_chronologically() {
+        let root = std::env::temp_dir().join(format!(
+            "hirari-dawproject-deterministic-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let layout = r#"[{"id":7,"name":"Vocal","type":"Midi","regions":[]}]"#;
+        let mut document =
+            ProjectDocument::from_layout_json("Det", 120.0, 48_000.0, layout).unwrap();
+        // Deliberately out of chronological order in the document.
+        document.midi_notes = vec![note(7, 60, 9_600), note(7, 64, 0)];
+        let source = root.join("song.hirari");
+        let first = root.join("one.dawproject");
+        let second = root.join("two.dawproject");
+        export_dawproject_file(&document, &source, &first).unwrap();
+        export_dawproject_file(&document, &source, &second).unwrap();
+        assert_eq!(
+            fs::read(&first).unwrap(),
+            fs::read(&second).unwrap(),
+            "identical content must export byte-identically"
+        );
+
+        let mut archive = ZipArchive::new(File::open(&first).unwrap()).unwrap();
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).unwrap();
+            let stamp = entry.last_modified().expect("entries carry a timestamp");
+            assert_eq!(
+                (stamp.year(), stamp.month(), stamp.day()),
+                (1980, 1, 1),
+                "entry {} must not embed wall-clock time",
+                entry.name().unwrap_or_default()
+            );
+        }
+        let mut project_xml = String::new();
+        archive
+            .by_name("project.xml")
+            .unwrap()
+            .read_to_string(&mut project_xml)
+            .unwrap();
+        let early = project_xml.find("key=\"64\"").expect("early note present");
+        let late = project_xml.find("key=\"60\"").expect("late note present");
+        assert!(early < late, "notes must be written chronologically: {project_xml}");
+        let _ = fs::remove_dir_all(root);
+    }
 }

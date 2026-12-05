@@ -3620,3 +3620,80 @@ fn restore_canonicalizes_marker_and_arranger_order() {
         .collect();
     assert_eq!(ids, vec![1, 2]);
 }
+
+// The engine stores expression-map JSON as opaque bytes, so document
+// order inside ExpressionMapPro (articulations and sound slots) must
+// survive a full save/load cycle untouched. Lock that in: if the store
+// ever starts normalizing, this fails instead of silently reordering.
+#[test]
+fn expression_map_pro_order_survives_a_reload() {
+    use crate::expression_map::{ProArticulation, SoundSlot};
+    let fixture = CoreProjectLoadFixture::new("expression-pro-order");
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(midi, 0);
+    let articulation = |id: &str, name: &str| ProArticulation {
+        id: id.to_string(),
+        name: name.to_string(),
+        role: crate::expression_map::ArticulationRole::Direction,
+        group: 1,
+        playback_technique: name.to_lowercase(),
+        alias_for: None,
+        fallback: None,
+        remote_trigger: None,
+    };
+    let slot = |id: &str, articulation_id: &str| SoundSlot {
+        id: id.to_string(),
+        name: id.to_string(),
+        articulation_ids: vec![articulation_id.to_string()],
+        outputs: vec![crate::expression_map::MidiOutput::KeySwitch {
+            note: 24,
+            velocity: 100,
+            length_ticks: 120,
+        }],
+        off_outputs: Vec::new(),
+        channel: None,
+        transpose: 0,
+        velocity_scale: 1.0,
+        pitch_range: None,
+        velocity_range: None,
+        add_on: false,
+        note_length_ticks: None,
+        attack_compensation_ticks: 0,
+        separation_ticks: 0,
+    };
+    let mut document = fixture.document();
+    document.tracks[0].expression_map_pro = Some(crate::expression_map::ExpressionMapPro {
+        name: "Strings".to_string(),
+        // Deliberately not alphabetical: order is authoring order.
+        articulations: vec![
+            articulation("pizz", "Pizzicato"),
+            articulation("legato", "Legato"),
+        ],
+        sound_slots: vec![slot("pizz-slot", "pizz"), slot("legato-slot", "legato")],
+        default_slot: Some("legato-slot".to_string()),
+        remote_trigger_mode: crate::expression_map::RemoteTriggerMode::KeySwitch,
+        latch_remote_triggers: false,
+    });
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let reloaded = fixture.document();
+    let pro = reloaded.tracks[0]
+        .expression_map_pro
+        .as_ref()
+        .expect("rich expression map must survive hydration");
+    let articulation_ids: Vec<&str> = pro
+        .articulations
+        .iter()
+        .map(|articulation| articulation.id.as_str())
+        .collect();
+    assert_eq!(articulation_ids, vec!["pizz", "legato"]);
+    let slot_ids: Vec<&str> = pro
+        .sound_slots
+        .iter()
+        .map(|slot| slot.id.as_str())
+        .collect();
+    assert_eq!(slot_ids, vec!["pizz-slot", "legato-slot"]);
+}

@@ -19,6 +19,14 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 pub const ARCHIVE_SCHEMA_VERSION: u32 = 1;
+
+/// The fixed timestamp stamped on every ZIP entry this crate writes.
+/// The zip writer's default is the current time, which made re-exporting
+/// an unchanged project produce different archive bytes on every run;
+/// deterministic packages need a constant (the DOS epoch start).
+pub(crate) fn fixed_zip_time() -> zip::DateTime {
+    zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).unwrap_or_default()
+}
 const MAX_DEPENDENCIES: usize = 65_536;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Ceiling on the sum of every entry. Without it a manifest can name 65,536
