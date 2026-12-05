@@ -824,12 +824,14 @@ impl ProjectDocument {
                 }
             }
             // The note store's load normalizes a table instead of rejecting
-            // it: it truncates to the cap and drops invalid segments and
-            // anchors. A saved table must already be in that shape or those
-            // curves would come back silently shorter.
+            // it: it truncates to the cap, drops invalid segments and anchors,
+            // and sorts segments and anchors by position. A saved table must
+            // already be in that shape or those curves would come back
+            // silently reordered or shorter.
             if region.audio_note_segments.len() > crate::vari_audio::MAX_NOTE_SEGMENTS {
                 bail!("region {} has too many audio note segments", region.id);
             }
+            let mut previous_segment: Option<&crate::project::ProjectAudioNoteSegment> = None;
             for segment in &region.audio_note_segments {
                 if segment.anchors.len() > crate::audio_note_curve::MAX_NOTE_ANCHORS_PER_SEGMENT
                     || !segment.start_seconds.is_finite()
@@ -841,15 +843,30 @@ impl ProjectDocument {
                 {
                     bail!("region {} has an invalid audio note segment", region.id);
                 }
-                if segment.anchors.iter().any(|anchor| {
-                    !anchor.position_seconds.is_finite()
+                if previous_segment.is_some_and(|previous| {
+                    previous.start_seconds >= segment.start_seconds
+                        || previous.end_seconds > segment.start_seconds
+                }) {
+                    bail!(
+                        "region {} has out-of-order or overlapping audio note segments",
+                        region.id
+                    );
+                }
+                let mut previous_anchor_position = None;
+                for anchor in &segment.anchors {
+                    if !anchor.position_seconds.is_finite()
                         || !anchor.pitch_cents.is_finite()
                         || !anchor.formant_cents.is_finite()
                         || !(segment.start_seconds..=segment.end_seconds)
                             .contains(&anchor.position_seconds)
-                }) {
-                    bail!("region {} has an invalid audio note anchor", region.id);
+                        || previous_anchor_position
+                            .is_some_and(|previous| anchor.position_seconds < previous)
+                    {
+                        bail!("region {} has an invalid audio note anchor", region.id);
+                    }
+                    previous_anchor_position = Some(anchor.position_seconds);
                 }
+                previous_segment = Some(segment);
             }
             region_track_ids.insert(region.id, region.track_id);
         }

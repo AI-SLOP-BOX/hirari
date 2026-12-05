@@ -97,6 +97,28 @@ impl Drop for CoreProjectLoadFixture {
     }
 }
 
+fn vari_segment(
+    start_seconds: f64,
+    end_seconds: f64,
+    anchor_positions: &[f64],
+) -> crate::project::ProjectAudioNoteSegment {
+    crate::project::ProjectAudioNoteSegment {
+        start_seconds,
+        end_seconds,
+        detected_pitch_cents: 440.0,
+        pitch_offset_cents: 0.0,
+        formant_offset_cents: 0.0,
+        anchors: anchor_positions
+            .iter()
+            .map(|position_seconds| crate::project::ProjectAudioNoteAnchor {
+                position_seconds: *position_seconds,
+                pitch_cents: 0.0,
+                formant_cents: 0.0,
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn hardware_inserts_fail_closed_before_project_mutation() {
     let fixture = CoreProjectLoadFixture::new("hardware-insert");
@@ -2621,6 +2643,79 @@ fn an_out_of_bounds_audio_note_anchor_is_refused_before_the_write() {
     assert!(
         error.to_string().contains("audio note anchor"),
         "the refusal must name the anchor: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn an_out_of_order_vari_audio_table_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("vari-audio-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("vari-audio-order-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].audio_note_segments = vec![
+        vari_segment(0.2, 0.3, &[0.25]),
+        vari_segment(0.0, 0.1, &[0.05]),
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a table the store would sort must be refused");
+    assert!(
+        error.to_string().contains("audio note segment"),
+        "the refusal must name the segment order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn an_overlapping_vari_audio_table_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("vari-audio-overlap");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("vari-audio-overlap-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].audio_note_segments = vec![
+        vari_segment(0.0, 0.2, &[0.1]),
+        vari_segment(0.1, 0.3, &[0.2]),
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("overlapping segments must be refused");
+    assert!(
+        error.to_string().contains("audio note segment"),
+        "the refusal must name the segment overlap: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn out_of_order_vari_audio_anchors_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("vari-audio-anchor-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("vari-audio-anchor-order-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].audio_note_segments =
+        vec![vari_segment(0.0, 0.1, &[0.08, 0.02])];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a curve the store would sort must be refused");
+    assert!(
+        error.to_string().contains("audio note anchor"),
+        "the refusal must name the anchor order: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
