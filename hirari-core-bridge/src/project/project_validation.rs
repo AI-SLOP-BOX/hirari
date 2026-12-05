@@ -1463,6 +1463,75 @@ impl ProjectDocument {
         Ok(())
     }
 
+    /// File-backed admission that `save_atomic` applies before writing. The
+    /// loader resolves relative region paths against the directory containing
+    /// the project and refuses assets that cannot be reopened from there, so
+    /// a document that carries a missing or escaping asset must not be written
+    /// as if it were loadable.
+    pub(crate) fn validate_region_asset_files(&self, project_path: &str) -> Result<()> {
+        let project_parent = std::path::Path::new(project_path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let canonical_project_parent = std::fs::canonicalize(project_parent).map_err(|error| {
+            anyhow::anyhow!("failed to resolve project directory for region assets: {error}")
+        })?;
+        for region in &self.regions {
+            let asset_path = std::path::Path::new(&region.path);
+            let resolved = if asset_path.is_absolute() {
+                asset_path.to_path_buf()
+            } else {
+                canonical_project_parent.join(asset_path)
+            };
+            let metadata = std::fs::symlink_metadata(&resolved).map_err(|error| {
+                anyhow::anyhow!(
+                    "region {} asset is missing ({}): {}",
+                    region.id,
+                    resolved.display(),
+                    error
+                )
+            })?;
+            if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+                bail!(
+                    "region {} asset must be a regular non-symlink file: {}",
+                    region.id,
+                    resolved.display()
+                );
+            }
+            let canonical_asset = std::fs::canonicalize(&resolved).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to resolve region {} asset {}: {}",
+                    region.id,
+                    resolved.display(),
+                    error
+                )
+            })?;
+            if !asset_path.is_absolute() && !canonical_asset.starts_with(&canonical_project_parent) {
+                bail!(
+                    "region {} asset escapes the project directory: {}",
+                    region.id,
+                    region.path
+                );
+            }
+            let canonical_metadata = std::fs::metadata(&canonical_asset).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to inspect region {} asset {}: {}",
+                    region.id,
+                    resolved.display(),
+                    error
+                )
+            })?;
+            if !canonical_metadata.is_file() {
+                bail!(
+                    "region {} asset must resolve to a regular file: {}",
+                    region.id,
+                    resolved.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]

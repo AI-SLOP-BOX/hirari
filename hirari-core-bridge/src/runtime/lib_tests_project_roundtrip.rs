@@ -2345,6 +2345,80 @@ fn a_region_path_with_a_parent_component_is_refused_before_the_write() {
 }
 
 #[test]
+fn a_missing_region_asset_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("region-missing-asset");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-present.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].path = fixture
+        .directory
+        .join("region-gone.wav")
+        .to_string_lossy()
+        .into_owned();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a missing region asset must be refused");
+    assert!(
+        error.to_string().contains("asset is missing"),
+        "the refusal must name the missing asset: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_region_asset_is_refused_before_the_write() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = CoreProjectLoadFixture::new("region-symlink-asset");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-real.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    let link = fixture.directory.join("region-link.wav");
+    symlink(&wav, &link).unwrap();
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].path = link.to_string_lossy().into_owned();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a symlinked region asset must be refused");
+    assert!(
+        error.to_string().contains("non-symlink file"),
+        "the refusal must name the asset type: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_relative_region_asset_inside_the_project_directory_round_trips_through_the_loader() {
+    let fixture = CoreProjectLoadFixture::new("region-relative-asset");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("relative-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].path = "relative-tone.wav".into();
+    document
+        .save_atomic(&fixture.path)
+        .expect("a canonical relative asset must be saveable");
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("a saved relative asset must hydrate through the native loader");
+}
+
+#[test]
 fn a_region_path_longer_than_the_import_cache_limit_is_refused_before_the_write() {
     let fixture = CoreProjectLoadFixture::new("region-long-path");
     let audio = fixture.core.add_audio_track();

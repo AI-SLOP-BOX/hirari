@@ -722,6 +722,10 @@ fn processing_history_survives_the_v2_document_round_trip() {
     // The v2 save builds its document from the layout JSON. The engine's own
     // binary format carries the history, so this exercises the other path,
     // where the field used to be dropped between the JSON and the document.
+    let unique = unique_tag();
+    let wav = std::env::temp_dir().join(format!("{unique}-source.wav"));
+    std::fs::write(&wav, b"media-present-for-save-admission").unwrap();
+    let wav_path = wav.to_string_lossy().into_owned();
     let layout = serde_json::json!([{
         "id": 1u32,
         "name": "Track 1",
@@ -729,7 +733,7 @@ fn processing_history_survives_the_v2_document_round_trip() {
         "regions": [{
             "id": 7u32,
             "name": "Region",
-            "path": "source.wav",
+            "path": wav_path,
             "start": 0u64,
             "len": 48_000u64,
             "source_length": 48_000u64,
@@ -764,7 +768,6 @@ fn processing_history_survives_the_v2_document_round_trip() {
     assert_eq!(region.processing_history[1].operation, "normalize");
     assert!(!region.processing_history[1].enabled);
 
-    let unique = unique_tag();
     let path = std::env::temp_dir().join(format!("{unique}-v2.hirari"));
     document
         .save_atomic(path.to_str().unwrap())
@@ -781,6 +784,7 @@ fn processing_history_survives_the_v2_document_round_trip() {
         "the processing history must survive save and load"
     );
     let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(wav);
 }
 
 #[test]
