@@ -428,6 +428,36 @@ pub(crate) unsafe fn vari_store_smooth_pitch_anchors(
     changed
 }
 
+/// Flattens every segment's pitch curve to its base pitch by zeroing
+/// anchor pitch deviations (formant anchors are preserved), so the
+/// segment renders at detected + offset throughout. Returns the number
+/// of segments whose anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_flatten_pitch_anchors(
+    store: *mut HirariRegionVariAudioStore,
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        if segment
+            .anchors
+            .iter()
+            .any(|anchor| anchor.pitch_cents.abs() > 1e-12)
+        {
+            for anchor in &mut segment.anchors {
+                anchor.pitch_cents = 0.0;
+            }
+            segment.rebuild_prefix();
+            changed += 1;
+        }
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

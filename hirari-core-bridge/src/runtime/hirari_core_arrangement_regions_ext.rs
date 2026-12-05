@@ -509,6 +509,34 @@ impl HirariCore {
         }
     }
 
+    /// Flattens every segment's pitch curve on the region to its base
+    /// pitch (detected + offset) by zeroing anchor pitch deviations;
+    /// formant anchors are preserved. One undo step. Returns the number
+    /// of segments whose anchors moved, or `None` when unavailable.
+    pub fn flatten_region_audio_note_pitch(&self, tid: u32, rid: u32) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.flatten_region_audio_note_pitch(tid, rid))
+    }
+
+    pub fn flatten_region_audio_note_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.flatten_region_audio_note_pitch(tid, rid) {
+            Some(flattened) => format!(
+                "{{\"ok\":true,\"operation\":\"flatten_region_audio_note_pitch\",\"track_id\":{},\"region_id\":{},\"flattened\":{}}}",
+                tid, rid, flattened
+            ),
+            None => {
+                "{\"code\":\"audio_note_pitch_flatten_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

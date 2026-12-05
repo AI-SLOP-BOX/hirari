@@ -562,6 +562,47 @@ pub(in crate::region_edit_host) fn note_smooth_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct FlattenContext {
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_flatten(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut FlattenContext);
+    context.changed = crate::vari_audio::vari_store_flatten_pitch_anchors(store);
+    true
+}
+
+pub(in crate::region_edit_host) fn note_flatten_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+) -> Option<usize> {
+    if track_id == 0 || region_id == 0 {
+        return None;
+    }
+    let name = note_action_name("Flatten Audio Pitch Curve", track_id, region_id);
+    let mut context = FlattenContext { changed: 0 };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut FlattenContext as *mut c_void,
+        mutate_flatten,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -924,6 +965,27 @@ pub unsafe extern "C" fn hirari_region_edit_note_smooth(
         return false;
     };
     match note_smooth_with(&ops, host, track_id, region_id) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_flatten(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    match note_flatten_with(&ops, host, track_id, region_id) {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };
