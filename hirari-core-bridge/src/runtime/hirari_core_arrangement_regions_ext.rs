@@ -295,6 +295,129 @@ impl HirariCore {
         }
     }
 
+    /// Extracts the region's VariAudio segments as MIDI notes on the
+    /// same track/region (Cubase's "Create MIDI" from VariAudio): each
+    /// segment becomes one note at the nearest semitone of its
+    /// detected-plus-offset base pitch. Re-extraction upserts by
+    /// (track, pitch, start), so it replaces rather than duplicates.
+    /// One undo step for the whole extraction. Returns the number of
+    /// notes extracted, or `None` when the region/engine is unavailable.
+    pub fn extract_region_audio_note_midi(&self, tid: u32, rid: u32) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        let engine = self.engine_opt()?;
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
+        let region = layout
+            .as_array()?
+            .iter()
+            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .get("regions")?
+            .as_array()?
+            .iter()
+            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+        let segments = region.get("audio_note_segments")?.as_array()?;
+        let project_rate = engine.get_sample_rate();
+        if !project_rate.is_finite() || project_rate <= 0.0 {
+            return None;
+        }
+        let warp_ratio = region
+            .get("warp_ratio")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+            .unwrap_or(1.0);
+        let region_start = region.get("start")?.as_u64()?;
+        let to_timeline = |seconds: f64| -> Option<u64> {
+            // Segment times are source-seconds; the region maps source
+            // samples onto the timeline at warp_ratio source samples per
+            // timeline sample (rates cancel, leaving project seconds
+            // scaled by 1/warp_ratio).
+            let timeline = (seconds * project_rate / warp_ratio).round();
+            if !timeline.is_finite() || timeline < 0.0 || timeline > u64::MAX as f64 {
+                return None;
+            }
+            Some(timeline as u64)
+        };
+        let mut extracted = Vec::new();
+        for segment in segments {
+            let start_seconds = segment.get("start")?.as_f64()?;
+            let end_seconds = segment.get("end")?.as_f64()?;
+            let detected = segment
+                .get("detected_pitch_cents")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            let offset = segment
+                .get("pitch_offset_cents")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            if !start_seconds.is_finite()
+                || !end_seconds.is_finite()
+                || start_seconds < 0.0
+                || end_seconds <= start_seconds
+                || !detected.is_finite()
+                || !offset.is_finite()
+            {
+                continue;
+            }
+            let pitch_cents = detected + offset;
+            if !pitch_cents.is_finite() {
+                continue;
+            }
+            let (Some(start_delta), Some(length)) = (
+                to_timeline(start_seconds),
+                to_timeline(end_seconds - start_seconds),
+            ) else {
+                continue;
+            };
+            extracted.push(crate::project_contracts::MidiNoteContract {
+                track_id: tid,
+                region_id: rid,
+                pitch: (pitch_cents / 100.0).round().clamp(0.0, 127.0) as u8,
+                midi_channel: 0,
+                articulation: 0,
+                velocity: 100,
+                start_sample: region_start.saturating_add(start_delta),
+                length_samples: length.max(1),
+                lyric: String::new(),
+                phoneme: String::new(),
+                pitch_curve_cents: Vec::new(),
+                vibrato_depth_cents: 0,
+                vibrato_rate_millihz: 5_000,
+                portamento_samples: 0,
+                probability: 100,
+                repeat_count: 1,
+            });
+        }
+        let count = extracted.len();
+        if count == 0 {
+            return Some(0);
+        }
+        let published = self.mutate_midi_note_contracts(true, |notes| {
+            for note in extracted {
+                upsert_generated_midi_note(notes, note);
+            }
+            true
+        });
+        published.then_some(count)
+    }
+
+    pub fn extract_region_audio_note_midi_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.extract_region_audio_note_midi(tid, rid) {
+            Some(extracted) => format!(
+                "{{\"ok\":true,\"operation\":\"extract_region_audio_note_midi\",\"track_id\":{},\"region_id\":{},\"extracted\":{}}}",
+                tid, rid, extracted
+            ),
+            None => {
+                "{\"code\":\"audio_note_midi_extract_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

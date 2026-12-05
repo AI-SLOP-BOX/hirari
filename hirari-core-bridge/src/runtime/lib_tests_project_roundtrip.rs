@@ -3752,6 +3752,70 @@ fn quantize_region_audio_note_pitch_snaps_offsets_to_the_scale() {
     assert_eq!(offsets(&fixture), vec![0.0, 200.0]);
 }
 
+// VariAudio segment extraction: segments become canonical MIDI notes on
+// the same region as one undo step, carrying the quantized pitch when
+// extraction runs after pitch quantization.
+#[test]
+fn extract_region_audio_note_midi_creates_notes_in_one_undo_step() {
+    let fixture = CoreProjectLoadFixture::new("segment-extract");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("extract-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    assert_eq!(
+        fixture.core.extract_region_audio_note_midi(audio, region_id),
+        Some(0),
+        "a region without segments extracts nothing"
+    );
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 0.05, 1200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.05, 0.1, 1300.0, 0.0));
+
+    let notes = |fixture: &CoreProjectLoadFixture| {
+        let mut notes = fixture.document().midi_notes;
+        notes.sort_by_key(|note| note.start_sample);
+        notes
+    };
+    assert_eq!(
+        fixture.core.extract_region_audio_note_midi(audio, region_id),
+        Some(2)
+    );
+    let extracted = notes(&fixture);
+    assert_eq!(extracted.len(), 2);
+    // Segment seconds are source seconds; the offline project runs at
+    // 44.1 kHz, so 0.05 s lands on 2205 timeline samples, not 2400.
+    let half = (0.05 * fixture.document().sample_rate).round() as u64;
+    assert_eq!(extracted[0].pitch, 12);
+    assert_eq!(extracted[0].start_sample, 0);
+    assert_eq!(extracted[0].length_samples, half);
+    assert_eq!(extracted[0].region_id, region_id);
+    assert_eq!(extracted[1].pitch, 13);
+    assert_eq!(extracted[1].start_sample, half);
+
+    fixture.core.undo();
+    assert!(
+        notes(&fixture).is_empty(),
+        "extraction must be a single undo step"
+    );
+
+    // After pitch quantization the extracted notes land on the scale.
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_pitch(audio, region_id),
+        Some(1)
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_midi(audio, region_id),
+        Some(2)
+    );
+    let quantized = notes(&fixture);
+    let pitches: Vec<u8> = quantized.iter().map(|note| note.pitch).collect();
+    assert_eq!(pitches, vec![12, 14]);
+}
+
 // A host running hydration off the UI thread can cancel a load; the
 // previous project must stay fully open either way, and an unset flag
 // must not change the ordinary load path.
