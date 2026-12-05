@@ -1269,6 +1269,49 @@ pub(in crate::region_edit_host) fn note_duplicate_segment_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct ReplaceSegmentsContext {
+    segments: Vec<crate::ffi::NativeNoteSegment>,
+}
+
+unsafe extern "C" fn mutate_replace_segments(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &*(context as *const ReplaceSegmentsContext);
+    crate::region_hydration::hirari_region_note_store_load_native(
+        store as usize,
+        &context.segments,
+    )
+}
+
+pub(in crate::region_edit_host) fn note_replace_segments_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segments: Vec<crate::ffi::NativeNoteSegment>,
+) -> bool {
+    if track_id == 0 || region_id == 0 {
+        return false;
+    }
+    let name = note_action_name("Replace Audio Pitch Segments", track_id, region_id);
+    let mut context = ReplaceSegmentsContext { segments };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut ReplaceSegmentsContext as *mut c_void,
+        mutate_replace_segments,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -1953,6 +1996,38 @@ pub unsafe extern "C" fn hirari_region_edit_note_duplicate_segment(
         return false;
     };
     note_duplicate_segment_with(&ops, host, track_id, region_id, segment_start, new_start)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_replace_segments(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segments: *const f64,
+    count: usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if count > 4096 || (count > 0 && segments.is_null()) {
+        return false;
+    }
+    let converted: Vec<crate::ffi::NativeNoteSegment> = if count == 0 {
+        Vec::new()
+    } else {
+        let flat = unsafe { std::slice::from_raw_parts(segments, count * 5) };
+        flat.chunks_exact(5)
+            .map(|chunk| crate::ffi::NativeNoteSegment {
+                startSeconds: chunk[0],
+                endSeconds: chunk[1],
+                detectedPitchCents: chunk[2],
+                pitchOffsetCents: chunk[3],
+                formantOffsetCents: chunk[4],
+                anchors: Vec::new(),
+            })
+            .collect()
+    };
+    note_replace_segments_with(&ops, host, track_id, region_id, converted)
 }
 
 #[no_mangle]

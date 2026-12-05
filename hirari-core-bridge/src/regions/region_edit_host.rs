@@ -816,7 +816,8 @@ pub use note_edits::{
     hirari_region_edit_note_set_formant_target, hirari_region_edit_note_remove_anchor,
     hirari_region_edit_note_quantize_anchors, hirari_region_edit_note_quantize_timing,
     hirari_region_edit_note_move_segment, hirari_region_edit_note_snap_anchor_positions,
-    hirari_region_edit_note_duplicate_segment, hirari_region_note_store_restore,
+    hirari_region_edit_note_duplicate_segment, hirari_region_edit_note_replace_segments,
+    hirari_region_note_store_restore,
 };
 
 #[cfg(test)]

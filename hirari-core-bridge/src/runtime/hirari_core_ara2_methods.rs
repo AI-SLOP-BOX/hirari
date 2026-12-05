@@ -268,6 +268,69 @@ impl HirariCore {
         }
     }
 
+    /// Replays the bound document's ARA2 note segments back into the
+    /// region's VariAudio store as one undo step: each segment's pitch
+    /// becomes its detected pitch (offset zeroed) and its formant ratio
+    /// becomes the formant offset. Anchors do not survive replay (the
+    /// ARA contract carries segment-level pitch/formant only).
+    pub fn ara2_apply_region_pitch_segments_json(
+        &self,
+        track_id: u32,
+        region_id: u32,
+    ) -> String {
+        if track_id == 0 || region_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let snapshot = match self.ara2_protocol.lock() {
+            Ok(endpoint) => endpoint.snapshot(),
+            Err(_) => {
+                return serde_json::json!({"ok": false, "code": "ara2_state_unavailable"}).to_string();
+            }
+        };
+        let Some(document) = snapshot else {
+            return serde_json::json!({"ok": false, "code": "ara2_document_unbound"}).to_string();
+        };
+        let expected_region = format!("track:{track_id}:region:{region_id}");
+        if document.region_id != expected_region {
+            return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"}).to_string();
+        }
+        let source_rate = engine.get_region_sample_rate(track_id, region_id);
+        if !source_rate.is_finite() || source_rate <= 0.0 {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        }
+        let mut segments: Vec<crate::ffi::NativeNoteSegment> = Vec::new();
+        for segment in &document.note_segments {
+            if segment.formant <= 0.0 || !segment.formant.is_finite() || !segment.pitch.is_finite() {
+                continue;
+            }
+            let formant_offset = (1200.0 * f64::from(segment.formant).log2())
+                .clamp(-crate::dsp_limits::MAX_FORMANT_CENTS, crate::dsp_limits::MAX_FORMANT_CENTS);
+            segments.push(crate::ffi::NativeNoteSegment {
+                startSeconds: segment.start_sample as f64 / source_rate,
+                endSeconds: segment.end_sample as f64 / source_rate,
+                detectedPitchCents: f64::from(segment.pitch) * 100.0,
+                pitchOffsetCents: 0.0,
+                formantOffsetCents: formant_offset,
+                anchors: Vec::new(),
+            });
+        }
+        let count = segments.len();
+        if engine.replace_region_audio_note_segments_edit(track_id, region_id, &segments) {
+            serde_json::json!({
+                "ok": true,
+                "operation": "ara2_apply_region_pitch_segments",
+                "track_id": track_id,
+                "region_id": region_id,
+                "segments": count,
+            }).to_string()
+        } else {
+            serde_json::json!({"ok": false, "code": "ara2_note_segments_failed"}).to_string()
+        }
+    }
+
     pub fn ara2_document_snapshot_json(&self) -> String {
         match self.ara2_protocol.lock() {
             Ok(endpoint) => serde_json::json!({"ok": true, "document": endpoint.snapshot()}).to_string(),

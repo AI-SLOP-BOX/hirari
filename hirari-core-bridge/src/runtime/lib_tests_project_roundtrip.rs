@@ -4374,6 +4374,65 @@ fn ara2_publish_region_pitch_segments_from_vari_audio() {
     assert_eq!(segments[1]["formant"], 2.0);
 }
 
+// ARA2 replay: edited partner segments land back in the VariAudio
+// store (pitch becomes detected, formant ratio becomes offset) as one
+// undo step; replaying against a different region refuses.
+#[test]
+fn ara2_apply_region_pitch_segments_replays_into_the_store() {
+    let fixture = CoreProjectLoadFixture::new("ara2-apply");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-apply-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 0.05, 1200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.05, 0.1, 1300.0, 1200.0));
+
+    // Unbound endpoint refuses.
+    let unbound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_apply_region_pitch_segments_json(audio, region_id))
+            .unwrap();
+    assert_eq!(unbound["code"], "ara2_document_unbound");
+
+    let bound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_region_document_json("melodyne", audio, region_id))
+            .unwrap();
+    assert_eq!(bound["ok"], true, "bind must succeed: {bound}");
+    let edited = fixture.core.ara2_set_note_segments_json(
+        "[{\"id\":\"n1\",\"start_sample\":0,\"end_sample\":2400,\"pitch\":24.0,\"gain_db\":0.0,\"formant\":2.0},\
+         {\"id\":\"n2\",\"start_sample\":2400,\"end_sample\":4800,\"pitch\":36.0,\"gain_db\":0.0,\"formant\":0.5}]",
+    );
+    assert!(edited.contains("\"ok\":true"), "set segments: {edited}");
+
+    let applied: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_apply_region_pitch_segments_json(audio, region_id))
+            .unwrap();
+    assert_eq!(applied["ok"], true, "apply must succeed: {applied}");
+    assert_eq!(applied["segments"], 2);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].detected_pitch_cents, 2400.0);
+    assert_eq!(segments[0].pitch_offset_cents, 0.0);
+    assert_eq!(segments[0].formant_offset_cents, 1200.0);
+    assert_eq!(segments[1].detected_pitch_cents, 3600.0);
+    assert_eq!(segments[1].formant_offset_cents, -1200.0);
+
+    // Wrong region refuses without changes.
+    let mismatch: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_apply_region_pitch_segments_json(audio, 999))
+            .unwrap();
+    assert_eq!(mismatch["code"], "ara2_document_mismatch");
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].detected_pitch_cents, 0.0);
+    assert_eq!(segments[0].pitch_offset_cents, 1200.0);
+    assert_eq!(segments[1].pitch_offset_cents, 1300.0);
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]

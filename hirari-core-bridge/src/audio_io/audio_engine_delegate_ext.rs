@@ -526,6 +526,20 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn replace_region_audio_note_segments_edit(&self, tid: u32, rid: u32, segments: &[crate::ffi::NativeNoteSegment]) -> bool {
+        let flat: Vec<f64> = segments
+            .iter()
+            .flat_map(|s| [s.startSeconds, s.endSeconds, s.detectedPitchCents, s.pitchOffsetCents, s.formantOffsetCents])
+            .collect();
+        unsafe {
+            region_edit_host::hirari_region_edit_note_replace_segments(
+                host(self), tid, rid,
+                if flat.is_empty() { std::ptr::null() } else { flat.as_ptr() },
+                segments.len(),
+            )
+        }
+    }
+
     pub fn duplicate_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, new_start: f64) -> bool {
         unsafe { region_edit_host::hirari_region_edit_note_duplicate_segment(host(self), tid, rid, segment_start, new_start) }
     }
