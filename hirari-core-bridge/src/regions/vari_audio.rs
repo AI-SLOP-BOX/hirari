@@ -722,6 +722,39 @@ pub(crate) unsafe fn vari_store_set_segment_formant_target(
     true
 }
 
+/// Removes the anchor at `position_seconds` from the segment starting
+/// at `segment_start`, rebuilding the segment's integral prefix.
+/// Returns false when the segment or anchor is not found.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_remove_anchor(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    position_seconds: f64,
+) -> bool {
+    if store.is_null() || !segment_start.is_finite() || !position_seconds.is_finite() {
+        return false;
+    }
+    let segments = &mut (*store).segments;
+    let Some(segment) = segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return false;
+    };
+    let Some(index) = segment
+        .anchors
+        .iter()
+        .position(|anchor| (anchor.position_seconds - position_seconds).abs() < 1e-9)
+    else {
+        return false;
+    };
+    segment.anchors.remove(index);
+    segment.rebuild_prefix();
+    true
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

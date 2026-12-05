@@ -854,6 +854,42 @@ impl HirariCore {
         }
     }
 
+    /// Removes one anchor at `position_seconds` from the named segment,
+    /// as one undo step.
+    pub fn remove_region_audio_note_anchor(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        position_seconds: f64,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !position_seconds.is_finite()
+            || position_seconds < segment_start
+        {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.remove_region_audio_note_anchor(tid, rid, segment_start, position_seconds))
+    }
+
+    pub fn remove_region_audio_note_anchor_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        position_seconds: f64,
+    ) -> String {
+        if self.remove_region_audio_note_anchor(tid, rid, segment_start, position_seconds) {
+            format!("{{\"ok\":true,\"operation\":\"remove_region_audio_note_anchor\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_anchor_not_found\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

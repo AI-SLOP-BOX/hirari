@@ -4089,6 +4089,42 @@ fn set_region_audio_note_segment_formant_target_sets_offset() {
     assert_eq!(formant(&fixture), 100.0, "targeting must undo in one step");
 }
 
+// Anchor removal completes the anchor trio (set/move/remove): deleting
+// one anchor leaves the rest, refuses unknown positions, and undoes
+// as one step.
+#[test]
+fn remove_region_audio_note_anchor_deletes_one_point() {
+    let fixture = CoreProjectLoadFixture::new("anchor-remove");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("anchor-remove-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 0.0));
+    for (position, cents) in [(0.5, 50.0), (1.0, 100.0), (1.5, -50.0)] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, 0.0, position, cents, 0.0));
+    }
+    let positions = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0].audio_note_segments[0]
+            .anchors
+            .iter()
+            .map(|anchor| anchor.position_seconds)
+            .collect::<Vec<_>>()
+    };
+    assert!(!fixture.core.remove_region_audio_note_anchor(audio, region_id, 0.0, 0.75));
+    assert_eq!(positions(&fixture), vec![0.5, 1.0, 1.5]);
+    assert!(fixture.core.remove_region_audio_note_anchor(audio, region_id, 0.0, 1.0));
+    assert_eq!(positions(&fixture), vec![0.5, 1.5]);
+
+    fixture.core.undo();
+    assert_eq!(positions(&fixture), vec![0.5, 1.0, 1.5], "removal must undo in one step");
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.

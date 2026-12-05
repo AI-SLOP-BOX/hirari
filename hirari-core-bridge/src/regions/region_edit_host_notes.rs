@@ -980,6 +980,56 @@ pub(in crate::region_edit_host) fn note_target_formant_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct RemoveAnchorContext {
+    segment_start: f64,
+    position_seconds: f64,
+}
+
+unsafe extern "C" fn mutate_remove_anchor(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    let context = &*(context as *const RemoveAnchorContext);
+    crate::vari_audio::vari_store_remove_anchor(
+        store,
+        context.segment_start,
+        context.position_seconds,
+    )
+}
+
+pub(in crate::region_edit_host) fn note_remove_anchor_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    position_seconds: f64,
+) -> bool {
+    if !segment_start.is_finite()
+        || segment_start < 0.0
+        || !position_seconds.is_finite()
+        || position_seconds < segment_start
+    {
+        return false;
+    }
+    let name = note_action_name("Remove Audio Pitch Anchor", track_id, region_id);
+    let mut context = RemoveAnchorContext {
+        segment_start,
+        position_seconds,
+    };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut RemoveAnchorContext as *mut c_void,
+        mutate_remove_anchor,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -1529,6 +1579,20 @@ pub unsafe extern "C" fn hirari_region_edit_note_set_formant_target(
         return false;
     };
     note_target_formant_with(&ops, host, track_id, region_id, segment_start, target_cents)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_remove_anchor(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    position_seconds: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    note_remove_anchor_with(&ops, host, track_id, region_id, segment_start, position_seconds)
 }
 
 #[no_mangle]
