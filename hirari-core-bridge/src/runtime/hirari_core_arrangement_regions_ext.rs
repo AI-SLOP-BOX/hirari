@@ -261,6 +261,40 @@ impl HirariCore {
         })
     }
 
+    /// Snaps every VariAudio segment on the region to the project scale:
+    /// each segment's pitch offset is adjusted so its base pitch
+    /// (detected + offset) lands on the nearest scale tone, as one undo
+    /// step. Anchor deviations are relative and ride along. Returns the
+    /// number of segments whose offset changed, or `None` when the
+    /// region/engine is unavailable.
+    pub fn quantize_region_audio_note_pitch(&self, tid: u32, rid: u32) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        let (root_note, scale_mask) = {
+            let tonal = self.tonal.lock().ok()?;
+            (tonal.root_note, tonal.scale_type.scale_mask())
+        };
+        self.engine_opt()
+            .and_then(|engine| engine.quantize_region_audio_note_pitch(tid, rid, root_note, scale_mask))
+    }
+
+    pub fn quantize_region_audio_note_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.quantize_region_audio_note_pitch(tid, rid) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_pitch\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_pitch_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

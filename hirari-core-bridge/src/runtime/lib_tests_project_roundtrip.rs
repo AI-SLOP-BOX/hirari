@@ -3698,6 +3698,60 @@ fn expression_map_pro_order_survives_a_reload() {
     assert_eq!(slot_ids, vec!["pizz-slot", "legato-slot"]);
 }
 
+// VariAudio pitch quantize: offsets snap so each segment's base pitch
+// lands on the nearest project-scale tone (default C major), as one
+// undo step, and re-running it is a no-op.
+#[test]
+fn quantize_region_audio_note_pitch_snaps_offsets_to_the_scale() {
+    let fixture = CoreProjectLoadFixture::new("pitch-quantize");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("quantize-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    // Singular edits start segments with detected pitch 0, so the pitch
+    // offset is the effective pitch: +40c snaps down to C, +150c is
+    // equidistant between D and E and snaps up (quantize_note's rule).
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 40.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 150.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(offsets(&fixture), vec![40.0, 150.0]);
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_pitch(audio, region_id),
+        Some(2)
+    );
+    assert_eq!(offsets(&fixture), vec![0.0, 200.0]);
+
+    fixture.core.undo();
+    assert_eq!(
+        offsets(&fixture),
+        vec![40.0, 150.0],
+        "quantize must be a single undo step"
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_pitch(audio, region_id),
+        Some(2)
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_pitch(audio, region_id),
+        Some(0),
+        "already-quantized segments must be untouched"
+    );
+    assert_eq!(offsets(&fixture), vec![0.0, 200.0]);
+}
+
 // A host running hydration off the UI thread can cancel a load; the
 // previous project must stay fully open either way, and an unset flag
 // must not change the ordinary load path.

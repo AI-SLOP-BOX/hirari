@@ -489,6 +489,14 @@ impl crate::AudioEngine {
         }
     }
 
+    pub fn quantize_region_audio_note_pitch(&self, tid: u32, rid: u32, root_note: i32, scale_mask: u16) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_quantize(host(self), tid, rid, root_note, scale_mask, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn warp_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, new_start: f64, new_end: f64) -> bool {
         unsafe {
             region_edit_host::hirari_region_edit_note_warp(host(self), tid, rid, segment_start, new_start, new_end)

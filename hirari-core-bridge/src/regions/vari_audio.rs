@@ -212,6 +212,70 @@ pub(crate) unsafe fn vari_store_release(store: *mut HirariRegionVariAudioStore) 
     }
 }
 
+/// Snaps every segment's base pitch (detected + pitch offset) to the
+/// nearest tone of the given scale, adjusting only the segment offset so
+/// anchor deviations ride along unchanged. Ties resolve upward, matching
+/// `TonalOrchestrator::quantize_note`. Segments whose corrected offset
+/// would exceed the pitch-offset limit are left untouched. Returns the
+/// number of segments whose offset changed.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_quantize_pitch(
+    store: *mut HirariRegionVariAudioStore,
+    root_note: i32,
+    scale_mask: u16,
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let root = root_note.rem_euclid(12);
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        let value = segment.value;
+        if !value.valid() {
+            continue;
+        }
+        let effective = value.detected_pitch_cents + value.pitch_offset_cents;
+        if !effective.is_finite() {
+            continue;
+        }
+        let mut best: Option<(f64, f64)> = None;
+        for semitone in 0..=127i32 {
+            let relative = (semitone - root).rem_euclid(12) as u32;
+            if scale_mask & (1u16 << relative) == 0 {
+                continue;
+            }
+            let target = f64::from(semitone) * 100.0;
+            let distance = (target - effective).abs();
+            match best {
+                None => best = Some((distance, target)),
+                Some((best_distance, best_target))
+                    if distance < best_distance
+                        || (distance == best_distance && target > best_target) =>
+                {
+                    best = Some((distance, target));
+                }
+                _ => {}
+            }
+        }
+        let Some((distance, target)) = best else {
+            continue;
+        };
+        if distance < 1e-9 {
+            continue;
+        }
+        let new_offset = value.pitch_offset_cents + (target - effective);
+        if !new_offset.is_finite() || new_offset.abs() > crate::dsp_limits::MAX_PITCH_CENTS {
+            continue;
+        }
+        segment.value.pitch_offset_cents = new_offset;
+        segment.rebuild_prefix();
+        changed += 1;
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

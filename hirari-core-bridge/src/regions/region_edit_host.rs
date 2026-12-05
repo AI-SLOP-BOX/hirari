@@ -807,7 +807,7 @@ pub use note_edits::{
     hirari_region_edit_note_anchor, hirari_region_edit_note_pitch_anchor,
     hirari_region_edit_note_formant_anchor, hirari_region_edit_note_remove,
     hirari_region_edit_note_clear, hirari_region_edit_note_warp,
-    hirari_region_note_store_restore,
+    hirari_region_edit_note_quantize, hirari_region_note_store_restore,
 };
 
 #[cfg(test)]

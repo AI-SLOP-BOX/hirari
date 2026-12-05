@@ -388,6 +388,56 @@ pub(in crate::region_edit_host) fn note_warp_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct QuantizeContext {
+    root_note: i32,
+    scale_mask: u16,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_quantize(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut QuantizeContext);
+    context.changed =
+        crate::vari_audio::vari_store_quantize_pitch(store, context.root_note, context.scale_mask);
+    true
+}
+
+pub(in crate::region_edit_host) fn note_quantize_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    root_note: i32,
+    scale_mask: u16,
+) -> Option<usize> {
+    if track_id == 0 || region_id == 0 || scale_mask == 0 {
+        return None;
+    }
+    let name = note_action_name("Quantize Audio Pitch", track_id, region_id);
+    let mut context = QuantizeContext {
+        root_note,
+        scale_mask,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut QuantizeContext as *mut c_void,
+        mutate_quantize,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -700,6 +750,29 @@ pub unsafe extern "C" fn hirari_region_edit_note_clear(
         return false;
     };
     note_clear_with(&ops, host, track_id, region_id)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_quantize(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    root_note: i32,
+    scale_mask: u16,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    match note_quantize_with(&ops, host, track_id, region_id, root_note, scale_mask) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[no_mangle]
