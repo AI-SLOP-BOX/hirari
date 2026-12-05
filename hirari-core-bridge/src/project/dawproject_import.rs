@@ -216,7 +216,10 @@ mod media_;
             });
         }
     }
-    warp_markers.sort_by_key(|marker| (marker.region_id, marker.timeline_sample));
+    // Warp markers are sorted after the regions below: canonical order
+    // groups them by region document order, and region ids were assigned
+    // in file order, so sorting by numeric id here would break once the
+    // regions themselves are reordered into track/start order.
     // Canonical Hirari marker order is (beat, id); a DAWproject lists
     // markers in file order, which need not agree.
     markers.sort_by(|a, b| a.beat.total_cmp(&b.beat).then_with(|| a.id.cmp(&b.id)));
@@ -232,6 +235,17 @@ mod media_;
         (
             track_positions.get(&region.track_id).copied().unwrap_or(usize::MAX),
             region.start,
+        )
+    });
+    let region_positions = regions
+        .iter()
+        .enumerate()
+        .map(|(index, region)| (region.id, index))
+        .collect::<std::collections::HashMap<u32, usize>>();
+    warp_markers.sort_by_key(|marker| {
+        (
+            region_positions.get(&marker.region_id).copied().unwrap_or(usize::MAX),
+            marker.timeline_sample,
         )
     });
     let document = ProjectDocument {
@@ -298,4 +312,96 @@ mod media_;
         embedded_media_count,
         unsupported_plugin_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav_bytes(frames: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(44 + frames as usize * 2);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&96_000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(frames * 2).to_le_bytes());
+        bytes.resize(44 + frames as usize * 2, 0);
+        bytes
+    }
+
+    fn clip_xml(name: &str, file: &str, time: &str) -> String {
+        format!(
+            "<Clips id=\"clips-{name}\" timeUnit=\"beats\"><Clip name=\"{name}\" time=\"{time}\" duration=\"0.2\" contentTimeUnit=\"seconds\" playStart=\"0\" enable=\"true\" fadeTimeUnit=\"seconds\" fadeInTime=\"0\" fadeOutTime=\"0\"><Warps id=\"warps-{name}\" timeUnit=\"beats\" contentTimeUnit=\"seconds\"><Audio id=\"audio-{name}\" timeUnit=\"seconds\" duration=\"0.1\" channels=\"1\" sampleRate=\"48000\"><File path=\"{file}\"/></Audio><Warp time=\"0\" contentTime=\"0\"/><Warp time=\"0.1\" contentTime=\"0.05\"/></Warps><Lanes id=\"clip-lanes-{name}\" timeUnit=\"beats\"></Lanes></Clip></Clips>"
+        )
+    }
+
+    // Region ids are assigned in file order, but clips within a track
+    // need not be listed chronologically. After regions are re-sorted
+    // into canonical (track, start) order, warp markers must follow
+    // region document order — sorting them by numeric region id used
+    // to make the imported document fail validation.
+    #[test]
+    fn warp_markers_follow_region_document_order_after_import() {
+        let root = std::env::temp_dir().join(format!(
+            "hirari-dawproject-import-order-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let project_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <Project version=\"1.0\"><Application name=\"OtherDAW\" version=\"1.0\"/>\
+             <Transport><Tempo id=\"tempo-base\" name=\"Tempo\" unit=\"bpm\" min=\"20\" max=\"666\" value=\"120\"/><TimeSignature id=\"ts\" name=\"Time Signature\" numerator=\"4\" denominator=\"4\"/></Transport>\
+             <Structure>\
+             <Track id=\"t1\" name=\"First\" contentType=\"audio\" loaded=\"true\"><Channel id=\"c1\" role=\"regular\" audioChannels=\"2\" solo=\"false\"><Devices></Devices></Channel></Track>\
+             </Structure>\
+             <Arrangement id=\"arrangement\"><Lanes id=\"arrangement-lanes\" timeUnit=\"beats\">\
+             <Lanes id=\"lanes-t1\" track=\"t1\" timeUnit=\"beats\">{}{}</Lanes>\
+             </Lanes></Arrangement></Project>",
+            clip_xml("Late", "audio/b.wav", "0.2"),
+            clip_xml("Early", "audio/a.wav", "0"),
+        );
+        let archive_path = root.join("swap.dawproject");
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut archive = ZipWriter::new(file);
+            let options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(crate::project_archive::fixed_zip_time());
+            archive.start_file("project.xml", options).unwrap();
+            archive.write_all(project_xml.as_bytes()).unwrap();
+            archive.start_file("metadata.xml", options).unwrap();
+            archive.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><MetaData><Title>Swap</Title></MetaData>").unwrap();
+            archive.start_file("audio/a.wav", options).unwrap();
+            archive.write_all(&wav_bytes(4_800)).unwrap();
+            archive.start_file("audio/b.wav", options).unwrap();
+            archive.write_all(&wav_bytes(4_800)).unwrap();
+            archive.finish().unwrap();
+        }
+        let destination = root.join("imported.hirari");
+        let report = import_dawproject_file(&archive_path, &destination, 48_000.0)
+            .expect("import must accept lanes listed out of track order");
+        assert_eq!(report.audio_clip_count, 2);
+        let document = ProjectDocument::load(destination.to_str().unwrap()).unwrap();
+        let region_order: Vec<(u32, u32)> = document
+            .regions
+            .iter()
+            .map(|region| (region.id, region.track_id))
+            .collect();
+        assert_eq!(region_order, vec![(2, 1), (1, 1)]);
+        let warp_region_order: Vec<u32> = document
+            .warp_markers
+            .iter()
+            .map(|marker| marker.region_id)
+            .collect();
+        assert_eq!(warp_region_order, vec![2, 2, 1, 1]);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
