@@ -816,6 +816,54 @@ pub(crate) unsafe fn vari_store_quantize_anchor_pitch(
     changed
 }
 
+/// Applies planned boundary moves `(segment_start, new_start, new_end)`
+/// to the named segments, dropping anchors that fall outside their new
+/// bounds and rebuilding integral prefixes. Entries whose segment is
+/// missing or whose new bounds are invalid are skipped. Returns the
+/// number of segments actually moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_apply_timing_plan(
+    store: *mut HirariRegionVariAudioStore,
+    plan: &[(f64, f64, f64)],
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let segments = &mut (*store).segments;
+    let mut changed = 0;
+    for &(segment_start, new_start, new_end) in plan {
+        if !segment_start.is_finite()
+            || !new_start.is_finite()
+            || !new_end.is_finite()
+            || new_end <= new_start
+            || new_start < 0.0
+        {
+            continue;
+        }
+        let Some(segment) = segments
+            .iter_mut()
+            .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+        else {
+            continue;
+        };
+        if (segment.value.start_seconds - new_start).abs() < 1e-12
+            && (segment.value.end_seconds - new_end).abs() < 1e-12
+        {
+            continue;
+        }
+        segment.value.start_seconds = new_start;
+        segment.value.end_seconds = new_end;
+        segment.anchors.retain(|anchor| {
+            anchor.position_seconds >= new_start && anchor.position_seconds <= new_end
+        });
+        segment.rebuild_prefix();
+        changed += 1;
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

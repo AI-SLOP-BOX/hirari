@@ -934,6 +934,127 @@ impl HirariCore {
         }
     }
 
+    /// Snaps every segment boundary on the region to the project beat
+    /// grid (`grid_beats` spacing, e.g. 0.25 for sixteenth notes at the
+    /// current meter), as one undo step. Segments whose snapped bounds
+    /// would invert or overlap a neighbour are left unchanged; anchors
+    /// falling outside the new bounds are dropped. Returns the number
+    /// of segments moved, or `None` when unavailable/invalid grid.
+    pub fn quantize_region_audio_note_timing(
+        &self,
+        tid: u32,
+        rid: u32,
+        grid_beats: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !grid_beats.is_finite()
+            || grid_beats <= 0.0
+            || grid_beats > 64.0
+        {
+            return None;
+        }
+        let engine = self.engine_opt()?;
+        let project_rate = engine.get_sample_rate();
+        if !project_rate.is_finite() || project_rate <= 0.0 {
+            return None;
+        }
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
+        let region = layout
+            .as_array()?
+            .iter()
+            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .get("regions")?
+            .as_array()?
+            .iter()
+            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+        let warp_ratio = region
+            .get("warp_ratio")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+            .unwrap_or(1.0);
+        let region_start = region.get("start")?.as_u64()? as f64;
+        let to_timeline_samples = |seconds: f64| -> Option<u64> {
+            let timeline = region_start + seconds * project_rate / warp_ratio;
+            if !timeline.is_finite() || timeline < 0.0 || timeline > u64::MAX as f64 {
+                return None;
+            }
+            Some(timeline.round() as u64)
+        };
+        let snap_seconds = |seconds: f64| -> Option<f64> {
+            let beat = self.samples_to_beats(to_timeline_samples(seconds)?);
+            if !beat.is_finite() {
+                return None;
+            }
+            let snapped_beat = (beat / grid_beats).round() * grid_beats;
+            let snapped_samples = self.beats_to_samples(snapped_beat) as f64;
+            let snapped_seconds = (snapped_samples - region_start) * warp_ratio / project_rate;
+            if !snapped_seconds.is_finite() || snapped_seconds < 0.0 {
+                return None;
+            }
+            Some(snapped_seconds)
+        };
+        let mut bounds: Vec<(f64, f64)> = Vec::new();
+        if let Some(segments) = region.get("audio_note_segments").and_then(|v| v.as_array()) {
+            for segment in segments {
+                let (Some(start), Some(end)) = (
+                    segment.get("start").and_then(serde_json::Value::as_f64),
+                    segment.get("end").and_then(serde_json::Value::as_f64),
+                ) else {
+                    continue;
+                };
+                if start.is_finite() && end.is_finite() && end > start {
+                    bounds.push((start, end));
+                }
+            }
+        }
+        let mut plan: Vec<(f64, f64, f64)> = Vec::new();
+        let mut previous_end: Option<f64> = None;
+        for (index, &(start, end)) in bounds.iter().enumerate() {
+            let next_start = bounds.get(index + 1).map(|next| next.0);
+            let accepted = snap_seconds(start).and_then(|snapped_start| {
+                snap_seconds(end).map(|snapped_end| (snapped_start, snapped_end))
+            });
+            let mut result_end = end;
+            if let Some((snapped_start, snapped_end)) = accepted {
+                let overlaps_previous =
+                    previous_end.is_some_and(|previous| snapped_start < previous);
+                let overlaps_next = next_start.is_some_and(|next| snapped_end > next);
+                if snapped_start < snapped_end && !overlaps_previous && !overlaps_next {
+                    if (snapped_start - start).abs() > 1e-12
+                        || (snapped_end - end).abs() > 1e-12
+                    {
+                        plan.push((start, snapped_start, snapped_end));
+                    }
+                    result_end = snapped_end;
+                }
+            }
+            previous_end = Some(result_end);
+        }
+        if plan.is_empty() {
+            return Some(0);
+        }
+        engine.quantize_region_audio_note_timing(tid, rid, &plan)
+    }
+
+    pub fn quantize_region_audio_note_timing_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        grid_beats: f64,
+    ) -> String {
+        match self.quantize_region_audio_note_timing(tid, rid, grid_beats) {
+            Some(quantized) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_timing\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, quantized
+            ),
+            None => {
+                "{\"code\":\"audio_note_timing_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

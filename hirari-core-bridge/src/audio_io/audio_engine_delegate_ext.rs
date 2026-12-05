@@ -513,6 +513,19 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn quantize_region_audio_note_timing(&self, tid: u32, rid: u32, plan: &[(f64, f64, f64)]) -> Option<usize> {
+        let flat: Vec<f64> = plan.iter().flat_map(|(a, b, c)| [*a, *b, *c]).collect();
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_quantize_timing(
+                host(self), tid, rid,
+                if flat.is_empty() { std::ptr::null() } else { flat.as_ptr() },
+                plan.len(), &mut changed,
+            )
+        };
+        applied.then_some(changed)
+    }
+
     pub fn quantize_region_audio_note_anchors(&self, tid: u32, rid: u32, root_note: i32, scale_mask: u16) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {

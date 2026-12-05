@@ -4089,6 +4089,49 @@ fn set_region_audio_note_segment_formant_target_sets_offset() {
     assert_eq!(formant(&fixture), 100.0, "targeting must undo in one step");
 }
 
+// Timing quantization: segment boundaries snap to the beat grid via
+// the tempo map as one undo step; anchors outside the new bounds drop.
+#[test]
+fn quantize_region_audio_note_timing_snaps_to_beat_grid() {
+    let fixture = CoreProjectLoadFixture::new("segment-timing-quantize");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_tempo(120.0));
+    let wav = fixture.directory.join("timing-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.1, 0.3, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.35, 0.45, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.1, 0.12, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.1, 0.28, 20.0, 0.0));
+
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_timing(audio, region_id, 0.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_timing(audio, region_id, f64::NAN),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_timing(audio, region_id, 0.5),
+        Some(2)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!((segments[0].start_seconds, segments[0].end_seconds), (0.0, 0.25));
+    assert_eq!((segments[1].start_seconds, segments[1].end_seconds), (0.25, 0.5));
+    assert_eq!(segments[0].anchors.len(), 1, "the out-of-bounds anchor must drop");
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.12);
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!((segments[0].start_seconds, segments[0].end_seconds), (0.1, 0.3));
+    assert_eq!(segments[0].anchors.len(), 2, "undo must restore dropped anchors");
+}
+
 // Anchor removal completes the anchor trio (set/move/remove): deleting
 // one anchor leaves the rest, refuses unknown positions, and undoes
 // as one step.
