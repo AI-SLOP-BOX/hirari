@@ -184,6 +184,13 @@ pub struct ProjectTrack {
     pub track_type: String,
     pub volume: f32,
     pub pan: f32,
+    /// 3D pan position. The engine clamps this to -100..=100 on the way in.
+    #[serde(default)]
+    pub spatial_x: f32,
+    #[serde(default)]
+    pub spatial_y: f32,
+    #[serde(default)]
+    pub spatial_z: f32,
     pub muted: bool,
     pub solo: bool,
     #[serde(default)]
@@ -405,6 +412,12 @@ struct LayoutTrack {
     volume: f32,
     #[serde(default)]
     pan: f32,
+    #[serde(default)]
+    spatial_x: f32,
+    #[serde(default)]
+    spatial_y: f32,
+    #[serde(default)]
+    spatial_z: f32,
     #[serde(default, alias = "mute")]
     muted: bool,
     #[serde(default)]

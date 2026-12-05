@@ -133,6 +133,12 @@ impl HirariCore {
                 || !engine.set_track_armed(native_id, track.record_armed)
                 || !engine.set_phase_invert(native_id, track.phase_invert)
                 || !engine.set_track_delay_samples(native_id, track.track_delay_samples)
+                || !engine.set_spatial_position(
+                    native_id,
+                    track.spatial_x,
+                    track.spatial_y,
+                    track.spatial_z,
+                )
             {
                 return Err(rollback_error(anyhow::anyhow!(
                     "native engine failed to restore state for track {}",

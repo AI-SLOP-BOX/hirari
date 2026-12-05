@@ -205,6 +205,7 @@ impl ProjectDocument {
             .checked_add(1).ok_or_else(|| anyhow::anyhow!("track id space exhausted"))?;
         self.tracks.push(ProjectTrack {
             id, name, track_type: track_type.to_owned(), volume: 1.0, pan: 0.0,
+            spatial_x: 0.0, spatial_y: 0.0, spatial_z: 0.0,
             muted: false, solo: false, record_armed: false, phase_invert: false,
             track_delay_samples: 0, volume_automation: Vec::new(), pan_automation: Vec::new(),
             track_delay_automation: Vec::new(), plugin_automation: Vec::new(),

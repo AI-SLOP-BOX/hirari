@@ -286,7 +286,7 @@ use crate::project_layout::track::fnv1a;
         let expected = format!(
             concat!(
                 r#"[{{"id":5,"name":"Lead \"A\"","type":"Midi","volume":0.500000,"#,
-                r#""pan":-0.250000,"mute":false,"solo":true,"record_armed":false,"#,
+                r#""pan":-0.250000,"spatial_x":0.000000,"spatial_y":0.000000,"spatial_z":0.000000,"mute":false,"solo":true,"record_armed":false,"#,
                 r#""phase_invert":true,"track_delay_samples":128,"frozen":false,"#,
                 r#""frozen_total_samples":0,"frozen_sample_rate":44100,"frozen_path":"","#,
                 r#""volume_automation":[{{"time":0.500000,"value":0.250000,"curve":0.000000}}],"#,

@@ -140,6 +140,9 @@ pub(in crate::dawproject) fn build_tracks(
             track_type: track_type.to_owned(),
             volume: parameter_value("Volume", 1.0).clamp(0.0, 2.0),
             pan: normalized_pan * 2.0 - 1.0,
+            spatial_x: 0.0,
+            spatial_y: 0.0,
+            spatial_z: 0.0,
             muted,
             solo: channel
                 .and_then(|node| node.attribute("solo"))

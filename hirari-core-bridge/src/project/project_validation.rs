@@ -578,6 +578,18 @@ impl ProjectDocument {
             {
                 bail!("track {} contains invalid data", track.id);
             }
+            // `hirari_track_set_spatial` sanitizes non-finite values to zero
+            // and clamps the rest to -100..=100. Reject instead, so a saved
+            // position cannot come back silently moved.
+            if !track.spatial_x.is_finite()
+                || !track.spatial_y.is_finite()
+                || !track.spatial_z.is_finite()
+                || !(-100.0..=100.0).contains(&track.spatial_x)
+                || !(-100.0..=100.0).contains(&track.spatial_y)
+                || !(-100.0..=100.0).contains(&track.spatial_z)
+            {
+                bail!("track {} contains an invalid spatial position", track.id);
+            }
             Self::native_track_type_code(&track.track_type)?;
         }
 

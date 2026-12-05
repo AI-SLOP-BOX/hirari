@@ -2624,3 +2624,50 @@ fn an_out_of_bounds_audio_note_anchor_is_refused_before_the_write() {
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// The engine persists 3D pan in its own project state and the layout carries
+// it, but neither the layout decoder nor the document had a field, so the
+// position was reset to the origin on every save.
+#[test]
+fn a_track_spatial_position_survives_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("track-spatial");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture
+        .core
+        .set_spatial_position(audio, 12.5, -30.0, 24.0));
+    let document = fixture.document();
+    assert_eq!(document.tracks[0].spatial_x, 12.5);
+    assert_eq!(document.tracks[0].spatial_y, -30.0);
+    assert_eq!(document.tracks[0].spatial_z, 24.0);
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let layout = fixture.layout();
+    let track = layout
+        .as_array()
+        .and_then(|tracks| tracks.iter().find(|track| track["id"].as_u64() == Some(u64::from(audio))))
+        .expect("the track must exist after reload");
+    assert_eq!(track["spatial_x"].as_f64(), Some(12.5));
+    assert_eq!(track["spatial_y"].as_f64(), Some(-30.0));
+    assert_eq!(track["spatial_z"].as_f64(), Some(24.0));
+}
+
+#[test]
+fn an_out_of_range_spatial_position_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("track-spatial-invalid");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    document.tracks[0].spatial_x = 101.0;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a clamped spatial position must be refused");
+    assert!(
+        error.to_string().contains("spatial position"),
+        "the refusal must name the spatial position: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}

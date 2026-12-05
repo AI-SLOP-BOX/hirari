@@ -470,6 +470,12 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
     writer.number32(track.volume);
     writer.raw(b",\"pan\":");
     writer.number32(track.pan);
+    writer.raw(b",\"spatial_x\":");
+    writer.number32(track.spatial_x);
+    writer.raw(b",\"spatial_y\":");
+    writer.number32(track.spatial_y);
+    writer.raw(b",\"spatial_z\":");
+    writer.number32(track.spatial_z);
     writer.raw(b",\"mute\":");
     writer.boolean(track.muted);
     writer.raw(b",\"solo\":");
