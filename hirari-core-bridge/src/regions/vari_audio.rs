@@ -276,6 +276,49 @@ pub(crate) unsafe fn vari_store_quantize_pitch(
     changed
 }
 
+/// Splits the segment starting at `segment_start` into two segments at
+/// `at_seconds`, keeping detected pitch and offsets on both halves and
+/// partitioning anchors at the cut (an anchor exactly on the cut belongs
+/// to both halves, preserving curve continuity). Returns false when no
+/// segment starts there or the cut is not strictly inside it.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_split_segment(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    at_seconds: f64,
+) -> bool {
+    if store.is_null() || !segment_start.is_finite() || !at_seconds.is_finite() {
+        return false;
+    }
+    let segments = &mut (*store).segments;
+    let Some(index) = segments
+        .iter()
+        .position(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return false;
+    };
+    let segment = &segments[index];
+    if at_seconds <= segment.value.start_seconds || at_seconds >= segment.value.end_seconds {
+        return false;
+    }
+    let mut left = segment.clone();
+    left.value.end_seconds = at_seconds;
+    left.anchors
+        .retain(|anchor| anchor.position_seconds <= at_seconds);
+    left.rebuild_prefix();
+    let mut right = segment.clone();
+    right.value.start_seconds = at_seconds;
+    right
+        .anchors
+        .retain(|anchor| anchor.position_seconds >= at_seconds);
+    right.rebuild_prefix();
+    segments[index] = left;
+    segments.insert(index + 1, right);
+    true
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

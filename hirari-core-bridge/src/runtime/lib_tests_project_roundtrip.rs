@@ -3909,3 +3909,43 @@ fn load_cancelled_mid_import_rolls_back_to_the_previous_project() {
         "a cancelled load must roll back to the previous project"
     );
 }
+
+// Segment split: one segment becomes two at the cut, anchors partition
+// across the halves, out-of-range cuts are refused, and the split is a
+// single undo step.
+#[test]
+fn split_region_audio_note_segment_partitions_anchors() {
+    let fixture = CoreProjectLoadFixture::new("segment-split");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("split-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 50.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 1.5, 80.0, 0.0));
+
+    assert!(!fixture.core.split_region_audio_note_segment(audio, region_id, 0.0, 0.0));
+    assert!(!fixture.core.split_region_audio_note_segment(audio, region_id, 0.0, 2.0));
+    assert!(!fixture.core.split_region_audio_note_segment(audio, region_id, 9.0, 1.0));
+    assert!(fixture.core.split_region_audio_note_segment(audio, region_id, 0.0, 1.0));
+
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 2);
+    assert_eq!((segments[0].start_seconds, segments[0].end_seconds), (0.0, 1.0));
+    assert_eq!((segments[1].start_seconds, segments[1].end_seconds), (1.0, 2.0));
+    assert_eq!(segments[0].pitch_offset_cents, 100.0);
+    assert_eq!(segments[1].pitch_offset_cents, 100.0);
+    assert_eq!(segments[0].anchors.len(), 1);
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5);
+    assert_eq!(segments[1].anchors.len(), 1);
+    assert_eq!(segments[1].anchors[0].position_seconds, 1.5);
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 1, "split must be a single undo step");
+    assert_eq!(segments[0].anchors.len(), 2);
+}

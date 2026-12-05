@@ -486,6 +486,43 @@ impl HirariCore {
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))
     }
 
+    /// Splits one VariAudio segment at `at_seconds` (strictly inside the
+    /// segment), as one undo step. Both halves keep the detected pitch
+    /// and offsets; anchors partition at the cut.
+    pub fn split_region_audio_note_segment(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        at_seconds: f64,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !at_seconds.is_finite()
+            || at_seconds <= segment_start
+        {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.split_region_audio_note_segment(tid, rid, segment_start, at_seconds))
+    }
+
+    pub fn split_region_audio_note_segment_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        at_seconds: f64,
+    ) -> String {
+        if self.split_region_audio_note_segment(tid, rid, segment_start, at_seconds) {
+            format!("{{\"ok\":true,\"operation\":\"split_region_audio_note_segment\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_segment_split_rejected\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn warp_region_audio_note_segment(
         &self,
         tid: u32,

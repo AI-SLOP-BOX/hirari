@@ -438,6 +438,52 @@ pub(in crate::region_edit_host) fn note_quantize_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct SplitContext {
+    segment_start: f64,
+    at_seconds: f64,
+}
+
+unsafe extern "C" fn mutate_split(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    let context = &*(context as *const SplitContext);
+    crate::vari_audio::vari_store_split_segment(store, context.segment_start, context.at_seconds)
+}
+
+pub(in crate::region_edit_host) fn note_split_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    at_seconds: f64,
+) -> bool {
+    if !segment_start.is_finite()
+        || segment_start < 0.0
+        || !at_seconds.is_finite()
+        || at_seconds <= segment_start
+    {
+        return false;
+    }
+    let name = note_action_name("Split Audio Pitch Segment", track_id, region_id);
+    let mut context = SplitContext {
+        segment_start,
+        at_seconds,
+    };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut SplitContext as *mut c_void,
+        mutate_split,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -773,6 +819,20 @@ pub unsafe extern "C" fn hirari_region_edit_note_quantize(
         }
         None => false,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_split(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    at_seconds: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    note_split_with(&ops, host, track_id, region_id, segment_start, at_seconds)
 }
 
 #[no_mangle]
