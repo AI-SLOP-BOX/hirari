@@ -34,8 +34,13 @@ impl LayoutWriter<'_> {
     }
 
     pub(crate) fn number(&mut self, value: f64) {
+        // Shortest round-trip form, not fixed-point: `{value:.6}` silently
+        // truncated every control value (automation times, pitch cents,
+        // warp ratios) at 1e-6, so a document value set at full precision
+        // came back rewritten after one reload. Display gives the
+        // shortest decimal that parses back to the identical f64.
         let text = if value.is_finite() {
-            format!("{value:.6}")
+            format!("{value}")
         } else {
             String::from("0")
         };
@@ -43,12 +48,17 @@ impl LayoutWriter<'_> {
     }
 
     pub(crate) fn number32(&mut self, value: f32) {
-        self.number(f64::from(value));
+        let text = if value.is_finite() {
+            format!("{value}")
+        } else {
+            String::from("0")
+        };
+        self.raw(text.as_bytes());
     }
 
     pub(crate) fn parameter(&mut self, value: f32) {
         let text = if value.is_finite() {
-            format!("{value:.6}")
+            format!("{value}")
         } else {
             String::from("0.0")
         };

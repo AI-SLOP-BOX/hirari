@@ -88,7 +88,7 @@ use crate::project_layout::track::fnv1a;
     }
 
     #[test]
-    fn serializes_the_full_layout_with_the_legacy_key_order_and_number_format() {
+    fn serializes_the_full_layout_with_the_legacy_key_order_and_exact_numbers() {
         let stores = Stores::new();
         let segment = HirariAudioNoteSegment {
             start_seconds: 1.25,
@@ -272,34 +272,34 @@ use crate::project_layout::track::fnv1a;
             r#""source_sample_rate":48000,"source_offset":50,"base_start":1000,"#,
             r#""base_source_offset":50,"base_length":2000,"muted":false,"locked":false,"#,
             r#""path":"/tmp/missing.wav","missing":true,"audio_loaded":false,"#,
-            r#""clip_gain":0.750000,"fade_in_samples":10,"fade_out_samples":20,"#,
-            r#""reverse":false,"warp_ratio":1.000000,"pitch_preserve_warp":false,"#,
-            r#""pitch_semitones":0.000000,"loop_count":1,"sync_group":3,"#,
+            r#""clip_gain":0.75,"fade_in_samples":10,"fade_out_samples":20,"#,
+            r#""reverse":false,"warp_ratio":1,"pitch_preserve_warp":false,"#,
+            r#""pitch_semitones":0,"loop_count":1,"sync_group":3,"#,
             r#""warp_markers":[{"source_sample":0,"timeline_sample":0,"transient":true}],"#,
-            r#""range_edits":[{"start":0,"end":10,"gain":0.500000,"fade_in":1,"fade_out":2}],"#,
-            r#""audio_note_segments":[{"start":1.250000,"end":2.500000,"#,
-            r#""detected_pitch_cents":6900.000000,"pitch_offset_cents":10.000000,"#,
-            r#""formant_offset_cents":-20.000000,"anchors":[{"position":1.500000,"#,
-            r#""pitch_cents":6900.000000,"formant_cents":0.000000}]}],"#,
-            r#""processing_history":[{"id":1,"operation":"gain","parameter":0.500000,"enabled":true}]}"#,
+            r#""range_edits":[{"start":0,"end":10,"gain":0.5,"fade_in":1,"fade_out":2}],"#,
+            r#""audio_note_segments":[{"start":1.25,"end":2.5,"#,
+            r#""detected_pitch_cents":6900,"pitch_offset_cents":10,"#,
+            r#""formant_offset_cents":-20,"anchors":[{"position":1.5,"#,
+            r#""pitch_cents":6900,"formant_cents":0}]}],"#,
+            r#""processing_history":[{"id":1,"operation":"gain","parameter":0.5,"enabled":true}]}"#,
         );
         let expected = format!(
             concat!(
-                r#"[{{"id":5,"name":"Lead \"A\"","type":"Midi","volume":0.500000,"#,
-                r#""pan":-0.250000,"spatial_x":0.000000,"spatial_y":0.000000,"spatial_z":0.000000,"mute":false,"solo":true,"record_armed":false,"#,
+                r#"[{{"id":5,"name":"Lead \"A\"","type":"Midi","volume":0.5,"#,
+                r#""pan":-0.25,"spatial_x":0,"spatial_y":0,"spatial_z":0,"mute":false,"solo":true,"record_armed":false,"#,
                 r#""phase_invert":true,"track_delay_samples":128,"frozen":false,"#,
                 r#""frozen_total_samples":0,"frozen_sample_rate":44100,"frozen_path":"","#,
-                r#""volume_automation":[{{"time":0.500000,"value":0.250000,"curve":0.000000}}],"#,
+                r#""volume_automation":[{{"time":0.5,"value":0.25,"curve":0}}],"#,
                 r#""pan_automation":[],"track_delay_automation":[],"#,
                 r#""expression_map":{{}},"expression_map_pro":{{}},"plugin_automation":[],"#,
                 r#""plugin_types":[1,2],"plugin_bypass":[false,true],"#,
-                r#""plugin_parameter_values":[[0.500000,0.333333],[]],"#,
+                r#""plugin_parameter_values":[[0.5,0.33333334],[]],"#,
                 r#""plugin_state_sizes":[2,4],"plugin_state_hashes":[{},{}],"#,
                 r#""plugin_state_hex":["00ab","00000000"],"sandbox_plugin_paths":[],"#,
                 r#""sandbox_plugin_state_hex":[],"#,
                 r#""sidechain_routes":[{{"source_id":9,"destination_id":5,"#,
                 r#""plugin_index":1,"tap_point":2}}],"#,
-                r#""feedback_routes":[{{"source_id":5,"destination_id":7,"gain":0.250000}}],"#,
+                r#""feedback_routes":[{{"source_id":5,"destination_id":7,"gain":0.25}}],"#,
                 r#""regions":[{}]}}]"#,
             ),
             fnv1a(&first_state),
@@ -449,6 +449,32 @@ use crate::project_layout::track::fnv1a;
         .expect("layout serializes");
         assert_eq!(from_store, from_frozen);
         assert!(from_frozen.contains(
-            r#""audio_note_segments":[{"start":1.000000,"end":2.000000,"#,
+            r#""audio_note_segments":[{"start":1,"end":2,"#,
         ));
+    }
+
+    #[test]
+    fn numbers_round_trip_without_fixed_point_truncation() {
+        // The writer used to format every float with `{:.6}`, silently
+        // rewriting full-precision control values on the first reload.
+        // Awkward values must survive the JSON text bit-exactly.
+        let mut writer = LayoutWriter {
+            out: Vec::new(),
+            cancel: None,
+            sidechain_routes: &[],
+            feedback_routes: &[],
+        };
+        writer.number(0.123456789_0123);
+        writer.raw(b",");
+        writer.number32(0.12345679);
+        writer.raw(b",");
+        writer.parameter(0.9876543);
+        let text = String::from_utf8(writer.out).unwrap();
+        let values: Vec<f64> = text
+            .split(',')
+            .map(|part| part.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(values[0].to_bits(), 0.123456789_0123f64.to_bits());
+        assert_eq!(values[1] as f32, 0.12345679f32);
+        assert_eq!(values[2] as f32, 0.9876543f32);
     }
