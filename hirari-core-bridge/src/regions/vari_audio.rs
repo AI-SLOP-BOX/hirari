@@ -488,6 +488,38 @@ pub(crate) unsafe fn vari_store_shift_formant(
     changed
 }
 
+/// Shifts every segment's pitch offset by `delta_cents`, clamped to
+/// the pitch-offset limit, rebuilding each changed segment's integral
+/// prefix. Anchor deviations are relative and ride along. Segments
+/// already saturated in the shift direction do not count. Returns the
+/// number of segments whose pitch offset moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_shift_pitch(
+    store: *mut HirariRegionVariAudioStore,
+    delta_cents: f64,
+) -> usize {
+    if store.is_null() || !delta_cents.is_finite() || delta_cents == 0.0 {
+        return 0;
+    }
+    let limit = crate::dsp_limits::MAX_PITCH_CENTS;
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        let current = segment.value.pitch_offset_cents;
+        if !current.is_finite() {
+            continue;
+        }
+        let shifted = (current + delta_cents).clamp(-limit, limit);
+        if (shifted - current).abs() > 1e-12 {
+            segment.value.pitch_offset_cents = shifted;
+            segment.rebuild_prefix();
+            changed += 1;
+        }
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,
