@@ -4250,6 +4250,50 @@ fn quantize_region_audio_note_anchor_timing_snaps_positions() {
     assert_eq!(positions(&fixture), vec![0.12, 0.28, 0.9], "quantize must undo in one step");
 }
 
+// Per-segment timing quantization: only the named segment snaps to
+// the beat grid; neighbours stay put.
+#[test]
+fn quantize_region_audio_note_segment_timing_snaps_one_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-timing-quantize");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_tempo(120.0));
+    let wav = fixture.directory.join("segment-timing-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.1, 0.3, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.35, 0.45, 0.0, 0.0));
+
+    let bounds = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| (segment.start_seconds, segment.end_seconds))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_timing(audio, region_id, 9.0, 0.5),
+        None,
+        "unknown segment must refuse"
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_timing(audio, region_id, 0.1, 0.5),
+        Some(1)
+    );
+    assert_eq!(bounds(&fixture), vec![(0.0, 0.25), (0.35, 0.45)]);
+    // Already snapped: a second pass moves nothing.
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_timing(audio, region_id, 0.0, 0.5),
+        Some(0)
+    );
+
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), vec![(0.1, 0.3), (0.35, 0.45)]);
+}
+
 // Anchor removal completes the anchor trio (set/move/remove): deleting
 // one anchor leaves the rest, refuses unknown positions, and undoes
 // as one step.
