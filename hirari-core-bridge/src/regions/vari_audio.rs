@@ -520,6 +520,34 @@ pub(crate) unsafe fn vari_store_shift_pitch(
     changed
 }
 
+/// Flattens every segment's formant curve to its base offset by
+/// zeroing anchor formant deviations (pitch anchors are preserved).
+/// Returns the number of segments whose anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_flatten_formant_anchors(
+    store: *mut HirariRegionVariAudioStore,
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        if segment
+            .anchors
+            .iter()
+            .any(|anchor| anchor.formant_cents.abs() > 1e-12)
+        {
+            for anchor in &mut segment.anchors {
+                anchor.formant_cents = 0.0;
+            }
+            changed += 1;
+        }
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,
