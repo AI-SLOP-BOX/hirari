@@ -4433,6 +4433,45 @@ fn ara2_apply_region_pitch_segments_replays_into_the_store() {
     assert_eq!(segments[1].pitch_offset_cents, 1300.0);
 }
 
+// Analysis finalize drives the bound ARA2 document: pitch analysis
+// becomes Ready and the fresh segments are published automatically.
+#[test]
+fn ara2_analysis_finalize_publishes_pitch_segments() {
+    let fixture = CoreProjectLoadFixture::new("ara2-auto-publish");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-analysis-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 48_000);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    let bound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_region_document_json("melodyne", audio, region_id))
+            .unwrap();
+    assert_eq!(bound["ok"], true, "bind must succeed: {bound}");
+    let requested = fixture.core.ara2_request_analysis_json(
+        "{\"id\":\"pitch\",\"kind\":\"pitch\",\"start_sample\":0,\"end_sample\":48000}",
+    );
+    assert!(requested.contains("\"ok\":true"), "request: {requested}");
+
+    assert!(fixture
+        .core
+        .analyze_region_audio_note_segments(audio, region_id, 48_000.0));
+
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_document_snapshot_json()).unwrap();
+    assert_eq!(snapshot["document"]["analyses"]["pitch"], "Ready");
+    let segments = snapshot["document"]["note_segments"].as_array().unwrap();
+    assert!(!segments.is_empty(), "analysis must publish segments: {snapshot}");
+    let pitch = segments[0]["pitch"].as_f64().unwrap();
+    assert!(
+        (pitch - 69.0).abs() < 1.0,
+        "440 Hz tone must publish near A4 (69), got {pitch}"
+    );
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]

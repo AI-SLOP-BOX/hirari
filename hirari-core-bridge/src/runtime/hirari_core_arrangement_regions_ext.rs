@@ -1707,8 +1707,15 @@ impl HirariCore {
     }
 
     pub fn finalize_region_audio_note_analysis(&self, tid: u32, rid: u32) -> bool {
-        self.engine_opt()
-            .is_some_and(|engine| engine.finalize_region_audio_note_analysis(tid, rid))
+        let finalized = self
+            .engine_opt()
+            .is_some_and(|engine| engine.finalize_region_audio_note_analysis(tid, rid));
+        if finalized {
+            // If an ARA2 document is bound to this region, its pitch
+            // analysis follows the fresh VariAudio result.
+            self.publish_ara2_pitch_analysis_if_bound(tid, rid);
+        }
+        finalized
     }
 
     pub fn analyze_region_audio_note_segments_diagnostic_json(

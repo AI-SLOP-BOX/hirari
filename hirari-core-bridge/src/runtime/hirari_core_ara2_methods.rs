@@ -150,28 +150,18 @@ impl HirariCore {
         }
     }
 
-    /// Publishes the region's VariAudio pitch segments as the bound
-    /// ARA2 document's note segments (replacing any previous list).
-    /// Segment times are source seconds converted with the region's
-    /// source sample rate; pitch is the detected-plus-offset base in
-    /// semitones and formant the offset ratio. Requires a bound
-    /// document (`ara2_bind_region_document_json`).
-    pub fn ara2_publish_region_pitch_segments_json(
+    /// Converts a region's VariAudio segments to ARA2 note segments:
+    /// source seconds become source samples via the region's source
+    /// rate, pitch is detected-plus-offset in semitones, formant the
+    /// offset ratio. `None` when the region/source is unavailable.
+    fn ara2_segments_for_region(
         &self,
+        engine: &crate::AudioEngine,
         track_id: u32,
         region_id: u32,
-    ) -> String {
-        if track_id == 0 || region_id == 0 {
-            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
-        }
-        let Some(engine) = self.engine_opt() else {
-            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
-        };
+    ) -> Option<Vec<crate::ara2_protocol::Ara2NoteSegment>> {
         let layout: serde_json::Value =
-            match serde_json::from_str(&self.get_project_layout_json()) {
-                Ok(value) => value,
-                Err(_) => return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string(),
-            };
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
         let Some(region) = layout
             .as_array()
             .and_then(|tracks| {
@@ -187,7 +177,7 @@ impl HirariCore {
                     .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(region_id)))
             })
         else {
-            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+            return None;
         };
         let source_rate = region
             .get("source_sample_rate")
@@ -195,7 +185,7 @@ impl HirariCore {
             .filter(|rate| rate.is_finite() && *rate > 0.0)
             .unwrap_or_else(|| engine.get_region_sample_rate(track_id, region_id));
         if !source_rate.is_finite() || source_rate <= 0.0 {
-            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+            return None;
         }
         let mut segments: Vec<crate::ara2_protocol::Ara2NoteSegment> = Vec::new();
         if let Some(items) = region.get("audio_note_segments").and_then(|v| v.as_array()) {
@@ -253,6 +243,59 @@ impl HirariCore {
                 });
             }
         }
+        Some(segments)
+    }
+
+    /// Best-effort ARA2 publication after a successful pitch analysis
+    /// finalize: when the bound document is this region, mark the
+    /// pitch analysis ready (if requested) and publish the fresh
+    /// segments. Failures are silent — analysis success must not depend
+    /// on the optional ARA bridge state.
+    pub(crate) fn publish_ara2_pitch_analysis_if_bound(&self, track_id: u32, region_id: u32) {
+        let expected = format!("track:{track_id}:region:{region_id}");
+        let segments = {
+            let Ok(endpoint) = self.ara2_protocol.lock() else {
+                return;
+            };
+            let Some(document) = endpoint.snapshot() else {
+                return;
+            };
+            if document.region_id != expected {
+                return;
+            }
+            let Some(engine) = self.engine_opt() else {
+                return;
+            };
+            self.ara2_segments_for_region(&engine, track_id, region_id)
+        };
+        let Some(segments) = segments else {
+            return;
+        };
+        if let Ok(mut endpoint) = self.ara2_protocol.lock() {
+            if endpoint.snapshot().is_some_and(|doc| doc.analyses.contains_key("pitch")) {
+                let _ = endpoint.set_analysis_state("pitch", crate::ara2_protocol::Ara2AnalysisState::Ready);
+            }
+            let _ = endpoint.set_note_segments(segments);
+        }
+    }
+
+    /// Publishes the region's VariAudio pitch segments as the bound
+    /// ARA2 document's note segments (replacing any previous list).
+    /// Requires a bound document (`ara2_bind_region_document_json`).
+    pub fn ara2_publish_region_pitch_segments_json(
+        &self,
+        track_id: u32,
+        region_id: u32,
+    ) -> String {
+        if track_id == 0 || region_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let Some(segments) = self.ara2_segments_for_region(&engine, track_id, region_id) else {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        };
         let count = segments.len();
         let result = self.ara2_protocol.lock().map_err(|_| "ARA2 state unavailable".to_owned())
             .and_then(|mut endpoint| endpoint.set_note_segments(segments));
