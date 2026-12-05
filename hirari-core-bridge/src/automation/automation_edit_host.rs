@@ -34,13 +34,13 @@ pub const HIRARI_AUTOMATION_TRACK_DELAY: i32 = 3;
 /// Target kind: one lane of a plugin parameter curve.
 pub const HIRARI_AUTOMATION_PLUGIN: i32 = 4;
 
-const MAX_PLUGIN_POINTS: usize = 100_000;
-const MAX_DELAY_POINTS: usize = 8192;
+pub(crate) const MAX_PLUGIN_POINTS: usize = 100_000;
+pub(crate) const MAX_DELAY_POINTS: usize = 8192;
 /// The largest sample index a plugin lane accepts; larger values lose integer
 /// precision in the automation renderer.
 const MAX_PLUGIN_TIME: f64 = 9_007_199_254_740_992.0;
 /// The largest curve the editor will copy into one undo entry.
-const MAX_READ_POINTS: usize = 1_000_000;
+pub(crate) const MAX_READ_POINTS: usize = 1_000_000;
 
 /// The engine's undo history for one edit, resolved from the bag that host
 /// created. An unknown or retired host has none, which is what an edit without a

@@ -3,6 +3,14 @@
 /// that the next save would reject (or silently pruning it during hydration).
 pub(crate) const MAX_TRACK_STACKS: usize = 65_536;
 
+fn packed_automation_points(points: &[AutomationPointContract]) -> usize {
+    let triples = points
+        .iter()
+        .map(|point| (point.time, f64::from(point.value), point.curve))
+        .collect::<Vec<_>>();
+    crate::automation::curve_eval::pack_lane_triples(&triples).len() / 3
+}
+
 fn routing_graph_has_cycle(edges: impl IntoIterator<Item = (u32, u32)>) -> bool {
     let mut adjacency: std::collections::HashMap<u32, Vec<u32>> =
         std::collections::HashMap::new();
@@ -449,6 +457,12 @@ impl ProjectDocument {
                     bail!("track {} contains an invalid or duplicate expression map entry", track.id);
                 }
             }
+            if track.plugin_types.iter().any(|plugin_type| {
+                *plugin_type != u32::MAX
+                    && *plugin_type > crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE
+            }) {
+                bail!("track {} contains an unsupported plugin type", track.id);
+            }
             if track.plugin_types.len() != track.plugin_states.len() {
                 bail!("track {} plugin type/state counts differ", track.id);
             }
@@ -463,6 +477,13 @@ impl ProjectDocument {
             }
             if track.plugin_gui_states.iter().any(|state| state.len() > 1024 * 1024) {
                 bail!("track {} contains oversized plugin GUI state", track.id);
+            }
+            if track
+                .plugin_parameter_values
+                .iter()
+                .any(|values| values.len() > MAX_PLUGIN_PARAMETERS)
+            {
+                bail!("track {} contains too many plugin parameter values", track.id);
             }
             if track.plugin_parameter_values.iter().flatten().any(|value| {
                 !value.is_finite() || !(0.0..=1.0).contains(value)
@@ -529,7 +550,7 @@ impl ProjectDocument {
             if track
                 .sandbox_plugin_paths
                 .iter()
-                .any(|path| path.trim().is_empty() || path.contains('\0'))
+                .any(|path| !crate::plugin_sandbox_host::path_supported(path))
             {
                 bail!("track {} contains an invalid sandbox plugin path", track.id);
             }
@@ -868,6 +889,7 @@ impl ProjectDocument {
             let mut plugin_lanes = HashSet::with_capacity(track.plugin_automation.len());
             for lane in &track.plugin_automation {
                 if lane.plugin_index as usize >= track.plugin_types.len()
+                    || lane.points.len() > crate::automation_edit_host::MAX_PLUGIN_POINTS
                     || !lane.validate()
                     || !plugin_lanes.insert((lane.plugin_index, lane.parameter_id))
                 {
@@ -877,10 +899,25 @@ impl ProjectDocument {
                     );
                 }
             }
-            for (points, min_value, max_value) in [
-                (&track.volume_automation, 0.0f32, 2.0f32),
-                (&track.pan_automation, -1.0f32, 1.0f32),
-                (&track.track_delay_automation, 0.0f32, 1.0f32),
+            for (points, min_value, max_value, packed_limit) in [
+                (
+                    &track.volume_automation,
+                    0.0f32,
+                    2.0f32,
+                    crate::automation_edit_host::MAX_READ_POINTS,
+                ),
+                (
+                    &track.pan_automation,
+                    -1.0f32,
+                    1.0f32,
+                    crate::automation_edit_host::MAX_READ_POINTS,
+                ),
+                (
+                    &track.track_delay_automation,
+                    0.0f32,
+                    1.0f32,
+                    crate::automation_edit_host::MAX_DELAY_POINTS,
+                ),
             ] {
                 let mut previous = None;
                 for point in points {
@@ -892,6 +929,12 @@ impl ProjectDocument {
                         bail!("track {} automation points are not strictly ordered", track.id);
                     }
                     previous = Some(point.time);
+                }
+                if packed_automation_points(points) > packed_limit {
+                    bail!(
+                        "track {} automation lane exceeds the native point limit",
+                        track.id
+                    );
                 }
             }
         }

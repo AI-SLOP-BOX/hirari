@@ -2175,3 +2175,119 @@ fn too_many_track_stacks_are_refused_before_the_write() {
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// Track delay is persisted and validated, but hydration used to skip the
+// setter entirely, so every reload silently reset the delay to zero.
+#[test]
+fn track_delay_samples_survive_a_project_reload() {
+    let fixture = CoreProjectLoadFixture::new("track-delay");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_track_name(audio, "Delayed"));
+    assert!(fixture.core.set_track_delay_samples(audio, 128));
+    let document = fixture.document();
+    let persisted = document
+        .tracks
+        .iter()
+        .find(|track| track.id == audio)
+        .expect("the delayed track must be in the document");
+    assert_eq!(persisted.track_delay_samples, 128);
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let restored = fixture.track_id("Delayed");
+    assert_eq!(fixture.core.track_delay_samples(restored), Some(128));
+    let resaved = fixture.document();
+    assert_eq!(
+        resaved
+            .tracks
+            .iter()
+            .find(|track| track.id == restored)
+            .expect("the reloaded track must be in the document")
+            .track_delay_samples,
+        128
+    );
+}
+
+#[test]
+fn a_track_delay_lane_above_the_native_point_limit_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("track-delay-lane");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the audio track must be in the document");
+    track.track_delay_automation = (0..=crate::automation_edit_host::MAX_DELAY_POINTS)
+        .map(|time| crate::project_contracts::AutomationPointContract {
+            time: time as f64,
+            value: 0.5,
+            curve: Default::default(),
+        })
+        .collect();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an oversized track-delay lane must be refused");
+    assert!(
+        error.to_string().contains("automation lane"),
+        "the refusal must name the automation lane: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn an_unsupported_builtin_plugin_type_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("plugin-type");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the audio track must be in the document");
+    track.plugin_types[0] = crate::internal_plugin_catalog::MAX_INTERNAL_PLUGIN_TYPE + 1;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an unsupported builtin plugin type must be refused");
+    assert!(
+        error.to_string().contains("unsupported plugin type"),
+        "the refusal must name the plugin type: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn an_unsupported_sandbox_plugin_path_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("sandbox-path");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    let track = document
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == audio)
+        .expect("the audio track must be in the document");
+    track.plugin_types = vec![u32::MAX];
+    track.plugin_bypasses = vec![false];
+    track.plugin_parameter_values = vec![Vec::new()];
+    track.plugin_states = vec![Vec::new()];
+    track.plugin_gui_states = vec![Vec::new()];
+    track.plugin_state_versions = vec![crate::project::PLUGIN_STATE_SCHEMA_VERSION];
+    track.sandbox_plugin_paths = vec!["not-a-plugin.txt".into()];
+    track.sandbox_plugin_states = vec![Vec::new()];
+    track.sandbox_plugin_state_versions = vec![crate::project::PLUGIN_STATE_SCHEMA_VERSION];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an unsupported sandbox plugin path must be refused");
+    assert!(
+        error.to_string().contains("sandbox plugin path"),
+        "the refusal must name the sandbox path: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}

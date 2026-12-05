@@ -567,6 +567,10 @@ const MAX_SANDBOX_PLUGIN_PATH_BYTES: usize = 4096;
 
 /// Byte-level counterpart of `format_for_path` for engine callers: the path
 /// may be non-UTF-8, so acceptance only compares ASCII prefixes/suffixes.
+pub(crate) fn path_supported(path: &str) -> bool {
+    supported_bundle_path(path.as_bytes())
+}
+
 fn supported_bundle_path(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_SANDBOX_PLUGIN_PATH_BYTES || bytes.contains(&0) {
         return false;
