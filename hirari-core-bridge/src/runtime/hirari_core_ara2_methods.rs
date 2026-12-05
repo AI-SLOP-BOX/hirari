@@ -53,6 +53,46 @@ impl HirariCore {
         }).to_string()
     }
 
+    /// Binds the ARA2 endpoint to a live engine region, taking its
+    /// channel count, sample rate and source frame count from the
+    /// engine — the metadata `ara2_bind_document_json` otherwise
+    /// requires the caller to supply by hand.
+    pub fn ara2_bind_region_document_json(
+        &self,
+        plugin_id: &str,
+        track_id: u32,
+        region_id: u32,
+    ) -> String {
+        if track_id == 0 || region_id == 0 || plugin_id.trim().is_empty() {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let channels = engine.get_region_channel_count(track_id, region_id);
+        let sample_rate = engine.get_region_sample_rate(track_id, region_id);
+        let sample_count = engine.get_region_source_frame_count(track_id, region_id);
+        if channels == 0 || channels > 32 || !sample_rate.is_finite() || sample_rate <= 0.0 || sample_count == 0 {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        }
+        let region_key = format!("track:{track_id}:region:{region_id}");
+        let result = self.ara2_protocol.lock().map_err(|_| "ARA2 state unavailable".to_owned()).and_then(|mut endpoint| {
+            endpoint.bind_document(plugin_id, &region_key, sample_rate, channels, sample_count)
+        });
+        match result {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "ara2_bind_region_document",
+                "track_id": track_id,
+                "region_id": region_id,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "sample_count": sample_count,
+            }).to_string(),
+            Err(error) => serde_json::json!({"ok": false, "code": "ara2_bind_failed", "message": error}).to_string(),
+        }
+    }
+
     pub fn ara2_bind_document_json(
         &self,
         plugin_id: &str,

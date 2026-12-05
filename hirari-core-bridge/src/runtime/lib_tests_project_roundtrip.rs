@@ -4288,6 +4288,48 @@ fn quantize_region_audio_note_anchor_timing_snaps_positions() {
     assert_eq!(positions(&fixture), vec![0.12, 0.28, 0.9], "quantize must undo in one step");
 }
 
+// ARA2 region binding: the endpoint binds to a live engine region's
+// real metadata, and unknown regions refuse.
+#[test]
+fn ara2_bind_region_document_uses_engine_metadata() {
+    let fixture = CoreProjectLoadFixture::new("ara2-bind-region");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    let bound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_region_document_json("melodyne", audio, region_id))
+            .unwrap();
+    assert_eq!(bound["ok"], true, "bind must succeed: {bound}");
+    assert_eq!(bound["sample_count"], 4_800);
+    assert_eq!(bound["channels"], 2);
+
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_document_snapshot_json()).unwrap();
+    assert_eq!(
+        snapshot["document"]["region_id"],
+        format!("track:{audio}:region:{region_id}")
+    );
+    assert_eq!(snapshot["document"]["sample_count"], 4_800);
+
+    // The bound document accepts the analysis lifecycle.
+    let requested = fixture.core.ara2_request_analysis_json(
+        "{\"id\":\"pitch\",\"kind\":\"pitch\",\"start_sample\":0,\"end_sample\":4800}",
+    );
+    assert!(requested.contains("\"ok\":true"), "analysis request: {requested}");
+
+    let missing: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_region_document_json("melodyne", audio, 999))
+            .unwrap();
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["code"], "ara2_source_unavailable");
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]
