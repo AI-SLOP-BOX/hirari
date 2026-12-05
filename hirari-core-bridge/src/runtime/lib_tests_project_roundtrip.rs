@@ -4649,6 +4649,49 @@ fn quantize_region_audio_note_anchors_snaps_peaks() {
     assert_eq!(pitches(&fixture), vec![0.0, 1300.0, 0.0]);
 }
 
+// Per-segment anchor quantization: only the named segment's curve
+// snaps to the scale; the neighbouring segment is untouched.
+#[test]
+fn quantize_region_audio_note_segment_anchors_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-anchor-quantize");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-anchor-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 5.0, 0.0, 0.0));
+    for (segment_start, position, cents) in [(0.0, 0.5, 40.0), (0.0, 1.0, 1300.0), (3.0, 3.5, 40.0)] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, segment_start, position, cents, 0.0));
+    }
+    let anchor_pitches = |fixture: &CoreProjectLoadFixture, segment: usize| {
+        fixture.document().regions[0].audio_note_segments[segment]
+            .anchors
+            .iter()
+            .map(|anchor| anchor.pitch_cents)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_anchors(audio, region_id, 9.0),
+        None,
+        "unknown segment must refuse"
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_anchors(audio, region_id, 0.0),
+        Some(1)
+    );
+    assert_eq!(anchor_pitches(&fixture, 0), vec![0.0, 1400.0]);
+    assert_eq!(anchor_pitches(&fixture, 1), vec![40.0], "neighbour segment untouched");
+
+    fixture.core.undo();
+    assert_eq!(anchor_pitches(&fixture, 0), vec![40.0, 1300.0]);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.

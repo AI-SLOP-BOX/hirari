@@ -338,6 +338,45 @@ impl HirariCore {
         }
     }
 
+    /// Snaps one segment's anchor pitches to the project scale (see
+    /// [`Self::quantize_region_audio_note_anchors`]), as one undo step.
+    /// Returns `Some(1)` when the segment moved, `Some(0)` when it was
+    /// already on-scale, `None` when unavailable/unknown segment.
+    pub fn quantize_region_audio_note_segment_anchors(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        let (root_note, scale_mask) = {
+            let tonal = self.tonal.lock().ok()?;
+            (tonal.root_note, tonal.scale_type.scale_mask())
+        };
+        self.engine_opt().and_then(|engine| {
+            engine.quantize_region_audio_note_segment_anchors(tid, rid, segment_start, root_note, scale_mask)
+        })
+    }
+
+    pub fn quantize_region_audio_note_segment_anchors_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.quantize_region_audio_note_segment_anchors(tid, rid, segment_start) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_segment_anchors\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_anchor_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn quantize_region_audio_note_pitch_chromatic_diagnostic_json(
         &self,
         tid: u32,
