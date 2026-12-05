@@ -1898,3 +1898,280 @@ fn an_inconsistent_render_target_is_refused_before_the_write() {
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// The native engine rejects anything below 8 kHz, but the document validator
+// used to accept 1 Hz. Such a project saved and then rolled back on load.
+#[test]
+fn a_project_sample_rate_below_the_engine_floor_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("sample-rate-floor");
+    let mut document = fixture.document();
+    document.sample_rate = 7_999.0;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a sample rate below the engine floor must be refused");
+    assert!(
+        error.to_string().contains("sample rate"),
+        "the refusal must name the sample rate: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn an_unsupported_project_scale_type_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("scale-type");
+    let mut document = fixture.document();
+    document.metadata.scale_type = 11;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an unsupported scale type must be refused");
+    assert!(
+        error.to_string().contains("scale type"),
+        "the refusal must name the scale type: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn an_out_of_range_project_key_root_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("key-root");
+    let mut document = fixture.document();
+    document.metadata.key_root = 12;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an out-of-range key root must be refused");
+    assert!(
+        error.to_string().contains("key root"),
+        "the refusal must name the key root: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// A disabled cycle still carries the user's last selection. Hydration used to
+// skip it entirely, so reopening and saving replaced it with the engine range.
+#[test]
+fn a_disabled_cycle_range_survives_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("disabled-cycle");
+    let mut document = fixture.document();
+    document.cycle_enabled = false;
+    document.cycle_start_sample = 4_800;
+    document.cycle_end_sample = 9_600;
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    assert!(!fixture.core.is_loop_enabled());
+    assert_eq!(fixture.core.cycle_start_sample(), 4_800);
+    assert_eq!(fixture.core.cycle_end_sample(), 9_600);
+    let resaved = fixture.document();
+    assert_eq!(resaved.cycle_start_sample, 4_800);
+    assert_eq!(resaved.cycle_end_sample, 9_600);
+}
+
+// Audio connections and sidechain dependencies share one PDC graph. A cycle
+// that only appears when both lists are combined used to fail during hydration.
+#[test]
+fn a_routing_cycle_across_audio_and_sidechain_edges_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("route-cycle");
+    let source = fixture.core.add_audio_track();
+    let destination = fixture.core.add_audio_track();
+    assert_ne!(source, 0);
+    assert_ne!(destination, 0);
+    let mut document = fixture.document();
+    document
+        .audio_routes
+        .push(crate::project_contracts::AudioRouteContract {
+            source_id: source,
+            destination_id: destination,
+            gain: 1.0,
+            send: false,
+            pre_fader: false,
+        });
+    document
+        .sidechain_routes
+        .push(crate::project_contracts::SidechainRouteContract {
+            source_id: destination,
+            destination_id: source,
+            plugin_index: 0,
+            tap_point: 2,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a combined routing cycle must be refused");
+    assert!(
+        error.to_string().contains("cycle"),
+        "the refusal must name the cycle: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_sidechain_route_beyond_the_runtime_slots_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("sidechain-slot-count");
+    let source = fixture.core.add_audio_track();
+    let destination = fixture.core.add_audio_track();
+    assert_ne!(source, 0);
+    assert_ne!(destination, 0);
+    let mut document = fixture.document();
+    document.sidechain_routes = (0..=crate::sidechain_manager::SIDECHAIN_SLOTS)
+        .map(|plugin_index| crate::project_contracts::SidechainRouteContract {
+            source_id: source,
+            destination_id: destination,
+            plugin_index: plugin_index as u32,
+            tap_point: 2,
+        })
+        .collect();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("more sidechain routes than runtime slots must be refused");
+    assert!(
+        error.to_string().contains("sidechain routes"),
+        "the refusal must name the sidechain routes: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_sidechain_plugin_index_at_the_runtime_sentinel_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("sidechain-index");
+    let source = fixture.core.add_audio_track();
+    let destination = fixture.core.add_audio_track();
+    assert_ne!(source, 0);
+    assert_ne!(destination, 0);
+    let mut document = fixture.document();
+    document
+        .sidechain_routes
+        .push(crate::project_contracts::SidechainRouteContract {
+            source_id: source,
+            destination_id: destination,
+            plugin_index: 65_535,
+            tap_point: 2,
+        });
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("the sidechain sentinel index must be refused");
+    assert!(
+        error.to_string().contains("sidechain route"),
+        "the refusal must name the sidechain route: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_vca_group_with_a_repeated_member_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("vca-duplicate");
+    let audio = fixture.core.add_audio_track();
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+    let mut document = fixture.document();
+    document.vca_groups = vec![crate::project_contracts::VcaGroupContract {
+        id: 9,
+        gain: 1.0,
+        track_ids: vec![audio, midi, audio],
+    }];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a repeated VCA member must be refused");
+    assert!(
+        error.to_string().contains("VCA"),
+        "the refusal must name the VCA group: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_region_path_with_a_parent_component_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("region-parent-path");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].path = "../escape.wav".into();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a parent-directory region path must be refused");
+    assert!(
+        error.to_string().contains("invalid media data"),
+        "the refusal must name the region media: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_region_path_longer_than_the_import_cache_limit_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("region-long-path");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-long-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    document.regions[0].path =
+        "a".repeat(crate::audio_import_cache::MAX_PATH_BYTES + 1);
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an over-long region path must be refused");
+    assert!(
+        error.to_string().contains("invalid media data"),
+        "the refusal must name the region media: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn a_region_loop_count_that_overflows_the_timeline_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("region-loop-overflow");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-loop-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let mut document = fixture.document();
+    let region = &mut document.regions[0];
+    region.length = u64::MAX / 2;
+    region.source_length = 4_800;
+    region.base_length = 4_800;
+    region.loop_count = 4;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an overflowing loop count must be refused");
+    assert!(
+        error.to_string().contains("envelope data"),
+        "the refusal must name the region envelope: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+#[test]
+fn too_many_track_stacks_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("track-stack-count");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    document.track_stacks = (0..=crate::project::MAX_TRACK_STACKS)
+        .map(|index| crate::project_contracts::TrackStackContract {
+            id: index as u32 + 1,
+            name: "S".into(),
+            member_track_ids: vec![audio],
+            master_gain: 1.0,
+            collapsed: false,
+        })
+        .collect();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("more track stacks than the runtime cap must be refused");
+    assert!(
+        error.to_string().contains("track stacks"),
+        "the refusal must name the track stacks: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}

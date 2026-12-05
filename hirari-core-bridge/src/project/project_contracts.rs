@@ -605,11 +605,15 @@ pub struct VcaGroupContract {
 
 impl VcaGroupContract {
     pub fn validate(&self) -> Result<()> {
+        // `windows(2)` only catches adjacent repeats. Hydration assigns the
+        // members through a set, so `[7, 8, 7]` would silently collapse to two
+        // members after a save that accepted it.
+        let mut members = HashSet::with_capacity(self.track_ids.len());
         if self.id == 0
             || !self.gain.is_finite()
             || !(0.0..=8.0).contains(&self.gain)
             || self.track_ids.contains(&0)
-            || self.track_ids.windows(2).any(|ids| ids[0] == ids[1])
+            || !self.track_ids.iter().all(|track_id| members.insert(*track_id))
         {
             bail!("invalid VCA group");
         }

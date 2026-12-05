@@ -35,9 +35,15 @@ impl HirariCore {
                 "loaded engine sample rate differs from project"
             )));
         }
-        if document.cycle_enabled {
-            if !engine.set_cycle_range(document.cycle_start_sample, document.cycle_end_sample, true)
-            {
+        // Restore the range even when looping is off. The old path only set it
+        // for an enabled cycle, so a disabled selection was replaced by the
+        // engine's previous range and then written back on the next save.
+        if document.cycle_start_sample < document.cycle_end_sample {
+            if !engine.set_cycle_range(
+                document.cycle_start_sample,
+                document.cycle_end_sample,
+                document.cycle_enabled,
+            ) {
                 return Err(rollback_error(anyhow::anyhow!(
                     "loaded project contains an invalid cycle range"
                 )));

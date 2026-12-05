@@ -32,7 +32,7 @@ pub const HIRARI_IMPORT_CACHE_HIT: i32 = 0;
 pub const HIRARI_IMPORT_NEEDS_DECODE: i32 = 3;
 
 const MAX_CACHED_IMPORTS: usize = 1024;
-const MAX_PATH_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PATH_BYTES: usize = 1024 * 1024;
 
 type LockFn = fn(*mut c_void) -> *mut c_void;
 type AliveFn = fn(*mut c_void) -> bool;

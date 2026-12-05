@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-const SIDECHAIN_SLOTS: usize = 256;
+pub(crate) const SIDECHAIN_SLOTS: usize = 256;
 const SIDECHAIN_BLOCK: usize = 4096;
 const EMPTY_SIDECHAIN_KEY: u64 = u64::MAX;
 

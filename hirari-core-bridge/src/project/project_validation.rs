@@ -1,6 +1,47 @@
 /// Shared admission rules for persisted documents and live Core mirrors.
 /// Keeping this in one place prevents a runtime setter from accepting a route
 /// that the next save would reject (or silently pruning it during hydration).
+pub(crate) const MAX_TRACK_STACKS: usize = 65_536;
+
+fn routing_graph_has_cycle(edges: impl IntoIterator<Item = (u32, u32)>) -> bool {
+    let mut adjacency: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
+    for (source, destination) in edges {
+        adjacency.entry(source).or_default().push(destination);
+    }
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+    for start in adjacency.keys().copied().collect::<Vec<_>>() {
+        if visited.contains(&start) {
+            continue;
+        }
+        visiting.insert(start);
+        let mut stack = vec![(start, 0usize)];
+        while let Some((node, next_index)) = stack.last_mut() {
+            let node = *node;
+            let neighbors = adjacency
+                .get(&node)
+                .map_or(&[][..], |neighbors| neighbors.as_slice());
+            if *next_index >= neighbors.len() {
+                visiting.remove(&node);
+                visited.insert(node);
+                stack.pop();
+                continue;
+            }
+            let next = neighbors[*next_index];
+            *next_index += 1;
+            if visiting.contains(&next) {
+                return true;
+            }
+            if !visited.contains(&next) {
+                visiting.insert(next);
+                stack.push((next, 0));
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn validate_audio_input_assignments(
     assignments: &[crate::project::TrackAudioInputAssignment],
     track_ids: &HashSet<u32>,
@@ -55,9 +96,17 @@ impl ProjectDocument {
         if !self.metadata.bpm.is_finite() || !(20.0..=300.0).contains(&self.metadata.bpm) {
             bail!("project BPM is outside the supported range");
         }
-        if !self.sample_rate.is_finite()
-            || self.sample_rate.fract() != 0.0
-            || !(1.0..=384_000.0).contains(&self.sample_rate)
+        if !(0..=11).contains(&self.metadata.key_root) {
+            bail!("project key root is outside the supported range");
+        }
+        if crate::tonal_sync::ScaleTypeRust::from_index(self.metadata.scale_type).is_none() {
+            bail!("project scale type is unsupported");
+        }
+        // The engine and every DSP module reject a rate below 8 kHz. Hydration
+        // would otherwise save cleanly, fail to apply the config, and then roll
+        // the whole project back at the sample-rate identity check.
+        if self.sample_rate.fract() != 0.0
+            || !crate::dsp_limits::is_supported_sample_rate(self.sample_rate)
         {
             bail!("project sample rate is invalid");
         }
@@ -69,7 +118,14 @@ impl ProjectDocument {
                 bail!("project control room state is invalid");
             }
         }
-        if self.cycle_enabled && self.cycle_start_sample >= self.cycle_end_sample {
+        // Hydration restores an ordered range even when looping is off, so the
+        // user's last selection survives reopening. Only the canonical empty
+        // disabled state may have equal bounds.
+        if self.cycle_start_sample >= self.cycle_end_sample
+            && (self.cycle_enabled
+                || self.cycle_start_sample != 0
+                || self.cycle_end_sample != 0)
+        {
             bail!("project cycle range is invalid");
         }
         for vocal in &self.openutau_vocals {
@@ -114,7 +170,7 @@ impl ProjectDocument {
         if self.freeze_artifacts.len() > MAX_PROJECT_TRACKS {
             bail!("project contains too many freeze artifacts");
         }
-        if self.sidechain_routes.len() > MAX_PROJECT_PLUGIN_INSTANCES {
+        if self.sidechain_routes.len() > crate::sidechain_manager::SIDECHAIN_SLOTS {
             bail!("project contains too many sidechain routes");
         }
         if self.feedback_routes.len() > 16 {
@@ -173,7 +229,9 @@ impl ProjectDocument {
                 || route.source_id == route.destination_id
                 || !track_ids.contains(&route.source_id)
                 || !track_ids.contains(&route.destination_id)
-                || route.plugin_index > 65_535
+                // The sidechain runtime reserves index 65_535 as its empty
+                // slot key, so it is not a representable plugin index.
+                || route.plugin_index >= 65_535
                 || route.tap_point > 2
                 || !sidechain_keys.insert((route.destination_id, route.plugin_index))
             {
@@ -193,6 +251,21 @@ impl ProjectDocument {
             {
                 bail!("invalid or duplicate feedback route");
             }
+        }
+        // Audio connections and sidechain dependencies share one native PDC
+        // graph. A cycle that only appears when both lists are combined would
+        // save cleanly and then be rejected while hydrating the routes.
+        let route_edges = self
+            .audio_routes
+            .iter()
+            .map(|route| (route.source_id, route.destination_id))
+            .chain(
+                self.sidechain_routes
+                    .iter()
+                    .map(|route| (route.source_id, route.destination_id)),
+            );
+        if routing_graph_has_cycle(route_edges) {
+            bail!("project routing graph contains a cycle");
         }
         let mut freeze_track_ids = HashSet::with_capacity(self.freeze_artifacts.len());
         let mut total_freeze_bytes = 0u64;
@@ -487,6 +560,9 @@ impl ProjectDocument {
             Self::native_track_type_code(&track.track_type)?;
         }
 
+        if self.track_stacks.len() > MAX_TRACK_STACKS {
+            bail!("project contains too many track stacks");
+        }
         let mut stack_ids = HashSet::with_capacity(self.track_stacks.len());
         let mut stack_member_track_ids = HashSet::new();
         for stack in &self.track_stacks {
@@ -598,7 +674,20 @@ impl ProjectDocument {
             if !track_ids.contains(&region.track_id) {
                 bail!("region {} references an unknown track", region.id);
             }
-            if region.path.trim().is_empty() || region.path.contains('\0') || region.length == 0 {
+            let region_path = std::path::Path::new(&region.path);
+            if region.path.trim().is_empty()
+                || region.path.contains('\0')
+                || region.length == 0
+                // The import cache refuses a path over 1 MiB before the region
+                // can be added, which would abort the whole load.
+                || region.path.len() > crate::audio_import_cache::MAX_PATH_BYTES
+                // Hydration refuses a relative path that walks out of the
+                // project directory before it touches the native graph.
+                || (!region_path.is_absolute()
+                    && region_path
+                        .components()
+                        .any(|component| component == std::path::Component::ParentDir))
+            {
                 bail!("region {} has invalid media data", region.id);
             }
             if region.start > u64::MAX - region.length {
@@ -634,6 +723,13 @@ impl ProjectDocument {
                 || !region.pitch_semitones.is_finite()
                 || !(-24.0..=24.0).contains(&region.pitch_semitones)
                 || !(1..=1024).contains(&region.loop_count)
+                // The loop-count setter rejects a total that wraps u64. Match
+                // that before the region is written, not after it is loaded.
+                || region
+                    .length
+                    .checked_mul(u64::from(region.loop_count))
+                    .and_then(|total| region.start.checked_add(total))
+                    .is_none()
             {
                 bail!("region {} contains invalid envelope data", region.id);
             }

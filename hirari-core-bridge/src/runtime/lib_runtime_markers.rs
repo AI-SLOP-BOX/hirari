@@ -185,7 +185,7 @@ impl HirariCore {
     }
 
     fn valid_track_stacks(candidate: &[TrackStackContract]) -> bool {
-        if candidate.len() > 65_536 {
+        if candidate.len() > crate::project::MAX_TRACK_STACKS {
             return false;
         }
         let mut ids = HashSet::new();
