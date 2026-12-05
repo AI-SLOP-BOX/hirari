@@ -3774,6 +3774,10 @@ fn extract_region_audio_note_midi_creates_notes_in_one_undo_step() {
     );
     assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 0.05, 1200.0, 0.0));
     assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.05, 0.1, 1300.0, 0.0));
+    // Anchors on the second segment must ride into the extracted note's
+    // pitch curve: 0 at the segment start, rising to +100c by mid-segment.
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.05, 0.05, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.05, 0.075, 100.0, 0.0));
 
     let notes = |fixture: &CoreProjectLoadFixture| {
         let mut notes = fixture.document().midi_notes;
@@ -3795,6 +3799,18 @@ fn extract_region_audio_note_midi_creates_notes_in_one_undo_step() {
     assert_eq!(extracted[0].region_id, region_id);
     assert_eq!(extracted[1].pitch, 13);
     assert_eq!(extracted[1].start_sample, half);
+    assert!(
+        extracted[0].pitch_curve_cents.is_empty(),
+        "on-grid anchorless segments carry no curve"
+    );
+    let curve = &extracted[1].pitch_curve_cents;
+    assert_eq!(curve.len(), 16);
+    assert_eq!(curve[0], 0);
+    assert_eq!(curve[15], 100);
+    assert!(
+        curve[8] > 50,
+        "curve must interpolate the anchor rise: {curve:?}"
+    );
 
     fixture.core.undo();
     assert!(

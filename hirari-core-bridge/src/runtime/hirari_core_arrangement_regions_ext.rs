@@ -370,10 +370,73 @@ impl HirariCore {
             ) else {
                 continue;
             };
+            let pitch = (pitch_cents / 100.0).round().clamp(0.0, 127.0) as u8;
+            // Transfer the segment's anchor deviations into the note's
+            // normalized pitch curve (16 evenly spaced points, contour
+            // minus the rounded note pitch), mirroring
+            // `hirari_audio_note_curve_at` interpolation. Anchorless
+            // segments only carry a curve when the fractional residual
+            // is nonzero, preserving exact pitch without new data.
+            let mut anchors: Vec<(f64, f64)> = segment
+                .get("anchors")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|anchor| {
+                            Some((
+                                anchor.get("position")?.as_f64()?,
+                                anchor.get("pitch_cents")?.as_f64()?,
+                            ))
+                        })
+                        .filter(|(position, cents)| {
+                            position.is_finite() && cents.is_finite()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            anchors.sort_by(|left, right| left.0.total_cmp(&right.0));
+            let deviation_at = |seconds: f64| -> f64 {
+                if anchors.is_empty() {
+                    return 0.0;
+                }
+                let upper = anchors.partition_point(|(position, _)| *position <= seconds);
+                let (left, right) = if upper == 0 {
+                    (anchors[0], anchors[0])
+                } else if upper >= anchors.len() {
+                    let last = anchors[anchors.len() - 1];
+                    (last, last)
+                } else {
+                    (anchors[upper - 1], anchors[upper])
+                };
+                if left.0 == right.0 {
+                    return left.1;
+                }
+                let t = ((seconds - left.0) / (right.0 - left.0)).clamp(0.0, 1.0);
+                left.1 + (right.1 - left.1) * t
+            };
+            let contour_at = |normalized: f64| -> f64 {
+                let seconds = start_seconds + normalized * (end_seconds - start_seconds);
+                pitch_cents + deviation_at(seconds)
+            };
+            let pitch_curve_cents: Vec<i16> = if anchors.is_empty()
+                && (contour_at(0.0) - f64::from(pitch) * 100.0).round() == 0.0
+            {
+                Vec::new()
+            } else {
+                (0..16)
+                    .map(|index| {
+                        let normalized = f64::from(index) / 15.0;
+                        (contour_at(normalized) - f64::from(pitch) * 100.0)
+                            .round()
+                            .clamp(-32_767.0, 32_767.0) as i16
+                    })
+                    .collect()
+            };
             extracted.push(crate::project_contracts::MidiNoteContract {
                 track_id: tid,
                 region_id: rid,
-                pitch: (pitch_cents / 100.0).round().clamp(0.0, 127.0) as u8,
+                pitch,
                 midi_channel: 0,
                 articulation: 0,
                 velocity: 100,
@@ -381,7 +444,7 @@ impl HirariCore {
                 length_samples: length.max(1),
                 lyric: String::new(),
                 phoneme: String::new(),
-                pitch_curve_cents: Vec::new(),
+                pitch_curve_cents,
                 vibrato_depth_cents: 0,
                 vibrato_rate_millihz: 5_000,
                 portamento_samples: 0,
