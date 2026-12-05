@@ -1610,6 +1610,44 @@ fn out_of_order_track_stack_members_are_refused_before_the_write() {
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
 
+// Canonical saves emit baselines in native track order; a reversed list would
+// be rewritten by the next save.
+#[test]
+fn out_of_order_track_stack_base_volumes_are_refused_before_the_write() {
+    use crate::project_contracts::{TrackStackBaseVolumeContract, TrackStackContract};
+    let fixture = CoreProjectLoadFixture::new("stack-base-order");
+    let first = fixture.core.add_audio_track();
+    let second = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    let mut document = fixture.document();
+    document.track_stacks.push(TrackStackContract {
+        id: 1,
+        name: "Stack".to_string(),
+        member_track_ids: vec![first, second],
+        master_gain: 1.0,
+        collapsed: false,
+    });
+    document.track_stack_base_volumes = vec![
+        TrackStackBaseVolumeContract {
+            track_id: second,
+            base_volume: 0.8,
+        },
+        TrackStackBaseVolumeContract {
+            track_id: first,
+            base_volume: 0.8,
+        },
+    ];
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("baseline order the save would rewrite must be refused");
+    assert!(
+        error.to_string().contains("base volumes"),
+        "the refusal must name the baseline order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
 // Hydration remaps Aux IDs through the document track order and then sorts
 // them, so a reversed list would be rewritten on the next save.
 #[test]
@@ -1685,12 +1723,54 @@ fn a_project_with_two_sandboxed_plugins_hydrates_both_with_one_structural_sync()
     track.plugin_states = vec![Vec::new(), Vec::new()];
     track.plugin_gui_states = vec![Vec::new(), Vec::new()];
     track.plugin_state_versions = vec![schema, schema];
-    track.sandbox_plugin_paths = vec![
+    let paths = [
         "builtin://passthrough".to_string(),
         "builtin://passthrough-two".to_string(),
     ];
+    track.sandbox_plugin_paths = paths.to_vec();
     track.sandbox_plugin_states = vec![Vec::new(), Vec::new()];
     track.sandbox_plugin_state_versions = vec![schema, schema];
+    // The hand-built document must carry the same derived instance table a
+    // canonical save would write for those two live sandbox slots.
+    document.plugin_instances = paths
+        .iter()
+        .enumerate()
+        .map(|(slot, path)| {
+            let plugin_id = std::path::Path::new(path)
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("external-plugin")
+                .to_owned();
+            crate::project_contracts::PluginInstanceContract {
+                instance_id: format!("track:{audio}:slot:{slot}"),
+                track_id: audio,
+                slot_index: slot as u32,
+                format: crate::project_contracts::PluginFormat::BuiltIn,
+                bundle_path: path.clone(),
+                plugin_id,
+                bus_layout: Vec::new(),
+                component_ids: Vec::new(),
+                input_channels: 0,
+                output_channels: 2,
+                sidechain_channels: 0,
+                parameter_ids: Vec::new(),
+                parameter_values: Vec::new(),
+                latency_samples: 0,
+                state_blob: Vec::new(),
+                gui_state: Vec::new(),
+                bypassed: false,
+                offline: false,
+                quarantined: false,
+                binary_hash: String::new(),
+                capability: "sandbox".to_owned(),
+                plugin_version: String::new(),
+                architecture: std::env::consts::ARCH.to_owned(),
+                state_schema_version: schema,
+                state_generation: 0,
+                kind: None,
+            }
+        })
+        .collect();
     document.save_atomic(&fixture.path).unwrap();
 
     let drain_syncs = || {
@@ -2034,6 +2114,29 @@ fn an_inconsistent_render_target_is_refused_before_the_write() {
     assert!(
         error.to_string().contains("master render target"),
         "the refusal must name the target: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// A canonical save rebuilds render targets from the live track list and
+// appends master last, so a hand-edited order would be silently rewritten.
+#[test]
+fn out_of_order_render_targets_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("render-target-order");
+    let first = fixture.core.add_audio_track();
+    let second = fixture.core.add_audio_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    let mut document = fixture.document();
+    assert_eq!(document.render_targets.len(), 3);
+    assert_eq!(document.render_targets[2].target_id, "master");
+    document.render_targets.swap(0, 1);
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a rebuilt table with a different order must be refused");
+    assert!(
+        error.to_string().contains("render targets"),
+        "the refusal must name the render target order: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
@@ -2427,6 +2530,51 @@ fn an_unsupported_sandbox_plugin_path_is_refused_before_the_write() {
     assert!(
         error.to_string().contains("sandbox plugin path"),
         "the refusal must name the sandbox path: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// Hydration rebuilds `plugin_instances` from the live insert arrays, so a
+// reordered table would be rewritten on the next save.
+#[test]
+fn out_of_order_plugin_instances_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("plugin-instance-order");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    assert!(fixture.core.add_plugin(audio, 2));
+    let mut document = fixture.document();
+    assert_eq!(document.plugin_instances.len(), 2);
+    assert_eq!(document.plugin_instances[0].slot_index, 0);
+    assert_eq!(document.plugin_instances[1].slot_index, 1);
+    document.plugin_instances.swap(0, 1);
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a table hydration would rebuild must be refused");
+    assert!(
+        error.to_string().contains("plugin instances"),
+        "the refusal must name the plugin instance order: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
+// A live insert with no derived instance is the other half of the same
+// asymmetry; the document currently reloads with the instance restored.
+#[test]
+fn a_missing_plugin_instance_is_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("plugin-instance-missing");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.add_plugin(audio, 1));
+    let mut document = fixture.document();
+    assert_eq!(document.plugin_instances.len(), 1);
+    document.plugin_instances.clear();
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("a live insert without its derived instance must be refused");
+    assert!(
+        error.to_string().contains("plugin instances"),
+        "the refusal must name the plugin instance table: {error}"
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }

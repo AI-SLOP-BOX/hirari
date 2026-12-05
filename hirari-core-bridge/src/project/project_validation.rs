@@ -82,6 +82,32 @@ pub(crate) fn validate_audio_input_assignments(
 }
 
 impl ProjectDocument {
+    /// Admission-only check for the derived render-target table. Native
+    /// hydration rebuilds these targets after the shared `validate()` call,
+    /// so this cannot live there without rejecting every fresh snapshot.
+    /// Older documents may carry a shorter table; only the order of the
+    /// entries they do carry has to be canonical.
+    pub fn validate_persisted_render_targets(&self) -> Result<()> {
+        let canonical = self
+            .tracks
+            .iter()
+            .map(|track| format!("track:{}", track.id))
+            .chain(std::iter::once("master".to_owned()))
+            .collect::<Vec<_>>();
+        let mut previous_index = None;
+        for target in &self.render_targets {
+            let Some(index) = canonical.iter().position(|id| id == &target.target_id) else {
+                // `validate()` already rejects unknown target identities.
+                continue;
+            };
+            if previous_index.is_some_and(|previous| index <= previous) {
+                bail!("render targets are not in canonical track order");
+            }
+            previous_index = Some(index);
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != PROJECT_SCHEMA_VERSION {
             bail!("unsupported project schema version {}", self.schema_version);
@@ -651,6 +677,9 @@ impl ProjectDocument {
             bail!("project contains too many Track Stack base volumes");
         }
         let mut base_volume_track_ids = HashSet::with_capacity(self.track_stack_base_volumes.len());
+        // Canonical saves emit baselines in native track order, which is the
+        // document track order after hydration.
+        let mut previous_base_position = None;
         for base in &self.track_stack_base_volumes {
             if base.track_id == 0
                 || !stack_member_track_ids.contains(&base.track_id)
@@ -660,6 +689,11 @@ impl ProjectDocument {
             {
                 bail!("invalid Track Stack base volume for track {}", base.track_id);
             }
+            let position = track_document_order[&base.track_id];
+            if previous_base_position.is_some_and(|previous| position <= previous) {
+                bail!("Track Stack base volumes are not in canonical document order");
+            }
+            previous_base_position = Some(position);
         }
         // An empty vector is the legacy representation. A partially populated
         // new-format vector is rejected instead of silently guessing a baseline
@@ -1078,6 +1112,24 @@ impl ProjectDocument {
                     plugin.instance_id
                 );
             }
+        }
+        // Hydration derives `plugin_instances` from the live insert arrays in
+        // track/slot order and ignores a hand-edited table. Require the exact
+        // slot sequence so a saved document cannot come back rewritten.
+        let expected_plugin_slots = self
+            .tracks
+            .iter()
+            .flat_map(|track| {
+                (0..track.plugin_types.len()).map(move |slot| (track.id, slot as u32))
+            })
+            .collect::<Vec<_>>();
+        let actual_plugin_slots = self
+            .plugin_instances
+            .iter()
+            .map(|plugin| (plugin.track_id, plugin.slot_index))
+            .collect::<Vec<_>>();
+        if actual_plugin_slots != expected_plugin_slots {
+            bail!("plugin instances are not in canonical track/slot order");
         }
         let automation_points = self.tracks.iter().try_fold(0usize, |total, track| {
             let count = track.volume_automation.len()

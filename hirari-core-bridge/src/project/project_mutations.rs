@@ -177,6 +177,7 @@ impl ProjectDocument {
             version => bail!("unsupported project contract version {version}"),
         }
         document.validate()?;
+        document.validate_persisted_render_targets()?;
         Ok(document)
     }
 
@@ -302,6 +303,7 @@ impl ProjectDocument {
 
     pub fn save_atomic(&self, path: &str) -> Result<()> {
         self.validate()?;
+        self.validate_persisted_render_targets()?;
         self.validate_freeze_cache_files(path)?;
         SovereignPersistence::save_document(path, self)
     }
