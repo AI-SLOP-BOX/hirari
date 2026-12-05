@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
 pub struct PluginSnapshotState {
@@ -12,7 +12,10 @@ pub struct PluginSnapshotState {
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
 pub struct MixSnapshot {
     pub name: String,
-    pub parameter_states: HashMap<u32, f32>,
+    // BTreeMap, not HashMap: this table is persisted verbatim in the
+    // project document, and HashMap iteration order would make every
+    // save shuffle the snapshot keys (file bytes would never stabilize).
+    pub parameter_states: BTreeMap<u32, f32>,
     #[serde(default)]
     pub plugin_states: Vec<PluginSnapshotState>,
     #[serde(default)]
@@ -37,7 +40,7 @@ impl SnapshotOrchestrator {
     }
 
     /// INDUSTRIAL: Captures the current mixer state.
-    pub fn take_snapshot(&mut self, name: &str, states: HashMap<u32, f32>) {
+    pub fn take_snapshot(&mut self, name: &str, states: BTreeMap<u32, f32>) {
         if name.trim().is_empty()
             || name.len() > 128
             || states.len() > 65_536
@@ -64,7 +67,7 @@ impl SnapshotOrchestrator {
     pub fn take_snapshot_with_plugins(
         &mut self,
         name: &str,
-        states: HashMap<u32, f32>,
+        states: BTreeMap<u32, f32>,
         plugin_states: Vec<PluginSnapshotState>,
     ) {
         if plugin_states.len() > 65_536
@@ -87,7 +90,7 @@ impl SnapshotOrchestrator {
     pub fn take_snapshot_with_plugins_and_routing(
         &mut self,
         name: &str,
-        states: HashMap<u32, f32>,
+        states: BTreeMap<u32, f32>,
         plugin_states: Vec<PluginSnapshotState>,
         routing_state: String,
     ) {
@@ -182,7 +185,7 @@ impl SnapshotOrchestrator {
     pub fn restore_snapshot(
         &self,
         name: &str,
-    ) -> Option<(HashMap<u32, f32>, Vec<PluginSnapshotState>, String)> {
+    ) -> Option<(BTreeMap<u32, f32>, Vec<PluginSnapshotState>, String)> {
         let snapshot = self
             .snapshots
             .iter()
@@ -265,15 +268,15 @@ fn validate_plugin_state(state: &PluginSnapshotState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PluginSnapshotState, SnapshotOrchestrator};
-    use std::collections::HashMap;
+    use super::{MixSnapshot, PluginSnapshotState, SnapshotOrchestrator};
+    use std::collections::BTreeMap;
 
     #[test]
     fn replacing_name_is_atomic_and_diff_includes_removed_parameters() {
         let mut snapshots = SnapshotOrchestrator::new();
-        snapshots.take_snapshot("A", HashMap::from([(1, 0.5), (2, 1.0)]));
-        snapshots.take_snapshot("A", HashMap::from([(1, 0.25)]));
-        snapshots.take_snapshot("B", HashMap::from([(1, 0.25), (3, 0.8)]));
+        snapshots.take_snapshot("A", BTreeMap::from([(1, 0.5), (2, 1.0)]));
+        snapshots.take_snapshot("A", BTreeMap::from([(1, 0.25)]));
+        snapshots.take_snapshot("B", BTreeMap::from([(1, 0.25), (3, 0.8)]));
         assert_eq!(snapshots.snapshots.len(), 2);
         assert_eq!(snapshots.diff_snapshots(0, 1), vec![(3, 0.0, 0.8)]);
     }
@@ -281,7 +284,7 @@ mod tests {
     #[test]
     fn rejects_non_finite_state_without_creating_snapshot() {
         let mut snapshots = SnapshotOrchestrator::new();
-        snapshots.take_snapshot("bad", HashMap::from([(1, f32::NAN)]));
+        snapshots.take_snapshot("bad", BTreeMap::from([(1, f32::NAN)]));
         assert!(snapshots.snapshots.is_empty());
     }
 
@@ -290,7 +293,7 @@ mod tests {
         let mut snapshots = SnapshotOrchestrator::new();
         snapshots.take_snapshot_with_plugins(
             "mix",
-            HashMap::from([(4, 0.75)]),
+            BTreeMap::from([(4, 0.75)]),
             vec![PluginSnapshotState {
                 track_id: 1,
                 plugin_index: 0,
@@ -300,7 +303,7 @@ mod tests {
         );
         snapshots.take_snapshot_with_plugins(
             "mix",
-            HashMap::from([(4, 0.9)]),
+            BTreeMap::from([(4, 0.9)]),
             vec![PluginSnapshotState {
                 track_id: 1,
                 plugin_index: 0,
@@ -311,5 +314,29 @@ mod tests {
         let state = &snapshots.snapshots[0].plugin_states[0];
         assert_eq!(state.parameters, vec![0.4, 0.6]);
         assert!(!state.bypassed);
+    }
+
+    #[test]
+    fn parameter_states_serialize_in_ascending_key_order() {
+        // HashMap iteration would shuffle these keys between saves; the
+        // persisted form must be byte-stable.
+        let snapshot = MixSnapshot {
+            name: "Scene".to_string(),
+            parameter_states: BTreeMap::from([(37, 0.5), (4, 1.0), (12, 0.25), (9, 0.75)]),
+            plugin_states: Vec::new(),
+            routing_state: String::new(),
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let positions: Vec<usize> = [4, 9, 12, 37]
+            .iter()
+            .filter_map(|key| json.find(&format!("\"{key}\":")))
+            .collect();
+        assert_eq!(positions.len(), 4, "all keys present: {json}");
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "keys must serialize ascending: {json}"
+        );
+        let decoded: MixSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.parameter_states, snapshot.parameter_states);
     }
 }

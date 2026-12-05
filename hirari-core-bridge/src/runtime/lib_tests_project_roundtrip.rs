@@ -3491,3 +3491,51 @@ fn same_start_regions_keep_their_order_across_a_reload() {
     let reloaded = fixture.document();
     assert_eq!(lengths(&reloaded), before);
 }
+
+// Mix snapshot parameter keys are a persisted HashMap-sized table: with
+// hash iteration order the saved JSON keys shuffled on every save, so
+// the file bytes never stabilized across a reload. The table is a
+// BTreeMap now; serialization must come out in ascending key order and
+// survive a full save/load/save cycle byte-identically (for this table).
+#[test]
+fn mix_snapshot_parameter_keys_serialize_in_ascending_order() {
+    let fixture = CoreProjectLoadFixture::new("snapshot-key-order");
+    let audio = fixture.core.add_audio_track();
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(audio, 0);
+    assert_ne!(midi, 0);
+    let mut document = fixture.document();
+    document.mix_snapshots = vec![crate::snapshots::MixSnapshot {
+        name: "Scene".to_string(),
+        parameter_states: [
+            (midi * 4 + 1, 0.25),
+            (audio * 4 + 3, 1.0),
+            (audio * 4, 0.5),
+            (midi * 4, 0.75),
+        ]
+        .into_iter()
+        .collect(),
+        plugin_states: Vec::new(),
+        routing_state: "[]".to_string(),
+    }];
+    let before = serde_json::to_string(&document.mix_snapshots).unwrap();
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let reloaded = fixture.document();
+    let after = serde_json::to_string(&reloaded.mix_snapshots).unwrap();
+    assert_eq!(after, before, "snapshot serialization must be stable");
+    // Key order in the serialized table must be ascending, not hash order.
+    let expected_keys = [audio * 4, audio * 4 + 3, midi * 4, midi * 4 + 1];
+    let positions: Vec<usize> = expected_keys
+        .iter()
+        .filter_map(|key| before.find(&format!("\"{key}\":")))
+        .collect();
+    assert_eq!(positions.len(), 4, "all snapshot keys present: {before}");
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "snapshot keys must serialize ascending: {before}"
+    );
+}

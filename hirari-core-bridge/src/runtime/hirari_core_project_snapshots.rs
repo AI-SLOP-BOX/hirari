@@ -19,7 +19,7 @@ impl HirariCore {
         plugins_json: &str,
         routing_json: &str,
     ) -> String {
-        let Ok(states) = serde_json::from_str::<std::collections::HashMap<u32, f32>>(states_json)
+        let Ok(states) = serde_json::from_str::<std::collections::BTreeMap<u32, f32>>(states_json)
         else {
             return "{\"ok\":false,\"code\":\"invalid_snapshot_state\"}".into();
         };
