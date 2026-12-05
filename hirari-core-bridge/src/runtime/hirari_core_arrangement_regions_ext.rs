@@ -279,6 +279,37 @@ impl HirariCore {
             .and_then(|engine| engine.quantize_region_audio_note_pitch(tid, rid, root_note, scale_mask))
     }
 
+    /// Like [`Self::quantize_region_audio_note_pitch`] but snaps to the
+    /// chromatic semitone grid regardless of the project scale — for
+    /// material outside the current key, or when the key is unset.
+    pub fn quantize_region_audio_note_pitch_chromatic(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.quantize_region_audio_note_pitch(tid, rid, 0, 0xFFF))
+    }
+
+    pub fn quantize_region_audio_note_pitch_chromatic_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.quantize_region_audio_note_pitch_chromatic(tid, rid) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_pitch_chromatic\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_pitch_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn quantize_region_audio_note_pitch_diagnostic_json(
         &self,
         tid: u32,

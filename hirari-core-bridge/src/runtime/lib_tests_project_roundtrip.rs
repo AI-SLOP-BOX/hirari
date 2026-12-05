@@ -3752,6 +3752,49 @@ fn quantize_region_audio_note_pitch_snaps_offsets_to_the_scale() {
     assert_eq!(offsets(&fixture), vec![0.0, 200.0]);
 }
 
+// Chromatic quantize snaps to the semitone grid, ignoring the project
+// scale: a C# segment stays put even though C major would move it.
+#[test]
+fn quantize_region_audio_note_pitch_chromatic_ignores_the_scale() {
+    let fixture = CoreProjectLoadFixture::new("pitch-quantize-chromatic");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("quantize-chromatic-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    // +1300c is exactly C# (out of the default C-major scale); +40c is
+    // between C and C#/D and snaps down to C on either grid.
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 1300.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 40.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_pitch_chromatic(audio, region_id),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![1300.0, 0.0]);
+
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![1300.0, 40.0]);
+    // The scale-based quantize moves both (C# is out of C major).
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_pitch(audio, region_id),
+        Some(2)
+    );
+    assert_eq!(offsets(&fixture), vec![1400.0, 0.0]);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.
