@@ -4692,6 +4692,48 @@ fn quantize_region_audio_note_segment_anchors_only_that_segment() {
     assert_eq!(anchor_pitches(&fixture, 0), vec![40.0, 1300.0]);
 }
 
+// Per-segment anchor timing quantization: only the named segment's
+// anchors snap to the beat grid; the neighbour segment is untouched.
+#[test]
+fn quantize_region_audio_note_segment_anchor_timing_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-anchor-timing");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_tempo(120.0));
+    let wav = fixture.directory.join("segment-anchor-timing-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 5.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.12, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.28, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 3.0, 3.12, 10.0, 0.0));
+
+    let positions = |fixture: &CoreProjectLoadFixture, segment: usize| {
+        fixture.document().regions[0].audio_note_segments[segment]
+            .anchors
+            .iter()
+            .map(|anchor| anchor.position_seconds)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_anchor_timing(audio, region_id, 9.0, 0.5),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_anchor_timing(audio, region_id, 0.0, 0.5),
+        Some(2)
+    );
+    assert_eq!(positions(&fixture, 0), vec![0.0, 0.25]);
+    assert_eq!(positions(&fixture, 1), vec![3.12], "neighbour segment untouched");
+
+    fixture.core.undo();
+    assert_eq!(positions(&fixture, 0), vec![0.12, 0.28]);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.
