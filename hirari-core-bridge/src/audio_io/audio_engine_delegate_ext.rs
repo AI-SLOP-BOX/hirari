@@ -497,6 +497,10 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn join_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64) -> bool {
+        unsafe { region_edit_host::hirari_region_edit_note_join(host(self), tid, rid, segment_start) }
+    }
+
     pub fn split_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, at_seconds: f64) -> bool {
         unsafe { region_edit_host::hirari_region_edit_note_split(host(self), tid, rid, segment_start, at_seconds) }
     }

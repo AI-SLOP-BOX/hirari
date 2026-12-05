@@ -319,6 +319,71 @@ pub(crate) unsafe fn vari_store_split_segment(
     true
 }
 
+/// Joins the segment starting at `segment_start` with the following
+/// segment into one. The pair must be contiguous (gap under a
+/// microsecond); detected pitch and both offsets become the
+/// duration-weighted average of the pair, and anchors merge in time
+/// order. Returns false when no such segment, no successor, or a gap
+/// exists.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_join_segment(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+) -> bool {
+    if store.is_null() || !segment_start.is_finite() {
+        return false;
+    }
+    let segments = &mut (*store).segments;
+    let Some(index) = segments
+        .iter()
+        .position(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+    else {
+        return false;
+    };
+    if index + 1 >= segments.len() {
+        return false;
+    }
+    let (left, right) = (&segments[index], &segments[index + 1]);
+    if (right.value.start_seconds - left.value.end_seconds).abs() > 1e-6 {
+        return false;
+    }
+    let weighted = |a: f64, b: f64, dur_a: f64, dur_b: f64| -> f64 {
+        (a * dur_a + b * dur_b) / (dur_a + dur_b)
+    };
+    let dur_left = left.value.end_seconds - left.value.start_seconds;
+    let dur_right = right.value.end_seconds - right.value.start_seconds;
+    let mut merged = left.clone();
+    merged.value.end_seconds = right.value.end_seconds;
+    merged.value.detected_pitch_cents = weighted(
+        left.value.detected_pitch_cents,
+        right.value.detected_pitch_cents,
+        dur_left,
+        dur_right,
+    );
+    merged.value.pitch_offset_cents = weighted(
+        left.value.pitch_offset_cents,
+        right.value.pitch_offset_cents,
+        dur_left,
+        dur_right,
+    );
+    merged.value.formant_offset_cents = weighted(
+        left.value.formant_offset_cents,
+        right.value.formant_offset_cents,
+        dur_left,
+        dur_right,
+    );
+    merged.anchors.extend(right.anchors.iter().copied());
+    merged
+        .anchors
+        .sort_by(|a, b| a.position_seconds.total_cmp(&b.position_seconds));
+    merged.rebuild_prefix();
+    segments[index] = merged;
+    segments.remove(index + 1);
+    true
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

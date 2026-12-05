@@ -509,6 +509,35 @@ impl HirariCore {
             .is_some_and(|engine| engine.split_region_audio_note_segment(tid, rid, segment_start, at_seconds))
     }
 
+    /// Joins the segment at `segment_start` with its immediate successor
+    /// when the two are contiguous, as one undo step. Detected pitch
+    /// and offsets become duration-weighted averages; anchors merge.
+    pub fn join_region_audio_note_segment(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> bool {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return false;
+        }
+        self.engine_opt()
+            .is_some_and(|engine| engine.join_region_audio_note_segment(tid, rid, segment_start))
+    }
+
+    pub fn join_region_audio_note_segment_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        if self.join_region_audio_note_segment(tid, rid, segment_start) {
+            format!("{{\"ok\":true,\"operation\":\"join_region_audio_note_segment\",\"track_id\":{},\"region_id\":{}}}", tid, rid)
+        } else {
+            "{\"code\":\"audio_note_segment_join_rejected\",\"retryable\":false}".to_owned()
+        }
+    }
+
     pub fn split_region_audio_note_segment_diagnostic_json(
         &self,
         tid: u32,

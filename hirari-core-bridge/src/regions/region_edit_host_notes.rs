@@ -484,6 +484,43 @@ pub(in crate::region_edit_host) fn note_split_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct JoinContext {
+    segment_start: f64,
+}
+
+unsafe extern "C" fn mutate_join(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    let context = &*(context as *const JoinContext);
+    crate::vari_audio::vari_store_join_segment(store, context.segment_start)
+}
+
+pub(in crate::region_edit_host) fn note_join_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+) -> bool {
+    if !segment_start.is_finite() || segment_start < 0.0 {
+        return false;
+    }
+    let name = note_action_name("Join Audio Pitch Segments", track_id, region_id);
+    let mut context = JoinContext { segment_start };
+    note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut JoinContext as *mut c_void,
+        mutate_join,
+        false,
+    )
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -833,6 +870,19 @@ pub unsafe extern "C" fn hirari_region_edit_note_split(
         return false;
     };
     note_split_with(&ops, host, track_id, region_id, segment_start, at_seconds)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_join(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    note_join_with(&ops, host, track_id, region_id, segment_start)
 }
 
 #[no_mangle]

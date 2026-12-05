@@ -3949,3 +3949,45 @@ fn split_region_audio_note_segment_partitions_anchors() {
     assert_eq!(segments.len(), 1, "split must be a single undo step");
     assert_eq!(segments[0].anchors.len(), 2);
 }
+
+// Segment join: contiguous segments merge with duration-weighted
+// offsets and merged anchors, as one undo step; gaps refuse.
+#[test]
+fn join_region_audio_note_segment_merges_contiguous_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-join");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("join-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 10.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 1.0, 2.0, 200.0, 30.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 4.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 50.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 1.0, 1.5, 80.0, 0.0));
+
+    // The [3,4] segment is separated by a gap and must refuse.
+    assert!(!fixture.core.join_region_audio_note_segment(audio, region_id, 1.0));
+    assert!(fixture.core.join_region_audio_note_segment(audio, region_id, 0.0));
+
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 2);
+    let merged = &segments[0];
+    assert_eq!((merged.start_seconds, merged.end_seconds), (0.0, 2.0));
+    assert_eq!(merged.pitch_offset_cents, 150.0);
+    assert_eq!(merged.formant_offset_cents, 20.0);
+    assert_eq!(merged.anchors.len(), 2);
+    assert_eq!(merged.anchors[0].position_seconds, 0.5);
+    assert_eq!(merged.anchors[1].position_seconds, 1.5);
+    // Nothing left to join at the merged start (next segment is gapped).
+    assert!(!fixture.core.join_region_audio_note_segment(audio, region_id, 0.0));
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 3, "join must be a single undo step");
+    assert_eq!(segments[0].pitch_offset_cents, 100.0);
+    assert_eq!(segments[1].pitch_offset_cents, 200.0);
+}
