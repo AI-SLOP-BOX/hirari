@@ -2671,3 +2671,44 @@ fn an_out_of_range_spatial_position_is_refused_before_the_write() {
     );
     assert!(!std::path::Path::new(&fixture.path).exists());
 }
+
+// End-to-end through the real gather path: edits made on the engine must be
+// captured by the snapshot, written to the project, and installed again.
+#[test]
+fn engine_made_region_edits_survive_the_full_save_load_cycle() {
+    let fixture = CoreProjectLoadFixture::new("region-edits-e2e");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-edits-e2e-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture
+        .core
+        .set_region_range_edit(audio, region_id, 100, 500, 0.5, 10, 20));
+    assert!(fixture
+        .core
+        .set_region_audio_note_segment(audio, region_id, 0.0, 0.1, -25.0, 10.0));
+    let document = fixture.document();
+    assert_eq!(document.regions[0].range_edits.len(), 1);
+    assert_eq!(document.regions[0].audio_note_segments.len(), 1);
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let layout = fixture.layout();
+    let region = layout
+        .as_array()
+        .and_then(|tracks| tracks.iter().find(|track| track["id"].as_u64() == Some(u64::from(audio))))
+        .and_then(|track| track["regions"].as_array())
+        .and_then(|regions| regions.first())
+        .expect("the region must exist after reload");
+    assert_eq!(region["range_edits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        region["audio_note_segments"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
