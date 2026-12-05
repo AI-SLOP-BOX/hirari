@@ -43,7 +43,16 @@ static LAYOUT_COMPLETION: Condvar = Condvar::new();
 struct WaveformState {
     pending: HashSet<u64>,
     results: HashMap<u64, Vec<f32>>,
+    /// Insertion order of `results`, for FIFO eviction past the cap.
+    result_order: std::collections::VecDeque<u64>,
 }
+
+/// Bounds on waveform work: each queued snapshot spawns a thread and
+/// retains its peak buffer until polled, so an unbounded queue let a
+/// polling stall turn into unbounded threads and memory. Queue-full
+/// rejects with id 0, which callers already treat as "unavailable".
+const MAX_WAVEFORM_PENDING: usize = 8;
+const MAX_WAVEFORM_RESULTS: usize = 64;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LAYOUTS: OnceLock<Mutex<LayoutState>> = OnceLock::new();
@@ -210,12 +219,29 @@ pub extern "C" fn hirari_layout_snapshot_owner_create() -> u64 {
 
 pub(crate) fn queue_waveform_snapshot(compute: impl FnOnce() -> Vec<f32> + Send + 'static) -> u64 {
     let id = next_id();
-    waveforms().lock().unwrap_or_else(|e| e.into_inner()).pending.insert(id);
+    {
+        let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.len() >= MAX_WAVEFORM_PENDING {
+            return 0;
+        }
+        state.pending.insert(id);
+    }
     let worker = thread::Builder::new().name("hirari-waveform-snapshot".into()).spawn(move || {
         let samples = compute();
         let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
         state.pending.remove(&id);
-        state.results.insert(id, samples);
+        if !state.results.contains_key(&id) {
+            state.result_order.push_back(id);
+            state.results.insert(id, samples);
+            while state.results.len() > MAX_WAVEFORM_RESULTS {
+                let Some(oldest) = state.result_order.pop_front() else {
+                    break;
+                };
+                if oldest != id {
+                    state.results.remove(&oldest);
+                }
+            }
+        }
     });
     if worker.is_err() {
         waveforms().lock().unwrap_or_else(|e| e.into_inner()).pending.remove(&id);
@@ -233,6 +259,7 @@ pub unsafe extern "C" fn hirari_waveform_snapshot_poll(
     let Some(visit) = visit else { return false };
     let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
     let Some(samples) = state.results.remove(&id) else { return false };
+    state.result_order.retain(|queued| *queued != id);
     unsafe { visit(context, samples.as_ptr(), samples.len()) };
     true
 }
@@ -240,4 +267,81 @@ pub unsafe extern "C" fn hirari_waveform_snapshot_poll(
 #[no_mangle]
 pub unsafe extern "C" fn hirari_waveform_snapshot_pending(id: u64) -> bool {
     waveforms().lock().unwrap_or_else(|e| e.into_inner()).pending.contains(&id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn waveform_queue_rejects_beyond_the_pending_cap_and_recovers() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut ids = Vec::new();
+        // Other tests share the global queue; retry until our blocked
+        // workers own every slot (theirs drain quickly).
+        let fill_deadline = Instant::now() + Duration::from_secs(10);
+        while ids.len() < MAX_WAVEFORM_PENDING {
+            let gate = Arc::clone(&gate);
+            let id = queue_waveform_snapshot(move || {
+                let (lock, ready) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = ready.wait(open).unwrap();
+                }
+                vec![1.0, 2.0]
+            });
+            if id != 0 {
+                ids.push(id);
+            } else {
+                assert!(Instant::now() < fill_deadline, "queue must drain slots");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(
+            queue_waveform_snapshot(|| vec![9.0]),
+            0,
+            "a full queue must reject instead of spawning unbounded work"
+        );
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ids
+            .iter()
+            .any(|id| unsafe { hirari_waveform_snapshot_pending(*id) })
+        {
+            assert!(Instant::now() < deadline, "waveform workers must finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        unsafe extern "C" fn collect(context: *mut c_void, samples: *const f32, count: usize) {
+            if samples.is_null() || count == 0 {
+                return;
+            }
+            let output = unsafe { &mut *(context as *mut Vec<f32>) };
+            output.extend_from_slice(unsafe { std::slice::from_raw_parts(samples, count) });
+        }
+        let mut collected: Vec<f32> = Vec::new();
+        let first = ids[0];
+        let ready = unsafe {
+            hirari_waveform_snapshot_poll(
+                first,
+                &mut collected as *mut Vec<f32> as *mut c_void,
+                Some(collect),
+            )
+        };
+        assert!(ready);
+        assert_eq!(collected, vec![1.0, 2.0]);
+        // A slot freed by completion accepts new work again.
+        let accept_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if queue_waveform_snapshot(|| vec![3.0]) != 0 {
+                break;
+            }
+            assert!(Instant::now() < accept_deadline, "completed work must free slots");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }

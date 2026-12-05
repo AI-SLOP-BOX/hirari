@@ -320,10 +320,29 @@ fn cached_resampled(key: (usize, u32), num_peaks: u32) -> Option<Vec<f32>> {
     Some(resample_waveform_peak_envelope(peaks, num_peaks))
 }
 
+/// Per-host bound on cached peak entries (~16 MiB of envelopes). The
+/// cache is invalidated per region on edits and cleared per host on
+/// project switch, but a session that only grows regions would otherwise
+/// retain every envelope forever; evict completed entries of the same
+/// host (rebuilds are on-demand, so this only costs a re-decode).
+const MAX_PEAK_CACHE_ENTRIES_PER_HOST: usize = 1024;
+
 /// Registers a build for the current entry generation. Returns the generation
 /// a worker must publish under, or `None` when a build is already running.
 fn register_build(key: (usize, u32)) -> Option<u64> {
     let mut cache = peak_cache().lock().ok()?;
+    if !cache.contains_key(&key)
+        && cache.keys().filter(|(host, _)| *host == key.0).count()
+            >= MAX_PEAK_CACHE_ENTRIES_PER_HOST
+    {
+        if let Some(evict) = cache
+            .iter()
+            .find(|((host, _), entry)| *host == key.0 && !entry.building)
+            .map(|(evict_key, _)| *evict_key)
+        {
+            cache.remove(&evict);
+        }
+    }
     let entry = cache.entry(key).or_default();
     if entry.building {
         return None;
@@ -707,6 +726,35 @@ mod tests {
         let rebuilt = waveform_with(&ops, host, 1, 3, 8);
         assert_eq!(rebuilt.len(), 16);
         unsafe { hirari_region_waveform_clear(host) };
+    }
+
+    #[test]
+    fn peak_cache_evicts_completed_entries_past_the_per_host_cap() {
+        let host = 0xF000_0000usize;
+        {
+            let mut cache = peak_cache().lock().unwrap();
+            for region_id in 0..MAX_PEAK_CACHE_ENTRIES_PER_HOST as u32 {
+                cache.insert(
+                    (host, region_id),
+                    PeakEntry {
+                        peaks: Some(vec![0.0; 2]),
+                        generation: 0,
+                        building: false,
+                    },
+                );
+            }
+        }
+        let new_key = (host, u32::MAX);
+        assert!(register_build(new_key).is_some());
+        let cache = peak_cache().lock().unwrap();
+        let same_host = cache.keys().filter(|(owner, _)| *owner == host).count();
+        assert_eq!(same_host, MAX_PEAK_CACHE_ENTRIES_PER_HOST);
+        assert!(cache.contains_key(&new_key));
+        drop(cache);
+        peak_cache()
+            .lock()
+            .unwrap()
+            .retain(|(owner, _), _| *owner != host);
     }
 
     #[test]
