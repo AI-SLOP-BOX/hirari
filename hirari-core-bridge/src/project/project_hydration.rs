@@ -150,6 +150,7 @@ impl ProjectDocument {
                     base_source_offset: region.base_source_offset,
                     base_length: region.base_length,
                     muted: region.muted,
+                    locked: region.locked,
                     clip_gain: region.clip_gain,
                     fade_in_samples: region.fade_in_samples,
                     fade_out_samples: region.fade_out_samples,

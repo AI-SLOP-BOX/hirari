@@ -286,6 +286,12 @@ impl HirariCore {
                     )
                 );
             }
+            // The lock goes last: a locked region refuses the geometry edits
+            // above, so restoring it first would make every other step fail.
+            restore_step!(
+                "locked",
+                engine.set_region_locked(native_track_id, native_region.id, region.locked)
+            );
         }
 
         // Sidechain routes are logical project data; their runtime buffers

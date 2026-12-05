@@ -498,6 +498,9 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                                 .attribute("enable")
                                 .and_then(parse_bool)
                                 .is_some_and(|enabled| !enabled),
+                            // DAWproject has no per-clip lock, so an imported
+                            // clip always arrives editable.
+                            locked: false,
                             clip_gain: parse_clip_expression_value(clip, "gain", "linear")?
                                 .map(|value| value.clamp(0.0, 2.0))
                                 .unwrap_or(1.0),

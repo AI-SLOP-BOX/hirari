@@ -31,6 +31,7 @@
                 base_source_offset: 0,
                 base_length: 1,
                 muted: false,
+                locked: false,
                 clip_gain: 1.0,
                 fade_in_samples: 0,
                 fade_out_samples: 0,

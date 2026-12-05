@@ -293,6 +293,11 @@ pub struct ProjectRegion {
     #[serde(default)]
     pub base_length: u64,
     pub muted: bool,
+    /// A locked region refuses geometry edits in the engine. The flag is part
+    /// of the region's editable state, so it has to be written or the lock is
+    /// only a session convenience.
+    #[serde(default)]
+    pub locked: bool,
     pub clip_gain: f32,
     pub fade_in_samples: u64,
     pub fade_out_samples: u64,
@@ -498,6 +503,8 @@ struct LayoutRegion {
     base_length: u64,
     #[serde(default)]
     muted: bool,
+    #[serde(default)]
+    locked: bool,
     #[serde(default = "default_volume")]
     clip_gain: f32,
     #[serde(default)]

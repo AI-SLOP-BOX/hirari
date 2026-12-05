@@ -2440,3 +2440,38 @@ fn a_saved_plugin_gui_state_does_not_block_the_reload() {
         .load_project_v2(&fixture.path)
         .expect("an editor state blob must not block the reload");
 }
+
+// The region's editable state has a lock, and the engine refuses geometry
+// edits on a locked region. The document had no field for it, so the lock was
+// lost on every save: the region came back editable after a reopen.
+#[test]
+fn a_locked_region_stays_locked_across_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("region-locked");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("region-locked-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_locked(audio, region_id, true));
+    let document = fixture.document();
+    assert!(
+        document.regions[0].locked,
+        "the project snapshot must capture the region lock"
+    );
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    let layout = fixture.layout();
+    let locked = layout
+        .as_array()
+        .and_then(|tracks| tracks.iter().find(|track| track["id"].as_u64() == Some(u64::from(audio))))
+        .and_then(|track| track["regions"].as_array())
+        .and_then(|regions| regions.first())
+        .and_then(|region| region["locked"].as_bool());
+    assert_eq!(locked, Some(true), "the region lock must survive the reload");
+}
