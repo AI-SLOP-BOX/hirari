@@ -375,3 +375,178 @@ pub use export_::export_dawproject_file;
 #[path = "dawproject_import.rs"]
 mod import_;
 pub use import_::import_dawproject_file;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project_contracts::{MarkerContract, MidiNoteContract, WarpMarkerContract};
+
+    fn wav_bytes(frames: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(44 + frames as usize * 2);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&96_000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(frames * 2).to_le_bytes());
+        bytes.resize(44 + frames as usize * 2, 0);
+        bytes
+    }
+
+    fn note(track_id: u32, pitch: u8, start_sample: u64) -> MidiNoteContract {
+        MidiNoteContract {
+            track_id,
+            region_id: 0,
+            pitch,
+            midi_channel: 0,
+            articulation: 0,
+            velocity: 100,
+            start_sample,
+            length_samples: 4_800,
+            lyric: String::new(),
+            phoneme: String::new(),
+            pitch_curve_cents: Vec::new(),
+            vibrato_depth_cents: 0,
+            vibrato_rate_millihz: 5_000,
+            portamento_samples: 0,
+            probability: 100,
+            repeat_count: 1,
+        }
+    }
+
+    // The interchange promise: what export writes, import must read back
+    // with tracks, clips, warps, notes and markers intact. This is the
+    // first end-to-end DAWproject round trip in the tree.
+    #[test]
+    fn export_import_round_trip_preserves_arrangement() {
+        let root = std::env::temp_dir().join(format!(
+            "hirari-dawproject-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("tone.wav"), wav_bytes(4_800)).unwrap();
+        let layout = r#"[{"id":7,"name":"Vocal","type":"Audio","regions":[]},{"id":9,"name":"Keys","type":"Midi","regions":[]}]"#;
+        let mut document =
+            ProjectDocument::from_layout_json("Roundtrip", 120.0, 48_000.0, layout).unwrap();
+        document.regions.push(ProjectRegion {
+            id: 1,
+            track_id: 7,
+            name: "Vox".to_string(),
+            path: "tone.wav".to_string(),
+            start: 0,
+            length: 4_800,
+            source_length: 4_800,
+            source_sample_rate: 48_000,
+            source_offset: 0,
+            base_source_offset: 0,
+            base_length: 4_800,
+            muted: false,
+            locked: false,
+            clip_gain: 0.5,
+            fade_in_samples: 0,
+            fade_out_samples: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: true,
+            pitch_semitones: 0.0,
+            reverse: false,
+            loop_count: 1,
+            sync_group: 0,
+            processing_history: Vec::new(),
+            range_edits: Vec::new(),
+            audio_note_segments: Vec::new(),
+        });
+        document.warp_markers = vec![
+            WarpMarkerContract {
+                marker_id: "w0".to_string(),
+                region_id: 1,
+                source_sample: 0,
+                timeline_sample: 0,
+                algorithm: "linear-anchor-map".to_string(),
+                pitch_semitones: 0.0,
+                transient: false,
+                analysis_generation: 0,
+                cache_generation: 0,
+            },
+            WarpMarkerContract {
+                marker_id: "w1".to_string(),
+                region_id: 1,
+                source_sample: 2_400,
+                timeline_sample: 2_400,
+                algorithm: "linear-anchor-map".to_string(),
+                pitch_semitones: 0.0,
+                transient: false,
+                analysis_generation: 0,
+                cache_generation: 0,
+            },
+        ];
+        document.midi_notes = vec![note(9, 64, 4_800), note(9, 60, 0)];
+        document.markers = vec![MarkerContract {
+            id: 1,
+            label: "Intro".to_string(),
+            beat: 0.0,
+            color: "#ff8800".to_string(),
+        }];
+        document.validate().unwrap();
+
+        let archive = root.join("roundtrip.dawproject");
+        let report = export_dawproject_file(&document, &root.join("song.hirari"), &archive)
+            .expect("export must succeed");
+        assert_eq!(report.audio_clip_count, 1);
+        assert_eq!(report.embedded_media_count, 1);
+
+        let destination = root.join("imported.hirari");
+        let report = import_dawproject_file(&archive, &destination, 48_000.0)
+            .expect("the exported archive must import");
+        assert_eq!(report.track_count, 2);
+        assert_eq!(report.audio_clip_count, 1);
+
+        let loaded = ProjectDocument::load(destination.to_str().unwrap()).unwrap();
+        let track_names: Vec<&str> = loaded
+            .tracks
+            .iter()
+            .map(|track| track.name.as_str())
+            .collect();
+        assert_eq!(track_names, vec!["Vocal", "Keys"]);
+        assert_eq!(loaded.regions.len(), 1);
+        let region = &loaded.regions[0];
+        assert_eq!(region.track_id, loaded.tracks[0].id);
+        assert_eq!(region.start, 0);
+        assert_eq!(region.length, 4_800);
+        assert!((region.clip_gain - 0.5).abs() < 1e-6);
+        assert_eq!(loaded.warp_markers.len(), 2);
+        assert!(
+            loaded
+                .warp_markers
+                .iter()
+                .all(|marker| marker.region_id == region.id)
+        );
+        let pitches: Vec<u8> = loaded.midi_notes.iter().map(|note| note.pitch).collect();
+        assert_eq!(pitches, vec![60, 64]);
+        assert_eq!(loaded.markers.len(), 1);
+        assert_eq!(loaded.markers[0].label, "Intro");
+        assert_eq!(loaded.markers[0].beat, 0.0);
+
+        // Second cycle must be a fixed point: exporting the imported
+        // document and importing that again changes nothing further.
+        let archive2 = root.join("second.dawproject");
+        export_dawproject_file(&loaded, &destination, &archive2).unwrap();
+        let destination2 = root.join("imported2.hirari");
+        import_dawproject_file(&archive2, &destination2, 48_000.0).unwrap();
+        let loaded2 = ProjectDocument::load(destination2.to_str().unwrap()).unwrap();
+        let archive3 = root.join("third.dawproject");
+        export_dawproject_file(&loaded2, &destination2, &archive3).unwrap();
+        assert_eq!(
+            fs::read(&archive2).unwrap(),
+            fs::read(&archive3).unwrap(),
+            "DAWproject export/import must reach a byte-stable fixed point"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
