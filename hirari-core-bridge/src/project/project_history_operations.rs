@@ -123,6 +123,7 @@ impl ProjectHistoryStore {
             "hardware_inserts",
             "control_room",
             "mix_snapshots",
+            "ara2_document",
         ] {
             if before.get(section) != after.get(section) {
                 let before_hash = content_hash(&serde_json::to_vec(&before[section])?);
@@ -210,6 +211,7 @@ impl ProjectHistoryStore {
                 "hardware_inserts" => result.hardware_inserts = source.hardware_inserts.clone(),
                 "control_room" => result.control_room = source.control_room.clone(),
                 "mix_snapshots" => result.mix_snapshots = source.mix_snapshots.clone(),
+                "ara2_document" => result.ara2_document = source.ara2_document.clone(),
                 other => bail!("unknown cherry-pick section: {other}"),
             }
         }

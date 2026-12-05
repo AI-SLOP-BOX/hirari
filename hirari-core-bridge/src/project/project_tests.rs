@@ -509,6 +509,7 @@ mod tests {
             hardware_inserts: Vec::new(),
             control_room: None,
             mix_snapshots: Vec::new(),
+            ara2_document: None,
         };
         document.metadata.tracks_count = 2;
         assert!(document.validate().is_err());
@@ -663,6 +664,7 @@ mod tests {
             hardware_inserts: Vec::new(),
             control_room: None,
             mix_snapshots: Vec::new(),
+            ara2_document: None,
         };
         assert!(document.validate().is_err());
 

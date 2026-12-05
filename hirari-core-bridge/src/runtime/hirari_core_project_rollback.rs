@@ -407,6 +407,18 @@ impl HirariCore {
         if !self.restore_arranger_sections_json(&arranger_json) {
             anyhow::bail!("failed to restore arranger sections during project rollback");
         }
+        {
+            let mut endpoint = self
+                .ara2_protocol
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ARA2 state lock poisoned"))?;
+            match &state.document.ara2_document {
+                Some(saved) => endpoint
+                    .restore_document(saved.clone())
+                    .map_err(|_| anyhow::anyhow!("failed to restore ARA2 document during project rollback"))?,
+                None => endpoint.unbind_document(),
+            }
+        }
         *self
             .macro_mappings
             .lock()

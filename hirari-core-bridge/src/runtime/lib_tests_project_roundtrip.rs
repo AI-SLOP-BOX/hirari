@@ -4433,6 +4433,60 @@ fn ara2_apply_region_pitch_segments_replays_into_the_store() {
     assert_eq!(segments[1].pitch_offset_cents, 1300.0);
 }
 
+// ARA2 session persistence: the bound document (with published
+// segments) is part of the project file and comes back on load;
+// invalid persisted state refuses at save.
+#[test]
+fn ara2_document_persists_with_the_project() {
+    let fixture = CoreProjectLoadFixture::new("ara2-persist");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-persist-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 0.05, 1200.0, 0.0));
+    let bound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_region_document_json("melodyne", audio, region_id))
+            .unwrap();
+    assert_eq!(bound["ok"], true, "bind must succeed: {bound}");
+    let published: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_publish_region_pitch_segments_json(audio, region_id))
+            .unwrap();
+    assert_eq!(published["ok"], true, "publish must succeed: {published}");
+
+    let mut document = fixture.document();
+    let saved = document.ara2_document.clone().expect("build must carry ARA2 state");
+    assert_eq!(saved.note_segments.len(), 1);
+    assert_eq!(saved.note_segments[0].pitch, 12.0);
+    document.save_atomic(&fixture.path).unwrap();
+
+    fixture.core.ara2_unbind_document_json();
+    assert!(fixture.core.ara2_document_snapshot_json().contains("\"document\":null"));
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("project must hydrate");
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_document_snapshot_json()).unwrap();
+    assert_eq!(snapshot["document"]["note_segments"][0]["pitch"], 12.0);
+
+    // A persisted segment outside the bound sample count refuses at save.
+    let mut invalid = fixture.document();
+    invalid.ara2_document.as_mut().unwrap().sample_count = 10;
+    let bad_path = fixture.directory.join("bad.hirari");
+    let error = invalid
+        .save_atomic(bad_path.to_str().unwrap())
+        .expect_err("out-of-range ARA2 segments must refuse");
+    assert!(
+        error.to_string().contains("ARA2"),
+        "the refusal must name the ARA2 state: {error}"
+    );
+    assert!(!bad_path.exists());
+}
+
 // Analysis finalize drives the bound ARA2 document: pitch analysis
 // becomes Ready and the fresh segments are published automatically.
 #[test]

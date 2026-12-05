@@ -73,6 +73,7 @@
             hardware_inserts: vec![],
             control_room: None,
             mix_snapshots: Vec::new(),
+            ara2_document: None,
         }
     }
 

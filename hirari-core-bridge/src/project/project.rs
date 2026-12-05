@@ -175,6 +175,10 @@ pub struct ProjectDocument {
     /// content are remapped to the fresh native graph at load time.
     #[serde(default)]
     pub mix_snapshots: Vec<crate::snapshots::MixSnapshot>,
+    /// Bound ARA2 partner-document state, present when an ARA2 session
+    /// was active at save time. Older documents omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ara2_document: Option<crate::ara2_protocol::Ara2DocumentSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

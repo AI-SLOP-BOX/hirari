@@ -316,6 +316,19 @@ impl HirariCore {
             )));
         }
 
+        {
+            let mut endpoint = self
+                .ara2_protocol
+                .lock()
+                .map_err(|_| rollback_error(anyhow::anyhow!("ARA2 state lock poisoned")))?;
+            match &document.ara2_document {
+                Some(saved) => endpoint
+                    .restore_document(saved.clone())
+                    .map_err(|error| rollback_error(anyhow::anyhow!(error)))?,
+                None => endpoint.unbind_document(),
+            }
+        }
+
         let loaded_macro_mappings = document
             .macro_mappings
             .iter()

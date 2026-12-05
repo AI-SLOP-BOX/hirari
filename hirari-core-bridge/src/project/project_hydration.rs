@@ -301,6 +301,7 @@ impl ProjectDocument {
             hardware_inserts: Vec::new(),
             control_room: None,
             mix_snapshots: Vec::new(),
+            ara2_document: None,
         };
         document.validate()?;
         Ok(document)

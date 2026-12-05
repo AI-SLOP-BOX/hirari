@@ -47,6 +47,44 @@ pub struct Ara2DocumentSnapshot {
     pub note_segments: Vec<Ara2NoteSegment>,
 }
 
+impl Ara2DocumentSnapshot {
+    /// Admission rules for a persisted snapshot: the same bounds the
+    /// live endpoint enforces, plus sorted non-overlapping segments.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.plugin_id.trim().is_empty() || self.region_id.trim().is_empty() {
+            return Err("plugin_id and region_id are required".into());
+        }
+        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return Err("sample_rate must be positive".into());
+        }
+        if self.channels == 0 || self.channels > 32 {
+            return Err("channels must be between 1 and 32".into());
+        }
+        if self.analyses.keys().any(|id| id.trim().is_empty()) {
+            return Err("analysis id must not be empty".into());
+        }
+        for segment in &self.note_segments {
+            if segment.id.trim().is_empty()
+                || segment.start_sample >= segment.end_sample
+                || segment.end_sample > self.sample_count
+                || !segment.pitch.is_finite()
+                || !segment.gain_db.is_finite()
+                || !segment.formant.is_finite()
+            {
+                return Err("invalid ARA2 note segment".into());
+            }
+        }
+        if self
+            .note_segments
+            .windows(2)
+            .any(|pair| pair[1].start_sample < pair[0].end_sample)
+        {
+            return Err("ARA2 note segments overlap or are unsorted".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Ara2ProtocolEndpoint {
     document: Option<Ara2DocumentSnapshot>,
@@ -84,6 +122,14 @@ impl Ara2ProtocolEndpoint {
 
     pub fn unbind_document(&mut self) {
         self.document = None;
+    }
+
+    /// Restores a persisted snapshot (project load/rollback), refusing
+    /// documents the live endpoint would not have produced.
+    pub fn restore_document(&mut self, document: Ara2DocumentSnapshot) -> Result<(), String> {
+        document.validate()?;
+        self.document = Some(document);
+        Ok(())
     }
 
     pub fn request_analysis(&mut self, request: Ara2AnalysisRequest) -> Result<(), String> {

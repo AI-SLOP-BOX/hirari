@@ -481,6 +481,11 @@ impl HirariCore {
             .map_err(|_| anyhow::anyhow!("mixer snapshot lock poisoned"))?
             .snapshots
             .clone();
+        document.ara2_document = self
+            .ara2_protocol
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ARA2 state lock poisoned"))?
+            .snapshot();
         Ok(document)
     }
 }

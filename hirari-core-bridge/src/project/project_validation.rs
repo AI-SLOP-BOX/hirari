@@ -1510,6 +1510,13 @@ impl ProjectDocument {
                 bail!("project contains malformed mixer snapshot routing state");
             }
         }
+        if let Some(document) = &self.ara2_document {
+            // Hydration installs the endpoint snapshot directly, so the
+            // admission gate carries the endpoint's own rules.
+            if let Err(error) = document.validate() {
+                bail!("project contains invalid ARA2 document state: {error}");
+            }
+        }
         Ok(())
     }
 
