@@ -310,6 +310,12 @@ impl HirariCore {
                 if let Some(state) = track.plugin_gui_states.get(plugin_index) {
                     if !state.is_empty() {
                         let _ = engine.set_plugin_gui_state(native_id, plugin_index as u32, state);
+                        // Engine node kinds do not retain GUI blobs;
+                        // stash verbatim (pending until load success)
+                        // so the container round-trip preserves them.
+                        if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
+                            pending.insert((native_id, plugin_index as u32), state.clone());
+                        }
                     }
                 }
             }

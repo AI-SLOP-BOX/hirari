@@ -217,6 +217,22 @@ impl HirariCore {
                 layout.as_str(),
             )?,
         };
+        // Fill empty GUI-state slots from the load stash: engine node
+        // kinds hold no editor blobs, so without this the container
+        // would round-trip them as empty on every save.
+        if let Ok(stash) = self.plugin_gui_state_stash.lock() {
+            if !stash.is_empty() {
+                for track in &mut document.tracks {
+                    for (index, gui_state) in track.plugin_gui_states.iter_mut().enumerate() {
+                        if gui_state.is_empty() {
+                            if let Some(blob) = stash.get(&(track.id, index as u32)) {
+                                *gui_state = blob.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         document.audio_routes =
             serde_json::from_str(engine.get_routing_snapshot_json().as_str())
                 .map_err(|_| anyhow::anyhow!("native routing snapshot is malformed"))?;

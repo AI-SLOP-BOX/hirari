@@ -185,6 +185,15 @@ pub struct HirariCore {
     freeze_worker: std::sync::Mutex<Option<TrackFreezeWorker>>,
     project_load_worker: std::sync::Mutex<Option<ProjectLoadWorker>>,
     backup_restore_worker: std::sync::Mutex<Option<BackupRestoreWorker>>,
+    /// Editor GUI blobs by (native track id, plugin index) preserved
+    /// across loads for slots whose engine node kinds hold no GUI
+    /// state of their own; overlaid onto snapshots at build time.
+    /// Pending collects the in-flight load's blobs and only becomes
+    /// active when that load succeeds, so a rolled-back load can
+    /// never leak another project's blobs into this snapshot.
+    plugin_gui_state_stash: std::sync::Mutex<std::collections::HashMap<(u32, u32), Vec<u8>>>,
+    plugin_gui_state_stash_pending:
+        std::sync::Mutex<std::collections::HashMap<(u32, u32), Vec<u8>>>,
     /// Step-sequencer pattern display settings: track-scoped (region_id == 0)
     /// or region-bound. The MIDI/instrument note content is the real data; this
     /// contract only records the lane pitches, resolution and feel a user last

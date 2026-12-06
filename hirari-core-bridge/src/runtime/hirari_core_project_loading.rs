@@ -61,6 +61,9 @@ impl HirariCore {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(anyhow::anyhow!("project load cancelled"));
         }
+        if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
+            pending.clear();
+        }
         let document = ProjectDocument::load(path)?;
         // Three counted units per region (asset resolution, import,
         // restore), one per track, and one for finalize.
@@ -464,6 +467,13 @@ impl HirariCore {
             &progress,
         )?;
         self.release_unsaved_recordings();
+        // Load succeeded: the pending GUI-state stash becomes active
+        // (replacing any previous project's) for later snapshots.
+        if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
+            if let Ok(mut stash) = self.plugin_gui_state_stash.lock() {
+                *stash = std::mem::take(&mut *pending);
+            }
+        }
         Ok(())
     }
 }

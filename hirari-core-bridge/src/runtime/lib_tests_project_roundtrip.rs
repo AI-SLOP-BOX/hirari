@@ -2800,6 +2800,16 @@ fn a_saved_plugin_gui_state_does_not_block_the_reload() {
         .core
         .load_project_v2(&fixture.path)
         .expect("an editor state blob must not block the reload");
+    // The layout writer emits plugin_gui_state_hex, so the blob the
+    // loader offered to the engine survives into the next snapshot
+    // instead of being dropped by the JSON bridge.
+    let after = fixture.document();
+    let track = after
+        .tracks
+        .iter()
+        .find(|track| track.id == audio)
+        .expect("the track must survive the reload");
+    assert_eq!(track.plugin_gui_states[0], b"editor-layout".to_vec());
 }
 
 // The region's editable state has a lock, and the engine refuses geometry

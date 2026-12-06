@@ -574,6 +574,14 @@ impl HirariCore {
             stage_ok = false;
         }
         if stage_ok {
+            // Legacy loads carry no stashed GUI blobs; drop any from
+            // a previous project so they cannot overlay this one.
+            if let Ok(mut stash) = self.plugin_gui_state_stash.lock() {
+                stash.clear();
+            }
+            if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
+                pending.clear();
+            }
             self.release_unsaved_recordings();
             if let Ok(mut history) = self.midi_lyric_history.lock() {
                 history.clear();

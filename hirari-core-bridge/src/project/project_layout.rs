@@ -177,8 +177,9 @@ pub struct HirariLayoutTrack {
     pub sandbox_plugin_state_count: usize,
     pub regions: *const HirariLayoutRegion,
     pub region_count: usize,
-    // Save-only fields. The JSON writer ignores them, so the layout gather
-    // only fills them when a project save asked for the snapshot.
+    // Save-only fields: the layout gather fills these only when a
+    // project save asked for the snapshot; the JSON writer emits all
+    // of them (spatial offsets directly, GUI states as hex).
     pub spatial_x: f32,
     pub spatial_y: f32,
     pub spatial_z: f32,

@@ -473,6 +473,12 @@ impl HirariCore {
             .project_transaction
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(mut stash) = self.plugin_gui_state_stash.lock() {
+            stash.clear();
+        }
+        if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
+            pending.clear();
+        }
         if let Some(e) = self.engine_opt() {
             // Authoring locks always precede the edit gate. Keep all four
             // mirrors locked until the complete native reset is finished so no

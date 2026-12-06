@@ -420,6 +420,12 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
         Some(states) => states,
         None => return false,
     };
+    let gui_states = match unsafe {
+        optional_slice(track.plugin_gui_states, track.plugin_gui_state_count)
+    } {
+        Some(states) => states,
+        None => return false,
+    };
     let sandbox_paths = match unsafe {
         optional_slice(track.sandbox_plugin_paths, track.sandbox_plugin_path_count)
     } {
@@ -442,6 +448,11 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
         }
     }
     for state in sandbox_states {
+        if unsafe { optional_slice(state.bytes, state.count) }.is_none() {
+            return false;
+        }
+    }
+    for state in gui_states {
         if unsafe { optional_slice(state.bytes, state.count) }.is_none() {
             return false;
         }
@@ -638,6 +649,24 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
                 Some(value) => writer.hex(&value.to_ne_bytes()),
                 None => return false,
             },
+        }
+        writer.raw(b"\"");
+    }
+    writer.raw(b"],\"plugin_gui_state_hex\":[");
+    for index in 0..padded_state_count {
+        if writer.cancelled() {
+            return false;
+        }
+        if index > 0 {
+            writer.raw(b",");
+        }
+        writer.raw(b"\"");
+        if let Some(state) = gui_states.get(index) {
+            let bytes = match unsafe { optional_slice(state.bytes, state.count) } {
+                Some(bytes) => bytes,
+                None => return false,
+            };
+            writer.hex(bytes);
         }
         writer.raw(b"\"");
     }

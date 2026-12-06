@@ -82,6 +82,8 @@ impl HirariCore {
             freeze_worker: Default::default(),
             project_load_worker: Default::default(),
             backup_restore_worker: Default::default(),
+            plugin_gui_state_stash: Default::default(),
+            plugin_gui_state_stash_pending: Default::default(),
             step_sequencer_patterns: RevisionedMutex::new(Vec::new()),
             openutau_vocals: RevisionedMutex::new(Vec::new()),
             audio_input_assignments: RevisionedMutex::new(Vec::new()),
