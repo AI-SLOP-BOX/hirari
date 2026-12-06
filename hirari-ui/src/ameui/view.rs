@@ -1880,6 +1880,12 @@ impl App for HirariAmeApp {
     /// over clips/notes, default elsewhere. Uses the landed per-region
     /// cursor API (previously a static per-slot icon).
     fn canvas_cursor(&self, canvas_id: &str, x: f64, y: f64) -> Option<ame_ui::CursorIcon> {
+        // While loading, the overlay covers the workspace: report the
+        // default cursor instead of interactive affordances (grab /
+        // resize / pointer) computed from pre-load state.
+        if self.project_load_request.get().is_some() {
+            return None;
+        }
         match canvas_id {
             "notation" => None,
             "arrange_overview" => Some(ame_ui::CursorIcon::EwResize),
@@ -1958,6 +1964,11 @@ impl App for HirariAmeApp {
     /// using the landed canvas accessibility API (bounds are slot-local,
     /// matching pointer coordinates).
     fn canvas_accessibility_items(&self, canvas_id: &str) -> Vec<CanvasAccessibilityItem> {
+        // Nothing to announce mid-hydration: the overlay covers the
+        // workspace and the mirrored track/note state is in flight.
+        if self.project_load_request.get().is_some() {
+            return Vec::new();
+        }
         const MAX_ITEMS: usize = 512;
         match canvas_id {
             "notation" => Vec::new(),
@@ -2176,6 +2187,11 @@ impl App for HirariAmeApp {
     }
 
     fn canvas_scene_dirty(&self, canvas_id: &str) -> bool {
+        // Report dirty without consuming the seen-state snapshots, so
+        // the first post-load draw re-records from settled state.
+        if self.project_load_request.get().is_some() {
+            return true;
+        }
         match canvas_id {
             "waveform" | "notation" | "spectrum" => true,
             "arrange" | "piano" => {
@@ -2233,6 +2249,11 @@ impl App for HirariAmeApp {
         _viewport: Viewport,
         _tree: &ViewTree,
     ) {
+        // While a load worker owns the Core, painting canvases would
+        // read mid-hydration mirrors into a scene the overlay covers.
+        if self.project_load_request.get().is_some() {
+            return;
+        }
         self.draw_canvas_impl(canvas_id, scene, bounds, context, _viewport, _tree)
     }
 }

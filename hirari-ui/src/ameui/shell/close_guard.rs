@@ -749,4 +749,37 @@ mod tests {
         );
         harness.render_frame_png(Path::new(&output)).unwrap();
     }
+
+    #[test]
+    fn project_load_guards_canvas_queries() {
+        let app = test_app();
+        let core = app.core.as_ref().expect("headless core must initialize");
+        assert_ne!(core.add_audio_track(), 0);
+        app.refresh_arrange_state(core);
+        assert!(!app.tracks.get().is_empty());
+
+        // Baseline (no load): the arrange overview cursor is
+        // unconditional and the arrange a11y list carries the track.
+        assert!(app.canvas_cursor("arrange_overview", 0.0, 0.0).is_some());
+        assert!(!app.canvas_accessibility_items("arrange").is_empty());
+        // Consume the seen-state snapshots once so later comparisons
+        // are stable.
+        let _ = app.canvas_scene_dirty("arrange");
+
+        app.project_load_request
+            .set(Some((std::path::PathBuf::from("fixture.hirari"), false)));
+        assert_eq!(app.canvas_cursor("arrange_overview", 0.0, 0.0), None);
+        assert!(app.canvas_accessibility_items("arrange").is_empty());
+        assert!(app.canvas_scene_dirty("arrange"));
+
+        // The dirty guard must not consume seen-state: flip the layout
+        // counter while loading; the first post-load query must still
+        // report dirty.
+        app.dirty_layout
+            .set(app.dirty_layout_seen.get().wrapping_add(1));
+        app.project_load_request.set(None);
+        assert!(app.canvas_scene_dirty("arrange"));
+        assert!(app.canvas_cursor("arrange_overview", 0.0, 0.0).is_some());
+        assert!(!app.canvas_accessibility_items("arrange").is_empty());
+    }
 }
