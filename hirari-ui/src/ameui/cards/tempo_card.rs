@@ -21,6 +21,57 @@ fn bar_snapped_beat(events: &[(f64, u8, u8)], playhead: f64) -> f64 {
     segment_start + ((playhead - segment_start) / bar_len).floor() * bar_len
 }
 
+/// Pitch-class names for the KEY root cycler (index = `tonal_root()`).
+const KEY_ROOT_NAMES: [&str; 12] = [
+    "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B",
+];
+
+/// Scale names for the KEY scale cycler (index = `tonal_scale_type()`,
+/// 0..=10: the range `set_tonal_scale` accepts).
+const KEY_SCALE_NAMES: [&str; 11] = [
+    "Major",
+    "Minor",
+    "Harmonic Min",
+    "Melodic Min",
+    "Dorian",
+    "Phrygian",
+    "Lydian",
+    "Mixolydian",
+    "Aeolian",
+    "Locrian",
+    "Pentatonic Maj",
+];
+
+/// Applies a project key change to both scale mirrors, exactly like
+/// project loading does: the Core tonal copy (what piano ghosting, the
+/// transport KEY readout and save persistence read) and the native
+/// engine scale. If the engine rejects, the Core copy is rolled back.
+fn apply_tonal_scale(
+    core: &HirariCore,
+    root: i32,
+    scale_type: u32,
+    status: &ame_ui::app::State<String>,
+) -> bool {
+    let previous_root = core.tonal_root();
+    let previous_scale = core.tonal_scale_type();
+    if !core.set_tonal_scale(root, scale_type) {
+        return false;
+    }
+    let response = core.set_project_scale_diagnostic_json(root, scale_type as i32);
+    let accepted: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
+    if accepted["ok"].as_bool().unwrap_or(false) {
+        status.set(format!(
+            "KEY {} {}",
+            KEY_ROOT_NAMES[root.rem_euclid(12) as usize],
+            KEY_SCALE_NAMES[scale_type as usize]
+        ));
+        true
+    } else {
+        core.set_tonal_scale(previous_root, previous_scale);
+        false
+    }
+}
+
 impl HirariAmeApp {
     pub(crate) fn tempo_card_view(&self) -> View {
         // TEMPO card (global tempo editor parity): base tempo ±,
@@ -231,6 +282,46 @@ impl HirariAmeApp {
                     let _ = core.remove_tempo_event(beat);
                 }
             });
+        // Project key: root/scale cyclers over the same tonal state the
+        // transport KEY readout and piano-roll scale ghosting consume.
+        let key_root = self
+            .core
+            .as_ref()
+            .map_or(0, |core| core.tonal_root().rem_euclid(12));
+        let key_scale = self
+            .core
+            .as_ref()
+            .map_or(0, |core| core.tonal_scale_type().min(10));
+        let key_root_core = self.core.clone();
+        let key_root_status = self.status.clone();
+        let key_root_button =
+            ButtonView::new(format!("ROOT: {}", KEY_ROOT_NAMES[key_root as usize]))
+                .action_id("tempo.key_root_cycle")
+                .tooltip("Cycle the project key root")
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &key_root_core else {
+                        return;
+                    };
+                    let next_root = (core.tonal_root().rem_euclid(12) + 1) % 12;
+                    let scale = core.tonal_scale_type().min(10);
+                    apply_tonal_scale(core, next_root, scale, &key_root_status);
+                });
+        let key_scale_core = self.core.clone();
+        let key_scale_status = self.status.clone();
+        let key_scale_button =
+            ButtonView::new(format!("SCALE: {}", KEY_SCALE_NAMES[key_scale as usize]))
+                .action_id("tempo.key_scale_cycle")
+                .tooltip("Cycle the project scale")
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &key_scale_core else {
+                        return;
+                    };
+                    let root = core.tonal_root().rem_euclid(12);
+                    let next_scale = (core.tonal_scale_type().min(10) + 1) % 11;
+                    apply_tonal_scale(core, root, next_scale, &key_scale_status);
+                });
         let tempo_card = View::Card(vec![View::VStack(vec![
             View::HStack(vec![
                 icon("meter"),
@@ -253,6 +344,14 @@ impl HirariAmeApp {
                 sig_num_up.into(),
                 sig_den_button.into(),
                 sig_del_button.into(),
+            ]),
+            View::HStack(vec![
+                View::Caption(format!(
+                    "KEY {} {}",
+                    KEY_ROOT_NAMES[key_root as usize], KEY_SCALE_NAMES[key_scale as usize]
+                )),
+                key_root_button.into(),
+                key_scale_button.into(),
             ]),
             View::grid(
                 3,
@@ -286,6 +385,84 @@ mod tests {
         // Before the first event the implicit 4/4 segment applies.
         assert_eq!(bar_snapped_beat(&[(8.0, 3, 4)], 5.0), 4.0);
         assert_eq!(bar_snapped_beat(&[], 5.0), 4.0);
+    }
+
+    #[test]
+    fn key_cyclers_update_project_scale() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        // Normalize to C major first (the starter project loads as A minor).
+        assert!(core.set_tonal_scale(0, 0));
+        let applied: serde_json::Value =
+            serde_json::from_str(&core.set_project_scale_diagnostic_json(0, 0)).unwrap();
+        assert_eq!(applied["ok"], true);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        let button = harness
+            .find_button("ROOT: C")
+            .expect("key root cycler must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(core.tonal_root(), 1, "root cycler must advance C to C#");
+        assert!(harness.find_button("ROOT: C♯").is_some());
+        // C# major contains C# (61) but not D natural (62, relative 1).
+        assert!(core.is_note_in_tonal_scale(61));
+        assert!(!core.is_note_in_tonal_scale(62));
+
+        let button = harness
+            .find_button("SCALE: Major")
+            .expect("key scale cycler must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(
+            core.tonal_scale_type(),
+            1,
+            "scale cycler must advance to Minor"
+        );
+        assert!(harness.find_button("SCALE: Minor").is_some());
+        assert!(harness.app().status.get().contains("KEY C♯ Minor"));
+        // Engine mirror accepts the same values (persistence reads the
+        // Core copy, loading applies both).
+        let applied: serde_json::Value =
+            serde_json::from_str(&core.set_project_scale_diagnostic_json(1, 1)).unwrap();
+        assert_eq!(applied["ok"], true);
+    }
+
+    #[test]
+    fn previews_tempo_card_key_cyclers() {
+        let Ok(output) = std::env::var("HIRARI_KEY_SHOT") else {
+            return;
+        };
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.set_tonal_scale(9, 1));
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("ROOT: A").is_some());
+        assert!(harness.find_button("SCALE: Minor").is_some());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
     }
 
     #[test]
