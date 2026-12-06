@@ -4044,6 +4044,100 @@ fn set_region_audio_note_segment_pitch_target_solves_offset() {
     assert_eq!(offset(&fixture), 200.0);
 }
 
+// Selected-segments pitch targeting: named segments' base pitches
+// land exactly on the target in one undo step; unknown starts skip,
+// duplicates apply once, over-limit segments refuse individually.
+#[test]
+fn set_region_audio_note_selected_pitch_target_only_selected_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-target-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-target-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    // Detected pitch 0: offset == effective pitch in cents.
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 300.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_pitch_target(audio, region_id, &[], 12.0),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_pitch_target(audio, region_id, &[0.0], 128.0),
+        None,
+        "target out of range must refuse"
+    );
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_pitch_target(audio, region_id, &[f64::NAN], 12.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_pitch_target(0, region_id, &[0.0], 12.0),
+        None
+    );
+    // Target 12.0 (1200c): segments 0 and 2 land on it; unknown 9.0
+    // skips; duplicate 0.0 applies once.
+    assert_eq!(
+        fixture
+            .core
+            .set_region_audio_note_selected_pitch_target(audio, region_id, &[0.0, 9.0, 2.0, 0.0], 12.0),
+        Some(2)
+    );
+    assert_eq!(offsets(&fixture), vec![1200.0, 1200.0, 300.0]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].pitch_cents, 25.0, "anchor deviation rides along");
+
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![100.0, 200.0, 300.0]);
+
+    // Target 127 (12700c) needs +12700 offsets: over the 4800 limit
+    // for both selected segments, so each refuses individually.
+    assert_eq!(
+        fixture
+            .core
+            .set_region_audio_note_selected_pitch_target(audio, region_id, &[0.0, 2.0], 127.0),
+        Some(0),
+        "over-limit segments refuse individually and are skipped"
+    );
+    assert_eq!(offsets(&fixture), vec![100.0, 200.0, 300.0]);
+
+    assert_eq!(
+        fixture
+            .core
+            .set_region_audio_note_selected_pitch_target(audio, region_id, &[0.0, 2.0], 12.0),
+        Some(2)
+    );
+    assert_eq!(
+        fixture
+            .core
+            .set_region_audio_note_selected_pitch_target(audio, region_id, &[9.0], 12.0),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .set_region_audio_note_selected_pitch_target_diagnostic_json(audio, region_id, &[f64::NAN], 12.0)
+            .contains("audio_note_selected_pitch_target_rejected")
+    );
+}
+
 // Exact formant targeting mirrors pitch targeting: the segment offset
 // becomes the requested value, out-of-limit targets refuse, and the
 // edit is one undo step.

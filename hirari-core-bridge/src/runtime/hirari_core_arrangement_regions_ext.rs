@@ -1766,6 +1766,61 @@ impl HirariCore {
         }
     }
 
+    /// Sets the named segments' pitch offsets so each base pitch
+    /// (detected + offset) lands exactly on `target_pitch` (a MIDI
+    /// note number, fractional values allowed), as one undo step.
+    /// Segments whose required offset would exceed the pitch limit
+    /// refuse individually and are skipped; unknown starts are
+    /// skipped. Returns the number of segments set. An empty
+    /// selection is `Some(0)` with no undo entry; invalid
+    /// starts/target refuse.
+    pub fn set_region_audio_note_selected_pitch_target(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        target_pitch: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !target_pitch.is_finite()
+            || !(0.0..=127.0).contains(&target_pitch)
+        {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.set_region_audio_note_selected_pitch_target(tid, rid, segment_starts, target_pitch)
+        })
+    }
+
+    pub fn set_region_audio_note_selected_pitch_target_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        target_pitch: f64,
+    ) -> String {
+        match self.set_region_audio_note_selected_pitch_target(tid, rid, segment_starts, target_pitch) {
+            Some(set) => format!(
+                "{{\"ok\":true,\"operation\":\"set_region_audio_note_selected_pitch_target\",\"track_id\":{},\"region_id\":{},\"set\":{}}}",
+                tid, rid, set
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_pitch_target_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Sets one segment's formant offset to exactly `target_cents`
     /// (clamped range ±2400), as one undo step. Anchor deviations are
     /// relative and ride along. Refuses out-of-limit targets.
