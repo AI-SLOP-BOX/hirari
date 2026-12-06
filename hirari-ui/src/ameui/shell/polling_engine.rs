@@ -9,6 +9,9 @@ impl HirariAmeApp {
         if self.poll_project_load(&core) {
             return;
         }
+        if self.poll_backup_restore(&core) {
+            return;
+        }
         if self.poll_freeze(&core) {
             return;
         }
@@ -142,6 +145,7 @@ impl HirariAmeApp {
             self.control_room_dim_db.set(core.control_room_dim_db());
             self.talkback_enabled
                 .set(core.control_room_talkback_enabled());
+            self.refresh_backup_candidates(&core);
             if let Ok(state) = serde_json::from_str::<
                 hirari_core_bridge::control_room::ControlRoomState,
             >(&core.control_room_json())

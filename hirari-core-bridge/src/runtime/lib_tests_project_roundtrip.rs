@@ -7937,6 +7937,77 @@ fn project_load_worker_cancel_rolls_back() {
     assert_eq!(fixture.layout(), before, "previous project must stay intact");
 }
 
+// Worker-backed backup restore: start queues on a thread, a second
+// start (or a load) is refused while the slot is occupied, poll
+// returns the result, and the restored generation replaces the
+// current project. A cancel racing a re-restore of the same
+// generation resolves to either outcome with that generation intact.
+#[test]
+fn backup_restore_worker_restores_generation_and_refuses_concurrent_start() {
+    let fixture = CoreProjectLoadFixture::new("backup-restore-worker");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_track_name(audio, "gen-one"));
+    assert!(fixture.core.save_project(&fixture.path));
+    assert!(fixture.core.set_track_name(audio, "gen-two"));
+    assert!(fixture.core.save_project(&fixture.path));
+    assert!(std::path::Path::new(&format!("{}.bak.1", fixture.path)).is_file());
+
+    assert!(!fixture.core.backup_restore_active());
+    fixture
+        .core
+        .start_project_backup_restore(&fixture.path, 1)
+        .expect("restore worker must queue");
+    assert!(
+        fixture.core.start_project_backup_restore(&fixture.path, 1).is_err(),
+        "a second restore start must be refused while the slot is occupied"
+    );
+    assert!(
+        fixture.core.start_project_load(&fixture.path).is_err(),
+        "a load start must be refused while a restore is active"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let result = loop {
+        if let Some(result) = fixture.core.poll_backup_restore() {
+            break result;
+        }
+        assert!(std::time::Instant::now() < deadline, "restore worker never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    result.expect("worker restore must succeed");
+    assert!(!fixture.core.backup_restore_active());
+    let layout = fixture.layout();
+    let layout_text = serde_json::to_string(&layout).unwrap();
+    assert!(layout_text.contains("gen-one"), "generation one must be restored: {layout_text}");
+    assert!(!layout_text.contains("gen-two"), "generation two must be gone: {layout_text}");
+
+    // Cancel racing a re-restore of the same generation: either the
+    // restore lands or it rolls back — both leave gen-one in place.
+    fixture
+        .core
+        .start_project_backup_restore(&fixture.path, 1)
+        .expect("second restore must queue");
+    let _ = fixture.core.cancel_backup_restore();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let result = loop {
+        if let Some(result) = fixture.core.poll_backup_restore() {
+            break result;
+        }
+        assert!(std::time::Instant::now() < deadline, "restore worker never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    match &result {
+        Ok(()) => {}
+        Err(error) => assert!(
+            error.to_string().contains("cancelled"),
+            "a refused re-restore must name the cancellation: {error}"
+        ),
+    }
+    let layout_text = serde_json::to_string(&fixture.layout()).unwrap();
+    assert!(layout_text.contains("gen-one"), "gen-one must survive either outcome: {layout_text}");
+}
+
 // Segment split: one segment becomes two at the cut, anchors partition
 // across the halves, out-of-range cuts are refused, and the split is a
 // single undo step.

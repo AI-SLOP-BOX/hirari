@@ -771,6 +771,11 @@ pub struct HirariAmeApp {
     project_load_request: State<Option<(std::path::PathBuf, bool)>>,
     project_load_progress: State<(u32, u32)>,
     project_load_cancelling: State<bool>,
+    /// Backup generations of the open project, mirrored from the
+    /// engine each refresh: (generation, bytes, modified_unix_seconds).
+    backup_generations: State<Vec<(u32, u64, u64)>>,
+    backup_restore_request: State<Option<(std::path::PathBuf, u32)>>,
+    backup_restore_cancelling: State<bool>,
     audio_export_dialog_result:
         std::sync::Arc<std::sync::Mutex<Option<Option<std::path::PathBuf>>>>,
     audio_export_destination: State<Option<std::path::PathBuf>>,
@@ -1158,6 +1163,9 @@ pub fn create_app(
         project_load_request: context.state(None),
         project_load_progress: context.state((0, 0)),
         project_load_cancelling: context.state(false),
+        backup_generations: context.state(Vec::new()),
+        backup_restore_request: context.state(None),
+        backup_restore_cancelling: context.state(false),
         audio_export_dialog_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
         audio_export_destination: context.state(None),
         audio_export_active: context.state(false),

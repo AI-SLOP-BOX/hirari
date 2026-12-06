@@ -759,6 +759,7 @@ impl HirariAmeApp {
                     View::grid(2, 12, vec![audio_card, video_card]),
                     stacks_card,
                 ]);
+                page_views.push(self.backup_recovery_card_view());
                 if self.show_diagnostics.get() {
                     page_views.push(diagnostics_card);
                 }
@@ -1509,10 +1510,16 @@ impl App for HirariAmeApp {
     }
 
     fn on_event(&mut self, event: &AmeEvent) {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             match event {
                 AmeEvent::ActionInvoked { action_id, .. } if action_id == "project_load.cancel" => {
                     self.cancel_project_load();
+                    return;
+                }
+                AmeEvent::ActionInvoked { action_id, .. }
+                    if action_id == "backup_restore.cancel" =>
+                {
+                    self.cancel_backup_restore();
                     return;
                 }
                 AmeEvent::AppMessage(_) | AmeEvent::Resized { .. } => {}
@@ -1569,6 +1576,11 @@ impl App for HirariAmeApp {
                         if let Ok(track) = track.parse() {
                             self.toggle_track_freeze(track);
                         }
+                    } else if let Some(generation) = action.strip_prefix("project.restore_backup.")
+                    {
+                        if let Ok(generation) = generation.parse() {
+                            self.start_backup_restore(generation);
+                        }
                     }
                 }
             },
@@ -1597,9 +1609,13 @@ impl App for HirariAmeApp {
     /// framework only calls this with no text editor focused, so the
     /// lyric field keeps Space/L as text input.
     fn on_shortcut(&mut self, key: &str, modifiers: KeyModifiers) -> bool {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             if key == "Named(Escape)" {
-                self.cancel_project_load();
+                if self.project_load_request.get().is_some() {
+                    self.cancel_project_load();
+                } else {
+                    self.cancel_backup_restore();
+                }
             }
             return true;
         }
@@ -1768,7 +1784,7 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_scroll(&mut self, canvas_id: &str, event: CanvasScrollEvent) -> bool {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return false;
         }
         if canvas_id == "eq_dock" {
@@ -1818,7 +1834,7 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_gesture(&mut self, canvas_id: &str, event: CanvasGestureEvent) -> bool {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return false;
         }
         if canvas_id != "arrange" {
@@ -1860,6 +1876,15 @@ impl App for HirariAmeApp {
                 dismiss_action_id: None,
             };
         }
+        if let Some((_, generation)) = self.backup_restore_request.get() {
+            return View::Overlay {
+                base: Box::new(View::Spacer),
+                foreground: Box::new(View::Center(vec![
+                    self.backup_restore_progress_view(generation)
+                ])),
+                dismiss_action_id: None,
+            };
+        }
         let workspace = self.describe();
         if let Some(name) = self.freeze_track_name.get() {
             View::Overlay {
@@ -1883,7 +1908,7 @@ impl App for HirariAmeApp {
         // While loading, the overlay covers the workspace: report the
         // default cursor instead of interactive affordances (grab /
         // resize / pointer) computed from pre-load state.
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return None;
         }
         match canvas_id {
@@ -1966,7 +1991,7 @@ impl App for HirariAmeApp {
     fn canvas_accessibility_items(&self, canvas_id: &str) -> Vec<CanvasAccessibilityItem> {
         // Nothing to announce mid-hydration: the overlay covers the
         // workspace and the mirrored track/note state is in flight.
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return Vec::new();
         }
         const MAX_ITEMS: usize = 512;
@@ -2189,7 +2214,7 @@ impl App for HirariAmeApp {
     fn canvas_scene_dirty(&self, canvas_id: &str) -> bool {
         // Report dirty without consuming the seen-state snapshots, so
         // the first post-load draw re-records from settled state.
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return true;
         }
         match canvas_id {
@@ -2219,7 +2244,7 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_pointer_event(&mut self, canvas_id: &str, event: CanvasPointerEvent) -> bool {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return false;
         }
         if self.freeze_track_name.get().is_some() {
@@ -2251,7 +2276,7 @@ impl App for HirariAmeApp {
     ) {
         // While a load worker owns the Core, painting canvases would
         // read mid-hydration mirrors into a scene the overlay covers.
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return;
         }
         self.draw_canvas_impl(canvas_id, scene, bounds, context, _viewport, _tree)

@@ -184,6 +184,7 @@ pub struct HirariCore {
     project_transaction: std::sync::Arc<std::sync::Mutex<()>>,
     freeze_worker: std::sync::Mutex<Option<TrackFreezeWorker>>,
     project_load_worker: std::sync::Mutex<Option<ProjectLoadWorker>>,
+    backup_restore_worker: std::sync::Mutex<Option<BackupRestoreWorker>>,
     /// Step-sequencer pattern display settings: track-scoped (region_id == 0)
     /// or region-bound. The MIDI/instrument note content is the real data; this
     /// contract only records the lane pitches, resolution and feel a user last
@@ -622,6 +623,10 @@ include!("lib_runtime_sandbox.rs");
 impl Drop for HirariCore {
     fn drop(&mut self) {
         if let Some(job) = self.project_load_worker.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = job.thread.join();
+        }
+        if let Some(job) = self.backup_restore_worker.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = job.thread.join();
         }

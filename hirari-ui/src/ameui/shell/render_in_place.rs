@@ -12,7 +12,7 @@ pub(in crate::ameui) struct RenderInPlaceJob {
 
 impl HirariAmeApp {
     pub(in crate::ameui) fn toggle_track_freeze(&self, track_id: u32) {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return;
         }
         let Some(core) = &self.core else { return };
@@ -115,7 +115,7 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn start_render_in_place(&self, track_id: u32) {
-        if self.project_load_request.get().is_some()
+        if self.project_transition_active()
             || self.audio_export_busy()
             || self.close_confirm.get()
             || self.save_dialog_open.get()

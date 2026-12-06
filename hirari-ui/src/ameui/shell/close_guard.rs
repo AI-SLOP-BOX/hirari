@@ -53,6 +53,12 @@ impl HirariAmeApp {
             );
             return true;
         }
+        if self.backup_restore_request.get().is_some() {
+            self.set_transport_feedback(
+                "Finish or cancel the backup restore before leaving this project".to_owned(),
+            );
+            return true;
+        }
         if self.recording_active.get() || self.recording_processing.get() {
             self.set_transport_feedback(
                 "Finish the recording before leaving this project".to_owned(),
@@ -69,7 +75,7 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn request_project_save(&self) {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return;
         }
         if !self.close_confirm.get() && !self.audio_export_busy() {
@@ -90,7 +96,7 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn request_project_save_as(&self) {
-        if self.project_load_request.get().is_some()
+        if self.project_transition_active()
             || self.core.is_none()
             || self.save_dialog_open.get()
             || self.audio_export_busy()
@@ -154,7 +160,7 @@ impl HirariAmeApp {
     }
 
     fn save_to_path(&self, path: String) {
-        if self.project_load_request.get().is_some() {
+        if self.project_transition_active() {
             return;
         }
         let Some(core) = &self.core else { return };
@@ -351,6 +357,176 @@ impl HirariAmeApp {
             ]),
         ])
         .frame(Some(400), None)
+    }
+
+    /// True while a load or backup-restore worker owns the Core.
+    /// Gates that must not run mid-transition check this instead of
+    /// either request alone.
+    pub(in crate::ameui) fn project_transition_active(&self) -> bool {
+        self.project_load_request.get().is_some() || self.backup_restore_request.get().is_some()
+    }
+
+    pub(in crate::ameui) fn refresh_backup_candidates(&self, core: &HirariCore) {
+        let Some(path) = self.project_path.borrow().clone() else {
+            self.backup_generations.set(Vec::new());
+            return;
+        };
+        let candidates =
+            serde_json::from_str::<serde_json::Value>(&core.recovery_candidates_json(&path))
+                .ok()
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default();
+        self.backup_generations.set(
+            candidates
+                .iter()
+                .filter_map(|candidate| {
+                    Some((
+                        candidate.get("generation")?.as_u64()? as u32,
+                        candidate.get("bytes")?.as_u64()?,
+                        candidate.get("modified_unix_seconds")?.as_u64()?,
+                    ))
+                })
+                .collect(),
+        );
+    }
+
+    pub(in crate::ameui) fn start_backup_restore(&self, generation: u32) {
+        if self.project_transition_active() {
+            return;
+        }
+        if self.project_dirty() {
+            self.set_transport_feedback(
+                "Save or discard changes before restoring a backup".to_owned(),
+            );
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let Some(path) = self.project_path.borrow().clone() else {
+            return;
+        };
+        match core.start_project_backup_restore(&path, generation) {
+            Ok(()) => {
+                self.backup_restore_cancelling.set(false);
+                self.backup_restore_request
+                    .set(Some((std::path::PathBuf::from(path), generation)));
+                self.status.set(format!("RESTORING BACKUP {generation}"));
+            }
+            Err(error) => {
+                self.status.set("RESTORE FAILED".to_owned());
+                self.set_transport_feedback(format!(
+                    "Could not restore backup generation {generation}: {error}"
+                ));
+            }
+        }
+    }
+
+    pub(in crate::ameui) fn cancel_backup_restore(&self) {
+        if self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.cancel_backup_restore())
+        {
+            self.backup_restore_cancelling.set(true);
+        }
+    }
+
+    pub(in crate::ameui) fn poll_backup_restore(&self, core: &HirariCore) -> bool {
+        let Some((_, generation)) = self.backup_restore_request.get() else {
+            return false;
+        };
+        if let Some(result) = core.poll_backup_restore() {
+            self.backup_restore_request.set(None);
+            self.backup_restore_cancelling.set(false);
+            match result {
+                Ok(()) => {
+                    // The restored generation differs from the file on
+                    // disk until saved, mirroring the recovered-load
+                    // contract (dirty baseline cleared).
+                    self.dirty_baseline.set(None);
+                    self.status.set(format!("RESTORED BACKUP {generation}"));
+                    self.set_transport_feedback(
+                        "Backup restored. Save to keep this version.".to_owned(),
+                    );
+                    self.selected_clip.set(None);
+                    self.recovery_target.set(None);
+                    self.refresh_arrange_state(core);
+                }
+                Err(error) => {
+                    if error.to_string().contains("cancelled") {
+                        self.status.set("RESTORE CANCELLED".to_owned());
+                        self.set_transport_feedback(
+                            "Backup restore cancelled. The current project is unchanged."
+                                .to_owned(),
+                        );
+                    } else {
+                        self.status.set("RESTORE FAILED".to_owned());
+                        self.set_transport_feedback(format!(
+                            "Could not restore backup generation {generation}: {error}"
+                        ));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(in crate::ameui) fn backup_restore_progress_view(&self, generation: u32) -> View {
+        let cancelling = self.backup_restore_cancelling.get();
+        View::Card(vec![
+            View::Text(if cancelling {
+                format!("Cancelling backup restore (generation {generation})…")
+            } else {
+                format!("Restoring backup generation {generation}…")
+            })
+            .font_size(15),
+            View::HStack(vec![
+                View::Spacer,
+                ButtonView::new("Cancel")
+                    .content(
+                        View::Center(vec![View::Text("Cancel".to_owned())])
+                            .frame(Some(64), Some(20)),
+                    )
+                    .action_id("backup_restore.cancel")
+                    .secondary()
+                    .disabled(cancelling)
+                    .into(),
+            ]),
+        ])
+        .frame(Some(400), None)
+    }
+
+    pub(in crate::ameui) fn backup_recovery_card_view(&self) -> View {
+        let mut rows = vec![View::Text("PROJECT BACKUPS".to_owned()).font_size(15)];
+        if self.project_path.borrow().is_none() {
+            rows.push(View::Caption(
+                "Open a project to see its backup generations.".to_owned(),
+            ));
+        } else if self.backup_generations.get().is_empty() {
+            rows.push(View::Caption(
+                "No backup generations for this project yet — they appear after the second save."
+                    .to_owned(),
+            ));
+        } else {
+            let transition_active = self.project_transition_active();
+            for (generation, bytes, modified) in self.backup_generations.get() {
+                let size = if bytes >= 1_000_000 {
+                    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+                } else {
+                    format!("{bytes} B")
+                };
+                rows.push(View::HStack(vec![
+                    View::Caption(format!(
+                        "Generation {generation} · {size} · saved {modified}"
+                    )),
+                    ButtonView::new("Restore")
+                        .action_id(format!("project.restore_backup.{generation}"))
+                        .secondary()
+                        .disabled(transition_active)
+                        .into(),
+                ]));
+            }
+        }
+        View::Card(rows)
     }
 
     pub(in crate::ameui) fn confirm_close_save(&self) {
@@ -781,5 +957,81 @@ mod tests {
         assert!(app.canvas_scene_dirty("arrange"));
         assert!(app.canvas_cursor("arrange_overview", 0.0, 0.0).is_some());
         assert!(!app.canvas_accessibility_items("arrange").is_empty());
+    }
+
+    #[test]
+    fn backup_restore_ui_flow_restores_generation_and_cancels_cleanly() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let dir = fixture_dir();
+        let path = dir.join("restore-flow.hirari");
+        let path_text = path.to_string_lossy().into_owned();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "gen-one"));
+        assert!(core.save_project(&path_text));
+        assert!(core.set_track_name(track, "gen-two"));
+        assert!(core.save_project(&path_text));
+        app.project_path.replace(Some(path_text));
+        app.mark_project_clean();
+
+        app.refresh_backup_candidates(&core);
+        assert!(
+            app.backup_generations.get().iter().any(|(g, _, _)| *g == 1),
+            "generation 1 must be listed after two saves"
+        );
+
+        app.start_backup_restore(1);
+        assert_eq!(
+            app.backup_restore_request.get(),
+            Some((path.clone(), 1)),
+            "restore must be queued"
+        );
+        // A second start while active is a no-op.
+        app.start_backup_restore(1);
+        assert_eq!(app.backup_restore_request.get(), Some((path.clone(), 1)));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.backup_restore_request.get().is_some() {
+            app.poll_backup_restore(&core);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backup restore did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let layout = core.get_project_layout_json();
+        assert!(
+            layout.contains("gen-one") && !layout.contains("gen-two"),
+            "generation one must be restored: {layout}"
+        );
+        assert!(app.status.get().contains("RESTORED BACKUP"));
+        assert!(
+            app.project_dirty(),
+            "a restored older generation reads dirty until saved"
+        );
+
+        // Cancel path: with a clean baseline the restore queues again;
+        // cancelling through the overlay action drains to either
+        // outcome, both of which keep generation one in place.
+        app.mark_project_clean();
+        app.start_backup_restore(1);
+        assert!(app.backup_restore_request.get().is_some());
+        invoke(&mut app, "backup_restore.cancel");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.backup_restore_request.get().is_some() {
+            app.poll_backup_restore(&core);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled backup restore did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.backup_restore_request.get().is_none());
+        assert!(
+            core.get_project_layout_json().contains("gen-one"),
+            "generation one must survive either cancel outcome"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

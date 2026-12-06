@@ -4,6 +4,7 @@ use crate::ameui::*;
 impl HirariAmeApp {
     pub(in crate::ameui) fn audio_export_busy(&self) -> bool {
         self.project_load_request.get().is_some()
+            || self.backup_restore_request.get().is_some()
             || self.freeze_track_name.get().is_some()
             || self.audio_export_request.borrow().is_some()
             || self.render_in_place.borrow().is_some()
