@@ -5853,6 +5853,124 @@ fn extract_region_audio_note_midi_creates_notes_in_one_undo_step() {
     assert_eq!(pitches, vec![12, 14]);
 }
 
+// Per-segment extraction: only the named segment becomes a note, as
+// one undo step; unknown/invalid segment starts refuse.
+#[test]
+fn extract_region_audio_note_segment_midi_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-extract-single");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("extract-single-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    assert_eq!(
+        fixture.core.extract_region_audio_note_midi(audio, region_id),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, 0.0),
+        None
+    );
+
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 0.05, 1200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.05, 0.1, 1300.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.05, 0.05, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.05, 0.075, 100.0, 0.0));
+
+    let notes = |fixture: &CoreProjectLoadFixture| {
+        let mut notes = fixture.document().midi_notes;
+        notes.sort_by_key(|note| note.start_sample);
+        notes
+    };
+    let half = (0.05 * fixture.document().sample_rate).round() as u64;
+
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, 9.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, -1.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, f64::NAN),
+        None
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(0, region_id, 0.05),
+        None
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi_diagnostic_json(audio, region_id, 9.0),
+        "{\"code\":\"audio_note_segment_midi_extract_rejected\",\"retryable\":false}"
+    );
+
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, 0.05),
+        Some(1)
+    );
+    let extracted = notes(&fixture);
+    assert_eq!(extracted.len(), 1, "neighbour segment must not be extracted");
+    assert_eq!(extracted[0].pitch, 13);
+    assert_eq!(extracted[0].track_id, audio);
+    assert_eq!(extracted[0].region_id, region_id);
+    assert_eq!(extracted[0].start_sample, half);
+    assert_eq!(extracted[0].length_samples, half);
+    let curve = &extracted[0].pitch_curve_cents;
+    assert_eq!(curve.len(), 16);
+    assert_eq!(curve[0], 0);
+    assert_eq!(curve[15], 100);
+    assert!(curve[8] > 50, "curve must interpolate the anchor rise: {curve:?}");
+
+    fixture.core.undo();
+    assert!(notes(&fixture).is_empty(), "extraction must be a single undo step");
+
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi_diagnostic_json(audio, region_id, 0.05),
+        format!(
+            "{{\"ok\":true,\"operation\":\"extract_region_audio_note_segment_midi\",\"track_id\":{},\"region_id\":{},\"extracted\":1}}",
+            audio, region_id
+        )
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, 0.05),
+        Some(1)
+    );
+    assert_eq!(notes(&fixture).len(), 1, "re-extraction upserts, still one note");
+
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, 0.0),
+        Some(1)
+    );
+    let both = notes(&fixture);
+    let pitches: Vec<u8> = both.iter().map(|note| note.pitch).collect();
+    assert_eq!(pitches, vec![12, 13]);
+    assert!(
+        both[0].pitch_curve_cents.is_empty(),
+        "on-grid anchorless segments carry no curve"
+    );
+
+    fixture.core.undo();
+    fixture.core.undo();
+    assert!(notes(&fixture).is_empty());
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_pitch(audio, region_id),
+        Some(1)
+    );
+    assert_eq!(
+        fixture.core.extract_region_audio_note_segment_midi(audio, region_id, 0.05),
+        Some(1)
+    );
+    let quantized = notes(&fixture);
+    assert_eq!(quantized.len(), 1);
+    assert_eq!(quantized[0].pitch, 14);
+    assert_eq!(quantized[0].pitch_curve_cents[15], 100);
+}
+
 // A host running hydration off the UI thread can cancel a load; the
 // previous project must stay fully open either way, and an unset flag
 // must not change the ordinary load path.

@@ -525,6 +525,34 @@ impl HirariCore {
     /// One undo step for the whole extraction. Returns the number of
     /// notes extracted, or `None` when the region/engine is unavailable.
     pub fn extract_region_audio_note_midi(&self, tid: u32, rid: u32) -> Option<usize> {
+        self.extract_region_audio_note_midi_inner(tid, rid, None)
+    }
+
+    /// Extracts one named VariAudio segment (matched by start time at
+    /// 1e-9 s tolerance) as a MIDI note on the same track/region; see
+    /// [`Self::extract_region_audio_note_midi`] for pitch, pitch-curve
+    /// and upsert semantics. Neighbouring segments are untouched.
+    /// Returns `Some(1)` when a note was extracted/upserted, `Some(0)`
+    /// when the matched segment yields no valid note, `None` when the
+    /// segment/region/engine is unavailable or `segment_start` is invalid.
+    pub fn extract_region_audio_note_segment_midi(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        self.extract_region_audio_note_midi_inner(tid, rid, Some(segment_start))
+    }
+
+    fn extract_region_audio_note_midi_inner(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: Option<f64>,
+    ) -> Option<usize> {
         if tid == 0 || rid == 0 {
             return None;
         }
@@ -540,6 +568,17 @@ impl HirariCore {
             .iter()
             .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
         let segments = region.get("audio_note_segments")?.as_array()?;
+        if let Some(target) = segment_start {
+            let matched = segments.iter().any(|segment| {
+                segment
+                    .get("start")
+                    .and_then(serde_json::Value::as_f64)
+                    .is_some_and(|start| (start - target).abs() < 1e-9)
+            });
+            if !matched {
+                return None;
+            }
+        }
         let project_rate = engine.get_sample_rate();
         if !project_rate.is_finite() || project_rate <= 0.0 {
             return None;
@@ -562,7 +601,14 @@ impl HirariCore {
             Some(timeline as u64)
         };
         let mut extracted = Vec::new();
-        for segment in segments {
+        for segment in segments.iter().filter(|segment| {
+            segment_start.is_none_or(|target| {
+                segment
+                    .get("start")
+                    .and_then(serde_json::Value::as_f64)
+                    .is_some_and(|start| (start - target).abs() < 1e-9)
+            })
+        }) {
             let start_seconds = segment.get("start")?.as_f64()?;
             let end_seconds = segment.get("end")?.as_f64()?;
             let detected = segment
@@ -699,6 +745,24 @@ impl HirariCore {
             ),
             None => {
                 "{\"code\":\"audio_note_midi_extract_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
+    pub fn extract_region_audio_note_segment_midi_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.extract_region_audio_note_segment_midi(tid, rid, segment_start) {
+            Some(extracted) => format!(
+                "{{\"ok\":true,\"operation\":\"extract_region_audio_note_segment_midi\",\"track_id\":{},\"region_id\":{},\"extracted\":{}}}",
+                tid, rid, extracted
+            ),
+            None => {
+                "{\"code\":\"audio_note_segment_midi_extract_rejected\",\"retryable\":false}"
+                    .to_owned()
             }
         }
     }
