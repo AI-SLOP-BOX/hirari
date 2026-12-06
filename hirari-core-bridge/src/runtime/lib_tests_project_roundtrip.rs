@@ -4342,6 +4342,92 @@ fn trim_region_audio_note_segment_moves_bounds() {
     assert_eq!(segments[0].anchors.len(), 2, "trim must undo in one step");
 }
 
+// Selected-segments trim: named segments' bounds move together in
+// one undo step through the timing plan; unknown/disjoint/overlapping
+// specs skip individually, malformed specs refuse wholesale.
+#[test]
+fn trim_region_audio_note_selected_segments_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-trim-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("trim-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 1.0, 2.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.25, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.75, 20.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, 30.0, 0.0));
+
+    let bounds = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| (segment.start_seconds, segment.end_seconds))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.trim_region_audio_note_selected_segments(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.trim_region_audio_note_selected_segments(audio, region_id, &[(0.0, 0.5, 0.4)]),
+        None,
+        "malformed spec (end <= start) must refuse"
+    );
+    assert_eq!(
+        fixture.core.trim_region_audio_note_selected_segments(0, region_id, &[(0.0, 0.1, 0.6)]),
+        None
+    );
+    // Segment 0 trims to (0.1, 0.6) dropping its 0.75 anchor; segment
+    // at 2.0 trims to (2.2, 2.8); unknown 9.0 skips; the overlapping
+    // spec for segment 1 (into segment 2's original span... its own
+    // span is (1.0,2.0), proposed (1.5, 2.5) overlaps next original
+    // start 2.0) skips; duplicate 0.0 spec applies once.
+    assert_eq!(
+        fixture.core.trim_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[(0.0, 0.1, 0.6), (9.0, 9.1, 9.2), (1.0, 1.5, 2.5), (2.0, 2.2, 2.8), (0.0, 0.2, 0.7)]
+        ),
+        Some(2)
+    );
+    assert_eq!(bounds(&fixture), vec![(0.1, 0.6), (1.0, 2.0), (2.2, 2.8)]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors.len(), 1, "out-of-bounds anchor must drop");
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.25);
+
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), vec![(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]);
+    assert_eq!(
+        fixture.document().regions[0].audio_note_segments[0].anchors.len(),
+        2,
+        "selected trim must undo in one step"
+    );
+
+    // Disjoint spec (no overlap with own span) skips; no-op spec
+    // (already at bounds) does not count.
+    assert_eq!(
+        fixture.core.trim_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[(0.0, 1.5, 1.8), (1.0, 1.0, 2.0)]
+        ),
+        Some(0)
+    );
+    assert!(
+        fixture
+            .core
+            .trim_region_audio_note_selected_segments_diagnostic_json(audio, region_id, &[(f64::NAN, 0.1, 0.6)])
+            .contains("audio_note_selected_segments_trim_rejected")
+    );
+}
+
 // Segment move: bounds and anchors translate together by the delta,
 // neighbour overlaps and negative starts refuse, one undo step.
 #[test]
