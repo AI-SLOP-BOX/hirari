@@ -828,7 +828,7 @@ pub use note_edits::{
     hirari_region_edit_note_reset_segments_formant, hirari_region_edit_note_smooth_segment_pitch,
     hirari_region_edit_note_smooth_selected_pitch,
     hirari_region_edit_note_smooth_segment_formant, hirari_region_edit_note_smooth_selected_formant,
-    hirari_region_edit_note_flatten_segment_pitch,
+    hirari_region_edit_note_flatten_segment_pitch, hirari_region_edit_note_flatten_selected_pitch,
     hirari_region_edit_note_flatten_segment_formant, hirari_region_note_store_restore,
 };
 

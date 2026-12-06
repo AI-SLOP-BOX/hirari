@@ -1174,6 +1174,52 @@ impl HirariCore {
         }
     }
 
+    /// Flattens the named segments' pitch curves to their base pitch
+    /// (detected + offset) by zeroing anchor pitch deviations, as one
+    /// undo step; formant anchors are preserved. Unknown starts are
+    /// skipped; returns the number of segments that moved. An empty
+    /// selection is `Some(0)` with no undo entry; invalid starts refuse.
+    pub fn flatten_region_audio_note_selected_pitch(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.flatten_region_audio_note_selected_pitch(tid, rid, segment_starts)
+        })
+    }
+
+    pub fn flatten_region_audio_note_selected_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> String {
+        match self.flatten_region_audio_note_selected_pitch(tid, rid, segment_starts) {
+            Some(flattened) => format!(
+                "{{\"ok\":true,\"operation\":\"flatten_region_audio_note_selected_pitch\",\"track_id\":{},\"region_id\":{},\"flattened\":{}}}",
+                tid, rid, flattened
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_pitch_flatten_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Flattens every segment's pitch curve on the region to its base
     /// pitch (detected + offset) by zeroing anchor pitch deviations;
     /// formant anchors are preserved. One undo step. Returns the number
