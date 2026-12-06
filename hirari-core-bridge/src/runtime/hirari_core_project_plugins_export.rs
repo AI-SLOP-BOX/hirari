@@ -6,6 +6,8 @@ impl HirariCore {
     /// Beats are derived through the active tempo map, and track names,
     /// note durations, velocities, lyrics, meter changes, and tempo anchors
     /// are preserved. Tempo ramp shapes are flattened to their event values.
+    /// A `.mxl` path writes the compressed container; anything else
+    /// writes plain MusicXML.
     pub fn export_musicxml(&self, path: &str) -> anyhow::Result<usize> {
         if path.trim().is_empty() {
             return Err(anyhow::anyhow!("MusicXML path is required"));
@@ -80,10 +82,25 @@ impl HirariCore {
             .and_then(|value| value.to_str())
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("Hirari Score");
-        let xml = crate::musicxml::export_musicxml(&export_parts, &time_signatures, &tempo_events, title)
+        let is_mxl = std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mxl"));
+        if is_mxl {
+            let bytes = crate::musicxml::export_musicxml_mxl(
+                &export_parts,
+                &time_signatures,
+                &tempo_events,
+                title,
+            )
             .map_err(anyhow::Error::msg)?;
-        crate::musicxml::write_musicxml(std::path::Path::new(path), &xml)
-            .map_err(anyhow::Error::msg)?;
+            std::fs::write(path, &bytes)
+                .map_err(|error| anyhow::anyhow!("could not write MusicXML: {error}"))?;
+        } else {
+            let xml = crate::musicxml::export_musicxml(&export_parts, &time_signatures, &tempo_events, title)
+                .map_err(anyhow::Error::msg)?;
+            crate::musicxml::write_musicxml(std::path::Path::new(path), &xml)
+                .map_err(anyhow::Error::msg)?;
+        }
         Ok(count)
     }
 

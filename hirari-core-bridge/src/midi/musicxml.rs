@@ -127,7 +127,48 @@ fn read_note_text(note: Node<'_, '_>) -> String {
         .collect()
 }
 
-fn read_velocity(note: Node<'_, '_>) -> u8 {
+/// Standard dynamic markings mapped to playback velocities. Values
+/// are distinct (except `fp`, kept for import compatibility) so the
+/// reverse lookup can emit a marking for an exact-velocity note.
+const DYNAMIC_VELOCITIES: &[(&str, u8)] = &[
+    ("pppp", 8),
+    ("ppp", 20),
+    ("pp", 36),
+    ("p", 52),
+    ("mp", 68),
+    ("mf", 84),
+    ("f", 100),
+    ("ff", 114),
+    ("fff", 124),
+    ("ffff", 127),
+    ("sf", 92),
+    ("sfz", 108),
+    ("fp", 100),
+];
+
+fn dynamic_velocity(marking: &str) -> Option<u8> {
+    DYNAMIC_VELOCITIES
+        .iter()
+        .find(|(name, _)| *name == marking)
+        .map(|(_, velocity)| *velocity)
+}
+
+fn velocity_dynamic(velocity: u8) -> Option<&'static str> {
+    DYNAMIC_VELOCITIES
+        .iter()
+        .find(|(_, value)| *value == velocity)
+        .map(|(name, _)| *name)
+}
+
+fn direction_dynamic_velocity(direction: Node<'_, '_>) -> Option<u8> {
+    let dynamics = child(child(direction, "direction-type")?, "dynamics")?;
+    dynamics
+        .children()
+        .filter(|node| node.is_element())
+        .find_map(|node| dynamic_velocity(node.tag_name().name()))
+}
+
+fn explicit_velocity(note: Node<'_, '_>) -> Option<u8> {
     let standard_extension = child(note, "velocity")
         .and_then(|node| node.text())
         .and_then(|value| value.trim().parse::<u16>().ok());
@@ -143,8 +184,14 @@ fn read_velocity(note: Node<'_, '_>) -> u8 {
     });
     standard_extension
         .or(play_extension)
-        .unwrap_or(96)
-        .clamp(1, 127) as u8
+        .map(|value| value.clamp(1, 127) as u8)
+}
+
+fn read_velocity(note: Node<'_, '_>, dynamic: Option<u8>) -> u8 {
+    // An explicit per-note velocity always wins; otherwise the
+    // prevailing dynamic marking applies; the historical default is
+    // 96 when neither is present.
+    explicit_velocity(note).or(dynamic).unwrap_or(96)
 }
 
 fn tie_types(note: Node<'_, '_>) -> (bool, bool) {
@@ -224,6 +271,9 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
         let mut measure_start = 0.0f64;
         let mut notes = Vec::<MusicXmlNote>::new();
         let mut tied_notes = HashMap::<(u8, u8), usize>::new();
+        // Prevailing dynamic marking (persists across measures until
+        // the next <dynamics> direction in this part).
+        let mut current_dynamic: Option<u8> = None;
         let mut part_time_signatures = Vec::new();
         let mut part_tempo_events = Vec::new();
         for measure in part
@@ -265,6 +315,9 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
             for element in measure.children().filter(Node::is_element) {
                 match element.tag_name().name() {
                     "direction" => {
+                        if let Some(velocity) = direction_dynamic_velocity(element) {
+                            current_dynamic = Some(velocity);
+                        }
                         if let Some(sound) = child(element, "sound") {
                             if let Some(bpm) = sound
                                 .attribute("tempo")
@@ -368,7 +421,7 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
                                     start_beat,
                                     length_beats: length,
                                     pitch,
-                                    velocity: read_velocity(element),
+                                    velocity: read_velocity(element, current_dynamic),
                                     voice,
                                     lyric: read_note_text(element),
                                 });
@@ -423,15 +476,79 @@ pub fn parse_musicxml(xml: &str) -> Result<MusicXmlScore, String> {
     })
 }
 
+/// Extracts the score XML from compressed MusicXML (`.mxl`, a ZIP
+/// container). The rootfile named by `META-INF/container.xml` wins;
+/// without a usable container entry the first non-`META-INF`
+/// `.xml`/`.musicxml` entry is used. Only the chosen entry is read,
+/// capped at the same 64 MiB ceiling as plain XML.
+fn extract_mxl_xml(bytes: &[u8]) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("invalid compressed MusicXML (.mxl): {error}"))?;
+    let container_rootfile = archive
+        .by_name("META-INF/container.xml")
+        .ok()
+        .and_then(|mut entry| {
+            let mut text = String::new();
+            entry.read_to_string(&mut text).ok()?;
+            let document = Document::parse(&text).ok()?;
+            document
+                .descendants()
+                .find(|node| node.is_element() && node.tag_name().name() == "rootfile")
+                .and_then(|node| node.attribute("full-path"))
+                .map(str::to_owned)
+        });
+    let entry_name = container_rootfile
+        .filter(|name| archive.by_name(name).is_ok())
+        .or_else(|| {
+            (0..archive.len()).find_map(|index| {
+                let entry = archive.by_index(index).ok()?;
+                let name = entry.name().ok()?.into_owned();
+                let lower = name.to_ascii_lowercase();
+                (!lower.starts_with("meta-inf/")
+                    && (lower.ends_with(".xml") || lower.ends_with(".musicxml")))
+                .then_some(name)
+            })
+        })
+        .ok_or_else(|| "compressed MusicXML (.mxl) contains no score XML entry".to_owned())?;
+    let mut entry = archive
+        .by_name(&entry_name)
+        .map_err(|error| format!("could not open MusicXML entry {entry_name}: {error}"))?;
+    if entry.size() > MAX_XML_BYTES as u64 {
+        return Err("MusicXML must be between 1 byte and 64 MiB".into());
+    }
+    let mut xml = String::new();
+    entry
+        .take(MAX_XML_BYTES as u64 + 1)
+        .read_to_string(&mut xml)
+        .map_err(|error| format!("could not read MusicXML entry {entry_name}: {error}"))?;
+    Ok(xml)
+}
+
+/// Parses MusicXML from either plain XML text or a compressed `.mxl`
+/// ZIP container (detected by the ZIP signature, not the filename).
+pub fn parse_musicxml_bytes(bytes: &[u8]) -> Result<MusicXmlScore, String> {
+    if bytes.is_empty() || bytes.len() > MAX_XML_BYTES {
+        return Err("MusicXML must be between 1 byte and 64 MiB".into());
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        let xml = extract_mxl_xml(bytes)?;
+        parse_musicxml(&xml)
+    } else {
+        let xml = std::str::from_utf8(bytes)
+            .map_err(|_| "MusicXML is not valid UTF-8".to_owned())?;
+        parse_musicxml(xml)
+    }
+}
+
 pub fn read_musicxml(path: &Path) -> Result<MusicXmlScore, String> {
     let metadata =
         fs::metadata(path).map_err(|error| format!("could not inspect MusicXML: {error}"))?;
     if metadata.len() == 0 || metadata.len() > MAX_XML_BYTES as u64 {
         return Err("MusicXML must be between 1 byte and 64 MiB".into());
     }
-    let xml =
-        fs::read_to_string(path).map_err(|error| format!("could not read MusicXML: {error}"))?;
-    parse_musicxml(&xml)
+    let bytes = fs::read(path).map_err(|error| format!("could not read MusicXML: {error}"))?;
+    parse_musicxml_bytes(&bytes)
 }
 
 fn xml_escape(text: &str) -> String {
@@ -615,6 +732,7 @@ pub fn export_musicxml(
             return Err("MusicXML note count exceeds 1,000,000".into());
         }
         xml.push_str(&format!("<part id=\"P{}\">", part_index + 1));
+        let mut emitted_dynamic: Option<u8> = None;
         let mut notes = part.notes.clone();
         notes.sort_by(|a, b| {
             a.start_beat
@@ -712,8 +830,21 @@ pub fn export_musicxml(
                     String::new()
                 };
                 let voice = (note.voice + 1).max(1);
+                // Emit a dynamic marking when the note's velocity
+                // exactly matches a standard level and differs from
+                // the prevailing emitted marking, so notation apps
+                // without velocity playback still read the shaping.
+                let dynamic_xml = match (!tie_stop, velocity_dynamic(note.velocity)) {
+                    (true, Some(marking)) if emitted_dynamic != Some(note.velocity) => {
+                        emitted_dynamic = Some(note.velocity);
+                        format!(
+                            "<direction><direction-type><dynamics><{marking}/></dynamics></direction-type></direction>"
+                        )
+                    }
+                    _ => String::new(),
+                };
                 xml.push_str(&format!(
-                    "<note><pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
+                    "{dynamic_xml}<note><pitch><step>{step}</step>{alter}<octave>{octave}</octave></pitch><duration>{duration}</duration>{tie_stop_xml}<voice>{voice}</voice><type>{note_type}</type>{dots}<play><other-play type=\"velocity\">{}</other-play></play>{notations}{lyric}</note>",
                     note.velocity,
                 ));
                 cursor = start_tick.saturating_add(duration);
@@ -729,9 +860,179 @@ pub fn export_musicxml(
     Ok(xml)
 }
 
+/// Exports as compressed MusicXML (`.mxl`): a deterministic ZIP
+/// with a stored `mimetype` entry, `META-INF/container.xml` naming
+/// `score.xml` as the rootfile, and the score XML produced by
+/// [`export_musicxml`]. Timestamps are pinned to the DOS epoch so
+/// re-exporting an unchanged score yields identical bytes.
+pub fn export_musicxml_mxl(
+    parts: &[MusicXmlExportPart],
+    time_signatures: &[MusicXmlTimeSignature],
+    tempo_events: &[MusicXmlExportTempoEvent],
+    title: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    let xml = export_musicxml(parts, time_signatures, tempo_events, title)?;
+    let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container><rootfiles><rootfile full-path=\"score.xml\" media-type=\"application/vnd.recordare.musicxml+xml\"/></rootfiles></container>\n";
+    let cursor = std::io::Cursor::new(Vec::<u8>::new());
+    let mut archive = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default()
+        .last_modified_time(crate::project_archive::fixed_zip_time());
+    let stored = options.compression_method(zip::CompressionMethod::Stored);
+    let deflated = options.compression_method(zip::CompressionMethod::Deflated);
+    archive
+        .start_file("mimetype", stored)
+        .map_err(|error| format!("could not write .mxl mimetype entry: {error}"))?;
+    archive
+        .write_all(b"application/vnd.recordare.musicxml+xml")
+        .map_err(|error| format!("could not write .mxl mimetype entry: {error}"))?;
+    archive
+        .start_file("META-INF/container.xml", deflated)
+        .map_err(|error| format!("could not write .mxl container entry: {error}"))?;
+    archive
+        .write_all(container.as_bytes())
+        .map_err(|error| format!("could not write .mxl container entry: {error}"))?;
+    archive
+        .start_file("score.xml", deflated)
+        .map_err(|error| format!("could not write .mxl score entry: {error}"))?;
+    archive
+        .write_all(xml.as_bytes())
+        .map_err(|error| format!("could not write .mxl score entry: {error}"))?;
+    let cursor = archive
+        .finish()
+        .map_err(|error| format!("could not finish .mxl archive: {error}"))?;
+    Ok(cursor.into_inner())
+}
+
 pub fn write_musicxml(path: &Path, xml: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() || xml.len() > MAX_XML_BYTES {
         return Err("MusicXML output path or document is invalid".into());
     }
     fs::write(path, xml).map_err(|error| format!("could not write MusicXML: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn export_part() -> Vec<MusicXmlExportPart> {
+        vec![MusicXmlExportPart {
+            name: "Piano".to_owned(),
+            notes: vec![
+                MusicXmlExportNote {
+                    start_beat: 0.0,
+                    length_beats: 1.0,
+                    pitch: 60,
+                    velocity: 84,
+                    voice: 0,
+                    lyric: "la".to_owned(),
+                },
+                MusicXmlExportNote {
+                    start_beat: 1.0,
+                    length_beats: 1.0,
+                    pitch: 64,
+                    velocity: 100,
+                    voice: 0,
+                    lyric: String::new(),
+                },
+                MusicXmlExportNote {
+                    start_beat: 2.0,
+                    length_beats: 2.0,
+                    pitch: 67,
+                    velocity: 52,
+                    voice: 0,
+                    lyric: String::new(),
+                },
+            ],
+        }]
+    }
+
+    fn assert_round_tripped(score: &MusicXmlScore) {
+        assert_eq!(score.parts.len(), 1);
+        let notes = &score.parts[0].notes;
+        assert_eq!(notes.len(), 3);
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| (note.pitch, note.velocity))
+                .collect::<Vec<_>>(),
+            vec![(60, 84), (64, 100), (67, 52)]
+        );
+        assert_eq!(notes[0].lyric, "la");
+        assert!((notes[2].start_beat - 2.0).abs() < 1e-9);
+        assert!((notes[2].length_beats - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn plain_xml_round_trip_preserves_notes_and_emits_dynamics() {
+        let xml = export_musicxml(&export_part(), &[], &[], "Round Trip").unwrap();
+        // Velocities 84/100/52 map exactly onto mf/f/p markings.
+        assert!(xml.contains("<dynamics><mf/></dynamics>"), "{xml}");
+        assert!(xml.contains("<dynamics><f/></dynamics>"), "{xml}");
+        assert!(xml.contains("<dynamics><p/></dynamics>"), "{xml}");
+        let score = parse_musicxml(&xml).unwrap();
+        assert_round_tripped(&score);
+    }
+
+    #[test]
+    fn mxl_round_trip_via_bytes_and_file_and_is_deterministic() {
+        let parts = export_part();
+        let bytes = export_musicxml_mxl(&parts, &[], &[], "Round Trip").unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        // Deterministic: fixed timestamps, same input, same bytes.
+        let again = export_musicxml_mxl(&parts, &[], &[], "Round Trip").unwrap();
+        assert_eq!(bytes, again);
+
+        let score = parse_musicxml_bytes(&bytes).unwrap();
+        assert_round_tripped(&score);
+
+        let path = std::env::temp_dir().join(format!(
+            "hirari-musicxml-test-{}.mxl",
+            std::process::id()
+        ));
+        fs::write(&path, &bytes).unwrap();
+        let from_file = read_musicxml(&path).unwrap();
+        assert_round_tripped(&from_file);
+        let _ = fs::remove_file(&path);
+
+        // Plain XML through the bytes entry point behaves the same.
+        let xml = export_musicxml(&parts, &[], &[], "Round Trip").unwrap();
+        assert_round_tripped(&parse_musicxml_bytes(xml.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn dynamics_import_maps_markings_and_explicit_velocity_wins() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<direction><direction-type><dynamics><mf/></dynamics></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><velocity>50</velocity><voice>1</voice></note>
+<direction><direction-type><dynamics><p/></dynamics></direction-type></direction>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice></note>
+</measure>
+</part></score-partwise>"#;
+        let score = parse_musicxml(xml).unwrap();
+        let velocities: Vec<u8> = score.parts[0]
+            .notes
+            .iter()
+            .map(|note| note.velocity)
+            .collect();
+        // mf=84 for the first note, explicit 50 wins over the prevailing
+        // mf, then p=52 from the second direction, persisting into
+        // measure 2 (F is still in measure 1 after E; G opens measure 2).
+        assert_eq!(velocities, vec![84, 50, 52, 52, 52]);
+    }
+
+    #[test]
+    fn malformed_containers_and_text_are_rejected() {
+        assert!(parse_musicxml_bytes(b"PK\x03\x04garbage").is_err());
+        assert!(parse_musicxml_bytes(&[0xff, 0xfe, 0x00, 0x01]).is_err());
+        assert!(parse_musicxml_bytes(b"").is_err());
+    }
 }
