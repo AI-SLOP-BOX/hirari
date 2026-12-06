@@ -1012,6 +1012,52 @@ impl HirariCore {
         }
     }
 
+    /// Smooths the named segments' anchor pitch curves with a
+    /// [1, 2, 1] / 4 pass (endpoints and formants untouched), as one
+    /// undo step. Unknown starts are skipped; returns the number of
+    /// segments that moved. An empty selection is `Some(0)` with no
+    /// undo entry; invalid starts refuse.
+    pub fn smooth_region_audio_note_selected_pitch(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.smooth_region_audio_note_selected_pitch(tid, rid, segment_starts)
+        })
+    }
+
+    pub fn smooth_region_audio_note_selected_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> String {
+        match self.smooth_region_audio_note_selected_pitch(tid, rid, segment_starts) {
+            Some(smoothed) => format!(
+                "{{\"ok\":true,\"operation\":\"smooth_region_audio_note_selected_pitch\",\"track_id\":{},\"region_id\":{},\"smoothed\":{}}}",
+                tid, rid, smoothed
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_pitch_smooth_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Smooths one segment's anchor formant curve with a [1, 2, 1] / 4
     /// pass (endpoints and pitch anchors untouched), as one undo
     /// step. Returns `Some(1)` when it moved, `Some(0)` when it
