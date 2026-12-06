@@ -148,6 +148,7 @@ impl HirariAmeApp {
             self.control_room_dim_db.set(core.control_room_dim_db());
             self.talkback_enabled
                 .set(core.control_room_talkback_enabled());
+            self.test_tone_enabled.set(core.is_test_tone_enabled());
             self.refresh_backup_candidates(&core);
             if let Ok(state) = serde_json::from_str::<
                 hirari_core_bridge::control_room::ControlRoomState,

@@ -476,6 +476,9 @@ impl crate::AudioEngine {
     pub fn set_test_tone(&self, enabled: bool) {
         crate::engine_transport::set_test_tone(self.get_core(), enabled)
     }
+    pub fn is_test_tone_enabled(&self) -> bool {
+        crate::engine_transport::is_test_tone_enabled(self.get_core())
+    }
     pub fn set_master_gain(&self, value: f32) -> bool {
         if !unsafe { pinned(self) }.set_master_gain(value) {
             return false;

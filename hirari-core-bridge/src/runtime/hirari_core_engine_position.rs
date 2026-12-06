@@ -167,6 +167,11 @@ impl HirariCore {
         }
     }
 
+    pub fn is_test_tone_enabled(&self) -> bool {
+        self.engine_opt()
+            .is_some_and(|engine| engine.is_test_tone_enabled())
+    }
+
     pub fn set_test_tone_diagnostic_json(&self, enabled: bool) -> String {
         let Some(engine) = self.engine_opt() else {
             return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();

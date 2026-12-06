@@ -8139,6 +8139,16 @@ fn shaped_automation_lane_is_canonical_after_first_resave() {
     );
 }
 
+#[test]
+fn test_tone_state_reads_back_through_core() {
+    let fixture = CoreProjectLoadFixture::new("test-tone-state");
+    assert!(!fixture.core.is_test_tone_enabled());
+    fixture.core.set_test_tone(true);
+    assert!(fixture.core.is_test_tone_enabled());
+    fixture.core.set_test_tone(false);
+    assert!(!fixture.core.is_test_tone_enabled());
+}
+
 // Segment split: one segment becomes two at the cut, anchors partition
 // across the halves, out-of-range cuts are refused, and the split is a
 // single undo step.

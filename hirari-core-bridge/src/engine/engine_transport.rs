@@ -87,6 +87,10 @@ pub fn set_test_tone(core: &HirariUnifiedEngine, enabled: bool) {
     }
 }
 
+pub fn is_test_tone_enabled(core: &HirariUnifiedEngine) -> bool {
+    unsafe { engine_block_host::hirari_engine_block_is_test_tone(block(core)) }
+}
+
 /// Control-thread quiescence: the deleted C++ join yielded until the device
 /// callback retired its in-flight count; the engine still owns that counter.
 fn join_audio_callbacks(core: &HirariUnifiedEngine) {

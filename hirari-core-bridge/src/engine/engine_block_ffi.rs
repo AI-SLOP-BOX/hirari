@@ -479,6 +479,13 @@ pub unsafe extern "C" fn hirari_engine_block_set_test_tone(state: *mut c_void, e
     }
 }
 
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`].
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_is_test_tone(state: *mut c_void) -> bool {
+    block(state).is_some_and(|state| state.test_tone.load(Ordering::Relaxed))
+}
+
 /// The device configuration generation the callbacks and queued commands are
 /// tagged with.
 ///

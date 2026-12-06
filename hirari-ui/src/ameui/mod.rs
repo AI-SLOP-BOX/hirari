@@ -519,6 +519,8 @@ pub struct HirariAmeApp {
     talkback_enabled: State<bool>,
     /// Talkback gain (0..4).
     talkback_gain: State<f32>,
+    /// Test-tone oscillator state mirrored from the engine each refresh.
+    test_tone_enabled: State<bool>,
     /// Control-room cue mixes mirrored from the engine each refresh.
     control_room_cues: State<Vec<hirari_core_bridge::control_room::ControlRoomCueState>>,
     /// Active (selected) cue id mirrored from the engine.
@@ -1029,6 +1031,7 @@ pub fn create_app(
         control_room_dim_db: context.state(-20.0f32),
         talkback_enabled: context.state(false),
         talkback_gain: context.state(1.0f32),
+        test_tone_enabled: context.state(false),
         control_room_cues: context.state(Vec::new()),
         control_room_active_cue: context.state(None),
         show_step_seq: context.state(false),

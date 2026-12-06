@@ -264,6 +264,35 @@ impl HirariAmeApp {
                         core.set_control_room_talkback(gain_talkback_state.get(), clamped);
                     }
                 });
+            let tb_channel = self
+                .core
+                .as_ref()
+                .map(|core| core.control_room_talkback_input_channel())
+                .unwrap_or(0);
+            let tb_core = self.core.clone();
+            let tb_button = text_button(format!("CH {tb_channel}"), 90)
+                .action_id("control_room.talkback_channel_cycle")
+                .secondary()
+                .on_press(move |_| {
+                    if let Some(core) = &tb_core {
+                        let _ = core.set_control_room_talkback_input_channel((tb_channel + 1) % 32);
+                    }
+                });
+            let tone_core = self.core.clone();
+            let tone_state = self.test_tone_enabled.clone();
+            let tone_on = self.test_tone_enabled.get();
+            let test_tone_button = text_button("TEST TONE".to_owned(), 110)
+                .action_id("control_room.test_tone")
+                .on_press(move |_| {
+                    let Some(core) = &tone_core else { return };
+                    core.set_test_tone(!tone_on);
+                    tone_state.set(core.is_test_tone_enabled());
+                });
+            let test_tone_button = if tone_on {
+                test_tone_button.primary()
+            } else {
+                test_tone_button.secondary()
+            };
             let speakers = self.control_room_speakers.get();
             let selected_index = self
                 .control_room_speaker_index
@@ -355,6 +384,11 @@ impl HirariAmeApp {
                 talkback_checkbox.into(),
                 gain_slider.into(),
                 View::Caption(format!("GAIN {:.2}", self.talkback_gain.get())),
+            ]));
+            speaker_views.push(View::HStack(vec![
+                View::Caption("TB IN".to_owned()),
+                tb_button.into(),
+                test_tone_button.into(),
             ]));
             speaker_views.push(View::HStack(vec![
                 View::Caption("MONITORS".to_owned()),
@@ -570,6 +604,48 @@ mod tests {
             !core.control_room_json().contains(&format!("\"id\":{id}")),
             "engine state must drop the removed cue"
         );
+    }
+
+    #[test]
+    fn talkback_channel_and_test_tone_wire_to_engine() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert_eq!(core.control_room_talkback_input_channel(), 0);
+                app.workspace_screen.set("MASTER".to_owned());
+                app.show_control_room.set(true);
+                app.show_spectrum.set(false);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 806,
+                    },
+                )
+                .unwrap();
+                let tb = harness
+                    .find_button("CH 0")
+                    .expect("talkback channel cycler must paint");
+                assert!(harness.click_button(tb).unwrap());
+                assert_eq!(core.control_room_talkback_input_channel(), 1);
+
+                let tone = harness
+                    .find_button("TEST TONE")
+                    .expect("test tone button must paint");
+                assert!(harness.click_button(tone).unwrap());
+                assert!(core.is_test_tone_enabled());
+                assert!(harness.app().test_tone_enabled.get());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
