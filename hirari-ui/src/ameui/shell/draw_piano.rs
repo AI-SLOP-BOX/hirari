@@ -217,6 +217,21 @@ impl HirariAmeApp {
                             note.velocity,
                         );
                     }
+                } else if let Some((_, other_pitch, other_start)) = edit
+                    .others
+                    .iter()
+                    .find(|(index, _, _)| *index == global_index)
+                    .copied()
+                {
+                    // Group drag: the rest of the selection previews from
+                    // its own originals, ghosting the source on copy-drag.
+                    if matches!(edit.kind, PianoEditKind::Move) {
+                        if edit.copy {
+                            draw_note(other_pitch, other_start, length_beats, note.velocity);
+                        }
+                        start_beat = (other_start + edit.delta_beats).max(0.0);
+                        pitch = (i32::from(other_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
+                    }
                 }
             }
             draw_note(pitch, start_beat, length_beats, note.velocity);
@@ -231,6 +246,30 @@ impl HirariAmeApp {
                     100,
                 );
             }
+        }
+        // Multi-selection outlines: every selected note (primary plus
+        // Shift extras) gets a bright frame so the group reads at a glance.
+        let multi_notes = self.selected_notes.get();
+        let primary_note = self.selected_note.get();
+        for (global_index, note) in notes.iter().enumerate() {
+            if note.track_id != track_id || (drum && !(35..=81).contains(&note.pitch)) {
+                continue;
+            }
+            if primary_note != Some(global_index) && !multi_notes.contains(&global_index) {
+                continue;
+            }
+            let x = x_for_beat(note.start_beat);
+            let note_width =
+                (f64::from(note.length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
+            let y = y0 + f64::from(geometry.y_for_pitch(note.pitch));
+            let row_height = f64::from(geometry.px_per_pitch);
+            scene.stroke(
+                &Stroke::new(1.5),
+                Affine::IDENTITY,
+                themed(context.theme().text, 255),
+                None,
+                &RoundedRect::new(x - 1.0, y, x + note_width + 1.0, y + row_height, 2.0),
+            );
         }
         // Velocity controller lane: one bar per note start, height maps
         // velocity. Dragging in the lane writes the notes live (the classic
@@ -252,7 +291,10 @@ impl HirariAmeApp {
             &Line::new((x0, lane_top), (x0 + width, lane_top)),
         );
         let selected = self.selected_note.get();
-        for (global_index, note) in visible.iter().enumerate() {
+        for (global_index, note) in notes.iter().enumerate() {
+            if note.track_id != track_id || (drum && !(35..=81).contains(&note.pitch)) {
+                continue;
+            }
             if note.velocity == 0 {
                 continue;
             }
@@ -264,7 +306,7 @@ impl HirariAmeApp {
                 f64::from(bounds.height) as f32,
                 note.velocity,
             )) + y0;
-            let is_selected = selected == Some(global_index);
+            let is_selected = selected == Some(global_index) || multi_notes.contains(&global_index);
             let bar_alpha = if is_selected { 235_u8 } else { 150_u8 };
             scene.fill(
                 Fill::NonZero,
@@ -299,6 +341,29 @@ impl HirariAmeApp {
             None,
             CanvasTextVAlign::Top,
         );
+        // Live Shift-marquee rectangle over the roll.
+        if let Some((x1, y1, x2, y2)) = self.piano_marquee {
+            let marquee = Rect::new(
+                x0 + x1.min(x2),
+                y0 + y1.min(y2),
+                x0 + x1.max(x2),
+                y0 + y1.max(y2),
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().accent, 60),
+                None,
+                &marquee,
+            );
+            scene.stroke(
+                &Stroke::new(1.0),
+                Affine::IDENTITY,
+                themed(context.theme().accent, 220),
+                None,
+                &marquee,
+            );
+        }
         if visible.is_empty() {
             let center_x = x0 + width * 0.56;
             let center_y = y0 + height * 0.54;

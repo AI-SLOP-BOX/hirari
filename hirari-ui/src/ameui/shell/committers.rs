@@ -331,10 +331,28 @@ impl HirariAmeApp {
                     cloned.pitch =
                         (i32::from(edit.orig_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
                     notes.push(cloned);
+                    // Group copy-drag clones every other selected note too.
+                    for (other_index, other_pitch, other_start) in &edit.others {
+                        if let Some(mut other) = notes.get(*other_index).cloned() {
+                            other.start_beat = (other_start + edit.delta_beats).max(0.0);
+                            other.pitch =
+                                (i32::from(*other_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
+                            notes.push(other);
+                        }
+                    }
                 } else if let Some(note) = notes.get_mut(index) {
                     note.start_beat = (edit.orig_start + edit.delta_beats).max(0.0);
                     note.pitch =
                         (i32::from(edit.orig_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
+                    // The rest of a multi-selection rides the same delta,
+                    // each from its own original pitch/start.
+                    for (other_index, other_pitch, other_start) in &edit.others {
+                        if let Some(other) = notes.get_mut(*other_index) {
+                            other.start_beat = (other_start + edit.delta_beats).max(0.0);
+                            other.pitch =
+                                (i32::from(*other_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
+                        }
+                    }
                 } else {
                     return;
                 }
@@ -349,6 +367,9 @@ impl HirariAmeApp {
         }
         self.replace_notes(notes);
         self.selected_note.set(None);
+        // Indexes refer to the pre-edit list; the republished notes may
+        // be reordered, so a stale multi-selection must not survive.
+        self.selected_notes.set(Vec::new());
     }
 
     pub(in crate::ameui) fn replace_notes(&self, notes: Vec<PianoNote>) {

@@ -614,11 +614,65 @@ impl HirariAmeApp {
                                     == Some((track_id, clip_id))
                                     || (previous_selection.is_none()
                                         && self.piano_track.get() == track_id);
-                                self.selected_clip.set(Some((track_id, clip_id)));
                                 let track = tracks.iter().find(|track| track.id == track_id);
                                 let clip = track.and_then(|track| {
                                     track.clips.iter().find(|clip| clip.id == clip_id)
                                 });
+                                if event.modifiers.shift {
+                                    // Shift-click toggles this clip in the
+                                    // multi-selection; no drag is armed.
+                                    let key = (track_id, clip_id);
+                                    let mut effective = self.selected_clips.get();
+                                    if let Some(primary) = self.selected_clip.get() {
+                                        if !effective.contains(&primary) {
+                                            effective.push(primary);
+                                        }
+                                    }
+                                    let toggled_on = if effective.contains(&key) {
+                                        effective.retain(|candidate| *candidate != key);
+                                        false
+                                    } else {
+                                        effective.push(key);
+                                        true
+                                    };
+                                    let mut ordered: Vec<(u32, i32)> = Vec::new();
+                                    for candidate_track in &tracks {
+                                        for candidate_clip in &candidate_track.clips {
+                                            let candidate = (candidate_track.id, candidate_clip.id);
+                                            if effective.contains(&candidate) {
+                                                ordered.push(candidate);
+                                            }
+                                        }
+                                    }
+                                    let primary = if toggled_on {
+                                        Some(key)
+                                    } else {
+                                        ordered.first().copied()
+                                    };
+                                    let count = ordered.len();
+                                    self.selected_clips.set(ordered);
+                                    self.selected_clip.set(primary);
+                                    let primary_clip = primary.and_then(|(pt, pc)| {
+                                        tracks.iter().find(|track| track.id == pt).and_then(
+                                            |track| track.clips.iter().find(|clip| clip.id == pc),
+                                        )
+                                    });
+                                    self.selected_midi_onsets
+                                        .set(primary_clip.and_then(|clip| clip.midi_onsets));
+                                    if primary_clip.is_some_and(|clip| clip.midi) {
+                                        if let Some((pt, _)) = primary {
+                                            self.piano_track.set(pt);
+                                        }
+                                    }
+                                    self.status.set(format!("{count} CLIPS SELECTED"));
+                                    // Release must not run the empty-space
+                                    // Seek arm, which clears the selection.
+                                    self.seeking = false;
+                                    return true;
+                                }
+                                // A plain press resets any multi-selection.
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
                                 self.selected_midi_onsets
                                     .set(clip.and_then(|clip| clip.midi_onsets));
                                 match clip {
@@ -762,7 +816,17 @@ impl HirariAmeApp {
                                     None => self.down_mode = LaneDrag::Seek,
                                 }
                             }
-                            None => self.down_mode = LaneDrag::Seek,
+                            None => {
+                                if event.modifiers.shift {
+                                    // Shift-drag on empty lanes marquees
+                                    // clips instead of seeking.
+                                    self.arrange_marquee =
+                                        Some((event.x, event.y, event.x, event.y));
+                                    self.down_mode = LaneDrag::Hold;
+                                } else {
+                                    self.down_mode = LaneDrag::Seek;
+                                }
+                            }
                         }
                         true
                     }
@@ -810,6 +874,11 @@ impl HirariAmeApp {
                                 }
                             }
                         }
+                        return true;
+                    }
+                    if let Some(marquee) = &mut self.arrange_marquee {
+                        marquee.2 = event.x;
+                        marquee.3 = event.y;
                         return true;
                     }
                     if self.panning {
@@ -886,6 +955,76 @@ impl HirariAmeApp {
                     }
                 }
                 CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
+                    if let Some((x1, y1, x2, y2)) = self.arrange_marquee.take() {
+                        if event.phase == CanvasPointerPhase::Up {
+                            let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+                            let (min_y, max_y) = (y1.min(y2), y1.max(y2));
+                            let tracks = visible_arrange_tracks(self.tracks.get());
+                            let mut hits: Vec<(u32, i32)> = Vec::new();
+                            for (lane, track) in tracks.iter().enumerate() {
+                                let mixed = track.has_mixed_clips();
+                                for clip in &track.clips {
+                                    let (lane_top, lane_height) =
+                                        self.arrange_geometry.clip_lane(lane, mixed, clip.midi);
+                                    let clip_x1 = f64::from(
+                                        self.arrange_geometry.x_for_beat(clip.start_beat),
+                                    );
+                                    let clip_x2 = f64::from(
+                                        self.arrange_geometry
+                                            .x_for_beat(clip.start_beat + clip.length_beats),
+                                    );
+                                    let clip_y1 = f64::from(lane_top);
+                                    let clip_y2 = clip_y1 + f64::from(lane_height);
+                                    if clip_x1 < max_x
+                                        && clip_x2 > min_x
+                                        && clip_y1 < max_y
+                                        && clip_y2 > min_y
+                                    {
+                                        hits.push((track.id, clip.id));
+                                    }
+                                }
+                            }
+                            // Shift marquees add to the existing selection.
+                            let mut effective = self.selected_clips.get();
+                            if let Some(primary) = self.selected_clip.get() {
+                                if !effective.contains(&primary) {
+                                    effective.push(primary);
+                                }
+                            }
+                            effective.extend(hits.iter().copied());
+                            let mut ordered: Vec<(u32, i32)> = Vec::new();
+                            for track in &tracks {
+                                for clip in &track.clips {
+                                    let candidate = (track.id, clip.id);
+                                    if effective.contains(&candidate)
+                                        && !ordered.contains(&candidate)
+                                    {
+                                        ordered.push(candidate);
+                                    }
+                                }
+                            }
+                            if let Some((first_track, first_clip)) = hits.first().copied() {
+                                self.selected_clip.set(Some((first_track, first_clip)));
+                                let first = tracks
+                                    .iter()
+                                    .find(|track| track.id == first_track)
+                                    .and_then(|track| {
+                                        track.clips.iter().find(|clip| clip.id == first_clip)
+                                    });
+                                self.selected_midi_onsets
+                                    .set(first.and_then(|clip| clip.midi_onsets));
+                                if first.is_some_and(|clip| clip.midi) {
+                                    self.piano_track.set(first_track);
+                                }
+                            }
+                            let count = ordered.len();
+                            self.selected_clips.set(ordered);
+                            self.status.set(format!("{count} CLIPS SELECTED"));
+                        }
+                        self.seeking = false;
+                        self.down_clip = None;
+                        return true;
+                    }
                     if self.auto_edit.is_some() {
                         if event.phase == CanvasPointerPhase::Up {
                             self.commit_auto_edit();
@@ -911,6 +1050,7 @@ impl HirariAmeApp {
                                 if self.seeking && self.click_distance(&event) <= 4.0 {
                                     // Click on empty lane space seeks on release.
                                     self.selected_clip.set(None);
+                                    self.selected_clips.set(Vec::new());
                                     self.seek_arrange(self.down_x);
                                 }
                             }

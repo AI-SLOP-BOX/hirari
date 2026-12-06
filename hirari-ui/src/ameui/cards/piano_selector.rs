@@ -24,6 +24,7 @@ impl HirariAmeApp {
 
         let delete_notes = self.piano_notes.clone();
         let delete_selected = self.selected_note.clone();
+        let delete_multi = self.selected_notes.clone();
         let delete_button = ButtonView::new("DELETE")
             .action_id("piano.delete_note")
             .secondary()
@@ -31,17 +32,31 @@ impl HirariAmeApp {
                 if delete_core.is_none() {
                     return;
                 }
-                let Some(index) = delete_selected.get() else {
-                    return;
-                };
-                let mut notes = delete_notes.get();
-                if index < notes.len() {
-                    notes.remove(index);
-                    if let Some(core) = &delete_core {
-                        replace_notes(core, &delete_notes, notes);
+                // The effective selection is the primary note plus any
+                // Shift extras; one replace deletes them all as a single
+                // undo transaction.
+                let mut indexes = delete_multi.get();
+                if let Some(primary) = delete_selected.get() {
+                    if !indexes.contains(&primary) {
+                        indexes.push(primary);
                     }
                 }
+                indexes.sort_unstable();
+                indexes.dedup();
+                if indexes.is_empty() {
+                    return;
+                }
+                let mut notes = delete_notes.get();
+                for index in indexes.iter().rev() {
+                    if *index < notes.len() {
+                        notes.remove(*index);
+                    }
+                }
+                if let Some(core) = &delete_core {
+                    replace_notes(core, &delete_notes, notes);
+                }
                 delete_selected.set(None);
+                delete_multi.set(Vec::new());
             });
         piano_tool_buttons.push(delete_button.into());
         let drum_state = self.drum_mode.clone();

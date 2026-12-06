@@ -144,6 +144,32 @@ impl HirariAmeApp {
             self.piano_track.set(default);
         }
         self.piano_notes.set(notes);
+        // Prune multi-selections to entities that still exist in the
+        // republished arrangement (indexes/ids can shift on edits).
+        let existing_clips: Vec<(u32, i32)> = self
+            .selected_clips
+            .get()
+            .into_iter()
+            .filter(|(track_id, clip_id)| {
+                tracks.iter().any(|track| {
+                    track.id == *track_id && track.clips.iter().any(|clip| clip.id == *clip_id)
+                })
+            })
+            .collect();
+        self.selected_clips.set(existing_clips);
+        let piano_track = self.piano_track.get();
+        let current_notes = self.piano_notes.get();
+        let existing_notes: Vec<usize> = self
+            .selected_notes
+            .get()
+            .into_iter()
+            .filter(|index| {
+                current_notes
+                    .get(*index)
+                    .is_some_and(|note| note.track_id == piano_track)
+            })
+            .collect();
+        self.selected_notes.set(existing_notes);
         self.tracks.set(tracks);
         self.dirty_layout
             .set(self.dirty_layout.get().wrapping_add(1));

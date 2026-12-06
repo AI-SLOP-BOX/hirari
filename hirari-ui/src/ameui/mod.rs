@@ -223,6 +223,10 @@ struct PianoEdit {
     /// Ctrl/Cmd held at press: release clones the note instead of
     /// moving it (Move kind only).
     copy: bool,
+    /// Additional selected notes dragged along with the primary note
+    /// (global index, orig pitch, orig start); empty for single-note
+    /// edits and for Resize/Add.
+    others: Vec<(usize, u8, f32)>,
 }
 
 /// The live arranger-lane gesture. `id == 0` means a new segment being
@@ -616,6 +620,10 @@ pub struct HirariAmeApp {
     /// Selected clip as `(track_id, clip_id)`, mirroring the dock
     /// selection the later drag/trim slice will mutate through.
     selected_clip: State<Option<(u32, i32)>>,
+    /// Additional clips in a multi-selection (Shift-click / Shift-drag
+    /// marquee). `selected_clip` stays the primary clip; the effective
+    /// selection is the union of the two.
+    selected_clips: State<Vec<(u32, i32)>>,
     selected_midi_onsets: Cell<Option<(u64, u64)>>,
     /// Decoded peak vectors per clip, keyed by `(track_id, clip_id)`.
     /// Filled asynchronously; see `poll_waveforms`.
@@ -643,6 +651,10 @@ pub struct HirariAmeApp {
     plugin_parameter_query: State<String>,
     /// Selected note index into `piano_notes` (for delete).
     selected_note: State<Option<usize>>,
+    /// Additional notes in a multi-selection (Shift-click toggles,
+    /// Shift-drag marquee adds). `selected_note` stays the primary
+    /// note; the effective selection is the union of the two.
+    selected_notes: State<Vec<usize>>,
     status: State<String>,
     waveform_image: Option<CanvasTexture>,
     waveform_reusable: Option<wgpu::Texture>,
@@ -720,6 +732,11 @@ pub struct HirariAmeApp {
     /// written to the mirrored note list live; one `replace_notes` commit
     /// on release.
     piano_velocity_drag: Option<(f64, f64)>,
+    /// Live Shift-drag marquee on the piano roll: (down_x, down_y,
+    /// current_x, current_y) in canvas-local pixels.
+    piano_marquee: Option<(f64, f64, f64, f64)>,
+    /// Live Shift-drag marquee on the arrange canvas, same shape.
+    arrange_marquee: Option<(f64, f64, f64, f64)>,
     /// The roll canvas height the last paint used (pointer events are
     /// canvas-local; the lane membership test needs the painted height).
     piano_canvas_height: f32,
@@ -1091,6 +1108,7 @@ pub fn create_app(
         true_peak_l: context.state(0.0f32),
         true_peak_r: context.state(0.0f32),
         selected_clip: context.state(None),
+        selected_clips: context.state(Vec::new()),
         selected_midi_onsets: Cell::new(None),
         clip_peaks: context.state(HashMap::new()),
         piano_track: context.state(0u32),
@@ -1107,6 +1125,7 @@ pub fn create_app(
         plugin_parameter_page: context.state(None),
         plugin_parameter_query: context.state(String::new()),
         selected_note: context.state(None),
+        selected_notes: context.state(Vec::new()),
         status: context.state(status),
         waveform_image: None,
         waveform_reusable: None,
@@ -1148,6 +1167,8 @@ pub fn create_app(
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),
         piano_edit: None,
         piano_velocity_drag: None,
+        piano_marquee: None,
+        arrange_marquee: None,
         piano_canvas_height: 0.0,
         auto_edit: None,
         seeking: false,

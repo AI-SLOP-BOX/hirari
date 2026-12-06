@@ -56,6 +56,7 @@ impl HirariAmeApp {
                     notes[global_index].velocity = velocity;
                     self.piano_notes.set(notes);
                     self.selected_note.set(Some(global_index));
+                    self.selected_notes.set(Vec::new());
                     self.piano_velocity_drag = Some((event.y, event.x));
                     return true;
                 }
@@ -75,6 +76,39 @@ impl HirariAmeApp {
                 match hit {
                     Some(visible_index) => {
                         let (global_index, note) = visible[visible_index].clone();
+                        // Effective multi-selection: primary + Shift extras.
+                        let mut effective = self.selected_notes.get();
+                        if let Some(primary) = self.selected_note.get() {
+                            if !effective.contains(&primary) {
+                                effective.push(primary);
+                            }
+                        }
+                        effective.sort_unstable();
+                        if event.modifiers.shift {
+                            // Shift-click toggles this note in the selection
+                            // and never arms a drag edit.
+                            if effective.contains(&global_index) {
+                                effective.retain(|index| *index != global_index);
+                            } else {
+                                effective.push(global_index);
+                            }
+                            effective.sort_unstable();
+                            effective.dedup();
+                            let primary = if effective.contains(&global_index) {
+                                Some(global_index)
+                            } else {
+                                effective.first().copied()
+                            };
+                            self.selected_notes.set(effective);
+                            self.selected_note.set(primary);
+                            return true;
+                        }
+                        // A press on a note inside a multi-selection drags
+                        // the whole group; any other press resets to single.
+                        let group_drag = effective.len() > 1 && effective.contains(&global_index);
+                        if !group_drag {
+                            self.selected_notes.set(Vec::new());
+                        }
                         self.selected_note.set(Some(global_index));
                         if self.arrange_locked.get() {
                             return true;
@@ -87,6 +121,19 @@ impl HirariAmeApp {
                         };
                         let copy_drag = matches!(kind, PianoEditKind::Move)
                             && (event.modifiers.control || event.modifiers.super_key);
+                        let others = if matches!(kind, PianoEditKind::Move) && group_drag {
+                            effective
+                                .iter()
+                                .filter(|index| **index != global_index)
+                                .filter_map(|index| {
+                                    notes
+                                        .get(*index)
+                                        .map(|other| (*index, other.pitch, other.start_beat))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         self.piano_edit = Some(PianoEdit {
                             kind,
                             note_index: Some(global_index),
@@ -98,13 +145,22 @@ impl HirariAmeApp {
                             delta_beats: 0.0,
                             delta_pitches: 0,
                             copy: copy_drag,
+                            others,
                         });
                         true
                     }
                     None => {
+                        if event.modifiers.shift {
+                            // Shift-drag on the empty grid marquees notes
+                            // instead of drawing one; selection-only, so it
+                            // also works under the arrange lock.
+                            self.piano_marquee = Some((event.x, event.y, event.x, event.y));
+                            return true;
+                        }
                         if self.arrange_locked.get() {
                             return false;
                         }
+                        self.selected_notes.set(Vec::new());
                         self.piano_edit = Some(PianoEdit {
                             kind: PianoEditKind::Add,
                             note_index: None,
@@ -116,12 +172,18 @@ impl HirariAmeApp {
                             delta_beats: 0.0,
                             delta_pitches: 0,
                             copy: false,
+                            others: Vec::new(),
                         });
                         true
                     }
                 }
             }
             CanvasPointerPhase::Moved => {
+                if let Some(marquee) = &mut self.piano_marquee {
+                    marquee.2 = event.x;
+                    marquee.3 = event.y;
+                    return true;
+                }
                 if let Some((_, last_x)) = &mut self.piano_velocity_drag {
                     let canvas_height = self.piano_canvas_height;
                     let velocity = velocity_at_lane_y(canvas_height, event.y as f32);
@@ -163,6 +225,47 @@ impl HirariAmeApp {
                     self.replace_notes(notes);
                     return true;
                 }
+                if let Some((x1, y1, x2, y2)) = self.piano_marquee.take() {
+                    let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+                    let (min_y, max_y) = (y1.min(y2), y1.max(y2));
+                    let notes = self.piano_notes.get();
+                    let hits: Vec<usize> = notes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, note)| {
+                            note.track_id == track_id && !(drum && !(35..=81).contains(&note.pitch))
+                        })
+                        .filter_map(|(index, note)| {
+                            let note_x1 = f64::from(geometry.x_for_beat(note.start_beat));
+                            let note_x2 =
+                                f64::from(geometry.x_for_beat(note.start_beat + note.length_beats));
+                            let note_y1 = f64::from(geometry.y_for_pitch(note.pitch));
+                            let note_y2 = note_y1 + f64::from(geometry.px_per_pitch);
+                            (note_x1 < max_x
+                                && note_x2 > min_x
+                                && note_y1 < max_y
+                                && note_y2 > min_y)
+                                .then_some(index)
+                        })
+                        .collect();
+                    // Shift marquees add to the existing selection.
+                    let mut effective = self.selected_notes.get();
+                    if let Some(primary) = self.selected_note.get() {
+                        if !effective.contains(&primary) {
+                            effective.push(primary);
+                        }
+                    }
+                    effective.extend(hits.iter().copied());
+                    effective.sort_unstable();
+                    effective.dedup();
+                    if let Some(first) = hits.first() {
+                        self.selected_note.set(Some(*first));
+                    }
+                    self.selected_notes.set(effective.clone());
+                    self.status
+                        .set(format!("{} NOTES SELECTED", effective.len()));
+                    return true;
+                }
                 if self.piano_edit.is_some() {
                     self.commit_piano_edit();
                 }
@@ -175,6 +278,7 @@ impl HirariAmeApp {
                     }
                 }
                 self.piano_edit = None;
+                self.piano_marquee = None;
                 true
             }
         }
