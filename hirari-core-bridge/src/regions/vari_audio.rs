@@ -1085,6 +1085,43 @@ pub(crate) unsafe fn vari_store_shift_segment_pitch(
     Some(true)
 }
 
+/// Resets the named segment to its detected pitch/formant: both
+/// offsets and every anchor deviation go to zero (anchor positions
+/// are kept), rebuilding the integral prefix. Returns `None` when no
+/// segment starts at `segment_start`, otherwise whether it moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_reset_segment(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    let mut moved = false;
+    if segment.value.pitch_offset_cents != 0.0 || segment.value.formant_offset_cents != 0.0 {
+        segment.value.pitch_offset_cents = 0.0;
+        segment.value.formant_offset_cents = 0.0;
+        moved = true;
+    }
+    for anchor in &mut segment.anchors {
+        if anchor.pitch_cents != 0.0 || anchor.formant_cents != 0.0 {
+            anchor.pitch_cents = 0.0;
+            anchor.formant_cents = 0.0;
+            moved = true;
+        }
+    }
+    if moved {
+        segment.rebuild_prefix();
+    }
+    Some(moved)
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

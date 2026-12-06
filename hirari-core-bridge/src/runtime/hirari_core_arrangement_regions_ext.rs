@@ -1812,6 +1812,41 @@ impl HirariCore {
         }
     }
 
+    /// Resets one segment to its detected pitch/formant, as one undo
+    /// step: pitch/formant offsets and every anchor deviation go to
+    /// zero (anchor positions kept). Returns `Some(1)` when it moved,
+    /// `Some(0)` when already at the detected values, `None` when
+    /// unavailable/unknown/invalid.
+    pub fn reset_region_audio_note_segment(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.reset_region_audio_note_segment(tid, rid, segment_start))
+    }
+
+    pub fn reset_region_audio_note_segment_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.reset_region_audio_note_segment(tid, rid, segment_start) {
+            Some(reset) => format!(
+                "{{\"ok\":true,\"operation\":\"reset_region_audio_note_segment\",\"track_id\":{},\"region_id\":{},\"reset\":{}}}",
+                tid, rid, reset
+            ),
+            None => {
+                "{\"code\":\"audio_note_segment_reset_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))

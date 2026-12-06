@@ -513,6 +513,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn reset_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_reset_segment(host(self), tid, rid, segment_start, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn shift_region_audio_note_segment_formant(&self, tid: u32, rid: u32, segment_start: f64, delta_cents: f64) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {
