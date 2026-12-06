@@ -1020,6 +1020,38 @@ pub(crate) unsafe fn vari_store_duplicate_segment(
     true
 }
 
+/// Shifts one segment's formant offset by `delta_cents`, clamped to
+/// the formant limit. Returns `None` when no segment starts at
+/// `segment_start`, otherwise whether the offset moved. Anchor
+/// deviations are relative and ride along.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_shift_segment_formant(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    delta_cents: f64,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() || !delta_cents.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    let current = segment.value.formant_offset_cents;
+    if !current.is_finite() {
+        return Some(false);
+    }
+    let limit = crate::dsp_limits::MAX_FORMANT_CENTS;
+    let shifted = (current + delta_cents).clamp(-limit, limit);
+    if (shifted - current).abs() <= 1e-12 {
+        return Some(false);
+    }
+    segment.value.formant_offset_cents = shifted;
+    Some(true)
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,
