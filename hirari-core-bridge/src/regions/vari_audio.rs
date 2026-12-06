@@ -247,6 +247,30 @@ fn nearest_scale_tone_cents(effective_cents: f64, root_note: i32, scale_mask: u1
     best.map(|(_, target)| target)
 }
 
+fn quantize_pitch_in_segment(segment: &mut Segment, root_note: i32, scale_mask: u16) -> bool {
+    let value = segment.value;
+    if !value.valid() {
+        return false;
+    }
+    let effective = value.detected_pitch_cents + value.pitch_offset_cents;
+    if !effective.is_finite() {
+        return false;
+    }
+    let Some(target) = nearest_scale_tone_cents(effective, root_note, scale_mask) else {
+        return false;
+    };
+    if (target - effective).abs() < 1e-9 {
+        return false;
+    }
+    let new_offset = value.pitch_offset_cents + (target - effective);
+    if !new_offset.is_finite() || new_offset.abs() > crate::dsp_limits::MAX_PITCH_CENTS {
+        return false;
+    }
+    segment.value.pitch_offset_cents = new_offset;
+    segment.rebuild_prefix();
+    true
+}
+
 pub(crate) unsafe fn vari_store_quantize_pitch(
     store: *mut HirariRegionVariAudioStore,
     root_note: i32,
@@ -257,30 +281,34 @@ pub(crate) unsafe fn vari_store_quantize_pitch(
     }
     let mut changed = 0;
     for segment in &mut (*store).segments {
-        let value = segment.value;
-        if !value.valid() {
-            continue;
+        if quantize_pitch_in_segment(segment, root_note, scale_mask) {
+            changed += 1;
         }
-        let effective = value.detected_pitch_cents + value.pitch_offset_cents;
-        if !effective.is_finite() {
-            continue;
-        }
-        let Some(target) = nearest_scale_tone_cents(effective, root_note, scale_mask) else {
-            continue;
-        };
-        let distance = (target - effective).abs();
-        if distance < 1e-9 {
-            continue;
-        }
-        let new_offset = value.pitch_offset_cents + (target - effective);
-        if !new_offset.is_finite() || new_offset.abs() > crate::dsp_limits::MAX_PITCH_CENTS {
-            continue;
-        }
-        segment.value.pitch_offset_cents = new_offset;
-        segment.rebuild_prefix();
-        changed += 1;
     }
     changed
+}
+
+/// Quantizes one segment's base pitch (detected + offset) to the
+/// nearest scale tone by adjusting only its pitch offset; anchor
+/// deviations ride along. Returns `None` when no segment starts at
+/// `segment_start`, otherwise whether it moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_quantize_segment_pitch(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    root_note: i32,
+    scale_mask: u16,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    Some(quantize_pitch_in_segment(segment, root_note, scale_mask))
 }
 
 /// Splits the segment starting at `segment_start` into two segments at

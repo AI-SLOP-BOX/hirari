@@ -377,6 +377,46 @@ impl HirariCore {
         })
     }
 
+    /// Snaps one segment's base pitch (detected + offset) to the
+    /// project scale by adjusting only its pitch offset, as one undo
+    /// step; anchor deviations ride along. Returns `Some(1)` when
+    /// the segment moved, `Some(0)` when already on-scale, `None`
+    /// when unavailable/unknown segment.
+    pub fn quantize_region_audio_note_segment_pitch(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        let (root_note, scale_mask) = {
+            let tonal = self.tonal.lock().ok()?;
+            (tonal.root_note, tonal.scale_type.scale_mask())
+        };
+        self.engine_opt().and_then(|engine| {
+            engine.quantize_region_audio_note_segment_pitch(tid, rid, segment_start, root_note, scale_mask)
+        })
+    }
+
+    /// Chromatic-grid variant of
+    /// [`Self::quantize_region_audio_note_segment_pitch`]: snaps the
+    /// named segment's base pitch to semitones regardless of project key.
+    pub fn quantize_region_audio_note_segment_pitch_chromatic(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.quantize_region_audio_note_segment_pitch(tid, rid, segment_start, 0, 0xFFF)
+        })
+    }
+
     pub fn quantize_region_audio_note_segment_anchors_chromatic_diagnostic_json(
         &self,
         tid: u32,
@@ -407,6 +447,40 @@ impl HirariCore {
             ),
             None => {
                 "{\"code\":\"audio_note_anchor_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
+    pub fn quantize_region_audio_note_segment_pitch_chromatic_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.quantize_region_audio_note_segment_pitch_chromatic(tid, rid, segment_start) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_segment_pitch_chromatic\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_pitch_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
+    pub fn quantize_region_audio_note_segment_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.quantize_region_audio_note_segment_pitch(tid, rid, segment_start) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_segment_pitch\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_pitch_quantize_rejected\",\"retryable\":false}".to_owned()
             }
         }
     }

@@ -4777,6 +4777,112 @@ fn quantize_region_audio_note_segment_anchors_chromatic_only_that_segment() {
     assert_eq!(pitches(&fixture, 0), vec![40.0, 1300.0]);
 }
 
+// Per-segment base-pitch quantize: only the named segment's pitch
+// offset snaps to the scale (anchors ride along), neighbours stay,
+// unknown segments refuse, and the edit is one undo step.
+#[test]
+fn quantize_region_audio_note_segment_pitch_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-quantize");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-quantize-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 40.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch(audio, region_id, 9.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![0.0, 100.0]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].pitch_cents, 25.0, "anchor deviation rides along");
+
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![40.0, 100.0]);
+
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(1)
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(0),
+        "already on-scale segment must not count again"
+    );
+    // +100c is equidistant from C and D; ties resolve up to D (+200c).
+    fixture.core.undo();
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch(audio, region_id, 2.0),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![0.0, 200.0]);
+}
+
+// Chromatic per-segment base quantize snaps to the semitone grid
+// regardless of project key; the scale variant picks differently.
+#[test]
+fn quantize_region_audio_note_segment_pitch_chromatic_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-chromatic");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-chromatic-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 1340.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 40.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch_chromatic(audio, region_id, 9.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch_chromatic(audio, region_id, 0.0),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![1300.0, 40.0]);
+
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![1340.0, 40.0]);
+
+    // Nearest C-major tone to +1340c is D4 (+1400c), not C#.
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![1400.0, 40.0]);
+}
+
 // Per-segment formant shift: one segment's offset moves (clamped),
 // the neighbour stays, saturated shifts report zero.
 #[test]
