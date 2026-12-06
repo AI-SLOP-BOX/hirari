@@ -2978,6 +2978,53 @@ impl HirariCore {
         }
     }
 
+    /// Resets the named segments' formant sides to their detected
+    /// formant, as one undo step: formant offsets and anchor
+    /// formant deviations go to zero (anchor positions and the
+    /// whole pitch side kept). Unknown starts are skipped; returns
+    /// the number of segments that moved. An empty selection is
+    /// `Some(0)` with no undo entry; invalid starts refuse.
+    pub fn reset_region_audio_note_selected_segment_formant(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.reset_region_audio_note_selected_segment_formant(tid, rid, segment_starts)
+        })
+    }
+
+    pub fn reset_region_audio_note_selected_segment_formant_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> String {
+        match self.reset_region_audio_note_selected_segment_formant(tid, rid, segment_starts) {
+            Some(reset) => format!(
+                "{{\"ok\":true,\"operation\":\"reset_region_audio_note_selected_segment_formant\",\"track_id\":{},\"region_id\":{},\"reset\":{}}}",
+                tid, rid, reset
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_segment_formant_reset_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Resets every segment's pitch side to its detected pitch, as
     /// one undo step: pitch offsets and anchor pitch deviations go
     /// to zero (formant sides kept). Returns the number of segments

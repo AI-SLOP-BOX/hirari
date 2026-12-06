@@ -569,6 +569,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn reset_region_audio_note_selected_segment_formant(&self, tid: u32, rid: u32, segment_starts: &[f64]) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_reset_selected_segment_formant(host(self), tid, rid, if segment_starts.is_empty() { std::ptr::null() } else { segment_starts.as_ptr() }, segment_starts.len(), &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn reset_region_audio_note_segments_pitch(&self, tid: u32, rid: u32) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {
