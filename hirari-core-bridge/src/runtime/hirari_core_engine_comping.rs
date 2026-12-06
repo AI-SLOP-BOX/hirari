@@ -1,5 +1,3 @@
-use crate::preview_audio_runtime::PreviewAudioRuntime;
-
 impl HirariCore {
     pub fn comping_snapshot_json(&self) -> String {
         self.comping
@@ -193,20 +191,24 @@ impl HirariCore {
         if path.is_empty() || path.contains('\0') {
             return Err(anyhow::anyhow!("invalid preview scan path"));
         }
-        Ok(PreviewAudioRuntime::queue_scan(PathBuf::from(path)))
+        let runtime = self
+            .preview_audio
+            .lock()
+            .map_err(|_| anyhow::anyhow!("preview audio lock poisoned"))?;
+        Ok(runtime.queue_scan(PathBuf::from(path)))
     }
 
     /// Applies the newest completed background scan, if any. Returns the
     /// indexed asset count when a scan finished since the last call.
     pub fn apply_completed_library_scan(&self) -> anyhow::Result<Option<usize>> {
-        let Some((_generation, entries)) = PreviewAudioRuntime::take_completed_scan() else {
-            return Ok(None);
-        };
-        let count = self
+        let mut runtime = self
             .preview_audio
             .lock()
-            .map_err(|_| anyhow::anyhow!("preview audio lock poisoned"))?
-            .apply_index(&entries.map_err(anyhow::Error::msg)?);
+            .map_err(|_| anyhow::anyhow!("preview audio lock poisoned"))?;
+        let Some((_generation, entries)) = runtime.take_completed_scan() else {
+            return Ok(None);
+        };
+        let count = runtime.apply_index(&entries.map_err(anyhow::Error::msg)?);
         Ok(Some(count))
     }
 
@@ -397,15 +399,21 @@ impl HirariCore {
     /// Queues browser decoding without moving the non-Send native engine to a
     /// worker. Call `poll_preview_audio_decode` from the main/control loop.
     pub fn preview_audio_file_async(&self, path: &str) -> u64 {
-        crate::preview_audio_runtime::PreviewAudioRuntime::queue_decode(
-            Path::new(path).to_path_buf(),
-        )
+        self.preview_audio
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queue_decode(Path::new(path).to_path_buf())
     }
 
     pub fn poll_preview_audio_decode(&self) -> anyhow::Result<Option<u64>> {
-        let Some((generation, result)) =
-            crate::preview_audio_runtime::PreviewAudioRuntime::take_completed_decode()
-        else {
+        let completed = {
+            let runtime = self
+                .preview_audio
+                .lock()
+                .map_err(|_| anyhow::anyhow!("preview audio lock poisoned"))?;
+            runtime.take_completed_decode()
+        };
+        let Some((generation, result)) = completed else {
             return Ok(None);
         };
         let (samples, source_rate) = result.map_err(anyhow::Error::msg)?;

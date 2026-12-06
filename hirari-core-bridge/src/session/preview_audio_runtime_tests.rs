@@ -301,10 +301,11 @@ fn background_scan_queue_returns_index_entries_and_applies_them() {
     bytes.extend_from_slice(&0u32.to_le_bytes());
     std::fs::write(directory.join("queued.wav"), &bytes).unwrap();
 
-    let generation = PreviewAudioRuntime::queue_scan(directory.clone());
+    let queue_runtime = PreviewAudioRuntime::new();
+    let generation = queue_runtime.queue_scan(directory.clone());
     let mut completed = None;
     for _ in 0..200 {
-        if let Some((finished, entries)) = PreviewAudioRuntime::take_completed_scan() {
+        if let Some((finished, entries)) = queue_runtime.take_completed_scan() {
             assert_eq!(finished, generation);
             completed = Some(entries);
             break;
@@ -319,10 +320,10 @@ fn background_scan_queue_returns_index_entries_and_applies_them() {
     let mut runtime = PreviewAudioRuntime::new();
     assert_eq!(runtime.apply_index(&entries), 1);
 
-    let missing = PreviewAudioRuntime::queue_scan(directory.join("does-not-exist"));
+    let missing = queue_runtime.queue_scan(directory.join("does-not-exist"));
     let mut completed = None;
     for _ in 0..200 {
-        if let Some((finished, entries)) = PreviewAudioRuntime::take_completed_scan() {
+        if let Some((finished, entries)) = queue_runtime.take_completed_scan() {
             assert_eq!(finished, missing);
             completed = Some(entries);
             break;
@@ -332,6 +333,37 @@ fn background_scan_queue_returns_index_entries_and_applies_them() {
     assert!(completed.expect("refusal must complete").is_err());
 
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn background_scan_results_are_not_visible_to_other_runtimes() {
+    // Regression: completion queues used to be process-global, so any other
+    // polling core could steal and discard this runtime's scan result,
+    // leaving the owner's UI stuck on SCANNING forever.
+    let owner = PreviewAudioRuntime::new();
+    let bystander = PreviewAudioRuntime::new();
+    let missing = std::env::temp_dir().join(format!(
+        "hirari-preview-scan-isolation-{}-missing",
+        std::process::id()
+    ));
+    let generation = owner.queue_scan(missing);
+    let mut completed = None;
+    for _ in 0..200 {
+        if let Some((finished, entries)) = owner.take_completed_scan() {
+            assert_eq!(finished, generation);
+            completed = Some(entries);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        completed.expect("owner must receive its scan result").is_err(),
+        "a missing scan root must complete as an error"
+    );
+    assert!(
+        bystander.take_completed_scan().is_none(),
+        "another runtime must never consume this runtime's scan"
+    );
 }
 
 #[test]

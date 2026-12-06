@@ -6,25 +6,16 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 struct PreviewDecodeResult {
     generation: u64,
     samples: Result<(Vec<f32>, f64), String>,
 }
 
-static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(0);
-static PREVIEW_RESULTS: OnceLock<Mutex<VecDeque<PreviewDecodeResult>>> = OnceLock::new();
-static SCAN_RESULTS: OnceLock<Mutex<VecDeque<PreviewScanResult>>> = OnceLock::new();
-static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-fn preview_results() -> &'static Mutex<VecDeque<PreviewDecodeResult>> {
-    PREVIEW_RESULTS.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn scan_results() -> &'static Mutex<VecDeque<PreviewScanResult>> {
-    SCAN_RESULTS.get_or_init(|| Mutex::new(VecDeque::new()))
-}
+// Completion queues are per-runtime, not process-global: a scan or decode
+// queued by one core must only be consumable by that same core. Sharing a
+// static queue let any other polling core steal (and discard) the result.
 
 /// Slow indexing phase of a library scan: walks the directory, probes each
 /// candidate and hashes its bytes. Pure filesystem work with no runtime
@@ -91,6 +82,10 @@ pub struct PreviewAudioAsset {
 pub struct PreviewAudioRuntime {
     assets: HashMap<u64, PreviewAudioAsset>,
     pads: [Option<u64>; 16],
+    preview_results: Arc<Mutex<VecDeque<PreviewDecodeResult>>>,
+    preview_generation: Arc<AtomicU64>,
+    scan_results: Arc<Mutex<VecDeque<PreviewScanResult>>>,
+    scan_generation: Arc<AtomicU64>,
 }
 
 impl Default for PreviewAudioRuntime {
@@ -104,21 +99,26 @@ impl PreviewAudioRuntime {
         Self {
             assets: HashMap::new(),
             pads: [None; 16],
+            preview_results: Arc::new(Mutex::new(VecDeque::new())),
+            preview_generation: Arc::new(AtomicU64::new(0)),
+            scan_results: Arc::new(Mutex::new(VecDeque::new())),
+            scan_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Starts file probing/decoding on a worker thread. The engine itself is
     /// never moved across threads; only immutable decoded PCM crosses back
     /// through the bounded completion queue.
-    pub fn queue_decode(path: PathBuf) -> u64 {
-        let generation = PREVIEW_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    pub fn queue_decode(&self, path: PathBuf) -> u64 {
+        let generation = self.preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let preview_results = self.preview_results.clone();
         std::thread::spawn(move || {
             let result = if !path.is_file() {
                 Err("audio file not found".to_owned())
             } else {
                 decode_audio(&path)
             };
-            let mut queue = preview_results()
+            let mut queue = preview_results
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue.push_back(PreviewDecodeResult {
@@ -133,8 +133,9 @@ impl PreviewAudioRuntime {
     }
 
     /// Returns the newest completed decode and discards stale selections.
-    pub fn take_completed_decode() -> Option<(u64, Result<(Vec<f32>, f64), String>)> {
-        let mut queue = preview_results()
+    pub fn take_completed_decode(&self) -> Option<(u64, Result<(Vec<f32>, f64), String>)> {
+        let mut queue = self
+            .preview_results
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let newest = queue.pop_back()?;
@@ -186,15 +187,16 @@ impl PreviewAudioRuntime {
     /// a worker thread and returns its generation. The engine/runtime is
     /// never moved across threads; only pure index entries cross back through
     /// the bounded completion queue, mirroring [`PreviewAudioRuntime::queue_decode`].
-    pub fn queue_scan(root: PathBuf) -> u64 {
-        let generation = SCAN_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    pub fn queue_scan(&self, root: PathBuf) -> u64 {
+        let generation = self.scan_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let scan_results = self.scan_results.clone();
         std::thread::spawn(move || {
             let entries = if root.is_dir() {
                 index_audio_library(&root)
             } else {
                 Err("audio library is not a directory".to_owned())
             };
-            let mut queue = scan_results()
+            let mut queue = scan_results
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue.push_back(PreviewScanResult { generation, entries });
@@ -206,8 +208,9 @@ impl PreviewAudioRuntime {
     }
 
     /// Returns the newest completed scan index and discards stale results.
-    pub fn take_completed_scan() -> Option<(u64, Result<Vec<PreviewAudioIndexEntry>, String>)> {
-        let mut queue = scan_results()
+    pub fn take_completed_scan(&self) -> Option<(u64, Result<Vec<PreviewAudioIndexEntry>, String>)> {
+        let mut queue = self
+            .scan_results
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let newest = queue.pop_back()?;
