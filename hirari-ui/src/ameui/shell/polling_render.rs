@@ -3,7 +3,8 @@ use crate::ameui::*;
 
 impl HirariAmeApp {
     pub(in crate::ameui) fn audio_export_busy(&self) -> bool {
-        self.freeze_track_name.get().is_some()
+        self.project_load_request.get().is_some()
+            || self.freeze_track_name.get().is_some()
             || self.audio_export_request.borrow().is_some()
             || self.render_in_place.borrow().is_some()
             || self.audio_export_active.get()
@@ -16,7 +17,11 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn choose_audio_export(&self, kind: AudioExportKind) {
-        if self.audio_export_busy() || self.save_dialog_open.get() || self.close_confirm.get() {
+        if self.project_load_request.get().is_some()
+            || self.audio_export_busy()
+            || self.save_dialog_open.get()
+            || self.close_confirm.get()
+        {
             return;
         }
         let Some(core) = &self.core else { return };

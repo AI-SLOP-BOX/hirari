@@ -1768,6 +1768,9 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_scroll(&mut self, canvas_id: &str, event: CanvasScrollEvent) -> bool {
+        if self.project_load_request.get().is_some() {
+            return false;
+        }
         if canvas_id == "eq_dock" {
             return self.on_eq_dock_scroll(event);
         }
@@ -1815,6 +1818,9 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_gesture(&mut self, canvas_id: &str, event: CanvasGestureEvent) -> bool {
+        if self.project_load_request.get().is_some() {
+            return false;
+        }
         if canvas_id != "arrange" {
             return false;
         }

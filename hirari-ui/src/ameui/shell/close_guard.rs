@@ -48,6 +48,9 @@ impl HirariAmeApp {
             return true;
         }
         if self.project_load_request.get().is_some() {
+            self.set_transport_feedback(
+                "Finish or cancel the project load before leaving this project".to_owned(),
+            );
             return true;
         }
         if self.recording_active.get() || self.recording_processing.get() {
@@ -66,6 +69,9 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn request_project_save(&self) {
+        if self.project_load_request.get().is_some() {
+            return;
+        }
         if !self.close_confirm.get() && !self.audio_export_busy() {
             self.save_or_choose_path();
         }
@@ -84,7 +90,11 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn request_project_save_as(&self) {
-        if self.core.is_none() || self.save_dialog_open.get() || self.audio_export_busy() {
+        if self.project_load_request.get().is_some()
+            || self.core.is_none()
+            || self.save_dialog_open.get()
+            || self.audio_export_busy()
+        {
             return;
         }
         self.save_dialog_open.set(true);
@@ -144,6 +154,9 @@ impl HirariAmeApp {
     }
 
     fn save_to_path(&self, path: String) {
+        if self.project_load_request.get().is_some() {
+            return;
+        }
         let Some(core) = &self.core else { return };
         if !core.save_project(&path) {
             self.status.set("SAVE FAILED".to_owned());
