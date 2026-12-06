@@ -5338,6 +5338,96 @@ fn shift_region_audio_note_selected_formant_shifts_only_selected() {
     );
 }
 
+// Selected-segments pitch shift: only named segments move (clamped),
+// in one undo step; unknown starts skip, duplicates apply once,
+// saturated segments do not count.
+#[test]
+fn shift_region_audio_note_selected_pitch_shifts_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-selected-shift");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 4700.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(audio, region_id, &[], 500.0),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(audio, region_id, &[0.0], 4801.0),
+        None,
+        "delta out of range must refuse"
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(audio, region_id, &[f64::NAN], 500.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(0, region_id, &[0.0], 500.0),
+        None
+    );
+
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(
+            audio,
+            region_id,
+            &[0.0, 9.0, 2.0, 0.0, 2.0 + 5e-10],
+            500.0
+        ),
+        Some(2)
+    );
+    assert_eq!(offsets(&fixture), vec![600.0, 4800.0]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].pitch_cents, 25.0, "anchor deviation rides along");
+
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![100.0, 4700.0]);
+
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(audio, region_id, &[0.0, 2.0], 500.0),
+        Some(2)
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(audio, region_id, &[0.0, 2.0], 500.0),
+        Some(1),
+        "saturated segment must not count again"
+    );
+    assert_eq!(offsets(&fixture), vec![1100.0, 4800.0]);
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(audio, region_id, &[2.0], 500.0),
+        Some(0),
+        "saturated segment must not count again"
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_pitch(audio, region_id, &[9.0], 500.0),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .shift_region_audio_note_selected_pitch_diagnostic_json(audio, region_id, &[f64::NAN], 500.0)
+            .contains("audio_note_selected_pitch_shift_rejected")
+    );
+}
+
 // Per-segment pitch shift mirrors formant shift: one segment's offset
 // moves (clamped), neighbours stay, saturated shifts report zero.
 #[test]

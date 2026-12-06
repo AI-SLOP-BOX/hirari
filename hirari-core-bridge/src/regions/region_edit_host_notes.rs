@@ -2170,6 +2170,89 @@ pub(in crate::region_edit_host) fn note_shift_segment_pitch_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct ShiftSelectedSegmentPitchContext {
+    segment_starts: Vec<f64>,
+    delta_cents: f64,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_shift_selected_segment_pitch(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut ShiftSelectedSegmentPitchContext);
+    let mut changed = 0;
+    for &segment_start in &context.segment_starts {
+        // Skip-unknown: unknown starts (None) and saturated segments
+        // (Some(false)) neither fail the batch nor count.
+        if crate::vari_audio::vari_store_shift_segment_pitch(
+            store,
+            segment_start,
+            context.delta_cents,
+        ) == Some(true)
+        {
+            changed += 1;
+        }
+    }
+    context.changed = changed;
+    true
+}
+
+pub(in crate::region_edit_host) fn note_shift_selected_segment_pitch_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: &[f64],
+    delta_cents: f64,
+) -> Option<usize> {
+    if track_id == 0
+        || region_id == 0
+        || !delta_cents.is_finite()
+        || delta_cents.abs() > crate::dsp_limits::MAX_PITCH_CENTS
+    {
+        return None;
+    }
+    if segment_starts
+        .iter()
+        .any(|start| !start.is_finite() || *start < 0.0)
+    {
+        return None;
+    }
+    // Dedupe within the store lookup tolerance so a repeated start
+    // cannot be applied (or counted) twice.
+    let mut deduped: Vec<f64> = Vec::new();
+    for &start in segment_starts {
+        if !deduped.iter().any(|kept| (kept - start).abs() < 1e-9) {
+            deduped.push(start);
+        }
+    }
+    if deduped.is_empty() {
+        return Some(0);
+    }
+    let name = note_action_name("Shift Audio Pitch Selected Segments", track_id, region_id);
+    let mut context = ShiftSelectedSegmentPitchContext {
+        segment_starts: deduped,
+        delta_cents,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut ShiftSelectedSegmentPitchContext as *mut c_void,
+        mutate_shift_selected_segment_pitch,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct ResetSegmentContext {
     segment_start: f64,
     changed: usize,
@@ -3522,6 +3605,45 @@ pub unsafe extern "C" fn hirari_region_edit_note_shift_segment_pitch(
         return false;
     };
     match note_shift_segment_pitch_with(&ops, host, track_id, region_id, segment_start, delta_cents) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_shift_selected_segment_pitch(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: *const f64,
+    count: usize,
+    delta_cents: f64,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if count > crate::vari_audio::MAX_NOTE_SEGMENTS || (count > 0 && segment_starts.is_null()) {
+        return false;
+    }
+    let plan: Vec<f64> = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(segment_starts, count).to_vec() }
+    };
+    match note_shift_selected_segment_pitch_with(
+        &ops,
+        host,
+        track_id,
+        region_id,
+        &plan,
+        delta_cents,
+    ) {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };

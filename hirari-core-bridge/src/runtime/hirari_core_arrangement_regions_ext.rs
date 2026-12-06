@@ -2414,6 +2414,58 @@ impl HirariCore {
         }
     }
 
+    /// Shifts the named segments' pitch offsets by `delta_cents`
+    /// (clamped to the pitch limit), as one undo step. Unknown
+    /// starts are skipped; returns the number of segments that moved.
+    /// An empty selection is `Some(0)` with no undo entry; invalid
+    /// starts or an out-of-range delta refuse.
+    pub fn shift_region_audio_note_selected_pitch(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        delta_cents: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !delta_cents.is_finite()
+            || delta_cents.abs() > crate::dsp_limits::MAX_PITCH_CENTS
+        {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.shift_region_audio_note_selected_pitch(tid, rid, segment_starts, delta_cents)
+        })
+    }
+
+    pub fn shift_region_audio_note_selected_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        delta_cents: f64,
+    ) -> String {
+        match self.shift_region_audio_note_selected_pitch(tid, rid, segment_starts, delta_cents) {
+            Some(shifted) => format!(
+                "{{\"ok\":true,\"operation\":\"shift_region_audio_note_selected_pitch\",\"track_id\":{},\"region_id\":{},\"shifted\":{}}}",
+                tid, rid, shifted
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_pitch_shift_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Resets one segment to its detected pitch/formant, as one undo
     /// step: pitch/formant offsets and every anchor deviation go to
     /// zero (anchor positions kept). Returns `Some(1)` when it moved,
