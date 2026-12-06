@@ -657,6 +657,41 @@ impl HirariCore {
         }
     }
 
+    /// Smooths one segment's anchor pitch curve with a [1, 2, 1] / 4
+    /// pass (endpoints and formants untouched), as one undo step.
+    /// Returns `Some(1)` when it moved, `Some(0)` when it cannot
+    /// change (fewer than three anchors, or already smooth), `None`
+    /// when unavailable/unknown/invalid.
+    pub fn smooth_region_audio_note_segment_pitch(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.smooth_region_audio_note_segment_pitch(tid, rid, segment_start))
+    }
+
+    pub fn smooth_region_audio_note_segment_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.smooth_region_audio_note_segment_pitch(tid, rid, segment_start) {
+            Some(smoothed) => format!(
+                "{{\"ok\":true,\"operation\":\"smooth_region_audio_note_segment_pitch\",\"track_id\":{},\"region_id\":{},\"smoothed\":{}}}",
+                tid, rid, smoothed
+            ),
+            None => {
+                "{\"code\":\"audio_note_segment_pitch_smooth_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     /// Flattens every segment's pitch curve on the region to its base
     /// pitch (detected + offset) by zeroing anchor pitch deviations;
     /// formant anchors are preserved. One undo step. Returns the number

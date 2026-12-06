@@ -435,6 +435,51 @@ pub(crate) unsafe fn vari_store_smooth_pitch_anchors(
     changed
 }
 
+/// Smooths one segment's anchor pitch curve with a [1, 2, 1] / 4
+/// binomial pass (endpoints fixed, formant anchors untouched).
+/// Segments with fewer than three anchors cannot change. Returns
+/// `None` when no segment starts at `segment_start`, otherwise
+/// whether its anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_smooth_segment_pitch_anchors(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    if segment.anchors.len() < 3 {
+        return Some(false);
+    }
+    let current: Vec<f64> = segment
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    let mut smoothed = current.clone();
+    for index in 1..current.len() - 1 {
+        smoothed[index] = (current[index - 1] + 2.0 * current[index] + current[index + 1]) / 4.0;
+    }
+    if smoothed
+        .iter()
+        .zip(&current)
+        .all(|(next, previous)| (next - previous).abs() <= 1e-12)
+    {
+        return Some(false);
+    }
+    for (anchor, value) in segment.anchors.iter_mut().zip(smoothed) {
+        anchor.pitch_cents = value;
+    }
+    segment.rebuild_prefix();
+    Some(true)
+}
+
 /// Flattens every segment's pitch curve to its base pitch by zeroing
 /// anchor pitch deviations (formant anchors are preserved), so the
 /// segment renders at detected + offset throughout. Returns the number
