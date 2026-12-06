@@ -5615,6 +5615,105 @@ fn reset_region_audio_note_segments_resets_all_segments() {
     );
 }
 
+// Selected-segments reset: only named segments return to detected
+// pitch/formant in one undo step; unknown starts skip, duplicates
+// apply once, already-clean segments do not count.
+#[test]
+fn reset_region_audio_note_selected_segment_only_selected_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-reset-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-reset-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 200.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 300.0, 400.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 500.0, 600.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, -10.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, -40.0, 15.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 4.0, 4.5, 70.0, -70.0));
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_selected_segment(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.reset_region_audio_note_selected_segment(audio, region_id, &[f64::NAN]),
+        None
+    );
+    assert_eq!(
+        fixture.core.reset_region_audio_note_selected_segment(0, region_id, &[0.0]),
+        None
+    );
+    assert_eq!(
+        fixture
+            .core
+            .reset_region_audio_note_selected_segment(audio, region_id, &[0.0, 9.0, 2.0, 0.0]),
+        Some(2)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(
+        (segments[0].pitch_offset_cents, segments[0].formant_offset_cents),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        (segments[0].anchors[0].pitch_cents, segments[0].anchors[0].formant_cents),
+        (0.0, 0.0)
+    );
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5, "anchor position kept");
+    assert_eq!(
+        (segments[1].pitch_offset_cents, segments[1].formant_offset_cents),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        (segments[2].pitch_offset_cents, segments[2].formant_offset_cents),
+        (500.0, 600.0),
+        "neighbour segment untouched"
+    );
+    assert_eq!(
+        (segments[2].anchors[0].pitch_cents, segments[2].anchors[0].formant_cents),
+        (70.0, -70.0),
+        "neighbour anchors untouched"
+    );
+
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(
+        (segments[0].pitch_offset_cents, segments[1].pitch_offset_cents),
+        (100.0, 300.0)
+    );
+
+    assert_eq!(
+        fixture
+            .core
+            .reset_region_audio_note_selected_segment(audio, region_id, &[0.0, 2.0]),
+        Some(2)
+    );
+    assert_eq!(
+        fixture
+            .core
+            .reset_region_audio_note_selected_segment(audio, region_id, &[0.0, 2.0]),
+        Some(0),
+        "already-clean segments must not count again"
+    );
+    assert_eq!(
+        fixture
+            .core
+            .reset_region_audio_note_selected_segment(audio, region_id, &[9.0]),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .reset_region_audio_note_selected_segment_diagnostic_json(audio, region_id, &[f64::NAN])
+            .contains("audio_note_selected_segment_reset_rejected")
+    );
+}
+
 // Component reset: pitch-only reset zeroes one segment's pitch offset
 // and anchor pitch deviations while the formant side survives intact.
 #[test]
