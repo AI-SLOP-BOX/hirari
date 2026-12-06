@@ -1843,18 +1843,25 @@ impl App for HirariAmeApp {
     }
 
     fn view(&mut self) -> View {
-        let workspace = self.describe();
+        // While a load worker owns the Core, skip building the whole
+        // workspace: describe() would read Core state mid-hydration
+        // every frame for a tree the overlay immediately covers. The
+        // overlay's flex_grow under the definite window shell keeps
+        // the scrim and centered card full-window over a Spacer base
+        // (verified by the HIRARI_PROJECT_LOAD_SHOT harness test).
         if let Some((path, _)) = self.project_load_request.get() {
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "project".to_owned());
-            View::Overlay {
-                base: Box::new(workspace),
+            return View::Overlay {
+                base: Box::new(View::Spacer),
                 foreground: Box::new(View::Center(vec![self.project_load_progress_view(name)])),
                 dismiss_action_id: None,
-            }
-        } else if let Some(name) = self.freeze_track_name.get() {
+            };
+        }
+        let workspace = self.describe();
+        if let Some(name) = self.freeze_track_name.get() {
             View::Overlay {
                 base: Box::new(workspace),
                 foreground: Box::new(View::Center(vec![self.freeze_progress_view(name)])),

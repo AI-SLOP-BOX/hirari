@@ -725,4 +725,28 @@ mod tests {
         assert!(harness.find_button("Discard").is_some());
         harness.render_frame_png(Path::new(&output)).unwrap();
     }
+
+    #[test]
+    fn previews_project_load_overlay_without_workspace() {
+        let Ok(output) = std::env::var("HIRARI_PROJECT_LOAD_SHOT") else {
+            return;
+        };
+        let app = test_app();
+        app.project_load_request
+            .set(Some((std::path::PathBuf::from("fixture.hirari"), false)));
+        app.project_load_progress.set((3, 10));
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness.find_button("Cancel").is_some(),
+            "load overlay foreground must paint its Cancel button"
+        );
+        harness.render_frame_png(Path::new(&output)).unwrap();
+    }
 }
