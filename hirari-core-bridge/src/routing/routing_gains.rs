@@ -250,6 +250,104 @@ pub unsafe extern "C" fn hirari_routing_should_process_node(
     false
 }
 
+/// Solo-in-place eligibility for the live path: a node may process
+/// when it is soloed, when it feeds a soloed node (upstream
+/// contributor through route or send edges), or when a soloed node
+/// feeds it (downstream return/bus the soloed source sends into).
+/// Without this closure, soloing a vocal kills its reverb return
+/// (not itself soloed) and soloing a bus silences every source
+/// feeding it. Fixed-size stack storage only, like the offline
+/// reachability walk above. An empty solo set admits every node.
+///
+/// # Safety
+/// `solo_nodes` must be valid for reads of `solo_count` entries when
+/// `solo_count > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_routing_solo_eligible(
+    handle: *const c_void,
+    source: u32,
+    solo_nodes: *const u32,
+    solo_count: usize,
+) -> bool {
+    if solo_count == 0 {
+        return true;
+    }
+    let Some(state) = state(handle) else {
+        return false;
+    };
+    if source >= MAX_ROUTING_NODES || solo_nodes.is_null() {
+        return false;
+    }
+    let mut solo = [false; MAX_ROUTING_NODES as usize];
+    for index in 0..solo_count {
+        let id = unsafe { *solo_nodes.add(index) };
+        if id < MAX_ROUTING_NODES {
+            solo[id as usize] = true;
+        }
+    }
+    if solo[source as usize] {
+        return true;
+    }
+    let edge = |from: u32, to: u32| -> bool {
+        state.route_gain(from, to) > 0.0
+            || (state.has_send(from, to) && state.send_gain(from, to) > 0.0)
+    };
+    // Upstream: does `source` reach any soloed node following edges?
+    {
+        let mut queue = [0_u32; MAX_ROUTING_NODES as usize];
+        let mut visited = [false; MAX_ROUTING_NODES as usize];
+        let (mut head, mut tail) = (0_usize, 1_usize);
+        queue[0] = source;
+        visited[source as usize] = true;
+        while head < tail {
+            let current = queue[head];
+            head += 1;
+            for candidate in 0..MAX_ROUTING_NODES {
+                let index = candidate as usize;
+                if visited[index] || !edge(current, candidate) {
+                    continue;
+                }
+                if solo[index] {
+                    return true;
+                }
+                visited[index] = true;
+                queue[tail] = candidate;
+                tail += 1;
+            }
+        }
+    }
+    // Downstream: can any soloed node reach `source` following edges?
+    {
+        let mut queue = [0_u32; MAX_ROUTING_NODES as usize];
+        let mut visited = [false; MAX_ROUTING_NODES as usize];
+        let (mut head, mut tail) = (0_usize, 0_usize);
+        for node in 0..MAX_ROUTING_NODES {
+            if solo[node as usize] {
+                queue[tail] = node;
+                tail += 1;
+                visited[node as usize] = true;
+            }
+        }
+        while head < tail {
+            let current = queue[head];
+            head += 1;
+            for candidate in 0..MAX_ROUTING_NODES {
+                let index = candidate as usize;
+                if visited[index] || !edge(current, candidate) {
+                    continue;
+                }
+                if candidate == source {
+                    return true;
+                }
+                visited[index] = true;
+                queue[tail] = candidate;
+                tail += 1;
+            }
+        }
+    }
+    false
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_routing_gains_send(
     handle: *const c_void,
@@ -307,6 +405,39 @@ mod tests {
         assert_eq!(state.route_gain(0, 1), 0.0);
         assert_eq!(state.send_gain(0, 1), 0.0);
         assert!(!state.has_send(0, 1));
+    }
+
+    #[test]
+    fn solo_eligible_follows_route_and_send_edges_both_ways() {
+        let handle = super::hirari_routing_gains_create();
+        assert!(!handle.is_null());
+        unsafe {
+            // Graph: 1 -route-> 2 (bus), 1 -send-> 3 (verb return),
+            // 5 -route-> 3, 4 isolated.
+            assert!(super::hirari_routing_gains_set_route(handle, 1, 2, 0.8));
+            assert!(super::hirari_routing_gains_set_send(handle, 1, 3, 0.5, false));
+            assert!(super::hirari_routing_gains_set_route(handle, 5, 3, 0.7));
+            let eligible = |source: u32, solo: &[u32]| {
+                super::hirari_routing_solo_eligible(handle, source, solo.as_ptr(), solo.len())
+            };
+            // Bus soloed: its contributor 1 is eligible; the verb
+            // return 3 (fed only by non-soloed tracks) is not.
+            assert!(eligible(2, &[2]));
+            assert!(eligible(1, &[2]));
+            assert!(!eligible(3, &[2]));
+            assert!(!eligible(5, &[2]));
+            assert!(!eligible(4, &[2]));
+            // Vocal soloed: downstream bus 2 and verb return 3 are
+            // eligible; 5 feeds the return but not the soloed track.
+            assert!(eligible(1, &[1]));
+            assert!(eligible(2, &[1]));
+            assert!(eligible(3, &[1]));
+            assert!(!eligible(5, &[1]));
+            assert!(!eligible(4, &[1]));
+            // No solo: everything is eligible.
+            assert!(eligible(4, &[]));
+            super::hirari_routing_gains_destroy(handle);
+        }
     }
 
     #[test]

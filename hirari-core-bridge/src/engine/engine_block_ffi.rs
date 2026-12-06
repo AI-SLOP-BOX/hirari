@@ -275,15 +275,28 @@ unsafe fn route_block(state: &EngineBlockState, output: *mut c_void, off: u32, f
     let offline = hirari_bounce_offline_thread() != 0;
     let playing = offline || state.playing.load(Ordering::Acquire);
     let playhead = state.render_playhead(offline).load(Ordering::Relaxed);
+    let mut solo_nodes = [0u32; crate::routing_gains::MAX_ROUTING_NODES as usize];
+    let mut solo_count = 0u32;
+    for &track in view.active() {
+        if track.is_null() || !state.solo(track) {
+            continue;
+        }
+        if let Some(runtime) = state.runtime(track) {
+            let id = runtime.track_id();
+            if id < crate::routing_gains::MAX_ROUTING_NODES
+                && (solo_count as usize) < solo_nodes.len()
+            {
+                solo_nodes[solo_count as usize] = id;
+                solo_count += 1;
+            }
+        }
+    }
     let gating = Gating {
         offline_target_active: hirari_bounce_target_active(state.bounce) != 0,
         offline_target_id: hirari_bounce_target_id(state.bounce),
-        any_solo: view
-            .active()
-            .iter()
-            .copied()
-            .filter(|track| !track.is_null())
-            .any(|track| state.solo(track)),
+        any_solo: solo_count > 0,
+        solo_nodes,
+        solo_count,
     };
     unsafe {
         hirari_bus_system_clear(state.bus_system.cast_const(), frames);

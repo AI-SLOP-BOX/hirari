@@ -199,6 +199,18 @@ impl EngineBlockState {
         let Some(runtime) = self.runtime(track) else {
             return false;
         };
+        if !gating.offline_target_active && gating.any_solo {
+            // Solo-in-place: admit the solo closure (contributors and
+            // supported returns) instead of only solo-carrying tracks.
+            return unsafe {
+                hirari_routing_engine_solo_eligible(
+                    self.routing,
+                    runtime.track_id(),
+                    gating.solo_nodes.as_ptr(),
+                    gating.solo_count as usize,
+                )
+            };
+        }
         unsafe {
             hirari_routing_engine_should_process(
                 self.routing,

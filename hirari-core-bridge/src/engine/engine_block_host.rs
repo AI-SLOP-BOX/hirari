@@ -88,7 +88,7 @@ use crate::routing_engine_core::{
     hirari_routing_engine_capture_feedback, hirari_routing_engine_enter_send_pdc_read,
     hirari_routing_engine_inject_feedback, hirari_routing_engine_leave_send_pdc_read,
     hirari_routing_engine_process_track_fanout, hirari_routing_engine_resolve_process_order,
-    hirari_routing_engine_should_process,
+    hirari_routing_engine_should_process, hirari_routing_engine_solo_eligible,
 };
 use crate::routing_fanout::{BusPreFxAdd, RoutingTrackDestination};
 use crate::sidechain_manager::{
@@ -195,12 +195,15 @@ pub struct HirariEngineBlockHandles {
 }
 
 /// The graph eligibility the whole block shares: an offline target isolates one
-/// stem, otherwise a solo anywhere mutes every track that does not carry it.
+/// stem, otherwise solo-in-place admits soloed tracks plus their upstream
+/// contributors and downstream returns over route/send edges.
 #[derive(Clone, Copy)]
 struct Gating {
     offline_target_active: bool,
     offline_target_id: u32,
     any_solo: bool,
+    solo_nodes: [u32; crate::routing_gains::MAX_ROUTING_NODES as usize],
+    solo_count: u32,
 }
 
 /// Routes one Send edge into a bus's pre-FX stage. The destination table

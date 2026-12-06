@@ -488,6 +488,26 @@ pub unsafe extern "C" fn hirari_routing_engine_should_process(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn hirari_routing_engine_solo_eligible(
+    state: *const c_void,
+    source: u32,
+    solo_nodes: *const u32,
+    solo_count: usize,
+) -> bool {
+    let Some(core) = (unsafe { engine(state) }) else {
+        return false;
+    };
+    unsafe {
+        crate::routing_gains::hirari_routing_solo_eligible(
+            core.gains,
+            source,
+            solo_nodes,
+            solo_count,
+        )
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hirari_routing_engine_add_feedback(
     state: *mut c_void,
     source: u32,
