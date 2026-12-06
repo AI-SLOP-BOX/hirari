@@ -284,14 +284,30 @@ impl HirariAmeApp {
             let speaker_gain_core = self.core.clone();
             let speaker_gain_index = self.control_room_speaker_index.clone();
             let speaker_gain_rows = self.control_room_speakers.clone();
-            let speaker_gain = SliderView::new(1.0, 0.0, 4.0)
+            let speaker_gain_values = self.control_room_speaker_gains.clone();
+            let speaker_gain_value = self
+                .control_room_speaker_gains
+                .get()
+                .get(selected_index as usize)
+                .copied()
+                .unwrap_or(1.0);
+            let speaker_gain = SliderView::new(speaker_gain_value, 0.0, 4.0)
                 .action_id("control_room.speaker_gain")
                 .on_change(move |value| {
                     let index = speaker_gain_index
                         .get()
                         .min(speaker_gain_rows.get().len().saturating_sub(1) as u32);
+                    let clamped = value.clamp(0.0, 4.0);
                     if let Some(core) = &speaker_gain_core {
-                        let _ = core.set_control_room_speaker_gain(index, value.clamp(0.0, 4.0));
+                        if core.set_control_room_speaker_gain(index, clamped) {
+                            speaker_gain_values.set({
+                                let mut gains = speaker_gain_values.get();
+                                if (index as usize) < gains.len() {
+                                    gains[index as usize] = clamped;
+                                }
+                                gains
+                            });
+                        }
                     }
                 });
             let remove_core = self.core.clone();
@@ -344,20 +360,22 @@ impl HirariAmeApp {
                     let select_core = self.core.clone();
                     let select_index = self.control_room_speaker_index.clone();
                     let make_selected = index == selected_index as usize;
-                    let select_button = ButtonView::new(format!(
-                        "{}{}",
-                        if make_selected { "● " } else { "" },
-                        name
-                    ))
-                    .action_id(format!("control_room.select.{index}"))
-                    .secondary()
-                    .on_press(move |_| {
-                        if let Some(core) = &select_core {
-                            let _ = core.select_control_room_speaker(index as u32);
-                            let _ = core.set_control_room_speaker_enabled(index as u32, true);
-                        }
-                        select_index.set(index as u32);
-                    });
+                    let speaker_label =
+                        format!("{}{}", if make_selected { "● " } else { "" }, name);
+                    let select_button = ButtonView::new(speaker_label.clone())
+                        .content(
+                            View::Center(vec![View::Text(speaker_label)])
+                                .frame(Some(180), Some(20)),
+                        )
+                        .action_id(format!("control_room.select.{index}"))
+                        .secondary()
+                        .on_press(move |_| {
+                            if let Some(core) = &select_core {
+                                let _ = core.select_control_room_speaker(index as u32);
+                                let _ = core.set_control_room_speaker_enabled(index as u32, true);
+                            }
+                            select_index.set(index as u32);
+                        });
                     speaker_views.push(View::HStack(vec![select_button.into()]));
                 }
             }
@@ -536,5 +554,82 @@ mod tests {
             !core.control_room_json().contains(&format!("\"id\":{id}")),
             "engine state must drop the removed cue"
         );
+    }
+
+    #[test]
+    fn previews_control_room_speakers_with_engine_gain() {
+        let Ok(output) = std::env::var("HIRARI_CONTROL_ROOM_SHOT") else {
+            return;
+        };
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.add_control_room_speaker("Alt Monitors", 3.0));
+        assert!(core.select_control_room_speaker(1));
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_control_room.set(true);
+        app.show_spectrum.set(false);
+        app.show_genesis.set(false);
+        // Drive the poll so the mirrored speaker state is populated.
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness.find_button("● Alt Monitors").is_some(),
+            "selected speaker row must paint its name with the selection marker"
+        );
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
+    fn speaker_poll_sync_reflects_engine_speakers_and_gains() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_speakers)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_speakers() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+
+        // Engine-side speaker the UI list does not know about yet.
+        assert!(core.add_control_room_speaker("Alt Monitors", 2.0));
+        assert!(core.select_control_room_speaker(1));
+
+        // The periodic poll mirrors speakers, gains, and selection.
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        assert!(
+            app.control_room_speakers
+                .get()
+                .iter()
+                .any(|name| name == "Alt Monitors"),
+            "poll must mirror engine speaker names"
+        );
+        assert_eq!(app.control_room_speaker_index.get(), 1);
+        assert_eq!(app.control_room_speaker_gains.get().get(1), Some(&2.0));
+
+        // A later engine-side gain change reaches the mirrored state
+        // (and therefore the slider's initial value) on the next sync.
+        assert!(core.set_control_room_speaker_gain(1, 3.0));
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        assert_eq!(app.control_room_speaker_gains.get().get(1), Some(&3.0));
     }
 }

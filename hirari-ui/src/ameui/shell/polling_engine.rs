@@ -150,6 +150,11 @@ impl HirariAmeApp {
                 hirari_core_bridge::control_room::ControlRoomState,
             >(&core.control_room_json())
             {
+                self.control_room_speakers.set(state.monitor_outputs);
+                self.control_room_speaker_gains
+                    .set(state.monitor_output_gains);
+                self.control_room_speaker_index
+                    .set(state.active_output as u32);
                 self.control_room_cues.set(state.cues);
                 self.control_room_active_cue.set(state.active_cue);
             }

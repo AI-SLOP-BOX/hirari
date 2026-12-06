@@ -501,6 +501,9 @@ pub struct HirariAmeApp {
     control_room_speakers: State<Vec<String>>,
     /// Selected speaker index within the session list.
     control_room_speaker_index: State<u32>,
+    /// Speaker gains mirrored from the engine each refresh, parallel
+    /// to `control_room_speakers`.
+    control_room_speaker_gains: State<Vec<f32>>,
     /// Dim state mirrored from the engine each refresh.
     control_room_dim: State<bool>,
     /// Dim depth in dB.
@@ -1005,6 +1008,7 @@ pub fn create_app(
         show_control_room: context.state(false),
         control_room_speakers: context.state(Vec::new()),
         control_room_speaker_index: context.state(0u32),
+        control_room_speaker_gains: context.state(Vec::new()),
         control_room_dim: context.state(false),
         control_room_dim_db: context.state(-20.0f32),
         talkback_enabled: context.state(false),
