@@ -597,8 +597,6 @@ pub struct HirariAmeApp {
     tempo_graph_bounds: Option<(f32, f32, f32, f32)>,
     /// Tap-tempo samples, newest last, capped at five.
     tempo_taps: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<std::time::Instant>>>,
-    /// Time signature selector: 0=4/4 1=3/4 2=6/8 3=7/8.
-    tempo_time_signature: State<u32>,
     /// Loudness snapshots polled from the engine (mastering readouts).
     integrated_lufs: State<f32>,
     true_peak_l: State<f32>,
@@ -1057,7 +1055,6 @@ pub fn create_app(
         tempo_graph_click: None,
         tempo_graph_bounds: None,
         tempo_taps: std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
-        tempo_time_signature: context.state(0u32),
         integrated_lufs: context.state(-120.0f32),
         true_peak_l: context.state(0.0f32),
         true_peak_r: context.state(0.0f32),

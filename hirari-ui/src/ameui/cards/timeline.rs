@@ -27,6 +27,16 @@ impl HirariAmeApp {
         };
         let last_timeline_width = (canvas_width - header_indent).max(1.0);
         let timeline_end_beats = self.timeline_end_beats.get();
+        let ruler_signature = self
+            .core
+            .as_ref()
+            .map(|core| {
+                time_signature_at(
+                    &valid_time_signatures(&core.get_time_signature_events()),
+                    self.arrange_scroll_beats.get() as f32,
+                )
+            })
+            .unwrap_or((4, 4));
         let arrange_zoom = self.arrange_zoom.get();
         let base_px_per_beat = if timeline_end_beats > 0.0 {
             f64::from(last_timeline_width / timeline_end_beats)
@@ -78,7 +88,7 @@ impl HirariAmeApp {
         )
         .ruler_height(26)
         .header_indent(header_indent as u32)
-        .beats_domain(4, 4)
+        .beats_domain(u32::from(ruler_signature.0), u32::from(ruler_signature.1))
         .zoom_if(Some(zoom_px_per_beat as f32))
         .offset_if(Some(f64::from(
             arrange_canvas_geometry(
