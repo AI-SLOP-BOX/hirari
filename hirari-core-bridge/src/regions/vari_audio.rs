@@ -788,6 +788,44 @@ pub(crate) unsafe fn vari_store_scale_pitch_deviations(
     changed
 }
 
+/// Scales one segment's anchor pitch deviations by `factor`
+/// (clamped to the pitch-offset limit), so its curve depth can be
+/// reduced (factor < 1, e.g. taming vibrato) or exaggerated (> 1).
+/// Formant anchors are untouched. Returns `None` when no segment
+/// starts at `segment_start`, otherwise whether its anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_scale_segment_pitch_deviations(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+    factor: f64,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() || !factor.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    let limit = crate::dsp_limits::MAX_PITCH_CENTS;
+    let mut moved = false;
+    for anchor in &mut segment.anchors {
+        if !anchor.pitch_cents.is_finite() {
+            continue;
+        }
+        let scaled = (anchor.pitch_cents * factor).clamp(-limit, limit);
+        if (scaled - anchor.pitch_cents).abs() > 1e-12 {
+            anchor.pitch_cents = scaled;
+            moved = true;
+        }
+    }
+    if moved {
+        segment.rebuild_prefix();
+    }
+    Some(moved)
+}
+
 /// Scales every segment's anchor formant deviations by `factor`
 /// (clamped to the formant limit). Pitch anchors are untouched and no
 /// integral prefix rebuild is needed (formant does not feed it).

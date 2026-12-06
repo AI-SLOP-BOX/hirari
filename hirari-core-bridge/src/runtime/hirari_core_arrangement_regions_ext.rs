@@ -997,6 +997,51 @@ impl HirariCore {
         }
     }
 
+    /// Scales one segment's anchor pitch deviations by `factor`
+    /// (0 = flatten, 1 = unchanged, >1 = exaggerated), as one undo
+    /// step. Formant anchors are untouched. Returns `Some(1)` when
+    /// it moved, `Some(0)` when unchanged, `None` when
+    /// unavailable/unknown/invalid or the factor is out of range.
+    pub fn scale_region_audio_note_segment_pitch_deviations(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        factor: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !segment_start.is_finite()
+            || segment_start < 0.0
+            || !factor.is_finite()
+            || !(0.0..=4.0).contains(&factor)
+        {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| {
+                engine.scale_region_audio_note_segment_pitch_deviations(tid, rid, segment_start, factor)
+            })
+    }
+
+    pub fn scale_region_audio_note_segment_pitch_deviations_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+        factor: f64,
+    ) -> String {
+        match self.scale_region_audio_note_segment_pitch_deviations(tid, rid, segment_start, factor) {
+            Some(scaled) => format!(
+                "{{\"ok\":true,\"operation\":\"scale_region_audio_note_segment_pitch_deviations\",\"track_id\":{},\"region_id\":{},\"scaled\":{}}}",
+                tid, rid, scaled
+            ),
+            None => {
+                "{\"code\":\"audio_note_segment_pitch_scale_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     /// Scales every segment's anchor formant deviations on the region
     /// by `factor` (0 = flatten, 1 = unchanged, >1 = exaggerated) as
     /// one undo step. Pitch anchors are untouched. Returns the number

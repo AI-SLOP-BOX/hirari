@@ -641,6 +641,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn scale_region_audio_note_segment_pitch_deviations(&self, tid: u32, rid: u32, segment_start: f64, factor: f64) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_scale_segment_pitch(host(self), tid, rid, segment_start, factor, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn smooth_region_audio_note_formant(&self, tid: u32, rid: u32) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {
