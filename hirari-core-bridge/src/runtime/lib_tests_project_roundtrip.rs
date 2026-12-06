@@ -7942,6 +7942,92 @@ fn split_region_audio_note_selected_segments_only_selected() {
     );
 }
 
+// Selected-segments duplicate: named segments copy to per-spec
+// starts in one undo step; unknown starts, in-place specs, and
+// overlapping copies skip individually, duplicate sources apply once.
+#[test]
+fn duplicate_region_audio_note_selected_segments_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-duplicate-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("duplicate-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 10.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 300.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 10.0, 11.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 20.0, 21.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, 0.0));
+
+    let bounds = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| (segment.start_seconds, segment.end_seconds))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.duplicate_region_audio_note_selected_segments(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.duplicate_region_audio_note_selected_segments(audio, region_id, &[(f64::NAN, 6.0)]),
+        None
+    );
+    assert_eq!(
+        fixture.core.duplicate_region_audio_note_selected_segments(audio, region_id, &[(0.0, -1.0)]),
+        None
+    );
+    assert_eq!(
+        fixture.core.duplicate_region_audio_note_selected_segments(0, region_id, &[(0.0, 6.0)]),
+        None
+    );
+    // Endpoint-touching copy (4,3) is allowed; unknown 9.0 and the
+    // in-place (10,10) skip; the overlapping copy of 20.0 into the
+    // inserted [8,9] skips; duplicate source 0.0 applies once.
+    assert_eq!(
+        fixture.core.duplicate_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[(4.0, 3.0), (9.0, 9.0), (2.0, 6.0), (0.0, 8.0), (0.0, 20.0), (10.0, 10.0), (20.0, 8.5)]
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        bounds(&fixture),
+        vec![(0.0, 1.0), (2.0, 3.0), (3.0, 4.0), (4.0, 5.0), (6.0, 7.0), (8.0, 9.0), (10.0, 11.0), (20.0, 21.0)]
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[2].pitch_offset_cents, 300.0, "endpoint copy keeps source curve");
+    assert_eq!(segments[4].pitch_offset_cents, 200.0);
+    assert_eq!(segments[5].pitch_offset_cents, 100.0);
+    assert_eq!(segments[5].formant_offset_cents, 10.0);
+    assert_eq!(segments[5].anchors.len(), 1);
+    assert_eq!(segments[5].anchors[0].position_seconds, 8.5);
+    assert_eq!(segments[5].anchors[0].pitch_cents, 25.0);
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5, "source untouched");
+
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), vec![(0.0, 1.0), (2.0, 3.0), (4.0, 5.0), (10.0, 11.0), (20.0, 21.0)]);
+    assert_eq!(fixture.document().regions[0].audio_note_segments.len(), 5, "selected duplicate must undo in one step");
+
+    assert_eq!(
+        fixture.core.duplicate_region_audio_note_selected_segments(audio, region_id, &[(9.0, 9.0), (10.0, 10.0)]),
+        Some(0)
+    );
+    assert!(
+        fixture
+            .core
+            .duplicate_region_audio_note_selected_segments_diagnostic_json(audio, region_id, &[(f64::NAN, 6.0)])
+            .contains("audio_note_selected_segments_duplicate_rejected")
+    );
+}
+
 // Segment join: contiguous segments merge with duration-weighted
 // offsets and merged anchors, as one undo step; gaps refuse.
 #[test]

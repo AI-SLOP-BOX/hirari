@@ -2662,6 +2662,55 @@ impl HirariCore {
         }
     }
 
+    /// Duplicates each named segment to its spec's `new_start`
+    /// (duration and curve preserved, anchors shifted), as one
+    /// undo step. Unknown starts and copies that would overlap any
+    /// live segment are skipped individually; malformed specs
+    /// refuse wholesale. Returns the number of copies inserted.
+    /// An empty selection is `Some(0)` with no undo entry.
+    pub fn duplicate_region_audio_note_selected_segments(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64)],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if specs.is_empty() {
+            return Some(0);
+        }
+        if specs
+            .iter()
+            .any(|&(orig, new_start)| {
+                !orig.is_finite() || orig < 0.0 || !new_start.is_finite() || new_start < 0.0
+            })
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.duplicate_region_audio_note_selected_segments(tid, rid, specs)
+        })
+    }
+
+    pub fn duplicate_region_audio_note_selected_segments_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64)],
+    ) -> String {
+        match self.duplicate_region_audio_note_selected_segments(tid, rid, specs) {
+            Some(duplicated) => format!(
+                "{{\"ok\":true,\"operation\":\"duplicate_region_audio_note_selected_segments\",\"track_id\":{},\"region_id\":{},\"duplicated\":{}}}",
+                tid, rid, duplicated
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_segments_duplicate_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Snaps one segment's anchor positions to the project beat grid
     /// (`grid_beats` spacing) through the tempo map, as one undo step.
     /// Neighbouring segments are untouched. Returns the number of

@@ -648,6 +648,19 @@ impl crate::AudioEngine {
         unsafe { region_edit_host::hirari_region_edit_note_duplicate_segment(host(self), tid, rid, segment_start, new_start) }
     }
 
+    pub fn duplicate_region_audio_note_selected_segments(&self, tid: u32, rid: u32, specs: &[(f64, f64)]) -> Option<usize> {
+        let flat: Vec<f64> = specs.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_duplicate_selected(
+                host(self), tid, rid,
+                if flat.is_empty() { std::ptr::null() } else { flat.as_ptr() },
+                specs.len(), &mut changed,
+            )
+        };
+        applied.then_some(changed)
+    }
+
     pub fn move_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, delta_seconds: f64) -> bool {
         unsafe { region_edit_host::hirari_region_edit_note_move_segment(host(self), tid, rid, segment_start, delta_seconds) }
     }
