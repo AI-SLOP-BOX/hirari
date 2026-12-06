@@ -1079,4 +1079,79 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn previews_duplicate_track_footer() {
+        let Ok(output) = std::env::var("HIRARI_DUPLICATE_SHOT") else {
+            return;
+        };
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "Source"));
+        app.show_genesis.set(false);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("Duplicate track").is_some());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
+    fn duplicate_track_button_clones_selected_track() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "Source"));
+        app.show_genesis.set(false);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        let before = app.tracks.get().len();
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button("Duplicate track")
+            .expect("duplicate track button must paint in the track header footer");
+        assert!(harness.click_button(button).unwrap());
+
+        let app = harness.app();
+        assert_eq!(
+            app.tracks.get().len(),
+            before + 1,
+            "duplicate must add a track"
+        );
+        assert_ne!(
+            app.piano_track.get(),
+            track,
+            "selection must move to the duplicate"
+        );
+        assert_eq!(
+            app.tracks
+                .get()
+                .iter()
+                .filter(|candidate| candidate.name.starts_with("Source"))
+                .count(),
+            2,
+            "the clone must carry the source track's name (with its copy suffix)"
+        );
+        assert!(app.status.get().contains("DUPLICATED"));
+    }
 }

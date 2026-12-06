@@ -463,6 +463,41 @@ impl HirariAmeApp {
                     );
                 })
         };
+        let duplicate_track = {
+            let core = self.core.clone();
+            let tracks = self.tracks.clone();
+            let selection = self.piano_track.clone();
+            let clip = self.selected_clip.clone();
+            let status = self.status.clone();
+            let locked = self.arrange_locked.clone();
+            ButtonView::new("Duplicate track")
+                .content(icons::centered_button_icon("duplicate", 28, 23))
+                .small()
+                .ghost()
+                .disabled(locked.get())
+                .tooltip("Duplicate selected track")
+                .action_id("arrange.duplicate_track")
+                .on_press(move |_| {
+                    if locked.get() {
+                        return;
+                    }
+                    let Some(core) = &core else { return };
+                    let source = selection.get();
+                    if source == 0 {
+                        status.set("NO TRACK SELECTED".to_owned());
+                        return;
+                    }
+                    let new_id = core.duplicate_track(source);
+                    if new_id == 0 {
+                        status.set("TRACK COULD NOT BE DUPLICATED".to_owned());
+                        return;
+                    }
+                    tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                    selection.set(new_id);
+                    clip.set(None);
+                    status.set("TRACK DUPLICATED".to_owned());
+                })
+        };
         let measured = self.arrange_header_width.get();
         let add_track_header_width = if measured > 0 {
             measured
@@ -479,6 +514,7 @@ impl HirariAmeApp {
                     View::Spacer,
                     add_track(false).into(),
                     add_track(true).into(),
+                    duplicate_track.into(),
                     View::Spacer,
                 ],
             }
