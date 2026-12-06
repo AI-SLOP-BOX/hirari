@@ -1445,6 +1445,71 @@ pub(in crate::region_edit_host) fn note_shift_segment_formant_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct ShiftSegmentPitchContext {
+    segment_start: f64,
+    delta_cents: f64,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_shift_segment_pitch(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut ShiftSegmentPitchContext);
+    match crate::vari_audio::vari_store_shift_segment_pitch(
+        store,
+        context.segment_start,
+        context.delta_cents,
+    ) {
+        Some(true) => {
+            context.changed = 1;
+            true
+        }
+        Some(false) => true,
+        None => false,
+    }
+}
+
+pub(in crate::region_edit_host) fn note_shift_segment_pitch_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    delta_cents: f64,
+) -> Option<usize> {
+    if track_id == 0
+        || region_id == 0
+        || !segment_start.is_finite()
+        || segment_start < 0.0
+        || !delta_cents.is_finite()
+        || delta_cents.abs() > crate::dsp_limits::MAX_PITCH_CENTS
+    {
+        return None;
+    }
+    let name = note_action_name("Shift Audio Pitch Segment", track_id, region_id);
+    let mut context = ShiftSegmentPitchContext {
+        segment_start,
+        delta_cents,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut ShiftSegmentPitchContext as *mut c_void,
+        mutate_shift_segment_pitch,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SegmentContext {
     start: f64,
     end: f64,
@@ -2208,6 +2273,29 @@ pub unsafe extern "C" fn hirari_region_edit_note_shift_segment_formant(
         return false;
     };
     match note_shift_segment_formant_with(&ops, host, track_id, region_id, segment_start, delta_cents) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_shift_segment_pitch(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    delta_cents: f64,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    match note_shift_segment_pitch_with(&ops, host, track_id, region_id, segment_start, delta_cents) {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };

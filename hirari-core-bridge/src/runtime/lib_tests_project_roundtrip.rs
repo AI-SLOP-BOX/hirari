@@ -4833,6 +4833,61 @@ fn shift_region_audio_note_segment_formant_only_that_segment() {
     assert_eq!(formants(&fixture), vec![600.0, 2300.0]);
 }
 
+// Per-segment pitch shift mirrors formant shift: one segment's offset
+// moves (clamped), neighbours stay, saturated shifts report zero.
+#[test]
+fn shift_region_audio_note_segment_pitch_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-shift");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 4700.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.core.shift_region_audio_note_segment_pitch(audio, region_id, 9.0, 500.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_segment_pitch(audio, region_id, 0.0, 500.0),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![600.0, 4700.0]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].pitch_cents, 25.0, "anchor deviation rides along");
+
+    assert_eq!(
+        fixture.core.shift_region_audio_note_segment_pitch(audio, region_id, 2.0, 500.0),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![600.0, 4800.0]);
+    assert_eq!(
+        fixture.core.shift_region_audio_note_segment_pitch(audio, region_id, 2.0, 500.0),
+        Some(0),
+        "saturated segment must not count again"
+    );
+
+    // Saturated no-op entry pops first, then the real B shift.
+    fixture.core.undo();
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![600.0, 4700.0]);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.
