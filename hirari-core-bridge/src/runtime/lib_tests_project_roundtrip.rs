@@ -6757,6 +6757,111 @@ fn scale_region_audio_note_segment_formant_deviations_only_that_segment() {
     assert_eq!(segments[0].anchors[1].formant_cents, -20.0);
 }
 
+// Selected-segments formant-deviation scaling: only named segments'
+// anchor formant deviations scale, in one undo step; unknown starts
+// skip, duplicates apply once, factor 1 reports zero.
+#[test]
+fn scale_region_audio_note_selected_formant_deviations_only_selected_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-formant-scale-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-formant-scale-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 0.0, 100.0));
+    for (start, position, pitch, formant) in [
+        (0.0, 0.1, 5.0, 10.0),
+        (0.0, 0.5, 15.0, -40.0),
+        (0.0, 0.9, 25.0, 30.0),
+        (2.0, 2.1, 0.0, 0.0),
+        (2.0, 2.5, 0.0, 80.0),
+        (2.0, 2.9, 0.0, 0.0),
+        (4.0, 4.5, 0.0, 60.0),
+    ] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, start, position, pitch, formant));
+    }
+    let formants_of = |fixture: &CoreProjectLoadFixture, segment: usize| {
+        fixture.document().regions[0].audio_note_segments[segment]
+            .anchors
+            .iter()
+            .map(|anchor| anchor.formant_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.scale_region_audio_note_selected_formant_deviations(audio, region_id, &[], 0.5),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.scale_region_audio_note_selected_formant_deviations(audio, region_id, &[0.0], 5.0),
+        None,
+        "factor out of range must refuse"
+    );
+    assert_eq!(
+        fixture.core.scale_region_audio_note_selected_formant_deviations(audio, region_id, &[f64::NAN], 0.5),
+        None
+    );
+    assert_eq!(
+        fixture.core.scale_region_audio_note_selected_formant_deviations(0, region_id, &[0.0], 0.5),
+        None
+    );
+    assert_eq!(
+        fixture
+            .core
+            .scale_region_audio_note_selected_formant_deviations(audio, region_id, &[0.0, 9.0, 2.0, 0.0], 0.5),
+        Some(2)
+    );
+    assert_eq!(formants_of(&fixture, 0), vec![5.0, -20.0, 15.0]);
+    assert_eq!(formants_of(&fixture, 1), vec![0.0, 40.0, 0.0]);
+    assert_eq!(formants_of(&fixture, 2), vec![60.0], "neighbour segment untouched");
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let pitches: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    assert_eq!(pitches, vec![5.0, 15.0, 25.0], "pitch anchors untouched");
+    assert_eq!(segments[0].formant_offset_cents, 100.0, "segment offset kept");
+
+    fixture.core.undo();
+    assert_eq!(formants_of(&fixture, 0), vec![10.0, -40.0, 30.0]);
+    assert_eq!(formants_of(&fixture, 1), vec![0.0, 80.0, 0.0]);
+
+    assert_eq!(
+        fixture
+            .core
+            .scale_region_audio_note_selected_formant_deviations(audio, region_id, &[0.0, 2.0], 0.5),
+        Some(2)
+    );
+    assert_eq!(
+        fixture
+            .core
+            .scale_region_audio_note_selected_formant_deviations(audio, region_id, &[0.0, 2.0], 1.0),
+        Some(0),
+        "factor 1 must not count"
+    );
+    assert_eq!(
+        fixture
+            .core
+            .scale_region_audio_note_selected_formant_deviations(audio, region_id, &[9.0], 0.5),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .scale_region_audio_note_selected_formant_deviations_diagnostic_json(audio, region_id, &[f64::NAN], 0.5)
+            .contains("audio_note_selected_formant_scale_rejected")
+    );
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.
