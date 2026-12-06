@@ -407,6 +407,7 @@ impl HirariAmeApp {
         match core.start_project_backup_restore(&path, generation) {
             Ok(()) => {
                 self.backup_restore_cancelling.set(false);
+                self.backup_restore_progress.set((0, 0));
                 self.backup_restore_request
                     .set(Some((std::path::PathBuf::from(path), generation)));
                 self.status.set(format!("RESTORING BACKUP {generation}"));
@@ -437,6 +438,7 @@ impl HirariAmeApp {
         if let Some(result) = core.poll_backup_restore() {
             self.backup_restore_request.set(None);
             self.backup_restore_cancelling.set(false);
+            self.backup_restore_progress.set((0, 0));
             match result {
                 Ok(()) => {
                     // The restored generation differs from the file on
@@ -466,19 +468,30 @@ impl HirariAmeApp {
                     }
                 }
             }
+        } else if let Some(progress) = core.backup_restore_progress() {
+            self.backup_restore_progress.set(progress);
         }
         true
     }
 
     pub(in crate::ameui) fn backup_restore_progress_view(&self, generation: u32) -> View {
         let cancelling = self.backup_restore_cancelling.get();
+        let (done, total) = self.backup_restore_progress.get();
+        let percent = if total > 0 {
+            (done.saturating_mul(100) / total).min(100) as u8
+        } else {
+            0
+        };
         View::Card(vec![
             View::Text(if cancelling {
                 format!("Cancelling backup restore (generation {generation})…")
+            } else if total > 0 {
+                format!("Restoring backup generation {generation}… ({done}/{total})")
             } else {
                 format!("Restoring backup generation {generation}…")
             })
             .font_size(15),
+            View::ProgressBar(percent),
             View::HStack(vec![
                 View::Spacer,
                 ButtonView::new("Cancel")
@@ -922,6 +935,30 @@ mod tests {
         assert!(
             harness.find_button("Cancel").is_some(),
             "load overlay foreground must paint its Cancel button"
+        );
+        harness.render_frame_png(Path::new(&output)).unwrap();
+    }
+
+    #[test]
+    fn previews_backup_restore_overlay() {
+        let Ok(output) = std::env::var("HIRARI_BACKUP_RESTORE_SHOT") else {
+            return;
+        };
+        let app = test_app();
+        app.backup_restore_request
+            .set(Some((std::path::PathBuf::from("fixture.hirari"), 1)));
+        app.backup_restore_progress.set((2, 3));
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness.find_button("Cancel").is_some(),
+            "restore overlay foreground must paint its Cancel button"
         );
         harness.render_frame_png(Path::new(&output)).unwrap();
     }

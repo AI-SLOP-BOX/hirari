@@ -712,6 +712,25 @@ impl HirariCore {
         generation: u32,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(), ProjectLoadFailure> {
+        self.restore_project_backup_cancellable_with_progress(
+            path,
+            generation,
+            cancel,
+            &|_, _| {},
+        )
+    }
+
+    /// Progress-reporting variant: `report(done, total)` is called at
+    /// stage boundaries. Legacy ARUA candidates report in thirds
+    /// (checkpoint, native load, sidecars); JSON candidates forward
+    /// the v2 load's own unit reports.
+    pub(crate) fn restore_project_backup_cancellable_with_progress(
+        &self,
+        path: &str,
+        generation: u32,
+        cancel: &std::sync::atomic::AtomicBool,
+        report: &(dyn Fn(u32, u32) + Send + Sync),
+    ) -> Result<(), ProjectLoadFailure> {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ProjectLoadFailure::Cancelled);
         }
@@ -743,7 +762,11 @@ impl HirariCore {
         }
         if first_non_whitespace_byte(&candidate.path) == Some(b'{') {
             return self
-                .load_project_v2_cancellable(candidate.path.to_string_lossy().as_ref(), cancel)
+                .load_project_v2_cancellable_with_progress(
+                    candidate.path.to_string_lossy().as_ref(),
+                    cancel,
+                    report,
+                )
                 .map_err(|_| {
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         ProjectLoadFailure::Cancelled
@@ -796,6 +819,7 @@ impl HirariCore {
             let _ = std::fs::remove_file(&rollback_path);
             return Err(ProjectLoadFailure::Cancelled);
         }
+        report(1, 3);
         let mut cancelled = false;
         let mut stage_ok = engine.load_project(candidate.path.to_string_lossy().as_ref());
         if stage_ok {
@@ -803,6 +827,7 @@ impl HirariCore {
                 cancelled = true;
                 stage_ok = false;
             } else {
+                report(2, 3);
                 stage_ok = self.restore_comping_snapshot_json(&candidate_comping);
             }
         }
@@ -817,6 +842,9 @@ impl HirariCore {
         if stage_ok && cancel.load(std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
             stage_ok = false;
+        }
+        if stage_ok {
+            report(3, 3);
         }
         if stage_ok {
             // Same reasoning as `load_project_with_outcome`: a restored ARUA

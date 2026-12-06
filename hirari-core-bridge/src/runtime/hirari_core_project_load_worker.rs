@@ -6,6 +6,7 @@ struct ProjectLoadWorker {
 
 struct BackupRestoreWorker {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<std::sync::Mutex<(u32, u32)>>,
     thread: std::thread::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -163,7 +164,9 @@ impl HirariCore {
         let core_ptr = self as *const HirariCore as usize;
         let path = path.to_owned();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress = std::sync::Arc::new(std::sync::Mutex::new((0u32, 0u32)));
         let worker_cancel = cancel.clone();
+        let worker_progress = progress.clone();
         let thread = std::thread::Builder::new()
             .name("hirari-backup-restore".to_owned())
             .spawn(move || {
@@ -173,20 +176,41 @@ impl HirariCore {
                 // engine is shut down, so the Core reference stays
                 // valid for the worker's whole life.
                 let core = unsafe { &*(core_ptr as *const HirariCore) };
-                core.restore_project_backup_cancellable(&path, generation, &worker_cancel)
-                    .map_err(|failure| match failure {
-                        // Exact string contract with the UI poll, which
-                        // classifies RESTORE CANCELLED by it.
-                        ProjectLoadFailure::Cancelled => {
-                            anyhow::anyhow!("backup restore cancelled")
+                let report_progress = worker_progress.clone();
+                core.restore_project_backup_cancellable_with_progress(
+                    &path,
+                    generation,
+                    &worker_cancel,
+                    &move |done, total| {
+                        if let Ok(mut slot) = report_progress.lock() {
+                            *slot = (done, total);
                         }
-                        failure => {
-                            anyhow::anyhow!("backup restore failed: {failure:?}")
-                        }
-                    })
+                    },
+                )
+                .map_err(|failure| match failure {
+                    // Exact string contract with the UI poll, which
+                    // classifies RESTORE CANCELLED by it.
+                    ProjectLoadFailure::Cancelled => {
+                        anyhow::anyhow!("backup restore cancelled")
+                    }
+                    failure => anyhow::anyhow!("backup restore failed: {failure:?}"),
+                })
             })?;
-        *slot = Some(BackupRestoreWorker { cancel, thread });
+        *slot = Some(BackupRestoreWorker {
+            cancel,
+            progress,
+            thread,
+        });
         Ok(())
+    }
+
+    /// The latest `(done, total)` reported by the active restore
+    /// worker. `total == 0` means indeterminate (before the first
+    /// stage boundary). `None` when no restore is queued.
+    pub fn backup_restore_progress(&self) -> Option<(u32, u32)> {
+        let slot = self.backup_restore_worker.lock().ok()?;
+        let worker = slot.as_ref()?;
+        worker.progress.lock().ok().map(|progress| *progress)
     }
 
     pub fn backup_restore_active(&self) -> bool {

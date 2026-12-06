@@ -7967,8 +7967,12 @@ fn backup_restore_worker_restores_generation_and_refuses_concurrent_start() {
         "a load start must be refused while a restore is active"
     );
 
+    let mut last_progress = (0u32, 0u32);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let result = loop {
+        if let Some(progress) = fixture.core.backup_restore_progress() {
+            last_progress = progress;
+        }
         if let Some(result) = fixture.core.poll_backup_restore() {
             break result;
         }
@@ -7976,6 +7980,11 @@ fn backup_restore_worker_restores_generation_and_refuses_concurrent_start() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     };
     result.expect("worker restore must succeed");
+    assert!(
+        last_progress.1 > 0 && last_progress.0 == last_progress.1,
+        "restore must report through completion (ARUA thirds or v2 units), got {last_progress:?}"
+    );
+    assert_eq!(fixture.core.backup_restore_progress(), None);
     assert!(!fixture.core.backup_restore_active());
     let layout = fixture.layout();
     let layout_text = serde_json::to_string(&layout).unwrap();
