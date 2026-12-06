@@ -83,3 +83,53 @@ fn shared_core_publishes_state_changes_to_api_subscribers() {
         ProductionEvent::TrackAdded { track_id: id, .. } if id == track_id
     )));
 }
+
+#[test]
+fn ara2_region_wrappers_reject_invalid_arguments() {
+    let api = CoreApiV1::new_headless().expect("offline core should initialize");
+    let parse = |raw: String| -> serde_json::Value {
+        serde_json::from_str(&raw).expect("ARA2 wrapper must return valid JSON")
+    };
+
+    // Each method's first guard returns this code before engine, source, or
+    // bound-document checks; bind_region also rejects empty plugin ids.
+    for (plugin_id, track_id, region_id) in [
+        ("", 1, 1),
+        ("   ", 1, 1),
+        ("melodyne", 0, 1),
+        ("melodyne", 1, 0),
+        ("", 0, 0),
+    ] {
+        let value = parse(api.ara2_bind_region_document_json(plugin_id, track_id, region_id));
+        assert_eq!(
+            value["ok"], false,
+            "bind_region plugin_id={plugin_id:?} track_id={track_id} region_id={region_id}"
+        );
+        assert_eq!(
+            value["code"], "invalid_ara2_audio_request",
+            "bind_region plugin_id={plugin_id:?} track_id={track_id} region_id={region_id}"
+        );
+    }
+
+    for (track_id, region_id) in [(0, 1), (1, 0), (0, 0)] {
+        for (operation, value) in [
+            (
+                "ara2_publish_region_pitch_segments_json",
+                parse(api.ara2_publish_region_pitch_segments_json(track_id, region_id)),
+            ),
+            (
+                "ara2_apply_region_pitch_segments_json",
+                parse(api.ara2_apply_region_pitch_segments_json(track_id, region_id)),
+            ),
+        ] {
+            assert_eq!(
+                value["ok"], false,
+                "{operation} track_id={track_id} region_id={region_id}"
+            );
+            assert_eq!(
+                value["code"], "invalid_ara2_audio_request",
+                "{operation} track_id={track_id} region_id={region_id}"
+            );
+        }
+    }
+}

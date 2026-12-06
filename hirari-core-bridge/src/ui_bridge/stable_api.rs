@@ -151,6 +151,26 @@ impl CoreApiV1 {
             .ara2_read_region_audio_json(track_id, region_id, start_frame, frames, channels)
     }
 
+    pub fn ara2_bind_region_document_json(
+        &self,
+        plugin_id: &str,
+        track_id: u32,
+        region_id: u32,
+    ) -> String {
+        self.core
+            .ara2_bind_region_document_json(plugin_id, track_id, region_id)
+    }
+
+    pub fn ara2_publish_region_pitch_segments_json(&self, track_id: u32, region_id: u32) -> String {
+        self.core
+            .ara2_publish_region_pitch_segments_json(track_id, region_id)
+    }
+
+    pub fn ara2_apply_region_pitch_segments_json(&self, track_id: u32, region_id: u32) -> String {
+        self.core
+            .ara2_apply_region_pitch_segments_json(track_id, region_id)
+    }
+
     /// Score a rendered UTAU/vocal take against its intended note plan.
     /// Returns per-note issues suitable for the editor's red/yellow/green UI.
     pub fn analyze_vocal_quality_json(
