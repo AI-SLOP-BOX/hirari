@@ -661,6 +661,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn quantize_region_audio_note_selected_anchors(&self, tid: u32, rid: u32, segment_starts: &[f64], root_note: i32, scale_mask: u16) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_quantize_selected_anchors(host(self), tid, rid, if segment_starts.is_empty() { std::ptr::null() } else { segment_starts.as_ptr() }, segment_starts.len(), root_note, scale_mask, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn quantize_region_audio_note_anchors(&self, tid: u32, rid: u32, root_note: i32, scale_mask: u16) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {

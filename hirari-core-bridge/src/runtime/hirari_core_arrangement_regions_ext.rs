@@ -474,6 +474,63 @@ impl HirariCore {
         })
     }
 
+    /// Snaps the anchor pitch curves of every named segment to the
+    /// project scale, as one undo step. Unknown starts are skipped;
+    /// returns the number of segments whose anchors moved. An empty
+    /// selection is `Some(0)` with no undo entry; invalid starts refuse.
+    pub fn quantize_region_audio_note_selected_anchors(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        let (root_note, scale_mask) = {
+            let tonal = self.tonal.lock().ok()?;
+            (tonal.root_note, tonal.scale_type.scale_mask())
+        };
+        self.engine_opt().and_then(|engine| {
+            engine.quantize_region_audio_note_selected_anchors(tid, rid, segment_starts, root_note, scale_mask)
+        })
+    }
+
+    /// Chromatic-grid variant of
+    /// [`Self::quantize_region_audio_note_selected_anchors`]: snaps the
+    /// named segments' anchor curves to semitones regardless of project key.
+    pub fn quantize_region_audio_note_selected_anchors_chromatic(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.quantize_region_audio_note_selected_anchors(tid, rid, segment_starts, 0, 0xFFF)
+        })
+    }
+
     pub fn quantize_region_audio_note_segment_anchors_chromatic_diagnostic_json(
         &self,
         tid: u32,
@@ -572,6 +629,40 @@ impl HirariCore {
             ),
             None => {
                 "{\"code\":\"audio_note_pitch_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
+    pub fn quantize_region_audio_note_selected_anchors_chromatic_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> String {
+        match self.quantize_region_audio_note_selected_anchors_chromatic(tid, rid, segment_starts) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_selected_anchors_chromatic\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_anchor_quantize_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
+    pub fn quantize_region_audio_note_selected_anchors_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> String {
+        match self.quantize_region_audio_note_selected_anchors(tid, rid, segment_starts) {
+            Some(changed) => format!(
+                "{{\"ok\":true,\"operation\":\"quantize_region_audio_note_selected_anchors\",\"track_id\":{},\"region_id\":{},\"quantized\":{}}}",
+                tid, rid, changed
+            ),
+            None => {
+                "{\"code\":\"audio_note_anchor_quantize_rejected\",\"retryable\":false}".to_owned()
             }
         }
     }
