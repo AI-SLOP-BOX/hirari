@@ -8273,6 +8273,122 @@ fn join_region_audio_note_selected_segments_only_selected() {
     );
 }
 
+// Selected-segments warp: named segments re-bound with anchors
+// rescaled affinely in one undo step, accepted over the final
+// layout. Unknown starts, duplicate sources, and proposals
+// overlapping another segment's final range skip individually.
+#[test]
+fn warp_region_audio_note_selected_segments_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-warp-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("warp-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 5.0, 6.0, 300.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 8.0, 9.0, 400.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.25, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.75, 20.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, 30.0, 0.0));
+
+    let bounds = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| (segment.start_seconds, segment.end_seconds))
+            .collect::<Vec<_>>()
+    };
+    let original = vec![(0.0, 1.0), (2.0, 3.0), (5.0, 6.0), (8.0, 9.0)];
+
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(audio, region_id, &[(0.0, f64::NAN, 2.0)]),
+        None
+    );
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(audio, region_id, &[(0.0, 0.0, 90_000.0)]),
+        None
+    );
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(0, region_id, &[(0.0, 0.0, 2.0)]),
+        None
+    );
+    // C stretches in place, A stretches x2 (anchors .25/.75 -> .5/1.5),
+    // B shrinks x0.5 (anchor 2.5 -> 2.25). Unknown 9.0 skips and the
+    // duplicate A spec is deduped.
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[(5.0, 5.0, 7.0), (9.0, 9.0, 10.0), (0.0, 0.0, 2.0), (2.0, 2.0, 2.5), (0.0, 0.0, 3.0)]
+        ),
+        Some(3)
+    );
+    assert_eq!(bounds(&fixture), vec![(0.0, 2.0), (2.0, 2.5), (5.0, 7.0), (8.0, 9.0)]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].pitch_offset_cents, 100.0);
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5);
+    assert_eq!(segments[0].anchors[0].pitch_cents, 10.0);
+    assert_eq!(segments[0].anchors[1].position_seconds, 1.5);
+    assert_eq!(segments[1].pitch_offset_cents, 200.0);
+    assert_eq!(segments[1].anchors[0].position_seconds, 2.25);
+    assert_eq!(segments[2].pitch_offset_cents, 300.0);
+
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), original, "selected warp must undo in one step");
+    assert_eq!(
+        fixture.document().regions[0].audio_note_segments[0].anchors[0].position_seconds,
+        0.25
+    );
+
+    // Vacated move: A warps into B's original range while B warps
+    // away — final-layout acceptance allows it in any spec order,
+    // and each curve stays with its own segment.
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[(0.0, 2.0, 3.0), (2.0, 3.0, 4.0)]
+        ),
+        Some(2)
+    );
+    assert_eq!(bounds(&fixture), vec![(2.0, 3.0), (3.0, 4.0), (5.0, 6.0), (8.0, 9.0)]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].pitch_offset_cents, 100.0);
+    assert_eq!(segments[0].anchors[0].position_seconds, 2.25);
+    assert_eq!(segments[1].pitch_offset_cents, 200.0);
+    assert_eq!(segments[1].anchors[0].position_seconds, 3.5);
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), original);
+
+    // A proposal overlapping an unmoved segment's range skips.
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(audio, region_id, &[(8.0, 1.5, 2.5)]),
+        Some(0)
+    );
+    assert_eq!(bounds(&fixture), original);
+    // A ~no-op warp counts as unselected.
+    assert_eq!(
+        fixture.core.warp_region_audio_note_selected_segments(audio, region_id, &[(0.0, 0.0, 1.0)]),
+        Some(0)
+    );
+    assert_eq!(bounds(&fixture), original);
+    assert!(
+        fixture
+            .core
+            .warp_region_audio_note_selected_segments_diagnostic_json(audio, region_id, &[(0.0, f64::NAN, 2.0)])
+            .contains("audio_note_selected_segments_warp_rejected")
+    );
+}
+
 // Pitch-curve smoothing: one [1,2,1]/4 pass over anchor deviations per
 // segment (endpoints fixed), as one undo step.
 #[test]

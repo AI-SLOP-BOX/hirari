@@ -806,7 +806,7 @@ pub use note_edits::{
     hirari_region_edit_note_segment, hirari_region_edit_note_move_anchor,
     hirari_region_edit_note_anchor, hirari_region_edit_note_pitch_anchor,
     hirari_region_edit_note_formant_anchor, hirari_region_edit_note_remove,
-    hirari_region_edit_note_clear, hirari_region_edit_note_warp,
+    hirari_region_edit_note_clear, hirari_region_edit_note_warp, hirari_region_edit_note_warp_selected,
     hirari_region_edit_note_quantize, hirari_region_edit_note_split, hirari_region_edit_note_split_selected,
     hirari_region_edit_note_join, hirari_region_edit_note_join_selected, hirari_region_edit_note_smooth,
     hirari_region_edit_note_flatten, hirari_region_edit_note_shift_formant,

@@ -3703,6 +3703,61 @@ impl HirariCore {
         }
     }
 
+    /// Warps each named segment to its spec's `(new_start, new_end)`
+    /// (anchors rescaled affinely, values unchanged), as one undo
+    /// step. Acceptance is over the final layout computed in the
+    /// store: a spec whose proposed range would overlap any other
+    /// segment's final range is skipped individually, so vacated
+    /// moves and swaps succeed regardless of spec order. Unknown
+    /// starts and ~no-op warps skip; malformed specs refuse
+    /// wholesale. Returns the number of segments actually warped.
+    /// An empty selection is `Some(0)` with no undo entry.
+    pub fn warp_region_audio_note_selected_segments(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64, f64)],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if specs.is_empty() {
+            return Some(0);
+        }
+        if specs.iter().any(|&(orig, new_start, new_end)| {
+            !orig.is_finite()
+                || orig < 0.0
+                || !new_start.is_finite()
+                || new_start < 0.0
+                || !new_end.is_finite()
+                || new_end <= new_start
+                || new_end - new_start > 24.0 * 60.0
+        }) {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.warp_region_audio_note_selected_segments(tid, rid, specs)
+        })
+    }
+
+    pub fn warp_region_audio_note_selected_segments_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64, f64)],
+    ) -> String {
+        match self.warp_region_audio_note_selected_segments(tid, rid, specs) {
+            Some(warped) => format!(
+                "{{\"ok\":true,\"operation\":\"warp_region_audio_note_selected_segments\",\"track_id\":{},\"region_id\":{},\"warped\":{}}}",
+                tid, rid, warped
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_segments_warp_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     pub fn remove_region_audio_note_segment_diagnostic_json(
         &self,
         tid: u32,

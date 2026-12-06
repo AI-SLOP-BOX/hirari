@@ -1243,6 +1243,100 @@ pub(crate) unsafe fn vari_store_apply_move_plan(
     changed
 }
 
+/// Applies selected warp plans `(segment_start, new_start, new_end)`:
+/// each named segment's bounds move and its anchors rescale
+/// affinely (values unchanged, anchors never dropped). Acceptance
+/// is over the FINAL layout: every segment's proposed final range
+/// (its spec's range when selected, its current range otherwise) is
+/// computed before anything mutates, and a spec whose proposed
+/// range would overlap any other segment's final range is skipped —
+/// so moves into vacated spots and swaps succeed regardless of spec
+/// order, while mutually overlapping proposals all skip. Indices
+/// are resolved before mutation (a segment's start is its identity;
+/// warping changes the key). Unknown segments, invalid or ~no-op
+/// bounds, and invalid current segments are skipped. Returns the
+/// number of segments actually warped.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_warp_selected(
+    store: *mut HirariRegionVariAudioStore,
+    specs: &[(f64, f64, f64)],
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let segments = &mut (*store).segments;
+    // Final ranges start from current bounds; selected segments
+    // contribute their proposed ranges.
+    let mut finals: Vec<(f64, f64)> = segments
+        .iter()
+        .map(|segment| (segment.value.start_seconds, segment.value.end_seconds))
+        .collect();
+    let mut resolved: Vec<(usize, f64, f64)> = Vec::new();
+    for &(segment_start, new_start, new_end) in specs {
+        if !segment_start.is_finite()
+            || !new_start.is_finite()
+            || !new_end.is_finite()
+            || new_start < 0.0
+            || new_end <= new_start
+        {
+            continue;
+        }
+        let Some(index) = segments
+            .iter()
+            .position(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+        else {
+            continue;
+        };
+        if resolved.iter().any(|(kept, _, _)| *kept == index) {
+            continue;
+        }
+        // A ~no-op warp counts as unselected (final = current).
+        if (segments[index].value.start_seconds - new_start).abs() < 1e-12
+            && (segments[index].value.end_seconds - new_end).abs() < 1e-12
+        {
+            continue;
+        }
+        resolved.push((index, new_start, new_end));
+        finals[index] = (new_start, new_end);
+    }
+    let mut changed = 0;
+    for (index, new_start, new_end) in resolved {
+        let overlaps = finals
+            .iter()
+            .enumerate()
+            .any(|(other, &(start, end))| other != index && new_start < end && start < new_end);
+        if overlaps {
+            continue;
+        }
+        let segment = &mut segments[index];
+        if !segment.value.valid() {
+            continue;
+        }
+        let old_start = segment.value.start_seconds;
+        let old_end = segment.value.end_seconds;
+        let old_span = old_end - old_start;
+        let new_span = new_end - new_start;
+        let scale = new_span / old_span;
+        if !scale.is_finite() || scale <= 0.0 {
+            continue;
+        }
+        for anchor in &mut segment.anchors {
+            anchor.position_seconds = new_start + (anchor.position_seconds - old_start) * scale;
+        }
+        segment.value.start_seconds = new_start;
+        segment.value.end_seconds = new_end;
+        segment.rebuild_prefix();
+        changed += 1;
+    }
+    if changed > 0 {
+        (*store).rebuild_ordered();
+        (*store).rebuild_derived();
+    }
+    changed
+}
+
 /// Applies planned anchor position moves `(old_position, new_position)`
 /// to the segment starting at `segment_start`, then renormalizes the
 /// segment's anchors (sort/dedup/drop out-of-bounds) and rebuilds its

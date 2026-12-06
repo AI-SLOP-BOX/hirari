@@ -388,6 +388,74 @@ pub(in crate::region_edit_host) fn note_warp_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct WarpSelectedContext {
+    specs: Vec<(f64, f64, f64)>,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_warp_selected(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut WarpSelectedContext);
+    context.changed = crate::vari_audio::vari_store_warp_selected(store, &context.specs);
+    true
+}
+
+pub(in crate::region_edit_host) fn note_warp_selected_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    specs: &[(f64, f64, f64)],
+) -> Option<usize> {
+    if track_id == 0 || region_id == 0 {
+        return None;
+    }
+    if specs.iter().any(|&(orig, new_start, new_end)| {
+        !orig.is_finite()
+            || orig < 0.0
+            || !new_start.is_finite()
+            || new_start < 0.0
+            || !new_end.is_finite()
+            || new_end <= new_start
+            || new_end - new_start > 24.0 * 60.0
+    }) {
+        return None;
+    }
+    // Dedupe by original start within the store lookup tolerance so
+    // a repeated start cannot be warped (or counted) twice.
+    let mut deduped: Vec<(f64, f64, f64)> = Vec::new();
+    for &spec in specs {
+        if !deduped.iter().any(|kept| (kept.0 - spec.0).abs() < 1e-9) {
+            deduped.push(spec);
+        }
+    }
+    if deduped.is_empty() {
+        return Some(0);
+    }
+    let name = note_action_name("Warp Audio Pitch Segments", track_id, region_id);
+    let mut context = WarpSelectedContext {
+        specs: deduped,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut WarpSelectedContext as *mut c_void,
+        mutate_warp_selected,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct QuantizeContext {
     root_note: i32,
     scale_mask: u16,
@@ -5402,6 +5470,40 @@ pub unsafe extern "C" fn hirari_region_edit_note_warp(
         new_start,
         new_end,
     )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_warp_selected(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    bounds: *const f64,
+    triples: usize,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if triples > crate::vari_audio::MAX_NOTE_SEGMENTS || (triples > 0 && bounds.is_null()) {
+        return false;
+    }
+    let plan: Vec<(f64, f64, f64)> = if triples == 0 {
+        Vec::new()
+    } else {
+        let flat = unsafe { std::slice::from_raw_parts(bounds, triples * 3) };
+        flat.chunks_exact(3)
+            .map(|chunk| (chunk[0], chunk[1], chunk[2]))
+            .collect()
+    };
+    match note_warp_selected_with(&ops, host, track_id, region_id, &plan) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[no_mangle]
