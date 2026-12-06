@@ -3414,6 +3414,56 @@ impl HirariCore {
         }
     }
 
+    /// Joins each named segment with its immediate successor when
+    /// contiguous, as one undo step. Starts are processed in
+    /// descending order, so a selected contiguous run collapses
+    /// onto its leftmost segment. Detected pitch and offsets become
+    /// duration-weighted averages; anchors merge. Unknown starts,
+    /// missing successors, and non-contiguous successors are
+    /// skipped individually; malformed starts refuse wholesale.
+    /// Returns the number of joins applied. An empty selection is
+    /// `Some(0)` with no undo entry.
+    pub fn join_region_audio_note_selected_segments(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.join_region_audio_note_selected_segments(tid, rid, segment_starts)
+        })
+    }
+
+    pub fn join_region_audio_note_selected_segments_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+    ) -> String {
+        match self.join_region_audio_note_selected_segments(tid, rid, segment_starts) {
+            Some(joined) => format!(
+                "{{\"ok\":true,\"operation\":\"join_region_audio_note_selected_segments\",\"track_id\":{},\"region_id\":{},\"joined\":{}}}",
+                tid, rid, joined
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_segments_join_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     pub fn split_region_audio_note_segment_diagnostic_json(
         &self,
         tid: u32,

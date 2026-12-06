@@ -594,6 +594,82 @@ pub(in crate::region_edit_host) fn note_join_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct JoinSelectedContext {
+    segment_starts: Vec<f64>,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_join_selected(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut JoinSelectedContext);
+    let mut changed = 0;
+    for &segment_start in &context.segment_starts {
+        // Skip-unknown/refused: the store returns false for unknown
+        // starts, missing successors, and non-contiguous successors;
+        // none of those fail the batch or count. Starts arrive
+        // descending, so a selected run collapses onto its leftmost
+        // segment and earlier (smaller) starts still resolve.
+        if crate::vari_audio::vari_store_join_segment(store, segment_start) {
+            changed += 1;
+        }
+    }
+    context.changed = changed;
+    true
+}
+
+pub(in crate::region_edit_host) fn note_join_selected_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: &[f64],
+) -> Option<usize> {
+    if track_id == 0 || region_id == 0 {
+        return None;
+    }
+    if segment_starts
+        .iter()
+        .any(|start| !start.is_finite() || *start < 0.0)
+    {
+        return None;
+    }
+    // Dedupe within the store lookup tolerance so a repeated start
+    // cannot be applied (or counted) twice, then sort descending so
+    // selected contiguous runs collapse leftward in one pass.
+    let mut deduped: Vec<f64> = Vec::new();
+    for &start in segment_starts {
+        if !deduped.iter().any(|kept| (kept - start).abs() < 1e-9) {
+            deduped.push(start);
+        }
+    }
+    if deduped.is_empty() {
+        return Some(0);
+    }
+    deduped.sort_by(|a, b| b.total_cmp(a));
+    let name = note_action_name("Join Audio Pitch Segments", track_id, region_id);
+    let mut context = JoinSelectedContext {
+        segment_starts: deduped,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut JoinSelectedContext as *mut c_void,
+        mutate_join_selected,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct SmoothContext {
     changed: usize,
 }
@@ -5083,6 +5159,37 @@ pub unsafe extern "C" fn hirari_region_edit_note_join(
         return false;
     };
     note_join_with(&ops, host, track_id, region_id, segment_start)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_join_selected(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: *const f64,
+    count: usize,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if count > crate::vari_audio::MAX_NOTE_SEGMENTS || (count > 0 && segment_starts.is_null()) {
+        return false;
+    }
+    let plan: Vec<f64> = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(segment_starts, count).to_vec() }
+    };
+    match note_join_selected_with(&ops, host, track_id, region_id, &plan) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[no_mangle]

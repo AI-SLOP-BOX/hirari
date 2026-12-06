@@ -7984,6 +7984,94 @@ fn join_region_audio_note_segment_merges_contiguous_segments() {
     assert_eq!(segments[1].pitch_offset_cents, 200.0);
 }
 
+// Selected-segments join: named segments join their contiguous
+// successors in one undo step; descending processing collapses a
+// selected run onto its leftmost segment. Unknown starts, missing
+// successors, and gapped successors skip individually.
+#[test]
+fn join_region_audio_note_selected_segments_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-join-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("join-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 10.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 1.0, 2.0, 200.0, 30.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 300.0, 50.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 4.0, 400.0, 70.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 5.0, 6.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 50.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, 80.0, 0.0));
+
+    let bounds = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| (segment.start_seconds, segment.end_seconds))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.join_region_audio_note_selected_segments(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.join_region_audio_note_selected_segments(audio, region_id, &[f64::NAN]),
+        None
+    );
+    assert_eq!(
+        fixture.core.join_region_audio_note_selected_segments(0, region_id, &[0.0]),
+        None
+    );
+    // No successor at 5.0 and unknown 9.0: both skip, nothing changes.
+    assert_eq!(
+        fixture.core.join_region_audio_note_selected_segments(audio, region_id, &[9.0, 5.0]),
+        Some(0)
+    );
+    assert_eq!(bounds(&fixture), vec![(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0), (5.0, 6.0)]);
+    // Reversed order with a duplicate and an unknown: the contiguous
+    // run 0..4 collapses onto its leftmost segment.
+    assert_eq!(
+        fixture.core.join_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[2.0, 9.0, 0.0, 1.0, 1.0]
+        ),
+        Some(3)
+    );
+    assert_eq!(bounds(&fixture), vec![(0.0, 4.0), (5.0, 6.0)]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].pitch_offset_cents, 250.0);
+    assert_eq!(segments[0].formant_offset_cents, 40.0);
+    assert_eq!(segments[0].anchors.len(), 2);
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5);
+    assert_eq!(segments[0].anchors[1].position_seconds, 2.5);
+
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), vec![(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0), (5.0, 6.0)]);
+    assert_eq!(
+        fixture.document().regions[0].audio_note_segments[0].anchors.len(),
+        1,
+        "selected join must undo in one step"
+    );
+
+    // Segment at 3.0 has a gapped successor (5.0), so it skips.
+    assert_eq!(
+        fixture.core.join_region_audio_note_selected_segments(audio, region_id, &[3.0]),
+        Some(0)
+    );
+    assert!(
+        fixture
+            .core
+            .join_region_audio_note_selected_segments_diagnostic_json(audio, region_id, &[f64::NAN])
+            .contains("audio_note_selected_segments_join_rejected")
+    );
+}
+
 // Pitch-curve smoothing: one [1,2,1]/4 pass over anchor deviations per
 // segment (endpoints fixed), as one undo step.
 #[test]
