@@ -26,6 +26,21 @@ pub extern "C" fn hirari_plugin_sandbox_failure_name(code: u8) -> *const c_char 
     name.as_ptr()
 }
 
+/// Remedy hint for a sandbox failure name, appended to user-visible
+/// restore errors so the common `missing-helper` case (e.g. after
+/// `cargo clean`, when the worker binary has not been rebuilt next to
+/// the host) explains itself instead of surfacing a bare code. The
+/// failure names themselves are unchanged: they are matched verbatim
+/// by diagnostics and hydration checks.
+pub(crate) fn sandbox_failure_hint(name: &str) -> Option<&'static str> {
+    match name {
+        "missing-helper" => Some(
+            "build the sandbox worker first (cargo build -p hirari-plugin-protocol --features worker-runtime) or set HIRARI_PLUGIN_HOST_BIN to the hirari-plugin-host-worker binary",
+        ),
+        _ => None,
+    }
+}
+
 /// Status text for the state-mailbox error code.
 #[no_mangle]
 pub extern "C" fn hirari_plugin_sandbox_state_error_name(code: u8) -> *const c_char {
@@ -161,6 +176,16 @@ mod tests {
         }
         let unknown = unsafe { CStr::from_ptr(hirari_plugin_sandbox_failure_name(200)) };
         assert_eq!(unknown.to_str().unwrap(), "unknown-failure");
+    }
+
+    #[test]
+    fn missing_helper_hint_names_the_worker_build_and_env_override() {
+        let hint = sandbox_failure_hint("missing-helper").expect("missing-helper needs a hint");
+        assert!(hint.contains("hirari-plugin-protocol"));
+        assert!(hint.contains("worker-runtime"));
+        assert!(hint.contains("HIRARI_PLUGIN_HOST_BIN"));
+        assert_eq!(sandbox_failure_hint("process-failed"), None);
+        assert_eq!(sandbox_failure_hint(""), None);
     }
 
     #[test]

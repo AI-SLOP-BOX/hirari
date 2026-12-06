@@ -517,6 +517,10 @@ fn resolve_helper_path() -> Option<String> {
     // unit tests run out of `target/<profile>/deps`, one level below the
     // worker binary; without the parent lookup every sandbox test reports
     // `missing-helper` even though the binary was built next to it.
+    // After `cargo clean` the worker is absent from both directories;
+    // restore errors then carry a hint (see `sandbox_failure_hint` in
+    // plugin_sandbox_status_text) naming the worker build command and
+    // the HIRARI_PLUGIN_HOST_BIN override above.
     let executable = std::env::current_exe().ok()?;
     let siblings = [executable.parent()?, executable.parent()?.parent()?];
     for directory in siblings {

@@ -170,6 +170,11 @@ impl HirariCore {
                         } else {
                             admission
                         };
+                        let admission =
+                            match crate::plugin_sandbox_status_text::sandbox_failure_hint(&admission) {
+                                Some(hint) => format!("{admission} ({hint})"),
+                                None => admission,
+                            };
                         return Err(rollback_error(anyhow::anyhow!(
                             "native engine failed to restore sandbox plugin {plugin_index} on track {}: {}",
                             track.id, admission
@@ -208,6 +213,12 @@ impl HirariCore {
                                 "state-unavailable".to_owned()
                             } else {
                                 state_error
+                            };
+                            let state_error = match crate::plugin_sandbox_status_text::sandbox_failure_hint(
+                                &state_error,
+                            ) {
+                                Some(hint) => format!("{state_error} ({hint})"),
+                                None => state_error,
                             };
                             return Err(rollback_error(anyhow::anyhow!(
                                 "native engine failed to restore sandbox plugin state {plugin_index} on track {}: {}",
