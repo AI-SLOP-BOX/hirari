@@ -739,6 +739,79 @@ pub(in crate::region_edit_host) fn note_smooth_segment_formant_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct SmoothSelectedFormantContext {
+    segment_starts: Vec<f64>,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_smooth_selected_formant(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut SmoothSelectedFormantContext);
+    let mut changed = 0;
+    for &segment_start in &context.segment_starts {
+        // Skip-unknown: unknown starts (None) and segments that
+        // cannot change (Some(false)) neither fail the batch nor count.
+        if crate::vari_audio::vari_store_smooth_segment_formant_anchors(store, segment_start)
+            == Some(true)
+        {
+            changed += 1;
+        }
+    }
+    context.changed = changed;
+    true
+}
+
+pub(in crate::region_edit_host) fn note_smooth_selected_formant_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: &[f64],
+) -> Option<usize> {
+    if track_id == 0 || region_id == 0 {
+        return None;
+    }
+    if segment_starts
+        .iter()
+        .any(|start| !start.is_finite() || *start < 0.0)
+    {
+        return None;
+    }
+    // Dedupe within the store lookup tolerance so a repeated start
+    // cannot be applied (or counted) twice.
+    let mut deduped: Vec<f64> = Vec::new();
+    for &start in segment_starts {
+        if !deduped.iter().any(|kept| (kept - start).abs() < 1e-9) {
+            deduped.push(start);
+        }
+    }
+    if deduped.is_empty() {
+        return Some(0);
+    }
+    let name = note_action_name("Smooth Audio Formant Segments", track_id, region_id);
+    let mut context = SmoothSelectedFormantContext {
+        segment_starts: deduped,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut SmoothSelectedFormantContext as *mut c_void,
+        mutate_smooth_selected_formant,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct FlattenSegmentPitchContext {
     segment_start: f64,
     changed: usize,
@@ -3042,6 +3115,37 @@ pub unsafe extern "C" fn hirari_region_edit_note_smooth_segment_formant(
         return false;
     };
     match note_smooth_segment_formant_with(&ops, host, track_id, region_id, segment_start) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_smooth_selected_formant(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: *const f64,
+    count: usize,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if count > crate::vari_audio::MAX_NOTE_SEGMENTS || (count > 0 && segment_starts.is_null()) {
+        return false;
+    }
+    let plan: Vec<f64> = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(segment_starts, count).to_vec() }
+    };
+    match note_smooth_selected_formant_with(&ops, host, track_id, region_id, &plan) {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };

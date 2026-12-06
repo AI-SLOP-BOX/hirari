@@ -5982,6 +5982,99 @@ fn smooth_region_audio_note_selected_pitch_only_selected_segments() {
     );
 }
 
+// Selected-segments formant smoothing: only named segments' interior
+// formant anchors move (endpoints/pitch untouched), in one undo step;
+// unknown starts skip, duplicates apply once, short segments report 0.
+#[test]
+fn smooth_region_audio_note_selected_formant_only_selected_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-formant-smooth-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-formant-smooth-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 0.0, 100.0));
+    for (start, position, pitch, formant) in [
+        (0.0, 0.1, 10.0, 0.0),
+        (0.0, 0.5, 20.0, 100.0),
+        (0.0, 0.9, 30.0, 0.0),
+        (2.0, 2.1, 0.0, 0.0),
+        (2.0, 2.5, 0.0, 100.0),
+        (2.0, 2.9, 0.0, 0.0),
+        (4.0, 4.25, 0.0, 0.0),
+        (4.0, 4.75, 0.0, 100.0),
+    ] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, start, position, pitch, formant));
+    }
+    let formants_of = |fixture: &CoreProjectLoadFixture, segment: usize| {
+        fixture.document().regions[0].audio_note_segments[segment]
+            .anchors
+            .iter()
+            .map(|anchor| anchor.formant_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_selected_formant(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_selected_formant(audio, region_id, &[f64::NAN]),
+        None
+    );
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_selected_formant(0, region_id, &[0.0]),
+        None
+    );
+    assert_eq!(
+        fixture
+            .core
+            .smooth_region_audio_note_selected_formant(audio, region_id, &[0.0, 9.0, 2.0, 0.0, 4.0]),
+        Some(2)
+    );
+    assert_eq!(formants_of(&fixture, 0), vec![0.0, 50.0, 0.0]);
+    assert_eq!(formants_of(&fixture, 1), vec![0.0, 50.0, 0.0]);
+    assert_eq!(formants_of(&fixture, 2), vec![0.0, 100.0], "short segment unchanged");
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let pitches: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    assert_eq!(pitches, vec![10.0, 20.0, 30.0], "pitch anchors untouched");
+
+    fixture.core.undo();
+    assert_eq!(formants_of(&fixture, 0), vec![0.0, 100.0, 0.0]);
+    assert_eq!(formants_of(&fixture, 1), vec![0.0, 100.0, 0.0]);
+
+    assert_eq!(
+        fixture
+            .core
+            .smooth_region_audio_note_selected_formant(audio, region_id, &[0.0, 2.0]),
+        Some(2)
+    );
+    assert_eq!(
+        fixture
+            .core
+            .smooth_region_audio_note_selected_formant(audio, region_id, &[9.0]),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .smooth_region_audio_note_selected_formant_diagnostic_json(audio, region_id, &[f64::NAN])
+            .contains("audio_note_selected_formant_smooth_rejected")
+    );
+}
+
 // Per-segment formant smoothing mirrors pitch smoothing: only the
 // named segment's interior formant anchors move (endpoints and pitch
 // anchors untouched), short segments report zero, unknown segments
