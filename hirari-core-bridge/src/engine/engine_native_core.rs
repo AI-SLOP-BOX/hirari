@@ -678,8 +678,9 @@ impl HirariUnifiedEngine {
 impl Drop for HirariUnifiedEngine {
     fn drop(&mut self) {
         // Async region jobs hold the engine host pointer; join them before any
-        // store they may still reach is destroyed.
-        crate::region_jobs::hirari_region_jobs_shutdown();
+        // store they may still reach is destroyed. Scoped to this host so
+        // other live engines keep their queued jobs (hirari#13).
+        unsafe { crate::region_jobs::hirari_region_jobs_shutdown_for_host(self.host()) };
         // Rust keys cached peaks by engine address; a later engine may reuse it.
         unsafe { crate::region_audio::hirari_region_waveform_clear(self.host()) };
         self.shutdown();

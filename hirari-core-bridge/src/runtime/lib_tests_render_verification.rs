@@ -781,6 +781,47 @@ fn queued_region_import_commits_and_undoes_as_one_step() {
     let _ = std::fs::remove_file(&wav_path);
 }
 
+// Dropping one engine joins only its own region jobs: the registries are
+// process-global, so a global drain on teardown would delete another
+// engine's live import ticket (hirari#13).
+#[test]
+fn dropping_another_engine_keeps_this_engines_queued_import() {
+    let _guard = native_engine_test_guard();
+    let engine_b = crate::new_audio_engine();
+    let b = &*engine_b;
+    let wav_path = std::env::temp_dir().join(format!(
+        "hirari-queued-import-survives-peer-drop-{}.wav",
+        std::process::id()
+    ));
+    write_test_tone_wav(&wav_path, 48_000, 4_800);
+    let source = wav_path.to_str().unwrap();
+    let track = b.add_track(0);
+    assert_ne!(track, 0);
+
+    let ticket = b.queue_region_import(track, source, 0);
+    assert_ne!(ticket, 0, "queue must return a ticket");
+
+    // Create and drop an unrelated engine while B's import is queued.
+    // Its teardown must not touch B's registry entries.
+    {
+        let engine_a = crate::new_audio_engine();
+        let _a = &*engine_a;
+        drop(engine_a);
+    }
+
+    let mut status = 0u8;
+    for _ in 0..5_000 {
+        status = b.complete_region_import(ticket);
+        if status != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(status, 1, "queued import must survive the peer drop and apply");
+
+    let _ = std::fs::remove_file(&wav_path);
+}
+
 // Pitch analysis is a Rust job (region_jobs.rs) that retains the track for the
 // worker and records the before/after note tables as one undo pair.
 #[test]

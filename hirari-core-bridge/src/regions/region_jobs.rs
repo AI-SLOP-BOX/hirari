@@ -233,22 +233,44 @@ pub unsafe extern "C" fn hirari_region_jobs_clear(host: *mut c_void) {
     }
 }
 
-/// Joins every worker before the engine is destroyed. No job may outlive the
-/// host pointer it was created with.
+/// Joins this engine's workers before it is destroyed. No job may outlive
+/// the host pointer it was created with. Scoped to the dying host: the
+/// registries are process-global, so draining every engine's jobs here
+/// would delete live tickets belonging to other engines (hirari#13).
+///
+/// # Safety
+/// `host` must be the handle the installed region host ops expect.
 #[no_mangle]
-pub extern "C" fn hirari_region_jobs_shutdown() {
+pub unsafe extern "C" fn hirari_region_jobs_shutdown_for_host(host: *mut c_void) {
+    let key = host_key(host);
     let import_threads = match import_registry().lock() {
-        Ok(mut registry) => registry
-            .drain()
-            .map(|(_, job)| job.thread.lock().ok().and_then(|mut slot| slot.take()))
-            .collect::<Vec<_>>(),
+        Ok(mut registry) => {
+            let keys: Vec<_> = registry
+                .keys()
+                .filter(|(registry_host, _)| *registry_host == key)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .map(|entry| registry.remove(&entry))
+                .flatten()
+                .map(|job| job.thread.lock().ok().and_then(|mut slot| slot.take()))
+                .collect::<Vec<_>>()
+        }
         Err(_) => Vec::new(),
     };
     let pitch_threads = match pitch_registry().lock() {
-        Ok(mut registry) => registry
-            .drain()
-            .map(|(_, job)| job.thread.lock().ok().and_then(|mut slot| slot.take()))
-            .collect::<Vec<_>>(),
+        Ok(mut registry) => {
+            let keys: Vec<_> = registry
+                .keys()
+                .filter(|(registry_host, _)| *registry_host == key)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .map(|entry| registry.remove(&entry))
+                .flatten()
+                .map(|job| job.thread.lock().ok().and_then(|mut slot| slot.take()))
+                .collect::<Vec<_>>()
+        }
         Err(_) => Vec::new(),
     };
     for thread in import_threads.into_iter().chain(pitch_threads) {
