@@ -4883,6 +4883,154 @@ fn quantize_region_audio_note_segment_pitch_chromatic_only_that_segment() {
     assert_eq!(offsets(&fixture), vec![1400.0, 40.0]);
 }
 
+// Selected-segments batch quantize: only named segments snap, in one
+// undo step; unknown starts skip, duplicates apply once, an empty
+// selection is Some(0) with no undo entry.
+#[test]
+fn quantize_region_audio_note_selected_pitch_only_selected_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-quantize-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-quantize-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 40.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 40.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_selected_pitch(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_selected_pitch(audio, region_id, &[f64::NAN]),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_selected_pitch(audio, region_id, &[-1.0]),
+        None
+    );
+    assert_eq!(
+        fixture.core.quantize_region_audio_note_selected_pitch(0, region_id, &[0.0]),
+        None
+    );
+
+    // Reversed order, an unknown start, a duplicate, and an
+    // in-tolerance duplicate: segments 0 and 2 snap once each.
+    assert_eq!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch(audio, region_id, &[2.0, 0.0, 9.0, 0.0, 2.0 + 5e-10]),
+        Some(2)
+    );
+    assert_eq!(offsets(&fixture), vec![0.0, 200.0, 40.0]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].pitch_cents, 25.0, "anchor deviation rides along");
+
+    // The whole batch is a single undo step.
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![40.0, 100.0, 40.0]);
+
+    assert_eq!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch(audio, region_id, &[0.0, 2.0]),
+        Some(2)
+    );
+    assert_eq!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch(audio, region_id, &[0.0, 2.0]),
+        Some(0),
+        "already on-scale segments must not count again"
+    );
+    assert_eq!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch(audio, region_id, &[9.0]),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch_diagnostic_json(audio, region_id, &[f64::NAN])
+            .contains("audio_note_pitch_quantize_rejected")
+    );
+}
+
+// Chromatic selected quantize snaps to the semitone grid regardless
+// of project key; unknown starts skip.
+#[test]
+fn quantize_region_audio_note_selected_pitch_chromatic_only_selected_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-selected-chromatic");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-selected-chromatic-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 1340.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 40.0, 0.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.pitch_offset_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch_chromatic(audio, region_id, &[0.0, 9.0]),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![1300.0, 40.0]);
+
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![1340.0, 40.0]);
+
+    assert_eq!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch(audio, region_id, &[0.0]),
+        Some(1)
+    );
+    assert_eq!(offsets(&fixture), vec![1400.0, 40.0]);
+    assert_eq!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch_chromatic(audio, region_id, &[]),
+        Some(0)
+    );
+    assert!(
+        fixture
+            .core
+            .quantize_region_audio_note_selected_pitch_chromatic_diagnostic_json(audio, region_id, &[0.0])
+            .contains("quantize_region_audio_note_selected_pitch_chromatic")
+    );
+}
+
 // Per-segment formant shift: one segment's offset moves (clamped),
 // the neighbour stays, saturated shifts report zero.
 #[test]
