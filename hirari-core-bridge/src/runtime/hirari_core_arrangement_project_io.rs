@@ -673,18 +673,45 @@ impl HirariCore {
     /// generation is numeric, so callers cannot make this API escape the
     /// project's own `.bak.N` recovery set.
     pub fn restore_project_backup(&self, path: &str, generation: u32) -> bool {
+        self.restore_project_backup_cancellable(
+            path,
+            generation,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .is_ok()
+    }
+
+    /// Cancellable backup restore with the same boundary semantics as
+    /// `load_project_with_outcome_cancellable`: the flag is checked at
+    /// entry (before the `.before-restore` snapshot, so a pre-cancelled
+    /// call is side-effect free), after the rollback checkpoint
+    /// (nothing mutated yet), and between/after the native-load and
+    /// sidecar stages. A cancel observed after mutation flows through
+    /// the same rollback tail as a restore failure and reports
+    /// `Cancelled` only when rollback completed. JSON (v2) candidates
+    /// divert to the cancellable v2 load. The native reader and the
+    /// checkpoint save themselves remain uninterruptible.
+    pub(crate) fn restore_project_backup_cancellable(
+        &self,
+        path: &str,
+        generation: u32,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), ProjectLoadFailure> {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ProjectLoadFailure::Cancelled);
+        }
         if path.trim().is_empty() {
-            return false;
+            return Err(ProjectLoadFailure::InvalidPath);
         }
         let Ok(candidates) = crate::persistence::PersistenceOrchestrator::recovery_candidates(path)
         else {
-            return false;
+            return Err(ProjectLoadFailure::ProjectNotFound);
         };
         let Some(candidate) = candidates
             .into_iter()
             .find(|candidate| candidate.generation == generation)
         else {
-            return false;
+            return Err(ProjectLoadFailure::ProjectNotFound);
         };
         // Preserve the currently open project before any restore is attempted.
         // A restore request can fail after this point (an unreadable or
@@ -701,33 +728,39 @@ impl HirariCore {
         }
         if first_non_whitespace_byte(&candidate.path) == Some(b'{') {
             return self
-                .load_project_v2(candidate.path.to_string_lossy().as_ref())
-                .is_ok();
+                .load_project_v2_cancellable(candidate.path.to_string_lossy().as_ref(), cancel)
+                .map_err(|_| {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        ProjectLoadFailure::Cancelled
+                    } else {
+                        ProjectLoadFailure::ProjectRejected
+                    }
+                });
         }
         if !has_arua_project_header(&candidate.path) {
-            return false;
+            return Err(ProjectLoadFailure::ProjectRejected);
         }
         let Ok(_project_transaction) = self.project_transaction.lock() else {
-            return false;
+            return Err(ProjectLoadFailure::ProjectRejected);
         };
         let Some(engine) = self.engine_opt() else {
-            return false;
+            return Err(ProjectLoadFailure::ProjectRejected);
         };
         let candidate_comping_path = format!("{path}.comping.json.bak.{generation}");
         let candidate_midi_path = format!("{path}.midi-events.json.bak.{generation}");
         let candidate_comping = match std::fs::read_to_string(candidate_comping_path) {
             Ok(value) if serde_json::from_str::<serde_json::Value>(&value).is_ok() => value,
-            Ok(_) => return false,
+            Ok(_) => return Err(ProjectLoadFailure::ProjectRejected),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 "{\"takes\":[],\"current_comp\":[]}".to_owned()
             }
-            Err(_) => return false,
+            Err(_) => return Err(ProjectLoadFailure::ProjectRejected),
         };
         let candidate_midi = match std::fs::read_to_string(candidate_midi_path) {
             Ok(value) if serde_json::from_str::<serde_json::Value>(&value).is_ok() => value,
-            Ok(_) => return false,
+            Ok(_) => return Err(ProjectLoadFailure::ProjectRejected),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => "[]".to_owned(),
-            Err(_) => return false,
+            Err(_) => return Err(ProjectLoadFailure::ProjectRejected),
         };
         let rollback_path = std::env::temp_dir().join(format!(
             "hirari-backup-restore-{}-{}.native",
@@ -740,28 +773,57 @@ impl HirariCore {
         let rollback_path_text = rollback_path.to_string_lossy().into_owned();
         if !engine.save_project(&rollback_path_text) {
             let _ = std::fs::remove_file(&rollback_path);
-            return false;
+            return Err(ProjectLoadFailure::CheckpointFailed);
         }
         let previous_comping = self.comping_snapshot_json();
         let previous_midi = self.midi_events_json();
-        let restored = engine.load_project(candidate.path.to_string_lossy().as_ref())
-            && self.restore_comping_snapshot_json(&candidate_comping)
-            && self.set_midi_events_json(&candidate_midi);
-        if restored {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&rollback_path);
+            return Err(ProjectLoadFailure::Cancelled);
+        }
+        let mut cancelled = false;
+        let mut stage_ok = engine.load_project(candidate.path.to_string_lossy().as_ref());
+        if stage_ok {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                cancelled = true;
+                stage_ok = false;
+            } else {
+                stage_ok = self.restore_comping_snapshot_json(&candidate_comping);
+            }
+        }
+        if stage_ok {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                cancelled = true;
+                stage_ok = false;
+            } else {
+                stage_ok = self.set_midi_events_json(&candidate_midi);
+            }
+        }
+        if stage_ok && cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            cancelled = true;
+            stage_ok = false;
+        }
+        if stage_ok {
             // Same reasoning as `load_project_with_outcome`: a restored ARUA
             // generation has no note fields, so any notes still scheduled are
             // the previously open project's. Rolling back below does not need
             // to restore them because nothing was cleared on failure.
             self.clear_midi_notes();
             let _ = std::fs::remove_file(&rollback_path);
-            return true;
+            return Ok(());
         }
         let native_restored = engine.load_project(&rollback_path_text);
         let comping_restored = self.restore_comping_snapshot_json(&previous_comping);
         let midi_restored = self.set_midi_events_json(&previous_midi);
         let _ = std::fs::remove_file(&rollback_path);
-        let _rollback_complete =
-            project_load_rollback_complete(native_restored, comping_restored, midi_restored);
-        false
+        if project_load_rollback_complete(native_restored, comping_restored, midi_restored) {
+            if cancelled {
+                Err(ProjectLoadFailure::Cancelled)
+            } else {
+                Err(ProjectLoadFailure::ProjectRejected)
+            }
+        } else {
+            Err(ProjectLoadFailure::RollbackFailed)
+        }
     }
 }

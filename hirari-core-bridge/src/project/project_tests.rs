@@ -326,6 +326,75 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_backup_restore_leaves_the_previous_project_intact() {
+        use crate::ProjectLoadFailure;
+
+        let native = temp_path("legacy-native-restore-cancelled");
+        let native_text = native.to_string_lossy().into_owned();
+        let before_restore = format!("{native_text}.before-restore");
+        let _ = std::fs::remove_file(&before_restore);
+        {
+            let producer = crate::HirariCore::new_offline().expect("offline core initializes");
+            let track = producer.add_midi_track();
+            assert!(producer.set_midi_note_lyric(track, 74, 100, 0, 24_000, "backup note"));
+            assert!(producer.save_project_legacy_native(&native_text));
+            // Second save rotates the first into `.bak.1`.
+            assert!(producer.save_project_legacy_native(&native_text));
+        }
+        assert!(std::path::Path::new(&format!("{native_text}.bak.1")).is_file());
+
+        let core = crate::HirariCore::new_offline().expect("offline core initializes");
+        let track = core.add_midi_track();
+        assert!(core.set_midi_note_lyric(track, 67, 100, 0, 24_000, "other project"));
+        let before_layout = core.get_project_layout_json();
+
+        // Pre-cancelled: refuse at entry, before the `.before-restore`
+        // snapshot and without mutating the open project.
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            core.restore_project_backup_cancellable(&native_text, 1, &cancel),
+            Err(ProjectLoadFailure::Cancelled),
+        );
+        assert!(!std::path::Path::new(&before_restore).exists());
+        assert_eq!(core.get_project_layout_json(), before_layout);
+        let snapshot = core
+            .project_document_snapshot_v2("After cancel", 120.0)
+            .expect("snapshot works");
+        assert_eq!(snapshot.midi_notes.len(), 1);
+        assert_eq!(snapshot.midi_notes[0].lyric, "other project");
+
+        // Unknown generation: not found, still no snapshot taken.
+        cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            core.restore_project_backup_cancellable(&native_text, 99, &cancel),
+            Err(ProjectLoadFailure::ProjectNotFound),
+        );
+        assert!(!std::path::Path::new(&before_restore).exists());
+
+        // Unset flag: ordinary restore is unchanged (an ARUA generation
+        // carries no notes, so they are dropped on commit).
+        assert!(core
+            .restore_project_backup_cancellable(&native_text, 1, &cancel)
+            .is_ok());
+        assert!(std::path::Path::new(&before_restore).is_file());
+        assert_eq!(
+            core.project_document_snapshot_v2("After restore", 120.0)
+                .expect("snapshot works")
+                .midi_notes
+                .len(),
+            0,
+        );
+        // The pre-existing bool wrapper stays compatible.
+        assert!(core.restore_project_backup(&native_text, 1));
+
+        let _ = std::fs::remove_file(&native);
+        let _ = std::fs::remove_file(format!("{native_text}.bak.1"));
+        let _ = std::fs::remove_file(&before_restore);
+        let _ = std::fs::remove_file(format!("{native_text}.comping.json"));
+        let _ = std::fs::remove_file(format!("{native_text}.midi-events.json"));
+    }
+
+    #[test]
     fn track_rename_and_remove_preserve_document_invariants() {
         let mut document = ProjectDocument::from_layout_json("Ops", 120.0, 48_000.0, "[]").unwrap();
         let first = document.add_track("Audio", "Audio").unwrap();
