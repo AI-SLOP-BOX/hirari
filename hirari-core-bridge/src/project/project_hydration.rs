@@ -152,6 +152,7 @@ impl ProjectDocument {
                     source_offset: region.source_offset,
                     base_source_offset: region.base_source_offset,
                     base_length: region.base_length,
+                    base_start: region.base_start,
                     muted: region.muted,
                     locked: region.locked,
                     clip_gain: region.clip_gain,

@@ -303,6 +303,13 @@ pub struct ProjectRegion {
     pub base_source_offset: u64,
     #[serde(default)]
     pub base_length: u64,
+    /// Untrimmed timeline origin (samples) the layout writer emits as
+    /// `base_start`. `None` only for legacy documents written before
+    /// the field was carried by the JSON document path; the loader
+    /// re-derives it for those (lossy after slip edits, hence the
+    /// stored value is authoritative when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_start: Option<u64>,
     pub muted: bool,
     /// A locked region refuses geometry edits in the engine. The flag is part
     /// of the region's editable state, so it has to be written or the lock is
@@ -562,6 +569,8 @@ struct LayoutRegion {
     base_source_offset: u64,
     #[serde(default)]
     base_length: u64,
+    #[serde(default)]
+    base_start: Option<u64>,
     #[serde(default)]
     muted: bool,
     #[serde(default)]

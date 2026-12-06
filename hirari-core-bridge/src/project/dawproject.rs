@@ -447,6 +447,7 @@ mod tests {
             source_offset: 0,
             base_source_offset: 0,
             base_length: 4_800,
+            base_start: Some(0),
             muted: false,
             locked: false,
             clip_gain: 0.5,

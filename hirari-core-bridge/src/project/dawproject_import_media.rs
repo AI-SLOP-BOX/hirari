@@ -494,6 +494,7 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                             source_offset,
                             base_source_offset: source_offset,
                             base_length: source_frames,
+                            base_start: Some(start_sample),
                             muted: clip
                                 .attribute("enable")
                                 .and_then(parse_bool)

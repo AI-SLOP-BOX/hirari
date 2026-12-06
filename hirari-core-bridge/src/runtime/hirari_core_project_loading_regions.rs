@@ -90,9 +90,6 @@ impl HirariCore {
                 .map_err(rollback_error)?;
             used_native_region_ids.insert(native_region.id);
             native_region_ids.insert(region.id, native_region.id);
-            let source_trim = region
-                .source_offset
-                .saturating_sub(region.base_source_offset);
             let source_rate = if native_region.source_sample_rate == 0 {
                 if region.source_sample_rate == 0 {
                     sample_rate as f64
@@ -102,15 +99,27 @@ impl HirariCore {
             } else {
                 f64::from(native_region.source_sample_rate)
             };
-            let source_per_timeline = region.warp_ratio * source_rate / sample_rate as f64;
-            let timeline_trim = (source_trim as f64 / source_per_timeline).ceil();
-            if !timeline_trim.is_finite() || timeline_trim < 0.0 ||
-                timeline_trim > region.start as f64 {
-                return Err(rollback_error(anyhow::anyhow!(
-                    "region {} trim exceeds its timeline position", region.id
-                )));
-            }
-            let base_start = region.start - timeline_trim as u64;
+            // The stored origin is authoritative when the document
+            // carries one: deriving it from the source trim absorbs
+            // slip edits (which move source_offset but not start or
+            // base_start) into the untrimmed origin. Legacy documents
+            // without the field fall back to the derivation.
+            let base_start = if let Some(stored_base_start) = region.base_start {
+                stored_base_start
+            } else {
+                let source_trim = region
+                    .source_offset
+                    .saturating_sub(region.base_source_offset);
+                let source_per_timeline = region.warp_ratio * source_rate / sample_rate as f64;
+                let timeline_trim = (source_trim as f64 / source_per_timeline).ceil();
+                if !timeline_trim.is_finite() || timeline_trim < 0.0 ||
+                    timeline_trim > region.start as f64 {
+                    return Err(rollback_error(anyhow::anyhow!(
+                        "region {} trim exceeds its timeline position", region.id
+                    )));
+                }
+                region.start - timeline_trim as u64
+            };
             if !engine.move_region(native_track_id, native_region.id, base_start as f64) {
                 return Err(rollback_error(anyhow::anyhow!(
                     "native engine failed to restore region origin {}", region.id

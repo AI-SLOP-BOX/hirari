@@ -8017,6 +8017,69 @@ fn backup_restore_worker_restores_generation_and_refuses_concurrent_start() {
     assert!(layout_text.contains("gen-one"), "gen-one must survive either outcome: {layout_text}");
 }
 
+// Region.base_start must round-trip through the JSON document path:
+// a slip edit moves source_offset without touching start/base_start,
+// so re-deriving the origin from the trim on load would absorb the
+// slip into the untrimmed origin. Legacy documents without the field
+// still load through the derivation.
+#[test]
+fn slipped_region_base_start_survives_document_round_trip() {
+    let fixture = CoreProjectLoadFixture::new("region-base-start");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("base-start-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 9_600);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 48_000.0));
+    let mut document = fixture.document();
+    assert_eq!(document.regions.len(), 1);
+    assert_eq!(document.regions[0].start, 48_000);
+    // Slip the source window by 2400 samples (and trim the region to
+    // 4800 so the slipped window stays inside the 9600-frame source);
+    // timeline position and untrimmed origin stay put.
+    document.regions[0].length = 4_800;
+    document.regions[0].source_length = 4_800;
+    document.regions[0].source_offset = 2_400;
+    document.regions[0].base_start = Some(48_000);
+    document.save_atomic(&fixture.path).unwrap();
+
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    assert_eq!(loaded.regions[0].base_start, Some(48_000));
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("stored base_start load must succeed");
+    let after = fixture.document();
+    // The loader re-anchors the window at stored origin + timeline
+    // trim; the 2400-sample slip at 48k source / 44.1k engine rate is
+    // a 2205-sample timeline trim.
+    assert_eq!(
+        after.regions[0].start,
+        48_000 + 2_205,
+        "window must anchor at the stored origin plus the timeline trim"
+    );
+    assert_eq!(after.regions[0].base_start, Some(48_000));
+    assert_eq!(after.regions[0].source_offset, 2_400);
+
+    // Legacy shape (no base_start key): derivation still loads. The
+    // engine's trim application re-anchors the window, so for this
+    // shape the derived load lands where the stored load did — the
+    // stored field's value is in snapshot fidelity for later edits.
+    let mut legacy = fixture.document();
+    legacy.regions[0].base_start = None;
+    legacy.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("legacy derivation load must succeed");
+    let legacy_after = fixture.document();
+    assert_eq!(legacy_after.regions[0].base_start, Some(48_000));
+    assert_eq!(legacy_after.regions[0].start, after.regions[0].start);
+    assert_eq!(legacy_after.regions[0].source_offset, 2_400);
+}
+
 // Segment split: one segment becomes two at the cut, anchors partition
 // across the halves, out-of-range cuts are refused, and the split is a
 // single undo step.

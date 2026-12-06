@@ -30,6 +30,7 @@
                 source_offset: 0,
                 base_source_offset: 0,
                 base_length: 1,
+                base_start: Some(0),
                 muted: false,
                 locked: false,
                 clip_gain: 1.0,
