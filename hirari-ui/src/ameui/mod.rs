@@ -657,6 +657,14 @@ pub struct HirariAmeApp {
     send_gain: State<f32>,
     send_pre: State<bool>,
     send_enabled: State<bool>,
+    /// Sidechain key-source track index (into the full track list).
+    sidechain_source: State<u32>,
+    /// Sidechain destination track index (hosts the keyed plugin).
+    sidechain_dest: State<u32>,
+    /// Sidechain plugin slot index on the destination track.
+    sidechain_plugin: State<u32>,
+    /// Sidechain tap point: 0=PreFX, 1=PostFX, 2=PostFader.
+    sidechain_tap: State<u32>,
     /// Video monitor (Z_VideoMonitor parity): raw RGBA frames from
     /// the engine, uploaded to a reusable canvas texture on the draw path
     /// (not on the poll), revision-tracked like the waveform upload.
@@ -1097,6 +1105,10 @@ pub fn create_app(
         send_gain: context.state(0.5f32),
         send_pre: context.state(false),
         send_enabled: context.state(false),
+        sidechain_source: context.state(0u32),
+        sidechain_dest: context.state(0u32),
+        sidechain_plugin: context.state(0u32),
+        sidechain_tap: context.state(2u32),
         show_video: context.state(false),
         arrange_geometry: arrange_canvas_geometry(0.0, 0.0, 128.0, 0, 1.0, 0.0),
         mixer_gesture: None,
