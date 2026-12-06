@@ -6,6 +6,9 @@ impl HirariAmeApp {
         let Some(core) = self.core.clone() else {
             return;
         };
+        if self.poll_project_load(&core) {
+            return;
+        }
         if self.poll_freeze(&core) {
             return;
         }

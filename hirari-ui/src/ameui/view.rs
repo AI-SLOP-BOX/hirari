@@ -1509,6 +1509,16 @@ impl App for HirariAmeApp {
     }
 
     fn on_event(&mut self, event: &AmeEvent) {
+        if self.project_load_request.get().is_some() {
+            match event {
+                AmeEvent::ActionInvoked { action_id, .. } if action_id == "project_load.cancel" => {
+                    self.cancel_project_load();
+                    return;
+                }
+                AmeEvent::AppMessage(_) | AmeEvent::Resized { .. } => {}
+                _ => return,
+            }
+        }
         if self.freeze_track_name.get().is_some() {
             match event {
                 AmeEvent::ActionInvoked { action_id, .. } if action_id == "freeze.cancel" => {
@@ -1587,6 +1597,12 @@ impl App for HirariAmeApp {
     /// framework only calls this with no text editor focused, so the
     /// lyric field keeps Space/L as text input.
     fn on_shortcut(&mut self, key: &str, modifiers: KeyModifiers) -> bool {
+        if self.project_load_request.get().is_some() {
+            if key == "Named(Escape)" {
+                self.cancel_project_load();
+            }
+            return true;
+        }
         if self.freeze_track_name.get().is_some() {
             if key == "Named(Escape)" {
                 self.cancel_freeze();
@@ -1822,7 +1838,17 @@ impl App for HirariAmeApp {
 
     fn view(&mut self) -> View {
         let workspace = self.describe();
-        if let Some(name) = self.freeze_track_name.get() {
+        if let Some((path, _)) = self.project_load_request.get() {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "project".to_owned());
+            View::Overlay {
+                base: Box::new(workspace),
+                foreground: Box::new(View::Center(vec![self.project_load_progress_view(name)])),
+                dismiss_action_id: None,
+            }
+        } else if let Some(name) = self.freeze_track_name.get() {
             View::Overlay {
                 base: Box::new(workspace),
                 foreground: Box::new(View::Center(vec![self.freeze_progress_view(name)])),
@@ -2164,6 +2190,9 @@ impl App for HirariAmeApp {
     }
 
     fn on_canvas_pointer_event(&mut self, canvas_id: &str, event: CanvasPointerEvent) -> bool {
+        if self.project_load_request.get().is_some() {
+            return false;
+        }
         if self.freeze_track_name.get().is_some() {
             return false;
         }

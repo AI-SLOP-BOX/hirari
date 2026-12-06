@@ -47,6 +47,9 @@ impl HirariAmeApp {
         if self.freeze_track_name.get().is_some() {
             return true;
         }
+        if self.project_load_request.get().is_some() {
+            return true;
+        }
         if self.recording_active.get() || self.recording_processing.get() {
             self.set_transport_feedback(
                 "Finish the recording before leaving this project".to_owned(),
@@ -206,30 +209,25 @@ impl HirariAmeApp {
                 }
             }
             ProjectTransition::Open(path) | ProjectTransition::Recover(path) => {
-                let path = path.to_string_lossy();
-                if !core.load_project(&path) {
-                    self.status.set("LOAD FAILED".to_owned());
-                    self.set_transport_feedback(format!(
-                        "Could not open {}",
-                        project_file_name(&path)
-                    ));
-                    return;
+                let path_text = path.to_string_lossy();
+                let name = project_file_name(&path_text).to_owned();
+                match core.start_project_load(&path_text) {
+                    Ok(()) => {
+                        self.project_load_progress.set((0, 0));
+                        self.project_load_cancelling.set(false);
+                        self.project_load_request.set(Some((path, recovered)));
+                        self.status.set(format!("OPENING {name}"));
+                        return;
+                    }
+                    Err(_) => {
+                        self.status.set("LOAD FAILED".to_owned());
+                        self.set_transport_feedback(format!(
+                            "Could not open {}",
+                            project_file_name(&path_text)
+                        ));
+                        return;
+                    }
                 }
-                if recovered {
-                    self.project_path.replace(None);
-                    self.untitled_project_name.set("RECOVERED PROJECT");
-                    self.dirty_baseline.set(None);
-                    self.status.set("RECOVERED PROJECT".to_owned());
-                    self.set_transport_feedback(
-                        "Recovered project. Choose Save to keep a working copy.".to_owned(),
-                    );
-                } else {
-                    self.status
-                        .set(format!("OPENED {}", project_file_name(&path)));
-                    self.project_path.replace(Some(path.into_owned()));
-                    self.mark_project_clean();
-                }
-                self.show_genesis.set(false);
             }
             ProjectTransition::Close => unreachable!(),
         }
@@ -244,6 +242,102 @@ impl HirariAmeApp {
         if let Some(action) = action {
             self.apply_project_transition(action);
         }
+    }
+
+    pub(in crate::ameui) fn poll_project_load(&self, core: &HirariCore) -> bool {
+        let Some((path, recovered)) = self.project_load_request.get() else {
+            return false;
+        };
+        if let Some(result) = core.poll_project_load() {
+            self.project_load_request.set(None);
+            self.project_load_progress.set((0, 0));
+            self.project_load_cancelling.set(false);
+            let path_text = path.to_string_lossy().into_owned();
+            match result {
+                Ok(()) => {
+                    if recovered {
+                        self.project_path.replace(None);
+                        self.untitled_project_name.set("RECOVERED PROJECT");
+                        self.dirty_baseline.set(None);
+                        self.status.set("RECOVERED PROJECT".to_owned());
+                        self.set_transport_feedback(
+                            "Recovered project. Choose Save to keep a working copy.".to_owned(),
+                        );
+                    } else {
+                        self.status
+                            .set(format!("OPENED {}", project_file_name(&path_text)));
+                        self.project_path.replace(Some(path_text.clone()));
+                        self.mark_project_clean();
+                    }
+                    self.show_genesis.set(false);
+                    self.selected_clip.set(None);
+                    self.recovery_target.set(None);
+                    self.refresh_arrange_state(core);
+                }
+                Err(error) => {
+                    if error.to_string().contains("cancelled") {
+                        self.status.set("LOAD CANCELLED".to_owned());
+                        self.set_transport_feedback(
+                            "Project load cancelled. The current project is unchanged.".to_owned(),
+                        );
+                    } else {
+                        self.status.set("LOAD FAILED".to_owned());
+                        self.set_transport_feedback(format!(
+                            "Could not open {}: {error}",
+                            project_file_name(&path_text)
+                        ));
+                    }
+                    self.refresh_arrange_state(core);
+                }
+            }
+        } else if let Some(progress) = core.project_load_progress() {
+            self.project_load_progress.set(progress);
+        }
+        true
+    }
+
+    pub(in crate::ameui) fn cancel_project_load(&self) {
+        if self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.cancel_project_load())
+        {
+            self.project_load_cancelling.set(true);
+        }
+    }
+
+    pub(in crate::ameui) fn project_load_progress_view(&self, name: String) -> View {
+        let cancelling = self.project_load_cancelling.get();
+        let (done, total) = self.project_load_progress.get();
+        let percent = if total > 0 {
+            (done.saturating_mul(100) / total).min(100) as u8
+        } else {
+            0
+        };
+        View::Card(vec![
+            View::Text(if cancelling {
+                format!("Cancelling load of {name}…")
+            } else if total > 0 {
+                format!("Opening {name}… ({done}/{total})")
+            } else {
+                format!("Opening {name}…")
+            })
+            .font_size(15),
+            View::ProgressBar(percent),
+            View::HStack(vec![
+                View::Spacer,
+                ButtonView::new("Cancel")
+                    .content(
+                        View::Center(vec![View::Text("Cancel".to_owned())])
+                            .frame(Some(64), Some(20)),
+                    )
+                    .action_id("project_load.cancel")
+                    .secondary()
+                    .disabled(cancelling)
+                    .into(),
+            ]),
+        ])
+        .frame(Some(400), None)
     }
 
     pub(in crate::ameui) fn confirm_close_save(&self) {
@@ -432,6 +526,18 @@ mod tests {
         dir
     }
 
+    fn finish_project_load(app: &HirariAmeApp, core: &hirari_core_bridge::HirariCore) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.project_load_request.get().is_some() {
+            app.poll_project_load(core);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "project load did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn invoke(app: &mut HirariAmeApp, action_id: &str) {
         app.on_event(&AmeEvent::ActionInvoked {
             target: ame_ui::view::ViewId(0),
@@ -494,6 +600,7 @@ mod tests {
         app.save_dialog_open.set(true);
         *app.pending_save.lock().unwrap() = Some(Some(save_as.clone()));
         app.poll_project_dialogs();
+        finish_project_load(&app, &core);
         assert!(!app.close_confirm.get());
         assert!(!app.project_dirty());
         assert!(!app.exit_requested.get());
@@ -549,11 +656,38 @@ mod tests {
         app.mark_project_clean();
         app.recovery_notice = Some(recovery);
         invoke(&mut app, "project.recover");
+        finish_project_load(&app, &core);
         assert!(app.project_path.borrow().is_none());
         assert!(app.project_dirty());
         assert_eq!(app.tracks.get().len(), 1);
         app.request_close();
         assert!(app.close_confirm.get());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_async_open_keeps_the_previous_project() {
+        let dir = fixture_dir();
+        let missing = dir.join("missing.hirari");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.mark_project_clean();
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.tracks.get().len(), 1);
+
+        *app.pending_open.lock().unwrap() = Some(missing);
+        app.poll_project_dialogs();
+        finish_project_load(&app, &core);
+
+        assert_eq!(app.status.get(), "LOAD FAILED");
+        assert!(app.project_path.borrow().is_none());
+        assert_eq!(
+            app.tracks.get().len(),
+            1,
+            "previous project must stay intact"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
