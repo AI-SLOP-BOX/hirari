@@ -69,6 +69,25 @@ impl HirariCore {
         self.reposition_midi_group(source_id, destination_id, onsets, delta_beats, false)
     }
 
+    /// Copy (instead of transfer) a regionless MIDI group to another
+    /// track, retaining the originals — the cross-track counterpart
+    /// of `reposition_midi_notes(..., copy = true)` for modifier
+    /// duplicate-drags.
+    pub fn copy_midi_notes_to_track(
+        &self,
+        source_id: u32,
+        destination_id: u32,
+        onsets: std::ops::Range<u64>,
+        delta_beats: f64,
+    ) -> Option<u64> {
+        if source_id == destination_id
+            || !self.engine_opt().is_some_and(|engine| engine.get_core().midi_track_exists(destination_id))
+        {
+            return None;
+        }
+        self.reposition_midi_group(source_id, destination_id, onsets, delta_beats, true)
+    }
+
     fn reposition_midi_group(
         &self,
         source_id: u32,

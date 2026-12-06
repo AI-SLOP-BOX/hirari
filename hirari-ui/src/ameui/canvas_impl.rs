@@ -632,6 +632,8 @@ impl HirariAmeApp {
                                         if let Some(onsets) = clip.midi_onsets {
                                             self.down_mode = LaneDrag::Move;
                                             self.move_clip = Some((track_id, clip_id));
+                                            self.move_copy = event.modifiers.control
+                                                || event.modifiers.super_key;
                                             self.move_start_beat = clip.start_beat;
                                             self.move_delta_beats = 0.0;
                                             self.move_midi_onsets = Some(onsets);
@@ -746,6 +748,8 @@ impl HirariAmeApp {
                                                 } else {
                                                     self.down_mode = LaneDrag::Move;
                                                     self.move_clip = Some((track_id, clip_id));
+                                                    self.move_copy = event.modifiers.control
+                                                        || event.modifiers.super_key;
                                                     self.move_start_beat = clip.start_beat;
                                                     self.move_delta_beats = 0.0;
                                                     self.move_destination = Some(track_id);
@@ -927,6 +931,7 @@ impl HirariAmeApp {
                             .set(self.dirty_layout.get().wrapping_add(1));
                     }
                     self.move_clip = None;
+                    self.move_copy = false;
                     self.move_midi_onsets = None;
                     self.move_destination = None;
                     self.move_audio_across_tracks = false;

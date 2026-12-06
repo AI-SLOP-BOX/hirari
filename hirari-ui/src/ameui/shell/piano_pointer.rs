@@ -85,6 +85,8 @@ impl HirariAmeApp {
                         } else {
                             PianoEditKind::Move
                         };
+                        let copy_drag = matches!(kind, PianoEditKind::Move)
+                            && (event.modifiers.control || event.modifiers.super_key);
                         self.piano_edit = Some(PianoEdit {
                             kind,
                             note_index: Some(global_index),
@@ -95,6 +97,7 @@ impl HirariAmeApp {
                             orig_length: note.length_beats,
                             delta_beats: 0.0,
                             delta_pitches: 0,
+                            copy: copy_drag,
                         });
                         true
                     }
@@ -112,6 +115,7 @@ impl HirariAmeApp {
                             orig_length: 0.0,
                             delta_beats: 0.0,
                             delta_pitches: 0,
+                            copy: false,
                         });
                         true
                     }

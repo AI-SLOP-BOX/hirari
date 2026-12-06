@@ -220,6 +220,9 @@ struct PianoEdit {
     orig_length: f32,
     delta_beats: f32,
     delta_pitches: i32,
+    /// Ctrl/Cmd held at press: release clones the note instead of
+    /// moving it (Move kind only).
+    copy: bool,
 }
 
 /// The live arranger-lane gesture. `id == 0` means a new segment being
@@ -726,6 +729,8 @@ pub struct HirariAmeApp {
     /// Clip being dragged, with its original start and snapped delta for
     /// the live preview; committed to the engine on release.
     move_clip: Option<(u32, i32)>,
+    /// Ctrl/Cmd held at drag start: release duplicates instead of moving.
+    move_copy: bool,
     move_start_beat: f32,
     move_midi_onsets: Option<(u64, u64)>,
     move_destination: Option<u32>,
@@ -1139,6 +1144,7 @@ pub fn create_app(
         down_clip: None,
         down_mode: LaneDrag::Seek,
         move_clip: None,
+        move_copy: false,
         move_start_beat: 0.0,
         move_midi_onsets: None,
         move_destination: None,

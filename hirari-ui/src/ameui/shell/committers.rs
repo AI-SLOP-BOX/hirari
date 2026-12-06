@@ -320,7 +320,18 @@ impl HirariAmeApp {
                 });
             }
             PianoEditKind::Move => {
-                if let Some(note) = edit.note_index.and_then(|index| notes.get_mut(index)) {
+                let Some(index) = edit.note_index else {
+                    return;
+                };
+                if edit.copy {
+                    let Some(mut cloned) = notes.get(index).cloned() else {
+                        return;
+                    };
+                    cloned.start_beat = (edit.orig_start + edit.delta_beats).max(0.0);
+                    cloned.pitch =
+                        (i32::from(edit.orig_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
+                    notes.push(cloned);
+                } else if let Some(note) = notes.get_mut(index) {
                     note.start_beat = (edit.orig_start + edit.delta_beats).max(0.0);
                     note.pitch =
                         (i32::from(edit.orig_pitch) + edit.delta_pitches).clamp(0, 127) as u8;
@@ -374,7 +385,7 @@ impl HirariAmeApp {
             return;
         };
         if let Some((first, after)) = self.move_midi_onsets {
-            if destination == track_id && delta == 0.0 {
+            if destination == track_id && delta == 0.0 && !self.move_copy {
                 return;
             }
             if clip.midi_onsets == Some((first, after)) && clip.start_beat == self.move_start_beat {
@@ -384,15 +395,46 @@ impl HirariAmeApp {
                     f64::from(delta)
                 };
                 let moved = if destination == track_id {
-                    core.reposition_midi_notes(track_id, first..after, offset, false)
+                    core.reposition_midi_notes(track_id, first..after, offset, self.move_copy)
+                } else if self.move_copy {
+                    core.copy_midi_notes_to_track(track_id, destination, first..after, offset)
                 } else {
                     core.move_midi_notes_to_track(track_id, destination, first..after, offset)
                 };
-                self.select_edited_midi_clip(&core, destination, moved, "MIDI CLIP MOVED");
+                self.select_edited_midi_clip(
+                    &core,
+                    destination,
+                    moved,
+                    if self.move_copy {
+                        "MIDI CLIP DUPLICATED"
+                    } else {
+                        "MIDI CLIP MOVED"
+                    },
+                );
             }
             return;
         }
         if destination != track_id {
+            if self.move_copy {
+                core.begin_undo_transaction("Duplicate Selected Clips");
+                let new_id = core.duplicate_region(track_id, clip_id as u32, f64::from(next));
+                if new_id == 0
+                    || !core.move_audio_region_to_track(track_id, destination, new_id, 0.0)
+                {
+                    let _ = core.abort_undo_transaction();
+                    self.set_transport_feedback(
+                        "The audio clip could not be duplicated there".to_owned(),
+                    );
+                    return;
+                }
+                if core.end_undo_transaction() {
+                    self.selected_clip.set(Some((destination, new_id as i32)));
+                    self.piano_track.set(destination);
+                    self.refresh_arrange_state(&core);
+                    self.status.set("AUDIO CLIP DUPLICATED".to_owned());
+                }
+                return;
+            }
             if core.move_audio_region_to_track(
                 track_id,
                 destination,
@@ -407,6 +449,24 @@ impl HirariAmeApp {
                 self.set_transport_feedback(
                     "The audio clip could not be moved to that track".to_owned(),
                 );
+            }
+            return;
+        }
+        if self.move_copy {
+            core.begin_undo_transaction("Duplicate Selected Clips");
+            let new_id = core.duplicate_region(track_id, clip_id as u32, f64::from(next));
+            if new_id == 0 {
+                let _ = core.abort_undo_transaction();
+                self.set_transport_feedback(
+                    "The audio clip could not be duplicated there".to_owned(),
+                );
+                return;
+            }
+            if core.end_undo_transaction() {
+                self.selected_clip.set(Some((track_id, new_id as i32)));
+                self.piano_track.set(track_id);
+                self.refresh_arrange_state(&core);
+                self.status.set("AUDIO CLIP DUPLICATED".to_owned());
             }
             return;
         }

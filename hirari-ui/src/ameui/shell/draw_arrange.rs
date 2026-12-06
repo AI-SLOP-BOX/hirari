@@ -779,6 +779,35 @@ impl HirariAmeApp {
                 let clip_paths = clip_body_paths();
                 let clip_fit = Affine::translate((clip_x, clip_y))
                     * Affine::scale_non_uniform(clip_width / 100.0, clip_height / 30.0);
+                // Copy-drag ghost: the original stays visible at its
+                // pre-drag position while the copy follows the pointer.
+                if self.move_copy
+                    && self.move_clip == Some((track.id, clip.id))
+                    && self.move_destination == Some(track.id)
+                    && drag_delta != 0.0
+                {
+                    let origin_x = x_for_beat(clip.start_beat);
+                    let ghost_rect = Rect::new(
+                        origin_x,
+                        clip_y,
+                        origin_x + clip_width,
+                        clip_y + clip_height,
+                    );
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(track.color[0], track.color[1], track.color[2], 90),
+                        None,
+                        &ghost_rect,
+                    );
+                    scene.stroke(
+                        &Stroke::new(1.5),
+                        Affine::IDENTITY,
+                        Color::from_rgb8(track.color[0], track.color[1], track.color[2]),
+                        None,
+                        &ghost_rect,
+                    );
+                }
                 // Give every region a restrained colour bloom so the song
                 // reads as layered, playable material at a glance. The
                 // reference keeps this depth on unselected clips too; only
@@ -2019,6 +2048,146 @@ mod navigation_tests {
         core.redo();
         core.redo();
         assert_eq!(notes(), copied);
+    }
+
+    #[test]
+    fn ctrl_drag_copies_midi_clip_and_keeps_original() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        for (pitch, beat) in [(60, 1.0), (64, 1.5)] {
+            let start = core.beats_to_samples(beat);
+            let end = core.beats_to_samples(beat + 0.5);
+            core.set_midi_note(track, pitch, 93, start, end - start);
+        }
+        app.refresh_arrange_state(&core);
+        app.arrange_snap_division.set(16.0);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane = tracks.iter().position(|item| item.id == track).unwrap();
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        let mut event_at = |phase, beat| {
+            let mut event = pointer(
+                phase,
+                f64::from(geometry.x_for_beat(beat)),
+                f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0),
+            );
+            event.modifiers.control = true;
+            event
+        };
+        let notes = || {
+            parse_midi_notes(&core.midi_notes_json(), |sample| {
+                core.samples_to_beats(sample)
+            })
+        };
+        let original = notes();
+        assert_eq!(original.len(), 2);
+
+        assert!(app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Down, 1.25)));
+        assert!(app.move_copy, "Ctrl held at Down must arm copy-drag");
+        assert!(app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Moved, 9.25)));
+        assert_eq!(notes(), original, "drag preview must not write notes");
+        assert!(app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Up, 9.25)));
+        assert!(!app.move_copy, "copy state must clear on release");
+
+        let copied = notes();
+        assert_eq!(copied.len(), 4, "copy-drag must duplicate the clip notes");
+        assert_eq!(&copied[..2], &original[..]);
+        assert_eq!(copied[2].pitch, 60);
+        assert!((copied[2].start_beat - 9.0).abs() < 0.001);
+        assert_eq!(copied[3].pitch, 64);
+        assert!((copied[3].start_beat - 9.5).abs() < 0.001);
+        assert!(app.status.get().contains("DUPLICATED"));
+
+        core.undo();
+        assert_eq!(notes(), original, "copy-drag must undo in one step");
+    }
+
+    #[test]
+    fn piano_copy_commit_clones_note_and_keeps_original() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(1.0);
+        let end = core.beats_to_samples(1.5);
+        core.set_midi_note(track, 60, 100, start, end - start);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.piano_notes.get().len(), 1);
+
+        app.piano_edit = Some(PianoEdit {
+            kind: PianoEditKind::Move,
+            note_index: Some(0),
+            down_x: 0.0,
+            down_y: 0.0,
+            orig_pitch: 60,
+            orig_start: 1.0,
+            orig_length: 0.5,
+            delta_beats: 2.0,
+            delta_pitches: 2,
+            copy: true,
+        });
+        app.commit_piano_edit();
+
+        let after = parse_midi_notes(&core.midi_notes_json(), |sample| {
+            core.samples_to_beats(sample)
+        });
+        assert_eq!(after.len(), 2, "copy commit must clone the note");
+        assert_eq!(after[0].pitch, 60);
+        assert!((after[0].start_beat - 1.0).abs() < 0.001);
+        assert_eq!(after[1].pitch, 62);
+        assert!((after[1].start_beat - 3.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn previews_ctrl_drag_copy_ghost() {
+        let Ok(output) = std::env::var("HIRARI_COPY_DRAG_SHOT") else {
+            return;
+        };
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        for (pitch, beat) in [(60, 1.0), (64, 1.5)] {
+            let start = core.beats_to_samples(beat);
+            let end = core.beats_to_samples(beat + 0.5);
+            core.set_midi_note(track, pitch, 93, start, end - start);
+        }
+        app.show_genesis.set(false);
+        app.refresh_arrange_state(&core);
+        app.arrange_snap_division.set(16.0);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane = tracks.iter().position(|item| item.id == track).unwrap();
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        let mut event_at = |phase, beat| {
+            let mut event = pointer(
+                phase,
+                f64::from(geometry.x_for_beat(beat)),
+                f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0),
+            );
+            event.modifiers.control = true;
+            event
+        };
+        assert!(app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Down, 1.25)));
+        assert!(app.move_copy);
+        assert!(app.on_canvas_pointer_event("arrange", event_at(CanvasPointerPhase::Moved, 9.25)));
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
     }
 
     #[test]

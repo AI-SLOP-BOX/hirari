@@ -209,6 +209,14 @@ impl HirariAmeApp {
                         }
                         PianoEditKind::Add => {}
                     }
+                    if edit.copy && matches!(edit.kind, PianoEditKind::Move) {
+                        draw_note(
+                            edit.orig_pitch,
+                            edit.orig_start,
+                            length_beats,
+                            note.velocity,
+                        );
+                    }
                 }
             }
             draw_note(pitch, start_beat, length_beats, note.velocity);
