@@ -5096,6 +5096,83 @@ fn smooth_region_audio_note_segment_pitch_only_that_segment() {
     assert_eq!(segments[0].anchors[1].pitch_cents, 100.0);
 }
 
+// Per-segment formant smoothing mirrors pitch smoothing: only the
+// named segment's interior formant anchors move (endpoints and pitch
+// anchors untouched), short segments report zero, unknown segments
+// refuse.
+#[test]
+fn smooth_region_audio_note_segment_formant_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-formant-smooth");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-formant-smooth-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 0.0, 100.0));
+    for (start, position, pitch, formant) in [
+        (0.0, 0.1, 10.0, 0.0),
+        (0.0, 0.5, 20.0, 100.0),
+        (0.0, 0.9, 30.0, 0.0),
+        (2.0, 2.1, 0.0, 0.0),
+        (2.0, 2.5, 0.0, 100.0),
+        (2.0, 2.9, 0.0, 0.0),
+        (4.0, 4.25, 0.0, 0.0),
+        (4.0, 4.75, 0.0, 100.0),
+    ] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, start, position, pitch, formant));
+    }
+
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_segment_formant(audio, region_id, 9.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_segment_formant(audio, region_id, 4.0),
+        Some(0),
+        "two anchors cannot smooth"
+    );
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_segment_formant(audio, region_id, 0.0),
+        Some(1)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let formants: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.formant_cents)
+        .collect();
+    assert_eq!(formants, vec![0.0, 50.0, 0.0]);
+    let pitches: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    assert_eq!(pitches, vec![10.0, 20.0, 30.0], "pitch anchors untouched");
+    assert_eq!(
+        segments[1].anchors[1].formant_cents, 100.0,
+        "neighbour untouched"
+    );
+
+    assert_eq!(
+        fixture.core.smooth_region_audio_note_segment_formant(audio, region_id, 0.0),
+        Some(1),
+        "smoothing an already-smoothed curve still converges"
+    );
+
+    // Second smoothing pops first, then the real one.
+    fixture.core.undo();
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[1].formant_cents, 100.0);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.

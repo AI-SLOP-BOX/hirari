@@ -643,6 +643,50 @@ pub(crate) unsafe fn vari_store_smooth_formant_anchors(
     changed
 }
 
+/// Smooths one segment's anchor formant curve with a [1, 2, 1] / 4
+/// binomial pass (endpoints fixed, pitch anchors untouched).
+/// Segments with fewer than three anchors cannot change. Returns
+/// `None` when no segment starts at `segment_start`, otherwise
+/// whether its anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_smooth_segment_formant_anchors(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    if segment.anchors.len() < 3 {
+        return Some(false);
+    }
+    let current: Vec<f64> = segment
+        .anchors
+        .iter()
+        .map(|anchor| anchor.formant_cents)
+        .collect();
+    let mut smoothed = current.clone();
+    for index in 1..current.len() - 1 {
+        smoothed[index] = (current[index - 1] + 2.0 * current[index] + current[index + 1]) / 4.0;
+    }
+    if smoothed
+        .iter()
+        .zip(&current)
+        .all(|(next, previous)| (next - previous).abs() <= 1e-12)
+    {
+        return Some(false);
+    }
+    for (anchor, value) in segment.anchors.iter_mut().zip(smoothed) {
+        anchor.formant_cents = value;
+    }
+    Some(true)
+}
+
 /// Scales every segment's anchor pitch deviations by `factor`
 /// (clamped to the pitch-offset limit), so a curve's depth can be
 /// reduced (factor < 1, e.g. taming vibrato) or exaggerated (> 1).
