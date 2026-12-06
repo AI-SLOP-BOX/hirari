@@ -149,6 +149,7 @@ impl HirariAmeApp {
             self.talkback_enabled
                 .set(core.control_room_talkback_enabled());
             self.test_tone_enabled.set(core.is_test_tone_enabled());
+            self.low_latency_mode.set(core.low_latency_mode());
             self.refresh_backup_candidates(&core);
             if let Ok(state) = serde_json::from_str::<
                 hirari_core_bridge::control_room::ControlRoomState,

@@ -40,6 +40,8 @@ impl HirariAmeApp {
                         sample_rate: next,
                         buffer_size: rate_state.get(),
                         device_uid,
+                        low_latency_mode: crate::settings::load_audio()
+                            .is_some_and(|stored| stored.low_latency_mode),
                     });
                 } else {
                     rate_status.set("AUDIO CONFIG FAILED".to_owned());
@@ -72,6 +74,8 @@ impl HirariAmeApp {
                         sample_rate: rate,
                         buffer_size: next,
                         device_uid,
+                        low_latency_mode: crate::settings::load_audio()
+                            .is_some_and(|stored| stored.low_latency_mode),
                     });
                 } else {
                     buffer_status.set("AUDIO CONFIG FAILED".to_owned());
@@ -140,6 +144,8 @@ impl HirariAmeApp {
                         sample_rate,
                         buffer_size,
                         device_uid: device.uid.clone(),
+                        low_latency_mode: crate::settings::load_audio()
+                            .is_some_and(|stored| stored.low_latency_mode),
                     });
                 } else {
                     use_status.set("DEVICE SELECTION FAILED".to_owned());
@@ -168,6 +174,48 @@ impl HirariAmeApp {
                 precount_state.set(bars);
             });
 
+        let low_latency_core = self.core.clone();
+        let low_latency_state = self.low_latency_mode.clone();
+        let low_latency_sample_rate = self.sample_rate.clone();
+        let low_latency_buffer = self.audio_buffer.clone();
+        let low_latency_on = self.low_latency_mode.get();
+        let low_latency_button = ButtonView::new("LOW LATENCY")
+            .action_id("audio.low_latency_toggle")
+            .tooltip("Constrain plugin delay compensation for lower monitoring latency")
+            .on_press(move |_| {
+                let Some(core) = &low_latency_core else {
+                    return;
+                };
+                let next = !low_latency_state.get();
+                if core.set_low_latency_mode(next) {
+                    low_latency_state.set(core.low_latency_mode());
+                    let sample_rate = match low_latency_sample_rate.get().round() as u32 {
+                        44_100 | 48_000 | 88_200 | 96_000 | 192_000 => {
+                            low_latency_sample_rate.get().round() as u32
+                        }
+                        _ => 48_000,
+                    };
+                    let buffer_size = match low_latency_buffer.get() {
+                        32 | 64 | 128 | 256 | 512 | 1024 | 2048 => low_latency_buffer.get(),
+                        _ => 256,
+                    };
+                    let device_uid = crate::settings::load_audio()
+                        .map(|stored| stored.device_uid)
+                        .unwrap_or_default();
+                    crate::settings::save_audio(&crate::settings::AudioSettings {
+                        sample_rate,
+                        buffer_size,
+                        device_uid,
+                        low_latency_mode: next,
+                    });
+                }
+            });
+        let low_latency_button = if low_latency_on {
+            low_latency_button.primary()
+        } else {
+            low_latency_button.secondary()
+        };
+
         let audio_card = View::Card(vec![
             View::HStack(vec![
                 icon("audio"),
@@ -187,6 +235,8 @@ impl HirariAmeApp {
             View::HStack(vec![
                 View::Caption("RECORD COUNT-IN".to_owned()),
                 View::from(precount_selector).frame(Some(160), Some(32)),
+                View::Caption("LOW LATENCY".to_owned()),
+                low_latency_button.into(),
             ]),
         ]);
 

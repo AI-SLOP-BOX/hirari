@@ -33,6 +33,10 @@ pub struct AudioSettings {
     /// explicit device choice" (the driver default applies).
     #[serde(default)]
     pub device_uid: String,
+    /// Constrain-PDC low-latency monitoring preference, reapplied at
+    /// startup after the rate/buffer preferences.
+    #[serde(default)]
+    pub low_latency_mode: bool,
 }
 
 impl AudioSettings {
@@ -154,6 +158,7 @@ mod tests {
             sample_rate: 96_000,
             buffer_size: 512,
             device_uid: "coreaudio:0x12".to_owned(),
+            low_latency_mode: true,
         };
         assert!(save_audio_at(&path, &settings));
         assert_eq!(load_audio_at(&path), Some(settings.clone()));
@@ -194,6 +199,7 @@ mod tests {
             sample_rate: 7,
             buffer_size: 3,
             device_uid: String::new(),
+            low_latency_mode: false,
         };
         assert!(!save_audio_at(&path, &bad));
         assert!(

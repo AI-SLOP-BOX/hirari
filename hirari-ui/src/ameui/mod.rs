@@ -521,6 +521,9 @@ pub struct HirariAmeApp {
     talkback_gain: State<f32>,
     /// Test-tone oscillator state mirrored from the engine each refresh.
     test_tone_enabled: State<bool>,
+    /// Constrain-PDC low-latency mode mirrored from the engine each
+    /// refresh and persisted in the audio settings.
+    low_latency_mode: State<bool>,
     /// Control-room cue mixes mirrored from the engine each refresh.
     control_room_cues: State<Vec<hirari_core_bridge::control_room::ControlRoomCueState>>,
     /// Active (selected) cue id mirrored from the engine.
@@ -906,6 +909,9 @@ pub fn create_app(
             None => core.apply_audio_config(stored.sample_rate, stored.buffer_size),
         };
         if applied {
+            if stored.low_latency_mode {
+                core.set_low_latency_mode(true);
+            }
             let index = target
                 .as_ref()
                 .and_then(|device| devices.iter().position(|entry| entry.id == device.id))
@@ -948,6 +954,11 @@ pub fn create_app(
                 .as_ref()
                 .map(|(settings, _)| settings.buffer_size)
                 .unwrap_or(256),
+        ),
+        low_latency_mode: context.state(
+            applied_settings_status
+                .as_ref()
+                .is_some_and(|(settings, _)| settings.low_latency_mode),
         ),
         audio_ready: context.state(false),
         io_latency_ms: context.state(0.0f32),

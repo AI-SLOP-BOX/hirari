@@ -1211,6 +1211,69 @@ mod tests {
     }
 
     #[test]
+    fn low_latency_toggle_wires_to_engine_mode() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        // A previous run may have persisted the mode on; normalize first.
+        core.set_low_latency_mode(false);
+        assert!(!core.low_latency_mode());
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button("LOW LATENCY")
+            .expect("low latency toggle must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            core.low_latency_mode(),
+            "toggle must enable low-latency mode"
+        );
+        assert!(harness.app().low_latency_mode.get());
+        // Toggle back off so the persisted preference returns to the
+        // default for other tests sharing the settings file.
+        let button = harness
+            .find_button("LOW LATENCY")
+            .expect("low latency toggle must repaint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(!core.low_latency_mode());
+    }
+
+    #[test]
+    fn previews_audio_settings_low_latency() {
+        let Ok(output) = std::env::var("HIRARI_AUDIO_SHOT") else {
+            return;
+        };
+        let mut app = test_app();
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("LOW LATENCY").is_some());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;
