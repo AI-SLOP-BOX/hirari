@@ -46,6 +46,21 @@ pub fn parse_comping_takes(json: &str) -> Vec<CompTake> {
         .unwrap_or_default()
 }
 
+/// The active comp's crossfade as a normalized 0..1 value (the
+/// engine stores samples; `set_comp_crossfade_normalized` maps
+/// normalized * 4096), so the UI slider can seed from the engine
+/// instead of echoing attempts. `None` when no comp segment exists.
+pub fn parse_comping_crossfade(json: &str) -> Option<f32> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let samples = value
+        .get("current_comp")?
+        .as_array()?
+        .first()?
+        .get("crossfade_samples")?
+        .as_u64()?;
+    Some((samples as f32 / 4096.0).clamp(0.0, 1.0))
+}
+
 /// A persisted track stack. `member_track_ids` is sorted ascending by the
 /// engine boundary, so paths that want members in selected order should sort
 /// again or iterate the arrangement selection directly.

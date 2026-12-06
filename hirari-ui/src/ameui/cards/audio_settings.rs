@@ -49,6 +49,7 @@ impl HirariAmeApp {
         let buffer_state = self.audio_buffer.clone();
         let buffer_sample_rate = self.sample_rate.clone();
         let buffer_status = self.status.clone();
+        let buffer_feedback = self.transport_feedback.clone();
         let buffer_button = ButtonView::new(format!("{audio_buffer} spl"))
             .action_id("audio.buffer_cycle")
             .secondary()
@@ -60,9 +61,9 @@ impl HirariAmeApp {
                     .copied()
                     .find(|size| *size > buffer_state.get())
                     .unwrap_or(SIZES[0]);
-                buffer_state.set(next);
                 let rate = buffer_sample_rate.get().max(1.0) as u32;
                 if core.apply_audio_config(rate, next) {
+                    buffer_state.set(next);
                     buffer_status.set(format!("AUDIO BUFFER {}", next));
                     let device_uid = crate::settings::load_audio()
                         .map(|stored| stored.device_uid)
@@ -74,6 +75,7 @@ impl HirariAmeApp {
                     });
                 } else {
                     buffer_status.set("AUDIO CONFIG FAILED".to_owned());
+                    buffer_feedback.set(Some("Audio buffer could not be changed".to_owned()));
                 }
             });
         let reconnect_core = self.core.clone();

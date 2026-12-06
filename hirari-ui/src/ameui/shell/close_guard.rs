@@ -1179,6 +1179,38 @@ mod tests {
     }
 
     #[test]
+    fn library_scan_failure_is_reported_instead_of_stuck_scanning() {
+        let mut app = test_app();
+        let dir = fixture_dir();
+        // A regular file as the scan root: the worker indexing fails
+        // (not a directory), and the completed-scan error must surface
+        // instead of leaving the status stuck on SCANNING.
+        let file = dir.join("not-a-directory.bin");
+        std::fs::write(&file, b"x").unwrap();
+        *app.pending_library.lock().unwrap() = Some(file.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            app.poll_engine();
+            if app.status.get().contains("FAILED") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "library scan failure never surfaced (status: {})",
+                app.status.get()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.status.get(), "LIBRARY SCAN FAILED");
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("Library scan failed"),
+            "transport feedback must name the failure: {feedback}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;

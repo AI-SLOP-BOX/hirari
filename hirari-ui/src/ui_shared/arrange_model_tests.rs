@@ -802,3 +802,15 @@ fn cycle_drag_snaps_and_spans_either_direction() {
     // A plain ruler click without a span must not rewrite the brace.
     assert_eq!(cycle_range_from_drag(4.0, 4.0), None);
 }
+
+#[test]
+fn comping_crossfade_parses_from_current_comp() {
+    let json = r#"{"takes":[],"current_comp":[{"take_id":1,"crossfade_samples":2048}]}"#;
+    assert_eq!(parse_comping_crossfade(json), Some(0.5));
+    // No comp segment: no seeding value.
+    assert_eq!(
+        parse_comping_crossfade(r#"{"takes":[],"current_comp":[]}"#),
+        None
+    );
+    assert_eq!(parse_comping_crossfade("not json"), None);
+}

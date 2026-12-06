@@ -7,13 +7,21 @@ impl HirariAmeApp {
         // (select_comp_take) wiring into the engine's undo/notification path.
         let comp_crossfade = self.comp_crossfade.clone();
         let comp_crossfade_ref = self.core.clone();
+        let comp_crossfade_feedback = self.transport_feedback.clone();
         let comp_crossfade_slider = SliderView::new(self.comp_crossfade.get(), 0.0, 1.0)
             .action_id("comping.crossfade")
             .on_change(move |value| {
                 let clamped = value.clamp(0.0, 1.0);
-                comp_crossfade.set(clamped);
-                if let Some(core) = &comp_crossfade_ref {
-                    let _ = core.set_comp_crossfade_normalized(clamped);
+                let previous = comp_crossfade.get();
+                let applied = comp_crossfade_ref
+                    .as_ref()
+                    .is_some_and(|core| core.set_comp_crossfade_normalized(clamped));
+                if applied {
+                    comp_crossfade.set(clamped);
+                } else {
+                    comp_crossfade.set(previous);
+                    comp_crossfade_feedback
+                        .set(Some("Comp crossfade could not be applied".to_owned()));
                 }
             });
         let comp_takes = self.comping_takes.get();

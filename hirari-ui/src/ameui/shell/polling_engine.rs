@@ -33,6 +33,9 @@ impl HirariAmeApp {
         }
         let snapshot = core.comping_snapshot_json();
         self.comping_takes.set(parse_comping_takes(&snapshot));
+        if let Some(crossfade) = parse_comping_crossfade(&snapshot) {
+            self.comp_crossfade.set(crossfade);
+        }
         if let Some(path) = self
             .pending_video_load
             .lock()
@@ -287,10 +290,17 @@ impl HirariAmeApp {
                 Err(_) => self.status.set("LIBRARY SCAN FAILED".to_owned()),
             }
         }
-        if let Ok(Some(count)) = core.apply_completed_library_scan() {
-            self.library_assets
-                .set(parse_preview_catalog(&core.preview_audio_catalog_json()));
-            self.status.set(format!("LIBRARY SCANNED: {} items", count));
+        match core.apply_completed_library_scan() {
+            Ok(Some(count)) => {
+                self.library_assets
+                    .set(parse_preview_catalog(&core.preview_audio_catalog_json()));
+                self.status.set(format!("LIBRARY SCANNED: {} items", count));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.status.set("LIBRARY SCAN FAILED".to_owned());
+                self.set_transport_feedback(format!("Library scan failed: {error}"));
+            }
         }
         // Preset dialog results (path + save flag + target) execute here.
         if let Some((path, save, track_id, plugin_index)) = self

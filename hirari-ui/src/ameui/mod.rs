@@ -70,11 +70,12 @@ use crate::ui_shared::arrange_model::{
     arrange_canvas_geometry, arrangement_measure_starts, arrangement_timeline_end, clip_at,
     clip_fade_handle_at, clip_gain_handle_at, clip_gain_line_y, cycle_range_from_drag,
     last_clip_end, midi_pitch_label, note_at, parse_arrange_tracks, parse_audio_devices,
-    parse_comping_takes, parse_markers, parse_midi_notes, parse_preview_catalog,
-    parse_track_stacks, piano_roll_geometry, plugin_name, snap_beats, time_signature_at,
-    trim_edge_at, valid_time_signatures, visible_arrange_tracks, ArrangeCanvasGeometry,
-    ArrangeMarker, ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake, LibraryAsset, MeasureStart,
-    PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
+    parse_comping_crossfade, parse_comping_takes, parse_markers, parse_midi_notes,
+    parse_preview_catalog, parse_track_stacks, piano_roll_geometry, plugin_name, snap_beats,
+    time_signature_at, trim_edge_at, valid_time_signatures, visible_arrange_tracks,
+    ArrangeCanvasGeometry, ArrangeMarker, ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake,
+    LibraryAsset, MeasureStart, PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX,
+    ARRANGE_ZOOM_MIN,
 };
 use crate::ui_shared::gpu_canvas::PlotFrameStore;
 use crate::ui_shared::moufu_connection::{load_moufu_address, save_moufu_address};
