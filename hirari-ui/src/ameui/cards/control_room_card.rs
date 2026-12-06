@@ -1,6 +1,14 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
 
+/// Button with explicit centered text content at a fixed width so
+/// the label stays readable inside grow/squeeze rows (the default
+/// artwork rendering collapses long labels to an icon glyph).
+fn text_button(label: String, width: u32) -> ame_ui::view::ButtonView {
+    ButtonView::new(label.clone())
+        .content(View::Center(vec![View::Text(label)]).frame(Some(width), Some(20)))
+}
+
 type CueState = hirari_core_bridge::control_room::ControlRoomCueState;
 type CueCore = Option<std::rc::Rc<HirariCore>>;
 
@@ -265,6 +273,9 @@ impl HirariAmeApp {
             let add_rows = self.control_room_speakers.clone();
             let add_index = self.control_room_speaker_index.clone();
             let add_button = ButtonView::new("ADD SPK")
+                .content(
+                    View::Center(vec![View::Text("ADD SPK".to_owned())]).frame(Some(110), Some(20)),
+                )
                 .action_id("control_room.add_speaker")
                 .secondary()
                 .on_press(move |_| {
@@ -393,7 +404,7 @@ impl HirariAmeApp {
                 .collect();
             let add_cue_core = self.core.clone();
             let add_cue_rows = self.control_room_cues.clone();
-            let add_cue_button = ButtonView::new("ADD CUE")
+            let add_cue_button = text_button("ADD CUE".to_owned(), 110)
                 .action_id("control_room.add_cue")
                 .secondary()
                 .on_press(move |_| {
@@ -413,11 +424,10 @@ impl HirariAmeApp {
                     let select_core = self.core.clone();
                     let select_active = self.control_room_active_cue.clone();
                     let is_active = active_cue == Some(cue_id);
-                    let select_button = ButtonView::new(format!(
-                        "{}CUE {}",
-                        if is_active { "● " } else { "" },
-                        cue_id
-                    ))
+                    let select_button = text_button(
+                        format!("{}CUE {}", if is_active { "● " } else { "" }, cue_id),
+                        120,
+                    )
                     .action_id(format!("control_room.cue_select.{cue_id}"))
                     .secondary()
                     .on_press(move |_| {
@@ -448,12 +458,15 @@ impl HirariAmeApp {
                     let bus_rows = self.control_room_cues.clone();
                     let bus_active = self.control_room_active_cue.clone();
                     let bus_ids_for_row = bus_ids.clone();
-                    let bus_button = ButtonView::new(format!(
-                        "BUS {}",
-                        cue.bus_track_id
-                            .map(|bus| bus.to_string())
-                            .unwrap_or_else(|| "--".to_owned())
-                    ))
+                    let bus_button = text_button(
+                        format!(
+                            "BUS {}",
+                            cue.bus_track_id
+                                .map(|bus| bus.to_string())
+                                .unwrap_or_else(|| "--".to_owned())
+                        ),
+                        100,
+                    )
                     .action_id(format!("control_room.cue_bus.{cue_id}"))
                     .secondary()
                     .on_press(move |_| {
@@ -461,12 +474,15 @@ impl HirariAmeApp {
                     });
                     let output_core = self.core.clone();
                     let output_rows = self.control_room_cues.clone();
-                    let output_button = ButtonView::new(format!(
-                        "OUT {}",
-                        cue.output_channel
-                            .map(|channel| channel.to_string())
-                            .unwrap_or_else(|| "--".to_owned())
-                    ))
+                    let output_button = text_button(
+                        format!(
+                            "OUT {}",
+                            cue.output_channel
+                                .map(|channel| channel.to_string())
+                                .unwrap_or_else(|| "--".to_owned())
+                        ),
+                        100,
+                    )
                     .action_id(format!("control_room.cue_output.{cue_id}"))
                     .secondary()
                     .on_press(move |_| {
@@ -475,7 +491,7 @@ impl HirariAmeApp {
                     let remove_core = self.core.clone();
                     let remove_rows = self.control_room_cues.clone();
                     let remove_active = self.control_room_active_cue.clone();
-                    let remove_button = ButtonView::new("DEL")
+                    let remove_button = text_button("DEL".to_owned(), 64)
                         .action_id(format!("control_room.cue_remove.{cue_id}"))
                         .secondary()
                         .on_press(move |_| {
@@ -566,6 +582,7 @@ mod tests {
         let core = app.core.clone().expect("headless core must exist");
         assert!(core.add_control_room_speaker("Alt Monitors", 3.0));
         assert!(core.select_control_room_speaker(1));
+        assert!(core.upsert_control_room_cue(7, 1.5, true));
         app.workspace_screen.set("MASTER".to_owned());
         app.show_control_room.set(true);
         app.show_spectrum.set(false);
@@ -585,6 +602,10 @@ mod tests {
         assert!(
             harness.find_button("● Alt Monitors").is_some(),
             "selected speaker row must paint its name with the selection marker"
+        );
+        assert!(
+            harness.find_button("CUE 7").is_some(),
+            "cue row must paint its select label"
         );
         harness
             .render_frame_png(std::path::Path::new(&output))

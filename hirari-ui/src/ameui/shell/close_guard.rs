@@ -994,6 +994,14 @@ mod tests {
         assert!(app.canvas_scene_dirty("arrange"));
         assert!(app.canvas_cursor("arrange_overview", 0.0, 0.0).is_some());
         assert!(!app.canvas_accessibility_items("arrange").is_empty());
+
+        // During a freeze the workspace stays visible (and keeps
+        // drawing), but pointer interaction is suspended, so the
+        // cursor must not advertise interactive affordances.
+        app.freeze_track_name.set(Some("Track 1".to_owned()));
+        assert_eq!(app.canvas_cursor("arrange_overview", 0.0, 0.0), None);
+        app.freeze_track_name.set(None);
+        assert!(app.canvas_cursor("arrange_overview", 0.0, 0.0).is_some());
     }
 
     #[test]

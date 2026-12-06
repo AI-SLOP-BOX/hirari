@@ -1905,10 +1905,11 @@ impl App for HirariAmeApp {
     /// over clips/notes, default elsewhere. Uses the landed per-region
     /// cursor API (previously a static per-slot icon).
     fn canvas_cursor(&self, canvas_id: &str, x: f64, y: f64) -> Option<ame_ui::CursorIcon> {
-        // While loading, the overlay covers the workspace: report the
-        // default cursor instead of interactive affordances (grab /
-        // resize / pointer) computed from pre-load state.
-        if self.project_transition_active() {
+        // While loading or freezing, pointer interaction with the
+        // workspace is suspended: report the default cursor instead
+        // of interactive affordances (grab / resize / pointer)
+        // computed from state the user cannot currently act on.
+        if self.project_transition_active() || self.freeze_track_name.get().is_some() {
             return None;
         }
         match canvas_id {
