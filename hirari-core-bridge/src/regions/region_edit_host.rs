@@ -819,7 +819,7 @@ pub use note_edits::{
     hirari_region_edit_note_duplicate_segment, hirari_region_edit_note_replace_segments,
     hirari_region_edit_note_quantize_segment_anchors, hirari_region_edit_note_shift_segment_formant,
     hirari_region_edit_note_shift_segment_pitch, hirari_region_edit_note_reset_segment,
-    hirari_region_note_store_restore,
+    hirari_region_edit_note_reset_segments, hirari_region_note_store_restore,
 };
 
 #[cfg(test)]

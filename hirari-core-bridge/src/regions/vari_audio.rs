@@ -1122,6 +1122,43 @@ pub(crate) unsafe fn vari_store_reset_segment(
     Some(moved)
 }
 
+/// Resets every segment in the store to its detected pitch/formant:
+/// both offsets and every anchor deviation go to zero (anchor
+/// positions are kept), rebuilding each moved segment's integral
+/// prefix. Returns the number of segments that moved. Unlike
+/// clearing, the segments themselves are kept.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_reset_all_segments(
+    store: *mut HirariRegionVariAudioStore,
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let mut changed = 0;
+    for segment in &mut (*store).segments {
+        let mut moved = false;
+        if segment.value.pitch_offset_cents != 0.0 || segment.value.formant_offset_cents != 0.0 {
+            segment.value.pitch_offset_cents = 0.0;
+            segment.value.formant_offset_cents = 0.0;
+            moved = true;
+        }
+        for anchor in &mut segment.anchors {
+            if anchor.pitch_cents != 0.0 || anchor.formant_cents != 0.0 {
+                anchor.pitch_cents = 0.0;
+                anchor.formant_cents = 0.0;
+                moved = true;
+            }
+        }
+        if moved {
+            segment.rebuild_prefix();
+            changed += 1;
+        }
+    }
+    changed
+}
+
 pub(crate) unsafe fn vari_store_view(
     store: *mut HirariRegionVariAudioStore,
     segment_start: f64,

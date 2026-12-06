@@ -4950,6 +4950,76 @@ fn reset_region_audio_note_segment_only_that_segment() {
     );
 }
 
+// Region-wide reset returns every segment to its detected pitch and
+// formant in one undo step (segments and anchor positions kept);
+// already-clean segments do not count.
+#[test]
+fn reset_region_audio_note_segments_resets_all_segments() {
+    let fixture = CoreProjectLoadFixture::new("segments-reset-all");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segments-reset-all-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    assert_eq!(fixture.core.reset_region_audio_note_segments(audio, region_id), Some(0));
+    assert_eq!(fixture.core.reset_region_audio_note_segments(0, region_id), None);
+
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 200.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 300.0, 400.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 0.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, -10.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, -40.0, 15.0));
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segments(audio, region_id),
+        Some(2),
+        "only the two edited segments count"
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 3, "segments are kept, not cleared");
+    for segment in segments.iter() {
+        assert_eq!(
+            (segment.pitch_offset_cents, segment.formant_offset_cents),
+            (0.0, 0.0)
+        );
+    }
+    assert_eq!(
+        (segments[0].anchors[0].pitch_cents, segments[0].anchors[0].formant_cents),
+        (0.0, 0.0)
+    );
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5, "anchor position kept");
+    assert_eq!(
+        (segments[1].anchors[0].pitch_cents, segments[1].anchors[0].formant_cents),
+        (0.0, 0.0)
+    );
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segments(audio, region_id),
+        Some(0)
+    );
+
+    // No-op reset entry pops first, then the real reset.
+    fixture.core.undo();
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(
+        (segments[0].pitch_offset_cents, segments[0].formant_offset_cents),
+        (100.0, 200.0)
+    );
+    assert_eq!(
+        (segments[1].pitch_offset_cents, segments[1].formant_offset_cents),
+        (300.0, 400.0)
+    );
+    assert_eq!(
+        (segments[1].anchors[0].pitch_cents, segments[1].anchors[0].formant_cents),
+        (-40.0, 15.0)
+    );
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.
