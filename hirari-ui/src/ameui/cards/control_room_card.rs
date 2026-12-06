@@ -167,6 +167,43 @@ fn cue_cycle_bus(
     true
 }
 
+/// Cycles the cue's hardware output channel through `None` (main
+/// monitor pair) and the even stereo pairs 0, 2, …, 30 — the only
+/// assignments `set_control_room_cue_output_channel` accepts.
+fn cue_cycle_output_channel(core: &CueCore, cues: &State<Vec<CueState>>, id: u32) -> bool {
+    let Some(core) = core else { return false };
+    let Some(current) = cues
+        .get()
+        .iter()
+        .find(|cue| cue.id == id)
+        .map(|cue| cue.output_channel)
+    else {
+        return false;
+    };
+    let mut options: Vec<Option<u32>> = vec![None];
+    options.extend((0..=30u32).step_by(2).map(Some));
+    let position = options
+        .iter()
+        .position(|option| *option == current)
+        .unwrap_or(0);
+    let next = options[(position + 1) % options.len()];
+    if !core.set_control_room_cue_output_channel(id, next) {
+        return false;
+    }
+    cues.set(
+        cues.get()
+            .into_iter()
+            .map(|mut cue| {
+                if cue.id == id {
+                    cue.output_channel = next;
+                }
+                cue
+            })
+            .collect::<Vec<_>>(),
+    );
+    true
+}
+
 impl HirariAmeApp {
     pub(crate) fn control_room_card_view(&self) -> View {
         // CONTROL ROOM card (control room): dim + talkback on the monitor bus,
@@ -404,6 +441,19 @@ impl HirariAmeApp {
                     .on_press(move |_| {
                         cue_cycle_bus(&bus_core, &bus_rows, &bus_active, &bus_ids_for_row, cue_id);
                     });
+                    let output_core = self.core.clone();
+                    let output_rows = self.control_room_cues.clone();
+                    let output_button = ButtonView::new(format!(
+                        "OUT {}",
+                        cue.output_channel
+                            .map(|channel| channel.to_string())
+                            .unwrap_or_else(|| "--".to_owned())
+                    ))
+                    .action_id(format!("control_room.cue_output.{cue_id}"))
+                    .secondary()
+                    .on_press(move |_| {
+                        cue_cycle_output_channel(&output_core, &output_rows, cue_id);
+                    });
                     let remove_core = self.core.clone();
                     let remove_rows = self.control_room_cues.clone();
                     let remove_active = self.control_room_active_cue.clone();
@@ -420,6 +470,7 @@ impl HirariAmeApp {
                         View::Caption(format!("{:.2}", cue.gain)),
                         click_checkbox.into(),
                         bus_button.into(),
+                        output_button.into(),
                         remove_button.into(),
                     ]));
                 }
@@ -467,6 +518,17 @@ mod tests {
         assert!(!cues.get()[0].enabled);
         assert!(cue_set_click(&app.core, &cues, id, true));
         assert!(cues.get()[0].click_enabled);
+
+        // Output channel cycles None -> 0 -> 2 -> ... -> 30 -> None.
+        assert_eq!(cues.get()[0].output_channel, None);
+        assert!(cue_cycle_output_channel(&app.core, &cues, id));
+        assert_eq!(cues.get()[0].output_channel, Some(0));
+        assert!(cue_cycle_output_channel(&app.core, &cues, id));
+        assert_eq!(cues.get()[0].output_channel, Some(2));
+        for _ in 0..15 {
+            assert!(cue_cycle_output_channel(&app.core, &cues, id));
+        }
+        assert_eq!(cues.get()[0].output_channel, None);
 
         assert!(cue_remove(&app.core, &cues, &active, id));
         assert!(cues.get().is_empty());
