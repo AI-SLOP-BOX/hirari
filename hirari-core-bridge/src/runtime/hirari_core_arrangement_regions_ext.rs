@@ -1546,6 +1546,55 @@ impl HirariCore {
         }
     }
 
+    /// Scales the named segments' anchor pitch deviations by
+    /// `factor` (0 = flatten, 1 = unchanged, >1 = exaggerated), as
+    /// one undo step. Formant anchors are untouched. Unknown starts
+    /// are skipped; returns the number of segments that moved. An
+    /// empty selection is `Some(0)` with no undo entry; invalid
+    /// starts or an out-of-range factor refuse.
+    pub fn scale_region_audio_note_selected_pitch_deviations(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        factor: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.scale_region_audio_note_selected_pitch_deviations(tid, rid, segment_starts, factor)
+        })
+    }
+
+    pub fn scale_region_audio_note_selected_pitch_deviations_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        factor: f64,
+    ) -> String {
+        match self.scale_region_audio_note_selected_pitch_deviations(tid, rid, segment_starts, factor) {
+            Some(scaled) => format!(
+                "{{\"ok\":true,\"operation\":\"scale_region_audio_note_selected_pitch_deviations\",\"track_id\":{},\"region_id\":{},\"scaled\":{}}}",
+                tid, rid, scaled
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_pitch_scale_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Scales one segment's anchor formant deviations by `factor`
     /// (0 = flatten, 1 = unchanged, >1 = exaggerated), as one undo
     /// step. Pitch anchors are untouched. Returns `Some(1)` when

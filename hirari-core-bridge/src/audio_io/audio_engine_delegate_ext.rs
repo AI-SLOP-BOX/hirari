@@ -721,6 +721,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn scale_region_audio_note_selected_pitch_deviations(&self, tid: u32, rid: u32, segment_starts: &[f64], factor: f64) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_scale_selected_pitch(host(self), tid, rid, if segment_starts.is_empty() { std::ptr::null() } else { segment_starts.as_ptr() }, segment_starts.len(), factor, &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn scale_region_audio_note_segment_formant_deviations(&self, tid: u32, rid: u32, segment_start: f64, factor: f64) -> Option<usize> {
         let mut changed = 0usize;
         let applied = unsafe {
