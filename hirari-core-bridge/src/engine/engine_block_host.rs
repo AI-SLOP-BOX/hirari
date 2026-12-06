@@ -96,7 +96,7 @@ use crate::sidechain_manager::{
 };
 use crate::tempo::{
     hirari_tempo_map_beats_to_samples, hirari_tempo_map_get_current_bpm,
-    hirari_tempo_map_samples_to_beats,
+    hirari_tempo_map_get_signature_before, hirari_tempo_map_samples_to_beats,
 };
 use crate::track_midi_articulation::{
     hirari_track_midi_all_notes_off, hirari_track_midi_note_off, hirari_track_midi_note_on,

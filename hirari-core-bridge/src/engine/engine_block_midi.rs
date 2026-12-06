@@ -1,6 +1,63 @@
 //! MIDI staging + block state edits, split out of engine_block_host.rs.
 use super::*;
 
+/// Next bar-boundary accent for this block under the active meter:
+/// `(samples until the accent, bar length in samples)`. The accent
+/// schedule is derived per block from the tempo map's signature at
+/// the playhead beat, so accents land on barlines in any meter
+/// (including fractional bar lengths like 7/8). `(u64::MAX, 0)`
+/// means no accent falls in this block.
+fn meter_accent_schedule(
+    tempo: *mut c_void,
+    playhead: u64,
+    sample_rate: f64,
+    bpm: f64,
+    frames: u32,
+) -> (u64, u64) {
+    const NONE: (u64, u64) = (u64::MAX, 0);
+    if !(bpm.is_finite() && bpm > 0.0) || !(sample_rate.is_finite() && sample_rate > 0.0) {
+        return NONE;
+    }
+    let beat = unsafe { hirari_tempo_map_samples_to_beats(tempo, playhead, sample_rate) };
+    if !beat.is_finite() {
+        return NONE;
+    }
+    let (mut segment_start, mut bar_len) = (0.0f64, 4.0f64);
+    let (mut out_beat, mut out_num, mut out_den) = (0.0f64, 4u8, 4u8);
+    if unsafe {
+        hirari_tempo_map_get_signature_before(
+            tempo,
+            beat,
+            &mut out_beat,
+            &mut out_num,
+            &mut out_den,
+        )
+    } && out_den > 0
+    {
+        segment_start = out_beat;
+        bar_len = f64::from(out_num) * 4.0 / f64::from(out_den);
+    }
+    if !(bar_len > 0.0) || !bar_len.is_finite() {
+        return NONE;
+    }
+    let rel = ((beat - segment_start) / bar_len).max(0.0);
+    let mut next_bar_beat = segment_start + rel.floor() * bar_len;
+    if beat - next_bar_beat > 1e-9 {
+        next_bar_beat += bar_len;
+    }
+    let next_sample =
+        unsafe { hirari_tempo_map_beats_to_samples(tempo, next_bar_beat, sample_rate) };
+    let offset = next_sample.saturating_sub(playhead);
+    if offset >= u64::from(frames) {
+        return NONE;
+    }
+    let interval = (bar_len * (60.0 / bpm) * sample_rate).round();
+    if !(interval >= 1.0) || interval > u64::MAX as f64 {
+        return NONE;
+    }
+    (offset, interval as u64)
+}
+
 impl EngineBlockState {
     /// Feeds each track's post-graph block into its one-block delayed routing
     /// edges, in published graph order.
@@ -93,6 +150,9 @@ impl EngineBlockState {
         if !playing || !unsafe { hirari_metronome_is_enabled(self.metronome) } {
             return false;
         }
+        let bpm = hirari_tempo_map_get_current_bpm(self.tempo) as f64;
+        let (next_accent_in, accent_interval) =
+            meter_accent_schedule(self.tempo, playhead, sample_rate, bpm, frames);
         unsafe {
             hirari_metronome_process(
                 self.metronome,
@@ -101,7 +161,9 @@ impl EngineBlockState {
                 frames,
                 playhead,
                 sample_rate,
-                hirari_tempo_map_get_current_bpm(self.tempo) as f64,
+                bpm,
+                next_accent_in,
+                accent_interval,
             )
         };
         true

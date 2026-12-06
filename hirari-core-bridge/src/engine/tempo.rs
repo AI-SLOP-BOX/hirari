@@ -444,6 +444,51 @@ pub unsafe extern "C" fn hirari_tempo_map_get_signature_at(
     }
 }
 
+/// Finds the last signature event at or before `beat` (the segment
+/// actually playing at that beat), writing its beat/numerator/
+/// denominator through the out-pointers. Returns false when no event
+/// sits at or before the beat (callers fall back to their default).
+/// Unlike `get_signature_at` (exact-beat lookup), this never guesses:
+/// events are compared by their stored beat values.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_tempo_map_get_signature_before(
+    state: *const std::ffi::c_void,
+    beat: f64,
+    out_beat: *mut f64,
+    out_numerator: *mut u8,
+    out_denominator: *mut u8,
+) -> bool {
+    let Some(map) = (unsafe { tempo_map_from_ptr(state) }) else {
+        return false;
+    };
+    if out_beat.is_null()
+        || out_numerator.is_null()
+        || out_denominator.is_null()
+        || !beat.is_finite()
+        || beat < 0.0
+    {
+        return false;
+    }
+    let signatures = map.signatures.load();
+    let Some(event) = signatures
+        .iter()
+        .filter(|event| event.beat <= beat + 1e-9)
+        .max_by(|left, right| {
+            left.beat
+                .partial_cmp(&right.beat)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    else {
+        return false;
+    };
+    unsafe {
+        *out_beat = event.beat;
+        *out_numerator = event.numerator;
+        *out_denominator = event.denominator;
+    }
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_tempo_map_samples_to_beats(
     state: *const std::ffi::c_void,

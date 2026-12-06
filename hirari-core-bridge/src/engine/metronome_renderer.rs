@@ -50,13 +50,23 @@ impl Metronome {
         playhead: u64,
         sample_rate: f64,
         bpm: f64,
+        next_accent_in: u64,
+        accent_interval: u64,
     ) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
         // SAFETY: the audio callback is the sole owner of render state while
         // running; control-thread reset/rate changes are serialized with it.
-        unsafe { &mut *self.audio.get() }.process(left, right, playhead, sample_rate, bpm);
+        unsafe { &mut *self.audio.get() }.process(
+            left,
+            right,
+            playhead,
+            sample_rate,
+            bpm,
+            next_accent_in,
+            accent_interval,
+        );
     }
 }
 
@@ -89,6 +99,8 @@ impl MetronomeAudioState {
         playhead: u64,
         sample_rate: f64,
         bpm: f64,
+        next_accent_in: u64,
+        accent_interval: u64,
     ) {
         let sample_count = left.len().min(right.len());
         if sample_count == 0
@@ -107,20 +119,29 @@ impl MetronomeAudioState {
 
         let samples_per_beat = (60.0 / bpm) * sample_rate;
         let transport_jumped_back = self.has_playhead && playhead < self.last_playhead;
+        // Meter-aware accent schedule from the caller: samples until
+        // the next bar boundary, then bar-length spacing. u64::MAX
+        // means no accent falls in this block.
+        let mut accent_in = next_accent_in;
 
         for i in 0..sample_count {
+            let is_accent = accent_in == 0;
+            if is_accent {
+                accent_in = if accent_interval == 0 {
+                    u64::MAX
+                } else {
+                    accent_interval
+                };
+            } else if accent_in != u64::MAX {
+                accent_in -= 1;
+            }
             let position = playhead + i as u64;
             let current_beat = position as f64 / samples_per_beat;
             let next_beat = (position + 1) as f64 / samples_per_beat;
             let starts_at_transport_head = i == 0 && (!self.has_playhead || transport_jumped_back);
 
-            if starts_at_transport_head || current_beat.floor() != next_beat.floor() {
-                let beat_index = if starts_at_transport_head {
-                    current_beat.floor() as u64
-                } else {
-                    next_beat.floor() as u64
-                };
-                let frequency = if beat_index % 4 == 0 { 1_000.0 } else { 800.0 };
+            if starts_at_transport_head || is_accent || current_beat.floor() != next_beat.floor() {
+                let frequency = if is_accent { 1_000.0 } else { 800.0 };
 
                 self.click_sample_count = (0.04_f32 * sample_rate as f32) as u32;
                 self.click_phase = 0.0;
@@ -209,6 +230,8 @@ pub unsafe extern "C" fn hirari_metronome_process(
     playhead: u64,
     sample_rate: f64,
     bpm: f64,
+    next_accent_in: u64,
+    accent_interval: u64,
 ) {
     if state.is_null() || left.is_null() || right.is_null() || sample_count == 0 {
         return;
@@ -222,7 +245,15 @@ pub unsafe extern "C" fn hirari_metronome_process(
         )
     };
     if let Some(state) = unsafe { state_from_ptr(state) } {
-        state.process(left, right, playhead, sample_rate, bpm);
+        state.process(
+            left,
+            right,
+            playhead,
+            sample_rate,
+            bpm,
+            next_accent_in,
+            accent_interval,
+        );
     }
 }
 
@@ -238,7 +269,7 @@ mod tests {
         let mut left = [0.1; 64];
         let mut right = [0.1; 64];
 
-        metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0);
+        metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0, u64::MAX, 0);
 
         assert_eq!(left[0], 0.1);
         assert_eq!(right[0], 0.1);
@@ -256,20 +287,20 @@ mod tests {
         metronome.enabled.store(true, Ordering::Release);
         let mut left = [0.0; 16];
         let mut right = [0.0; 16];
-        metronome.process(&mut left, &mut right, 10_000, 48_000.0, 120.0);
+        metronome.process(&mut left, &mut right, 10_000, 48_000.0, 120.0, u64::MAX, 0);
         assert_eq!(
             unsafe { (*metronome.audio.get()).click_sample_count },
             1_920 - 16
         );
 
-        metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0);
+        metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0, u64::MAX, 0);
         assert_eq!(
             unsafe { (*metronome.audio.get()).click_sample_count },
             1_920 - 16
         );
 
         let previous = left;
-        metronome.process(&mut left, &mut right, u64::MAX - 1, 48_000.0, 120.0);
+        metronome.process(&mut left, &mut right, u64::MAX - 1, 48_000.0, 120.0, u64::MAX, 0);
         assert_eq!(left, previous);
     }
 
@@ -278,13 +309,38 @@ mod tests {
         let metronome = Metronome::new(48_000.0);
         let mut left = [f32::NAN; 8];
         let mut right = [f32::INFINITY; 8];
-        metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0);
+        metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0, u64::MAX, 0);
         assert!(left.iter().all(|sample| sample.is_nan()));
         assert!(right.iter().all(|sample| sample.is_infinite()));
 
         metronome.enabled.store(true, Ordering::Release);
-        metronome.process(&mut left, &mut right, 0, 48_000.0, f64::NAN);
+        metronome.process(&mut left, &mut right, 0, 48_000.0, f64::NAN, u64::MAX, 0);
         assert!(left.iter().all(|sample| sample.is_nan()));
         assert!(right.iter().all(|sample| sample.is_infinite()));
+    }
+
+    #[test]
+    fn accent_fires_on_schedule_even_without_a_beat_crossing() {
+        // 120 BPM at 48k: one beat = 24000 samples. A 3/4 bar is
+        // 72000 samples; the caller schedules the next accent at the
+        // block's first sample (playhead exactly on a barline).
+        let metronome = Metronome::new(48_000.0);
+        metronome.enabled.store(true, Ordering::Release);
+        let mut left = [0.0f32; 24_000];
+        let mut right = [0.0f32; 24_000];
+        metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0, 24_000, 72_000);
+        // The beat-1 crossing at the block's last sample retriggers a
+        // plain (non-accent) click: 1920 - 1 rendered.
+        assert_eq!(unsafe { (*metronome.audio.get()).click_sample_count }, 1_919);
+
+        // Next block starts mid-beat with no beat crossing at sample 0;
+        // the scheduled accent (next barline) must still retrigger.
+        let mut one_left = [0.0f32; 1];
+        let mut one_right = [0.0f32; 1];
+        metronome.process(&mut one_left, &mut one_right, 24_000, 48_000.0, 120.0, 0, 72_000);
+        assert_eq!(
+            unsafe { (*metronome.audio.get()).click_sample_count },
+            (0.04_f32 * 48_000.0) as u32 - 1
+        );
     }
 }
