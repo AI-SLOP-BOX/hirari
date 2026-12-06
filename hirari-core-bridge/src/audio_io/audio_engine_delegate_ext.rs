@@ -817,6 +817,14 @@ impl crate::AudioEngine {
         applied.then_some(changed)
     }
 
+    pub fn flatten_region_audio_note_selected_formant(&self, tid: u32, rid: u32, segment_starts: &[f64]) -> Option<usize> {
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_flatten_selected_formant(host(self), tid, rid, if segment_starts.is_empty() { std::ptr::null() } else { segment_starts.as_ptr() }, segment_starts.len(), &mut changed)
+        };
+        applied.then_some(changed)
+    }
+
     pub fn join_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64) -> bool {
         unsafe { region_edit_host::hirari_region_edit_note_join(host(self), tid, rid, segment_start) }
     }
