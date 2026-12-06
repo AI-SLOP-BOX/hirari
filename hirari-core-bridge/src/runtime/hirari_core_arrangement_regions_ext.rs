@@ -1858,6 +1858,59 @@ impl HirariCore {
         }
     }
 
+    /// Sets the named segments' formant offsets to exactly
+    /// `target_cents` (clamped range ±2400), as one undo step.
+    /// Anchor deviations ride along. Unknown starts are skipped;
+    /// returns the number of segments set. An empty selection is
+    /// `Some(0)` with no undo entry; invalid starts or an
+    /// out-of-range target refuse.
+    pub fn set_region_audio_note_selected_formant_target(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        target_cents: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !target_cents.is_finite()
+            || target_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
+        {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.set_region_audio_note_selected_formant_target(tid, rid, segment_starts, target_cents)
+        })
+    }
+
+    pub fn set_region_audio_note_selected_formant_target_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        target_cents: f64,
+    ) -> String {
+        match self.set_region_audio_note_selected_formant_target(tid, rid, segment_starts, target_cents) {
+            Some(set) => format!(
+                "{{\"ok\":true,\"operation\":\"set_region_audio_note_selected_formant_target\",\"track_id\":{},\"region_id\":{},\"set\":{}}}",
+                tid, rid, set
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_formant_target_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Removes one anchor at `position_seconds` from the named segment,
     /// as one undo step.
     pub fn remove_region_audio_note_anchor(

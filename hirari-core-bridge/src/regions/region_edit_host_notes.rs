@@ -1859,6 +1859,88 @@ pub(in crate::region_edit_host) fn note_target_formant_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct SetSelectedFormantTargetContext {
+    segment_starts: Vec<f64>,
+    target_cents: f64,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_set_selected_formant_target(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut SetSelectedFormantTargetContext);
+    let mut changed = 0;
+    for &segment_start in &context.segment_starts {
+        // Skip-unknown: unknown starts (store false) neither fail
+        // the batch nor count.
+        if crate::vari_audio::vari_store_set_segment_formant_target(
+            store,
+            segment_start,
+            context.target_cents,
+        ) {
+            changed += 1;
+        }
+    }
+    context.changed = changed;
+    true
+}
+
+pub(in crate::region_edit_host) fn note_set_selected_formant_target_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: &[f64],
+    target_cents: f64,
+) -> Option<usize> {
+    if track_id == 0
+        || region_id == 0
+        || !target_cents.is_finite()
+        || target_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
+    {
+        return None;
+    }
+    if segment_starts
+        .iter()
+        .any(|start| !start.is_finite() || *start < 0.0)
+    {
+        return None;
+    }
+    // Dedupe within the store lookup tolerance so a repeated start
+    // cannot be applied (or counted) twice.
+    let mut deduped: Vec<f64> = Vec::new();
+    for &start in segment_starts {
+        if !deduped.iter().any(|kept| (kept - start).abs() < 1e-9) {
+            deduped.push(start);
+        }
+    }
+    if deduped.is_empty() {
+        return Some(0);
+    }
+    let name = note_action_name("Set Audio Formant Selected Segments", track_id, region_id);
+    let mut context = SetSelectedFormantTargetContext {
+        segment_starts: deduped,
+        target_cents,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut SetSelectedFormantTargetContext as *mut c_void,
+        mutate_set_selected_formant_target,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct RemoveAnchorContext {
     segment_start: f64,
     position_seconds: f64,
@@ -4191,6 +4273,39 @@ pub unsafe extern "C" fn hirari_region_edit_note_set_formant_target(
         return false;
     };
     note_target_formant_with(&ops, host, track_id, region_id, segment_start, target_cents)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_set_selected_formant_target(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_starts: *const f64,
+    count: usize,
+    target_cents: f64,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if count > crate::vari_audio::MAX_NOTE_SEGMENTS || (count > 0 && segment_starts.is_null()) {
+        return false;
+    }
+    let plan: Vec<f64> = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(segment_starts, count).to_vec() }
+    };
+    match note_set_selected_formant_target_with(&ops, host, track_id, region_id, &plan, target_cents)
+    {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[no_mangle]

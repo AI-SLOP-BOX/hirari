@@ -4183,6 +4183,86 @@ fn set_region_audio_note_segment_formant_target_sets_offset() {
     assert_eq!(formant(&fixture), 100.0, "targeting must undo in one step");
 }
 
+// Selected-segments formant targeting: named segments' formant
+// offsets become exactly the target in one undo step; unknown starts
+// skip, duplicates apply once, out-of-range targets refuse wholesale.
+#[test]
+fn set_region_audio_note_selected_formant_target_only_selected_segments() {
+    let fixture = CoreProjectLoadFixture::new("segment-formant-target-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-formant-target-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 0.0, 200.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 0.0, 300.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 0.0, 30.0));
+
+    let offsets = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.formant_offset_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_formant_target(audio, region_id, &[], -500.0),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_formant_target(audio, region_id, &[0.0], 3000.0),
+        None,
+        "target out of range must refuse"
+    );
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_formant_target(audio, region_id, &[f64::NAN], -500.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.set_region_audio_note_selected_formant_target(0, region_id, &[0.0], -500.0),
+        None
+    );
+    assert_eq!(
+        fixture
+            .core
+            .set_region_audio_note_selected_formant_target(audio, region_id, &[0.0, 9.0, 2.0, 0.0], -500.0),
+        Some(2)
+    );
+    assert_eq!(offsets(&fixture), vec![-500.0, -500.0, 300.0]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].formant_cents, 30.0, "anchor deviation rides along");
+
+    fixture.core.undo();
+    assert_eq!(offsets(&fixture), vec![100.0, 200.0, 300.0]);
+
+    assert_eq!(
+        fixture
+            .core
+            .set_region_audio_note_selected_formant_target(audio, region_id, &[0.0, 2.0], -500.0),
+        Some(2)
+    );
+    assert_eq!(
+        fixture
+            .core
+            .set_region_audio_note_selected_formant_target(audio, region_id, &[9.0], -500.0),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .set_region_audio_note_selected_formant_target_diagnostic_json(audio, region_id, &[f64::NAN], -500.0)
+            .contains("audio_note_selected_formant_target_rejected")
+    );
+}
+
 // Timing quantization: segment boundaries snap to the beat grid via
 // the tempo map as one undo step; anchors outside the new bounds drop.
 #[test]
