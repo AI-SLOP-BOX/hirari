@@ -1180,6 +1180,69 @@ pub(crate) unsafe fn vari_store_move_segment(
     true
 }
 
+/// Applies rigid move plans `(segment_start, new_start, new_end)`:
+/// each named segment keeps its duration and its anchors translate
+/// by the same delta as its bounds (unlike the timing plan, which
+/// drops out-of-bounds anchors). Indices are resolved for every
+/// entry before anything mutates, because a segment's start is its
+/// identity here — re-resolving by start after an earlier entry
+/// moved could hit the wrong segment. Entries naming unknown
+/// segments, invalid bounds, a changed duration, or a ~zero delta
+/// are skipped. Returns the number of segments actually moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_apply_move_plan(
+    store: *mut HirariRegionVariAudioStore,
+    plan: &[(f64, f64, f64)],
+) -> usize {
+    if store.is_null() {
+        return 0;
+    }
+    let segments = &mut (*store).segments;
+    let mut resolved: Vec<(usize, f64, f64)> = Vec::new();
+    for &(segment_start, new_start, new_end) in plan {
+        if !segment_start.is_finite()
+            || !new_start.is_finite()
+            || !new_end.is_finite()
+            || new_end <= new_start
+            || new_start < 0.0
+        {
+            continue;
+        }
+        let Some(index) = segments
+            .iter()
+            .position(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)
+        else {
+            continue;
+        };
+        if resolved.iter().any(|(kept, _, _)| *kept == index) {
+            continue;
+        }
+        resolved.push((index, new_start, new_end));
+    }
+    let mut changed = 0;
+    for (index, new_start, new_end) in resolved {
+        let segment = &mut segments[index];
+        let duration = segment.value.end_seconds - segment.value.start_seconds;
+        if ((new_end - new_start) - duration).abs() > 1e-9 {
+            continue;
+        }
+        let delta = new_start - segment.value.start_seconds;
+        if delta.abs() < 1e-12 {
+            continue;
+        }
+        segment.value.start_seconds = new_start;
+        segment.value.end_seconds = new_end;
+        for anchor in &mut segment.anchors {
+            anchor.position_seconds += delta;
+        }
+        segment.rebuild_prefix();
+        changed += 1;
+    }
+    changed
+}
+
 /// Applies planned anchor position moves `(old_position, new_position)`
 /// to the segment starting at `segment_start`, then renormalizes the
 /// segment's anchors (sort/dedup/drop out-of-bounds) and rebuilds its

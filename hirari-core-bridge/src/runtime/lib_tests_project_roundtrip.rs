@@ -4467,6 +4467,121 @@ fn move_region_audio_note_segment_translates_anchors() {
     assert_eq!(segments[0].anchors[0].position_seconds, 0.25);
 }
 
+// Selected-segments move: named segments translate rigidly by
+// per-spec deltas in one undo step under greedy final-layout
+// acceptance. Chain moves into vacated starts keep each segment's
+// curve attached to it; crossing (swap) moves skip.
+#[test]
+fn move_region_audio_note_selected_segments_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-move-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("move-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 300.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 7.0, 8.0, 400.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.25, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, 20.0, 0.0));
+
+    let bounds = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| (segment.start_seconds, segment.end_seconds))
+            .collect::<Vec<_>>()
+    };
+    let original = vec![(0.0, 1.0), (2.0, 3.0), (4.0, 5.0), (7.0, 8.0)];
+
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[(0.0, f64::NAN)]),
+        None
+    );
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[(-1.0, 1.0)]),
+        None
+    );
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(0, region_id, &[(0.0, 1.0)]),
+        None
+    );
+    // Unknown start skips; the valid spec moves alone.
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[(9.0, 1.0), (0.0, 0.5)]),
+        Some(1)
+    );
+    assert_eq!(bounds(&fixture), vec![(0.5, 1.5), (2.0, 3.0), (4.0, 5.0), (7.0, 8.0)]);
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), original);
+
+    // Chain move: every segment shifts +2 into the start vacated by
+    // its neighbour. Each curve must travel with its own segment
+    // (identity is resolved before mutation, not by live start).
+    // The duplicate A spec is deduped; unknown 9.0 skips.
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[(0.0, 2.0), (2.0, 2.0), (4.0, 2.0), (9.0, 1.0), (0.0, 99.0)]
+        ),
+        Some(3)
+    );
+    assert_eq!(bounds(&fixture), vec![(2.0, 3.0), (4.0, 5.0), (6.0, 7.0), (7.0, 8.0)]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].pitch_offset_cents, 100.0);
+    assert_eq!(segments[0].anchors[0].position_seconds, 2.25);
+    assert_eq!(segments[1].pitch_offset_cents, 200.0);
+    assert_eq!(segments[1].anchors[0].position_seconds, 4.5);
+    assert_eq!(segments[2].pitch_offset_cents, 300.0);
+    assert_eq!(segments[3].pitch_offset_cents, 400.0);
+
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), original, "selected move must undo in one step");
+    assert_eq!(
+        fixture.document().regions[0].audio_note_segments[0].anchors[0].position_seconds,
+        0.25
+    );
+
+    // Adjacent swap: both specs overlap the other's final range
+    // under greedy acceptance, so both skip (v1 semantics).
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[(0.0, 2.0), (2.0, -2.0)]),
+        Some(0)
+    );
+    assert_eq!(bounds(&fixture), original);
+    // Moves overlapping an unmoved neighbour on either side skip.
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[(0.0, 1.5)]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[(2.0, -1.5)]),
+        Some(0)
+    );
+    assert_eq!(bounds(&fixture), original);
+    // Zero delta and negative final start skip individually.
+    assert_eq!(
+        fixture.core.move_region_audio_note_selected_segments(audio, region_id, &[(7.0, 0.0), (0.0, -0.5)]),
+        Some(0)
+    );
+    assert_eq!(bounds(&fixture), original);
+    assert!(
+        fixture
+            .core
+            .move_region_audio_note_selected_segments_diagnostic_json(audio, region_id, &[(0.0, f64::NAN)])
+            .contains("audio_note_selected_segments_move_rejected")
+    );
+}
+
 // Segment duplication: a tuned segment copies to a new position with
 // its curve shifted, overlaps refuse, one undo step.
 #[test]

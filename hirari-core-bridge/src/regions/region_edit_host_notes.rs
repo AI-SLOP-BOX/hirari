@@ -2236,6 +2236,52 @@ pub(in crate::region_edit_host) fn note_timing_quantize_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct MoveSelectedContext {
+    plan: Vec<(f64, f64, f64)>,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_move_selected(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut MoveSelectedContext);
+    context.changed = crate::vari_audio::vari_store_apply_move_plan(store, &context.plan);
+    true
+}
+
+pub(in crate::region_edit_host) fn note_move_selected_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    plan: Vec<(f64, f64, f64)>,
+) -> Option<usize> {
+    if track_id == 0 || region_id == 0 {
+        return None;
+    }
+    if plan.is_empty() {
+        return Some(0);
+    }
+    let name = note_action_name("Move Audio Pitch Segments", track_id, region_id);
+    let mut context = MoveSelectedContext { plan, changed: 0 };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut MoveSelectedContext as *mut c_void,
+        mutate_move_selected,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct MoveSegmentContext {
     segment_start: f64,
     delta_seconds: f64,
@@ -4649,6 +4695,40 @@ pub unsafe extern "C" fn hirari_region_edit_note_move_segment(
         return false;
     };
     note_move_segment_with(&ops, host, track_id, region_id, segment_start, delta_seconds)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_move_selected(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    bounds: *const f64,
+    triples: usize,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if triples > crate::vari_audio::MAX_NOTE_SEGMENTS || (triples > 0 && bounds.is_null()) {
+        return false;
+    }
+    let plan: Vec<(f64, f64, f64)> = if triples == 0 {
+        Vec::new()
+    } else {
+        let flat = unsafe { std::slice::from_raw_parts(bounds, triples * 3) };
+        flat.chunks_exact(3)
+            .map(|chunk| (chunk[0], chunk[1], chunk[2]))
+            .collect()
+    };
+    match note_move_selected_with(&ops, host, track_id, region_id, plan) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[no_mangle]

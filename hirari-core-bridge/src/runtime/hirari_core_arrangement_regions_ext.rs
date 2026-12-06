@@ -2386,6 +2386,136 @@ impl HirariCore {
         }
     }
 
+    /// Moves each named segment rigidly by its spec's delta
+    /// (duration preserved by construction; anchors translate with
+    /// the segment), as one undo step. Specs are `(segment_start,
+    /// delta_seconds)` pairs. Acceptance is greedy over the final
+    /// layout in segment order (trim-selected precedent): a spec is
+    /// skipped when its final range would start before zero or
+    /// overlap the previous segment's final end or the next
+    /// segment's final start — crossing/swapping moves therefore
+    /// skip. Unknown starts and ~zero deltas skip; malformed specs
+    /// refuse the whole call. Returns the number of segments
+    /// actually moved. An empty selection is `Some(0)` with no
+    /// undo entry.
+    pub fn move_region_audio_note_selected_segments(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64)],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if specs.is_empty() {
+            return Some(0);
+        }
+        if specs.iter().any(|(orig, delta)| {
+            !orig.is_finite() || *orig < 0.0 || !delta.is_finite()
+        }) {
+            return None;
+        }
+        // Dedupe specs by original start within the store lookup tolerance.
+        let mut deduped: Vec<(f64, f64)> = Vec::new();
+        for &spec in specs {
+            if !deduped.iter().any(|kept| (kept.0 - spec.0).abs() < 1e-9) {
+                deduped.push(spec);
+            }
+        }
+        let engine = self.engine_opt()?;
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
+        let region = layout
+            .as_array()?
+            .iter()
+            .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid)))?
+            .get("regions")?
+            .as_array()?
+            .iter()
+            .find(|region| region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid)))?;
+        let mut bounds: Vec<(f64, f64)> = Vec::new();
+        if let Some(segments) = region.get("audio_note_segments").and_then(|v| v.as_array()) {
+            for segment in segments {
+                if let (Some(start), Some(end)) = (
+                    segment.get("start").and_then(serde_json::Value::as_f64),
+                    segment.get("end").and_then(serde_json::Value::as_f64),
+                ) {
+                    if start.is_finite() && end.is_finite() && end > start {
+                        bounds.push((start, end));
+                    }
+                }
+            }
+        }
+        // Resolve deltas to proposed final bounds by segment index;
+        // unknown starts skip, first spec per segment wins.
+        let mut proposed: std::collections::HashMap<usize, (f64, f64)> = std::collections::HashMap::new();
+        for &(orig_start, delta) in &deduped {
+            if let Some(index) = bounds
+                .iter()
+                .position(|(start, _)| (start - orig_start).abs() < 1e-9)
+            {
+                let (start, end) = bounds[index];
+                proposed.entry(index).or_insert((start + delta, end + delta));
+            }
+        }
+        // Greedy final-layout acceptance in segment order: a spec is
+        // skipped when its final range is invalid, overlaps the
+        // previous final end, or overlaps the next segment's final
+        // start. (No disjoint check — disjoint from origin is what
+        // makes this a move.)
+        let mut plan: Vec<(f64, f64, f64)> = Vec::new();
+        let mut previous_end: Option<f64> = None;
+        for (index, &(orig_start, orig_end)) in bounds.iter().enumerate() {
+            let mut result_end = orig_end;
+            if let Some(&(new_start, new_end)) = proposed.get(&index) {
+                let next_bound = bounds.get(index + 1).map(|next| {
+                    proposed
+                        .get(&(index + 1))
+                        .map(|final_next| final_next.0)
+                        .unwrap_or(next.0)
+                });
+                let valid = new_start.is_finite()
+                    && new_end.is_finite()
+                    && new_start >= 0.0
+                    && new_end > new_start;
+                let overlaps_previous =
+                    previous_end.is_some_and(|previous| new_start < previous - 1e-9);
+                let overlaps_next = next_bound.is_some_and(|next| new_end > next + 1e-9);
+                if valid && !overlaps_previous && !overlaps_next {
+                    if (new_start - orig_start).abs() > 1e-12
+                        || (new_end - orig_end).abs() > 1e-12
+                    {
+                        plan.push((orig_start, new_start, new_end));
+                    }
+                    result_end = new_end;
+                }
+            }
+            previous_end = Some(result_end);
+        }
+        if plan.is_empty() {
+            return Some(0);
+        }
+        engine.move_region_audio_note_selected_segments(tid, rid, &plan)
+    }
+
+    pub fn move_region_audio_note_selected_segments_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64)],
+    ) -> String {
+        match self.move_region_audio_note_selected_segments(tid, rid, specs) {
+            Some(moved) => format!(
+                "{{\"ok\":true,\"operation\":\"move_region_audio_note_selected_segments\",\"track_id\":{},\"region_id\":{},\"moved\":{}}}",
+                tid, rid, moved
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_segments_move_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Snaps every anchor position on the region to the project beat
     /// grid (`grid_beats` spacing) through the tempo map, as one undo
     /// step. Anchors whose snapped position would leave their segment
