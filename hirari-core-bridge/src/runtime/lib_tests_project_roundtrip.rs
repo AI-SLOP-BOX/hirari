@@ -5126,6 +5126,202 @@ fn reset_region_audio_note_segments_resets_all_segments() {
     );
 }
 
+// Component reset: pitch-only reset zeroes one segment's pitch offset
+// and anchor pitch deviations while the formant side survives intact.
+#[test]
+fn reset_region_audio_note_segment_pitch_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-reset-pitch");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-reset-pitch-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 200.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 300.0, 400.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, -10.0));
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segment_pitch(audio, region_id, 9.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(1)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].pitch_offset_cents, 0.0);
+    assert_eq!(segments[0].formant_offset_cents, 200.0, "formant offset kept");
+    assert_eq!(segments[0].anchors[0].pitch_cents, 0.0);
+    assert_eq!(segments[0].anchors[0].formant_cents, -10.0, "formant anchor kept");
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5, "anchor position kept");
+    assert_eq!(
+        (segments[1].pitch_offset_cents, segments[1].formant_offset_cents),
+        (300.0, 400.0),
+        "neighbour untouched"
+    );
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(0)
+    );
+    fixture.core.undo();
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(
+        (segments[0].pitch_offset_cents, segments[0].anchors[0].pitch_cents),
+        (100.0, 25.0)
+    );
+}
+
+// Component reset: formant-only reset zeroes one segment's formant
+// offset and anchor formant deviations while the pitch side survives.
+#[test]
+fn reset_region_audio_note_segment_formant_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-reset-formant");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-reset-formant-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 200.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 300.0, 400.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, -10.0));
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segment_formant(audio, region_id, 9.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segment_formant(audio, region_id, 0.0),
+        Some(1)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].formant_offset_cents, 0.0);
+    assert_eq!(segments[0].pitch_offset_cents, 100.0, "pitch offset kept");
+    assert_eq!(segments[0].anchors[0].formant_cents, 0.0);
+    assert_eq!(segments[0].anchors[0].pitch_cents, 25.0, "pitch anchor kept");
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5, "anchor position kept");
+    assert_eq!(
+        (segments[1].pitch_offset_cents, segments[1].formant_offset_cents),
+        (300.0, 400.0),
+        "neighbour untouched"
+    );
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segment_formant(audio, region_id, 0.0),
+        Some(0)
+    );
+    fixture.core.undo();
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(
+        (segments[0].formant_offset_cents, segments[0].anchors[0].formant_cents),
+        (200.0, -10.0)
+    );
+}
+
+// Region-wide pitch-only reset: every pitch side returns to detected
+// values in one undo step; formant sides and clean segments are left.
+#[test]
+fn reset_region_audio_note_segments_pitch_only_pitch() {
+    let fixture = CoreProjectLoadFixture::new("segments-reset-pitch-all");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segments-reset-pitch-all-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert_eq!(fixture.core.reset_region_audio_note_segments_pitch(audio, region_id), Some(0));
+    assert_eq!(fixture.core.reset_region_audio_note_segments_pitch(0, region_id), None);
+
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 200.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 300.0, 400.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 0.0, 400.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, -10.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, -40.0, 15.0));
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segments_pitch(audio, region_id),
+        Some(2),
+        "only the two pitch-dirty segments count"
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 3, "segments are kept, not cleared");
+    assert!(segments.iter().all(|segment| segment.pitch_offset_cents == 0.0));
+    assert_eq!(segments[0].formant_offset_cents, 200.0, "formant offsets kept");
+    assert_eq!(segments[2].formant_offset_cents, 400.0, "formant offsets kept");
+    assert_eq!(segments[0].anchors[0].pitch_cents, 0.0);
+    assert_eq!(segments[0].anchors[0].formant_cents, -10.0, "formant anchors kept");
+    assert_eq!(segments[1].anchors[0].pitch_cents, 0.0);
+    assert_eq!(segments[1].anchors[0].formant_cents, 15.0, "formant anchors kept");
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segments_pitch(audio, region_id),
+        Some(0)
+    );
+    fixture.core.undo();
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(
+        (segments[0].pitch_offset_cents, segments[1].pitch_offset_cents),
+        (100.0, 300.0)
+    );
+}
+
+// Region-wide formant-only reset mirrors pitch-only reset.
+#[test]
+fn reset_region_audio_note_segments_formant_only_formant() {
+    let fixture = CoreProjectLoadFixture::new("segments-reset-formant-all");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segments-reset-formant-all-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 200.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 300.0, 400.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 4.0, 5.0, 300.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 25.0, -10.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 2.0, 2.5, -40.0, 15.0));
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segments_formant(audio, region_id),
+        Some(2),
+        "only the two formant-dirty segments count"
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments.len(), 3, "segments are kept, not cleared");
+    assert!(segments.iter().all(|segment| segment.formant_offset_cents == 0.0));
+    assert_eq!(segments[0].pitch_offset_cents, 100.0, "pitch offsets kept");
+    assert_eq!(segments[2].pitch_offset_cents, 300.0, "pitch offsets kept");
+    assert_eq!(segments[0].anchors[0].formant_cents, 0.0);
+    assert_eq!(segments[0].anchors[0].pitch_cents, 25.0, "pitch anchors kept");
+    assert_eq!(segments[1].anchors[0].formant_cents, 0.0);
+    assert_eq!(segments[1].anchors[0].pitch_cents, -40.0, "pitch anchors kept");
+
+    assert_eq!(
+        fixture.core.reset_region_audio_note_segments_formant(audio, region_id),
+        Some(0)
+    );
+    fixture.core.undo();
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(
+        (segments[0].formant_offset_cents, segments[1].formant_offset_cents),
+        (200.0, 400.0)
+    );
+}
+
 // Per-segment pitch smoothing mirrors the region-wide pass: only the
 // named segment's interior anchors move (endpoints and formants
 // untouched), short segments report zero, unknown segments refuse.

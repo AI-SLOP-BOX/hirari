@@ -2180,6 +2180,134 @@ impl HirariCore {
         }
     }
 
+    /// Resets one segment's pitch side to its detected pitch, as one
+    /// undo step: pitch offset and anchor pitch deviations go to zero
+    /// (anchor positions and the whole formant side kept). Returns
+    /// `Some(1)` when it moved, `Some(0)` when already clean, `None`
+    /// when unavailable/unknown/invalid.
+    pub fn reset_region_audio_note_segment_pitch(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.reset_region_audio_note_segment_pitch(tid, rid, segment_start))
+    }
+
+    pub fn reset_region_audio_note_segment_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.reset_region_audio_note_segment_pitch(tid, rid, segment_start) {
+            Some(reset) => format!(
+                "{{\"ok\":true,\"operation\":\"reset_region_audio_note_segment_pitch\",\"track_id\":{},\"region_id\":{},\"reset\":{}}}",
+                tid, rid, reset
+            ),
+            None => {
+                "{\"code\":\"audio_note_segment_pitch_reset_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
+    /// Resets one segment's formant side to its detected formant, as
+    /// one undo step: formant offset and anchor formant deviations go
+    /// to zero (anchor positions and the whole pitch side kept).
+    /// Returns `Some(1)` when it moved, `Some(0)` when already clean,
+    /// `None` when unavailable/unknown/invalid.
+    pub fn reset_region_audio_note_segment_formant(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.reset_region_audio_note_segment_formant(tid, rid, segment_start))
+    }
+
+    pub fn reset_region_audio_note_segment_formant_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.reset_region_audio_note_segment_formant(tid, rid, segment_start) {
+            Some(reset) => format!(
+                "{{\"ok\":true,\"operation\":\"reset_region_audio_note_segment_formant\",\"track_id\":{},\"region_id\":{},\"reset\":{}}}",
+                tid, rid, reset
+            ),
+            None => {
+                "{\"code\":\"audio_note_segment_formant_reset_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
+    /// Resets every segment's pitch side to its detected pitch, as
+    /// one undo step: pitch offsets and anchor pitch deviations go
+    /// to zero (formant sides kept). Returns the number of segments
+    /// that moved, or `None` when unavailable/invalid.
+    pub fn reset_region_audio_note_segments_pitch(&self, tid: u32, rid: u32) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.reset_region_audio_note_segments_pitch(tid, rid))
+    }
+
+    pub fn reset_region_audio_note_segments_pitch_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.reset_region_audio_note_segments_pitch(tid, rid) {
+            Some(reset) => format!(
+                "{{\"ok\":true,\"operation\":\"reset_region_audio_note_segments_pitch\",\"track_id\":{},\"region_id\":{},\"reset\":{}}}",
+                tid, rid, reset
+            ),
+            None => {
+                "{\"code\":\"audio_note_pitch_reset_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
+    /// Resets every segment's formant side to its detected formant,
+    /// as one undo step: formant offsets and anchor formant
+    /// deviations go to zero (pitch sides kept). Returns the number
+    /// of segments that moved, or `None` when unavailable/invalid.
+    pub fn reset_region_audio_note_segments_formant(&self, tid: u32, rid: u32) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.reset_region_audio_note_segments_formant(tid, rid))
+    }
+
+    pub fn reset_region_audio_note_segments_formant_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+    ) -> String {
+        match self.reset_region_audio_note_segments_formant(tid, rid) {
+            Some(reset) => format!(
+                "{{\"ok\":true,\"operation\":\"reset_region_audio_note_segments_formant\",\"track_id\":{},\"region_id\":{},\"reset\":{}}}",
+                tid, rid, reset
+            ),
+            None => {
+                "{\"code\":\"audio_note_formant_reset_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     pub fn clear_region_audio_note_segments(&self, tid: u32, rid: u32) -> bool {
         self.engine_opt()
             .is_some_and(|engine| engine.clear_region_audio_note_segments(tid, rid))
