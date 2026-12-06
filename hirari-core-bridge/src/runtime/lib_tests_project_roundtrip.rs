@@ -5680,6 +5680,104 @@ fn load_progress_reports_monotonically_to_completion() {
     assert!(events.lock().unwrap().is_empty(), "no progress before the first unit");
 }
 
+// Worker-backed load: start queues on a thread, progress reaches the
+// document total, poll returns the result, and a second start is
+// refused while the slot is occupied.
+#[test]
+fn project_load_worker_reports_progress_and_applies() {
+    let fixture = CoreProjectLoadFixture::new("load-worker");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_track_name(audio, "worker-keep"));
+    let wav = fixture.directory.join("load-worker-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let document = fixture.document();
+    document.save_atomic(&fixture.path).unwrap();
+    let expected_total = (3 * document.regions.len() + document.tracks.len() + 1) as u32;
+    let before = fixture.layout();
+
+    assert!(!fixture.core.project_load_active());
+    assert_eq!(fixture.core.project_load_progress(), None);
+    fixture
+        .core
+        .start_project_load(&fixture.path)
+        .expect("load worker must queue");
+    assert!(
+        fixture.core.start_project_load(&fixture.path).is_err(),
+        "a second start must be refused while the slot is occupied"
+    );
+
+    let mut last_progress = (0u32, 0u32);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let result = loop {
+        if let Some(progress) = fixture.core.project_load_progress() {
+            last_progress = progress;
+        }
+        if let Some(result) = fixture.core.poll_project_load() {
+            break result;
+        }
+        assert!(std::time::Instant::now() < deadline, "load worker never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    result.expect("worker load must succeed");
+    assert_eq!(last_progress, (expected_total, expected_total));
+    assert!(!fixture.core.project_load_active());
+    assert_eq!(fixture.core.project_load_progress(), None);
+    assert_eq!(fixture.layout(), before);
+}
+
+// Worker-backed load cancellation: cancelling a large load reports the
+// cancellation through poll and leaves the previous project intact.
+#[test]
+fn project_load_worker_cancel_rolls_back() {
+    let fixture = CoreProjectLoadFixture::new("load-worker-cancel");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    assert!(fixture.core.set_track_name(audio, "keep-me"));
+    let previous = fixture.document();
+    previous.save_atomic(&fixture.path).unwrap();
+    let wav = fixture.directory.join("load-worker-cancel-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    for index in 0..300u32 {
+        assert!(fixture.core.add_region(
+            audio,
+            wav.to_string_lossy().as_ref(),
+            f64::from(index) * 0.01,
+        ));
+    }
+    let candidate_path = fixture.directory.join("candidate.hirari");
+    fixture.document().save_atomic(candidate_path.to_str().unwrap()).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("previous project must reload");
+    let before = fixture.layout();
+
+    fixture
+        .core
+        .start_project_load(candidate_path.to_str().unwrap())
+        .expect("load worker must queue");
+    fixture.core.cancel_project_load();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let result = loop {
+        if let Some(result) = fixture.core.poll_project_load() {
+            break result;
+        }
+        assert!(std::time::Instant::now() < deadline, "load worker never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let error = result.expect_err("the cancelled load must abort");
+    assert!(
+        error.to_string().contains("cancelled"),
+        "the refusal must name the cancellation: {error}"
+    );
+    assert_eq!(fixture.layout(), before, "previous project must stay intact");
+}
+
 // Segment split: one segment becomes two at the cut, anchors partition
 // across the halves, out-of-range cuts are refused, and the split is a
 // single undo step.
