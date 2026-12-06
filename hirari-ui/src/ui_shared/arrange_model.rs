@@ -140,6 +140,10 @@ pub struct ArrangeTrack {
     pub muted: bool,
     pub solo: bool,
     pub record_armed: bool,
+    /// Polarity inversion (ø) persisted in the layout snapshot.
+    pub phase_inverted: bool,
+    /// Manual track delay in samples (0..=8192), persisted likewise.
+    pub delay_samples: u32,
     /// Expression-map entries (keyswitch/articulation map editing).
     pub expression_map: Vec<hirari_core_bridge::project_contracts::ExpressionMapEntry>,
     /// Installed plugin chain: engine plugin-type ids and bypass flags.
@@ -483,6 +487,10 @@ struct TrackLayout {
     #[serde(default)]
     record_armed: bool,
     #[serde(default)]
+    phase_invert: bool,
+    #[serde(default)]
+    track_delay_samples: u32,
+    #[serde(default)]
     expression_map: Vec<hirari_core_bridge::project_contracts::ExpressionMapEntry>,
     #[serde(default)]
     plugin_types: Vec<u32>,
@@ -653,6 +661,8 @@ pub fn parse_arrange_tracks(
                 muted: layout.mute,
                 solo: layout.solo,
                 record_armed: layout.record_armed,
+                phase_inverted: layout.phase_invert,
+                delay_samples: layout.track_delay_samples,
                 expression_map: layout.expression_map,
                 plugin_types: layout.plugin_types,
                 plugin_bypass: layout.plugin_bypass,

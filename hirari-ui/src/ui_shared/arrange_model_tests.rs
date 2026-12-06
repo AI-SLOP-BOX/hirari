@@ -94,7 +94,7 @@ fn midi_pitch_labels_cover_the_full_range_without_underflow() {
 
 #[test]
 fn parses_tracks_and_regions_from_layout_json() {
-    let json = r#"[{"id":7,"name":"Drums","type":"Audio","volume":0.5,"pan":-0.25,"mute":true,"solo":true,"record_armed":true,"expression_map":[{"articulation_id":1,"name":"Short","keyswitch_pitch":36}],"plugin_types":[0,7],"plugin_bypass":[false,true],"regions":[
+    let json = r#"[{"id":7,"name":"Drums","type":"Audio","volume":0.5,"pan":-0.25,"mute":true,"solo":true,"record_armed":true,"phase_invert":true,"track_delay_samples":4800,"expression_map":[{"articulation_id":1,"name":"Short","keyswitch_pitch":36}],"plugin_types":[0,7],"plugin_bypass":[false,true],"regions":[
             {"id":1,"name":"Kick","start":0,"len":48000,"sync_group":3,"fade_in_samples":12000,"fade_out_samples":6000,"clip_gain":1.5},
             {"id":2,"name":"Snare","start":96000,"len":48000,"reverse":true}]}]"#;
     // 48000 samples == 1 beat in this fixture's conversion.
@@ -119,6 +119,8 @@ fn parses_tracks_and_regions_from_layout_json() {
     assert!(tracks[0].muted);
     assert!(tracks[0].solo);
     assert!(tracks[0].record_armed);
+    assert!(tracks[0].phase_inverted);
+    assert_eq!(tracks[0].delay_samples, 4800);
     assert_eq!(tracks[0].expression_map.len(), 1);
     assert_eq!(tracks[0].expression_map[0].keyswitch_pitch, Some(36));
     assert_eq!(tracks[0].plugin_types, vec![0, 7]);
@@ -277,6 +279,8 @@ fn clip_at_finds_clip_under_point() {
         muted: false,
         solo: false,
         record_armed: false,
+        phase_inverted: false,
+        delay_samples: 0,
         expression_map: Vec::new(),
         plugin_types: Vec::new(),
         plugin_bypass: Vec::new(),
@@ -594,6 +598,8 @@ fn last_clip_end_spans_all_lanes() {
             muted: false,
             solo: false,
             record_armed: false,
+            phase_inverted: false,
+            delay_samples: 0,
             expression_map: Vec::new(),
             plugin_types: Vec::new(),
             plugin_bypass: Vec::new(),
@@ -636,6 +642,8 @@ fn last_clip_end_spans_all_lanes() {
             muted: false,
             solo: false,
             record_armed: false,
+            phase_inverted: false,
+            delay_samples: 0,
             expression_map: Vec::new(),
             plugin_types: Vec::new(),
             plugin_bypass: Vec::new(),

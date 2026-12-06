@@ -270,6 +270,28 @@ impl HirariAmeApp {
                 } else {
                     arm_button.secondary()
                 };
+                let phase_core = mixer_core.clone();
+                let phase_inverted = track.phase_inverted;
+                let phase_button = ButtonView::new("ø")
+                    .content(
+                        View::Center(vec![View::Text("ø".to_owned())]).frame(Some(28), Some(20)),
+                    )
+                    .action_id(format!("mixer.phase.{}", track.id))
+                    .tooltip(if phase_inverted {
+                        "Phase inverted — click to restore polarity"
+                    } else {
+                        "Invert phase"
+                    })
+                    .on_press(move |_| {
+                        if let Some(core) = &phase_core {
+                            let _ = core.set_phase_invert(track_id, !phase_inverted);
+                        }
+                    });
+                let phase_button = if phase_inverted {
+                    phase_button.primary()
+                } else {
+                    phase_button.secondary()
+                };
                 let volume_db = if track.volume <= 1.0e-8 {
                     "−∞ dB".to_owned()
                 } else {
@@ -295,6 +317,33 @@ impl HirariAmeApp {
                 } else {
                     format!("{:.0}", 20.0 * peak.log10())
                 };
+                let delay_step = (self.sample_rate.get() / 1000.0).round().max(1.0) as u32;
+                let delay_ms = if self.sample_rate.get() > 0.0 {
+                    f64::from(track.delay_samples) * 1000.0 / self.sample_rate.get()
+                } else {
+                    0.0
+                };
+                let make_delay_button = |label: &'static str, down: bool| {
+                    let delay_core = mixer_core.clone();
+                    let current = track.delay_samples;
+                    ButtonView::new(label)
+                        .action_id(format!(
+                            "mixer.delay_{}.{}",
+                            if down { "down" } else { "up" },
+                            track.id
+                        ))
+                        .secondary()
+                        .on_press(move |_| {
+                            if let Some(core) = &delay_core {
+                                let next = if down {
+                                    current.saturating_sub(delay_step)
+                                } else {
+                                    current.saturating_add(delay_step).min(8192)
+                                };
+                                let _ = core.set_track_delay_samples(track_id, next);
+                            }
+                        })
+                };
                 let fader_controls = View::VStack(vec![
                     View::HStack(vec![
                         View::Caption("VOL".to_owned()),
@@ -306,6 +355,12 @@ impl HirariAmeApp {
                         make_pan().into(),
                         View::Caption(pan_label),
                     ]),
+                    View::HStack(vec![
+                        View::Caption("DLY".to_owned()),
+                        make_delay_button("-", true).into(),
+                        View::Caption(format!("{delay_ms:.1} ms")),
+                        make_delay_button("+", false).into(),
+                    ]),
                 ]);
 
                 View::Card(vec![View::VStack(vec![
@@ -316,6 +371,7 @@ impl HirariAmeApp {
                         mute_button.into(),
                         solo_button.into(),
                         arm_button.into(),
+                        phase_button.into(),
                     ]),
                     View::HStack(vec![
                         icon("meter"),
@@ -484,5 +540,40 @@ mod eq_dock_tests {
             Some(EqDockTarget::LowPass),
             "LPF handle must be grabbable"
         );
+    }
+
+    #[test]
+    fn previews_mixer_strip_phase_and_delay() {
+        let Ok(output) = std::env::var("HIRARI_MIXER_SHOT") else {
+            return;
+        };
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_phase_invert(track, true));
+        assert!(core.set_track_delay_samples(track, 4_800));
+        app.workspace_screen.set("MIXER".to_owned());
+        app.show_native_mixer_controls.set(true);
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness.find_button("ø").is_some(),
+            "phase button must paint on the mixer strip"
+        );
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
     }
 }
