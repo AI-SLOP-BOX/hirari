@@ -348,7 +348,19 @@ impl HirariCore {
                 self.keep_recovered_recording(prepared);
                 Some(Ok(prepared.frames))
             }
-            _ => Some(Err(anyhow::anyhow!("recovered recording could not be imported"))),
+            // Name the settle stage so an intermittent import failure
+            // (see hirari#13) identifies itself in the caption instead
+            // of surfacing one generic message for every cause:
+            // 2 = decode failed or commit refused, 3 = unknown ticket.
+            2 => Some(Err(anyhow::anyhow!(
+                "recovered recording could not be imported (status 2: decode or commit failed)"
+            ))),
+            3 => Some(Err(anyhow::anyhow!(
+                "recovered recording could not be imported (status 3: unknown import ticket)"
+            ))),
+            other => Some(Err(anyhow::anyhow!(
+                "recovered recording could not be imported (status {other})"
+            ))),
         }
     }
 

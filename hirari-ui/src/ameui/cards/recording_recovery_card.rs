@@ -453,16 +453,26 @@ mod tests {
         // finishes that take. Waiting only for `recovery_busy` to clear can
         // observe the idle state before the caption is published, so wait for
         // the observable result and report the actual caption on timeout.
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(15);
         loop {
             harness.app().poll_recording_recovery(&core);
             let caption = harness.app().recovery_caption.get();
             if caption.contains("Recovered 256 frames") {
                 break;
             }
+            // A terminal import failure will never turn into the
+            // success caption; fail fast with the evidence instead of
+            // burning the whole deadline (hirari#13 diagnostics).
+            assert!(
+                !caption.contains("could not be imported"),
+                "recovery import failed after {:?}, caption was {caption:?}",
+                started.elapsed()
+            );
             assert!(
                 Instant::now() < deadline,
-                "recovery did not report 256 frames, caption was {caption:?}"
+                "recovery did not report 256 frames after {:?}, caption was {caption:?}",
+                started.elapsed()
             );
             std::thread::sleep(Duration::from_millis(2));
         }
