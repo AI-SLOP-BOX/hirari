@@ -262,6 +262,30 @@ impl HirariAmeApp {
             toolbar_items
                 .push(View::from(auto_lane_button.disabled(!auto_on)).frame(Some(39), Some(32)));
         }
+        const AUTO_MODES: [&str; 5] = ["READ", "WRITE", "TOUCH", "LATCH", "AUTO-PUNCH"];
+        let auto_mode_state = self.auto_record_mode.clone();
+        let auto_mode_core = self.core.clone();
+        let auto_mode_status = self.status.clone();
+        let auto_mode_label = format!("AUTO {}", AUTO_MODES[auto_mode_state.get().min(4) as usize]);
+        let auto_mode_button = ButtonView::new(auto_mode_label.clone())
+            .content(View::Text(auto_mode_label).font_size(10))
+            .small()
+            .tooltip("Automation record mode (Read / Write / Touch / Latch / AutoPunch)")
+            .action_id("arrange.auto_record_mode")
+            .secondary()
+            .on_press(move |_| {
+                let next = (auto_mode_state.get() + 1) % 5;
+                let Some(core) = &auto_mode_core else { return };
+                if core.set_automation_record_mode(next) {
+                    auto_mode_state.set(next);
+                    auto_mode_status.set(format!("AUTO {}", AUTO_MODES[next as usize]));
+                } else {
+                    auto_mode_status.set("AUTO MODE REJECTED".to_owned());
+                }
+            });
+        if width >= 620 || auto_on {
+            toolbar_items.push(View::from(auto_mode_button).frame(Some(96), Some(32)));
+        }
         let delete = if auto_on {
             auto_del_button.disabled(self.auto_point.get().is_none() || locked)
         } else {

@@ -444,6 +444,9 @@ pub struct HirariAmeApp {
     /// instead of seeking/moving. Lane 0 = volume, 1 = pan.
     auto_mode: State<bool>,
     auto_lane: State<u32>,
+    /// Automation record mode wire value (0=Read .. 4=AutoPunch),
+    /// mirrored after successful engine applies.
+    auto_record_mode: State<u32>,
     /// Selected automation point index in the active lane.
     auto_point: State<Option<usize>>,
     /// Track of the selected automation point (for DELETE).
@@ -975,6 +978,7 @@ pub fn create_app(
         arrange_locked: context.state(false),
         auto_mode: context.state(false),
         auto_lane: context.state(0u32),
+        auto_record_mode: context.state(0u32),
         auto_point: context.state(None),
         auto_track: context.state(0u32),
         export_format: context.state(0u32),

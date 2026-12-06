@@ -1154,4 +1154,48 @@ mod tests {
         );
         assert!(app.status.get().contains("DUPLICATED"));
     }
+
+    #[test]
+    fn automation_record_mode_button_cycles_engine_mode() {
+        let mut app = test_app();
+        app.show_genesis.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert_eq!(harness.app().auto_record_mode.get(), 0);
+        for expected in [1u32, 2, 3, 4, 0] {
+            let button = harness
+                .find_button_by_action("arrange.auto_record_mode")
+                .expect("automation record mode button must paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(harness.app().auto_record_mode.get(), expected);
+        }
+        assert!(harness.app().status.get().contains("READ"));
+    }
+
+    #[test]
+    fn previews_arrange_toolbar_auto_mode() {
+        let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
+            return;
+        };
+        let app = test_app();
+        app.show_genesis.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("AUTO READ").is_some());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
 }
