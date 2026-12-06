@@ -30,6 +30,7 @@ pub(crate) enum ProjectLoadFailure {
     CheckpointFailed,
     ProjectRejected,
     RollbackFailed,
+    Cancelled,
 }
 
 pub(crate) fn project_load_rollback_complete(
@@ -47,6 +48,7 @@ pub(crate) fn project_load_failure_code(failure: ProjectLoadFailure) -> &'static
         ProjectLoadFailure::CheckpointFailed => "project_load_checkpoint_failed",
         ProjectLoadFailure::ProjectRejected => "project_load_failed",
         ProjectLoadFailure::RollbackFailed => "project_load_rollback_failed",
+        ProjectLoadFailure::Cancelled => "project_load_cancelled",
     }
 }
 
@@ -477,9 +479,30 @@ impl HirariCore {
     }
 
     fn load_project_with_outcome(&self, path: &str) -> Result<(), ProjectLoadFailure> {
+        self.load_project_with_outcome_cancellable(
+            path,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// Legacy ARUA load with boundary cancellation: the flag is
+    /// checked at entry, after the rollback checkpoint (nothing
+    /// mutated yet), and between/after the native-load and sidecar
+    /// stages. A cancel observed after mutation flows through the
+    /// same rollback tail as a load failure and reports `Cancelled`
+    /// only when rollback completed. The native reader and the
+    /// checkpoint save themselves remain uninterruptible.
+    pub(crate) fn load_project_with_outcome_cancellable(
+        &self,
+        path: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), ProjectLoadFailure> {
         let Ok(_project_transaction) = self.project_transaction.lock() else {
             return Err(ProjectLoadFailure::ProjectRejected);
         };
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ProjectLoadFailure::Cancelled);
+        }
         if path.trim().is_empty() {
             return Err(ProjectLoadFailure::InvalidPath);
         }
@@ -524,10 +547,33 @@ impl HirariCore {
         }
         let previous_comping = self.comping_snapshot_json();
         let previous_midi = self.midi_events_json();
-        let loaded = engine.load_project(path)
-            && self.load_comping_sidecar(path)
-            && self.load_midi_sidecar(path);
-        if loaded {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&rollback_path);
+            return Err(ProjectLoadFailure::Cancelled);
+        }
+        let mut cancelled = false;
+        let mut stage_ok = engine.load_project(path);
+        if stage_ok {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                cancelled = true;
+                stage_ok = false;
+            } else {
+                stage_ok = self.load_comping_sidecar(path);
+            }
+        }
+        if stage_ok {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                cancelled = true;
+                stage_ok = false;
+            } else {
+                stage_ok = self.load_midi_sidecar(path);
+            }
+        }
+        if stage_ok && cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            cancelled = true;
+            stage_ok = false;
+        }
+        if stage_ok {
             self.release_unsaved_recordings();
             if let Ok(mut history) = self.midi_lyric_history.lock() {
                 history.clear();
@@ -552,7 +598,11 @@ impl HirariCore {
         let midi_restored = self.set_midi_events_json(&previous_midi);
         let _ = std::fs::remove_file(&rollback_path);
         if project_load_rollback_complete(native_restored, comping_restored, midi_restored) {
-            Err(ProjectLoadFailure::ProjectRejected)
+            if cancelled {
+                Err(ProjectLoadFailure::Cancelled)
+            } else {
+                Err(ProjectLoadFailure::ProjectRejected)
+            }
         } else {
             Err(ProjectLoadFailure::RollbackFailed)
         }
@@ -586,6 +636,12 @@ impl HirariCore {
                 "project loading failed and the previous session could not be fully restored",
             )
             .retryable(true)
+            .at_generation(self.project_generation())),
+            Err(ProjectLoadFailure::Cancelled) => Err(crate::bridge_error::BridgeError::new(
+                project_load_failure_code(ProjectLoadFailure::Cancelled),
+                "project load cancelled",
+            )
+            .retryable(false)
             .at_generation(self.project_generation())),
             Err(ProjectLoadFailure::ProjectRejected) => Err(crate::bridge_error::BridgeError::new(
                 "project_load_failed",

@@ -266,6 +266,66 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_legacy_native_load_leaves_the_previous_project_intact() {
+        use crate::{project_load_failure_code, ProjectLoadFailure};
+
+        let native = temp_path("legacy-native-cancelled");
+        let native_text = native.to_string_lossy().into_owned();
+        {
+            let producer = crate::HirariCore::new_offline().expect("offline core initializes");
+            let track = producer.add_midi_track();
+            assert!(producer.set_midi_note_lyric(track, 74, 100, 0, 24_000, "native note"));
+            assert!(producer.save_project_legacy_native(&native_text));
+        }
+
+        let core = crate::HirariCore::new_offline().expect("offline core initializes");
+        let track = core.add_midi_track();
+        assert!(core.set_midi_note_lyric(track, 67, 100, 0, 24_000, "other project"));
+        let before_layout = core.get_project_layout_json();
+
+        // Pre-cancelled: the wrapper must refuse at the entry boundary,
+        // before the checkpoint, without mutating the open project.
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            core.load_project_with_outcome_cancellable(&native_text, &cancel),
+            Err(ProjectLoadFailure::Cancelled),
+        );
+        assert_eq!(
+            project_load_failure_code(ProjectLoadFailure::Cancelled),
+            "project_load_cancelled",
+        );
+        assert_eq!(core.get_project_layout_json(), before_layout);
+        let snapshot = core
+            .project_document_snapshot_v2("After cancel", 120.0)
+            .expect("snapshot works");
+        assert_eq!(
+            snapshot.midi_notes.len(),
+            1,
+            "the previous project's notes must survive a cancelled load"
+        );
+        assert_eq!(snapshot.midi_notes[0].lyric, "other project");
+
+        // Unset flag: the ordinary legacy load is unchanged (the ARUA
+        // container carries no notes, so they are dropped on commit).
+        cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            core.load_project_with_outcome_cancellable(&native_text, &cancel)
+                .is_ok()
+        );
+        assert_eq!(
+            core.project_document_snapshot_v2("After open", 120.0)
+                .expect("snapshot works")
+                .midi_notes
+                .len(),
+            0,
+        );
+
+        let _ = std::fs::remove_file(&native);
+        let _ = std::fs::remove_file(format!("{native_text}.comping.json"));
+        let _ = std::fs::remove_file(format!("{native_text}.midi-events.json"));
+    }
+
+    #[test]
     fn track_rename_and_remove_preserve_document_invariants() {
         let mut document = ProjectDocument::from_layout_json("Ops", 120.0, 48_000.0, "[]").unwrap();
         let first = document.add_track("Audio", "Audio").unwrap();

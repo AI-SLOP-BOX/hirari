@@ -203,6 +203,10 @@ fn project_load_rollback_failure_has_a_distinct_diagnostic_code() {
         project_load_failure_code(ProjectLoadFailure::RollbackFailed),
         "project_load_rollback_failed"
     );
+    assert_eq!(
+        project_load_failure_code(ProjectLoadFailure::Cancelled),
+        "project_load_cancelled"
+    );
 }
 
 #[test]

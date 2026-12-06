@@ -11,7 +11,8 @@ impl HirariCore {
     /// dropping the engine whose state the load mutates. JSON (v2)
     /// projects load through the cancellable, progress-reporting path;
     /// legacy ARUA files load through the native reader with
-    /// indeterminate progress and a pre-start-only cancellation check.
+    /// indeterminate progress; cancellation is checked at wrapper
+    /// boundaries and rolls back, but cannot interrupt the reader.
     pub fn start_project_load(&self, path: &str) -> anyhow::Result<()> {
         let mut slot = self
             .project_load_worker
@@ -46,11 +47,17 @@ impl HirariCore {
                         },
                     )
                 } else {
-                    if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        anyhow::bail!("project load cancelled");
-                    }
-                    core.load_project_with_outcome(&path)
-                        .map_err(|failure| anyhow::anyhow!("legacy project load failed: {failure:?}"))
+                    core.load_project_with_outcome_cancellable(&path, &worker_cancel)
+                        .map_err(|failure| match failure {
+                            // Exact string contract with the UI poll,
+                            // which classifies LOAD CANCELLED by it.
+                            ProjectLoadFailure::Cancelled => {
+                                anyhow::anyhow!("project load cancelled")
+                            }
+                            failure => {
+                                anyhow::anyhow!("legacy project load failed: {failure:?}")
+                            }
+                        })
                 }
             })?;
         *slot = Some(ProjectLoadWorker {
