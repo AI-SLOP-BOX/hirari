@@ -2229,6 +2229,58 @@ impl HirariCore {
         }
     }
 
+    /// Shifts the named segments' formant offsets by `delta_cents`
+    /// (clamped to the formant limit), as one undo step. Unknown
+    /// starts are skipped; returns the number of segments that moved.
+    /// An empty selection is `Some(0)` with no undo entry; invalid
+    /// starts or an out-of-range delta refuse.
+    pub fn shift_region_audio_note_selected_formant(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        delta_cents: f64,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !delta_cents.is_finite()
+            || delta_cents.abs() > crate::dsp_limits::MAX_FORMANT_CENTS
+        {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.shift_region_audio_note_selected_formant(tid, rid, segment_starts, delta_cents)
+        })
+    }
+
+    pub fn shift_region_audio_note_selected_formant_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        delta_cents: f64,
+    ) -> String {
+        match self.shift_region_audio_note_selected_formant(tid, rid, segment_starts, delta_cents) {
+            Some(shifted) => format!(
+                "{{\"ok\":true,\"operation\":\"shift_region_audio_note_selected_formant\",\"track_id\":{},\"region_id\":{},\"shifted\":{}}}",
+                tid, rid, shifted
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_formant_shift_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Shifts one segment's pitch offset by `delta_cents` (clamped to
     /// the pitch limit), as one undo step. Anchor deviations ride
     /// along. Returns `Some(1)` when it moved, `Some(0)` when already

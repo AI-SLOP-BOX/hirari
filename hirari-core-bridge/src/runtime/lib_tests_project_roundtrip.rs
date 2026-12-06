@@ -5087,6 +5087,103 @@ fn shift_region_audio_note_segment_formant_only_that_segment() {
     assert_eq!(formants(&fixture), vec![600.0, 2300.0]);
 }
 
+// Selected-segments formant shift: only named segments move (clamped),
+// in one undo step; unknown starts skip, duplicates apply once,
+// saturated segments do not count.
+#[test]
+fn shift_region_audio_note_selected_formant_shifts_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-formant-selected-shift");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-formant-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 0.0, 100.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 0.0, 2300.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 0.0, 30.0));
+
+    let formants = |fixture: &CoreProjectLoadFixture| {
+        fixture
+            .document()
+            .regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| segment.formant_offset_cents)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[], 500.0),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[0.0], 2401.0),
+        None,
+        "delta out of range must refuse"
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[f64::NAN], 500.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[-1.0], 500.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(0, region_id, &[0.0], 500.0),
+        None
+    );
+
+    // Unknown 9.0 skips; duplicates (exact and in-tolerance) apply once;
+    // segment B clamps 2300 + 500 -> 2400 and counts once.
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(
+            audio,
+            region_id,
+            &[0.0, 9.0, 2.0, 0.0, 2.0 + 5e-10],
+            500.0
+        ),
+        Some(2)
+    );
+    assert_eq!(formants(&fixture), vec![600.0, 2400.0]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[0].formant_cents, 30.0, "anchor deviation rides along");
+
+    // The whole batch is a single undo step.
+    fixture.core.undo();
+    assert_eq!(formants(&fixture), vec![100.0, 2300.0]);
+
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[0.0, 2.0], 500.0),
+        Some(2)
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[0.0, 2.0], 500.0),
+        Some(1),
+        "saturated segment must not count again"
+    );
+    assert_eq!(formants(&fixture), vec![1100.0, 2400.0]);
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[2.0], 500.0),
+        Some(0),
+        "saturated segment must not count again"
+    );
+    assert_eq!(
+        fixture.core.shift_region_audio_note_selected_formant(audio, region_id, &[9.0], 500.0),
+        Some(0),
+        "unknown starts are skipped, not rejected"
+    );
+    assert!(
+        fixture
+            .core
+            .shift_region_audio_note_selected_formant_diagnostic_json(audio, region_id, &[f64::NAN], 500.0)
+            .contains("audio_note_selected_formant_shift_rejected")
+    );
+}
+
 // Per-segment pitch shift mirrors formant shift: one segment's offset
 // moves (clamped), neighbours stay, saturated shifts report zero.
 #[test]
