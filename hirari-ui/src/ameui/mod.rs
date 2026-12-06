@@ -666,6 +666,12 @@ pub struct HirariAmeApp {
     chord_length: State<f32>,
     chord_inversion: State<u32>,
     progression_preset: State<u32>,
+    /// Arpeggio placement pattern (0=Up, 1=Down, 2=UpDown, 3=Random).
+    arp_pattern: State<u32>,
+    /// Arpeggio placement step count (4/8/12/16).
+    arp_steps: State<u32>,
+    /// Arpeggio placement octave span (1..=4).
+    arp_octaves: State<u32>,
     /// Articulation-map id being edited (1..255).
     map_articulation_id: State<u32>,
     /// Plugin type the ADD button installs (built-in chain 0..=11).
@@ -1149,6 +1155,9 @@ pub fn create_app(
         chord_length: context.state(4.0f32),
         chord_inversion: context.state(0u32),
         progression_preset: context.state(0u32),
+        arp_pattern: context.state(0u32),
+        arp_steps: context.state(8u32),
+        arp_octaves: context.state(1u32),
         map_articulation_id: context.state(1u32),
         add_plugin_type: context.state(0u32),
         selected_plugin: context.state(0u32),

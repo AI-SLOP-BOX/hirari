@@ -428,6 +428,129 @@ impl HirariAmeApp {
             chord_button.into(),
             clear_button.into(),
         ]);
+        // Arpeggio placement: pattern/steps/octaves cyclers plus ARP,
+        // which places the engine-generated arpeggio of the selected
+        // notes at the playhead (one undo entry via the Core mutate).
+        let arp_pattern_state = self.arp_pattern.clone();
+        let arp_pattern_label =
+            ["UP", "DOWN", "UPDOWN", "RAND"][(self.arp_pattern.get().min(3)) as usize];
+        let arp_pattern_button = ButtonView::new(format!("PAT:{arp_pattern_label}"))
+            .action_id("piano.arp_pattern")
+            .secondary()
+            .tooltip("Cycle the arpeggio pattern: Up, Down, UpDown, Random")
+            .on_press(move |_| {
+                arp_pattern_state.set((arp_pattern_state.get() + 1) % 4);
+            });
+        let arp_steps_state = self.arp_steps.clone();
+        let arp_steps_button = ButtonView::new(format!("STP{}", self.arp_steps.get()))
+            .action_id("piano.arp_steps")
+            .secondary()
+            .tooltip("Cycle the arpeggio step count: 4, 8, 12, 16")
+            .on_press(move |_| {
+                let next = match arp_steps_state.get() {
+                    4 => 8,
+                    8 => 12,
+                    12 => 16,
+                    _ => 4,
+                };
+                arp_steps_state.set(next);
+            });
+        let arp_octaves_state = self.arp_octaves.clone();
+        let arp_octaves_button = ButtonView::new(format!("OCT{}", self.arp_octaves.get()))
+            .action_id("piano.arp_octaves")
+            .secondary()
+            .tooltip("Cycle the arpeggio octave span: 1-4")
+            .on_press(move |_| {
+                arp_octaves_state.set(arp_octaves_state.get() % 4 + 1);
+            });
+        let arp_core = self.core.clone();
+        let arp_notes = self.piano_notes.clone();
+        let arp_track = self.piano_track.clone();
+        let arp_selected = self.selected_note.clone();
+        let arp_multi = self.selected_notes.clone();
+        let arp_pattern = self.arp_pattern.clone();
+        let arp_steps = self.arp_steps.clone();
+        let arp_octaves = self.arp_octaves.clone();
+        let arp_snap = self.arrange_snap_division.clone();
+        let arp_playhead = self.playhead_beats.clone();
+        let arp_locked = self.arrange_locked.clone();
+        let arp_status = self.status.clone();
+        let arp_feedback = self.transport_feedback.clone();
+        let arp_button = ButtonView::new("ARP")
+            .action_id("piano.arpeggio_place")
+            .secondary()
+            .tooltip("Place an arpeggio of the selected notes at the playhead")
+            .on_press(move |_| {
+                if arp_locked.get() {
+                    return;
+                }
+                let Some(core) = &arp_core else { return };
+                let track_id = arp_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                let notes = arp_notes.get();
+                let mut indexes = arp_multi.get();
+                if let Some(primary) = arp_selected.get() {
+                    if !indexes.contains(&primary) {
+                        indexes.push(primary);
+                    }
+                }
+                let mut held: Vec<(u8, u8)> = Vec::new();
+                let mut selected_notes: Vec<&PianoNote> = indexes
+                    .iter()
+                    .filter_map(|index| notes.get(*index))
+                    .filter(|note| note.track_id == track_id)
+                    .collect();
+                selected_notes.sort_by(|a, b| {
+                    a.start_beat
+                        .partial_cmp(&b.start_beat)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.pitch.cmp(&b.pitch))
+                });
+                for note in selected_notes {
+                    if !held.iter().any(|(pitch, _)| *pitch == note.pitch) {
+                        held.push((note.pitch, note.velocity.max(1)));
+                    }
+                }
+                if held.is_empty() {
+                    arp_feedback.set(Some("Select notes to arpeggiate".to_owned()));
+                    return;
+                }
+                let step_beats = 4.0 / f64::from(arp_snap.get().max(1.0));
+                let start_beat = (arp_playhead.get().max(0.0) / step_beats).floor() * step_beats;
+                let start_sample = core.beats_to_samples(start_beat);
+                let step_samples = core
+                    .beats_to_samples(start_beat + step_beats)
+                    .saturating_sub(start_sample);
+                let gate_samples = (step_samples as f64 * 0.8) as u64;
+                let (pitches, velocities): (Vec<u8>, Vec<u8>) = held.into_iter().unzip();
+                let placed = core.place_arpeggio(
+                    track_id,
+                    start_sample,
+                    step_samples,
+                    gate_samples,
+                    pitches,
+                    velocities,
+                    arp_pattern.get().min(3),
+                    arp_octaves.get().clamp(1, 4),
+                    arp_steps.get(),
+                );
+                if placed > 0 {
+                    republish_notes_from_engine(core, &arp_notes);
+                    arp_selected.set(None);
+                    arp_multi.set(Vec::new());
+                    arp_status.set(format!("ARP PLACED: {placed} NOTES"));
+                } else {
+                    arp_feedback.set(Some("Arpeggio could not be placed".to_owned()));
+                }
+            });
+        piano_tool_buttons.extend([
+            arp_pattern_button.into(),
+            arp_steps_button.into(),
+            arp_octaves_button.into(),
+            arp_button.into(),
+        ]);
         // Progression insert: four chords
         // from the preset tables at the playhead, each a chord-length
         // apart, with the engine chord-symbol events.

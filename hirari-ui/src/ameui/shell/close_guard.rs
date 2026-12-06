@@ -1386,6 +1386,125 @@ mod tests {
     }
 
     #[test]
+    fn arpeggio_button_places_selected_notes_at_playhead() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(0.0);
+        let length = core.beats_to_samples(0.5);
+        for (pitch, velocity) in [(60u8, 100u8), (64, 90), (67, 80)] {
+            core.set_midi_note(track, pitch, velocity, start, length);
+        }
+        app.piano_track.set(track);
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        let notes = app.piano_notes.get();
+        assert_eq!(notes.len(), 3);
+        let indexes: Vec<usize> = [60u8, 64, 67]
+            .iter()
+            .map(|pitch| notes.iter().position(|note| note.pitch == *pitch).unwrap())
+            .collect();
+        app.selected_notes.set(indexes.clone());
+        app.selected_note.set(Some(indexes[0]));
+        core.set_playhead(core.beats_to_samples(4.0));
+        app.playhead_beats.set(4.0);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2800,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("PAT:UP").is_some());
+        assert!(harness.find_button("STP8").is_some());
+        assert!(harness.find_button("OCT1").is_some());
+        let button = harness.find_button("ARP").expect("arp button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(harness.app().status.get().contains("ARP PLACED: 8"));
+
+        let parse = || {
+            parse_midi_notes(&core.midi_notes_json(), |samples| {
+                core.samples_to_beats(samples)
+            })
+        };
+        let placed: Vec<PianoNote> = parse()
+            .into_iter()
+            .filter(|note| note.track_id == track && note.start_beat >= 4.0)
+            .collect();
+        assert_eq!(placed.len(), 8, "default ARP must place 8 steps");
+        assert_eq!(
+            placed.iter().map(|note| note.pitch).collect::<Vec<_>>(),
+            vec![60, 64, 67, 60, 64, 67, 60, 64],
+            "UP pattern must cycle the held chord tones"
+        );
+        for (index, note) in placed.iter().enumerate() {
+            let expected = 4.0 + index as f32 * 0.25;
+            assert!(
+                (note.start_beat - expected).abs() < 0.001,
+                "step {index} must land at beat {expected}, got {}",
+                note.start_beat
+            );
+        }
+        core.undo();
+        let restored = parse()
+            .into_iter()
+            .filter(|note| note.track_id == track)
+            .count();
+        assert_eq!(restored, 3, "placement must undo in one step");
+    }
+
+    #[test]
+    fn previews_piano_arpeggio() {
+        let Ok(output) = std::env::var("HIRARI_ARP_SHOT") else {
+            return;
+        };
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(0.0);
+        let length = core.beats_to_samples(0.5);
+        for pitch in [60u8, 64, 67] {
+            core.set_midi_note(track, pitch, 100, start, length);
+        }
+        app.piano_track.set(track);
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        let notes = app.piano_notes.get();
+        app.selected_notes
+            .set(notes.iter().enumerate().map(|(index, _)| index).collect());
+        app.selected_note.set(Some(0));
+        core.set_playhead(core.beats_to_samples(4.0));
+        app.playhead_beats.set(4.0);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        app.timeline_end_beats.set(8.0);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2800,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let button = harness.find_button("ARP").expect("arp button must paint");
+        assert!(harness.click_button(button).unwrap());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;
