@@ -1,5 +1,172 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+type CueState = hirari_core_bridge::control_room::ControlRoomCueState;
+type CueCore = Option<std::rc::Rc<HirariCore>>;
+
+fn cue_add(core: &CueCore, cues: &State<Vec<CueState>>) -> bool {
+    let Some(core) = core else { return false };
+    let current = cues.get();
+    let next_id = current.iter().map(|cue| cue.id).max().unwrap_or(0) + 1;
+    if !core.upsert_control_room_cue(next_id, 1.0, true) {
+        return false;
+    }
+    cues.set({
+        let mut next = current;
+        next.push(CueState {
+            id: next_id,
+            gain: 1.0,
+            enabled: true,
+            bus_track_id: None,
+            output_channel: None,
+            click_enabled: false,
+        });
+        next
+    });
+    true
+}
+
+fn cue_remove(
+    core: &CueCore,
+    cues: &State<Vec<CueState>>,
+    active: &State<Option<u32>>,
+    id: u32,
+) -> bool {
+    let Some(core) = core else { return false };
+    if !core.remove_control_room_cue(id) {
+        return false;
+    }
+    cues.set(
+        cues.get()
+            .into_iter()
+            .filter(|cue| cue.id != id)
+            .collect::<Vec<_>>(),
+    );
+    if active.get() == Some(id) {
+        active.set(None);
+    }
+    true
+}
+
+fn cue_set_enabled(core: &CueCore, cues: &State<Vec<CueState>>, id: u32, next: bool) -> bool {
+    let Some(core) = core else { return false };
+    if !core.set_control_room_cue_enabled(id, next) {
+        return false;
+    }
+    cues.set(
+        cues.get()
+            .into_iter()
+            .map(|mut cue| {
+                if cue.id == id {
+                    cue.enabled = next;
+                }
+                cue
+            })
+            .collect::<Vec<_>>(),
+    );
+    true
+}
+
+fn cue_set_gain(core: &CueCore, cues: &State<Vec<CueState>>, id: u32, gain: f32) -> bool {
+    let Some(core) = core else { return false };
+    let clamped = gain.clamp(0.0, 4.0);
+    if !clamped.is_finite() {
+        return false;
+    }
+    let enabled = cues
+        .get()
+        .iter()
+        .find(|cue| cue.id == id)
+        .map(|cue| cue.enabled)
+        .unwrap_or(true);
+    if !core.upsert_control_room_cue(id, clamped, enabled) {
+        return false;
+    }
+    cues.set(
+        cues.get()
+            .into_iter()
+            .map(|mut cue| {
+                if cue.id == id {
+                    cue.gain = clamped;
+                }
+                cue
+            })
+            .collect::<Vec<_>>(),
+    );
+    true
+}
+
+fn cue_set_click(core: &CueCore, cues: &State<Vec<CueState>>, id: u32, next: bool) -> bool {
+    let Some(core) = core else { return false };
+    if !core.set_control_room_cue_click_enabled(id, next) {
+        return false;
+    }
+    cues.set(
+        cues.get()
+            .into_iter()
+            .map(|mut cue| {
+                if cue.id == id {
+                    cue.click_enabled = next;
+                }
+                cue
+            })
+            .collect::<Vec<_>>(),
+    );
+    true
+}
+
+fn cue_select(core: &CueCore, active: &State<Option<u32>>, id: u32) -> bool {
+    let Some(core) = core else { return false };
+    if !core.select_control_room_cue(Some(id)) {
+        return false;
+    }
+    active.set(Some(id));
+    true
+}
+
+fn cue_cycle_bus(
+    core: &CueCore,
+    cues: &State<Vec<CueState>>,
+    active: &State<Option<u32>>,
+    bus_ids: &[u32],
+    id: u32,
+) -> bool {
+    let Some(core) = core else { return false };
+    let Some(current) = cues
+        .get()
+        .iter()
+        .find(|cue| cue.id == id)
+        .map(|cue| cue.bus_track_id)
+    else {
+        return false;
+    };
+    let mut options: Vec<Option<u32>> = vec![None];
+    options.extend(bus_ids.iter().copied().filter(|bus| *bus != 0).map(Some));
+    let position = options
+        .iter()
+        .position(|option| *option == current)
+        .unwrap_or(0);
+    let next = options[(position + 1) % options.len()];
+    if !core.set_control_room_cue_bus_track(id, next) {
+        return false;
+    }
+    cues.set(
+        cues.get()
+            .into_iter()
+            .map(|mut cue| {
+                if cue.id == id {
+                    cue.bus_track_id = next;
+                }
+                cue
+            })
+            .collect::<Vec<_>>(),
+    );
+    if next.is_none() && active.get() == Some(id) {
+        active.set(None);
+    }
+    true
+}
+
 impl HirariAmeApp {
     pub(crate) fn control_room_card_view(&self) -> View {
         // CONTROL ROOM card (control room): dim + talkback on the monitor bus,
@@ -157,9 +324,155 @@ impl HirariAmeApp {
                     speaker_views.push(View::HStack(vec![select_button.into()]));
                 }
             }
+            // Cue mixes: per-cue select / enable / gain / click / bus /
+            // delete, engine-backed like the speakers above. The list
+            // itself is mirrored from the engine by the poll.
+            let cues = self.control_room_cues.get();
+            let active_cue = self.control_room_active_cue.get();
+            let bus_ids: Vec<u32> = self
+                .tracks
+                .get()
+                .iter()
+                .filter(|track| matches!(track.kind.trim(), "Bus" | "Aux"))
+                .map(|track| track.id)
+                .collect();
+            let add_cue_core = self.core.clone();
+            let add_cue_rows = self.control_room_cues.clone();
+            let add_cue_button = ButtonView::new("ADD CUE")
+                .action_id("control_room.add_cue")
+                .secondary()
+                .on_press(move |_| {
+                    cue_add(&add_cue_core, &add_cue_rows);
+                });
+            speaker_views.push(View::HStack(vec![
+                View::Caption("CUES".to_owned()),
+                add_cue_button.into(),
+            ]));
+            if cues.is_empty() {
+                speaker_views.push(View::Caption(
+                    "No cue mixes registered — ADD CUE creates one.".to_owned(),
+                ));
+            } else {
+                for cue in &cues {
+                    let cue_id = cue.id;
+                    let select_core = self.core.clone();
+                    let select_active = self.control_room_active_cue.clone();
+                    let is_active = active_cue == Some(cue_id);
+                    let select_button = ButtonView::new(format!(
+                        "{}CUE {}",
+                        if is_active { "● " } else { "" },
+                        cue_id
+                    ))
+                    .action_id(format!("control_room.cue_select.{cue_id}"))
+                    .secondary()
+                    .on_press(move |_| {
+                        cue_select(&select_core, &select_active, cue_id);
+                    });
+                    let enabled_core = self.core.clone();
+                    let enabled_rows = self.control_room_cues.clone();
+                    let enabled_checkbox = CheckboxView::new("ON", cue.enabled)
+                        .action_id(format!("control_room.cue_enabled.{cue_id}"))
+                        .on_toggle(move |next| {
+                            cue_set_enabled(&enabled_core, &enabled_rows, cue_id, next);
+                        });
+                    let gain_core = self.core.clone();
+                    let gain_rows = self.control_room_cues.clone();
+                    let gain_slider = SliderView::new(cue.gain, 0.0, 4.0)
+                        .action_id(format!("control_room.cue_gain.{cue_id}"))
+                        .on_change(move |value| {
+                            cue_set_gain(&gain_core, &gain_rows, cue_id, value);
+                        });
+                    let click_core = self.core.clone();
+                    let click_rows = self.control_room_cues.clone();
+                    let click_checkbox = CheckboxView::new("CLICK", cue.click_enabled)
+                        .action_id(format!("control_room.cue_click.{cue_id}"))
+                        .on_toggle(move |next| {
+                            cue_set_click(&click_core, &click_rows, cue_id, next);
+                        });
+                    let bus_core = self.core.clone();
+                    let bus_rows = self.control_room_cues.clone();
+                    let bus_active = self.control_room_active_cue.clone();
+                    let bus_ids_for_row = bus_ids.clone();
+                    let bus_button = ButtonView::new(format!(
+                        "BUS {}",
+                        cue.bus_track_id
+                            .map(|bus| bus.to_string())
+                            .unwrap_or_else(|| "--".to_owned())
+                    ))
+                    .action_id(format!("control_room.cue_bus.{cue_id}"))
+                    .secondary()
+                    .on_press(move |_| {
+                        cue_cycle_bus(&bus_core, &bus_rows, &bus_active, &bus_ids_for_row, cue_id);
+                    });
+                    let remove_core = self.core.clone();
+                    let remove_rows = self.control_room_cues.clone();
+                    let remove_active = self.control_room_active_cue.clone();
+                    let remove_button = ButtonView::new("DEL")
+                        .action_id(format!("control_room.cue_remove.{cue_id}"))
+                        .secondary()
+                        .on_press(move |_| {
+                            cue_remove(&remove_core, &remove_rows, &remove_active, cue_id);
+                        });
+                    speaker_views.push(View::HStack(vec![
+                        select_button.into(),
+                        enabled_checkbox.into(),
+                        gain_slider.into(),
+                        View::Caption(format!("{:.2}", cue.gain)),
+                        click_checkbox.into(),
+                        bus_button.into(),
+                        remove_button.into(),
+                    ]));
+                }
+            }
             View::Card(vec![View::VStack(speaker_views)])
         };
 
         control_room_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cue_helpers_add_gain_remove_against_engine() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_cues)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_cues() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let cues = app.control_room_cues.clone();
+        let active = app.control_room_active_cue.clone();
+
+        assert!(cue_add(&app.core, &cues), "ADD CUE must reach the engine");
+        assert_eq!(cues.get().len(), 1);
+        let id = cues.get()[0].id;
+        assert_ne!(id, 0);
+        assert!(
+            core.control_room_json().contains(&format!("\"id\":{id}")),
+            "engine state must carry the new cue"
+        );
+
+        assert!(cue_set_gain(&app.core, &cues, id, 2.5));
+        assert_eq!(cues.get()[0].gain, 2.5);
+        assert!(cue_set_enabled(&app.core, &cues, id, false));
+        assert!(!cues.get()[0].enabled);
+        assert!(cue_set_click(&app.core, &cues, id, true));
+        assert!(cues.get()[0].click_enabled);
+
+        assert!(cue_remove(&app.core, &cues, &active, id));
+        assert!(cues.get().is_empty());
+        assert!(
+            !core.control_room_json().contains(&format!("\"id\":{id}")),
+            "engine state must drop the removed cue"
+        );
     }
 }

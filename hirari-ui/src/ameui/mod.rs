@@ -509,6 +509,10 @@ pub struct HirariAmeApp {
     talkback_enabled: State<bool>,
     /// Talkback gain (0..4).
     talkback_gain: State<f32>,
+    /// Control-room cue mixes mirrored from the engine each refresh.
+    control_room_cues: State<Vec<hirari_core_bridge::control_room::ControlRoomCueState>>,
+    /// Active (selected) cue id mirrored from the engine.
+    control_room_active_cue: State<Option<u32>>,
     /// Step-sequencer panel toggle.
     show_step_seq: State<bool>,
     /// Persisted step-sequencer patterns (from the engine each refresh).
@@ -999,6 +1003,8 @@ pub fn create_app(
         control_room_dim_db: context.state(-20.0f32),
         talkback_enabled: context.state(false),
         talkback_gain: context.state(1.0f32),
+        control_room_cues: context.state(Vec::new()),
+        control_room_active_cue: context.state(None),
         show_step_seq: context.state(false),
         step_seq_patterns: context.state(Vec::new()),
         step_page: context.state(1u32),

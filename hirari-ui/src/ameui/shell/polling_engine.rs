@@ -142,6 +142,13 @@ impl HirariAmeApp {
             self.control_room_dim_db.set(core.control_room_dim_db());
             self.talkback_enabled
                 .set(core.control_room_talkback_enabled());
+            if let Ok(state) = serde_json::from_str::<
+                hirari_core_bridge::control_room::ControlRoomState,
+            >(&core.control_room_json())
+            {
+                self.control_room_cues.set(state.cues);
+                self.control_room_active_cue.set(state.active_cue);
+            }
             let devices = parse_audio_devices(&core.list_audio_devices_json());
             self.device_count.set(devices.len() as u32);
             self.audio_devices.set(devices);
