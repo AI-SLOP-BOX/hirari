@@ -395,6 +395,43 @@ mod tests {
     }
 
     #[test]
+    fn cancellable_load_diagnostic_reports_cancelled_and_keeps_project() {
+        let core = crate::HirariCore::new_offline().expect("offline core initializes");
+        let track = core.add_midi_track();
+        assert!(core.set_midi_note_lyric(track, 67, 100, 0, 24_000, "other project"));
+        let before_layout = core.get_project_layout_json();
+        let missing = temp_path("diagnostic-cancelled-missing");
+        let missing_text = missing.to_string_lossy().into_owned();
+
+        // Pre-cancelled: the diagnostic must report the Cancelled arm
+        // (code project_load_cancelled, not retryable) even though the
+        // path does not exist — the entry check runs first — and the
+        // open project stays intact.
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let cancelled: serde_json::Value = serde_json::from_str(
+            &core.load_project_diagnostic_json_cancellable(&missing_text, &cancel),
+        )
+        .expect("cancelled diagnostic must be JSON");
+        assert_eq!(cancelled["code"], "project_load_cancelled");
+        assert_eq!(cancelled["retryable"], false);
+        assert_eq!(core.get_project_layout_json(), before_layout);
+        let snapshot = core
+            .project_document_snapshot_v2("After cancel", 120.0)
+            .expect("snapshot works");
+        assert_eq!(snapshot.midi_notes.len(), 1);
+        assert_eq!(snapshot.midi_notes[0].lyric, "other project");
+
+        // Unset flag: the same path reports the ordinary not-found
+        // diagnostic, proving the flag is what selects the arm.
+        cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        let missing_diag: serde_json::Value = serde_json::from_str(
+            &core.load_project_diagnostic_json_cancellable(&missing_text, &cancel),
+        )
+        .expect("missing diagnostic must be JSON");
+        assert_eq!(missing_diag["code"], "project_not_found");
+    }
+
+    #[test]
     fn track_rename_and_remove_preserve_document_invariants() {
         let mut document = ProjectDocument::from_layout_json("Ops", 120.0, 48_000.0, "[]").unwrap();
         let first = document.add_track("Audio", "Audio").unwrap();

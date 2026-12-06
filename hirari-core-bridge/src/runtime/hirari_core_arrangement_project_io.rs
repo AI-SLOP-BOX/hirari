@@ -609,7 +609,22 @@ impl HirariCore {
     }
 
     pub fn load_project_diagnostic_json(&self, path: &str) -> String {
-        let result = match self.load_project_with_outcome(path) {
+        self.load_project_diagnostic_json_cancellable(
+            path,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// Diagnostic form of the cancellable legacy load: same JSON
+    /// contract as [`Self::load_project_diagnostic_json`], but a set
+    /// `cancel` flag surfaces as the `project_load_cancelled`
+    /// diagnostic (retryable: false) instead of being unreachable.
+    pub fn load_project_diagnostic_json_cancellable(
+        &self,
+        path: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> String {
+        let result = match self.load_project_with_outcome_cancellable(path, cancel) {
             Ok(()) => Ok(serde_json::json!({
                 "ok": true,
                 "path": path,
