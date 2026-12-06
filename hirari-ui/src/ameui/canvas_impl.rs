@@ -670,9 +670,27 @@ impl HirariAmeApp {
                                     self.seeking = false;
                                     return true;
                                 }
-                                // A plain press resets any multi-selection.
-                                self.selected_clips.set(Vec::new());
-                                self.selected_clip.set(Some((track_id, clip_id)));
+                                // A plain press resets any multi-selection,
+                                // unless it grabbed a clip inside one: then
+                                // the full effective selection is kept (so
+                                // the grabbed clip becoming primary does not
+                                // drop the previous primary) and the drag
+                                // group-moves it.
+                                let grabbed_key = (track_id, clip_id);
+                                let mut effective_selection = self.selected_clips.get();
+                                if let Some(primary) = previous_selection {
+                                    if !effective_selection.contains(&primary) {
+                                        effective_selection.push(primary);
+                                    }
+                                }
+                                if effective_selection.contains(&grabbed_key)
+                                    && effective_selection.len() > 1
+                                {
+                                    self.selected_clips.set(effective_selection);
+                                } else {
+                                    self.selected_clips.set(Vec::new());
+                                }
+                                self.selected_clip.set(Some(grabbed_key));
                                 self.selected_midi_onsets
                                     .set(clip.and_then(|clip| clip.midi_onsets));
                                 match clip {

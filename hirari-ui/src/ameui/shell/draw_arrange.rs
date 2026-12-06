@@ -298,6 +298,29 @@ impl HirariAmeApp {
         });
         let selected_clip = self.selected_clip.get();
         let selected_clips = self.selected_clips.get();
+        // Group-drag preview: selection members ride the grabbed clip's
+        // delta (lane-shifted when the drop lane differs).
+        let move_group: Vec<(u32, i32)> = if self.move_clip.is_some() {
+            let mut group = selected_clips.clone();
+            if let Some(primary) = selected_clip {
+                if !group.contains(&primary) {
+                    group.push(primary);
+                }
+            }
+            group
+        } else {
+            Vec::new()
+        };
+        let move_dest_lane = self
+            .move_destination
+            .and_then(|id| tracks.iter().position(|track| track.id == id));
+        let move_src_lane = self
+            .move_clip
+            .and_then(|(id, _)| tracks.iter().position(|track| track.id == id));
+        let move_lane_offset: i32 = match (move_dest_lane, move_src_lane) {
+            (Some(dest), Some(src)) => dest as i32 - src as i32,
+            _ => 0,
+        };
         let inspector_track_id = self.piano_track.get();
         let peaks = self.clip_peaks.get();
         let midi_notes = self.piano_notes.get();
@@ -755,9 +778,17 @@ impl HirariAmeApp {
                         && selected_clips.is_empty()
                         && inspector_track_id == track.id);
                 // Live move preview: the dragged clip follows the pointer
-                // until release commits it (`drag-current-delta`).
-                let drag_delta = if self.move_clip == Some((track.id, clip.id))
-                    && self.move_destination == Some(track.id)
+                // until release commits it (`drag-current-delta`); selected
+                // group members preview the same delta on their own lanes.
+                let group_preview = !clip.locked
+                    && !(clip.midi && clip.midi_onsets.is_none())
+                    && move_group.contains(&(track.id, clip.id))
+                    && (move_lane_offset == 0
+                        || move_dest_lane
+                            .is_some_and(|dest| index as i32 + move_lane_offset == dest as i32));
+                let drag_delta = if (self.move_clip == Some((track.id, clip.id))
+                    && self.move_destination == Some(track.id))
+                    || group_preview
                 {
                     self.move_delta_beats
                 } else {
@@ -786,9 +817,10 @@ impl HirariAmeApp {
                 // Copy-drag ghost: the original stays visible at its
                 // pre-drag position while the copy follows the pointer.
                 if self.move_copy
-                    && self.move_clip == Some((track.id, clip.id))
-                    && self.move_destination == Some(track.id)
                     && drag_delta != 0.0
+                    && ((self.move_clip == Some((track.id, clip.id))
+                        && self.move_destination == Some(track.id))
+                        || (group_preview && move_lane_offset == 0))
                 {
                     let origin_x = x_for_beat(clip.start_beat);
                     let ghost_rect = Rect::new(
@@ -2505,7 +2537,8 @@ mod navigation_tests {
         assert_eq!(app.selected_clips.get().len(), 2);
         assert!(app.status.get().contains("CLIPS SELECTED"));
 
-        // A plain press resets to a single selection.
+        // A plain press on a selected clip keeps the group (so it can be
+        // group-dragged); a plain press with no drag is a no-op commit.
         assert!(app.on_canvas_pointer_event(
             "arrange",
             pointer(
@@ -2514,6 +2547,12 @@ mod navigation_tests {
                 f64::from(geometry.y_for_lane(lane_a) + geometry.lane_height / 2.0),
             )
         ));
+        assert_eq!(
+            app.selected_clips.get().len(),
+            2,
+            "pressing a selected clip must keep the multi-selection"
+        );
+        assert_eq!(app.selected_clip.get(), Some((track_a, clip_a)));
         assert!(app.on_canvas_pointer_event(
             "arrange",
             pointer(
@@ -2522,8 +2561,33 @@ mod navigation_tests {
                 f64::from(geometry.y_for_lane(lane_a) + geometry.lane_height / 2.0),
             )
         ));
+        assert_eq!(app.selected_clips.get().len(), 2);
+        // Toggle A back out; a plain press on the now-single selection
+        // resets the extras.
+        assert!(app
+            .on_canvas_pointer_event("arrange", shift_at(CanvasPointerPhase::Down, 1.25, lane_a)));
+        assert!(
+            app.on_canvas_pointer_event("arrange", shift_at(CanvasPointerPhase::Up, 1.25, lane_a))
+        );
+        assert_eq!(app.selected_clips.get(), vec![(track_b, clip_b)]);
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(
+                CanvasPointerPhase::Down,
+                f64::from(geometry.x_for_beat(1.25)),
+                f64::from(geometry.y_for_lane(lane_b) + geometry.lane_height / 2.0),
+            )
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            pointer(
+                CanvasPointerPhase::Up,
+                f64::from(geometry.x_for_beat(1.25)),
+                f64::from(geometry.y_for_lane(lane_b) + geometry.lane_height / 2.0),
+            )
+        ));
         assert!(app.selected_clips.get().is_empty());
-        assert_eq!(app.selected_clip.get(), Some((track_a, clip_a)));
+        assert_eq!(app.selected_clip.get(), Some((track_b, clip_b)));
     }
 
     #[test]
@@ -2578,6 +2642,287 @@ mod navigation_tests {
             .on_canvas_pointer_event("arrange", shift_at(CanvasPointerPhase::Down, 16.0, lane_a)));
         assert!(app
             .on_canvas_pointer_event("arrange", shift_at(CanvasPointerPhase::Moved, 0.5, lane_b)));
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
+    fn arrange_group_move_midi_clips_is_one_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track_a = core.add_instrument_track();
+        let track_b = core.add_instrument_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        let start = core.beats_to_samples(1.0);
+        let end = core.beats_to_samples(1.5);
+        core.set_midi_note(track_a, 60, 100, start, end - start);
+        let start_b = core.beats_to_samples(3.0);
+        let end_b = core.beats_to_samples(3.5);
+        core.set_midi_note(track_b, 64, 100, start_b, end_b - start_b);
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane_a = tracks.iter().position(|item| item.id == track_a).unwrap();
+        let lane_b = tracks.iter().position(|item| item.id == track_b).unwrap();
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        let event_at = |phase: CanvasPointerPhase, beat: f64, lane: usize, shift: bool| {
+            let mut event = pointer(
+                phase,
+                f64::from(geometry.x_for_beat(beat as f32)),
+                f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0),
+            );
+            event.modifiers.shift = shift;
+            event
+        };
+        // Select both clips, then drag the first one: the selection must
+        // survive the press and move together.
+        for lane in [lane_a, lane_b] {
+            let beat = if lane == lane_a { 1.25 } else { 3.25 };
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                event_at(CanvasPointerPhase::Down, beat, lane, true)
+            ));
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                event_at(CanvasPointerPhase::Up, beat, lane, true)
+            ));
+        }
+        assert_eq!(app.selected_clips.get().len(), 2);
+        let notes = || parse_midi_notes(&core.midi_notes_json(), |s| core.samples_to_beats(s));
+        let original = notes();
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Down, 1.25, lane_a, false)
+        ));
+        assert_eq!(
+            app.selected_clips.get().len(),
+            2,
+            "grabbing a selected clip must keep the group"
+        );
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Moved, 5.25, lane_a, false)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Up, 5.25, lane_a, false)
+        ));
+        let moved = notes();
+        assert_eq!(moved.len(), 2);
+        let a = moved.iter().find(|note| note.track_id == track_a).unwrap();
+        let b = moved.iter().find(|note| note.track_id == track_b).unwrap();
+        assert!(
+            (a.start_beat - 5.0).abs() < 0.001,
+            "track A clip must move +4 beats"
+        );
+        assert!(
+            (b.start_beat - 7.0).abs() < 0.001,
+            "track B clip must move +4 beats too"
+        );
+        assert!(app.status.get().contains("2 CLIPS MOVED"));
+        core.undo();
+        assert_eq!(notes(), original, "group move must undo in one step");
+        core.redo();
+        assert_eq!(notes(), moved, "group move must redo in one step");
+    }
+
+    #[test]
+    fn arrange_batch_delete_and_group_move_audio_clips() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track_a = core.add_audio_track();
+        let track_b = core.add_audio_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-batch-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut bytes = Vec::new();
+        let frames: u32 = 96_000;
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            bytes.extend(((i % 64) as i16 * 256).to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track_a, &wav.to_string_lossy(), 0.0));
+        assert!(core.add_region(track_b, &wav.to_string_lossy(), 0.0));
+        app.show_genesis.set(false);
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane_a = tracks.iter().position(|item| item.id == track_a).unwrap();
+        let lane_b = tracks.iter().position(|item| item.id == track_b).unwrap();
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        let event_at = |phase: CanvasPointerPhase, beat: f64, lane: usize, shift: bool| {
+            let mut event = pointer(
+                phase,
+                f64::from(geometry.x_for_beat(beat as f32)),
+                f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0),
+            );
+            event.modifiers.shift = shift;
+            event
+        };
+        let audio_starts = |app: &HirariAmeApp| {
+            let list = visible_arrange_tracks(app.tracks.get());
+            let mut starts: Vec<f32> = list
+                .iter()
+                .flat_map(|track| track.clips.iter().filter(|clip| !clip.midi))
+                .map(|clip| clip.start_beat)
+                .collect();
+            starts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            starts
+        };
+        assert_eq!(audio_starts(&app).len(), 2);
+
+        // Group-move both audio clips by dragging one of them.
+        for lane in [lane_a, lane_b] {
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                event_at(CanvasPointerPhase::Down, 1.0, lane, true)
+            ));
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                event_at(CanvasPointerPhase::Up, 1.0, lane, true)
+            ));
+        }
+        assert_eq!(app.selected_clips.get().len(), 2);
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Down, 1.0, lane_a, false)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Moved, 5.0, lane_a, false)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Up, 5.0, lane_a, false)
+        ));
+        app.refresh_arrange_state(&core);
+        let starts = audio_starts(&app);
+        assert_eq!(starts.len(), 2);
+        assert!(
+            starts.iter().all(|start| (*start - 4.0).abs() < 0.001),
+            "both audio clips must move +4 beats: {starts:?}"
+        );
+        assert!(app.status.get().contains("2 CLIPS MOVED"));
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert!(
+            audio_starts(&app).iter().all(|start| *start < 0.001),
+            "one undo must restore both audio clips"
+        );
+        core.redo();
+        app.refresh_arrange_state(&core);
+        assert!(audio_starts(&app)
+            .iter()
+            .all(|start| (*start - 4.0).abs() < 0.001));
+
+        // The retained selection batch-deletes in one undo transaction.
+        app.workspace_screen.set("ARRANGE".to_owned());
+        assert!(app.can_delete_arrange_clip());
+        app.delete_arrange_clip();
+        app.refresh_arrange_state(&core);
+        assert!(
+            audio_starts(&app).is_empty(),
+            "batch delete must remove both clips"
+        );
+        assert!(app.status.get().contains("2 CLIPS DELETED"));
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(
+            audio_starts(&app).len(),
+            2,
+            "one undo must restore the batch-deleted clips"
+        );
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn previews_group_clip_move() {
+        let Ok(output) = std::env::var("HIRARI_BATCH_MOVE_SHOT") else {
+            return;
+        };
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track_a = core.add_instrument_track();
+        let track_b = core.add_instrument_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        for track in [track_a, track_b] {
+            let start = core.beats_to_samples(1.0);
+            let end = core.beats_to_samples(8.0);
+            core.set_midi_note(track, 60, 100, start, end - start);
+        }
+        app.show_genesis.set(false);
+        app.arrange_zoom.set(4.0);
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane_a = tracks.iter().position(|item| item.id == track_a).unwrap();
+        let lane_b = tracks.iter().position(|item| item.id == track_b).unwrap();
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        let event_at = |phase: CanvasPointerPhase, beat: f64, lane: usize, shift: bool| {
+            let mut event = pointer(
+                phase,
+                f64::from(geometry.x_for_beat(beat as f32)),
+                f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0),
+            );
+            event.modifiers.shift = shift;
+            event
+        };
+        for lane in [lane_a, lane_b] {
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                event_at(CanvasPointerPhase::Down, 4.5, lane, true)
+            ));
+            assert!(app.on_canvas_pointer_event(
+                "arrange",
+                event_at(CanvasPointerPhase::Up, 4.5, lane, true)
+            ));
+        }
+        assert_eq!(app.selected_clips.get().len(), 2);
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Down, 4.5, lane_a, false)
+        ));
+        assert!(app.on_canvas_pointer_event(
+            "arrange",
+            event_at(CanvasPointerPhase::Moved, 6.5, lane_a, false)
+        ));
+        assert_ne!(app.move_delta_beats, 0.0, "preview must be mid-drag");
         let mut harness = ame_ui::testing::UiTestHarness::new(
             app,
             ame_ui::app::Viewport {
