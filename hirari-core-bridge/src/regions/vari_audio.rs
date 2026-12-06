@@ -633,6 +633,37 @@ pub(crate) unsafe fn vari_store_flatten_formant_anchors(
     changed
 }
 
+/// Flattens one segment's formant curve to its base offset by
+/// zeroing its anchor formant deviations (pitch anchors are
+/// preserved). Returns `None` when no segment starts at
+/// `segment_start`, otherwise whether its anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_flatten_segment_formant_anchors(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    if !segment
+        .anchors
+        .iter()
+        .any(|anchor| anchor.formant_cents.abs() > 1e-12)
+    {
+        return Some(false);
+    }
+    for anchor in &mut segment.anchors {
+        anchor.formant_cents = 0.0;
+    }
+    Some(true)
+}
+
 /// Smooths every segment's anchor formant deviations with one pass of
 /// [1, 2, 1] / 4 binomial filtering over consecutive anchors in
 /// position order (endpoints fixed, pitch anchors untouched). Segments

@@ -868,6 +868,41 @@ impl HirariCore {
         }
     }
 
+    /// Flattens one segment's formant curve to its base offset by
+    /// zeroing its anchor formant deviations; pitch anchors are
+    /// preserved. One undo step. Returns `Some(1)` when it moved,
+    /// `Some(0)` when already flat, `None` when
+    /// unavailable/unknown/invalid.
+    pub fn flatten_region_audio_note_segment_formant(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return None;
+        }
+        self.engine_opt()
+            .and_then(|engine| engine.flatten_region_audio_note_segment_formant(tid, rid, segment_start))
+    }
+
+    pub fn flatten_region_audio_note_segment_formant_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> String {
+        match self.flatten_region_audio_note_segment_formant(tid, rid, segment_start) {
+            Some(flattened) => format!(
+                "{{\"ok\":true,\"operation\":\"flatten_region_audio_note_segment_formant\",\"track_id\":{},\"region_id\":{},\"flattened\":{}}}",
+                tid, rid, flattened
+            ),
+            None => {
+                "{\"code\":\"audio_note_segment_formant_flatten_rejected\",\"retryable\":false}".to_owned()
+            }
+        }
+    }
+
     /// Flattens every segment's formant curve on the region to its
     /// base offset by zeroing anchor formant deviations; pitch anchors
     /// are preserved. One undo step. Returns the number of segments
