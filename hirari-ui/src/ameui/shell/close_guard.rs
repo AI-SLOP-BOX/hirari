@@ -1274,6 +1274,118 @@ mod tests {
     }
 
     #[test]
+    fn external_sync_setup_wires_to_engine() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        // Normalize to the documented default (MIDI Clock / internal / off).
+        let normalized: serde_json::Value = serde_json::from_str(
+            &core.configure_external_sync_json("midi_clock", "internal", false),
+        )
+        .expect("sync configure JSON");
+        assert_eq!(normalized["ok"], true);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..25 {
+            app.poll_engine();
+        }
+        assert_eq!(app.ext_sync_protocol.get(), 0);
+        assert_eq!(app.ext_sync_source.get(), 0);
+        assert!(!app.ext_sync_enabled.get());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        // Protocol cycle to MTC while disabled is accepted.
+        let button = harness
+            .find_button("SYNC: MIDI CLOCK")
+            .expect("protocol cycler paints");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(harness.app().ext_sync_protocol.get(), 1);
+
+        // Enabling with an internal source under MTC is rejected by the
+        // engine: state must not advance and the rejection surfaces.
+        let button = harness
+            .find_button("EXTERNAL SYNC")
+            .expect("sync toggle paints");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            !harness.app().ext_sync_enabled.get(),
+            "rejected enable must not stick"
+        );
+        let feedback = harness.app().transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("External sync rejected"),
+            "rejection must surface as feedback: {feedback}"
+        );
+
+        // Switch the source to MIDI port 1, then enabling succeeds.
+        let button = harness
+            .find_button("SRC: INTERNAL")
+            .expect("source cycler paints");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(harness.app().ext_sync_source.get(), 1);
+        let button = harness
+            .find_button("EXTERNAL SYNC")
+            .expect("sync toggle repaints");
+        assert!(harness.click_button(button).unwrap());
+        assert!(harness.app().ext_sync_enabled.get());
+        let status: serde_json::Value =
+            serde_json::from_str(&core.external_sync_status_json()).expect("sync status JSON");
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["protocol"], "Mtc");
+        assert_eq!(status["source"], "MidiPort(1)");
+
+        // Toggle back off so the engine returns to its default.
+        let button = harness
+            .find_button("EXTERNAL SYNC")
+            .expect("sync toggle repaints");
+        assert!(harness.click_button(button).unwrap());
+        assert!(!harness.app().ext_sync_enabled.get());
+    }
+
+    #[test]
+    fn previews_audio_external_sync() {
+        let Ok(output) = std::env::var("HIRARI_EXT_SYNC_SHOT") else {
+            return;
+        };
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let configured: serde_json::Value =
+            serde_json::from_str(&core.configure_external_sync_json("mtc", "midi:1", true))
+                .expect("sync configure JSON");
+        assert_eq!(configured["ok"], true);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..25 {
+            app.poll_engine();
+        }
+        assert!(
+            app.ext_sync_enabled.get(),
+            "poll must mirror the enabled sync"
+        );
+        assert_eq!(app.ext_sync_protocol.get(), 1);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("SYNC: MTC").is_some());
+        assert!(harness.find_button("SRC: MIDI 1").is_some());
+        assert!(harness.find_button("EXTERNAL SYNC").is_some());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;

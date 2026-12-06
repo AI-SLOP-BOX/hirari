@@ -229,6 +229,22 @@ struct PianoEdit {
     others: Vec<(usize, u8, f32)>,
 }
 
+/// External-sync cycler tables: `(configure_external_sync_json protocol
+/// string, button label)`.
+pub(in crate::ameui) const EXT_SYNC_PROTOCOLS: [(&str, &str); 3] =
+    [("midi_clock", "MIDI CLOCK"), ("mtc", "MTC"), ("ltc", "LTC")];
+
+/// `(configure_external_sync_json source string, button label)` entries
+/// the AUDIO card cycles through.
+pub(in crate::ameui) const EXT_SYNC_SOURCES: [(&str, &str); 6] = [
+    ("internal", "INTERNAL"),
+    ("midi:1", "MIDI 1"),
+    ("midi:2", "MIDI 2"),
+    ("audio:1", "AUDIO 1"),
+    ("audio:2", "AUDIO 2"),
+    ("network:8000", "NETWORK 8000"),
+];
+
 /// The live arranger-lane gesture. `id == 0` means a new segment being
 /// created; otherwise an existing segment is moved or resized.
 #[derive(Debug, Clone, PartialEq)]
@@ -528,6 +544,16 @@ pub struct HirariAmeApp {
     /// Constrain-PDC low-latency mode mirrored from the engine each
     /// refresh and persisted in the audio settings.
     low_latency_mode: State<bool>,
+    /// External-sync protocol index into `EXT_SYNC_PROTOCOLS`, mirrored
+    /// from the engine each refresh.
+    ext_sync_protocol: State<u32>,
+    /// External-sync source index into `EXT_SYNC_SOURCES`, mirrored
+    /// (known sources only) from the engine each refresh.
+    ext_sync_source: State<u32>,
+    /// External-sync enabled flag mirrored from the engine each refresh.
+    ext_sync_enabled: State<bool>,
+    /// Human-readable external-sync readout mirrored each refresh.
+    ext_sync_readout: State<String>,
     /// Control-room cue mixes mirrored from the engine each refresh.
     control_room_cues: State<Vec<hirari_core_bridge::control_room::ControlRoomCueState>>,
     /// Active (selected) cue id mirrored from the engine.
@@ -977,6 +1003,10 @@ pub fn create_app(
                 .as_ref()
                 .is_some_and(|(settings, _)| settings.low_latency_mode),
         ),
+        ext_sync_protocol: context.state(0),
+        ext_sync_source: context.state(0),
+        ext_sync_enabled: context.state(false),
+        ext_sync_readout: context.state("EXTERNAL SYNC OFF".to_owned()),
         audio_ready: context.state(false),
         io_latency_ms: context.state(0.0f32),
         device_count: context.state(0u32),

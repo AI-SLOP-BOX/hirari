@@ -150,6 +150,16 @@ impl HirariAmeApp {
                 .set(core.control_room_talkback_enabled());
             self.test_tone_enabled.set(core.is_test_tone_enabled());
             self.low_latency_mode.set(core.low_latency_mode());
+            if let Some((protocol, source, enabled, readout)) =
+                parse_external_sync_status(&core.external_sync_status_json())
+            {
+                self.ext_sync_protocol.set(protocol);
+                if let Some(source) = source {
+                    self.ext_sync_source.set(source);
+                }
+                self.ext_sync_enabled.set(enabled);
+                self.ext_sync_readout.set(readout);
+            }
             self.refresh_backup_candidates(&core);
             if let Ok(state) = serde_json::from_str::<
                 hirari_core_bridge::control_room::ControlRoomState,
@@ -468,6 +478,81 @@ fn update_peak_hold(
     }
 }
 
+/// Parses `external_sync_status_json` into the AUDIO card's cycler
+/// indexes plus a readout line. Unknown sources keep the current cycler
+/// position (`None`) while still updating protocol/enabled/readout.
+fn parse_external_sync_status(json: &str) -> Option<(u32, Option<u32>, bool, String)> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if value["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    let protocol = match value["protocol"].as_str()? {
+        "MidiClock" => 0,
+        "Mtc" => 1,
+        "Ltc" => 2,
+        _ => return None,
+    };
+    let source_name = value["source"].as_str().unwrap_or_default();
+    let enabled = value["enabled"].as_bool().unwrap_or(false);
+    let running = value["running"].as_bool().unwrap_or(false);
+    let beat = value["beat"].as_f64().unwrap_or(0.0);
+    let mut readout = format!(
+        "{} · {} · {} · beat {:.1}",
+        EXT_SYNC_PROTOCOLS[protocol as usize].1,
+        source_name,
+        if running {
+            "RUNNING"
+        } else if enabled {
+            "ARMED"
+        } else {
+            "OFF"
+        },
+        beat,
+    );
+    if let Some(timecode) = value["timecode"].as_object() {
+        readout.push_str(&format!(
+            " · {:02}:{:02}:{:02}:{:02}",
+            timecode["hours"].as_u64().unwrap_or(0),
+            timecode["minutes"].as_u64().unwrap_or(0),
+            timecode["seconds"].as_u64().unwrap_or(0),
+            timecode["frames"].as_u64().unwrap_or(0),
+        ));
+    }
+    Some((
+        protocol,
+        parse_ext_sync_source_index(source_name),
+        enabled,
+        readout,
+    ))
+}
+
+fn parse_ext_sync_source_index(name: &str) -> Option<u32> {
+    let candidate = if name == "Internal" {
+        "internal".to_owned()
+    } else if let Some(id) = name
+        .strip_prefix("MidiPort(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        format!("midi:{id}")
+    } else if let Some(id) = name
+        .strip_prefix("AudioDevice(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        format!("audio:{id}")
+    } else if let Some(id) = name
+        .strip_prefix("Network(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        format!("network:{id}")
+    } else {
+        return None;
+    };
+    EXT_SYNC_SOURCES
+        .iter()
+        .position(|(source, _)| *source == candidate)
+        .map(|index| index as u32)
+}
+
 #[cfg(test)]
 mod peak_hold_tests {
     use super::{update_peak_hold, HOLD_TEST_FALL, HOLD_TEST_FRAMES};
@@ -499,6 +584,28 @@ mod peak_hold_tests {
             update_peak_hold(0.5, HOLD_TEST_FRAMES, 0.1, HOLD_TEST_FRAMES, HOLD_TEST_FALL);
         assert!(hold < 0.5, "hold must fall after the window, got {hold}");
         assert_eq!(age, HOLD_TEST_FRAMES + 1);
+    }
+
+    #[test]
+    fn external_sync_status_parses_to_cycler_indexes_and_readout() {
+        use super::parse_external_sync_status;
+        let parsed = parse_external_sync_status(
+            r#"{"ok":true,"enabled":true,"protocol":"Mtc","source":"MidiPort(2)","running":true,"beat":4.5,"timecode":{"hours":1,"minutes":2,"seconds":3,"frames":4,"fps":25}}"#,
+        )
+        .expect("status must parse");
+        assert_eq!(parsed.0, 1, "Mtc is protocol index 1");
+        assert_eq!(parsed.1, Some(2), "MidiPort(2) is source index 2");
+        assert!(parsed.2);
+        assert!(parsed.3.contains("MTC"));
+        assert!(parsed.3.contains("RUNNING"));
+        assert!(parsed.3.contains("01:02:03:04"), "readout: {}", parsed.3);
+
+        let unknown = parse_external_sync_status(
+            r#"{"ok":true,"enabled":false,"protocol":"Ltc","source":"MidiPort(9)","running":false,"beat":0.0,"timecode":null}"#,
+        )
+        .expect("unknown source still parses");
+        assert_eq!(unknown.1, None, "unlisted sources keep the cycler position");
+        assert!(parse_external_sync_status(r#"{"ok":false}"#).is_none());
     }
 
     #[test]

@@ -1,5 +1,39 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Applies one external-sync configuration through the engine. Local UI
+/// state only advances on an accepted (`ok:true`) response; rejections
+/// surface as transport feedback and the next poll re-mirrors the
+/// engine's unchanged state.
+fn apply_external_sync(
+    core: &HirariCore,
+    protocol: u32,
+    source: u32,
+    enabled: bool,
+    status: &ame_ui::app::State<String>,
+    feedback: &ame_ui::app::State<Option<String>>,
+) -> bool {
+    let Some((protocol_str, _)) = EXT_SYNC_PROTOCOLS.get(protocol as usize) else {
+        return false;
+    };
+    let Some((source_str, _)) = EXT_SYNC_SOURCES.get(source as usize) else {
+        return false;
+    };
+    let response = core.configure_external_sync_json(protocol_str, source_str, enabled);
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
+    if value["ok"].as_bool().unwrap_or(false) {
+        status.set(format!(
+            "EXTERNAL SYNC {}",
+            if enabled { "ON" } else { "OFF" }
+        ));
+        true
+    } else {
+        let code = value["code"].as_str().unwrap_or("rejected");
+        feedback.set(Some(format!("External sync rejected: {code}")));
+        false
+    }
+}
+
 impl HirariAmeApp {
     pub(crate) fn audio_settings_view(&self) -> View {
         let sample_rate = self.sample_rate.get();
@@ -216,6 +250,100 @@ impl HirariAmeApp {
             low_latency_button.secondary()
         };
 
+        // External sync setup: protocol/source cyclers plus the enable
+        // toggle, applied through configure_external_sync_json. All
+        // three labels mirror engine state each poll, so a rejected
+        // combination (e.g. enabled Internal + MTC) never sticks.
+        let sync_protocol_index = self.ext_sync_protocol.get().min(2) as usize;
+        let sync_source_index = self.ext_sync_source.get().min(5) as usize;
+        let sync_enabled_now = self.ext_sync_enabled.get();
+        let sync_proto_core = self.core.clone();
+        let sync_proto_state = self.ext_sync_protocol.clone();
+        let sync_proto_source = self.ext_sync_source.clone();
+        let sync_proto_enabled = self.ext_sync_enabled.clone();
+        let sync_proto_status = self.status.clone();
+        let sync_proto_feedback = self.transport_feedback.clone();
+        let sync_protocol_button = ButtonView::new(format!(
+            "SYNC: {}",
+            EXT_SYNC_PROTOCOLS[sync_protocol_index].1
+        ))
+        .action_id("audio.external_sync_protocol")
+        .tooltip("Cycle external sync protocol: MIDI Clock, MTC, LTC")
+        .secondary()
+        .on_press(move |_| {
+            let Some(core) = &sync_proto_core else {
+                return;
+            };
+            let next = (sync_proto_state.get() + 1) % 3;
+            if apply_external_sync(
+                core,
+                next,
+                sync_proto_source.get(),
+                sync_proto_enabled.get(),
+                &sync_proto_status,
+                &sync_proto_feedback,
+            ) {
+                sync_proto_state.set(next);
+            }
+        });
+        let sync_source_core = self.core.clone();
+        let sync_source_state = self.ext_sync_source.clone();
+        let sync_source_protocol = self.ext_sync_protocol.clone();
+        let sync_source_enabled = self.ext_sync_enabled.clone();
+        let sync_source_status = self.status.clone();
+        let sync_source_feedback = self.transport_feedback.clone();
+        let sync_source_button =
+            ButtonView::new(format!("SRC: {}", EXT_SYNC_SOURCES[sync_source_index].1))
+                .action_id("audio.external_sync_source")
+                .tooltip("Cycle external sync source: internal, MIDI/audio port, network")
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &sync_source_core else {
+                        return;
+                    };
+                    let next = (sync_source_state.get() + 1) % 6;
+                    if apply_external_sync(
+                        core,
+                        sync_source_protocol.get(),
+                        next,
+                        sync_source_enabled.get(),
+                        &sync_source_status,
+                        &sync_source_feedback,
+                    ) {
+                        sync_source_state.set(next);
+                    }
+                });
+        let sync_enable_core = self.core.clone();
+        let sync_enable_state = self.ext_sync_enabled.clone();
+        let sync_enable_protocol = self.ext_sync_protocol.clone();
+        let sync_enable_source = self.ext_sync_source.clone();
+        let sync_enable_status = self.status.clone();
+        let sync_enable_feedback = self.transport_feedback.clone();
+        let sync_enable_button = ButtonView::new("EXTERNAL SYNC")
+            .action_id("audio.external_sync_toggle")
+            .tooltip("Enable external sync (MIDI Clock / MTC / LTC chase)")
+            .on_press(move |_| {
+                let Some(core) = &sync_enable_core else {
+                    return;
+                };
+                let next = !sync_enable_state.get();
+                if apply_external_sync(
+                    core,
+                    sync_enable_protocol.get(),
+                    sync_enable_source.get(),
+                    next,
+                    &sync_enable_status,
+                    &sync_enable_feedback,
+                ) {
+                    sync_enable_state.set(next);
+                }
+            });
+        let sync_enable_button = if sync_enabled_now {
+            sync_enable_button.primary()
+        } else {
+            sync_enable_button.secondary()
+        };
+
         let audio_card = View::Card(vec![
             View::HStack(vec![
                 icon("audio"),
@@ -237,6 +365,13 @@ impl HirariAmeApp {
                 View::from(precount_selector).frame(Some(160), Some(32)),
                 View::Caption("LOW LATENCY".to_owned()),
                 low_latency_button.into(),
+            ]),
+            View::HStack(vec![
+                View::Caption("EXTERNAL SYNC".to_owned()),
+                sync_protocol_button.into(),
+                sync_source_button.into(),
+                sync_enable_button.into(),
+                View::Caption(self.ext_sync_readout.get()),
             ]),
         ]);
 
