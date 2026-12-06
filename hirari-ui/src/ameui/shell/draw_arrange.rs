@@ -2191,6 +2191,127 @@ mod navigation_tests {
     }
 
     #[test]
+    fn cursor_reflects_locked_and_tool_gestures() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let audio = core.add_audio_track();
+        assert_ne!(audio, 0);
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-cursor-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut bytes = Vec::new();
+        let frames: u32 = 48_000;
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            bytes.extend(((i % 64) as i16 * 256).to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(audio, &wav.to_string_lossy(), 0.0));
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane = tracks.iter().position(|item| item.id == audio).unwrap();
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        let clip_id = tracks[lane].clips[0].id;
+        // Near the clip bottom: below the gain line and fade handles,
+        // so only the trim edge is hit-testable there.
+        let (lane_top, lane_height) = geometry.clip_lane(lane, false, false);
+        let clip_height = (lane_height - 4.0).clamp(2.0, 42.0);
+        let y = f64::from(lane_top + (lane_height - clip_height) / 2.0 + clip_height - 1.0);
+        let edge_x = f64::from(geometry.x_for_beat(0.0));
+
+        // Baseline: select tool over an unlocked trim edge resizes.
+        assert_eq!(
+            app.canvas_cursor("arrange", edge_x, y),
+            Some(ame_ui::CursorIcon::EwResize)
+        );
+        // Locked clip: Down only selects, so no resize promise.
+        assert!(core.set_region_locked(audio, clip_id as u32, true));
+        app.refresh_arrange_state(&core);
+        assert_eq!(
+            app.canvas_cursor("arrange", edge_x, y),
+            Some(ame_ui::CursorIcon::Pointer)
+        );
+        assert!(core.set_region_locked(audio, clip_id as u32, false));
+        app.refresh_arrange_state(&core);
+        // Split tool splits on Down — still no trim promise.
+        app.arrange_tool.set(2);
+        assert_eq!(
+            app.canvas_cursor("arrange", edge_x, y),
+            Some(ame_ui::CursorIcon::Pointer)
+        );
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn cursor_reflects_piano_zones() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(1.0);
+        let end = core.beats_to_samples(1.5);
+        core.set_midi_note(track, 60, 100, start, end - start);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        let notes = app.piano_notes.get();
+        assert!(!notes.is_empty());
+        let geometry = piano_roll_geometry(800.0, 360.0, 32.0, &notes);
+        app.piano_geometry = geometry;
+        app.piano_canvas_height = 400.0;
+
+        let note_y = f64::from(geometry.y_for_pitch(60));
+        // Just inside the note's right edge: note_at is end-exclusive,
+        // and the resize zone is the last 6px inside the note.
+        let right_edge = f64::from(geometry.x_for_beat(1.5)) - 3.0;
+        assert_eq!(
+            app.canvas_cursor("piano", right_edge, note_y),
+            Some(ame_ui::CursorIcon::EwResize),
+            "right-edge resize zone must advertise resize"
+        );
+        assert_eq!(
+            app.canvas_cursor(
+                "piano",
+                f64::from(geometry.x_for_beat(8.0)),
+                f64::from(geometry.y_for_pitch(72))
+            ),
+            Some(ame_ui::CursorIcon::Crosshair),
+            "empty grid draws on Down, so it must advertise crosshair"
+        );
+        assert_eq!(
+            app.canvas_cursor("piano", 100.0, 395.0),
+            Some(ame_ui::CursorIcon::NsResize),
+            "velocity lane must advertise vertical drag"
+        );
+
+        app.arrange_locked.set(true);
+        assert_eq!(
+            app.canvas_cursor("piano", right_edge, note_y),
+            Some(ame_ui::CursorIcon::Pointer),
+            "locked notes only select on Down"
+        );
+        assert_eq!(app.canvas_cursor("piano", 100.0, 395.0), None);
+    }
+
+    #[test]
     fn dragging_midi_between_lanes_changes_the_rendered_instrument() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);

@@ -1984,19 +1984,56 @@ impl App for HirariAmeApp {
                     return None;
                 };
                 let clip = track.clips.iter().find(|clip| clip.id == clip_id)?;
-                if clip.midi {
-                    return Some(
-                        if clip.midi_onsets.is_some() && !self.arrange_locked.get() {
-                            ame_ui::CursorIcon::Grab
-                        } else {
-                            ame_ui::CursorIcon::Pointer
-                        },
-                    );
+                // Locked clips and the global lock only select on
+                // Down — never advertise move/trim affordances.
+                if clip.locked || self.arrange_locked.get() {
+                    return Some(ame_ui::CursorIcon::Pointer);
                 }
-                if (track.kind == "Audio" || track.kind == "Vocal")
-                    && trim_edge_at(&geometry, clip, x as f32).is_some()
-                {
-                    return Some(ame_ui::CursorIcon::EwResize);
+                // Non-select tools act on click; trim/move/resize
+                // affordances would promise gestures they won't do.
+                if self.arrange_tool.get() != 0 {
+                    return Some(ame_ui::CursorIcon::Pointer);
+                }
+                if clip.midi {
+                    return Some(if clip.midi_onsets.is_some() {
+                        ame_ui::CursorIcon::Grab
+                    } else {
+                        ame_ui::CursorIcon::Pointer
+                    });
+                }
+                if track.kind == "Audio" || track.kind == "Vocal" {
+                    let handles_visible = self.selected_clip.get() == Some((track.id, clip.id))
+                        || (self.selected_clip.get().is_none()
+                            && self.piano_track.get() == track.id);
+                    if handles_visible {
+                        let (lane_top, lane_height) =
+                            geometry.clip_lane(lane, track.has_mixed_clips(), clip.midi);
+                        if clip_fade_handle_at(
+                            &geometry,
+                            lane_top,
+                            lane_height,
+                            clip,
+                            x as f32,
+                            y as f32,
+                        )
+                        .is_some()
+                        {
+                            return Some(ame_ui::CursorIcon::EwResize);
+                        }
+                        if clip_gain_handle_at(
+                            &geometry,
+                            lane_top,
+                            lane_height,
+                            clip,
+                            x as f32,
+                            y as f32,
+                        ) {
+                            return Some(ame_ui::CursorIcon::NsResize);
+                        }
+                    }
+                    if trim_edge_at(&geometry, clip, x as f32).is_some() {
+                        return Some(ame_ui::CursorIcon::EwResize);
+                    }
                 }
                 Some(ame_ui::CursorIcon::Pointer)
             }
@@ -2006,17 +2043,40 @@ impl App for HirariAmeApp {
                     return None;
                 }
                 let track_id = self.piano_track.get();
+                let locked = self.arrange_locked.get();
                 let notes = self.piano_notes.get();
                 let visible: Vec<PianoNote> = notes
                     .iter()
                     .filter(|note| note.track_id == track_id)
                     .cloned()
                     .collect();
-                if note_at(&visible, &geometry, x as f32, y as f32).is_some() {
-                    Some(ame_ui::CursorIcon::Pointer)
-                } else {
-                    None
+                if let Some(index) = note_at(&visible, &geometry, x as f32, y as f32) {
+                    if locked {
+                        return Some(ame_ui::CursorIcon::Pointer);
+                    }
+                    let note = &visible[index];
+                    let right_edge = geometry.x_for_beat(note.start_beat + note.length_beats);
+                    if (x as f32 - right_edge).abs() <= 6.0 {
+                        return Some(ame_ui::CursorIcon::EwResize);
+                    }
+                    return Some(ame_ui::CursorIcon::Pointer);
                 }
+                if locked {
+                    return None;
+                }
+                // The velocity controller lane owns the bottom strip
+                // and rides vertically there.
+                let lane_height = f64::from(crate::ameui::shell::draw_piano::PIANO_VELOCITY_LANE)
+                    .min(f64::from(self.piano_canvas_height) * 0.4);
+                if self.piano_canvas_height > 0.0
+                    && y > f64::from(self.piano_canvas_height) - lane_height
+                    && y <= f64::from(self.piano_canvas_height)
+                {
+                    return Some(ame_ui::CursorIcon::NsResize);
+                }
+                // Empty grid draws a note on Down (the painted hint
+                // promises as much): advertise crosshair, not default.
+                Some(ame_ui::CursorIcon::Crosshair)
             }
             _ => None,
         }
