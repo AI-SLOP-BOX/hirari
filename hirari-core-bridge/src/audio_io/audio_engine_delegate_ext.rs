@@ -889,6 +889,19 @@ impl crate::AudioEngine {
         unsafe { region_edit_host::hirari_region_edit_note_split(host(self), tid, rid, segment_start, at_seconds) }
     }
 
+    pub fn split_region_audio_note_selected_segments(&self, tid: u32, rid: u32, specs: &[(f64, f64)]) -> Option<usize> {
+        let flat: Vec<f64> = specs.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        let mut changed = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_split_selected(
+                host(self), tid, rid,
+                if flat.is_empty() { std::ptr::null() } else { flat.as_ptr() },
+                specs.len(), &mut changed,
+            )
+        };
+        applied.then_some(changed)
+    }
+
     pub fn warp_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, new_start: f64, new_end: f64) -> bool {
         unsafe {
             region_edit_host::hirari_region_edit_note_warp(host(self), tid, rid, segment_start, new_start, new_end)

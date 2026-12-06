@@ -484,6 +484,79 @@ pub(in crate::region_edit_host) fn note_split_with(
 }
 
 #[repr(C)]
+pub(in crate::region_edit_host) struct SplitSelectedContext {
+    specs: Vec<(f64, f64)>,
+    changed: usize,
+}
+
+unsafe extern "C" fn mutate_split_selected(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut SplitSelectedContext);
+    let mut changed = 0;
+    for &(segment_start, at_seconds) in &context.specs {
+        // Skip-unknown/refused: the store returns false for unknown
+        // starts and cuts not strictly inside the segment; neither
+        // fails the batch nor counts. Left halves keep their start,
+        // so later specs still resolve by original start.
+        if crate::vari_audio::vari_store_split_segment(store, segment_start, at_seconds) {
+            changed += 1;
+        }
+    }
+    context.changed = changed;
+    true
+}
+
+pub(in crate::region_edit_host) fn note_split_selected_with(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    specs: &[(f64, f64)],
+) -> Option<usize> {
+    if track_id == 0 || region_id == 0 {
+        return None;
+    }
+    if specs
+        .iter()
+        .any(|&(orig, at)| !orig.is_finite() || orig < 0.0 || !at.is_finite())
+    {
+        return None;
+    }
+    // Dedupe specs by original start within the store lookup
+    // tolerance so a repeated start cannot be applied twice.
+    let mut deduped: Vec<(f64, f64)> = Vec::new();
+    for &spec in specs {
+        if !deduped.iter().any(|kept| (kept.0 - spec.0).abs() < 1e-9) {
+            deduped.push(spec);
+        }
+    }
+    if deduped.is_empty() {
+        return Some(0);
+    }
+    let name = note_action_name("Split Audio Pitch Segments", track_id, region_id);
+    let mut context = SplitSelectedContext {
+        specs: deduped,
+        changed: 0,
+    };
+    let applied = note_edit_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        &name,
+        &mut context as *mut SplitSelectedContext as *mut c_void,
+        mutate_split_selected,
+        false,
+    );
+    applied.then_some(context.changed)
+}
+
+#[repr(C)]
 pub(in crate::region_edit_host) struct JoinContext {
     segment_start: f64,
 }
@@ -3718,6 +3791,38 @@ pub unsafe extern "C" fn hirari_region_edit_note_split(
         return false;
     };
     note_split_with(&ops, host, track_id, region_id, segment_start, at_seconds)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_split_selected(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    specs: *const f64,
+    count: usize,
+    changed_out: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    if count > crate::vari_audio::MAX_NOTE_SEGMENTS || (count > 0 && specs.is_null()) {
+        return false;
+    }
+    let plan: Vec<(f64, f64)> = if count == 0 {
+        Vec::new()
+    } else {
+        let flat = unsafe { std::slice::from_raw_parts(specs, count * 2) };
+        flat.chunks_exact(2).map(|chunk| (chunk[0], chunk[1])).collect()
+    };
+    match note_split_selected_with(&ops, host, track_id, region_id, &plan) {
+        Some(changed) => {
+            if !changed_out.is_null() {
+                unsafe { *changed_out = changed };
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[no_mangle]

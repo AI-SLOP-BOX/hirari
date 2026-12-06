@@ -7862,6 +7862,86 @@ fn split_region_audio_note_segment_partitions_anchors() {
     assert_eq!(segments[0].anchors.len(), 2);
 }
 
+// Selected-segments split: named segments split at their spec cuts
+// in one undo step; unknown starts and out-of-span cuts skip,
+// duplicate specs apply once.
+#[test]
+fn split_region_audio_note_selected_segments_only_selected() {
+    let fixture = CoreProjectLoadFixture::new("segment-split-selected");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("split-selected-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 2.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 3.0, 5.0, 200.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 0.5, 50.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 0.0, 1.5, 80.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 3.0, 3.5, 10.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_anchor(audio, region_id, 3.0, 4.5, 90.0, 0.0));
+
+    let bounds = |fixture: &CoreProjectLoadFixture| {
+        fixture.document().regions[0]
+            .audio_note_segments
+            .iter()
+            .map(|segment| (segment.start_seconds, segment.end_seconds))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fixture.core.split_region_audio_note_selected_segments(audio, region_id, &[]),
+        Some(0)
+    );
+    assert_eq!(
+        fixture.core.split_region_audio_note_selected_segments(audio, region_id, &[(f64::NAN, 1.0)]),
+        None
+    );
+    assert_eq!(
+        fixture.core.split_region_audio_note_selected_segments(0, region_id, &[(0.0, 1.0)]),
+        None
+    );
+    // Reversed order, unknown 9.0 skips, duplicate 0.0 applies once.
+    assert_eq!(
+        fixture.core.split_region_audio_note_selected_segments(
+            audio,
+            region_id,
+            &[(3.0, 4.0), (9.0, 9.5), (0.0, 1.0), (0.0, 0.5)]
+        ),
+        Some(2)
+    );
+    assert_eq!(bounds(&fixture), vec![(0.0, 1.0), (1.0, 2.0), (3.0, 4.0), (4.0, 5.0)]);
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors.len(), 1);
+    assert_eq!(segments[0].anchors[0].position_seconds, 0.5);
+    assert_eq!(segments[1].anchors.len(), 1);
+    assert_eq!(segments[1].anchors[0].position_seconds, 1.5);
+    assert_eq!(segments[1].pitch_offset_cents, 100.0);
+    assert_eq!(segments[3].anchors[0].position_seconds, 4.5);
+
+    fixture.core.undo();
+    assert_eq!(bounds(&fixture), vec![(0.0, 2.0), (3.0, 5.0)]);
+    assert_eq!(
+        fixture.document().regions[0].audio_note_segments[0].anchors.len(),
+        2,
+        "selected split must undo in one step"
+    );
+
+    // Cut at the segment start is not strictly inside: skips.
+    assert_eq!(
+        fixture.core.split_region_audio_note_selected_segments(audio, region_id, &[(0.0, 0.0), (9.0, 9.5)]),
+        Some(0)
+    );
+    assert!(
+        fixture
+            .core
+            .split_region_audio_note_selected_segments_diagnostic_json(audio, region_id, &[(f64::NAN, 1.0)])
+            .contains("audio_note_selected_segments_split_rejected")
+    );
+}
+
 // Segment join: contiguous segments merge with duration-weighted
 // offsets and merged anchors, as one undo step; gaps refuse.
 #[test]

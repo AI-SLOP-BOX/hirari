@@ -3337,6 +3337,54 @@ impl HirariCore {
             .is_some_and(|engine| engine.split_region_audio_note_segment(tid, rid, segment_start, at_seconds))
     }
 
+    /// Splits each named segment at its spec's cut point, as one
+    /// undo step. Both halves keep the detected pitch and offsets;
+    /// anchors partition at the cut. Unknown starts and cuts not
+    /// strictly inside their segment are skipped individually;
+    /// malformed specs refuse wholesale. Returns the number of
+    /// segments split. An empty selection is `Some(0)` with no
+    /// undo entry.
+    pub fn split_region_audio_note_selected_segments(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64)],
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if specs.is_empty() {
+            return Some(0);
+        }
+        if specs
+            .iter()
+            .any(|&(orig, at)| !orig.is_finite() || orig < 0.0 || !at.is_finite())
+        {
+            return None;
+        }
+        self.engine_opt().and_then(|engine| {
+            engine.split_region_audio_note_selected_segments(tid, rid, specs)
+        })
+    }
+
+    pub fn split_region_audio_note_selected_segments_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        specs: &[(f64, f64)],
+    ) -> String {
+        match self.split_region_audio_note_selected_segments(tid, rid, specs) {
+            Some(split) => format!(
+                "{{\"ok\":true,\"operation\":\"split_region_audio_note_selected_segments\",\"track_id\":{},\"region_id\":{},\"split\":{}}}",
+                tid, rid, split
+            ),
+            None => {
+                "{\"code\":\"audio_note_selected_segments_split_rejected\",\"retryable\":false}"
+                    .to_owned()
+            }
+        }
+    }
+
     /// Joins the segment at `segment_start` with its immediate successor
     /// when the two are contiguous, as one undo step. Detected pitch
     /// and offsets become duration-weighted averages; anchors merge.
