@@ -5173,6 +5173,76 @@ fn smooth_region_audio_note_segment_formant_only_that_segment() {
     assert_eq!(segments[0].anchors[1].formant_cents, 100.0);
 }
 
+// Per-segment pitch flatten mirrors the region-wide pass: only the
+// named segment's anchor pitch deviations zero out (formant anchors
+// preserved), already-flat segments report zero, unknown segments
+// refuse.
+#[test]
+fn flatten_region_audio_note_segment_pitch_only_that_segment() {
+    let fixture = CoreProjectLoadFixture::new("segment-pitch-flatten");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("segment-pitch-flatten-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 0.0, 1.0, 100.0, 0.0));
+    assert!(fixture.core.set_region_audio_note_segment(audio, region_id, 2.0, 3.0, 100.0, 0.0));
+    for (start, position, pitch, formant) in [
+        (0.0, 0.1, 10.0, 5.0),
+        (0.0, 0.5, -40.0, 15.0),
+        (0.0, 0.9, 30.0, 25.0),
+        (2.0, 2.1, 0.0, 0.0),
+        (2.0, 2.5, 80.0, 0.0),
+        (2.0, 2.9, 0.0, 0.0),
+    ] {
+        assert!(fixture
+            .core
+            .set_region_audio_note_anchor(audio, region_id, start, position, pitch, formant));
+    }
+
+    assert_eq!(
+        fixture.core.flatten_region_audio_note_segment_pitch(audio, region_id, 9.0),
+        None
+    );
+    assert_eq!(
+        fixture.core.flatten_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(1)
+    );
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    let pitches: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.pitch_cents)
+        .collect();
+    assert_eq!(pitches, vec![0.0, 0.0, 0.0]);
+    let formants: Vec<f64> = segments[0]
+        .anchors
+        .iter()
+        .map(|anchor| anchor.formant_cents)
+        .collect();
+    assert_eq!(formants, vec![5.0, 15.0, 25.0], "formant anchors untouched");
+    assert_eq!(segments[0].pitch_offset_cents, 100.0, "segment offset kept");
+    assert_eq!(
+        segments[1].anchors[1].pitch_cents, 80.0,
+        "neighbour untouched"
+    );
+
+    assert_eq!(
+        fixture.core.flatten_region_audio_note_segment_pitch(audio, region_id, 0.0),
+        Some(0),
+        "already-flat segment must not count again"
+    );
+
+    // No-op flatten pops first, then the real flatten.
+    fixture.core.undo();
+    fixture.core.undo();
+    let segments = &fixture.document().regions[0].audio_note_segments;
+    assert_eq!(segments[0].anchors[1].pitch_cents, -40.0);
+}
+
 // VariAudio segment extraction: segments become canonical MIDI notes on
 // the same region as one undo step, carrying the quantized pitch when
 // extraction runs after pitch quantization.

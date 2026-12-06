@@ -510,6 +510,39 @@ pub(crate) unsafe fn vari_store_flatten_pitch_anchors(
     changed
 }
 
+/// Flattens one segment's pitch curve to its base pitch by zeroing
+/// its anchor pitch deviations (formant anchors are preserved), so
+/// the segment renders at detected + offset throughout. Returns
+/// `None` when no segment starts at `segment_start`, otherwise
+/// whether its anchors moved.
+///
+/// # Safety
+/// `store` must be null or a valid store pointer.
+pub(crate) unsafe fn vari_store_flatten_segment_pitch_anchors(
+    store: *mut HirariRegionVariAudioStore,
+    segment_start: f64,
+) -> Option<bool> {
+    if store.is_null() || !segment_start.is_finite() {
+        return None;
+    }
+    let segment = (*store)
+        .segments
+        .iter_mut()
+        .find(|segment| (segment.value.start_seconds - segment_start).abs() < 1e-9)?;
+    if !segment
+        .anchors
+        .iter()
+        .any(|anchor| anchor.pitch_cents.abs() > 1e-12)
+    {
+        return Some(false);
+    }
+    for anchor in &mut segment.anchors {
+        anchor.pitch_cents = 0.0;
+    }
+    segment.rebuild_prefix();
+    Some(true)
+}
+
 /// Shifts every segment's formant offset by `delta_cents`, clamped to
 /// the formant limit. Anchor deviations are relative and ride along.
 /// Segments already saturated in the shift direction do not count.
