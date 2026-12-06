@@ -8080,6 +8080,55 @@ fn slipped_region_base_start_survives_document_round_trip() {
     assert_eq!(legacy_after.regions[0].source_offset, 2_400);
 }
 
+// Shaped automation lanes canonicalize on document load: a Step
+// segment bakes to linear sub-points (the form the engine stores),
+// so the first resave already carries the stable form and
+// save -> load -> save is byte-identical from there on.
+#[test]
+fn shaped_automation_lane_is_canonical_after_first_resave() {
+    use crate::project_contracts::{AutomationPointContract, Curve, Shape};
+    let fixture = CoreProjectLoadFixture::new("shaped-lane");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let mut document = fixture.document();
+    assert_eq!(document.tracks.len(), 1);
+    document.tracks[0].volume_automation = vec![
+        AutomationPointContract {
+            time: 0.0,
+            value: 0.0,
+            curve: Curve::Shaped(Shape::Step),
+        },
+        AutomationPointContract {
+            time: 48_000.0,
+            value: 1.0,
+            curve: Curve::Shortcut(0.0),
+        },
+    ];
+    document.save_atomic(&fixture.path).unwrap();
+
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    let lane = &loaded.tracks[0].volume_automation;
+    assert!(lane.len() > 2, "step segment must bake on load: {lane:?}");
+    assert!(
+        lane.iter()
+            .all(|point| matches!(point.curve, Curve::Shortcut(_))),
+        "canonical lane must be all shortcuts: {lane:?}"
+    );
+
+    let second_path = fixture.directory.join("second.hirari");
+    let second_text = second_path.to_string_lossy().into_owned();
+    loaded.save_atomic(&second_text).unwrap();
+    let loaded2 = crate::project::ProjectDocument::load(&second_text).unwrap();
+    let third_path = fixture.directory.join("third.hirari");
+    let third_text = third_path.to_string_lossy().into_owned();
+    loaded2.save_atomic(&third_text).unwrap();
+    assert_eq!(
+        std::fs::read(&second_text).unwrap(),
+        std::fs::read(&third_text).unwrap(),
+        "save -> load -> save must be byte-identical after canonicalization"
+    );
+}
+
 // Segment split: one segment becomes two at the cut, anchors partition
 // across the halves, out-of-range cuts are refused, and the split is a
 // single undo step.

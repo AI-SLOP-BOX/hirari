@@ -304,6 +304,8 @@ impl ProjectDocument {
             mix_snapshots: Vec::new(),
             ara2_document: None,
         };
+        let mut document = document;
+        document.canonicalize_automation_lanes();
         document.validate()?;
         Ok(document)
     }

@@ -409,6 +409,33 @@ pub struct AutomationPointContract {
     pub curve: Curve,
 }
 
+/// Canonicalizes a contract lane to the exact form the native lane
+/// stores after load (see `pack_lane_triples`): Shortcut segments
+/// pass through, Linear becomes shortcut weight 0, and Step/Bezier
+/// segments bake to linear sub-points. Applying this when a
+/// document is loaded (and when built from the engine layout) makes
+/// save -> load -> save byte-stable for shaped lanes: the first
+/// save after a load already carries the baked form the engine
+/// will snapshot back.
+pub fn canonicalize_automation_lane(points: &mut Vec<AutomationPointContract>) {
+    if points.is_empty() {
+        return;
+    }
+    let triples: Vec<(f64, f64, Curve)> = points
+        .iter()
+        .map(|point| (point.time, f64::from(point.value), point.curve.clone()))
+        .collect();
+    let packed = crate::automation::curve_eval::pack_lane_triples(&triples);
+    *points = packed
+        .chunks_exact(3)
+        .map(|chunk| AutomationPointContract {
+            time: chunk[0],
+            value: chunk[1] as f32,
+            curve: Curve::Shortcut(chunk[2] as f32),
+        })
+        .collect();
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TempoEventContract {
     pub beat: f64,

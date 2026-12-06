@@ -168,6 +168,20 @@ impl ProjectDocument {
     /// Loads a project document and upgrades supported older contracts before
     /// validation so newly expanded automation domains remain backward
     /// compatible with projects written by contract version 1.
+    /// Bakes shaped automation curves into the canonical shortcut
+    /// lane form the engine stores (see
+    /// `canonicalize_automation_lane`), so a shaped lane survives
+    /// save -> load -> save unchanged from the first resave on.
+    pub fn canonicalize_automation_lanes(&mut self) {
+        for track in &mut self.tracks {
+            crate::project_contracts::canonicalize_automation_lane(&mut track.volume_automation);
+            crate::project_contracts::canonicalize_automation_lane(&mut track.pan_automation);
+            crate::project_contracts::canonicalize_automation_lane(
+                &mut track.track_delay_automation,
+            );
+        }
+    }
+
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
         let mut document: Self = serde_json::from_slice(bytes)
             .context("project document JSON is malformed")?;
@@ -176,6 +190,7 @@ impl ProjectDocument {
             crate::project_contracts::PROJECT_CONTRACT_VERSION => {}
             version => bail!("unsupported project contract version {version}"),
         }
+        document.canonicalize_automation_lanes();
         document.validate()?;
         document.validate_persisted_render_targets()?;
         Ok(document)
