@@ -170,12 +170,26 @@ impl HirariAmeApp {
                         .get()
                         .min(segments.len().saturating_sub(1));
                     self.variaudio_cursor.set(cursor);
-                    self.variaudio_segments.set(segments);
+                    self.variaudio_segments.set(segments.clone());
+                    let anchors = segments
+                        .get(cursor)
+                        .map(|segment| {
+                            core.region_audio_note_segment_anchors(tid, rid as u32, segment.0)
+                        })
+                        .unwrap_or_default();
+                    let anchor_cursor = self
+                        .variaudio_anchor_cursor
+                        .get()
+                        .min(anchors.len().saturating_sub(1));
+                    self.variaudio_anchor_cursor.set(anchor_cursor);
+                    self.variaudio_anchors.set(anchors);
                 }
                 None => {
                     if !self.variaudio_segments.get().is_empty() {
                         self.variaudio_segments.set(Vec::new());
                         self.variaudio_cursor.set(0);
+                        self.variaudio_anchors.set(Vec::new());
+                        self.variaudio_anchor_cursor.set(0);
                     }
                 }
             }

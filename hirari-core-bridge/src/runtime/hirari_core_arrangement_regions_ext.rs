@@ -3818,6 +3818,23 @@ impl HirariCore {
         })
     }
 
+    /// Snapshots one segment's VariAudio anchors as
+    /// `(position_seconds, pitch_cents, formant_cents)` in store
+    /// order. Empty for unknown or unanchored segments.
+    pub fn region_audio_note_segment_anchors(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_start: f64,
+    ) -> Vec<(f64, f64, f64)> {
+        if tid == 0 || rid == 0 || !segment_start.is_finite() || segment_start < 0.0 {
+            return Vec::new();
+        }
+        self.engine_opt().map_or_else(Vec::new, |engine| {
+            engine.region_audio_note_segment_anchors(tid, rid, segment_start)
+        })
+    }
+
     /// Snapshots the region's VariAudio segments as
     /// `(start_seconds, end_seconds, detected_pitch_cents, pitch_offset_cents)`
     /// in store order. Empty after analysis-free regions and clears.

@@ -1952,6 +1952,55 @@ mod tests {
             "segment join must report: {}",
             feedback_of(&harness)
         );
+        // Anchor cursor ops on the cycler segment.
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        let button = harness
+            .find_button("ADD ANCH")
+            .expect("add anchor button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchor added at"),
+            "anchor add must report: {}",
+            feedback_of(&harness)
+        );
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        assert!(
+            !harness.app().variaudio_anchors.get().is_empty(),
+            "added anchor must mirror into the anchor list"
+        );
+        let button = harness
+            .find_button("ANCH+100")
+            .expect("anchor pitch+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchor pitch +100"),
+            "anchor shift must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("SNAP ANCH")
+            .expect("snap anchors button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchors snapped:"),
+            "anchor snap must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("DEL ANCH")
+            .expect("delete anchor button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchor removed at"),
+            "anchor remove must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

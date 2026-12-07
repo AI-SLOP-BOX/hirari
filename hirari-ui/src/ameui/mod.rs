@@ -705,6 +705,11 @@ pub struct HirariAmeApp {
     /// VariAudio ops apply to every segment while on; otherwise only
     /// the cycler segment.
     variaudio_all: State<bool>,
+    /// Anchors of the cycler segment, mirrored each refresh:
+    /// `(position_seconds, pitch_cents, formant_cents)`.
+    variaudio_anchors: State<Vec<(f64, f64, f64)>>,
+    /// Anchor cycler position into `variaudio_anchors`.
+    variaudio_anchor_cursor: State<usize>,
     status: State<String>,
     waveform_image: Option<CanvasTexture>,
     waveform_reusable: Option<wgpu::Texture>,
@@ -1190,6 +1195,8 @@ pub fn create_app(
         variaudio_segments: context.state(Vec::new()),
         variaudio_cursor: context.state(0),
         variaudio_all: context.state(false),
+        variaudio_anchors: context.state(Vec::new()),
+        variaudio_anchor_cursor: context.state(0),
         status: context.state(status),
         waveform_image: None,
         waveform_reusable: None,

@@ -737,6 +737,214 @@ impl HirariAmeApp {
             } else {
                 View::HStack(va_edit_children)
             };
+            // Anchor cursor row: cycle the cycler segment anchors, add
+            // one at its midpoint, remove/shift the current anchor, and
+            // snap anchor curves (ALL-aware) to the project scale.
+            let va_anchors = self.variaudio_anchors.get();
+            let va_anchor_cursor = self
+                .variaudio_anchor_cursor
+                .get()
+                .min(va_anchors.len().saturating_sub(1));
+            let va_anchor_text = if va_anchors.is_empty() {
+                "NO ANCHORS".to_owned()
+            } else {
+                let (position, pitch, formant) = va_anchors[va_anchor_cursor];
+                format!(
+                    "#{} @{position:.2}s {pitch:+.0}¢/{formant:+.0}¢",
+                    va_anchor_cursor + 1
+                )
+            };
+            let anchor_cursor_empty = va_empty || va_anchors.is_empty();
+            let anch_cursor_state = self.variaudio_anchor_cursor.clone();
+            let anch_list_state = self.variaudio_anchors.clone();
+            let anch_prev = ButtonView::new("ANCH-")
+                .action_id("audioedit.variaudio_anchor_prev")
+                .secondary()
+                .disabled(anchor_cursor_empty)
+                .on_press(move |_| {
+                    let len = anch_list_state.get().len();
+                    if len > 0 {
+                        anch_cursor_state.set((anch_cursor_state.get() + len - 1) % len);
+                    }
+                });
+            let anch_next_state = self.variaudio_anchor_cursor.clone();
+            let anch_next_list = self.variaudio_anchors.clone();
+            let anch_next = ButtonView::new("ANCH+")
+                .action_id("audioedit.variaudio_anchor_next")
+                .secondary()
+                .disabled(anchor_cursor_empty)
+                .on_press(move |_| {
+                    let len = anch_next_list.get().len();
+                    if len > 0 {
+                        anch_next_state.set((anch_next_state.get() + 1) % len);
+                    }
+                });
+            let anch_add_core = self.core.clone();
+            let anch_add_refresh = self.tracks.clone();
+            let anch_add_feedback = self.transport_feedback.clone();
+            let anch_add_segments = self.variaudio_segments.clone();
+            let anch_add_cursor = self.variaudio_cursor.clone();
+            let anch_add = ButtonView::new("ADD ANCH")
+                .action_id("audioedit.variaudio_anchor_add")
+                .secondary()
+                .disabled(va_empty)
+                .tooltip("Add an on-curve anchor at the selected segment midpoint")
+                .on_press(move |_| {
+                    let Some(core) = &anch_add_core else { return };
+                    let segments = anch_add_segments.get();
+                    let Some(segment) =
+                        segments.get(anch_add_cursor.get().min(segments.len().saturating_sub(1)))
+                    else {
+                        anch_add_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                        return;
+                    };
+                    let position = (segment.0 + segment.1) / 2.0;
+                    if core.set_region_audio_note_anchor(
+                        track_id,
+                        clip_id as u32,
+                        segment.0,
+                        position,
+                        0.0,
+                        0.0,
+                    ) {
+                        anch_add_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                        anch_add_feedback
+                            .set(Some(format!("VariAudio anchor added at {position:.2}s")));
+                    } else {
+                        anch_add_feedback.set(Some("VariAudio anchor add rejected".to_owned()));
+                    }
+                });
+            let anch_del_core = self.core.clone();
+            let anch_del_refresh = self.tracks.clone();
+            let anch_del_feedback = self.transport_feedback.clone();
+            let anch_del_segments = self.variaudio_segments.clone();
+            let anch_del_cursor = self.variaudio_cursor.clone();
+            let anch_del_anchors = self.variaudio_anchors.clone();
+            let anch_del_acursor = self.variaudio_anchor_cursor.clone();
+            let anch_del = ButtonView::new("DEL ANCH")
+                .action_id("audioedit.variaudio_anchor_remove")
+                .secondary()
+                .disabled(anchor_cursor_empty)
+                .tooltip("Remove the current anchor")
+                .on_press(move |_| {
+                    let Some(core) = &anch_del_core else { return };
+                    let segments = anch_del_segments.get();
+                    let anchors = anch_del_anchors.get();
+                    let Some(segment) = segments.get(anch_del_cursor.get()) else {
+                        return;
+                    };
+                    let Some(anchor) = anchors.get(anch_del_acursor.get()) else {
+                        return;
+                    };
+                    if core.remove_region_audio_note_anchor(
+                        track_id,
+                        clip_id as u32,
+                        segment.0,
+                        anchor.0,
+                    ) {
+                        anch_del_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                        anch_del_feedback.set(Some(format!(
+                            "VariAudio anchor removed at {:.2}s",
+                            anchor.0
+                        )));
+                    } else {
+                        anch_del_feedback.set(Some("VariAudio anchor remove rejected".to_owned()));
+                    }
+                });
+            let mut anch_shift_children: Vec<View> = Vec::new();
+            for (label, delta_cents) in [("ANCH-100", -100.0f64), ("ANCH+100", 100.0f64)] {
+                let shift_core = self.core.clone();
+                let shift_refresh = self.tracks.clone();
+                let shift_feedback = self.transport_feedback.clone();
+                let shift_segments = self.variaudio_segments.clone();
+                let shift_cursor = self.variaudio_cursor.clone();
+                let shift_anchors = self.variaudio_anchors.clone();
+                let shift_acursor = self.variaudio_anchor_cursor.clone();
+                let shift_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_anchor_shift.{label}"))
+                    .secondary()
+                    .disabled(anchor_cursor_empty)
+                    .tooltip("Shift the current anchor pitch deviation by a semitone")
+                    .on_press(move |_| {
+                        let Some(core) = &shift_core else { return };
+                        let segments = shift_segments.get();
+                        let anchors = shift_anchors.get();
+                        let Some(segment) = segments.get(shift_cursor.get()) else {
+                            return;
+                        };
+                        let Some(anchor) = anchors.get(shift_acursor.get()) else {
+                            return;
+                        };
+                        if core.set_region_audio_note_anchor(
+                            track_id,
+                            clip_id as u32,
+                            segment.0,
+                            anchor.0,
+                            anchor.1 + delta_cents,
+                            anchor.2,
+                        ) {
+                            shift_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            shift_feedback
+                                .set(Some(format!("VariAudio anchor pitch {delta_cents:+.0}¢")));
+                        } else {
+                            shift_feedback.set(Some("VariAudio anchor shift rejected".to_owned()));
+                        }
+                    });
+                anch_shift_children.push(shift_button.into());
+            }
+            let anch_snap_core = self.core.clone();
+            let anch_snap_refresh = self.tracks.clone();
+            let anch_snap_feedback = self.transport_feedback.clone();
+            let anch_snap_segments = self.variaudio_segments.clone();
+            let anch_snap_cursor = self.variaudio_cursor.clone();
+            let anch_snap_all = self.variaudio_all.clone();
+            let anch_snap = ButtonView::new("SNAP ANCH")
+                .action_id("audioedit.variaudio_anchor_snap")
+                .secondary()
+                .disabled(va_empty)
+                .tooltip("Snap anchor pitch curves to the project scale")
+                .on_press(move |_| {
+                    let Some(core) = &anch_snap_core else { return };
+                    let starts = va_op_starts(
+                        &anch_snap_segments.get(),
+                        anch_snap_cursor.get(),
+                        anch_snap_all.get(),
+                    );
+                    if starts.is_empty() {
+                        anch_snap_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                        return;
+                    }
+                    match core.quantize_region_audio_note_selected_anchors(
+                        track_id,
+                        clip_id as u32,
+                        &starts,
+                    ) {
+                        Some(snapped) => {
+                            anch_snap_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            anch_snap_feedback.set(Some(format!(
+                                "VariAudio anchors snapped: {snapped} segment(s)"
+                            )));
+                        }
+                        None => anch_snap_feedback
+                            .set(Some("VariAudio anchor snap rejected".to_owned())),
+                    }
+                });
+            let anch_shift_minus = anch_shift_children.remove(0);
+            let anch_shift_plus = anch_shift_children.remove(0);
+            let va_anchor_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(vec![
+                    View::Caption(format!("ANCHORS {} · {}", va_anchors.len(), va_anchor_text)),
+                    anch_prev.into(),
+                    anch_next.into(),
+                    anch_add.into(),
+                    anch_del.into(),
+                    anch_shift_minus,
+                    anch_shift_plus,
+                    anch_snap.into(),
+                ])
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -847,6 +1055,7 @@ impl HirariAmeApp {
                 seg_row,
                 va_ops_row,
                 va_edit_row,
+                va_anchor_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(

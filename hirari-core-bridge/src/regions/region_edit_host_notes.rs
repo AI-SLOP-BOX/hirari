@@ -4973,6 +4973,103 @@ pub unsafe extern "C" fn hirari_region_edit_note_segments_snapshot(
     true
 }
 
+#[repr(C)]
+struct SegmentAnchorsReadContext {
+    segment_start: f64,
+    values: Vec<f64>,
+}
+
+unsafe extern "C" fn read_segment_anchors_trampoline(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let context = &mut *(context as *mut SegmentAnchorsReadContext);
+    let Some(view) = crate::vari_audio::vari_store_view(store, context.segment_start) else {
+        return false;
+    };
+    if view.anchors.len() > 8192 {
+        return false;
+    }
+    context.values.clear();
+    context.values.reserve(view.anchors.len() * 3);
+    for anchor in &view.anchors {
+        context
+            .values
+            .extend([anchor.position_seconds, anchor.pitch_cents, anchor.formant_cents]);
+    }
+    true
+}
+
+/// Read-only anchor snapshot for one VariAudio segment: writes up to
+/// `capacity` f64 values (3 per anchor: absolute position seconds,
+/// pitch deviation cents, formant deviation cents) and the anchor
+/// count to `out_count`. A null/too-small buffer still reports the
+/// count and returns false. No undo entry is recorded.
+///
+/// # Safety
+/// `host` must be the handle the installed region host ops expect;
+/// `out` (when non-null) must be writable for `capacity` f64 values and
+/// `out_count` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_segment_anchors_snapshot(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    segment_start: f64,
+    out: *mut f64,
+    capacity: usize,
+    out_count: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    let (Some(note_edit), Some(find)) = (ops.note_edit, ops.find_region) else {
+        return false;
+    };
+    if track_id == 0
+        || region_id == 0
+        || !segment_start.is_finite()
+        || segment_start < 0.0
+        || out_count.is_null()
+    {
+        return false;
+    }
+    let mut state = HirariRegionState::default();
+    if !unsafe { find(host, track_id, region_id, &mut state) } {
+        return false;
+    }
+    let mut context = SegmentAnchorsReadContext {
+        segment_start,
+        values: Vec::new(),
+    };
+    let applied = unsafe {
+        note_edit(
+            host,
+            track_id,
+            region_id,
+            &mut context as *mut SegmentAnchorsReadContext as *mut c_void,
+            read_segment_anchors_trampoline,
+        )
+    };
+    if !applied {
+        return false;
+    }
+    let count = context.values.len() / 3;
+    unsafe {
+        *out_count = count;
+    }
+    if out.is_null() || capacity < context.values.len() {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(context.values.as_ptr(), out, context.values.len());
+    }
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_region_edit_note_replace_segments(
     host: *mut c_void,
