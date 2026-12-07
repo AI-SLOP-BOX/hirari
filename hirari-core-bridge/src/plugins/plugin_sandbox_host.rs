@@ -184,6 +184,9 @@ pub(crate) struct Control {
     last_completed_sequence: u64,
     last_heartbeat_time: Instant,
     last_progress_time: Instant,
+    /// When the current worker process started; a long stable run
+    /// earns back the automatic-restart budget (see poll_health).
+    worker_started_at: Instant,
 }
 
 /// Opaque host handle. The engine's audio thread calls `process`/`stage_*`
@@ -280,6 +283,7 @@ impl SandboxHost {
                 last_completed_sequence: 0,
                 last_heartbeat_time: now,
                 last_progress_time: now,
+                worker_started_at: now,
             }),
             state: Mutex::new(StateControl {
                 generation: Generation {

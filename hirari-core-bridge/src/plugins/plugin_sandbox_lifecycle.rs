@@ -3,6 +3,27 @@
 
 use super::*;
 
+/// The worker publishes a heartbeat on every loop iteration, including
+/// while idle, so a heartbeat that has not changed for this long means
+/// a plug-in callback (state save, archive store, reset) is wedged —
+/// a state the requested/completed progress check cannot observe when
+/// no audio block is outstanding.
+const HEARTBEAT_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a worker must run stably after a start before the
+/// automatic-restart budget is earned back. Without this, cumulative
+/// attempts from long-past crashes eventually quarantine a plug-in
+/// that has been healthy for many consecutive runs.
+const RESTART_BUDGET_STABLE_FOR: Duration = Duration::from_secs(30);
+
+fn heartbeat_stalled(last_change: Instant, now: Instant) -> bool {
+    now.duration_since(last_change) > HEARTBEAT_STALL_TIMEOUT
+}
+
+fn restart_budget_recoverable(attempts: u32, started_at: Instant, now: Instant) -> bool {
+    attempts > 0 && now.duration_since(started_at) > RESTART_BUDGET_STABLE_FOR
+}
+
 impl SandboxHost {
     pub(crate) fn start(&self) -> bool {
         let mut control = lock_control(&self.control);
@@ -239,6 +260,7 @@ impl SandboxHost {
         control.last_completed_sequence = 0;
         control.last_heartbeat_time = now;
         control.last_progress_time = now;
+        control.worker_started_at = now;
         true
     }
 
@@ -559,6 +581,10 @@ impl SandboxHost {
                     if heartbeat != control.last_heartbeat {
                         control.last_heartbeat = heartbeat;
                         control.last_heartbeat_time = Instant::now();
+                    } else if heartbeat_stalled(control.last_heartbeat_time, Instant::now()) {
+                        self.failure.store(FAILURE_PROCESS_HUNG, Ordering::Release);
+                        self.stop_locked(control);
+                        return false;
                     }
                     let requested = shared.request_sequence.load(Ordering::Acquire);
                     let completed = shared.completed_sequence.load(Ordering::Acquire);
@@ -572,6 +598,14 @@ impl SandboxHost {
                         self.stop_locked(control);
                         return false;
                     }
+                }
+                if restart_budget_recoverable(
+                    control.restart_attempts,
+                    control.worker_started_at,
+                    Instant::now(),
+                ) {
+                    control.restart_attempts = 0;
+                    control.worker_started_at = Instant::now();
                 }
                 return true;
             }
@@ -823,5 +857,47 @@ impl SandboxHost {
             outcome |= crate::plugin_sandbox_status_text::OUTCOME_CLEAR_MIDI;
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_stall_requires_the_full_timeout_without_change() {
+        let start = Instant::now();
+        assert!(!heartbeat_stalled(start, start));
+        assert!(!heartbeat_stalled(
+            start,
+            start + HEARTBEAT_STALL_TIMEOUT - Duration::from_millis(1)
+        ));
+        assert!(heartbeat_stalled(
+            start,
+            start + HEARTBEAT_STALL_TIMEOUT + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn restart_budget_recovers_only_after_a_stable_run() {
+        let start = Instant::now();
+        // No recorded attempts: nothing to recover, however long it ran.
+        assert!(!restart_budget_recoverable(
+            0,
+            start,
+            start + RESTART_BUDGET_STABLE_FOR + Duration::from_secs(60)
+        ));
+        // Recorded attempts but the run is still short.
+        assert!(!restart_budget_recoverable(
+            3,
+            start,
+            start + RESTART_BUDGET_STABLE_FOR - Duration::from_millis(1)
+        ));
+        // Recorded attempts and a long stable run since this start.
+        assert!(restart_budget_recoverable(
+            3,
+            start,
+            start + RESTART_BUDGET_STABLE_FOR + Duration::from_millis(1)
+        ));
     }
 }
