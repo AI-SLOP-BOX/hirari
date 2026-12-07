@@ -124,6 +124,120 @@ pub extern "C" fn hirari_plugin_worker_apply_limits() -> bool {
     }
 }
 
+/// Failure reported by [`arm_parent_death_with`].
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum ArmError {
+    AlreadyOrphaned,
+    PrctlFailed,
+}
+
+#[cfg(unix)]
+fn parse_expected_parent_pid(value: Option<&str>) -> Option<i32> {
+    let pid: i32 = value?.parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// Host pid injected authoritatively by the sandbox host at spawn time.
+/// Parsed once: missing, non-positive, malformed, or overflowing values
+/// disable parent-death arming (probe invocations never receive the variable).
+#[cfg(unix)]
+fn expected_parent_pid() -> Option<i32> {
+    static EXPECTED_PARENT_PID: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *EXPECTED_PARENT_PID.get_or_init(|| {
+        parse_expected_parent_pid(std::env::var("HIRARI_PLUGIN_HOST_PID").ok().as_deref())
+    })
+}
+
+/// Arm parent-death notification through injected syscalls so the
+/// fail-closed behavior can be tested without calling `prctl` in the test
+/// process. `None` is a no-op that never invokes `arm_fn`; otherwise the arm
+/// runs first and a `getppid` race recheck rejects an already-orphaned worker.
+#[cfg(unix)]
+fn arm_parent_death_with<A, G>(
+    expected: Option<i32>,
+    mut arm_fn: A,
+    mut getppid_fn: G,
+) -> Result<(), ArmError>
+where
+    A: FnMut() -> i32,
+    G: FnMut() -> i32,
+{
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if arm_fn() != 0 {
+        return Err(ArmError::PrctlFailed);
+    }
+    if getppid_fn() != expected {
+        return Err(ArmError::AlreadyOrphaned);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const PR_SET_PDEATHSIG: i32 = 1;
+
+/// SIGTERM handler installed before `PR_SET_PDEATHSIG` is armed. It performs
+/// only async-signal-safe operations: exit when the current parent is no
+/// longer the injected host pid. A spawner-thread death while the host is
+/// still the parent is therefore a no-op, while a real host death exits even
+/// if the worker is wedged in a plug-in callback.
+///
+/// Plug-in code can override `SIGTERM`, so this is defence-in-depth against
+/// accidental orphaning; the host-side process-group kill remains
+/// authoritative.
+#[cfg(target_os = "linux")]
+extern "C" fn parent_death_sigterm_handler(_signal: i32) {
+    if let Some(expected) = expected_parent_pid() {
+        if unsafe { libc::getppid() } != expected {
+            unsafe { _exit(64) }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_parent_death_sigterm_handler() -> bool {
+    let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+    action.sa_sigaction = parent_death_sigterm_handler as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
+    unsafe { libc::sigaction(libc::SIGTERM, &action, core::ptr::null_mut()) == 0 }
+}
+
+/// Arm worker-side parent-death detection before loading untrusted plug-in
+/// code. On Linux the `SIGTERM` handler is installed first, then
+/// `PR_SET_PDEATHSIG` is armed with `SIGTERM` (not `SIGKILL`): `PDEATHSIG`
+/// fires on death of the spawner thread as well as the host process, and the
+/// handler's `getppid` check distinguishes those cases. Other Unix workers
+/// skip `prctl` but still race-recheck `getppid`; the run loop rechecks on
+/// every iteration. Already-orphaned workers exit with status 64; other
+/// arming failures return `false` so the caller fails closed.
+#[no_mangle]
+pub extern "C" fn hirari_plugin_worker_arm_parent_death() -> bool {
+    #[cfg(unix)]
+    {
+        let expected = expected_parent_pid();
+        #[cfg(target_os = "linux")]
+        if expected.is_some() && !install_parent_death_sigterm_handler() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        let arm_fn = || unsafe { libc::prctl(PR_SET_PDEATHSIG, libc::SIGTERM) };
+        #[cfg(not(target_os = "linux"))]
+        let arm_fn = || 0;
+        let getppid_fn = || unsafe { libc::getppid() };
+        match arm_parent_death_with(expected, arm_fn, getppid_fn) {
+            Ok(()) => true,
+            Err(ArmError::AlreadyOrphaned) => unsafe { _exit(64) },
+            Err(ArmError::PrctlFailed) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Open the named mailbox fallback without relying on `shm_open` supporting
 /// `O_CLOEXEC` (Darwin rejects that flag). Startup is single-threaded, so the
 /// descriptor cannot race another exec before FD_CLOEXEC is installed.
@@ -569,20 +683,15 @@ const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, parameter_changes
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, output_midi_events) == 56);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, output_midi_dropped) == 60);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, mailbox_overruns) == 64);
-const _: () =
-    assert!(core::mem::offset_of!(SharedAudioPrefix, input_midi_truncations) == 68);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, input_midi_truncations) == 68);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, process_errors) == 72);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, midi_instrument) == 76);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, _padding) == 77);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_request_sequence) == 80);
-const _: () =
-    assert!(core::mem::offset_of!(SharedAudioPrefix, state_completed_sequence) == 88);
-const _: () =
-    assert!(core::mem::offset_of!(SharedAudioPrefix, state_project_generation) == 96);
-const _: () =
-    assert!(core::mem::offset_of!(SharedAudioPrefix, state_plugin_generation) == 104);
-const _: () =
-    assert!(core::mem::offset_of!(SharedAudioPrefix, state_audio_generation) == 112);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_completed_sequence) == 88);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_project_generation) == 96);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_plugin_generation) == 104);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_audio_generation) == 112);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_generation) == 120);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_size) == 128);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_checksum) == 136);
@@ -646,6 +755,12 @@ pub unsafe extern "C" fn hirari_plugin_worker_run(
     let mut processed_blocks = 0_u64;
 
     loop {
+        #[cfg(unix)]
+        if let Some(expected) = expected_parent_pid() {
+            if unsafe { libc::getppid() } != expected {
+                break;
+            }
+        }
         let mut descriptor = PollFd {
             fd: control_fd,
             events: 1 | 8 | 16, // POLLIN | POLLERR | POLLHUP

@@ -549,6 +549,12 @@ fn spawn_environment() -> (Vec<CString>, Vec<*mut c_char>) {
             owned.push(entry);
         }
     }
+    if let Ok(entry) = CString::new(format!(
+        "HIRARI_PLUGIN_HOST_PID={}",
+        std::process::id()
+    )) {
+        owned.push(entry);
+    }
     let mut pointers: Vec<*mut c_char> = owned
         .iter()
         .map(|entry| entry.as_ptr() as *mut c_char)

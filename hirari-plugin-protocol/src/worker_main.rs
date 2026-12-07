@@ -87,11 +87,12 @@ use crate::clap_loader::{
     hirari_plugin_resolve_image_path, hirari_plugin_resolved_image_free,
 };
 use crate::worker_runtime::{
-    hirari_plugin_worker_apply_limits, hirari_plugin_worker_close_unexpected_fds,
-    hirari_plugin_worker_load_failure, hirari_plugin_worker_map_shared,
-    hirari_plugin_worker_parse_args, hirari_plugin_worker_parse_error_text,
-    hirari_plugin_worker_run, hirari_plugin_worker_unmap_shared, WorkerBackend, WorkerFaultConfig,
-    WorkerLaunchOptions, WORKER_FORMAT_UNSUPPORTED,
+    hirari_plugin_worker_apply_limits, hirari_plugin_worker_arm_parent_death,
+    hirari_plugin_worker_close_unexpected_fds, hirari_plugin_worker_load_failure,
+    hirari_plugin_worker_map_shared, hirari_plugin_worker_parse_args,
+    hirari_plugin_worker_parse_error_text, hirari_plugin_worker_run,
+    hirari_plugin_worker_unmap_shared, WorkerBackend, WorkerFaultConfig, WorkerLaunchOptions,
+    WORKER_FORMAT_UNSUPPORTED,
 };
 
 const STATUS_READY: u8 = 0xA1;
@@ -730,6 +731,9 @@ pub unsafe fn worker_entry(argc: i32, argv: *const *const c_char) -> i32 {
             return 2;
         };
         return unsafe { run_params_probe(path) };
+    }
+    if !hirari_plugin_worker_arm_parent_death() {
+        return 11;
     }
     let mut options: WorkerLaunchOptions = unsafe { core::mem::zeroed() };
     let mut parse_error = 0_u32;

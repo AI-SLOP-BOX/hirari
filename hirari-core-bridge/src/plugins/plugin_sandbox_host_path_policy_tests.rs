@@ -59,6 +59,7 @@ fn plugin_worker_environment_is_allowlisted() {
         "DYLD_INSERT_LIBRARIES",
         "LD_PRELOAD",
         "HIRARI_PLUGIN_HOST_BIN",
+        "HIRARI_PLUGIN_HOST_PID",
         "HIRARI_PLUGIN_QUARANTINE_FILE",
     ] {
         assert!(

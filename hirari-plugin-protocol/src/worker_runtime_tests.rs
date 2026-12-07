@@ -259,3 +259,65 @@ fn worker_limits_fail_closed_when_address_space_limit_cannot_be_lowered() {
     };
     assert!(!apply_limits_with(get, set));
 }
+
+#[cfg(unix)]
+#[test]
+fn parent_death_without_host_pid_is_noop_and_never_arms() {
+    use std::cell::Cell;
+
+    let armed = Cell::new(false);
+    let result = arm_parent_death_with(
+        None,
+        || {
+            armed.set(true);
+            0
+        },
+        || panic!("getppid must not be consulted without an injected host pid"),
+    );
+    assert_eq!(result, Ok(()));
+    assert!(!armed.get(), "arm_fn must not run when expected is None");
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_death_arm_failure_reports_prctl_failed() {
+    let result = arm_parent_death_with(
+        Some(4242),
+        || -1,
+        || panic!("getppid must not be consulted after a failed arm"),
+    );
+    assert_eq!(result, Err(ArmError::PrctlFailed));
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_death_getppid_mismatch_reports_already_orphaned() {
+    assert_eq!(
+        arm_parent_death_with(Some(4242), || 0, || 999),
+        Err(ArmError::AlreadyOrphaned)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_death_matching_getppid_arms_ok() {
+    assert_eq!(arm_parent_death_with(Some(4242), || 0, || 4242), Ok(()));
+}
+
+#[cfg(unix)]
+#[test]
+fn expected_parent_pid_parsing_accepts_only_positive_pids() {
+    assert_eq!(parse_expected_parent_pid(None), None);
+    assert_eq!(parse_expected_parent_pid(Some("")), None);
+    assert_eq!(parse_expected_parent_pid(Some("0")), None);
+    assert_eq!(parse_expected_parent_pid(Some("-1")), None);
+    assert_eq!(parse_expected_parent_pid(Some("garbage")), None);
+    assert_eq!(parse_expected_parent_pid(Some("12x")), None);
+    assert_eq!(parse_expected_parent_pid(Some("2147483648")), None);
+    assert_eq!(
+        parse_expected_parent_pid(Some("999999999999999999999999")),
+        None
+    );
+    assert_eq!(parse_expected_parent_pid(Some("1")), Some(1));
+    assert_eq!(parse_expected_parent_pid(Some("424242")), Some(424242));
+}
