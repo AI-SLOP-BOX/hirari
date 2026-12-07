@@ -290,16 +290,42 @@ impl CoreApiV1 {
     pub fn waveform_integrated_lufs_json(
         left: &[f32],
         right: &[f32],
-        _sample_rate: f32,
-        _window: usize,
+        sample_rate: f32,
+        window: usize,
     ) -> String {
-        let n = left.len().min(right.len()).max(1) as f32;
+        let invalid_waveform = || {
+            serde_json::json!({
+                "ok": false,
+                "code": "invalid_waveform",
+                "message": "waveform must be non-empty with finite samples, a positive finite sample rate, and a non-zero window",
+                "retryable": false,
+            })
+            .to_string()
+        };
+        let paired_len = left.len().min(right.len());
+        if paired_len == 0
+            || window == 0
+            || !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !left
+                .iter()
+                .chain(right.iter())
+                .all(|sample| sample.is_finite())
+        {
+            return invalid_waveform();
+        }
+        let n = paired_len as f64;
         let sum = left
             .iter()
             .zip(right)
             .map(|(l, r)| (f64::from(*l).powi(2) + f64::from(*r).powi(2)) * 0.5)
             .sum::<f64>();
-        let lufs = (10.0 * (sum / f64::from(n)).max(1.0e-12).log10() - 0.691) as f32;
+        // All-zero (silent) finite input legitimately reaches the -120.691
+        // floor below; only empty/non-finite input is rejected above.
+        let lufs = (10.0 * (sum / n).max(1.0e-12).log10() - 0.691) as f32;
+        if !lufs.is_finite() {
+            return invalid_waveform();
+        }
         serde_json::json!({"ok": true, "integrated_lufs_estimate": lufs}).to_string()
     }
 
@@ -441,16 +467,7 @@ impl CoreApiV1 {
             self.core.execute_export_queue_json(output),
             "export_queue_failed",
         )?;
-        let paths = value
-            .get("completed")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                BridgeError::new("invalid_export_response", "completed outputs missing")
-            })?
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .map(PathBuf::from)
-            .collect();
+        let paths = completed_export_paths(&value)?;
         Ok(paths)
     }
 
@@ -544,6 +561,16 @@ impl CoreApiV1 {
                 "gain_db must be finite and within -96..=24 dB",
             ));
         }
+        // The native volume accepts a linear gain of at most 2.0, so a
+        // request above ~+6.02 dB must be rejected here rather than silently
+        // clamped to that ceiling while reporting success.
+        let linear_gain = 10.0_f32.powf(request.gain_db / 20.0);
+        if !linear_gain.is_finite() || !(0.0..=2.0).contains(&linear_gain) {
+            return Err(BridgeError::new(
+                "invalid_gain",
+                "gain_db linear gain must be within 0..=2.0 (approximately -96..=6.02 dB)",
+            ));
+        }
         if request.plugins.len() > 64 {
             return Err(BridgeError::new(
                 "plugin_chain_too_large",
@@ -565,7 +592,6 @@ impl CoreApiV1 {
             "audio_input_rejected",
         )?;
 
-        let linear_gain = 10.0_f32.powf(request.gain_db / 20.0).clamp(0.0, 2.0);
         require_ok(
             self.core.set_volume_diagnostic_json(track_id, linear_gain),
             "gain_rejected",
@@ -606,9 +632,7 @@ impl CoreApiV1 {
             self.core.bounce_project_diagnostic_json(output_text, 0),
             "audio_process_failed",
         )?;
-        let bytes_written = std::fs::metadata(&request.output_path)
-            .map_err(|error| BridgeError::new("render_output_missing", error.to_string()))?
-            .len();
+        let bytes_written = validated_output_bytes(&request.output_path)?;
         Ok(AudioProcessResult {
             api_version: CORE_API_VERSION,
             output_path: request.output_path,
@@ -637,6 +661,37 @@ fn valid_path<'a>(path: &'a Path, code: &str) -> Result<&'a str, BridgeError> {
         return Err(BridgeError::new(code, "path must be 1..=4096 characters"));
     }
     Ok(text)
+}
+
+fn completed_export_paths(value: &serde_json::Value) -> Result<Vec<PathBuf>, BridgeError> {
+    let completed = value
+        .get("completed")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| BridgeError::new("invalid_export_response", "completed outputs missing"))?;
+    completed
+        .iter()
+        .map(|entry| {
+            entry.as_str().map(PathBuf::from).ok_or_else(|| {
+                BridgeError::new(
+                    "invalid_export_response",
+                    "completed outputs must be strings",
+                )
+            })
+        })
+        .collect()
+}
+
+fn validated_output_bytes(path: &Path) -> Result<u64, BridgeError> {
+    let bytes_written = std::fs::metadata(path)
+        .map_err(|error| BridgeError::new("render_output_missing", error.to_string()))?
+        .len();
+    if bytes_written == 0 {
+        return Err(BridgeError::new(
+            "render_output_empty",
+            "processed audio render produced an empty file",
+        ));
+    }
+    Ok(bytes_written)
 }
 
 fn require_ok(raw: String, fallback_code: &str) -> Result<serde_json::Value, BridgeError> {
