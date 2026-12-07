@@ -13,6 +13,7 @@ description = "Rust and AmeUI desktop application for the Hirari DAW."
 ame-ui.workspace = true
 ame-kit.workspace = true
 vello.workspace = true
+raw-window-handle = "0.6"
 
 # 🟢 ENGINE BRIDGE
 # Connects the Rust UI to the Hirari runtime and native audio boundary.

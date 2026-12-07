@@ -687,6 +687,9 @@ pub struct HirariAmeApp {
     add_plugin_type: State<u32>,
     /// Plugin whose parameters are shown (index into the chain).
     selected_plugin: State<u32>,
+    /// Native parent window handle for ARA/VST3 editor attach,
+    /// resolved from AmeUI's registered window (0 = unavailable).
+    ara_editor_parent: State<u64>,
     /// Parameter page for the last explicitly paged track and insert.
     plugin_parameter_page: State<Option<(u32, u32, usize)>>,
     plugin_parameter_query: State<String>,
@@ -1192,6 +1195,7 @@ pub fn create_app(
         map_articulation_id: context.state(1u32),
         add_plugin_type: context.state(0u32),
         selected_plugin: context.state(0u32),
+        ara_editor_parent: context.state(0u64),
         plugin_parameter_page: context.state(None),
         plugin_parameter_query: context.state(String::new()),
         selected_note: context.state(None),

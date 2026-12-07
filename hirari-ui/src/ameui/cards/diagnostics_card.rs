@@ -1,6 +1,39 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Resolves the host native parent window handle through AmeUI's
+/// registered winit window (X11 Window ID on Linux, NSView pointer
+/// on macOS). Returns 0 when no native window is registered (the
+/// headless test harness) or the platform has no mapping here.
+fn native_editor_parent_handle() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Some(window) = ame_ui::app::WindowManager::native_window("main") {
+            if let Ok(handle) = window.window_handle() {
+                return match handle.as_raw() {
+                    #[cfg(target_os = "linux")]
+                    RawWindowHandle::Xlib(xlib) => xlib.window as u64,
+                    #[cfg(target_os = "macos")]
+                    RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr() as u64,
+                    _ => 0,
+                };
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
 impl HirariAmeApp {
+    /// Refreshes the cached native parent handle for editor attach.
+    pub(crate) fn refresh_ara_editor_parent(&self) {
+        self.ara_editor_parent.set(native_editor_parent_handle());
+    }
+
     pub(crate) fn diagnostics_card_view(&self) -> View {
         // Diagnostics card (diagnostics page parity): engine, audio
         // drops/overruns, plugin sandbox health and range overflow.
@@ -67,6 +100,51 @@ impl HirariAmeApp {
                 ]),
             ];
             rows.push(View::HStack(vec![icon("audio"), View::Caption(ara_label)]));
+            let editor_parent = self.ara_editor_parent.get();
+            let editor_track = self.piano_track.get();
+            let editor_plugin = self.selected_plugin.get();
+            let editor_state: serde_json::Value = if editor_track != 0 {
+                serde_json::from_str(&core.ara2_editor_view_state_json(editor_track, editor_plugin))
+                    .unwrap_or_default()
+            } else {
+                serde_json::json!({})
+            };
+            let editor_flag = |key: &str| {
+                editor_state
+                    .get(key)
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+            };
+            let editor_label = format!(
+                "ARA EDITOR · parent {editor_parent:#x} · avail {} created {} notified {} attached {}",
+                editor_flag("available"),
+                editor_flag("created"),
+                editor_flag("selection_notified"),
+                editor_flag("attached"),
+            );
+            let parent_core = self.core.clone();
+            let parent_status = self.status.clone();
+            let parent_state = self.ara_editor_parent.clone();
+            let parent_button = ButtonView::new("ARA PARENT")
+                .action_id("diagnostics.ara_parent")
+                .secondary()
+                .on_press(move |_| {
+                    let handle = native_editor_parent_handle();
+                    parent_state.set(handle);
+                    if handle == 0 {
+                        parent_status
+                            .set("ARA EDITOR PARENT UNAVAILABLE (NO NATIVE WINDOW)".to_owned());
+                    } else if let Some(core) = &parent_core {
+                        let result =
+                            core.ara2_set_editor_parent_json(editor_track, editor_plugin, handle);
+                        parent_status.set(format!("ARA EDITOR PARENT SET · {result}"));
+                    }
+                });
+            rows.push(View::HStack(vec![
+                icon("audio"),
+                View::Caption(editor_label),
+                parent_button.into(),
+            ]));
             if health.audio_silent_fallback
                 || matches!(health.audio_driver_status, "start-failed" | "unavailable")
             {
@@ -83,5 +161,49 @@ impl HirariAmeApp {
         };
 
         diagnostics_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_labels(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
+        match &node.kind {
+            ame_ui::view::ViewKind::Text(text) | ame_ui::view::ViewKind::Caption(text) => {
+                out.push(text.clone())
+            }
+            ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
+            _ => {}
+        }
+        for child in &node.children {
+            collect_labels(child, out);
+        }
+    }
+
+    #[test]
+    fn diagnostics_card_shows_ara_editor_parent_row() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_diagnostics.set(true);
+        let viewport = ame_ui::app::Viewport {
+            width: 1240,
+            height: 806,
+        };
+        let harness =
+            ame_ui::testing::UiTestHarness::new(app, viewport).expect("harness must build");
+        let tree = harness.tree();
+        let mut texts = Vec::new();
+        collect_labels(&tree.root, &mut texts);
+        assert!(
+            texts.iter().any(|text| text.contains("ARA EDITOR")),
+            "editor lifecycle row missing from diagnostics card: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "ARA PARENT"),
+            "editor parent button missing from diagnostics card: {texts:?}"
+        );
     }
 }

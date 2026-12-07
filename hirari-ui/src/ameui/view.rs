@@ -1565,6 +1565,12 @@ impl App for HirariAmeApp {
         });
     }
 
+    fn on_window_manager_ready(&mut self, _manager: ame_ui::app::WindowManager) {
+        // The native window is registered by now: capture its handle
+        // for ARA/VST3 editor-view attach (diagnostics card).
+        self.refresh_ara_editor_parent();
+    }
+
     fn on_event(&mut self, event: &AmeEvent) {
         if self.project_transition_active() {
             match event {
