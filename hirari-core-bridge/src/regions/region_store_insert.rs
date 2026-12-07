@@ -140,6 +140,71 @@ pub(crate) unsafe extern "C" fn hirari_region_store_insert_region(
     region_id
 }
 
+/// Inserts a video region under the id the caller allocated. Unlike the
+/// audio insert there is no decoded buffer: geometry is caller-derived
+/// (timeline length + source length in their own rates), the entry
+/// carries null audio, renders silence, and still flows through layout
+/// and persistence like any other region.
+///
+/// # Safety
+/// `path` is readable for `path_length` bytes or null when the length is 0.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn hirari_region_store_insert_video_region(
+    key: *mut c_void,
+    path: *const u8,
+    path_length: usize,
+    start_sample: u64,
+    source_sample_rate: f64,
+    timeline_sample_rate: f64,
+    length: u64,
+    source_length: u64,
+    region_id: u32,
+) -> u32 {
+    let Ok(mut tracks) = store().lock() else {
+        return 0;
+    };
+    let Some(index) = track_position(&tracks, key) else {
+        return 0;
+    };
+    let source = bytes_of(path, path_length);
+    let raw_path = source.to_vec();
+    let path = std::fs::canonicalize(std::str::from_utf8(&raw_path).unwrap_or("")).map_or(
+        raw_path,
+        |resolved| resolved.to_string_lossy().into_owned().into_bytes(),
+    );
+    let name = path.clone();
+    let state = HirariRegionState {
+        start: start_sample,
+        len: length,
+        source_length,
+        base_length: source_length,
+        base_start: start_sample,
+        warp_ratio: 1.0,
+        source_sample_rate,
+        timeline_sample_rate,
+        clip_gain: 1.0,
+        loop_count: 1,
+        ..Default::default()
+    };
+    let track = &mut tracks[index];
+    if !finish_insert(
+        track,
+        region_id,
+        &path,
+        &name,
+        state,
+        ptr::null_mut(),
+        next_region_audio_revision(),
+        new_clip_store(),
+        new_note_store(),
+        empty_history(),
+    ) {
+        return 0;
+    }
+    publish(track);
+    region_id
+}
+
 /// Clones a region under the id the caller allocated, optionally replacing its
 /// editable state first. Returns the new id, or 0 when the source is gone.
 ///

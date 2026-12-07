@@ -52,7 +52,39 @@ impl HirariCore {
             // Import at the desired clip start first. The decoder reports the
             // actual source rate through the native layout, which also lets
             // legacy project files without this metadata hydrate correctly.
-            if !engine.add_region(native_track_id, region_path, region.start as f64) {
+            // Video regions carry no decoded audio: re-insert them with
+            // their stored geometry instead of failing the load on a
+            // non-audio media file.
+            let is_video_track = document
+                .tracks
+                .iter()
+                .find(|track| track.id == region.track_id)
+                .is_some_and(|track| track.track_type == "Video");
+            let imported = if is_video_track {
+                let source_rate = if region.source_sample_rate > 0 {
+                    f64::from(region.source_sample_rate)
+                } else {
+                    f64::from(sample_rate)
+                };
+                let source_length = if region.source_length > 0 {
+                    region.source_length
+                } else {
+                    region.length
+                };
+                crate::region_jobs::add_video_region(
+                    crate::audio_engine_delegate_ext::host(engine),
+                    native_track_id,
+                    region_path.as_bytes(),
+                    region.start,
+                    source_rate,
+                    region.length,
+                    source_length,
+                )
+                .is_some()
+            } else {
+                engine.add_region(native_track_id, region_path, region.start as f64)
+            };
+            if !imported {
                 return Err(rollback_error(anyhow::anyhow!(
                     "native engine failed to import region {}",
                     region.id

@@ -137,6 +137,73 @@ pub(crate) fn commit_import(
     Some(region_id)
 }
 
+/// Inserts a video region with caller-derived geometry (no decoded
+/// audio buffer), recording the same single undo step as an audio
+/// import. `timeline_length`/`source_length` are in timeline/source
+/// samples at their respective rates.
+pub(crate) fn add_video_region(
+    host: *mut c_void,
+    track_id: u32,
+    path: &[u8],
+    start_sample: u64,
+    source_rate: f64,
+    timeline_length: u64,
+    source_length: u64,
+) -> Option<u32> {
+    let ops = host_ops()?;
+    let identity = RetainedTrack::identity(&ops, host, track_id);
+    if identity == 0 {
+        return None;
+    }
+    let (Some(sample_rate), Some(snapshot)) = (ops.sample_rate, ops.snapshot_region) else {
+        return None;
+    };
+    let timeline_rate = unsafe { sample_rate(host) };
+    if !valid_sample_rate(source_rate) || !valid_sample_rate(timeline_rate) {
+        return None;
+    }
+    if timeline_length == 0 || source_length == 0 {
+        return None;
+    }
+    let new_region_id = crate::id_host::next_region_id(ops.list_tracks, ops.list_regions, host);
+    if new_region_id == 0 {
+        return None;
+    }
+    let region_id = crate::region_edit_host::insert_video_region(
+        host,
+        track_id,
+        identity,
+        path,
+        start_sample,
+        source_rate,
+        timeline_rate,
+        timeline_length,
+        source_length,
+        new_region_id,
+    );
+    if region_id == 0 {
+        return None;
+    }
+    let snapshot_handle = unsafe { snapshot(host, track_id, region_id) };
+    if snapshot_handle.is_null() {
+        return Some(region_id);
+    }
+    let undo = [edit_payload(
+        track_id,
+        region_id,
+        HIRARI_REGION_EDIT_REMOVE,
+        ptr::null(),
+    )];
+    let redo = [edit_payload(
+        track_id,
+        region_id,
+        HIRARI_REGION_EDIT_RESTORE,
+        snapshot_handle as *const u8,
+    )];
+    record(&ops, host, b"Add Region\0", &undo, &redo, false);
+    Some(region_id)
+}
+
 /// Detached decode result. No session or native track pointer is accessed by
 /// the worker. Only the control thread can attach it using the captured identity.
 pub(crate) struct PreparedRegionAudio {

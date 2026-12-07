@@ -521,6 +521,38 @@ extern "C" fn store_insert_region(host: *mut c_void, track_id: u32, expected: us
     })
 }
 
+/// Inserts a video region (null audio) under a caller-allocated id,
+/// guarded by the same track-identity check as the audio insert.
+pub(crate) fn insert_video_region(
+    host: *mut c_void,
+    track_id: u32,
+    expected: usize,
+    path: &[u8],
+    start: u64,
+    source_rate: f64,
+    timeline_rate: f64,
+    length: u64,
+    source_length: u64,
+    region_id: u32,
+) -> u32 {
+    with_track_store(host, track_id, |mut track| unsafe {
+        if expected == 0 || crate::engine_track::track_instance(track) != expected {
+            track = ptr::null_mut();
+        }
+        crate::region_store::hirari_region_store_insert_video_region(
+            track,
+            path.as_ptr(),
+            path.len(),
+            start,
+            source_rate,
+            timeline_rate,
+            length,
+            source_length,
+            region_id,
+        )
+    })
+}
+
 extern "C" fn store_clone_region(host: *mut c_void, track_id: u32, region_id: u32,
                                  state: *const HirariRegionState, new_id: u32) -> u32 {
     with_track_store(host, track_id, |key| unsafe {

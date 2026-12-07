@@ -5254,6 +5254,93 @@ fn video_clip_at_maps_timeline_to_clip_local_time() {
     let unsynced: serde_json::Value =
         serde_json::from_str(&fixture.core.sync_video_preview_json(0.5)).unwrap();
     assert_eq!(unsynced["code"], "no_video_clip_at_position");
+
+    // Warp: ratio 2.0 plays the clip twice as fast, halving its
+    // timeline span — timeline 1.25s (0.25s in) is clip-local 0.5s.
+    assert!(fixture.core.set_region_warp_ratio(video, region_id, 2.0));
+    let warped: serde_json::Value =
+        serde_json::from_str(&fixture.core.video_clip_at_json(1.25)).unwrap();
+    assert_eq!(warped["ok"], true, "warped clip lookup must succeed: {warped}");
+    let warped_seconds = warped["clip_seconds"].as_f64().expect("clip_seconds");
+    assert!(
+        (warped_seconds - 0.5).abs() <= 0.02,
+        "expected ~0.5 warped clip seconds, got {warped_seconds}"
+    );
+}
+
+// Video regions are created without audio decoding: a non-audio file
+// still becomes a mappable clip, and a wav-backed clip keeps mapping
+// after a save/load cycle.
+#[test]
+fn add_video_region_creates_clip_without_audio_decode() {
+    let fixture = CoreProjectLoadFixture::new("video-region-add");
+    assert!(fixture.core.apply_audio_config(48_000, 512));
+    let video = fixture.core.add_video_track();
+    assert_ne!(video, 0);
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+
+    let mp4 = fixture.directory.join("clip.mp4");
+    std::fs::write(&mp4, b"not-a-real-video").expect("fixture media must be writable");
+    let mp4_path = mp4.to_string_lossy().into_owned();
+
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.add_video_region_json(video, &mp4_path, -1.0, 4.0))
+            .unwrap();
+    assert_eq!(invalid["code"], "invalid_video_request");
+    let missing: serde_json::Value = serde_json::from_str(
+        &fixture.core.add_video_region_json(video, "/nonexistent/clip.mp4", 0.0, 4.0),
+    )
+    .unwrap();
+    assert_eq!(missing["code"], "video_source_not_found");
+    let wrong_track: serde_json::Value =
+        serde_json::from_str(&fixture.core.add_video_region_json(audio, &mp4_path, 0.0, 4.0))
+            .unwrap();
+    assert_eq!(wrong_track["code"], "not_video_track");
+
+    let added: serde_json::Value = serde_json::from_str(
+        &fixture.core.add_video_region_json(video, &mp4_path, 2.0, 4.0),
+    )
+    .unwrap();
+    assert_eq!(added["ok"], true, "video region add must succeed: {added}");
+    assert!(added["region_id"].as_u64().unwrap() > 0);
+
+    let clip: serde_json::Value =
+        serde_json::from_str(&fixture.core.video_clip_at_json(3.0)).unwrap();
+    assert_eq!(clip["ok"], true, "clip lookup must succeed: {clip}");
+    assert!((clip["clip_seconds"].as_f64().unwrap() - 1.0).abs() <= 0.02);
+    assert!(clip["path"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("clip.mp4"));
+
+    let wav = fixture.directory.join("video-region-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 48_000);
+    let added_wav: serde_json::Value = serde_json::from_str(
+        &fixture.core.add_video_region_json(video, &wav.to_string_lossy(), 8.0, 1.0),
+    )
+    .unwrap();
+    assert_eq!(added_wav["ok"], true, "wav video region add: {added_wav}");
+
+    fixture
+        .document()
+        .save_atomic(&fixture.path)
+        .expect("project save must succeed");
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("project load must succeed");
+    let after: serde_json::Value =
+        serde_json::from_str(&fixture.core.video_clip_at_json(8.5)).unwrap();
+    assert_eq!(after["ok"], true, "wav clip must survive reload: {after}");
+    assert!((after["clip_seconds"].as_f64().unwrap() - 0.5).abs() <= 0.02);
+
+    // The non-audio mp4 clip also survives: hydration re-inserts it
+    // without decoding instead of failing the load.
+    let mp4_after: serde_json::Value =
+        serde_json::from_str(&fixture.core.video_clip_at_json(3.0)).unwrap();
+    assert_eq!(mp4_after["ok"], true, "mp4 clip must survive reload: {mp4_after}");
+    assert!((mp4_after["clip_seconds"].as_f64().unwrap() - 1.0).abs() <= 0.02);
 }
 
 // Per-segment timing quantization: only the named segment snaps to

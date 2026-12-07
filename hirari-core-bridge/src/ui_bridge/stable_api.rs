@@ -226,6 +226,17 @@ impl CoreApiV1 {
         self.core.sync_video_preview_json(seconds)
     }
 
+    pub fn add_video_region_json(
+        &self,
+        track_id: u32,
+        path: &str,
+        start_seconds: f64,
+        duration_seconds: f64,
+    ) -> String {
+        self.core
+            .add_video_region_json(track_id, path, start_seconds, duration_seconds)
+    }
+
     pub fn ara2_unbind_session_json(
         &self,
         track_id: u32,
