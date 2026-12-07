@@ -146,3 +146,64 @@ fn an_unreadable_document_leaves_the_published_project_alone() {
     assert_eq!(fixture.layout().to_string(), before);
     fixture.cleanup();
 }
+
+#[test]
+fn v2_load_prepare_failure_rolls_back_instead_of_succeeding() {
+    let _guard = native_engine_test_guard();
+    let core =
+        crate::HirariCore::new_offline().expect("offline Core must initialize for the v2 load");
+    // Pin a known format so the candidate and the rollback snapshot agree
+    // on rate/block and the failure below isolates the prepare seam.
+    assert!(core.apply_audio_config(48_000, 256));
+    let saved_track = core.add_track(0);
+    assert_ne!(saved_track, 0);
+    assert!(core.set_track_name(saved_track, "saved-project"));
+
+    let unique = PROJECT_LOAD_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir()
+        .join(format!(
+            "hirari-v2-prepare-failure-{}-{unique}.hirari",
+            std::process::id()
+        ))
+        .to_string_lossy()
+        .into_owned();
+    core.save_project_v2(&path, "candidate", 120.0)
+        .expect("a valid project must save for the prepare-failure load");
+
+    // The currently open project gains a track the candidate does not
+    // carry; a rolled-back load must leave this project published.
+    let current_track = core.add_track(0);
+    assert_ne!(current_track, 0);
+    assert!(core.set_track_name(current_track, "prior-project"));
+
+    // Arm the preparation fault seam (status 3 = exhausted allocation).
+    // Before the outcome surfacing fix, load_project_v2's void
+    // `apply_config` swallowed this failure and the load reported Ok.
+    let engine_core = core
+        .engine_opt()
+        .expect("engine must exist")
+        .get_core();
+    engine_core.set_forced_prepare_status_for_test(3);
+    let result = core.load_project_v2(&path);
+    engine_core.set_forced_prepare_status_for_test(0);
+
+    assert!(
+        result.is_err(),
+        "a failed audio-config preparation must fail the load, got {result:?}"
+    );
+    let layout: serde_json::Value =
+        serde_json::from_str(&core.get_project_layout_json()).expect("layout must be JSON");
+    let names: Vec<&str> = layout
+        .as_array()
+        .expect("layout must be an array")
+        .iter()
+        .filter_map(|track| track["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"prior-project"),
+        "prior project must stay published after a rolled-back load, got {names:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{path}.control-room.json"));
+    let _ = std::fs::remove_file(format!("{path}.midi-events.json"));
+}

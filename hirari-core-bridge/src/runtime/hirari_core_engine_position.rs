@@ -47,7 +47,9 @@ impl HirariCore {
 
     pub fn cancel_mixer_drag(&self, target: MixerDragTarget, before: f32) {
         if let Some(engine) = self.engine_opt() {
-            let _ = target.apply(engine, before);
+            if !target.apply(engine, before) {
+                log::warn!("cancel_mixer_drag failed to restore {target:?} to {before}");
+            }
         }
     }
 
@@ -209,9 +211,44 @@ impl HirariCore {
     }
 
     pub fn set_volume_diagnostic_json(&self, tid: u32, val: f32) -> String {
-        self.set_track_scalar_diagnostic_json("volume", tid, val, |engine, id, value| {
-            engine.set_track_volume(id, value)
-        })
+        if !val.is_finite() || !(0.0..=2.0).contains(&val) {
+            let message = if val.is_finite() {
+                "track volume must be within 0..=2"
+            } else {
+                "track volume must be finite"
+            };
+            let error = crate::bridge_error::BridgeError::new("invalid_parameter", message)
+                .object(format!("track:{tid}"));
+            return serde_json::to_string(&error).unwrap_or_else(|_| {
+                "{\"code\":\"diagnostic_serialization_failed\",\"retryable\":false}".to_owned()
+            });
+        }
+        if self.engine_opt().is_none() {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        }
+        // Route through the Track Stack applied value (as `set_volume` does)
+        // instead of writing the native fader directly: a raw write would
+        // snap back on the next stack edit, publish no event, and lose the
+        // unscaled baseline.
+        let Some(applied) = self.set_track_volume_with_stack_applied(tid, val) else {
+            let result = crate::bridge_error::BridgeError::new(
+                "track_not_found_or_rejected",
+                format!("track {tid} rejected volume update"),
+            )
+            .object(format!("track:{tid}"))
+            .at_generation(self.project_generation());
+            return serde_json::to_string(&result).unwrap_or_else(|_| {
+                "{\"code\":\"diagnostic_serialization_failed\",\"retryable\":false}".to_owned()
+            });
+        };
+        self.publish_production_event(
+            crate::production_events::ProductionEvent::TrackGainChanged {
+                track_id: tid,
+                gain: applied,
+            },
+        );
+        serde_json::json!({"ok":true,"field":"volume","track_id":tid,"applied_gain":applied})
+            .to_string()
     }
 
     pub fn set_eq_diagnostic_json(
@@ -248,12 +285,70 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return "{\"code\":\"engine_unavailable\"}".to_owned();
         };
+        // `before` is the user-facing (stack-applied) fader value. For a
+        // Track Stack member the correction must land on the unscaled
+        // baseline (`track_fader_values` semantics: baseline =
+        // user-facing / multiplier, applied = baseline * multiplier), so
+        // derive the baseline from the stored base volumes, falling back
+        // to applied/multiplier, scale it, then set it through the
+        // stack-applied path — which re-derives the baseline and clamps
+        // exactly like a fader edit. A raw native write would snap back
+        // on the next stack edit.
         let before = engine.get_track_volume(tid);
-        let after = (before * 10.0_f32.powf(gain_db / 20.0)).clamp(0.0, 2.0);
-        if !engine.set_track_volume(tid, after) {
+        let factor = 10.0_f32.powf(gain_db / 20.0);
+        let (multiplier, is_member) = match self.track_stacks.lock() {
+            Ok(stacks) => {
+                let mut matching = stacks
+                    .iter()
+                    .filter(|stack| stack.member_track_ids.contains(&tid));
+                match matching.next() {
+                    Some(first) => (
+                        matching.fold(first.master_gain, |gain, stack| {
+                            gain * stack.master_gain
+                        }),
+                        true,
+                    ),
+                    None => (1.0, false),
+                }
+            }
+            Err(_) => (1.0, false),
+        };
+        let stored_base = if is_member {
+            self.track_stack_base_volumes
+                .lock()
+                .ok()
+                .and_then(|bases| bases.get(&tid).copied())
+        } else {
+            None
+        };
+        let base = stored_base.unwrap_or_else(|| {
+            if multiplier > f32::EPSILON {
+                (before / multiplier).clamp(0.0, 2.0)
+            } else {
+                before
+            }
+        });
+        let candidate_base = (base * factor).clamp(0.0, 2.0);
+        // The stack-applied setter takes the desired user-facing value.
+        // With a zero stack gain there is no user-facing value to derive
+        // the baseline from, so pass the scaled baseline itself:
+        // `track_fader_values` preserves it as the future baseline while
+        // the applied gain stays muted at zero.
+        let candidate = if multiplier > f32::EPSILON {
+            (candidate_base * multiplier).clamp(0.0, 2.0)
+        } else {
+            candidate_base
+        };
+        let Some(applied) = self.set_track_volume_with_stack_applied(tid, candidate) else {
             return serde_json::json!({"code":"track_not_found","track_id":tid}).to_string();
-        }
-        serde_json::json!({"ok":true,"operation":"apply_gain_staging","track_id":tid,"gain_db":gain_db,"before":before,"after":after}).to_string()
+        };
+        self.publish_production_event(
+            crate::production_events::ProductionEvent::TrackGainChanged {
+                track_id: tid,
+                gain: applied,
+            },
+        );
+        serde_json::json!({"ok":true,"operation":"apply_gain_staging","track_id":tid,"gain_db":gain_db,"before":before,"after":applied}).to_string()
     }
     pub fn set_track_delay_samples(&self, tid: u32, samples: u32) -> bool {
         self.engine_opt()

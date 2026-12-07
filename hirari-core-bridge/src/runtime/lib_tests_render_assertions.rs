@@ -283,6 +283,11 @@ fn track_scalar_diagnostics_reject_invalid_and_stale_targets() {
             .expect("invalid scalar diagnostic must be JSON");
     assert_eq!(invalid["code"], "invalid_parameter");
 
+    let out_of_range: serde_json::Value =
+        serde_json::from_str(&core.set_volume_diagnostic_json(1, 3.0))
+            .expect("out-of-range scalar diagnostic must be JSON");
+    assert_eq!(out_of_range["code"], "invalid_parameter");
+
     let stale: serde_json::Value =
         serde_json::from_str(&core.set_pan_diagnostic_json(999_999, 0.25))
             .expect("stale track diagnostic must be JSON");

@@ -384,7 +384,19 @@ impl HirariCore {
         // reserved bootstrap ID; zero is the invalid/stale-ID sentinel and
         // must never be used as a real removal target.
         engine.remove_track(1);
-        engine.apply_config(document.metadata.bpm, sample_rate, block_size);
+        // The void `apply_config` swallowed preparation failures: the
+        // graph kept the previous format (or a half-prepared one) while
+        // hydration continued and finalize could still pass. Surface the
+        // outcome and roll the previous project back instead.
+        match engine.try_apply_config_outcome(document.metadata.bpm, sample_rate, block_size) {
+            crate::engine_config::ApplyConfigOutcome::Applied => {}
+            crate::engine_config::ApplyConfigOutcome::Rejected
+            | crate::engine_config::ApplyConfigOutcome::PrepareFailed => {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "failed to apply loaded project audio configuration (sample rate {sample_rate}, block size {block_size})"
+                )));
+            }
+        }
         // Keep the Core composition mirror and native musical scale in sync.
         // Both are project state even though only the Core copy is persisted.
         if !self.set_tonal_scale(document.metadata.key_root, document.metadata.scale_type)

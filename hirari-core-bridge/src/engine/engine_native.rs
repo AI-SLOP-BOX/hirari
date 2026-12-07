@@ -107,10 +107,19 @@ impl AudioEngine {
     }
 
     #[cfg(target_os = "linux")]
-    fn prepare_linux_device(&self, rate: f64, frames: u32) {
-        let _ = crate::audio_driver_host::linux::configure_processing(self.driver as usize, rate as u32, || {
-            self.engine.prepare_to_play(rate, frames)
-        });
+    pub(crate) fn prepare_linux_device(&self, rate: f64, frames: u32) -> bool {
+        let configured =
+            crate::audio_driver_host::linux::configure_processing(self.driver as usize, rate as u32, || {
+                self.engine.prepare_to_play(rate, frames)
+            });
+        if !configured {
+            log_post(
+                1,
+                0x2102,
+                &format!("LINUX_DEVICE_PREPARE_FAILED rate={rate} frames={frames}"),
+            );
+        }
+        configured
     }
 
     pub fn get_core(&self) -> &HirariUnifiedEngine {
@@ -176,10 +185,12 @@ impl AudioEngine {
             crate::audio_driver_host::hirari_audio_driver_host_try_reconnect(self.driver);
             #[cfg(target_os = "linux")]
             if !was_running && self.is_driver_running() {
-                self.prepare_linux_device(
+                if !self.prepare_linux_device(
                     self.engine.get_sample_rate(),
                     crate::engine_config::block_frames(self),
-                );
+                ) {
+                    self.engine.set_playing(false);
+                }
             }
             if !self.is_driver_running() {
                 self.engine.set_playing(false);
