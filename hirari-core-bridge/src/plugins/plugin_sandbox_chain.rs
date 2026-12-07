@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use super::{
-    MAX_FRAMES, MAX_MIDI_PAYLOAD_BYTES, SandboxHost, new_sandbox_host,
+    AraNoteSegmentStaging, MAX_FRAMES, MAX_MIDI_PAYLOAD_BYTES, SandboxHost, new_sandbox_host,
 };
 use crate::effect_chain_nodes::BlockAudio;
 use crate::midi_buffer_ops::MidiView;
@@ -219,6 +219,16 @@ use crate::plugin_sandbox_status_text::{
         /// Whether this node's worker bound its live ARA session.
         pub fn ara_session_active(&self) -> bool {
             self.host.ara_session_active()
+        }
+
+        /// Asks the worker to harvest analyzed note segments.
+        pub fn request_ara_harvest(&self) -> bool {
+            self.host.request_ara_harvest()
+        }
+
+        /// Copies the latest harvested note-segment snapshot.
+        pub fn copy_ara_note_segments(&self, out: &mut [AraNoteSegmentStaging]) -> u32 {
+            self.host.copy_ara_note_segments(out)
         }
 
         /// One realtime block. A false return tells the chain traversal to keep

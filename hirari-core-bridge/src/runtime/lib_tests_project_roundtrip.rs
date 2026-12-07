@@ -4990,6 +4990,42 @@ fn ara2_bind_session_validates_and_reports_missing_slot() {
     assert_eq!(unbind_missing_slot["code"], "ara2_sandbox_slot_unavailable");
 }
 
+// ARA2 harvest-and-apply: invalid ids refuse, an unbound endpoint
+// refuses, and a bound document without a sandbox plug-in reports
+// the missing slot.
+#[test]
+fn ara2_harvest_and_apply_validates_binding_and_slot() {
+    let fixture = CoreProjectLoadFixture::new("ara2-harvest-window");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-harvest-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_harvest_and_apply_json(audio, 0, 0)).unwrap();
+    assert_eq!(invalid["code"], "invalid_ara2_audio_request");
+
+    let unbound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_harvest_and_apply_json(audio, 0, region_id))
+            .unwrap();
+    assert_eq!(unbound["code"], "ara2_document_unbound");
+
+    let bound: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_region_document_json("melodyne", audio, region_id))
+            .unwrap();
+    assert_eq!(bound["ok"], true, "bind must succeed: {bound}");
+
+    let missing_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_harvest_and_apply_json(audio, 0, region_id))
+            .unwrap();
+    assert_eq!(missing_slot["ok"], false);
+    assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]

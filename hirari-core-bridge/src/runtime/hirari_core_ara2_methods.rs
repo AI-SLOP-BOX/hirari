@@ -424,6 +424,128 @@ impl HirariCore {
         self.ara2_set_session_json(track_id, plugin_index, region_id, false)
     }
 
+    /// Requests a harvest of the plug-in's analyzed notes, converts
+    /// them into the bound endpoint, and replays them into the
+    /// region's VariAudio store. The worker harvests on its next
+    /// process block, so callers drive audio (or retry) until the
+    /// snapshot is non-empty.
+    pub fn ara2_harvest_and_apply_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+    ) -> String {
+        if track_id == 0 || region_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let sample_count = engine.get_region_source_frame_count(track_id, region_id);
+        if sample_count == 0 {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        }
+        let region_key = format!("track:{track_id}:region:{region_id}");
+        {
+            let endpoint = match self.ara2_protocol.lock() {
+                Ok(endpoint) => endpoint,
+                Err(_) => {
+                    return serde_json::json!({"ok": false, "code": "ara2_state_unavailable"})
+                        .to_string()
+                }
+            };
+            let Some(snapshot) = endpoint.snapshot() else {
+                return serde_json::json!({"ok": false, "code": "ara2_document_unbound"}).to_string();
+            };
+            if snapshot.region_id != region_key {
+                return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"}).to_string();
+            }
+        }
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_copy_ara_note_segments,
+            hirari_effect_chain_sandbox_request_ara_harvest,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+            AraNoteSegmentOut,
+        };
+        let mut slot = None;
+        for candidate in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, candidate) } == plugin_index {
+                slot = Some(candidate);
+                break;
+            }
+        }
+        let Some(slot) = slot else {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
+                .to_string();
+        };
+        if !unsafe { hirari_effect_chain_sandbox_request_ara_harvest(chain, slot) } {
+            return serde_json::json!({"ok": false, "code": "ara2_harvest_failed"}).to_string();
+        }
+        let mut staging = vec![
+            AraNoteSegmentOut {
+                start_sample: 0,
+                end_sample: 0,
+                pitch: 0.0,
+                gain_db: 0.0,
+                formant: 1.0,
+                reserved: 0,
+            };
+            64
+        ];
+        let copied = unsafe {
+            hirari_effect_chain_sandbox_copy_ara_note_segments(
+                chain,
+                slot,
+                staging.as_mut_ptr(),
+                staging.len() as u32,
+            )
+        } as usize;
+        if copied == 0 {
+            return serde_json::json!({"ok": false, "code": "ara2_no_harvested_segments"}).to_string();
+        }
+        let raw: Vec<(u64, u64, f32, f32, f32)> = staging[..copied]
+            .iter()
+            .map(|s| (s.start_sample, s.end_sample, s.pitch, s.gain_db, s.formant))
+            .collect();
+        let segments = crate::ara2_protocol::segments_from_harvested(&raw, sample_count);
+        if segments.is_empty() {
+            return serde_json::json!({"ok": false, "code": "ara2_no_harvested_segments"}).to_string();
+        }
+        let segment_count = segments.len();
+        let set_result = self
+            .ara2_protocol
+            .lock()
+            .map_err(|_| "ARA2 state unavailable".to_owned())
+            .and_then(|mut endpoint| endpoint.set_note_segments(segments));
+        if let Err(error) = set_result {
+            return serde_json::json!({"ok": false, "code": "ara2_note_segments_failed", "message": error})
+                .to_string();
+        }
+        let applied: serde_json::Value = serde_json::from_str(
+            &self.ara2_apply_region_pitch_segments_json(track_id, region_id),
+        )
+        .unwrap_or_default();
+        if applied.get("ok") != Some(&serde_json::Value::Bool(true)) {
+            return applied.to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_harvest_and_apply",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "region_id": region_id,
+            "segments": segment_count,
+        })
+        .to_string()
+    }
+
     /// Binds the ARA2 endpoint to a live engine region, taking its
     /// channel count, sample rate and source frame count from the
     /// engine — the metadata `ara2_bind_document_json` otherwise

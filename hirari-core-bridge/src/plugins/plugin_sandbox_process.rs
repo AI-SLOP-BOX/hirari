@@ -529,6 +529,39 @@ impl SandboxHost {
         unsafe { (*access.ptr).ara_session_active.load(Ordering::Acquire) != 0 }
     }
 
+    /// Asks the worker to harvest the plug-in's analyzed note segments
+    /// into the mailbox staging snapshot on its next process block.
+    pub(in crate::plugin_sandbox_host) fn request_ara_harvest(&self) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
+        // SAFETY: `access` pins the mapping for this write.
+        unsafe { (*access.ptr).ara_harvest_requested.store(1, Ordering::Release) };
+        true
+    }
+
+    /// Copies the latest harvested note-segment snapshot. Returns the
+    /// number of segments copied (also the snapshot count when the
+    /// caller's buffer is large enough).
+    pub(in crate::plugin_sandbox_host) fn copy_ara_note_segments(
+        &self,
+        out: &mut [AraNoteSegmentStaging],
+    ) -> u32 {
+        let Some(access) = self.acquire_shared_access() else {
+            return 0;
+        };
+        // SAFETY: `access` pins the mapping; the worker publishes the
+        // count with Release after writing the staging planes.
+        let shared = unsafe { &*access.ptr };
+        let count = shared
+            .ara_note_segment_count
+            .load(Ordering::Acquire)
+            .min(MAX_ARA_NOTE_SEGMENTS as u32) as usize;
+        let copied = count.min(out.len());
+        out[..copied].copy_from_slice(&shared.ara_note_segments[..copied]);
+        copied as u32
+    }
+
     pub(in crate::plugin_sandbox_host) fn set_state(&self, data: &[u8]) -> bool {
         let mut control = lock_control(&self.control);
         let mut state = lock_control(&self.state);

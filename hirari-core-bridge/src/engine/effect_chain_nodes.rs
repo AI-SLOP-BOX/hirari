@@ -330,6 +330,27 @@ impl ChainNode {
         }
     }
 
+    /// Asks the sandbox worker to harvest analyzed note segments.
+    pub fn request_ara_harvest(&self) -> bool {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.request_ara_harvest()
+        } else {
+            false
+        }
+    }
+
+    /// Copies the latest harvested note-segment snapshot.
+    pub fn copy_ara_note_segments(
+        &self,
+        out: &mut [crate::plugin_sandbox_host::AraNoteSegmentStaging],
+    ) -> u32 {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.copy_ara_note_segments(out)
+        } else {
+            0
+        }
+    }
+
     pub fn latency_samples(&self) -> u32 {
         match &self.kind {
             NodeKind::Internal(host) => unsafe { hirari_native_plugin_host_latency_samples(*host) },

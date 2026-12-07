@@ -558,6 +558,76 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_set_ara_session(
     sandbox.set_ara_session(enabled != 0, sample_count, sample_rate, channels)
 }
 
+/// C mirror of one harvested ARA note segment (mailbox staging layout).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AraNoteSegmentOut {
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub pitch: f32,
+    pub gain_db: f32,
+    pub formant: f32,
+    pub reserved: u32,
+}
+
+/// Asks one slot's worker to harvest analyzed note segments into its
+/// mailbox staging snapshot on the next process block.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_request_ara_harvest(
+    state: *mut c_void,
+    slot: usize,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    sandbox.request_ara_harvest()
+}
+
+/// Copies the latest harvested note-segment snapshot for one slot.
+/// Returns the number of segments written (0 when none harvested).
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_copy_ara_note_segments(
+    state: *mut c_void,
+    slot: usize,
+    out: *mut AraNoteSegmentOut,
+    capacity: u32,
+) -> u32 {
+    let Some(host) = (unsafe { host(state) }) else {
+        return 0;
+    };
+    if out.is_null() || capacity == 0 {
+        return 0;
+    }
+    let Some(node) = sandbox_slot(host, slot) else {
+        return 0;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return 0;
+    };
+    let want = (capacity as usize).min(64);
+    let mut staging = vec![Default::default(); want];
+    let copied = sandbox.copy_ara_note_segments(&mut staging);
+    for (index, segment) in staging[..copied as usize].iter().enumerate() {
+        unsafe {
+            out.add(index).write(AraNoteSegmentOut {
+                start_sample: segment.start_sample,
+                end_sample: segment.end_sample,
+                pitch: segment.pitch,
+                gain_db: segment.gain_db,
+                formant: segment.formant,
+                reserved: segment.reserved,
+            });
+        }
+    }
+    copied
+}
+
 /// Restarts one worker. `record_success` distinguishes the explicit user
 /// restart from the retry path, which also clears the path's scan-cache fault.
 #[no_mangle]

@@ -23,7 +23,8 @@ use hirari_plugin_protocol::{
 
 pub use hirari_plugin_protocol::mailbox::AUDIO_BLOCK_PROTOCOL_VERSION;
 pub use hirari_plugin_protocol::mailbox::{
-    MAX_CHANNELS, MAX_FRAMES, MAX_MIDI_EVENTS, MAX_MIDI_PAYLOAD_BYTES, MAX_PARAMETER_CHANGES,
+    MAX_ARA_NOTE_SEGMENTS, MAX_CHANNELS, MAX_FRAMES, MAX_MIDI_EVENTS, MAX_MIDI_PAYLOAD_BYTES,
+    MAX_PARAMETER_CHANGES,
 };
 
 pub const FAILURE_NONE: u8 = 0;
@@ -54,7 +55,9 @@ pub const STATE_ERROR_TIMEOUT: u8 = 7;
 // The mailbox layout has exactly one owner: `hirari_plugin_protocol::mailbox`.
 // The host and the isolated worker map the same shm object, so a second
 // definition here could drift silently and corrupt the protocol.
-pub use hirari_plugin_protocol::mailbox::{SharedAudioBlock, WireMidiEvent, WireParameterChange};
+pub use hirari_plugin_protocol::mailbox::{
+    AraNoteSegmentStaging, SharedAudioBlock, WireMidiEvent, WireParameterChange,
+};
 
 #[derive(Clone, Copy)]
 struct Generation {

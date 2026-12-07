@@ -48,11 +48,27 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 9;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 10;
 
 /// Frames in one host-published ARA audio window (see
 /// [`SharedAudioBlock::publish_ara_audio_window`]).
 pub const MAX_ARA_AUDIO_FRAMES: usize = MAX_FRAMES;
+/// Note segments harvested from the plug-in's analysis into one
+/// staging snapshot (protocol v10).
+pub const MAX_ARA_NOTE_SEGMENTS: usize = 64;
+
+/// One harvested note segment in source-sample coordinates. Mirrored
+/// byte-for-byte by the VST3 adapter's layout header.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AraNoteSegmentStaging {
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub pitch: f32,
+    pub gain_db: f32,
+    pub formant: f32,
+    pub reserved: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -150,6 +166,13 @@ pub struct SharedAudioBlock {
     pub ara_source_channels: AtomicU32,
     pub ara_session_enabled: AtomicU32,
     pub ara_session_active: AtomicU32,
+    /// Harvested note segments (protocol v10): the worker copies the
+    /// plug-in's analyzed notes here when `ara_harvest_requested` is
+    /// set (or its model-change callbacks fire) during a process
+    /// block, then publishes `ara_note_segment_count`.
+    pub ara_note_segment_count: AtomicU32,
+    pub ara_harvest_requested: AtomicU32,
+    pub ara_note_segments: [AraNoteSegmentStaging; MAX_ARA_NOTE_SEGMENTS],
 }
 
 impl SharedAudioBlock {
@@ -215,7 +238,8 @@ impl SharedAudioBlock {
 
 // The host allocates exactly this many bytes for the mailbox, so a layout
 // change here must be made together with the request/response framing.
-const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 9_273_792);
+const _: () = assert!(core::mem::size_of::<AraNoteSegmentStaging>() == 32);
+const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 9_275_904);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, request_sequence) == 8);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, heartbeat) == 24);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, frames) == 32);
@@ -248,6 +272,9 @@ const _: () =
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_source_channels) == 9_273_776);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_session_enabled) == 9_273_780);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_session_active) == 9_273_784);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_note_segment_count) == 9_273_788);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_harvest_requested) == 9_273_792);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_note_segments) == 9_273_800);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 

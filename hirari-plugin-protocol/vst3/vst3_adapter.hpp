@@ -22,6 +22,9 @@
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <cstdint>
 #include <memory>
@@ -45,6 +48,17 @@ namespace {
 Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* g_araMailbox = nullptr;
 std::atomic<uint64_t> g_araSamplesServed{0};
 std::atomic<uint32_t> g_araSourceChannels{1};
+// Set by the model-update callbacks when the plug-in reports content
+// changes; the process path harvests note segments when it sees this.
+std::atomic<uint32_t> g_araModelChanged{0};
+
+// Opt-in diagnostic for ARA session/harvest bring-up (stderr only).
+inline void araDebug(const char* what, long long value) {
+    if (std::getenv("HIRARI_ARA_DEBUG")) {
+        std::fprintf(stderr, "[hirari-ara] %s=%lld\n", what, value);
+        std::fflush(stderr);
+    }
+}
 
 // RAII attachment of the mailbox the audio-access reader serves from;
 // restores the previous attachment on every exit path.
@@ -264,12 +278,18 @@ void ARA_CALL araNotifyAudioSourceContentChanged(ARA::ARAModelUpdateControllerHo
 void ARA_CALL araNotifyAudioModificationContentChanged(ARA::ARAModelUpdateControllerHostRef,
                                                        ARA::ARAAudioModificationHostRef,
                                                        const ARA::ARAContentTimeRange*,
-                                                       ARA::ARAContentUpdateFlags) {}
+                                                       ARA::ARAContentUpdateFlags) {
+    g_araModelChanged.store(1, std::memory_order_relaxed);
+}
 void ARA_CALL araNotifyPlaybackRegionContentChanged(ARA::ARAModelUpdateControllerHostRef,
                                                     ARA::ARAPlaybackRegionHostRef,
                                                     const ARA::ARAContentTimeRange*,
-                                                    ARA::ARAContentUpdateFlags) {}
-void ARA_CALL araNotifyDocumentDataChanged(ARA::ARAModelUpdateControllerHostRef) {}
+                                                    ARA::ARAContentUpdateFlags) {
+    g_araModelChanged.store(1, std::memory_order_relaxed);
+}
+void ARA_CALL araNotifyDocumentDataChanged(ARA::ARAModelUpdateControllerHostRef) {
+    g_araModelChanged.store(1, std::memory_order_relaxed);
+}
 
 const ARA::ARAModelUpdateControllerInterface kAraModelUpdateInterface = {
     ARA_IMPLEMENTED_STRUCT_SIZE(ARAModelUpdateControllerInterface, notifyDocumentDataChanged),
@@ -650,6 +670,8 @@ public:
         if (!std::isfinite(rate) || rate < 8000.0 || rate > 384000.0) rate = kAraFakeSourceRate;
         const uint32_t metaChannels = mailbox->araSourceChannels.load(std::memory_order_acquire);
         const uint32_t channels = metaChannels >= 2 ? 2 : 1;
+        m_araSourceRate = rate;
+        m_araSourceSampleCount = sampleCount;
 
         m_araEntryPoint = araEntryPoint();
         if (!m_araEntryPoint) return false;
@@ -831,7 +853,143 @@ public:
         m_araModificationRef = nullptr;
         m_araPlaybackRef = nullptr;
         m_araSessionActive = false;
+        m_araAnalysisRequested = false;
         g_araSourceChannels.store(1, std::memory_order_relaxed);
+    }
+
+    // Copies the plug-in's analyzed notes (kARAContentTypeNotes on the
+    // modification) into the mailbox staging snapshot and publishes
+    // the count. Called from the process path when the host requests
+    // a harvest or the plug-in reports model changes.
+    void harvestAraNoteSegments(SandboxProtocol::SharedAudioBlock& shared) {
+        araDebug("harvest_enter", m_araSessionActive ? 1 : 0);
+        uint32_t written = 0;
+        if (m_araSessionActive && m_araDocument && m_araModificationRef) {
+            const auto* docIf = m_araDocument->documentControllerInterface;
+            // Analysis is host-driven: request note analysis once; the
+            // plug-in runs it asynchronously off the audio-access
+            // reader and later harvests see the completed content.
+            // Prefer a pitched (monophonic/polyphonic) algorithm when
+            // the plug-in offers one: the factory default may be an
+            // unpitched placeholder whose notes carry no pitch.
+            if (docIf && !m_araAnalysisRequested && m_araSourceRef &&
+                docIf->structSize >=
+                    ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentControllerInterface,
+                                                requestProcessingAlgorithmForAudioSource) &&
+                docIf->getProcessingAlgorithmsCount && docIf->getProcessingAlgorithmProperties &&
+                docIf->requestProcessingAlgorithmForAudioSource) {
+                const int32_t algoCount = docIf->getProcessingAlgorithmsCount(m_araDocumentRef);
+                int32_t chosen = -1;
+                const char* prefs[] = {"monophonic", "polyphonic", "pseudo"};
+                for (const char* pref : prefs) {
+                    for (int32_t i = 0; i < algoCount && chosen < 0; ++i) {
+                        const auto* props = docIf->getProcessingAlgorithmProperties(
+                            m_araDocumentRef, i);
+                        if (props && props->persistentID &&
+                            std::strstr(props->persistentID, pref)) {
+                            chosen = i;
+                        }
+                    }
+                    if (chosen >= 0) break;
+                }
+                araDebug("algo_chosen", static_cast<long long>(chosen));
+                if (chosen >= 0) {
+                    docIf->beginEditing(m_araDocumentRef);
+                    docIf->requestProcessingAlgorithmForAudioSource(m_araDocumentRef,
+                                                                    m_araSourceRef, chosen);
+                    docIf->endEditing(m_araDocumentRef);
+                }
+            }
+            if (docIf && !m_araAnalysisRequested &&
+                docIf->structSize >=
+                    ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentControllerInterface,
+                                                requestAudioSourceContentAnalysis) &&
+                docIf->requestAudioSourceContentAnalysis && m_araSourceRef) {
+                araDebug("analysis_request_struct_size",
+                         static_cast<long long>(docIf->structSize));
+                const ARA::ARAContentType types[] = {ARA::kARAContentTypeNotes};
+                docIf->requestAudioSourceContentAnalysis(m_araDocumentRef, m_araSourceRef, 1,
+                                                         types);
+                m_araAnalysisRequested = true;
+                araDebug("analysis_requested", 1);
+            } else if (docIf && !m_araAnalysisRequested) {
+                araDebug("analysis_request_skipped_struct_size",
+                         static_cast<long long>(docIf->structSize));
+            }
+            if (docIf &&
+                docIf->structSize >=
+                    ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentControllerInterface,
+                                                createAudioModificationContentReader) &&
+                docIf->isAudioModificationContentAvailable &&
+                docIf->isAudioModificationContentAvailable(m_araDocumentRef,
+                                                           m_araModificationRef,
+                                                           ARA::kARAContentTypeNotes)) {
+                if (auto reader = docIf->createAudioModificationContentReader(
+                        m_araDocumentRef, m_araModificationRef, ARA::kARAContentTypeNotes,
+                        nullptr)) {
+                    const int32_t eventCount =
+                        docIf->getContentReaderEventCount(m_araDocumentRef, reader);
+                    araDebug("reader_event_count", static_cast<long long>(eventCount));
+                    const int32_t limit =
+                        std::min<int32_t>(std::max<int32_t>(eventCount, 0),
+                                          static_cast<int32_t>(SandboxProtocol::kMaxAraNoteSegments));
+                    const double rate = m_araSourceRate > 0.0 ? m_araSourceRate : 48000.0;
+                    const auto toSample = [rate](double seconds) {
+                        const double v = std::round(seconds * rate);
+                        return v <= 0.0 ? uint64_t{0} : static_cast<uint64_t>(v);
+                    };
+                    for (int32_t index = 0; index < limit; ++index) {
+                        const void* data = docIf->getContentReaderDataForEvent(
+                            m_araDocumentRef, reader, index);
+                        if (!data) continue;
+                        const auto* note = static_cast<const ARA::ARAContentNote*>(data);
+                        araDebug("note_pitch_number", static_cast<long long>(note->pitchNumber));
+                        araDebug("note_frequency_x100",
+                                 static_cast<long long>(note->frequency * 100.0f));
+                        araDebug("note_start_ms",
+                                 static_cast<long long>(note->startPosition * 1000.0));
+                        araDebug("note_duration_ms",
+                                 static_cast<long long>(note->noteDuration * 1000.0));
+                        araDebug("note_signal_ms",
+                                 static_cast<long long>(note->signalDuration * 1000.0));
+                        double pitch;
+                        if (note->pitchNumber != ARA::kARAInvalidPitchNumber) {
+                            pitch = static_cast<double>(note->pitchNumber);
+                        } else if (note->frequency > 0.0f) {
+                            pitch = 69.0 + 12.0 * std::log2(static_cast<double>(note->frequency) /
+                                                             440.0);
+                        } else {
+                            continue;
+                        }
+                        if (!std::isfinite(pitch)) continue;
+                        const double startSec = note->startPosition;
+                        double endSec = startSec + note->noteDuration;
+                        if (!(endSec > startSec)) endSec = startSec + note->signalDuration;
+                        if (!(endSec > startSec)) continue;
+                        uint64_t startSample = toSample(startSec);
+                        uint64_t endSample = toSample(endSec);
+                        if (m_araSourceSampleCount > 0) {
+                            startSample = std::min(startSample, m_araSourceSampleCount);
+                            endSample = std::min(endSample, m_araSourceSampleCount);
+                        }
+                        if (endSample <= startSample) continue;
+                        const float volume = std::clamp(note->volume, 0.001f, 1.0f);
+                        auto& out = shared.araNoteSegments[written];
+                        out.startSample = startSample;
+                        out.endSample = endSample;
+                        out.pitch = static_cast<float>(pitch);
+                        out.gainDb = std::max(-60.0f, 20.0f * std::log10(volume));
+                        out.formant = 1.0f;
+                        out.reserved = 0;
+                        ++written;
+                    }
+                    docIf->destroyContentReader(m_araDocumentRef, reader);
+                }
+            }
+        }
+        shared.araNoteSegmentCount.store(written, std::memory_order_release);
+        shared.araHarvestRequested.store(0, std::memory_order_release);
+        g_araModelChanged.store(0, std::memory_order_relaxed);
     }
 #endif
 
@@ -1182,6 +1340,16 @@ public:
             std::copy_n(dataBytes, dataSize, destination.data);
             shared.outputMidiEvents.store(current + 1, std::memory_order_release);
         }
+#if defined(HIRARI_HAS_ARA_SDK)
+        // Harvest plug-in analysis notes after the render call (never
+        // reenter the plug-in mid-process) when requested or when the
+        // plug-in reported model changes.
+        if (m_araSessionActive &&
+            (shared.araHarvestRequested.load(std::memory_order_acquire) != 0 ||
+             g_araModelChanged.load(std::memory_order_relaxed) != 0)) {
+            harvestAraNoteSegments(shared);
+        }
+#endif
         return true;
     }
 
@@ -1340,6 +1508,9 @@ private:
     ARA::ARAAudioModificationRef m_araModificationRef = nullptr;
     ARA::ARAPlaybackRegionRef m_araPlaybackRef = nullptr;
     bool m_araSessionActive = false;
+    bool m_araAnalysisRequested = false;
+    double m_araSourceRate = 48000.0;
+    uint64_t m_araSourceSampleCount = 0;
 #endif
     Steinberg::Vst::ProcessContext m_araProcessContext{};
     uint64_t m_transportSamples = 0;

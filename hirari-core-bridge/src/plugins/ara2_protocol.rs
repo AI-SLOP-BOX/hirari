@@ -190,6 +190,56 @@ impl Ara2ProtocolEndpoint {
     }
 }
 
+/// Converts harvested plug-in note segments (start, end, pitch,
+/// gain_db, formant) into endpoint segments: invalid, empty, and
+/// out-of-range spans drop out, gain clamps to the endpoint range,
+/// a bad formant becomes neutral (1.0), and overlaps drop after the
+/// earliest segment wins. Output is sorted and non-overlapping.
+pub fn segments_from_harvested(
+    raw: &[(u64, u64, f32, f32, f32)],
+    sample_count: u64,
+) -> Vec<Ara2NoteSegment> {
+    let mut sorted: Vec<(u64, u64, f32, f32, f32)> = raw
+        .iter()
+        .copied()
+        .filter(|(start, end, pitch, gain, _)| {
+            *end > *start && *start < sample_count && pitch.is_finite() && gain.is_finite()
+        })
+        .map(|(start, end, pitch, gain, formant)| {
+            (
+                start,
+                end.min(sample_count),
+                pitch,
+                gain.clamp(-60.0, 24.0),
+                if formant.is_finite() && formant > 0.0 {
+                    formant
+                } else {
+                    1.0
+                },
+            )
+        })
+        .filter(|(start, end, _, _, _)| end > start)
+        .collect();
+    sorted.sort_by_key(|(start, _, _, _, _)| *start);
+    let mut segments = Vec::new();
+    let mut next_free = 0u64;
+    for (index, (start, end, pitch, gain_db, formant)) in sorted.into_iter().enumerate() {
+        if start < next_free {
+            continue;
+        }
+        segments.push(Ara2NoteSegment {
+            id: format!("harvest-{index}"),
+            start_sample: start,
+            end_sample: end,
+            pitch,
+            gain_db,
+            formant,
+        });
+        next_free = end;
+    }
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +276,27 @@ mod tests {
             endpoint.snapshot().unwrap().analyses["pitch"],
             Ara2AnalysisState::Ready
         );
+    }
+
+    #[test]
+    fn harvested_segments_convert_with_guards() {
+        let raw: [(u64, u64, f32, f32, f32); 5] = [
+            (2_400, 4_800, 71.0, -100.0, 0.0), // gain clamps, formant neutralizes
+            (0, 2_400, 69.0, -3.0, 1.25),      // valid
+            (1_000, 2_000, 70.0, 0.0, 1.0), // overlaps the first by start order after sort? starts at 1000 < 2400 end -> dropped
+            (4_800, 9_999, 72.0, 0.0, 1.0), // starts at bound -> dropped
+            (4_000, 5_000, f32::NAN, 0.0, 1.0), // NaN pitch -> dropped
+        ];
+        let segments = segments_from_harvested(&raw, 4_800);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].start_sample, 0);
+        assert_eq!(segments[0].pitch, 69.0);
+        assert_eq!(segments[0].formant, 1.25);
+        assert_eq!(segments[1].start_sample, 2_400);
+        assert_eq!(segments[1].gain_db, -60.0);
+        assert_eq!(segments[1].formant, 1.0);
+        for segment in &segments {
+            assert!(segment.end_sample <= 4_800);
+        }
     }
 }

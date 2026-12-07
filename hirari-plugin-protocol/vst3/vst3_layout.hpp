@@ -31,9 +31,24 @@ inline constexpr uint32_t kMaxParameterChanges = 4096;
 inline constexpr uint32_t kMaxMidiPayloadBytes = 256;
 inline constexpr uint32_t kMaxStateBytes = 4u * 1024u * 1024u;
 inline constexpr uint32_t kStateProtocolVersion = 1u;
-inline constexpr uint32_t kAudioBlockProtocolVersion = 9u;
+inline constexpr uint32_t kAudioBlockProtocolVersion = 10u;
+inline constexpr uint32_t kMaxAraNoteSegments = 64;
 // RING_STORAGE_BYTES in mailbox.rs: 4 slots * (16 + 1024*1024) + 128.
 inline constexpr std::size_t kRingStorageBytes = 4u * (16u + 1024u * 1024u) + 128u;
+
+// One harvested note segment (protocol v10), mirrored from Rust
+// `mailbox::AraNoteSegmentStaging`.
+struct AraNoteSegmentStaging {
+    uint64_t startSample = 0;
+    uint64_t endSample = 0;
+    float pitch = 0.0f;
+    float gainDb = 0.0f;
+    float formant = 1.0f;
+    uint32_t reserved = 0;
+};
+
+static_assert(sizeof(AraNoteSegmentStaging) == 32);
+static_assert(offsetof(AraNoteSegmentStaging, pitch) == 16);
 
 struct MidiEvent {
     uint64_t sampleOffset = 0;
@@ -107,6 +122,10 @@ struct SharedAudioBlock {
     std::atomic<uint32_t> araSourceChannels{0};
     std::atomic<uint32_t> araSessionEnabled{0};
     std::atomic<uint32_t> araSessionActive{0};
+    // Harvested plug-in note segments (protocol v10).
+    std::atomic<uint32_t> araNoteSegmentCount{0};
+    std::atomic<uint32_t> araHarvestRequested{0};
+    AraNoteSegmentStaging araNoteSegments[kMaxAraNoteSegments]{};
 };
 
 static_assert(offsetof(SharedAudioBlock, requestSequence) == 8);
@@ -138,6 +157,9 @@ static_assert(offsetof(SharedAudioBlock, araSourceSampleRateBits) == 9'273'768);
 static_assert(offsetof(SharedAudioBlock, araSourceChannels) == 9'273'776);
 static_assert(offsetof(SharedAudioBlock, araSessionEnabled) == 9'273'780);
 static_assert(offsetof(SharedAudioBlock, araSessionActive) == 9'273'784);
+static_assert(offsetof(SharedAudioBlock, araNoteSegmentCount) == 9'273'788);
+static_assert(offsetof(SharedAudioBlock, araHarvestRequested) == 9'273'792);
+static_assert(offsetof(SharedAudioBlock, araNoteSegments) == 9'273'800);
 static_assert(offsetof(SharedAudioBlock, input) % 64 == 0);
 static_assert(offsetof(SharedAudioBlock, extendedMidi) % 64 == 0);
 
