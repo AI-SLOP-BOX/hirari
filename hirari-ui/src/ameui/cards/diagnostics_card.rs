@@ -39,8 +39,13 @@ impl HirariAmeApp {
                 serde_json::from_str(&core.ara2_sdk_info_json()).unwrap_or_default();
             let ara_label = if ara_info["vendored"].as_bool() == Some(true) {
                 format!(
-                    "ARA SDK {} · Apache-2.0 · headers linked (host integration pending)",
-                    ara_info["api_version"].as_str().unwrap_or("?")
+                    "ARA SDK {} · Apache-2.0 · headers linked · host layout {} (integration pending)",
+                    ara_info["api_version"].as_str().unwrap_or("?"),
+                    if ara_info["host_layout_ok"].as_bool() == Some(true) {
+                        "OK"
+                    } else {
+                        "MISMATCH"
+                    }
                 )
             } else {
                 "ARA SDK · not vendored (SDK-neutral contract)".to_owned()

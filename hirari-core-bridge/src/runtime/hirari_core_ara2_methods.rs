@@ -2,6 +2,136 @@
 unsafe extern "C" {
     fn hirari_ara_sdk_packed_version() -> u32;
     fn hirari_ara_sdk_probe() -> std::ffi::c_int;
+    fn hirari_ara_factory_offset_lowest() -> u32;
+    fn hirari_ara_factory_offset_highest() -> u32;
+    fn hirari_ara_factory_offset_factory_id() -> u32;
+    fn hirari_ara_factory_offset_initialize() -> u32;
+    fn hirari_ara_factory_offset_uninitialize() -> u32;
+    fn hirari_ara_factory_size() -> u32;
+    fn hirari_ara_config_offset_desired() -> u32;
+    fn hirari_ara_config_offset_assert() -> u32;
+    fn hirari_ara_config_min_size() -> u32;
+    fn hirari_ara_host_instance_size() -> u32;
+    fn hirari_ara_host_instance_offset_audio_interface() -> u32;
+    fn hirari_ara_host_instance_offset_archiving_interface() -> u32;
+    fn hirari_ara_host_instance_offset_content_interface() -> u32;
+    fn hirari_ara_host_instance_offset_model_interface() -> u32;
+    fn hirari_ara_host_instance_offset_playback_interface() -> u32;
+    fn hirari_ara_generation_2_0_final() -> u32;
+}
+
+/// Rust mirror of the head of ARA's `ARAFactory` (offsets are checked
+/// against the vendored headers at runtime; see `ara2_host_layout_ok`).
+/// ARA headers pack(1) on x86 and pack(8) on ARM64; mirror that here.
+#[cfg_attr(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    repr(C, packed(1))
+)]
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    repr(C)
+)]
+struct AraFactoryMirror {
+    struct_size: usize,
+    lowest_supported_api_generation: u32,
+    highest_supported_api_generation: u32,
+    factory_id: *const std::ffi::c_char,
+    initialize_fn: *const std::ffi::c_void,
+    uninitialize_fn: *const std::ffi::c_void,
+}
+
+/// Rust mirror of `ARAInterfaceConfiguration`.
+#[cfg_attr(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    repr(C, packed(1))
+)]
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    repr(C)
+)]
+struct AraInterfaceConfigurationMirror {
+    struct_size: usize,
+    desired_api_generation: u32,
+    assert_function_address: *const *const std::ffi::c_void,
+}
+
+/// Rust mirror of `ARADocumentControllerHostInstance` (host-ref /
+/// interface pointer pairs in header order).
+#[cfg_attr(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    repr(C, packed(1))
+)]
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    repr(C)
+)]
+struct AraDocumentControllerHostInstanceMirror {
+    struct_size: usize,
+    audio_access_host_ref: *mut std::ffi::c_void,
+    audio_access_interface: *const std::ffi::c_void,
+    archiving_host_ref: *mut std::ffi::c_void,
+    archiving_interface: *const std::ffi::c_void,
+    content_access_host_ref: *mut std::ffi::c_void,
+    content_access_interface: *const std::ffi::c_void,
+    model_update_host_ref: *mut std::ffi::c_void,
+    model_update_interface: *const std::ffi::c_void,
+    playback_host_ref: *mut std::ffi::c_void,
+    playback_interface: *const std::ffi::c_void,
+}
+
+/// The host ABI generation Hirari requests: ARA 2.0 Final.
+const ARA_DESIRED_API_GENERATION: u32 = 4;
+
+#[cfg(hirari_ara_sdk)]
+fn ara_host_layout_ok() -> bool {
+    use std::mem::offset_of;
+    let factory = unsafe {
+        offset_of!(AraFactoryMirror, lowest_supported_api_generation)
+            == hirari_ara_factory_offset_lowest() as usize
+            && offset_of!(AraFactoryMirror, highest_supported_api_generation)
+                == hirari_ara_factory_offset_highest() as usize
+            && offset_of!(AraFactoryMirror, factory_id)
+                == hirari_ara_factory_offset_factory_id() as usize
+            && offset_of!(AraFactoryMirror, initialize_fn)
+                == hirari_ara_factory_offset_initialize() as usize
+            && offset_of!(AraFactoryMirror, uninitialize_fn)
+                == hirari_ara_factory_offset_uninitialize() as usize
+            && std::mem::size_of::<AraFactoryMirror>()
+                <= hirari_ara_factory_size() as usize
+    };
+    let configuration = unsafe {
+        offset_of!(AraInterfaceConfigurationMirror, desired_api_generation)
+            == hirari_ara_config_offset_desired() as usize
+            && offset_of!(AraInterfaceConfigurationMirror, assert_function_address)
+                == hirari_ara_config_offset_assert() as usize
+            && std::mem::size_of::<AraInterfaceConfigurationMirror>()
+                == hirari_ara_config_min_size() as usize
+    };
+    let host_instance = unsafe {
+        std::mem::size_of::<AraDocumentControllerHostInstanceMirror>()
+            == hirari_ara_host_instance_size() as usize
+            && offset_of!(
+                AraDocumentControllerHostInstanceMirror,
+                audio_access_interface
+            ) == hirari_ara_host_instance_offset_audio_interface() as usize
+            && offset_of!(
+                AraDocumentControllerHostInstanceMirror,
+                archiving_interface
+            ) == hirari_ara_host_instance_offset_archiving_interface() as usize
+            && offset_of!(
+                AraDocumentControllerHostInstanceMirror,
+                content_access_interface
+            ) == hirari_ara_host_instance_offset_content_interface() as usize
+            && offset_of!(
+                AraDocumentControllerHostInstanceMirror,
+                model_update_interface
+            ) == hirari_ara_host_instance_offset_model_interface() as usize
+            && offset_of!(
+                AraDocumentControllerHostInstanceMirror,
+                playback_interface
+            ) == hirari_ara_host_instance_offset_playback_interface() as usize
+    };
+    factory && configuration && host_instance
 }
 
 impl HirariCore {
@@ -12,9 +142,13 @@ impl HirariCore {
     /// through the host controller.
     pub fn ara2_sdk_info_json(&self) -> String {
         #[cfg(hirari_ara_sdk)]
-        let (vendored, api_version, probe_ok) = {
+        let (vendored, api_version, probe_ok, host_layout_ok, config_min_size) = {
             let packed = unsafe { hirari_ara_sdk_packed_version() };
             let probe_ok = unsafe { hirari_ara_sdk_probe() } == 1;
+            let layout_ok = probe_ok
+                && unsafe { hirari_ara_generation_2_0_final() }
+                    == ARA_DESIRED_API_GENERATION
+                && ara_host_layout_ok();
             (
                 probe_ok,
                 Some(format!(
@@ -24,16 +158,22 @@ impl HirariCore {
                     packed & 0xff
                 )),
                 probe_ok,
+                layout_ok,
+                Some(unsafe { hirari_ara_config_min_size() }),
             )
         };
         #[cfg(not(hirari_ara_sdk))]
-        let (vendored, api_version, probe_ok) = (false, None, false);
+        let (vendored, api_version, probe_ok, host_layout_ok, config_min_size) =
+            (false, None, false, false, None);
         serde_json::json!({
             "ok": true,
             "vendored": vendored,
             "api_version": api_version,
             "license": "Apache-2.0",
             "probe_ok": probe_ok,
+            "host_layout_ok": host_layout_ok,
+            "desired_api_generation": ARA_DESIRED_API_GENERATION,
+            "config_min_size": config_min_size,
             "host_mode": if vendored { "native-headers-linked" } else { "sdk-neutral" },
             "verified": false,
         })

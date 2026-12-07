@@ -352,6 +352,15 @@
             assert_eq!(info["host_mode"], "native-headers-linked");
             assert_eq!(info["probe_ok"], true, "vendored probe TU must pass: {info}");
             assert_eq!(info["api_version"], "2.3.0", "vendored SDK version: {info}");
+            assert_eq!(
+                info["host_layout_ok"], true,
+                "Rust host mirrors must match the vendored headers: {info}"
+            );
+            assert_eq!(info["desired_api_generation"], 4, "ARA 2.0 Final: {info}");
+            assert!(
+                matches!(info["config_min_size"].as_u64(), Some(20 | 24)),
+                "ARAInterfaceConfiguration min size (packed x86 / natural ARM): {info}"
+            );
         } else {
             assert_eq!(info["host_mode"], "sdk-neutral");
         }
