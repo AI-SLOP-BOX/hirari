@@ -35,6 +35,16 @@ impl HirariAmeApp {
             } else {
                 "RANGE OK"
             };
+            let ara_info: serde_json::Value =
+                serde_json::from_str(&core.ara2_sdk_info_json()).unwrap_or_default();
+            let ara_label = if ara_info["vendored"].as_bool() == Some(true) {
+                format!(
+                    "ARA SDK {} · Apache-2.0 · headers linked (host integration pending)",
+                    ara_info["api_version"].as_str().unwrap_or("?")
+                )
+            } else {
+                "ARA SDK · not vendored (SDK-neutral contract)".to_owned()
+            };
             let mut rows = vec![
                 View::HStack(vec![
                     icon("cpu"),
@@ -51,6 +61,7 @@ impl HirariAmeApp {
                     recover_button.into(),
                 ]),
             ];
+            rows.push(View::HStack(vec![icon("audio"), View::Caption(ara_label)]));
             if health.audio_silent_fallback
                 || matches!(health.audio_driver_status, "start-failed" | "unavailable")
             {

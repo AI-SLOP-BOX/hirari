@@ -1,4 +1,45 @@
+#[cfg(hirari_ara_sdk)]
+unsafe extern "C" {
+    fn hirari_ara_sdk_packed_version() -> u32;
+    fn hirari_ara_sdk_probe() -> std::ffi::c_int;
+}
+
 impl HirariCore {
+    /// Reports the vendored Celemony ARA SDK state: whether the ARA_API
+    /// headers were compiled into this build (probe TU), the packed SDK
+    /// version from `ARA_Version.cmake`, and the license. `verified`
+    /// stays false until a real plug-in factory session completes
+    /// through the host controller.
+    pub fn ara2_sdk_info_json(&self) -> String {
+        #[cfg(hirari_ara_sdk)]
+        let (vendored, api_version, probe_ok) = {
+            let packed = unsafe { hirari_ara_sdk_packed_version() };
+            let probe_ok = unsafe { hirari_ara_sdk_probe() } == 1;
+            (
+                probe_ok,
+                Some(format!(
+                    "{}.{}.{}",
+                    packed >> 16,
+                    (packed >> 8) & 0xff,
+                    packed & 0xff
+                )),
+                probe_ok,
+            )
+        };
+        #[cfg(not(hirari_ara_sdk))]
+        let (vendored, api_version, probe_ok) = (false, None, false);
+        serde_json::json!({
+            "ok": true,
+            "vendored": vendored,
+            "api_version": api_version,
+            "license": "Apache-2.0",
+            "probe_ok": probe_ok,
+            "host_mode": if vendored { "native-headers-linked" } else { "sdk-neutral" },
+            "verified": false,
+        })
+        .to_string()
+    }
+
     /// Random-access audio block for an ARA adapter. The native engine owns
     /// decoding; this method only bounds the already decoded interleaved data
     /// and returns the requested frame window.

@@ -2210,6 +2210,32 @@ mod tests {
     }
 
     #[test]
+    fn previews_diagnostics_ara_sdk() {
+        let Ok(output) = std::env::var("HIRARI_ARA_SHOT") else {
+            return;
+        };
+        let mut app = test_app();
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        app.show_diagnostics.set(true);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 2600,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("RECOVER").is_some());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;
