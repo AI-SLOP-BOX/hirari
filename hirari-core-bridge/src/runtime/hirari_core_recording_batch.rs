@@ -339,7 +339,12 @@ impl HirariCore {
         if let Err(error) = worker {
             // If no worker can start, finish the raw capture so its audio is
             // still recoverable and recording does not continue behind the UI.
-            let _ = self.stop_recording_take();
+            if let Err(stop_error) = self.stop_recording_take() {
+                return Err(anyhow::anyhow!(
+                    "recording preparation worker failed to spawn: {error}; \
+                     stopping the raw capture also failed: {stop_error}"
+                ));
+            }
             return Err(error.into());
         }
         let mut slot = self
@@ -452,10 +457,15 @@ impl HirariCore {
                 anyhow::bail!("recorded cycle takes could not be registered atomically");
             }
             if !self.end_undo_transaction() {
-                let _ = self.restore_comping_snapshot_json(
+                if self.restore_comping_snapshot_json(
                     &serde_json::to_string(&comping_before).unwrap_or_default(),
+                ) {
+                    anyhow::bail!("multi-track recording undo transaction failed");
+                }
+                anyhow::bail!(
+                    "multi-track recording undo transaction failed; \
+                     restoring the previous comping snapshot also failed"
                 );
-                anyhow::bail!("multi-track recording undo transaction failed");
             }
             Ok(())
         })();
@@ -472,7 +482,13 @@ impl HirariCore {
                 .as_mut()
                 .filter(|session| session.last_spool_path() == Some(batch.source.as_path()))
             {
-                let _ = session.mark_committed();
+                if !session.mark_committed() {
+                    log::warn!(
+                        "Recording {} was imported but could not be marked committed; \
+                         keeping the unsaved capture bookkeeping",
+                        batch.source.display()
+                    );
+                }
             }
         }
         if let Some(lease) = batch.lease.take() {

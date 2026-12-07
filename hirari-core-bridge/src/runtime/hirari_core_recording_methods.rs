@@ -35,6 +35,17 @@ fn recorder_poll_once(
     Ok(true)
 }
 
+/// Roll back a just-started capture whose poller could not be spawned:
+/// clear the started latch so a later start can retry, and drop the
+/// just-inserted session so no take is left running without its poller.
+fn rollback_failed_recorder_poller_start<T>(
+    started: &std::sync::atomic::AtomicBool,
+    session_slot: &mut Option<T>,
+) {
+    started.store(false, std::sync::atomic::Ordering::Release);
+    let _ = session_slot.take();
+}
+
 struct UnsavedCapture {
     source: PathBuf,
     media: Vec<PathBuf>,
@@ -42,9 +53,9 @@ struct UnsavedCapture {
 }
 
 impl HirariCore {
-    fn capture_bounce_session(&self) -> &crate::bounce_driver::BounceSession {
+    fn capture_bounce_session(&self) -> Option<&crate::bounce_driver::BounceSession> {
         let handle = self.engine.get_core().bounce_session_state() as *mut std::ffi::c_void;
-        crate::bounce_driver::bounce_session(handle).expect("live engine owns a bounce session")
+        crate::bounce_driver::bounce_session(handle)
     }
 
     fn start_capture_session(
@@ -60,7 +71,9 @@ impl HirariCore {
             .recording_session
             .lock()
             .map_err(|_| anyhow::anyhow!("recording session lock poisoned"))?;
-        let reservation = self.capture_bounce_session()
+        let reservation = self
+            .capture_bounce_session()
+            .ok_or_else(|| anyhow::anyhow!("audio engine unavailable"))?
             .reserve_recording()
             .map_err(anyhow::Error::msg)?;
         let session = if let Some(session) = slot.as_mut() {
@@ -90,7 +103,10 @@ impl HirariCore {
         if let Ok(mut error) = self.recorder_error.lock() {
             error.take();
         }
-        self.ensure_recorder_poller();
+        if let Err(error) = self.ensure_recorder_poller() {
+            rollback_failed_recorder_poller_start(&self.recorder_poller_started, &mut slot);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -100,8 +116,18 @@ impl HirariCore {
         media: Vec<PathBuf>,
         lease: recording_stream::CaptureLease,
     ) {
-        if let Ok(mut captures) = self.unsaved_captures.lock() {
-            captures.push(UnsavedCapture { source, media, _lease: lease });
+        match self.unsaved_captures.lock() {
+            Ok(mut captures) => {
+                captures.push(UnsavedCapture { source, media, _lease: lease });
+            }
+            Err(error) => {
+                log::warn!(
+                    "Could not remember unsaved recording capture {} ({} media file(s)): \
+                     unsaved captures lock poisoned: {error}",
+                    source.display(),
+                    media.len()
+                );
+            }
         }
     }
 
@@ -128,8 +154,16 @@ impl HirariCore {
     }
 
     fn release_unsaved_recordings(&self) {
-        if let Ok(mut captures) = self.unsaved_captures.lock() {
-            captures.clear();
+        match self.unsaved_captures.lock() {
+            Ok(mut captures) => {
+                captures.clear();
+            }
+            Err(error) => {
+                log::warn!(
+                    "Could not release unsaved recording captures: \
+                     unsaved captures lock poisoned: {error}"
+                );
+            }
         }
     }
 
@@ -144,17 +178,39 @@ impl HirariCore {
         native_undo_depth: Option<u32>,
     ) {
         let after = self.comping_snapshot_json();
-        let Ok(after) = serde_json::from_str::<crate::comping::CompingOrchestrator>(&after) else {
-            return;
+        let after = match serde_json::from_str::<crate::comping::CompingOrchestrator>(&after) {
+            Ok(after) => after,
+            Err(error) => {
+                log::warn!(
+                    "Could not parse comping snapshot for recording history: {error}"
+                );
+                return;
+            }
         };
         if before.takes == after.takes && before.current_comp == after.current_comp {
             return;
         }
-        if let Ok(mut history) = self.comping_history.lock() {
-            history.push(crate::CompingHistoryEntry { before, after, native_undo_depth });
+        match self.comping_history.lock() {
+            Ok(mut history) => {
+                history.push(crate::CompingHistoryEntry { before, after, native_undo_depth });
+            }
+            Err(error) => {
+                log::warn!(
+                    "Could not record comping history for recording: \
+                     comping history lock poisoned: {error}"
+                );
+            }
         }
-        if let Ok(mut redo) = self.comping_redo_history.lock() {
-            redo.clear();
+        match self.comping_redo_history.lock() {
+            Ok(mut redo) => {
+                redo.clear();
+            }
+            Err(error) => {
+                log::warn!(
+                    "Could not clear comping redo history for recording: \
+                     comping redo history lock poisoned: {error}"
+                );
+            }
         }
     }
 
@@ -209,9 +265,18 @@ impl HirariCore {
             .recorder_poller_started
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            if let Ok(mut slot) = self.recorder_error.lock() {
-                if let Some(error) = slot.take() {
-                    return Err(anyhow::anyhow!(error));
+            // A poisoned error slot means a thread panicked while holding
+            // it, so the poller's reported state is untrustworthy. Surface
+            // that as an error (the caller stops the take) rather than
+            // silently recovering via into_inner and reporting no error.
+            match self.recorder_error.lock() {
+                Ok(mut slot) => {
+                    if let Some(error) = slot.take() {
+                        return Err(anyhow::anyhow!(error));
+                    }
+                }
+                Err(_) => {
+                    return Err(anyhow::anyhow!("recording poller error slot poisoned"));
                 }
             }
             return Ok(false);
@@ -223,7 +288,7 @@ impl HirariCore {
     /// pulls driver input into the recording session continuously while a
     /// session is active, so a busy UI thread cannot drop take blocks the
     /// way the timer-polled path could. The worker exits on handle drop.
-    fn ensure_recorder_poller(&self) {
+    fn ensure_recorder_poller(&self) -> anyhow::Result<()> {
         if self
             .recorder_poller_started
             .compare_exchange(
@@ -234,13 +299,13 @@ impl HirariCore {
             )
             .is_err()
         {
-            return;
+            return Ok(());
         }
         let session = self.recording_session.clone();
         let handle = self.driver_handle();
         let stop = self.recorder_stop.clone();
         let error = self.recorder_error.clone();
-        let worker = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("hirari-recording-poller".to_owned())
             .spawn(move || loop {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -258,9 +323,18 @@ impl HirariCore {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                 }
-            })
-            .expect("recording poller thread must spawn");
+            }) {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.recorder_poller_started
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return Err(anyhow::anyhow!(
+                    "recording poller thread must spawn: {error}"
+                ));
+            }
+        };
         *self.recorder_poller.lock().unwrap_or_else(|error| error.into_inner()) = Some(worker);
+        Ok(())
     }
 
     pub fn recording_capture_auto_stop_requested(&self) -> bool {
@@ -307,3 +381,20 @@ pub use recording_batch::PendingRecordingBatch;
 mod preview_methods;
 pub use preview_methods::PreparedRecordingRecovery;
 include!("hirari_core_comping_methods.rs");
+
+#[cfg(test)]
+mod recording_poller_rollback_tests {
+    use super::rollback_failed_recorder_poller_start;
+
+    #[test]
+    fn recording_poller_spawn_failure_rolls_back_started_flag_and_session_slot() {
+        let started = std::sync::atomic::AtomicBool::new(true);
+        let mut slot = Some(
+            crate::recording_session::RecordingSession::try_new(48_000.0, 2, 128)
+                .expect("recording session must construct for rollback test"),
+        );
+        rollback_failed_recorder_poller_start(&started, &mut slot);
+        assert!(!started.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(slot.is_none());
+    }
+}

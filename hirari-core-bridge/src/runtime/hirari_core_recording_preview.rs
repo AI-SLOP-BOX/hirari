@@ -192,6 +192,12 @@ impl HirariCore {
             }) {
                 if session.mark_committed() {
                     session.rebase_last_spool_path(path.clone());
+                } else {
+                    log::warn!(
+                        "Recording {} was imported but could not be marked committed; \
+                         keeping the unsaved capture bookkeeping",
+                        take.path.display()
+                    );
                 }
             }
         }
@@ -200,7 +206,7 @@ impl HirariCore {
     }
 
     pub fn recording_preview_active(&self) -> bool {
-        self.capture_bounce_session().recording_reserved()
+        self.capture_bounce_session().map_or(false, |session| session.recording_reserved())
     }
 
     pub fn recording_preview_waveform(&self, point_count: usize) -> Vec<f32> {
@@ -297,7 +303,10 @@ impl HirariCore {
         mut prepared: PreparedRecordingRecovery,
         track_id: u32,
     ) -> anyhow::Result<u64> {
-        let path = prepared.path.as_ref().expect("prepared recording has a file");
+        let path = prepared
+            .path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("prepared recording has no file (already imported?)"))?;
         let imported = self.engine_opt().is_some_and(|engine| {
             engine.add_region(track_id, path.to_string_lossy().as_ref(), 0.0)
         });
@@ -461,5 +470,35 @@ impl HirariCore {
         };
         serde_json::to_string(&result)
             .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod recording_prepared_import_tests {
+    use super::*;
+
+    // `finish_prepared_recording` (via `keep_recovered_recording`) consumes
+    // the prepared path with `take()` on a successful import, leaving
+    // `path: None` behind. Re-importing that consumed value used to panic
+    // on `expect`; it must now return an error instead. Constructing the
+    // consumed state directly is the minimal fixture for that branch (the
+    // native import-ticket path to status 1 is covered by the integration
+    // recording workflow tests).
+    #[test]
+    fn recording_import_prepared_without_file_returns_err_not_panic() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let prepared = PreparedRecordingRecovery {
+            path: None,
+            frames: 4096,
+            managed_source: None,
+        };
+        let error = core
+            .import_prepared_recording(prepared, 1)
+            .expect_err("importing a consumed prepared recording must fail");
+        assert!(
+            error.to_string().contains("prepared recording has no file (already imported?)"),
+            "unexpected error: {error}"
+        );
     }
 }
