@@ -1959,6 +1959,48 @@ impl HirariCore {
         rid: u32,
         grid_beats: f64,
     ) -> Option<usize> {
+        self.quantize_region_audio_note_timing_inner(tid, rid, grid_beats, None)
+    }
+
+    /// Selected-segment variant of
+    /// [`Self::quantize_region_audio_note_timing`]: only the named
+    /// segments snap to the grid; neighbours stay put and still bound
+    /// acceptance. An empty selection is `Some(0)` with no undo entry;
+    /// invalid starts refuse.
+    pub fn quantize_region_audio_note_selected_timing(
+        &self,
+        tid: u32,
+        rid: u32,
+        segment_starts: &[f64],
+        grid_beats: f64,
+    ) -> Option<usize> {
+        if tid == 0 || rid == 0 {
+            return None;
+        }
+        if segment_starts.is_empty() {
+            return Some(0);
+        }
+        if segment_starts
+            .iter()
+            .any(|start| !start.is_finite() || *start < 0.0)
+        {
+            return None;
+        }
+        self.quantize_region_audio_note_timing_inner(
+            tid,
+            rid,
+            grid_beats,
+            Some(segment_starts),
+        )
+    }
+
+    fn quantize_region_audio_note_timing_inner(
+        &self,
+        tid: u32,
+        rid: u32,
+        grid_beats: f64,
+        selected: Option<&[f64]>,
+    ) -> Option<usize> {
         if tid == 0
             || rid == 0
             || !grid_beats.is_finite()
@@ -2025,6 +2067,12 @@ impl HirariCore {
         let mut plan: Vec<(f64, f64, f64)> = Vec::new();
         let mut previous_end: Option<f64> = None;
         for (index, &(start, end)) in bounds.iter().enumerate() {
+            let is_selected = selected
+                .is_none_or(|sel| sel.iter().any(|candidate| (candidate - start).abs() < 1e-9));
+            if !is_selected {
+                previous_end = Some(end);
+                continue;
+            }
             let next_start = bounds.get(index + 1).map(|next| next.0);
             let accepted = snap_seconds(start).and_then(|snapped_start| {
                 snap_seconds(end).map(|snapped_end| (snapped_start, snapped_end))

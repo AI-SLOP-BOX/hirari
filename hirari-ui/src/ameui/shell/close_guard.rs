@@ -2158,6 +2158,19 @@ mod tests {
             "formant anchor move must report: {}",
             feedback_of(&harness)
         );
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        let button = harness
+            .find_button("SNAP")
+            .expect("timing quantize button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio timing quantized:"),
+            "timing quantize must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

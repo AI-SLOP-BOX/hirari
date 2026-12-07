@@ -1522,6 +1522,49 @@ impl HirariAmeApp {
                     });
                 va_more_children.push(ft_button.into());
             }
+            {
+                let snap_seg_core = self.core.clone();
+                let snap_seg_refresh = self.tracks.clone();
+                let snap_seg_feedback = self.transport_feedback.clone();
+                let snap_seg_segments = self.variaudio_segments.clone();
+                let snap_seg_cursor = self.variaudio_cursor.clone();
+                let snap_seg_all = self.variaudio_all.clone();
+                let snap_seg_snap = self.arrange_snap_division.clone();
+                let snap_seg_button = ButtonView::new("SNAP")
+                    .action_id("audioedit.variaudio_timing_quantize")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Snap the selected segment boundaries to the beat grid")
+                    .on_press(move |_| {
+                        let Some(core) = &snap_seg_core else { return };
+                        let starts = va_op_starts(
+                            &snap_seg_segments.get(),
+                            snap_seg_cursor.get(),
+                            snap_seg_all.get(),
+                        );
+                        if starts.is_empty() {
+                            snap_seg_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        let grid_beats = 4.0 / f64::from(snap_seg_snap.get().max(1.0));
+                        match core.quantize_region_audio_note_selected_timing(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                            grid_beats,
+                        ) {
+                            Some(quantized) => {
+                                snap_seg_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                snap_seg_feedback.set(Some(format!(
+                                    "VariAudio timing quantized: {quantized} segment(s)"
+                                )));
+                            }
+                            None => snap_seg_feedback
+                                .set(Some("VariAudio timing quantize rejected".to_owned())),
+                        }
+                    });
+                va_more_children.push(snap_seg_button.into());
+            }
             let va_more_row = if va_disabled {
                 View::Caption(String::new())
             } else {
