@@ -2001,6 +2001,28 @@ mod tests {
             "anchor remove must report: {}",
             feedback_of(&harness)
         );
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        let button = harness
+            .find_button("TIME+")
+            .expect("anchor time+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchor moved:"),
+            "anchor move must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("SNAP TIME")
+            .expect("snap time button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchor timing snapped:"),
+            "anchor timing snap must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

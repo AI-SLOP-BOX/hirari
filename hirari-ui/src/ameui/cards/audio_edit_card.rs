@@ -945,6 +945,94 @@ impl HirariAmeApp {
                     anch_snap.into(),
                 ])
             };
+            // Anchor timing: nudge the current anchor by one snap step
+            // (clamped to its segment) and snap every anchor position
+            // on the region to the beat grid.
+            let mut anch_time_children: Vec<View> = Vec::new();
+            for (label, sign) in [("TIME-", -1.0f64), ("TIME+", 1.0f64)] {
+                let move_core = self.core.clone();
+                let move_refresh = self.tracks.clone();
+                let move_feedback = self.transport_feedback.clone();
+                let move_segments = self.variaudio_segments.clone();
+                let move_cursor = self.variaudio_cursor.clone();
+                let move_anchors = self.variaudio_anchors.clone();
+                let move_acursor = self.variaudio_anchor_cursor.clone();
+                let move_snap = self.arrange_snap_division.clone();
+                let move_tempo = self.tempo.clone();
+                let move_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_anchor_move.{label}"))
+                    .secondary()
+                    .disabled(anchor_cursor_empty)
+                    .tooltip("Move the current anchor by one snap step along time")
+                    .on_press(move |_| {
+                        let Some(core) = &move_core else { return };
+                        let segments = move_segments.get();
+                        let anchors = move_anchors.get();
+                        let Some(segment) = segments.get(move_cursor.get()) else {
+                            return;
+                        };
+                        let Some(anchor) = anchors.get(move_acursor.get()) else {
+                            return;
+                        };
+                        let step_seconds = (4.0 / f64::from(move_snap.get().max(1.0)))
+                            * (60.0 / f64::from(move_tempo.get().max(1.0)));
+                        let new_position = anchor.0 + sign * step_seconds;
+                        if new_position < segment.0 || new_position > segment.1 {
+                            move_feedback.set(Some("VariAudio anchor move rejected".to_owned()));
+                            return;
+                        }
+                        if core.move_region_audio_note_anchor(
+                            track_id,
+                            clip_id as u32,
+                            segment.0,
+                            anchor.0,
+                            new_position,
+                            anchor.1,
+                            false,
+                        ) {
+                            move_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            move_feedback
+                                .set(Some(format!("VariAudio anchor moved: {new_position:.2}s")));
+                        } else {
+                            move_feedback.set(Some("VariAudio anchor move rejected".to_owned()));
+                        }
+                    });
+                anch_time_children.push(move_button.into());
+            }
+            {
+                let snap_time_core = self.core.clone();
+                let snap_time_refresh = self.tracks.clone();
+                let snap_time_feedback = self.transport_feedback.clone();
+                let snap_time_snap = self.arrange_snap_division.clone();
+                let snap_time_button = ButtonView::new("SNAP TIME")
+                    .action_id("audioedit.variaudio_anchor_snap_time")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Snap every anchor position on this clip to the beat grid")
+                    .on_press(move |_| {
+                        let Some(core) = &snap_time_core else { return };
+                        let grid_beats = 4.0 / f64::from(snap_time_snap.get().max(1.0));
+                        match core.quantize_region_audio_note_anchor_timing(
+                            track_id,
+                            clip_id as u32,
+                            grid_beats,
+                        ) {
+                            Some(moved) => {
+                                snap_time_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                snap_time_feedback
+                                    .set(Some(format!("VariAudio anchor timing snapped: {moved}")));
+                            }
+                            None => snap_time_feedback
+                                .set(Some("VariAudio anchor timing rejected".to_owned())),
+                        }
+                    });
+                anch_time_children.push(snap_time_button.into());
+            }
+            let va_anchor_time_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(anch_time_children)
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -1056,6 +1144,7 @@ impl HirariAmeApp {
                 va_ops_row,
                 va_edit_row,
                 va_anchor_row,
+                va_anchor_time_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
