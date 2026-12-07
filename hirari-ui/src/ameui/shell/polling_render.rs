@@ -644,6 +644,81 @@ mod tests {
     }
 
     #[test]
+    fn pause_and_resume_buttons_drive_the_bounce() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        // A long cycle range keeps the offline bounce in flight long
+        // enough to pause it deterministically.
+        app.cycle_start_beats.set(0.0);
+        app.cycle_end_beats.set(64.0);
+        app.export_format.set(0);
+        app.export_tail_index.set(0);
+        let dir = destination();
+        let path = dir.join("long cycle.wav");
+
+        ame_ui::platform::test_hooks::set_next_save_dialog(dir.join("long cycle"));
+        invoke(&mut app, "export.bounce_selection");
+        wait_for_dialog(&app, &core);
+        assert!(app.audio_export_active.get());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !core.pause_render() {
+            assert!(Instant::now() < deadline, "export never became pausable");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_render();
+            if app.render_caption.get() == "Export paused" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "export did not pause");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let pause = harness
+            .find_button("Pause export")
+            .expect("pause button must paint");
+        assert!(
+            !harness.click_button(pause).unwrap(),
+            "pause must be disabled while already paused"
+        );
+        if let Ok(output) = std::env::var("HIRARI_PAUSE_SHOT") {
+            harness
+                .render_frame_png(std::path::Path::new(&output))
+                .unwrap();
+        }
+        let resume = harness
+            .find_button("Resume export")
+            .expect("resume button must paint");
+        assert!(harness.click_button(resume).unwrap(), "resume must engage");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while harness.app().audio_export_busy() {
+            harness.app_mut().poll_render();
+            assert!(
+                Instant::now() < deadline,
+                "export did not finish after resume"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(harness.app().render_caption.get(), "Audio exported");
+        let wav = std::fs::read(&path).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn cycle_export_keeps_the_selected_path_format_and_frame_range() {
         let context = ame_ui::app::StateContext::default();
         let mut app = create_app(&context, None, None);

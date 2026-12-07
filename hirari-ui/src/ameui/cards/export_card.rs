@@ -165,6 +165,40 @@ impl HirariAmeApp {
                     }
                 });
             });
+        // Pause/resume the in-flight bounce: the poll already renders
+        // state 6 as "Export paused"; these buttons drive the engine
+        // bounce pause/resume and enable only in the matching state.
+        let bounce_state = self
+            .core
+            .as_ref()
+            .and_then(|core| core.bounce_snapshot())
+            .map(|snapshot| snapshot.state);
+        let pause_core = self.core.clone();
+        let pause_feedback = self.transport_feedback.clone();
+        let pause_button = ButtonView::new("Pause export")
+            .content(export_action("Pause", "pause"))
+            .action_id("export.pause")
+            .secondary()
+            .disabled(!matches!(bounce_state, Some(1 | 2)))
+            .on_press(move |_| {
+                let Some(core) = &pause_core else { return };
+                if !core.pause_render() {
+                    pause_feedback.set(Some("Export could not be paused".to_owned()));
+                }
+            });
+        let resume_core = self.core.clone();
+        let resume_feedback = self.transport_feedback.clone();
+        let resume_button = ButtonView::new("Resume export")
+            .content(export_action("Resume", "play"))
+            .action_id("export.resume")
+            .secondary()
+            .disabled(bounce_state != Some(6))
+            .on_press(move |_| {
+                let Some(core) = &resume_core else { return };
+                if !core.resume_render() {
+                    resume_feedback.set(Some("Export could not be resumed".to_owned()));
+                }
+            });
         let cancel_button = ButtonView::new("Cancel export")
             .content(export_action("Cancel", "close"))
             .action_id("export.cancel")
@@ -190,6 +224,8 @@ impl HirariAmeApp {
                 View::Spacer,
                 midi_button.into(),
                 musicxml_button.into(),
+                pause_button.into(),
+                resume_button.into(),
                 cancel_button.into(),
             ]),
             View::HStack(vec![
