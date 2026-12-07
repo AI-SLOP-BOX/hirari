@@ -1918,6 +1918,40 @@ mod tests {
             "segment duplicate must report: {}",
             feedback_of(&harness)
         );
+        // Refresh the mirrored segment list after move/copy shifted and
+        // added segments, then exercise the timing pilots.
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        for (label, phrase) in [
+            ("TRIM-", "VariAudio trimmed:"),
+            ("TRIM+", "VariAudio trimmed:"),
+            ("WARP+", "VariAudio warped:"),
+            ("WARP-", "VariAudio warped:"),
+            ("VSPLIT", "VariAudio split:"),
+        ] {
+            let button = harness
+                .find_button(label)
+                .unwrap_or_else(|| panic!("{label} button must paint"));
+            assert!(harness.click_button(button).unwrap(), "{label}");
+            assert!(
+                feedback_of(&harness).contains(phrase),
+                "{label} must report: {}",
+                feedback_of(&harness)
+            );
+            for _ in 0..12 {
+                harness.app_mut().poll_engine();
+            }
+            harness.refresh().unwrap();
+        }
+        let button = harness.find_button("JOIN").expect("join button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio joined:"),
+            "segment join must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

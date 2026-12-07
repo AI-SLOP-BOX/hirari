@@ -533,6 +533,210 @@ impl HirariAmeApp {
             } else {
                 View::HStack(va_ops_children)
             };
+            // Timing pilots on the same selection: trim (fixed snap-step
+            // end adjustment), warp (proportional duration scaling),
+            // split at the midpoint, and join with successors.
+            let va_selected_segments =
+                |segments: &[(f64, f64, f64, f64)], cursor: usize, all: bool| -> Vec<(f64, f64)> {
+                    if all {
+                        segments
+                            .iter()
+                            .map(|segment| (segment.0, segment.1))
+                            .collect()
+                    } else {
+                        segments
+                            .get(cursor)
+                            .map(|segment| vec![(segment.0, segment.1)])
+                            .unwrap_or_default()
+                    }
+                };
+            let mut va_edit_children: Vec<View> = Vec::new();
+            {
+                let trim_core = self.core.clone();
+                let trim_refresh = self.tracks.clone();
+                let trim_feedback = self.transport_feedback.clone();
+                let trim_segments = self.variaudio_segments.clone();
+                let trim_cursor = self.variaudio_cursor.clone();
+                let trim_all = self.variaudio_all.clone();
+                let trim_snap = self.arrange_snap_division.clone();
+                let trim_tempo = self.tempo.clone();
+                for (label, sign) in [("TRIM-", -1.0f64), ("TRIM+", 1.0f64)] {
+                    let core = trim_core.clone();
+                    let refresh = trim_refresh.clone();
+                    let feedback = trim_feedback.clone();
+                    let segments = trim_segments.clone();
+                    let cursor = trim_cursor.clone();
+                    let all = trim_all.clone();
+                    let snap = trim_snap.clone();
+                    let tempo = trim_tempo.clone();
+                    let button = ButtonView::new(label)
+                        .action_id(format!("audioedit.variaudio_trim.{label}"))
+                        .secondary()
+                        .disabled(va_empty)
+                        .tooltip("Trim/extend the selected segment end(s) by one snap step")
+                        .on_press(move |_| {
+                            let Some(core) = &core else { return };
+                            let selected =
+                                va_selected_segments(&segments.get(), cursor.get(), all.get());
+                            if selected.is_empty() {
+                                feedback.set(Some("No VariAudio segment selected".to_owned()));
+                                return;
+                            }
+                            let step_seconds = (4.0 / f64::from(snap.get().max(1.0)))
+                                * (60.0 / f64::from(tempo.get().max(1.0)));
+                            let specs: Vec<(f64, f64, f64)> = selected
+                                .iter()
+                                .map(|(start, end)| (*start, *start, end + sign * step_seconds))
+                                .collect();
+                            match core.trim_region_audio_note_selected_segments(
+                                track_id,
+                                clip_id as u32,
+                                &specs,
+                            ) {
+                                Some(trimmed) => {
+                                    refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                    feedback.set(Some(format!(
+                                        "VariAudio trimmed: {trimmed} segment(s)"
+                                    )));
+                                }
+                                None => feedback.set(Some("VariAudio trim rejected".to_owned())),
+                            }
+                        });
+                    va_edit_children.push(button.into());
+                }
+            }
+            {
+                let warp_core = self.core.clone();
+                let warp_refresh = self.tracks.clone();
+                let warp_feedback = self.transport_feedback.clone();
+                let warp_segments = self.variaudio_segments.clone();
+                let warp_cursor = self.variaudio_cursor.clone();
+                let warp_all = self.variaudio_all.clone();
+                for (label, factor) in [("WARP-", 0.8f64), ("WARP+", 1.25f64)] {
+                    let core = warp_core.clone();
+                    let refresh = warp_refresh.clone();
+                    let feedback = warp_feedback.clone();
+                    let segments = warp_segments.clone();
+                    let cursor = warp_cursor.clone();
+                    let all = warp_all.clone();
+                    let button = ButtonView::new(label)
+                        .action_id(format!("audioedit.variaudio_warp.{label}"))
+                        .secondary()
+                        .disabled(va_empty)
+                        .tooltip("Warp the selected segment duration (anchors rescale)")
+                        .on_press(move |_| {
+                            let Some(core) = &core else { return };
+                            let selected =
+                                va_selected_segments(&segments.get(), cursor.get(), all.get());
+                            if selected.is_empty() {
+                                feedback.set(Some("No VariAudio segment selected".to_owned()));
+                                return;
+                            }
+                            let specs: Vec<(f64, f64, f64)> = selected
+                                .iter()
+                                .map(|(start, end)| {
+                                    (*start, *start, start + (end - start) * factor)
+                                })
+                                .collect();
+                            match core.warp_region_audio_note_selected_segments(
+                                track_id,
+                                clip_id as u32,
+                                &specs,
+                            ) {
+                                Some(warped) => {
+                                    refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                    feedback.set(Some(format!(
+                                        "VariAudio warped: {warped} segment(s)"
+                                    )));
+                                }
+                                None => feedback.set(Some("VariAudio warp rejected".to_owned())),
+                            }
+                        });
+                    va_edit_children.push(button.into());
+                }
+            }
+            {
+                let split_core = self.core.clone();
+                let split_refresh = self.tracks.clone();
+                let split_feedback = self.transport_feedback.clone();
+                let split_segments = self.variaudio_segments.clone();
+                let split_cursor = self.variaudio_cursor.clone();
+                let split_all = self.variaudio_all.clone();
+                let split_button = ButtonView::new("VSPLIT")
+                    .action_id("audioedit.variaudio_split")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Split the selected segment(s) at their midpoints")
+                    .on_press(move |_| {
+                        let Some(core) = &split_core else { return };
+                        let selected = va_selected_segments(
+                            &split_segments.get(),
+                            split_cursor.get(),
+                            split_all.get(),
+                        );
+                        if selected.is_empty() {
+                            split_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        let specs: Vec<(f64, f64)> = selected
+                            .iter()
+                            .map(|(start, end)| (*start, (start + end) / 2.0))
+                            .collect();
+                        match core.split_region_audio_note_selected_segments(
+                            track_id,
+                            clip_id as u32,
+                            &specs,
+                        ) {
+                            Some(split) => {
+                                split_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                split_feedback
+                                    .set(Some(format!("VariAudio split: {split} segment(s)")));
+                            }
+                            None => split_feedback.set(Some("VariAudio split rejected".to_owned())),
+                        }
+                    });
+                va_edit_children.push(split_button.into());
+            }
+            {
+                let join_core = self.core.clone();
+                let join_refresh = self.tracks.clone();
+                let join_feedback = self.transport_feedback.clone();
+                let join_segments = self.variaudio_segments.clone();
+                let join_cursor = self.variaudio_cursor.clone();
+                let join_all = self.variaudio_all.clone();
+                let join_button = ButtonView::new("JOIN")
+                    .action_id("audioedit.variaudio_join")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Join the selected segment(s) with their immediate successors")
+                    .on_press(move |_| {
+                        let Some(core) = &join_core else { return };
+                        let starts =
+                            va_op_starts(&join_segments.get(), join_cursor.get(), join_all.get());
+                        if starts.is_empty() {
+                            join_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.join_region_audio_note_selected_segments(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                        ) {
+                            Some(joined) => {
+                                join_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                join_feedback
+                                    .set(Some(format!("VariAudio joined: {joined} segment(s)")));
+                            }
+                            None => join_feedback.set(Some("VariAudio join rejected".to_owned())),
+                        }
+                    });
+                va_edit_children.push(join_button.into());
+            }
+            let va_edit_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(va_edit_children)
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -642,6 +846,7 @@ impl HirariAmeApp {
                 ]),
                 seg_row,
                 va_ops_row,
+                va_edit_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
