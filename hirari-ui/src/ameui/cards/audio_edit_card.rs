@@ -388,8 +388,7 @@ impl HirariAmeApp {
                         }
                     }
                 });
-            let mut va_ops_children: Vec<View> =
-                vec![View::Caption("SEGMENT OPS".to_owned()), va_smooth.into()];
+            let mut va_ops_children: Vec<View> = vec![va_smooth.into()];
             for (label, delta_cents) in [("PITCH-100", -100.0f64), ("PITCH+100", 100.0f64)] {
                 let shift_core = self.core.clone();
                 let shift_refresh = self.tracks.clone();
@@ -431,6 +430,104 @@ impl HirariAmeApp {
                     });
                 va_ops_children.push(shift_button.into());
             }
+            // Segment move/duplicate: specs are built from the mirrored
+            // segment list (move = snap-step delta, duplicate = just
+            // past the segment end) and applied as one undo step.
+            let va_move_core = self.core.clone();
+            let va_move_refresh = self.tracks.clone();
+            let va_move_feedback = self.transport_feedback.clone();
+            let va_move_segments = self.variaudio_segments.clone();
+            let va_move_cursor = self.variaudio_cursor.clone();
+            let va_move_all = self.variaudio_all.clone();
+            let va_move_snap = self.arrange_snap_division.clone();
+            let va_move_tempo = self.tempo.clone();
+            let make_move_button = |label: &'static str, sign: f64| {
+                let core = va_move_core.clone();
+                let refresh = va_move_refresh.clone();
+                let feedback = va_move_feedback.clone();
+                let segments = va_move_segments.clone();
+                let cursor = va_move_cursor.clone();
+                let all = va_move_all.clone();
+                let snap = va_move_snap.clone();
+                let tempo = va_move_tempo.clone();
+                ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_move.{label}"))
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Move the selected segment(s) by one snap step")
+                    .on_press(move |_| {
+                        let Some(core) = &core else { return };
+                        let starts = va_op_starts(&segments.get(), cursor.get(), all.get());
+                        if starts.is_empty() {
+                            feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        let step_seconds = (4.0 / f64::from(snap.get().max(1.0)))
+                            * (60.0 / f64::from(tempo.get().max(1.0)));
+                        let specs: Vec<(f64, f64)> = starts
+                            .iter()
+                            .map(|start| (*start, sign * step_seconds))
+                            .collect();
+                        match core.move_region_audio_note_selected_segments(
+                            track_id,
+                            clip_id as u32,
+                            &specs,
+                        ) {
+                            Some(moved) => {
+                                refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                feedback.set(Some(format!("VariAudio moved: {moved} segment(s)")));
+                            }
+                            None => feedback.set(Some("VariAudio move rejected".to_owned())),
+                        }
+                    })
+            };
+            va_ops_children.push(make_move_button("MOVE-", -1.0).into());
+            va_ops_children.push(make_move_button("MOVE+", 1.0).into());
+            let va_dup_core = self.core.clone();
+            let va_dup_refresh = self.tracks.clone();
+            let va_dup_feedback = self.transport_feedback.clone();
+            let va_dup_segments = self.variaudio_segments.clone();
+            let va_dup_cursor = self.variaudio_cursor.clone();
+            let va_dup_all = self.variaudio_all.clone();
+            let va_duplicate = ButtonView::new("COPY")
+                .action_id("audioedit.variaudio_duplicate")
+                .secondary()
+                .disabled(va_empty)
+                .tooltip("Duplicate the selected segment(s) just past their ends")
+                .on_press(move |_| {
+                    let Some(core) = &va_dup_core else { return };
+                    let segments = va_dup_segments.get();
+                    let specs: Vec<(f64, f64)> = if va_dup_all.get() {
+                        segments
+                            .iter()
+                            .map(|segment| (segment.0, segment.1 + 0.05))
+                            .collect()
+                    } else {
+                        segments
+                            .get(va_dup_cursor.get())
+                            .map(|segment| vec![(segment.0, segment.1 + 0.05)])
+                            .unwrap_or_default()
+                    };
+                    if specs.is_empty() {
+                        va_dup_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                        return;
+                    }
+                    match core.duplicate_region_audio_note_selected_segments(
+                        track_id,
+                        clip_id as u32,
+                        &specs,
+                    ) {
+                        Some(copied) => {
+                            va_dup_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            va_dup_feedback
+                                .set(Some(format!("VariAudio duplicated: {copied} segment(s)")));
+                        }
+                        None => {
+                            va_dup_feedback.set(Some("VariAudio duplicate rejected".to_owned()))
+                        }
+                    }
+                });
+            va_ops_children.push(va_duplicate.into());
             let va_ops_row = if va_disabled {
                 View::Caption(String::new())
             } else {

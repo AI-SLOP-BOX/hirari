@@ -1765,8 +1765,18 @@ mod tests {
         bytes.extend(b"data");
         bytes.extend((frames * 2).to_le_bytes());
         for i in 0..frames {
-            let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(i) / 48_000.0;
-            bytes.extend(((phase.sin() * 20_000.0) as i16).to_le_bytes());
+            // 440 Hz tone, silence gap, then 660 Hz tone so analysis
+            // yields separated segments with room to move/duplicate.
+            let sample = if i < 14_400 {
+                let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(i) / 48_000.0;
+                (phase.sin() * 20_000.0) as i16
+            } else if i < 33_600 {
+                0
+            } else {
+                let phase = 2.0 * std::f64::consts::PI * 660.0 * f64::from(i) / 48_000.0;
+                (phase.sin() * 20_000.0) as i16
+            };
+            bytes.extend(sample.to_le_bytes());
         }
         std::fs::write(&wav, &bytes).unwrap();
         assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
@@ -1888,6 +1898,24 @@ mod tests {
         assert!(
             feedback_of(&harness).contains("VariAudio pitch -100"),
             "pitch down must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("MOVE+")
+            .expect("move+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio moved:"),
+            "segment move must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("COPY")
+            .expect("duplicate button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio duplicated:"),
+            "segment duplicate must report: {}",
             feedback_of(&harness)
         );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
