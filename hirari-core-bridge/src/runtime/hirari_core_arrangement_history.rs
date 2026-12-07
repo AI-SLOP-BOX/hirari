@@ -274,13 +274,25 @@ impl HirariCore {
             pending.take();
             return false;
         }
-        let Ok(notes) = self.scheduled_midi_notes.lock() else {
-            return false;
+        let metadata = {
+            let notes = self.scheduled_midi_notes.lock();
+            let rates = self.midi_vibrato_rates.lock();
+            let history = self.midi_lyric_history.lock();
+            match (notes, rates, history) {
+                (Ok(notes), Ok(rates), Ok(history)) => Some((notes, rates, history)),
+                _ => None,
+            }
         };
-        let Ok(rates) = self.midi_vibrato_rates.lock() else {
-            return false;
-        };
-        let Ok(mut history) = self.midi_lyric_history.lock() else {
+        let Some((notes, rates, mut history)) = metadata else {
+            // A metadata lock failure must not leak the native transaction
+            // or its authoring baseline: end the native transaction first
+            // and take the pending baseline, losing only the lyric sidecar
+            // that cannot be recorded without the after-state.
+            let (ended, _) = engine.end_undo_transaction_with_entry_id();
+            pending.take();
+            log::warn!(
+                "end_undo_transaction: MIDI metadata lock failed; ended native transaction ({ended}) without lyric sidecar"
+            );
             return false;
         };
         let after = notes.clone();
@@ -331,37 +343,73 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return false;
         };
-        let Ok(mut pending) = self.midi_note_transaction_before.lock() else {
-            return false;
-        };
-        let Ok(mut notes) = self.scheduled_midi_notes.lock() else {
-            return false;
-        };
-        let Ok(mut rates) = self.midi_vibrato_rates.lock() else {
-            return false;
-        };
-        let Ok(mut history) = self.midi_lyric_history.lock() else {
-            return false;
-        };
+        // The native rollback must not depend on authoring locks: take the
+        // MIDI edit gate and abort the native transaction unconditionally
+        // before touching pending/notes/rates/history, so a poisoned or
+        // contended authoring mutex cannot leave the transaction open.
         let gate = crate::midi_note_edit::MidiEditGateGuard::lock();
-        if !engine.abort_undo_transaction_with_midi_gate(&gate) {
-            // A history/project reset discards the native rollback callbacks.
-            // The edit is no longer undoable, but its stale authoring baseline
-            // must not make subsequent edits look permanently transactional.
-            if !engine.is_undo_transaction_active() {
-                pending.take();
-                let live_native_entry_ids = engine.undo_live_entry_ids();
-                crate::prune_midi_history_entries(&mut history, &live_native_entry_ids);
-            }
-            return false;
+        let was_active = engine.is_undo_transaction_active();
+        let native_ok = engine.abort_undo_transaction_with_midi_gate(&gate);
+        if engine.is_undo_transaction_active() {
+            // The native transaction is still open (abort refused): keep
+            // the authoring baseline so a later retry can still restore.
+            log::warn!(
+                "abort_undo_transaction: native transaction still active after abort (was_active={was_active}, native_ok={native_ok}); authoring restore skipped"
+            );
+            return native_ok || !was_active;
         }
-        if let Some((_, before, before_vibrato_rates)) = pending.take() {
-            *notes = before;
-            *rates = before_vibrato_rates;
+        // Best-effort authoring restore. Poison is recovered via into_inner
+        // in this abort path only, so the baseline can still be
+        // restored/discarded instead of leaking the transaction.
+        let mut poisoned = false;
+        let mut pending = match self.midi_note_transaction_before.lock() {
+            Ok(guard) => guard,
+            Err(poisoned_guard) => {
+                poisoned = true;
+                poisoned_guard.into_inner()
+            }
+        };
+        let mut notes = match self.scheduled_midi_notes.lock() {
+            Ok(guard) => guard,
+            Err(poisoned_guard) => {
+                poisoned = true;
+                poisoned_guard.into_inner()
+            }
+        };
+        let mut rates = match self.midi_vibrato_rates.lock() {
+            Ok(guard) => guard,
+            Err(poisoned_guard) => {
+                poisoned = true;
+                poisoned_guard.into_inner()
+            }
+        };
+        let mut history = match self.midi_lyric_history.lock() {
+            Ok(guard) => guard,
+            Err(poisoned_guard) => {
+                poisoned = true;
+                poisoned_guard.into_inner()
+            }
+        };
+        if native_ok {
+            if let Some((_, before, before_vibrato_rates)) = pending.take() {
+                *notes = before;
+                *rates = before_vibrato_rates;
+            }
+        } else {
+            // A history/project reset discarded the native rollback
+            // callbacks (or there was no transaction to abort). The edit
+            // is no longer undoable, but its stale authoring baseline
+            // must not make subsequent edits look permanently transactional.
+            pending.take();
         }
         let live_native_entry_ids = engine.undo_live_entry_ids();
         crate::prune_midi_history_entries(&mut history, &live_native_entry_ids);
-        true
+        if poisoned {
+            log::warn!(
+                "abort_undo_transaction: recovered poisoned MIDI authoring lock(s) during restore"
+            );
+        }
+        native_ok || !was_active
     }
 
     pub fn set_automation_record_mode(&self, mode: u32) -> bool {
@@ -801,5 +849,77 @@ impl HirariCore {
             .at_generation(self.project_generation()),
         )
         .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod abort_poison_tests {
+    use crate::engine_edit_ext::TrackEditExt;
+
+    /// Abort must roll the native transaction back even when the scheduled
+    /// notes mutex is poisoned: the gate-held native abort runs before any
+    /// authoring lock, and the restore recovers the poisoned guard.
+    #[test]
+    fn abort_with_poisoned_scheduled_notes_still_aborts_and_restores() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.replace_midi_note_contracts(
+            vec![crate::project_contracts::MidiNoteContract {
+                track_id: 1,
+                region_id: 0,
+                pitch: 60,
+                midi_channel: 0,
+                articulation: 0,
+                velocity: 100,
+                start_sample: 0,
+                length_samples: 480,
+                lyric: "base".to_owned(),
+                phoneme: String::new(),
+                pitch_curve_cents: Vec::new(),
+                vibrato_depth_cents: 0,
+                vibrato_rate_millihz: 5_000,
+                portamento_samples: 0,
+                probability: 100,
+                repeat_count: 1,
+            }],
+            false
+        ));
+        core.begin_undo_transaction("Edit MIDI Notes");
+        assert!(core.engine_opt().unwrap().is_undo_transaction_active());
+        assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "first"));
+
+        // Poison the scheduled-notes mutex by panicking while holding it.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = core.scheduled_midi_notes.lock().expect("notes lock");
+            panic!("poison scheduled_midi_notes for abort test");
+        }));
+        assert!(poisoned.is_err());
+
+        assert!(core.abort_undo_transaction());
+        assert!(!core.engine_opt().unwrap().is_undo_transaction_active());
+        // The authoring baseline was restored through the recovered guard
+        // and taken, even though the mutex remains poisoned (std poison is
+        // sticky: into_inner recovers the data, not the flag).
+        let restored = core
+            .scheduled_midi_notes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].lyric, "base");
+        drop(restored);
+        assert!(
+            core.midi_note_transaction_before
+                .lock()
+                .expect("pending lock")
+                .is_none()
+        );
+
+        // The next transaction begins and ends normally. (A MIDI-metadata
+        // transaction would still refuse its Ok-pattern scheduled lock
+        // while the sticky poison flag stands, so this cycle uses a plain
+        // transaction name that goes straight to the native manager.)
+        core.begin_undo_transaction("Trim Selected Clips");
+        assert!(core.engine_opt().unwrap().is_undo_transaction_active());
+        assert!(core.end_undo_transaction());
     }
 }

@@ -280,7 +280,11 @@ fn aborting_midi_transaction_after_history_clear_discards_the_stale_baseline() {
     let first = core.midi_notes_json();
     core.engine_opt().unwrap().clear_undo_history();
 
-    assert!(!core.abort_undo_transaction());
+    // History clear already ended the native transaction, so abort is
+    // the leak-safe idempotent cleanup (returns true) that discards
+    // the stale baseline — previously it reported failure and left
+    // the baseline to poison the next transaction.
+    assert!(core.abort_undo_transaction());
     assert!(core.midi_note_transaction_before.lock().unwrap().is_none());
     assert_eq!(core.midi_notes_json(), first);
     assert!(core.set_midi_note_lyric(1, 60, 100, 0, 480, "second"));
