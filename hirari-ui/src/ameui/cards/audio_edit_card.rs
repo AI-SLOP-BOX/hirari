@@ -196,6 +196,160 @@ impl HirariAmeApp {
                         "VariAudio clear rejected".to_owned()
                     }));
                 });
+            // Per-segment VariAudio ops: cycler over the mirrored segment
+            // list (ALL applies the op to every segment instead).
+            let va_segments = self.variaudio_segments.get();
+            let va_cursor = self
+                .variaudio_cursor
+                .get()
+                .min(va_segments.len().saturating_sub(1));
+            let va_seg_text = if va_segments.is_empty() {
+                "NO SEGMENTS".to_owned()
+            } else {
+                let (start, end, detected, offset) = va_segments[va_cursor];
+                let midi = (detected / 100.0).round() as i32;
+                const PITCH_NAMES: [&str; 12] = [
+                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                ];
+                let pitch_name = format!(
+                    "{}{}",
+                    PITCH_NAMES[midi.rem_euclid(12) as usize],
+                    midi.div_euclid(12) - 1
+                );
+                format!(
+                    "#{} {:.2}s–{:.2}s · {} {:+.0}¢",
+                    va_cursor + 1,
+                    start,
+                    end,
+                    pitch_name,
+                    offset
+                )
+            };
+            let va_empty = va_disabled || va_segments.is_empty();
+            let seg_cursor_state = self.variaudio_cursor.clone();
+            let seg_list_state = self.variaudio_segments.clone();
+            let seg_prev = ButtonView::new("SEG-")
+                .action_id("audioedit.variaudio_prev")
+                .secondary()
+                .disabled(va_empty)
+                .on_press(move |_| {
+                    let len = seg_list_state.get().len();
+                    if len > 0 {
+                        seg_cursor_state.set((seg_cursor_state.get() + len - 1) % len);
+                    }
+                });
+            let seg_next_state = self.variaudio_cursor.clone();
+            let seg_next_list = self.variaudio_segments.clone();
+            let seg_next = ButtonView::new("SEG+")
+                .action_id("audioedit.variaudio_next")
+                .secondary()
+                .disabled(va_empty)
+                .on_press(move |_| {
+                    let len = seg_next_list.get().len();
+                    if len > 0 {
+                        seg_next_state.set((seg_next_state.get() + 1) % len);
+                    }
+                });
+            let va_all_state = self.variaudio_all.clone();
+            let va_all_on = self.variaudio_all.get();
+            let va_all_button = ButtonView::new("ALL")
+                .action_id("audioedit.variaudio_all")
+                .disabled(va_empty)
+                .tooltip("Apply VariAudio ops to every segment instead of the selected one")
+                .on_press(move |_| {
+                    va_all_state.set(!va_all_state.get());
+                });
+            let va_all_button = if va_all_on {
+                va_all_button.primary()
+            } else {
+                va_all_button.secondary()
+            };
+            let va_op_starts = |segments: &[(f64, f64, f64, f64)], cursor: usize, all: bool| {
+                if all {
+                    segments.iter().map(|segment| segment.0).collect::<Vec<_>>()
+                } else {
+                    segments
+                        .get(cursor)
+                        .map(|segment| vec![segment.0])
+                        .unwrap_or_default()
+                }
+            };
+            let va_q_core = self.core.clone();
+            let va_q_refresh = self.tracks.clone();
+            let va_q_feedback = self.transport_feedback.clone();
+            let va_q_segments = self.variaudio_segments.clone();
+            let va_q_cursor = self.variaudio_cursor.clone();
+            let va_q_all = self.variaudio_all.clone();
+            let va_quantize = ButtonView::new("QNTZ")
+                .action_id("audioedit.variaudio_quantize")
+                .secondary()
+                .disabled(va_empty)
+                .tooltip("Snap the selected segment pitch(es) to the project scale")
+                .on_press(move |_| {
+                    let Some(core) = &va_q_core else { return };
+                    let starts =
+                        va_op_starts(&va_q_segments.get(), va_q_cursor.get(), va_q_all.get());
+                    if starts.is_empty() {
+                        va_q_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                        return;
+                    }
+                    match core.quantize_region_audio_note_selected_pitch(
+                        track_id,
+                        clip_id as u32,
+                        &starts,
+                    ) {
+                        Some(moved) => {
+                            va_q_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            va_q_feedback
+                                .set(Some(format!("VariAudio quantized: {moved} segment(s)")));
+                        }
+                        None => va_q_feedback.set(Some("VariAudio quantize rejected".to_owned())),
+                    }
+                });
+            let va_f_core = self.core.clone();
+            let va_f_refresh = self.tracks.clone();
+            let va_f_feedback = self.transport_feedback.clone();
+            let va_f_segments = self.variaudio_segments.clone();
+            let va_f_cursor = self.variaudio_cursor.clone();
+            let va_f_all = self.variaudio_all.clone();
+            let va_flatten = ButtonView::new("FLATTEN")
+                .action_id("audioedit.variaudio_flatten")
+                .secondary()
+                .disabled(va_empty)
+                .tooltip("Flatten the selected segment pitch curve(s) to their base pitch")
+                .on_press(move |_| {
+                    let Some(core) = &va_f_core else { return };
+                    let starts =
+                        va_op_starts(&va_f_segments.get(), va_f_cursor.get(), va_f_all.get());
+                    if starts.is_empty() {
+                        va_f_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                        return;
+                    }
+                    match core.flatten_region_audio_note_selected_pitch(
+                        track_id,
+                        clip_id as u32,
+                        &starts,
+                    ) {
+                        Some(moved) => {
+                            va_f_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            va_f_feedback
+                                .set(Some(format!("VariAudio flattened: {moved} segment(s)")));
+                        }
+                        None => va_f_feedback.set(Some("VariAudio flatten rejected".to_owned())),
+                    }
+                });
+            let seg_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(vec![
+                    View::Caption(format!("SEGMENTS {} · {}", va_segments.len(), va_seg_text)),
+                    seg_prev.into(),
+                    seg_next.into(),
+                    va_all_button.into(),
+                    va_quantize.into(),
+                    va_flatten.into(),
+                ])
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -281,26 +435,29 @@ impl HirariAmeApp {
                     let _ = core.remove_region(track_id, clip_id as u32);
                     delete_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
-            View::Card(vec![View::HStack(vec![
-                icon("audio"),
-                View::Text("AUDIO EDIT".to_owned()),
-                View::Caption(pitch_label),
-                reverse_button.into(),
-                pitch_down.into(),
-                pitch_up.into(),
-                split_button.into(),
-                silence_button.into(),
-                View::Caption(format!("VARIAUDIO · {va_status_label}")),
-                va_analyze.into(),
-                va_reset.into(),
-                va_clear.into(),
-                View::Caption("FADE IN".to_owned()),
-                fade_in_slider.into(),
-                View::Caption("FADE OUT".to_owned()),
-                fade_out_slider.into(),
-                loop_button.into(),
-                duplicate_button.into(),
-                delete_button.into(),
+            View::Card(vec![View::VStack(vec![
+                View::HStack(vec![
+                    icon("audio"),
+                    View::Text("AUDIO EDIT".to_owned()),
+                    View::Caption(pitch_label),
+                    reverse_button.into(),
+                    pitch_down.into(),
+                    pitch_up.into(),
+                    split_button.into(),
+                    silence_button.into(),
+                    View::Caption(format!("VARIAUDIO · {va_status_label}")),
+                    va_analyze.into(),
+                    va_reset.into(),
+                    va_clear.into(),
+                    View::Caption("FADE IN".to_owned()),
+                    fade_in_slider.into(),
+                    View::Caption("FADE OUT".to_owned()),
+                    fade_out_slider.into(),
+                    loop_button.into(),
+                    duplicate_button.into(),
+                    delete_button.into(),
+                ]),
+                seg_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(

@@ -4881,6 +4881,98 @@ pub unsafe extern "C" fn hirari_region_edit_note_duplicate_selected(
     }
 }
 
+#[repr(C)]
+struct SegmentsReadContext {
+    values: Vec<f64>,
+}
+
+unsafe extern "C" fn read_segments_trampoline(
+    context: *mut c_void,
+    store: *mut HirariRegionVariAudioStore,
+) -> bool {
+    if store.is_null() {
+        return false;
+    }
+    let count = crate::vari_audio::hirari_region_vari_audio_store_count(store) as usize;
+    if count > 8192 {
+        return false;
+    }
+    let context = &mut *(context as *mut SegmentsReadContext);
+    context.values.clear();
+    context.values.reserve(count * 4);
+    for index in 0..count {
+        let mut segment = HirariAudioNoteSegment::default();
+        if !crate::vari_audio::hirari_region_vari_audio_store_get(store, index as u32, &mut segment) {
+            return false;
+        }
+        context.values.extend([
+            segment.start_seconds,
+            segment.end_seconds,
+            segment.detected_pitch_cents,
+            segment.pitch_offset_cents,
+        ]);
+    }
+    true
+}
+
+/// Read-only VariAudio segment snapshot: writes up to `capacity` f64
+/// values (4 per segment: start, end, detected pitch cents, pitch
+/// offset cents) and the segment count to `out_count`. A null/too-small
+/// buffer still reports the count and returns false, so callers can
+/// size a second call. No undo entry is recorded.
+///
+/// # Safety
+/// `host` must be the handle the installed region host ops expect;
+/// `out` (when non-null) must be writable for `capacity` f64 values and
+/// `out_count` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_edit_note_segments_snapshot(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    out: *mut f64,
+    capacity: usize,
+    out_count: *mut usize,
+) -> bool {
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    let (Some(note_edit), Some(find)) = (ops.note_edit, ops.find_region) else {
+        return false;
+    };
+    if track_id == 0 || region_id == 0 || out_count.is_null() {
+        return false;
+    }
+    let mut state = HirariRegionState::default();
+    if !unsafe { find(host, track_id, region_id, &mut state) } {
+        return false;
+    }
+    let mut context = SegmentsReadContext { values: Vec::new() };
+    let applied = unsafe {
+        note_edit(
+            host,
+            track_id,
+            region_id,
+            &mut context as *mut SegmentsReadContext as *mut c_void,
+            read_segments_trampoline,
+        )
+    };
+    if !applied {
+        return false;
+    }
+    let count = context.values.len() / 4;
+    unsafe {
+        *out_count = count;
+    }
+    if out.is_null() || capacity < context.values.len() {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(context.values.as_ptr(), out, context.values.len());
+    }
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_region_edit_note_replace_segments(
     host: *mut c_void,

@@ -696,6 +696,15 @@ pub struct HirariAmeApp {
     /// Shift-drag marquee adds). `selected_note` stays the primary
     /// note; the effective selection is the union of the two.
     selected_notes: State<Vec<usize>>,
+    /// VariAudio segments of the selected audio clip, mirrored from
+    /// the engine each refresh:
+    /// `(start_seconds, end_seconds, detected_pitch_cents, pitch_offset_cents)`.
+    variaudio_segments: State<Vec<(f64, f64, f64, f64)>>,
+    /// VariAudio segment cycler position into `variaudio_segments`.
+    variaudio_cursor: State<usize>,
+    /// VariAudio ops apply to every segment while on; otherwise only
+    /// the cycler segment.
+    variaudio_all: State<bool>,
     status: State<String>,
     waveform_image: Option<CanvasTexture>,
     waveform_reusable: Option<wgpu::Texture>,
@@ -1178,6 +1187,9 @@ pub fn create_app(
         plugin_parameter_query: context.state(String::new()),
         selected_note: context.state(None),
         selected_notes: context.state(Vec::new()),
+        variaudio_segments: context.state(Vec::new()),
+        variaudio_cursor: context.state(0),
+        variaudio_all: context.state(false),
         status: context.state(status),
         waveform_image: None,
         waveform_reusable: None,

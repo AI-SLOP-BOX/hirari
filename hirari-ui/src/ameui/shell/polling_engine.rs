@@ -160,6 +160,25 @@ impl HirariAmeApp {
                 self.ext_sync_enabled.set(enabled);
                 self.ext_sync_readout.set(readout);
             }
+            // VariAudio segments of the selected audio clip mirror here
+            // so the AUDIO EDIT segment cycler reads state, not the engine.
+            match self.selected_clip.get().filter(|(_, rid)| *rid > 0) {
+                Some((tid, rid)) => {
+                    let segments = core.region_audio_note_segments(tid, rid as u32);
+                    let cursor = self
+                        .variaudio_cursor
+                        .get()
+                        .min(segments.len().saturating_sub(1));
+                    self.variaudio_cursor.set(cursor);
+                    self.variaudio_segments.set(segments);
+                }
+                None => {
+                    if !self.variaudio_segments.get().is_empty() {
+                        self.variaudio_segments.set(Vec::new());
+                        self.variaudio_cursor.set(0);
+                    }
+                }
+            }
             self.refresh_backup_candidates(&core);
             if let Ok(state) = serde_json::from_str::<
                 hirari_core_bridge::control_room::ControlRoomState,

@@ -644,6 +644,45 @@ impl crate::AudioEngine {
         }
     }
 
+    /// Read-only VariAudio segment snapshot as
+    /// `(start_seconds, end_seconds, detected_pitch_cents, pitch_offset_cents)`
+    /// tuples in store order. Empty when the region has no segments.
+    pub fn region_audio_note_segments(&self, tid: u32, rid: u32) -> Vec<(f64, f64, f64, f64)> {
+        let mut count = 0usize;
+        let _ = unsafe {
+            region_edit_host::hirari_region_edit_note_segments_snapshot(
+                host(self),
+                tid,
+                rid,
+                std::ptr::null_mut(),
+                0,
+                &mut count,
+            )
+        };
+        if count == 0 || count > 8192 {
+            return Vec::new();
+        }
+        let mut values = vec![0.0f64; count * 4];
+        let mut written = 0usize;
+        let applied = unsafe {
+            region_edit_host::hirari_region_edit_note_segments_snapshot(
+                host(self),
+                tid,
+                rid,
+                values.as_mut_ptr(),
+                values.len(),
+                &mut written,
+            )
+        };
+        if !applied || written != count {
+            return Vec::new();
+        }
+        values
+            .chunks_exact(4)
+            .map(|chunk| (chunk[0], chunk[1], chunk[2], chunk[3]))
+            .collect()
+    }
+
     pub fn duplicate_region_audio_note_segment(&self, tid: u32, rid: u32, segment_start: f64, new_start: f64) -> bool {
         unsafe { region_edit_host::hirari_region_edit_note_duplicate_segment(host(self), tid, rid, segment_start, new_start) }
     }

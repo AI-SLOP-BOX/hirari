@@ -1815,6 +1815,54 @@ mod tests {
             3,
             "finalized analysis must report APPLIED"
         );
+        // Poll-mirrored segment list drives the per-segment ops.
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        let segments = harness.app().variaudio_segments.get();
+        assert!(
+            !segments.is_empty(),
+            "analysis must mirror segments for the cycler"
+        );
+        let seg_total = segments.len();
+        let button = harness
+            .find_button("SEG+")
+            .expect("next segment button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(harness.app().variaudio_cursor.get(), 1 % seg_total);
+        let button = harness
+            .find_button("QNTZ")
+            .expect("quantize button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio quantized:"),
+            "segment quantize must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("FLATTEN")
+            .expect("flatten button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio flattened:"),
+            "segment flatten must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("ALL")
+            .expect("all-segments toggle must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(harness.app().variaudio_all.get());
+        let button = harness
+            .find_button("QNTZ")
+            .expect("quantize button must repaint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio quantized:"),
+            "all-segments quantize must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

@@ -3818,6 +3818,17 @@ impl HirariCore {
         })
     }
 
+    /// Snapshots the region's VariAudio segments as
+    /// `(start_seconds, end_seconds, detected_pitch_cents, pitch_offset_cents)`
+    /// in store order. Empty after analysis-free regions and clears.
+    pub fn region_audio_note_segments(&self, tid: u32, rid: u32) -> Vec<(f64, f64, f64, f64)> {
+        if tid == 0 || rid == 0 {
+            return Vec::new();
+        }
+        self.engine_opt()
+            .map_or_else(Vec::new, |engine| engine.region_audio_note_segments(tid, rid))
+    }
+
     pub fn finalize_region_audio_note_analysis(&self, tid: u32, rid: u32) -> bool {
         let finalized = self
             .engine_opt()
