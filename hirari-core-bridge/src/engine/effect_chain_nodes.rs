@@ -315,6 +315,21 @@ impl ChainNode {
         }
     }
 
+    /// Records the live-session request for sandbox nodes.
+    pub fn set_ara_session(
+        &self,
+        enabled: bool,
+        sample_count: u64,
+        sample_rate: f64,
+        channels: u32,
+    ) -> bool {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.set_ara_session(enabled, sample_count, sample_rate, channels)
+        } else {
+            false
+        }
+    }
+
     pub fn latency_samples(&self) -> u32 {
         match &self.kind {
             NodeKind::Internal(host) => unsafe { hirari_native_plugin_host_latency_samples(*host) },

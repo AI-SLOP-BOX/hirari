@@ -48,7 +48,7 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 8;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 9;
 
 /// Frames in one host-published ARA audio window (see
 /// [`SharedAudioBlock::publish_ara_audio_window`]).
@@ -140,6 +140,16 @@ pub struct SharedAudioBlock {
     pub ara_audio_frames: AtomicU32,
     pub ara_audio_channels: AtomicU32,
     pub ara_audio_samples: core::cell::UnsafeCell<[[f32; MAX_FRAMES]; MAX_CHANNELS]>,
+    /// Live ARA session request (protocol v9): the host describes the
+    /// bound region's source here and the worker binds a document
+    /// controller at load when `ara_session_enabled` is set. Binding
+    /// happens once at load, so changes apply on the next restart;
+    /// `ara_session_active` is published by the worker after load.
+    pub ara_source_sample_count: AtomicU64,
+    pub ara_source_sample_rate_bits: AtomicU64,
+    pub ara_source_channels: AtomicU32,
+    pub ara_session_enabled: AtomicU32,
+    pub ara_session_active: AtomicU32,
 }
 
 impl SharedAudioBlock {
@@ -182,6 +192,25 @@ impl SharedAudioBlock {
         self.ara_audio_sequence.fetch_add(1, Ordering::Release);
         frames as u32
     }
+
+    /// Describes the region source for the worker's live ARA session
+    /// and enables or disables bind-at-load. Metadata lands first;
+    /// the enabled flag publishes last with Release ordering.
+    pub fn set_ara_session(
+        &self,
+        enabled: bool,
+        sample_count: u64,
+        sample_rate: f64,
+        channels: u32,
+    ) {
+        self.ara_source_sample_count
+            .store(sample_count, Ordering::Relaxed);
+        self.ara_source_sample_rate_bits
+            .store(sample_rate.to_bits(), Ordering::Relaxed);
+        self.ara_source_channels.store(channels, Ordering::Relaxed);
+        self.ara_session_enabled
+            .store(u32::from(enabled), Ordering::Release);
+    }
 }
 
 // The host allocates exactly this many bytes for the mailbox, so a layout
@@ -212,6 +241,13 @@ const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_start_fr
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_frames) == 9_208_216);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_channels) == 9_208_220);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_samples) == 9_208_224);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_source_sample_count) == 9_273_760);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_source_sample_rate_bits) == 9_273_768);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_source_channels) == 9_273_776);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_session_enabled) == 9_273_780);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_session_active) == 9_273_784);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 
@@ -247,5 +283,25 @@ mod tests {
         let published = block.publish_ara_audio_window(0, 2, &[1.0, 2.0, 3.0], &[4.0, 5.0]);
         assert_eq!(published, 2);
         assert_eq!(planes[1][1], 5.0);
+    }
+
+    #[test]
+    fn ara_session_metadata_publishes_before_enable() {
+        use core::sync::atomic::Ordering;
+        let block: Box<SharedAudioBlock> = unsafe { Box::new_zeroed().assume_init() };
+        assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 0);
+        block.set_ara_session(true, 240_000, 48_000.0, 2);
+        assert_eq!(
+            block.ara_source_sample_count.load(Ordering::Acquire),
+            240_000
+        );
+        assert_eq!(
+            f64::from_bits(block.ara_source_sample_rate_bits.load(Ordering::Acquire)),
+            48_000.0
+        );
+        assert_eq!(block.ara_source_channels.load(Ordering::Acquire), 2);
+        assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 1);
+        block.set_ara_session(false, 0, 0.0, 0);
+        assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 0);
     }
 }

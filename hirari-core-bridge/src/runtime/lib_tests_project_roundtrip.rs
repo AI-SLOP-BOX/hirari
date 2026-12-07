@@ -4957,6 +4957,39 @@ fn ara2_publish_region_audio_window_validates_and_reports_missing_slot() {
     assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
 }
 
+// ARA2 live-session request: invalid ids refuse, unknown regions
+// refuse, and a track without a sandbox plug-in reports the missing
+// slot (the request would otherwise land in the worker mailbox).
+#[test]
+fn ara2_bind_session_validates_and_reports_missing_slot() {
+    let fixture = CoreProjectLoadFixture::new("ara2-bind-session");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-session-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_session_json(audio, 0, 0)).unwrap();
+    assert_eq!(invalid["code"], "invalid_ara2_audio_request");
+
+    let missing_region: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_session_json(audio, 0, 999)).unwrap();
+    assert_eq!(missing_region["code"], "ara2_source_unavailable");
+
+    let missing_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_bind_session_json(audio, 0, region_id)).unwrap();
+    assert_eq!(missing_slot["ok"], false);
+    assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
+
+    let unbind_missing_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_unbind_session_json(audio, 0, region_id)).unwrap();
+    assert_eq!(unbind_missing_slot["code"], "ara2_sandbox_slot_unavailable");
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]

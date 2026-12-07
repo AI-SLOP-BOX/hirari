@@ -27,6 +27,14 @@ extern "C" {
         max_frames: u32,
         midi_instrument: *mut bool,
     ) -> *mut c_void;
+    fn hirari_worker_vst3_load_with_mailbox(
+        path: *const c_char,
+        sample_rate: f64,
+        max_frames: u32,
+        mailbox: *mut c_void,
+        midi_instrument: *mut bool,
+    ) -> *mut c_void;
+    fn hirari_worker_vst3_ara_session_active(instance: *mut c_void) -> bool;
     fn hirari_worker_vst3_destroy(instance: *mut c_void);
     fn hirari_worker_vst3_latency(instance: *mut c_void) -> u32;
     fn hirari_worker_vst3_parameter_count(instance: *mut c_void) -> u32;
@@ -806,7 +814,13 @@ pub unsafe fn worker_entry(argc: i32, argv: *const *const c_char) -> i32 {
     #[cfg(vst3_sdk)]
     if formats & 2 != 0 {
         context.vst3_instance = unsafe {
-            hirari_worker_vst3_load(plugin_path, sample_rate, max_frames, &mut midi_instrument)
+            hirari_worker_vst3_load_with_mailbox(
+                plugin_path,
+                sample_rate,
+                max_frames,
+                context.mailbox.cast::<c_void>(),
+                &mut midi_instrument,
+            )
         };
         if context.vst3_instance.is_null() {
             unsafe { send_status(status_fd, ERROR_INSTANCE) };
@@ -957,6 +971,18 @@ pub unsafe fn worker_entry(argc: i32, argv: *const *const c_char) -> i32 {
         (*context.mailbox)
             .plugin_latency_samples
             .store(latency_samples, Ordering::Release);
+    }
+    // Publish whether the live ARA session bound, so the host can
+    // report bind state without a control round-trip.
+    #[cfg(vst3_sdk)]
+    let ara_session_active = !context.vst3_instance.is_null()
+        && unsafe { hirari_worker_vst3_ara_session_active(context.vst3_instance) };
+    #[cfg(not(vst3_sdk))]
+    let ara_session_active = false;
+    unsafe {
+        (*context.mailbox)
+            .ara_session_active
+            .store(u32::from(ara_session_active), Ordering::Release);
     }
     debug_log("sending ready");
     if !unsafe { send_status(status_fd, STATUS_READY) } {

@@ -35,6 +35,31 @@
 #include "ARAVST3.h"
 #endif
 
+namespace {
+// Mailbox attached by the Runtime for the duration of a process call,
+// probe session, or session bind; nullptr selects the synthesized-tone
+// fallback in the ARA reader. The worker is single-threaded across
+// these entry points, so a plain pointer plus atomic counters is
+// sufficient. Declared outside the ARA guard so the plain VST3
+// process path can attach without the ARA headers.
+Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* g_araMailbox = nullptr;
+std::atomic<uint64_t> g_araSamplesServed{0};
+std::atomic<uint32_t> g_araSourceChannels{1};
+
+// RAII attachment of the mailbox the audio-access reader serves from;
+// restores the previous attachment on every exit path.
+struct AraMailboxScope {
+    Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* previous;
+    explicit AraMailboxScope(Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* mailbox)
+        : previous(g_araMailbox) {
+        g_araMailbox = mailbox;
+    }
+    ~AraMailboxScope() { g_araMailbox = previous; }
+    AraMailboxScope(const AraMailboxScope&) = delete;
+    AraMailboxScope& operator=(const AraMailboxScope&) = delete;
+};
+} // namespace
+
 #if defined(HIRARI_HAS_ARA_SDK)
 namespace {
 
@@ -54,25 +79,9 @@ ARA::ARAAudioReaderHostRef ARA_CALL araCreateAudioReader(
                            : reinterpret_cast<ARA::ARAAudioReaderHostRef>(20);
 }
 
-// Mailbox attached by the Runtime for the duration of a process call
-// or probe session; nullptr selects the synthesized-tone fallback.
-// The worker is single-threaded across these entry points, so a plain
-// pointer plus an atomic served-counter is sufficient.
-Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* g_araMailbox = nullptr;
-std::atomic<uint64_t> g_araSamplesServed{0};
-
-// RAII attachment of the mailbox the audio-access reader serves from;
-// restores the previous attachment on every exit path.
-struct AraMailboxScope {
-    Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* previous;
-    explicit AraMailboxScope(Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* mailbox)
-        : previous(g_araMailbox) {
-        g_araMailbox = mailbox;
-    }
-    ~AraMailboxScope() { g_araMailbox = previous; }
-    AraMailboxScope(const AraMailboxScope&) = delete;
-    AraMailboxScope& operator=(const AraMailboxScope&) = delete;
-};
+// The mailbox attachment, served counter, and RAII scope live above
+// the ARA guard (see g_araMailbox) so the plain VST3 process path can
+// attach unconditionally.
 
 ARA::ARABool ARA_CALL araReadAudioSamples(ARA::ARAAudioAccessControllerHostRef,
                                           ARA::ARAAudioReaderHostRef readerRef,
@@ -91,28 +100,40 @@ ARA::ARABool ARA_CALL araReadAudioSamples(ARA::ARAAudioAccessControllerHostRef,
         mailbox ? mailbox->araAudioStartFrame.load(std::memory_order_acquire) : 0;
     const uint64_t windowFrames =
         mailbox ? mailbox->araAudioFrames.load(std::memory_order_acquire) : 0;
+    const uint32_t windowChannels =
+        mailbox ? mailbox->araAudioChannels.load(std::memory_order_acquire) : 1;
+    // The buffers array carries one entry per declared source channel;
+    // sessions publish that count in g_araSourceChannels at bind time.
+    const uint32_t sourceChannels =
+        std::max<uint32_t>(1, g_araSourceChannels.load(std::memory_order_relaxed));
     uint64_t servedNow = 0;
     for (ARA::ARASampleCount index = 0; index < samplesPerChannel; ++index) {
-        double value;
-        if (mailbox) {
-            const uint64_t position = static_cast<uint64_t>(samplePosition + index);
-            if (windowFrames > 0 && position >= windowStart &&
-                position - windowStart < windowFrames) {
-                value = static_cast<double>(
-                    mailbox->araAudioSamples[0][static_cast<size_t>(position - windowStart)]);
-                ++servedNow;
+        const uint64_t position = static_cast<uint64_t>(samplePosition + index);
+        const bool inWindow = mailbox && windowFrames > 0 && position >= windowStart &&
+                              position - windowStart < windowFrames;
+        if (inWindow) ++servedNow;
+        for (uint32_t channel = 0; channel < sourceChannels; ++channel) {
+            if (!buffers[channel]) continue;
+            double value;
+            if (mailbox) {
+                if (inWindow) {
+                    const uint32_t plane = (windowChannels >= 2 && channel == 1) ? 1 : 0;
+                    value = static_cast<double>(mailbox->araAudioSamples[plane]
+                                                           [static_cast<size_t>(position -
+                                                                                 windowStart)]);
+                } else {
+                    value = 0.0;
+                }
             } else {
-                value = 0.0;
+                const double phase = 2.0 * 3.141592653589793 * 440.0 *
+                                     static_cast<double>(position) / kAraFakeSourceRate;
+                value = std::sin(phase) * 0.5;
             }
-        } else {
-            const double phase = 2.0 * 3.141592653589793 * 440.0 *
-                                 static_cast<double>(samplePosition + index) / kAraFakeSourceRate;
-            value = std::sin(phase) * 0.5;
-        }
-        if (is64Bit) {
-            static_cast<double*>(buffers[0])[index] = value;
-        } else {
-            static_cast<float*>(buffers[0])[index] = static_cast<float>(value);
+            if (is64Bit) {
+                static_cast<double*>(buffers[channel])[index] = value;
+            } else {
+                static_cast<float*>(buffers[channel])[index] = static_cast<float>(value);
+            }
         }
     }
     if (servedNow > 0) {
@@ -268,11 +289,13 @@ public:
     Runtime& operator=(const Runtime&) = delete;
     ~Runtime() { shutdown(); }
 
-    bool load(const char* path, double sampleRate, uint32_t maxFrames) {
-        return loadInternal(path, sampleRate, maxFrames, true);
+    bool load(const char* path, double sampleRate, uint32_t maxFrames,
+              SandboxProtocol::SharedAudioBlock* mailbox = nullptr) {
+        return loadInternal(path, sampleRate, maxFrames, true, mailbox);
     }
 
-    bool loadInternal(const char* path, double sampleRate, uint32_t maxFrames, bool activate) {
+    bool loadInternal(const char* path, double sampleRate, uint32_t maxFrames, bool activate,
+                      SandboxProtocol::SharedAudioBlock* mailbox = nullptr) {
         shutdown();
         m_error.clear();
         if (!path || *path == '\0' || !std::isfinite(sampleRate) || sampleRate <= 0.0 || maxFrames == 0)
@@ -308,6 +331,15 @@ public:
             // IPlugInEntryPoint2::bindToDocumentControllerWithRoles).
             return true;
         }
+#if defined(HIRARI_HAS_ARA_SDK)
+        // Live session: a host-enabled mailbox binds the document
+        // controller now (before activation, per the ARA contract);
+        // any bind failure falls back to plain VST3 processing.
+        if (mailbox && mailbox->araSessionEnabled.load(std::memory_order_acquire) != 0) {
+            AraMailboxScope araScope(mailbox);
+            (void)startAraSession(mailbox);
+        }
+#endif
         return activateForRender();
     }
 
@@ -376,6 +408,7 @@ public:
         // window for the whole session (nullptr keeps the tone).
         AraMailboxScope araScope(mailbox);
         g_araSamplesServed.store(0, std::memory_order_relaxed);
+        g_araSourceChannels.store(1, std::memory_order_relaxed);
         auto entryPoint = araEntryPoint();
         const ARA::ARAFactory* factory = entryPoint ? entryPoint->getFactory() : nullptr;
         if (!factory || !factory->factoryID) {
@@ -595,6 +628,213 @@ public:
 #endif
     }
 
+#if defined(HIRARI_HAS_ARA_SDK)
+    bool araSessionActive() const noexcept { return m_araSessionActive; }
+#else
+    bool araSessionActive() const noexcept { return false; }
+#endif
+
+#if defined(HIRARI_HAS_ARA_SDK)
+    // Live ARA session: creates the bound region's document from the
+    // host-published mailbox metadata and binds this instance with
+    // the playback renderer role primary (editor renderer/view roles
+    // requested too; view creation awaits host window embedding).
+    // Returns false without disturbing plain VST3 processing.
+    bool startAraSession(SandboxProtocol::SharedAudioBlock* mailbox) {
+        if (m_araSessionActive || !mailbox || !m_component) return false;
+        uint64_t sampleCount = mailbox->araSourceSampleCount.load(std::memory_order_acquire);
+        if (sampleCount == 0) sampleCount = static_cast<uint64_t>(kAraFakeSourceSamples);
+        const uint64_t rateBits = mailbox->araSourceSampleRateBits.load(std::memory_order_acquire);
+        double rate = 0.0;
+        std::memcpy(&rate, &rateBits, sizeof(rate));
+        if (!std::isfinite(rate) || rate < 8000.0 || rate > 384000.0) rate = kAraFakeSourceRate;
+        const uint32_t metaChannels = mailbox->araSourceChannels.load(std::memory_order_acquire);
+        const uint32_t channels = metaChannels >= 2 ? 2 : 1;
+
+        m_araEntryPoint = araEntryPoint();
+        if (!m_araEntryPoint) return false;
+        const ARA::ARAFactory* factory = m_araEntryPoint->getFactory();
+        if (!factory || !factory->factoryID) {
+            m_araEntryPoint = nullptr;
+            return false;
+        }
+        m_araFactory = factory;
+        const uint32_t desired = std::clamp<uint32_t>(
+            static_cast<uint32_t>(ARA::kARAAPIGeneration_2_0_Final),
+            static_cast<uint32_t>(factory->lowestSupportedApiGeneration),
+            static_cast<uint32_t>(factory->highestSupportedApiGeneration));
+        ARA::ARAInterfaceConfiguration configuration{};
+        configuration.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAInterfaceConfiguration, assertFunctionAddress);
+        configuration.desiredApiGeneration = static_cast<ARA::ARAAPIGeneration>(desired);
+        configuration.assertFunctionAddress = nullptr;
+        factory->initializeARAWithConfiguration(&configuration);
+
+        ARA::ARADocumentControllerHostInstance hostInstance{};
+        hostInstance.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentControllerHostInstance, playbackControllerInterface);
+        hostInstance.audioAccessControllerHostRef =
+            reinterpret_cast<ARA::ARAAudioAccessControllerHostRef>(10);
+        hostInstance.audioAccessControllerInterface = &kAraAudioAccessInterface;
+        hostInstance.archivingControllerHostRef =
+            reinterpret_cast<ARA::ARAArchivingControllerHostRef>(11);
+        hostInstance.archivingControllerInterface = &kAraArchivingInterface;
+        hostInstance.contentAccessControllerHostRef =
+            reinterpret_cast<ARA::ARAContentAccessControllerHostRef>(12);
+        hostInstance.contentAccessControllerInterface = &kAraContentAccessInterface;
+        hostInstance.modelUpdateControllerHostRef =
+            reinterpret_cast<ARA::ARAModelUpdateControllerHostRef>(13);
+        hostInstance.modelUpdateControllerInterface = &kAraModelUpdateInterface;
+        hostInstance.playbackControllerHostRef = nullptr;
+        hostInstance.playbackControllerInterface = nullptr;
+
+        ARA::ARADocumentProperties documentProperties{};
+        documentProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentProperties, name);
+        documentProperties.name = "Hirari document";
+        m_araDocument =
+            factory->createDocumentControllerWithDocument(&hostInstance, &documentProperties);
+        if (!m_araDocument || !m_araDocument->documentControllerInterface) {
+            stopAraSession();
+            return false;
+        }
+        const auto* documentInterface = m_araDocument->documentControllerInterface;
+        m_araDocumentRef = m_araDocument->documentControllerRef;
+
+        documentInterface->beginEditing(m_araDocumentRef);
+        ARA::ARAMusicalContextProperties contextProperties{};
+        contextProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAMusicalContextProperties, color);
+        m_araContextRef = documentInterface->createMusicalContext(
+            m_araDocumentRef, reinterpret_cast<ARA::ARAMusicalContextHostRef>(3), &contextProperties);
+        ARA::ARARegionSequenceProperties sequenceProperties{};
+        sequenceProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARARegionSequenceProperties, color);
+        sequenceProperties.name = "Track 1";
+        sequenceProperties.musicalContextRef = m_araContextRef;
+        m_araSequenceRef = documentInterface->createRegionSequence(
+            m_araDocumentRef, reinterpret_cast<ARA::ARARegionSequenceHostRef>(4),
+            &sequenceProperties);
+        ARA::ARAAudioSourceProperties sourceProperties{};
+        sourceProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAAudioSourceProperties, merits64BitSamples);
+        sourceProperties.name = "Hirari source";
+        sourceProperties.persistentID = "hirariSourceID";
+        sourceProperties.sampleCount = static_cast<ARA::ARASampleCount>(sampleCount);
+        sourceProperties.sampleRate = rate;
+        sourceProperties.channelCount = static_cast<ARA::ARAInt32>(channels);
+        sourceProperties.merits64BitSamples = ARA::kARAFalse;
+        sourceProperties.channelArrangementDataType = ARA::kARAChannelArrangementUndefined;
+        sourceProperties.channelArrangement = nullptr;
+        m_araSourceRef = documentInterface->createAudioSource(
+            m_araDocumentRef, reinterpret_cast<ARA::ARAAudioSourceHostRef>(1), &sourceProperties);
+        ARA::ARAAudioModificationProperties modificationProperties{};
+        modificationProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAAudioModificationProperties, persistentID);
+        modificationProperties.name = "Hirari modification";
+        modificationProperties.persistentID = "hirariModificationID";
+        m_araModificationRef = documentInterface->createAudioModification(
+            m_araDocumentRef, m_araSourceRef,
+            reinterpret_cast<ARA::ARAAudioModificationHostRef>(2), &modificationProperties);
+        const double durationSeconds =
+            rate > 0.0 ? static_cast<double>(sampleCount) / rate : 0.0;
+        ARA::ARAPlaybackRegionProperties playbackProperties{};
+        playbackProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAPlaybackRegionProperties, color);
+        playbackProperties.transformationFlags = ARA::kARAPlaybackTransformationNoChanges;
+        playbackProperties.startInModificationTime = 0.0;
+        playbackProperties.durationInModificationTime = durationSeconds;
+        playbackProperties.startInPlaybackTime = 0.0;
+        playbackProperties.durationInPlaybackTime = durationSeconds;
+        playbackProperties.regionSequenceRef = m_araSequenceRef;
+        playbackProperties.name = "Hirari playback region";
+        m_araPlaybackRef = documentInterface->createPlaybackRegion(
+            m_araDocumentRef, m_araModificationRef,
+            reinterpret_cast<ARA::ARAPlaybackRegionHostRef>(5), &playbackProperties);
+        documentInterface->endEditing(m_araDocumentRef);
+        documentInterface->enableAudioSourceSamplesAccess(m_araDocumentRef, m_araSourceRef,
+                                                          ARA::kARATrue);
+
+        const ARA::ARAPlugInExtensionInstance* bound = nullptr;
+        {
+            ARA::IPlugInEntryPoint2* rawEntryPoint2 = nullptr;
+            if (m_component->queryInterface(ARA::IPlugInEntryPoint2::iid,
+                                             reinterpret_cast<void**>(&rawEntryPoint2)) ==
+                    Steinberg::kResultOk &&
+                rawEntryPoint2) {
+                m_araEntryPoint2 =
+                    Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint2>(rawEntryPoint2);
+                bound = m_araEntryPoint2->bindToDocumentControllerWithRoles(
+                    m_araDocumentRef,
+                    static_cast<ARA::ARAPlugInInstanceRoleFlags>(
+                        ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole |
+                        ARA::kARAEditorViewRole),
+                    ARA::kARAPlaybackRendererRole);
+            } else {
+                bound = m_araEntryPoint->bindToDocumentController(m_araDocumentRef);
+            }
+        }
+        if (!bound) {
+            stopAraSession();
+            return false;
+        }
+        m_araBound = bound;
+        m_araSessionActive = true;
+        g_araSourceChannels.store(channels, std::memory_order_relaxed);
+        // Attach while rendering is still disabled (bind-time order).
+        if (bound->playbackRendererInterface) {
+            bound->playbackRendererInterface->addPlaybackRegion(
+                bound->playbackRendererRef, m_araPlaybackRef);
+        }
+        return true;
+    }
+
+    // Tears the live session down in MiniHost order. Safe to call when
+    // no session (or a partially built one) exists.
+    void stopAraSession() {
+        const ARA::ARADocumentControllerInterface* documentInterface =
+            m_araDocument ? m_araDocument->documentControllerInterface : nullptr;
+        if (m_araBound && m_araBound->playbackRendererInterface && m_araPlaybackRef) {
+            m_araBound->playbackRendererInterface->removePlaybackRegion(
+                m_araBound->playbackRendererRef, m_araPlaybackRef);
+        }
+        if (documentInterface && m_araDocumentRef) {
+            documentInterface->enableAudioSourceSamplesAccess(m_araDocumentRef, m_araSourceRef,
+                                                              ARA::kARAFalse);
+            documentInterface->beginEditing(m_araDocumentRef);
+            if (m_araPlaybackRef)
+                documentInterface->destroyPlaybackRegion(m_araDocumentRef, m_araPlaybackRef);
+            if (m_araModificationRef)
+                documentInterface->destroyAudioModification(m_araDocumentRef,
+                                                            m_araModificationRef);
+            if (m_araSourceRef)
+                documentInterface->destroyAudioSource(m_araDocumentRef, m_araSourceRef);
+            if (m_araSequenceRef)
+                documentInterface->destroyRegionSequence(m_araDocumentRef, m_araSequenceRef);
+            if (m_araContextRef)
+                documentInterface->destroyMusicalContext(m_araDocumentRef, m_araContextRef);
+            documentInterface->endEditing(m_araDocumentRef);
+            documentInterface->destroyDocumentController(m_araDocumentRef);
+        }
+        if (m_araFactory) {
+            m_araFactory->uninitializeARA();
+        }
+        m_araEntryPoint2 = nullptr;
+        m_araEntryPoint = nullptr;
+        m_araFactory = nullptr;
+        m_araDocument = nullptr;
+        m_araBound = nullptr;
+        m_araDocumentRef = nullptr;
+        m_araContextRef = nullptr;
+        m_araSequenceRef = nullptr;
+        m_araSourceRef = nullptr;
+        m_araModificationRef = nullptr;
+        m_araPlaybackRef = nullptr;
+        m_araSessionActive = false;
+        g_araSourceChannels.store(1, std::memory_order_relaxed);
+    }
+#endif
+
     uint32_t latencySamples() const noexcept {
         if (!m_ready || !m_processor) return 0;
         const auto latency = m_processor->getLatencySamples();
@@ -693,6 +933,31 @@ public:
             m_error = "VST3 process precondition failed";
             return false;
         }
+#if defined(HIRARI_HAS_ARA_SDK)
+        if (m_araSessionActive) {
+            // ARA playback rendering reads the transport context on
+            // every block; publish a minimal valid one advancing with
+            // the block count (120 bpm, 4/4 like the probe session).
+            Steinberg::Vst::ProcessContext& context = m_araProcessContext;
+            context.state = Steinberg::Vst::ProcessContext::kPlaying |
+                            Steinberg::Vst::ProcessContext::kTempoValid |
+                            Steinberg::Vst::ProcessContext::kTimeSigValid |
+                            Steinberg::Vst::ProcessContext::kBarPositionValid |
+                            Steinberg::Vst::ProcessContext::kProjectTimeMusicValid;
+            context.sampleRate = m_sampleRate;
+            context.tempo = 120.0;
+            context.timeSigNumerator = 4;
+            context.timeSigDenominator = 4;
+            context.projectTimeSamples = static_cast<Steinberg::int64>(m_transportSamples);
+            context.projectTimeMusic = m_sampleRate > 0.0
+                                           ? static_cast<double>(m_transportSamples) /
+                                                 m_sampleRate * 2.0
+                                           : 0.0;
+            context.barPositionMusic = std::floor(context.projectTimeMusic / 4.0) * 4.0;
+            m_processData.processContext = &context;
+            m_transportSamples += frames;
+        }
+#endif
         m_processData.numSamples = static_cast<Steinberg::int32>(frames);
         // Parameter changes arrive through the same bounded worker mailbox as
         // CLAP/AU.  Apply them on the sandbox worker immediately before the
@@ -1029,6 +1294,10 @@ private:
             m_processor->setProcessing(false);
             m_component->setActive(false);
         }
+#if defined(HIRARI_HAS_ARA_SDK)
+        stopAraSession();
+#endif
+        m_transportSamples = 0;
         m_ready = false;
         m_processor = nullptr;
         m_controller = nullptr;
@@ -1058,6 +1327,22 @@ private:
     Steinberg::FUnknownPtr<Steinberg::Vst::IAudioProcessor> m_processor;
     Steinberg::FUnknownPtr<Steinberg::Vst::IEditController> m_controller;
     Steinberg::Vst::HostProcessData m_processData;
+#if defined(HIRARI_HAS_ARA_SDK)
+    Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint> m_araEntryPoint;
+    Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint2> m_araEntryPoint2;
+    const ARA::ARAFactory* m_araFactory = nullptr;
+    const ARA::ARADocumentControllerInstance* m_araDocument = nullptr;
+    const ARA::ARAPlugInExtensionInstance* m_araBound = nullptr;
+    ARA::ARADocumentControllerRef m_araDocumentRef = nullptr;
+    ARA::ARAMusicalContextRef m_araContextRef = nullptr;
+    ARA::ARARegionSequenceRef m_araSequenceRef = nullptr;
+    ARA::ARAAudioSourceRef m_araSourceRef = nullptr;
+    ARA::ARAAudioModificationRef m_araModificationRef = nullptr;
+    ARA::ARAPlaybackRegionRef m_araPlaybackRef = nullptr;
+    bool m_araSessionActive = false;
+#endif
+    Steinberg::Vst::ProcessContext m_araProcessContext{};
+    uint64_t m_transportSamples = 0;
 #if HIRARI_HAS_VST3_PARAMETER_CHANGES
     Steinberg::Vst::ParameterChanges m_parameterChanges{SandboxProtocol::kMaxParameterChanges};
 #endif

@@ -178,6 +178,7 @@ impl HirariCore {
             "audio_bridge": "mailbox-window",
             "audio_window_frames": hirari_plugin_protocol::mailbox::MAX_ARA_AUDIO_FRAMES,
             "audio_block_protocol": hirari_plugin_protocol::mailbox::AUDIO_BLOCK_PROTOCOL_VERSION,
+            "session_mode": "bind-at-load",
             "verified": false,
         })
         .to_string()
@@ -329,6 +330,98 @@ impl HirariCore {
             "frames": frames,
             "channels": channels,
         }).to_string()
+    }
+
+    /// Records (or clears) the live-session request for the track's
+    /// sandbox plug-in at `plugin_index`, with the region's source
+    /// metadata. The worker binds its document controller at load,
+    /// so the change takes effect on the next worker restart.
+    fn ara2_set_session_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+        enabled: bool,
+    ) -> String {
+        if track_id == 0 || region_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let channels = engine.get_region_channel_count(track_id, region_id);
+        let sample_rate = engine.get_region_sample_rate(track_id, region_id);
+        let sample_count = engine.get_region_source_frame_count(track_id, region_id);
+        if channels == 0 || channels > 2 || !sample_rate.is_finite() || sample_rate <= 0.0 || sample_count == 0 {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        }
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_set_ara_session,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+        };
+        let mut applied = false;
+        let mut slot_found = false;
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
+                slot_found = true;
+                applied = unsafe {
+                    hirari_effect_chain_sandbox_set_ara_session(
+                        chain,
+                        slot,
+                        u8::from(enabled),
+                        sample_count,
+                        sample_rate,
+                        channels,
+                    )
+                };
+                break;
+            }
+        }
+        if !slot_found {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"}).to_string();
+        }
+        if !applied {
+            return serde_json::json!({"ok": false, "code": "ara2_session_publish_failed"}).to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": if enabled { "ara2_bind_session" } else { "ara2_unbind_session" },
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "region_id": region_id,
+            "sample_count": sample_count,
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "binds_on": "worker_restart",
+        }).to_string()
+    }
+
+    /// Enables the worker's live ARA session for the region on the
+    /// next worker restart (see `ara2_set_session_json`).
+    pub fn ara2_bind_session_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+    ) -> String {
+        self.ara2_set_session_json(track_id, plugin_index, region_id, true)
+    }
+
+    /// Disables the worker's live ARA session on the next restart.
+    pub fn ara2_unbind_session_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+    ) -> String {
+        self.ara2_set_session_json(track_id, plugin_index, region_id, false)
     }
 
     /// Binds the ARA2 endpoint to a live engine region, taking its

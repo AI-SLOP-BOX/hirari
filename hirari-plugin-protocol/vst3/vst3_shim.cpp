@@ -44,6 +44,26 @@ extern "C" void* hirari_worker_vst3_load(const char* path, double sampleRate,
     return runtime.release();
 }
 
+// Live-path load: the mailbox carries the host's ARA session request
+// (enabled flag + source metadata at protocol v9); the adapter binds
+// a persistent document session before activation when enabled.
+extern "C" void* hirari_worker_vst3_load_with_mailbox(const char* path, double sampleRate,
+                                                      uint32_t maxFrames, void* mailbox,
+                                                      bool* midiInstrument) {
+    auto runtime = std::make_unique<Hirari::Core::Plugins::SandboxVST3::Runtime>();
+    if (!runtime->load(path, sampleRate, maxFrames,
+                       static_cast<Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock*>(
+                           mailbox)))
+        return nullptr;
+    if (midiInstrument) *midiInstrument = runtime->isMidiInstrument();
+    return runtime.release();
+}
+
+extern "C" bool hirari_worker_vst3_ara_session_active(void* instance) {
+    auto* runtime = static_cast<Hirari::Core::Plugins::SandboxVST3::Runtime*>(instance);
+    return runtime && runtime->araSessionActive();
+}
+
 extern "C" bool hirari_worker_vst3_ara_factory_info(void* instance, char* outId,
                                                     uint32_t capacity, uint32_t* lowest,
                                                     uint32_t* highest) {

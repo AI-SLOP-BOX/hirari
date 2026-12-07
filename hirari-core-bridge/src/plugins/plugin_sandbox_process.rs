@@ -502,6 +502,33 @@ impl SandboxHost {
         true
     }
 
+    /// Records the live-session request (bound region's source
+    /// metadata + enable) in the mailbox. The worker binds at load, so
+    /// changes take effect on the next worker restart.
+    pub(in crate::plugin_sandbox_host) fn set_ara_session(
+        &self,
+        enabled: bool,
+        sample_count: u64,
+        sample_rate: f64,
+        channels: u32,
+    ) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
+        // SAFETY: `access` pins the mapping; see mailbox.rs ordering.
+        unsafe { (*access.ptr).set_ara_session(enabled, sample_count, sample_rate, channels) };
+        true
+    }
+
+    /// Whether the running worker bound its live ARA session at load.
+    pub(in crate::plugin_sandbox_host) fn ara_session_active(&self) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
+        // SAFETY: `access` pins the mapping for this read.
+        unsafe { (*access.ptr).ara_session_active.load(Ordering::Acquire) != 0 }
+    }
+
     pub(in crate::plugin_sandbox_host) fn set_state(&self, data: &[u8]) -> bool {
         let mut control = lock_control(&self.control);
         let mut state = lock_control(&self.state);

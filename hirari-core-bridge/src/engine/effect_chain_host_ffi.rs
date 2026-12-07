@@ -535,6 +535,29 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_publish_ara_window(
     sandbox.publish_ara_audio_window(start_frame, channels, left_slice, right_slice)
 }
 
+/// Records the live-session request for one slot's worker mailbox.
+/// The worker binds at load, so this takes effect on next restart.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_set_ara_session(
+    state: *mut c_void,
+    slot: usize,
+    enabled: u8,
+    sample_count: u64,
+    sample_rate: f64,
+    channels: u32,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    sandbox.set_ara_session(enabled != 0, sample_count, sample_rate, channels)
+}
+
 /// Restarts one worker. `record_success` distinguishes the explicit user
 /// restart from the retry path, which also clears the path's scan-cache fault.
 #[no_mangle]

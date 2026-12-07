@@ -204,6 +204,23 @@ use crate::plugin_sandbox_status_text::{
                 .publish_ara_audio_window(start_frame, channels, left, right)
         }
 
+        /// Records the live-session request; binds on next restart.
+        pub fn set_ara_session(
+            &self,
+            enabled: bool,
+            sample_count: u64,
+            sample_rate: f64,
+            channels: u32,
+        ) -> bool {
+            self.host
+                .set_ara_session(enabled, sample_count, sample_rate, channels)
+        }
+
+        /// Whether this node's worker bound its live ARA session.
+        pub fn ara_session_active(&self) -> bool {
+            self.host.ara_session_active()
+        }
+
         /// One realtime block. A false return tells the chain traversal to keep
         /// the block silent; MIDI the worker already consumed is cleared.
         pub fn process(&self, audio: &BlockAudio, midi: &mut MidiView) -> bool {
