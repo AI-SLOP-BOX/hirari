@@ -67,12 +67,19 @@ impl HirariAmeApp {
         let beats = self.timeline_end_beats.get().max(16.0) as f64;
         let geometry = TempoGraphGeometry::local(width, height, beats);
         let selected = self.tempo_event_selected.get() as usize;
+        // Scene coordinates are absolute window pixels: every painted
+        // point must be offset by the canvas origin. Pointer events
+        // arrive canvas-local, so hit testing stays un-offset.
+        let origin_x = f64::from(bounds.x);
+        let origin_y = f64::from(bounds.y);
+        let px = |x: f64| origin_x + x;
+        let py = |y: f64| origin_y + y;
         scene.fill(
             Fill::NonZero,
             Affine::IDENTITY,
             themed(context.theme().background, 255),
             None,
-            &Rect::new(0.0, 0.0, width, height),
+            &Rect::new(origin_x, origin_y, origin_x + width, origin_y + height),
         );
         // BPM rails: labelled gridlines at console-friendly tempos.
         let grid = Stroke::new(0.5);
@@ -81,20 +88,20 @@ impl HirariAmeApp {
             scene.stroke(
                 &grid,
                 Affine::IDENTITY,
-                Color::from_rgba8(57, 54, 77, 110),
+                Color::from_rgba8(84, 88, 98, 170),
                 None,
-                &Line::new((geometry.left, y), (geometry.right, y)),
+                &Line::new((px(geometry.left), py(y)), (px(geometry.right), py(y))),
             );
             context.draw_text_in_rect(
                 scene,
                 &bounds,
                 &format!("{bpm:.0}"),
-                geometry.right - 18.0,
-                y - 5.0,
+                origin_x + geometry.right - 18.0,
+                origin_y + y - 5.0,
                 18.0,
                 10.0,
                 8.0,
-                Color::from_rgba8(122, 116, 160, 170),
+                Color::from_rgba8(150, 154, 162, 205),
                 None,
                 CanvasTextVAlign::Center,
             );
@@ -111,12 +118,12 @@ impl HirariAmeApp {
             let x1 = geometry.x_at_beat(*next_beat);
             let y1 = geometry.y_at_bpm(*next_bpm);
             let mut segment = vello::kurbo::BezPath::new();
-            segment.move_to((x0, y0));
+            segment.move_to((px(x0), py(y0)));
             if *ramp {
-                segment.line_to((x1, y1));
+                segment.line_to((px(x1), py(y1)));
             } else {
-                segment.line_to((x1, y0));
-                segment.line_to((x1, y1));
+                segment.line_to((px(x1), py(y0)));
+                segment.line_to((px(x1), py(y1)));
             }
             scene.stroke(
                 &curve,
@@ -131,7 +138,8 @@ impl HirariAmeApp {
             let x = geometry.x_at_beat(*beat);
             let y = geometry.y_at_bpm(*bpm);
             let is_selected = index == selected;
-            let node = vello::kurbo::Circle::new((x, y), if is_selected { 5.5 } else { 4.0 });
+            let node =
+                vello::kurbo::Circle::new((px(x), py(y)), if is_selected { 5.5 } else { 4.0 });
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
@@ -153,7 +161,8 @@ impl HirariAmeApp {
                 );
             }
             if *ramp {
-                let flag = RoundedRect::new(x - 2.0, y + 6.0, x + 2.0, y + 11.0, 1.0);
+                let flag =
+                    RoundedRect::new(px(x) - 2.0, py(y) + 6.0, px(x) + 2.0, py(y) + 11.0, 1.0);
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
@@ -170,7 +179,10 @@ impl HirariAmeApp {
             Affine::IDENTITY,
             Color::from_rgba8(240, 240, 255, 120),
             None,
-            &Line::new((playhead_x, geometry.top), (playhead_x, geometry.bottom)),
+            &Line::new(
+                (px(playhead_x), py(geometry.top)),
+                (px(playhead_x), py(geometry.bottom)),
+            ),
         );
     }
 
