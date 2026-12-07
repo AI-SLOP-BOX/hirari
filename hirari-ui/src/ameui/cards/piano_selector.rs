@@ -902,15 +902,20 @@ impl HirariAmeApp {
             piano_tool_buttons.push(button.into());
         }
         let picker_width = self.viewport_width.get().saturating_sub(48).max(480);
+        // The tool row outgrows even a 1600px viewport, and a
+        // HorizontalScrollView clips it with no visible affordance
+        // (the last buttons were simply cut off). Wrap tools onto two
+        // rows instead so every button is always reachable.
+        let tool_split = (piano_tool_buttons.len() + 1) / 2;
+        let mut tool_row_one = piano_tool_buttons;
+        let tool_row_two = tool_row_one.split_off(tool_split.min(tool_row_one.len()));
         let piano_selector = View::Card(vec![View::VStack(vec![
             View::HorizontalScrollView {
                 width: picker_width,
                 children: vec![View::HStack(track_buttons)],
             },
-            View::HorizontalScrollView {
-                width: picker_width,
-                children: vec![View::HStack(piano_tool_buttons)],
-            },
+            View::HStack(tool_row_one),
+            View::HStack(tool_row_two),
         ])]);
 
         piano_selector
