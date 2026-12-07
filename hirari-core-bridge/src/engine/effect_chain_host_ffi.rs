@@ -628,6 +628,80 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_copy_ara_note_segments(
     copied
 }
 
+/// Caches a persisted ARA archive on one slot for restore at the
+/// next worker start. `id` may be null (treated as empty).
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_set_ara_archive(
+    state: *mut c_void,
+    slot: usize,
+    id: *const c_char,
+    bytes: *const u8,
+    len: u32,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    if len > 0 && bytes.is_null() {
+        return false;
+    }
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    let id_str = if id.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned()
+    };
+    let slice: &[u8] = if len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(bytes, len as usize) }
+    };
+    sandbox.set_ara_archive(&id_str, slice)
+}
+
+/// Stores the live ARA archive from one slot's worker into caller
+/// buffers. Returns the byte count copied (0 on failure/none).
+/// `out_id` receives a NUL-terminated truncated copy when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_store_ara_archive(
+    state: *mut c_void,
+    slot: usize,
+    out_id: *mut c_char,
+    id_capacity: u32,
+    out_bytes: *mut u8,
+    capacity: u32,
+) -> u32 {
+    let Some(host) = (unsafe { host(state) }) else {
+        return 0;
+    };
+    if out_bytes.is_null() || capacity == 0 {
+        return 0;
+    }
+    let Some(node) = sandbox_slot(host, slot) else {
+        return 0;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return 0;
+    };
+    let Some((id, bytes)) = sandbox.store_ara_archive() else {
+        return 0;
+    };
+    if !out_id.is_null() && id_capacity > 0 {
+        let take = (id_capacity as usize - 1).min(id.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(id.as_ptr(), out_id as *mut u8, take);
+            *out_id.add(take) = 0;
+        }
+    }
+    let copied = bytes.len().min(capacity as usize);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_bytes, copied) };
+    copied as u32
+}
+
 /// Restarts one worker. `record_success` distinguishes the explicit user
 /// restart from the retry path, which also clears the path's scan-cache fault.
 #[no_mangle]

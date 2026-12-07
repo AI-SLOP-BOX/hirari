@@ -231,6 +231,16 @@ use crate::plugin_sandbox_status_text::{
             self.host.copy_ara_note_segments(out)
         }
 
+        /// Caches a persisted ARA archive for restore at next start.
+        pub fn set_ara_archive(&self, id: &str, bytes: &[u8]) -> bool {
+            self.host.set_ara_archive(id, bytes)
+        }
+
+        /// Stores the live ARA archive from the worker and caches it.
+        pub fn store_ara_archive(&self) -> Option<(String, Vec<u8>)> {
+            self.host.store_ara_archive()
+        }
+
         /// One realtime block. A false return tells the chain traversal to keep
         /// the block silent; MIDI the worker already consumed is cleared.
         pub fn process(&self, audio: &BlockAudio, midi: &mut MidiView) -> bool {

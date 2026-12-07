@@ -36,6 +36,9 @@ pub struct Ara2AnalysisRequest {
     pub end_sample: u64,
 }
 
+/// Maximum persisted ARA archive size (mirrors the mailbox bound).
+pub const MAX_ARA_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Ara2DocumentSnapshot {
     pub plugin_id: String,
@@ -45,6 +48,14 @@ pub struct Ara2DocumentSnapshot {
     pub sample_count: u64,
     pub analyses: BTreeMap<String, Ara2AnalysisState>,
     pub note_segments: Vec<Ara2NoteSegment>,
+    /// Plug-in document-archive ID from the last store (empty when
+    /// no archive was stored yet).
+    #[serde(default)]
+    pub archive_id: String,
+    /// Opaque plug-in archive bytes restoring session state across
+    /// worker restarts (empty when none stored yet).
+    #[serde(default)]
+    pub archive_bytes: Vec<u8>,
 }
 
 impl Ara2DocumentSnapshot {
@@ -81,6 +92,9 @@ impl Ara2DocumentSnapshot {
         {
             return Err("ARA2 note segments overlap or are unsorted".into());
         }
+        if self.archive_bytes.len() > MAX_ARA_ARCHIVE_BYTES {
+            return Err("ARA2 archive exceeds the persistence bound".into());
+        }
         Ok(())
     }
 }
@@ -116,6 +130,8 @@ impl Ara2ProtocolEndpoint {
             sample_count,
             analyses: BTreeMap::new(),
             note_segments: Vec::new(),
+            archive_id: String::new(),
+            archive_bytes: Vec::new(),
         });
         Ok(())
     }
@@ -176,6 +192,18 @@ impl Ara2ProtocolEndpoint {
 
     pub fn snapshot(&self) -> Option<Ara2DocumentSnapshot> {
         self.document.clone()
+    }
+
+    /// Records the plug-in archive (ID + opaque bytes) so it rides
+    /// along in the persisted project snapshot.
+    pub fn set_archive(&mut self, id: String, bytes: Vec<u8>) -> Result<(), String> {
+        let document = self.document.as_mut().ok_or("ARA2 document is not bound")?;
+        if bytes.len() > MAX_ARA_ARCHIVE_BYTES {
+            return Err("ARA2 archive exceeds the persistence bound".into());
+        }
+        document.archive_id = id;
+        document.archive_bytes = bytes;
+        Ok(())
     }
 
     pub fn read_range(&self, start_sample: u64, frames: u32) -> Result<(u64, u32), String> {
@@ -298,5 +326,28 @@ mod tests {
         for segment in &segments {
             assert!(segment.end_sample <= 4_800);
         }
+    }
+
+    #[test]
+    fn archive_bytes_persist_and_validate() {
+        let mut endpoint = Ara2ProtocolEndpoint::default();
+        assert!(endpoint.set_archive("id".into(), vec![1]).is_err());
+        endpoint
+            .bind_document("melodyne", "vox-1", 48_000.0, 2, 48_000)
+            .unwrap();
+        endpoint
+            .set_archive("factory.archive.id".into(), vec![1, 2, 3])
+            .unwrap();
+        let snapshot = endpoint.snapshot().unwrap();
+        assert_eq!(snapshot.archive_id, "factory.archive.id");
+        assert_eq!(snapshot.archive_bytes, vec![1, 2, 3]);
+        assert!(snapshot.validate().is_ok());
+
+        let mut oversized = snapshot.clone();
+        oversized.archive_bytes = vec![0u8; MAX_ARA_ARCHIVE_BYTES + 1];
+        assert!(oversized.validate().is_err());
+        assert!(endpoint
+            .set_archive("x".into(), oversized.archive_bytes.clone())
+            .is_err());
     }
 }

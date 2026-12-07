@@ -503,8 +503,9 @@ impl SandboxHost {
     }
 
     /// Records the live-session request (bound region's source
-    /// metadata + enable) in the mailbox. The worker binds at load, so
-    /// changes take effect on the next worker restart.
+    /// metadata + enable). Cached host-side so every future worker
+    /// start re-seeds its fresh mapping with the request; also
+    /// written into a running worker's mailbox for its next restart.
     pub(in crate::plugin_sandbox_host) fn set_ara_session(
         &self,
         enabled: bool,
@@ -512,12 +513,76 @@ impl SandboxHost {
         sample_rate: f64,
         channels: u32,
     ) -> bool {
-        let Some(access) = self.acquire_shared_access() else {
-            return false;
-        };
-        // SAFETY: `access` pins the mapping; see mailbox.rs ordering.
-        unsafe { (*access.ptr).set_ara_session(enabled, sample_count, sample_rate, channels) };
+        {
+            let mut cache = lock_control(&self.ara_session);
+            cache.enabled = enabled;
+            cache.sample_count = sample_count;
+            cache.sample_rate = sample_rate;
+            cache.channels = channels;
+        }
+        if let Some(access) = self.acquire_shared_access() {
+            // SAFETY: `access` pins the mapping; see mailbox.rs ordering.
+            unsafe { (*access.ptr).set_ara_session(enabled, sample_count, sample_rate, channels) };
+        }
         true
+    }
+
+    /// Caches a persisted ARA document archive for restore at the
+    /// next worker start. The bytes are intentionally not written
+    /// into a running worker's mailbox: seeding happens exclusively
+    /// at shared-memory creation, before spawn.
+    pub(in crate::plugin_sandbox_host) fn set_ara_archive(&self, id: &str, bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_ARA_ARCHIVE_BYTES {
+            return false;
+        }
+        let mut cache = lock_control(&self.ara_session);
+        cache.archive_id = id.to_string();
+        cache.archive = bytes.to_vec();
+        true
+    }
+
+    /// Asks the worker to store its live document archive into the
+    /// mailbox staging cells, waits for completion, copies the
+    /// snapshot out, and caches it for the next restart. Returns
+    /// `(archive_id, bytes)` or `None` on timeout/failure/no session.
+    pub(in crate::plugin_sandbox_host) fn store_ara_archive(&self) -> Option<(String, Vec<u8>)> {
+        let access = self.acquire_shared_access()?;
+        // SAFETY: `access` pins the mapping for this control call.
+        let shared = unsafe { &*access.ptr };
+        let mut request = shared
+            .ara_archive_request_sequence
+            .load(Ordering::Acquire)
+            .wrapping_add(1);
+        if request == 0 {
+            request = 1;
+        }
+        shared.ara_archive_store_ok.store(0, Ordering::Relaxed);
+        shared
+            .ara_archive_request_sequence
+            .store(request, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(5000);
+        while shared.ara_archive_completed_sequence.load(Ordering::Acquire) != request
+            && Instant::now() < deadline
+        {
+            usleep(1000);
+        }
+        if shared.ara_archive_completed_sequence.load(Ordering::Acquire) != request
+            || shared.ara_archive_store_ok.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        let mut id_buffer = [0u8; 64];
+        let mut bytes = vec![0u8; MAX_ARA_ARCHIVE_BYTES];
+        let (id_len, copied) = shared.copy_ara_archive(&mut id_buffer, &mut bytes);
+        bytes.truncate(copied as usize);
+        let id = String::from_utf8_lossy(&id_buffer[..id_len as usize]).into_owned();
+        drop(access);
+        {
+            let mut cache = lock_control(&self.ara_session);
+            cache.archive_id = id.clone();
+            cache.archive = bytes.clone();
+        }
+        Some((id, bytes))
     }
 
     /// Whether the running worker bound its live ARA session at load.

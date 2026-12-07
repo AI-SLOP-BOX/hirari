@@ -310,6 +310,20 @@ impl SandboxHost {
                 .store(AUDIO_BLOCK_PROTOCOL_VERSION, Ordering::Release);
             let ring = std::ptr::addr_of_mut!((*mapped).extended_midi.bytes).cast::<c_void>();
             hirari_midi_extended_ring_init(ring, RING_STORAGE_BYTES);
+            // Seed the cached ARA session request + archive before
+            // spawn so the worker binds and restores from them.
+            let cache = lock_control(&self.ara_session);
+            if cache.enabled {
+                (*mapped).set_ara_session(
+                    true,
+                    cache.sample_count,
+                    cache.sample_rate,
+                    cache.channels,
+                );
+            }
+            if !cache.archive.is_empty() {
+                (*mapped).publish_ara_archive(&cache.archive_id, &cache.archive);
+            }
         }
         control.mapped = mapped;
         control.mapped_len = length;

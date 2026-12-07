@@ -48,7 +48,7 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 10;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 11;
 
 /// Frames in one host-published ARA audio window (see
 /// [`SharedAudioBlock::publish_ara_audio_window`]).
@@ -56,6 +56,13 @@ pub const MAX_ARA_AUDIO_FRAMES: usize = MAX_FRAMES;
 /// Note segments harvested from the plug-in's analysis into one
 /// staging snapshot (protocol v10).
 pub const MAX_ARA_NOTE_SEGMENTS: usize = 64;
+/// Bound for one ARA document archive snapshot (protocol v11): the
+/// host publishes these bytes before spawn for restore and copies
+/// them back after a store, so plug-in session state survives a
+/// worker restart.
+pub const MAX_ARA_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
+/// Width of the published document-archive ID field.
+pub const ARA_ARCHIVE_ID_BYTES: usize = 64;
 
 /// One harvested note segment in source-sample coordinates. Mirrored
 /// byte-for-byte by the VST3 adapter's layout header.
@@ -173,6 +180,21 @@ pub struct SharedAudioBlock {
     pub ara_note_segment_count: AtomicU32,
     pub ara_harvest_requested: AtomicU32,
     pub ara_note_segments: [AraNoteSegmentStaging; MAX_ARA_NOTE_SEGMENTS],
+    /// ARA document archive (protocol v11): the host publishes the
+    /// persisted archive before spawn and the worker restores it
+    /// during bind; on request the worker stores a fresh archive
+    /// here through the archiving callbacks. Request/completed
+    /// sequences frame the store handshake; the size/id publish with
+    /// Release ordering after the bytes land. Cells give both sides
+    /// shared-reference access matching the audio-window pattern.
+    pub ara_archive_request_sequence: AtomicU64,
+    pub ara_archive_completed_sequence: AtomicU64,
+    pub ara_archive_size: AtomicU32,
+    pub ara_archive_id_len: AtomicU32,
+    pub ara_archive_restore_ok: AtomicU32,
+    pub ara_archive_store_ok: AtomicU32,
+    pub ara_archive_id: core::cell::UnsafeCell<[u8; ARA_ARCHIVE_ID_BYTES]>,
+    pub ara_archive_bytes: core::cell::UnsafeCell<[u8; MAX_ARA_ARCHIVE_BYTES]>,
 }
 
 impl SharedAudioBlock {
@@ -234,12 +256,57 @@ impl SharedAudioBlock {
         self.ara_session_enabled
             .store(u32::from(enabled), Ordering::Release);
     }
+
+    /// Publishes one persisted ARA document archive for restore at
+    /// the next bind. The size store publishes last (Release) after
+    /// the bytes and ID land. Returns the byte count stored.
+    pub fn publish_ara_archive(&self, id: &str, bytes: &[u8]) -> u32 {
+        let count = bytes.len().min(MAX_ARA_ARCHIVE_BYTES);
+        let id_bytes = id.as_bytes();
+        let id_len = id_bytes.len().min(ARA_ARCHIVE_ID_BYTES - 1);
+        // SAFETY: The cells own the staging arrays; the host is the
+        // sole writer here and the worker reads them only after the
+        // Release store of the size (or while exclusively owned
+        // before spawn).
+        let id_slot = unsafe { &mut *self.ara_archive_id.get() };
+        id_slot.fill(0);
+        id_slot[..id_len].copy_from_slice(&id_bytes[..id_len]);
+        let archive = unsafe { &mut *self.ara_archive_bytes.get() };
+        archive[..count].copy_from_slice(&bytes[..count]);
+        if count < archive.len() {
+            archive[count..].fill(0);
+        }
+        self.ara_archive_id_len
+            .store(id_len as u32, Ordering::Relaxed);
+        self.ara_archive_restore_ok.store(0, Ordering::Relaxed);
+        self.ara_archive_store_ok.store(0, Ordering::Relaxed);
+        self.ara_archive_size.store(count as u32, Ordering::Release);
+        count as u32
+    }
+
+    /// Copies the staged archive ID and bytes. Returns
+    /// `(id_len, bytes_copied)` bounded by the caller's buffers.
+    pub fn copy_ara_archive(&self, out_id: &mut [u8], out_bytes: &mut [u8]) -> (u32, u32) {
+        let size =
+            (self.ara_archive_size.load(Ordering::Acquire) as usize).min(MAX_ARA_ARCHIVE_BYTES);
+        let id_len = (self.ara_archive_id_len.load(Ordering::Acquire) as usize)
+            .min(ARA_ARCHIVE_ID_BYTES - 1)
+            .min(out_id.len());
+        // SAFETY: Acquire load above pairs with the publisher's
+        // Release store; the cells hold the staged bytes.
+        let id_slot = unsafe { &*self.ara_archive_id.get() };
+        out_id[..id_len].copy_from_slice(&id_slot[..id_len]);
+        let copied = size.min(out_bytes.len());
+        let archive = unsafe { &*self.ara_archive_bytes.get() };
+        out_bytes[..copied].copy_from_slice(&archive[..copied]);
+        (id_len as u32, copied as u32)
+    }
 }
 
 // The host allocates exactly this many bytes for the mailbox, so a layout
 // change here must be made together with the request/response framing.
 const _: () = assert!(core::mem::size_of::<AraNoteSegmentStaging>() == 32);
-const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 9_275_904);
+const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 13_470_272);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, request_sequence) == 8);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, heartbeat) == 24);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, frames) == 32);
@@ -275,6 +342,16 @@ const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_session_active
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_note_segment_count) == 9_273_788);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_harvest_requested) == 9_273_792);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_note_segments) == 9_273_800);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_request_sequence) == 9_275_848);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_completed_sequence) == 9_275_856);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_size) == 9_275_864);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_id_len) == 9_275_868);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_restore_ok) == 9_275_872);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_store_ok) == 9_275_876);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_id) == 9_275_880);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_bytes) == 9_275_944);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 
@@ -330,5 +407,22 @@ mod tests {
         assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 1);
         block.set_ara_session(false, 0, 0.0, 0);
         assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn ara_archive_publish_and_copy_round_trip() {
+        use core::sync::atomic::Ordering;
+        let block: Box<SharedAudioBlock> = unsafe { Box::new_zeroed().assume_init() };
+        let payload = [1u8, 2, 3, 250, 0, 99];
+        assert_eq!(block.publish_ara_archive("test.archive.id", &payload), 6);
+        assert_eq!(block.ara_archive_size.load(Ordering::Acquire), 6);
+        assert_eq!(block.ara_archive_id_len.load(Ordering::Acquire), 15);
+        let mut id = [0u8; 64];
+        let mut bytes = [0u8; 16];
+        let (id_len, copied) = block.copy_ara_archive(&mut id, &mut bytes);
+        assert_eq!(id_len, 15);
+        assert_eq!(copied, 6);
+        assert_eq!(&id[..15], b"test.archive.id");
+        assert_eq!(&bytes[..6], &payload);
     }
 }

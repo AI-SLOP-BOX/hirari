@@ -35,6 +35,7 @@ extern "C" {
         midi_instrument: *mut bool,
     ) -> *mut c_void;
     fn hirari_worker_vst3_ara_session_active(instance: *mut c_void) -> bool;
+    fn hirari_worker_vst3_ara_store_archive(instance: *mut c_void, mailbox: *mut c_void) -> bool;
     fn hirari_worker_vst3_destroy(instance: *mut c_void);
     fn hirari_worker_vst3_latency(instance: *mut c_void) -> u32;
     fn hirari_worker_vst3_parameter_count(instance: *mut c_void) -> u32;
@@ -277,6 +278,20 @@ extern "C" fn backend_state(opaque: *mut c_void, mode: u8) -> u16 {
         };
     }
     u16::from(STATE_ERROR_PLUGIN) << 8
+}
+
+/// Idle archive hook: stores the live ARA document archive into the
+/// mailbox staging cells when the host requested a new sequence.
+extern "C" fn backend_archive(opaque: *mut c_void, shared: *mut c_void) -> bool {
+    let Some(context) = (unsafe { (opaque as *mut WorkerContext).as_mut() }) else {
+        return false;
+    };
+    #[cfg(vst3_sdk)]
+    if !context.vst3_instance.is_null() {
+        return unsafe { hirari_worker_vst3_ara_store_archive(context.vst3_instance, shared) };
+    }
+    let _ = shared;
+    true
 }
 
 unsafe fn clear_output(context: &mut WorkerContext) {
@@ -995,6 +1010,7 @@ pub unsafe fn worker_entry(argc: i32, argv: *const *const c_char) -> i32 {
         reset: Some(backend_reset),
         state: Some(backend_state),
         process: Some(backend_process),
+        archive: Some(backend_archive),
     };
     let faults = WorkerFaultConfig {
         crash_after_blocks: options.crash_after_blocks,

@@ -351,6 +351,24 @@ impl ChainNode {
         }
     }
 
+    /// Caches a persisted ARA archive for restore at next start.
+    pub fn set_ara_archive(&self, id: &str, bytes: &[u8]) -> bool {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.set_ara_archive(id, bytes)
+        } else {
+            false
+        }
+    }
+
+    /// Stores the live ARA archive from the sandbox worker.
+    pub fn store_ara_archive(&self) -> Option<(String, Vec<u8>)> {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.store_ara_archive()
+        } else {
+            None
+        }
+    }
+
     pub fn latency_samples(&self) -> u32 {
         match &self.kind {
             NodeKind::Internal(host) => unsafe { hirari_native_plugin_host_latency_samples(*host) },

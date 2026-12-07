@@ -571,6 +571,9 @@ pub struct WorkerBackend {
     pub state: Option<unsafe extern "C" fn(*mut c_void, u8) -> u16>,
     /// Process one validated mailbox block. A false result is a backend error.
     pub process: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32) -> bool>,
+    /// Idle hook run every loop tick (e.g. pending ARA archive stores).
+    /// Must be cheap when no work is pending.
+    pub archive: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool>,
 }
 
 #[repr(C)]
@@ -643,6 +646,9 @@ pub unsafe extern "C" fn hirari_plugin_worker_run(
 
         shared.heartbeat.fetch_add(1, Ordering::Relaxed);
         process_state_request(shared, backend, backend_context);
+        if let Some(archive) = backend.archive {
+            let _ = unsafe { archive(backend_context, shared as *const _ as *mut c_void) };
+        }
 
         let request = shared.request_sequence.load(Ordering::Acquire);
         let completed = shared.completed_sequence.load(Ordering::Relaxed);

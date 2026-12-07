@@ -51,6 +51,11 @@ std::atomic<uint32_t> g_araSourceChannels{1};
 // Set by the model-update callbacks when the plug-in reports content
 // changes; the process path harvests note segments when it sees this.
 std::atomic<uint32_t> g_araModelChanged{0};
+// Factory document-archive ID of the live session (owned by the
+// plug-in factory), and the write extent of an in-flight archive
+// store into the mailbox staging cells.
+const char* g_araFactoryArchiveId = nullptr;
+std::atomic<uint64_t> g_araArchiveWriteExtent{0};
 
 // Opt-in diagnostic for ARA session/harvest bring-up (stderr only).
 inline void araDebug(const char* what, long long value) {
@@ -78,7 +83,7 @@ struct AraMailboxScope {
 namespace {
 
 // Minimal ARA host controller tables, modeled on the official MiniHost
-// example: mailbox-backed audio access, stub archiving, fixed
+// example: mailbox-backed audio access and archiving, fixed
 // 120 bpm / 4-4 musical context content, no-op model updates. The
 // host publishes one window of region audio into the shared mailbox
 // (`ara_audio_samples`); when no Runtime has attached a mailbox the
@@ -165,19 +170,45 @@ const ARA::ARAAudioAccessControllerInterface kAraAudioAccessInterface = {
 
 ARA::ARASize ARA_CALL araGetArchiveSize(ARA::ARAArchivingControllerHostRef,
                                         ARA::ARAArchiveReaderHostRef) {
-    return 0;
+    const auto* mailbox = g_araMailbox;
+    return mailbox ? static_cast<ARA::ARASize>(
+                         mailbox->araArchiveSize.load(std::memory_order_acquire))
+                   : 0;
 }
 
 ARA::ARABool ARA_CALL araReadBytesFromArchive(ARA::ARAArchivingControllerHostRef,
                                               ARA::ARAArchiveReaderHostRef, ARA::ARASize position,
                                               ARA::ARASize length, ARA::ARAByte buffer[]) {
-    std::memset(&buffer[position], 0, length);
-    return ARA::kARAFalse;
+    if (length == 0) return ARA::kARATrue;
+    if (!buffer) return ARA::kARAFalse;
+    const auto* mailbox = g_araMailbox;
+    if (!mailbox) return ARA::kARAFalse;
+    const uint64_t size = mailbox->araArchiveSize.load(std::memory_order_acquire);
+    if (position > size || length > size - position) return ARA::kARAFalse;
+    std::memcpy(buffer, &mailbox->araArchiveBytes[position], static_cast<size_t>(length));
+    return ARA::kARATrue;
 }
 
 ARA::ARABool ARA_CALL araWriteBytesToArchive(ARA::ARAArchivingControllerHostRef,
-                                             ARA::ARAArchiveWriterHostRef, ARA::ARASize,
-                                             ARA::ARASize, const ARA::ARAByte[]) {
+                                             ARA::ARAArchiveWriterHostRef, ARA::ARASize position,
+                                             ARA::ARASize length, const ARA::ARAByte buffer[]) {
+    auto* mailbox = g_araMailbox;
+    // Without an attached mailbox (probe sessions) writes are
+    // discarded, mirroring the MiniHost stub behavior.
+    if (!mailbox) return ARA::kARATrue;
+    if (length == 0) return ARA::kARATrue;
+    if (!buffer) return ARA::kARAFalse;
+    const uint64_t end = static_cast<uint64_t>(position) + static_cast<uint64_t>(length);
+    if (end < position ||
+        end > Hirari::Core::Plugins::SandboxProtocol::kMaxAraArchiveBytes)
+        return ARA::kARAFalse;
+    const uint64_t extent = g_araArchiveWriteExtent.load(std::memory_order_relaxed);
+    if (position > extent) {
+        std::memset(&mailbox->araArchiveBytes[extent], 0,
+                    static_cast<size_t>(position - extent));
+    }
+    std::memcpy(&mailbox->araArchiveBytes[position], buffer, static_cast<size_t>(length));
+    if (end > extent) g_araArchiveWriteExtent.store(end, std::memory_order_relaxed);
     return ARA::kARATrue;
 }
 
@@ -186,7 +217,14 @@ void ARA_CALL araNotifyUnarchivingProgress(ARA::ARAArchivingControllerHostRef, f
 
 ARA::ARAPersistentID ARA_CALL araGetDocumentArchiveID(ARA::ARAArchivingControllerHostRef,
                                                       ARA::ARAArchiveReaderHostRef) {
-    return nullptr;
+    const auto* mailbox = g_araMailbox;
+    if (mailbox) {
+        const uint32_t len = mailbox->araArchiveIdLen.load(std::memory_order_acquire);
+        if (len > 0 && len < Hirari::Core::Plugins::SandboxProtocol::kAraArchiveIdBytes) {
+            return reinterpret_cast<const char*>(mailbox->araArchiveId);
+        }
+    }
+    return g_araFactoryArchiveId;
 }
 
 const ARA::ARAArchivingControllerInterface kAraArchivingInterface = {
@@ -356,7 +394,6 @@ public:
         // controller now (before activation, per the ARA contract);
         // any bind failure falls back to plain VST3 processing.
         if (mailbox && mailbox->araSessionEnabled.load(std::memory_order_acquire) != 0) {
-            AraMailboxScope araScope(mailbox);
             (void)startAraSession(mailbox);
         }
 #endif
@@ -662,6 +699,10 @@ public:
     // Returns false without disturbing plain VST3 processing.
     bool startAraSession(SandboxProtocol::SharedAudioBlock* mailbox) {
         if (m_araSessionActive || !mailbox || !m_component) return false;
+        // Attach for the session lifetime: plug-in analysis threads
+        // read samples through this pointer between process blocks.
+        m_araMailbox = mailbox;
+        g_araMailbox = mailbox;
         uint64_t sampleCount = mailbox->araSourceSampleCount.load(std::memory_order_acquire);
         if (sampleCount == 0) sampleCount = static_cast<uint64_t>(kAraFakeSourceSamples);
         const uint64_t rateBits = mailbox->araSourceSampleRateBits.load(std::memory_order_acquire);
@@ -674,13 +715,18 @@ public:
         m_araSourceSampleCount = sampleCount;
 
         m_araEntryPoint = araEntryPoint();
-        if (!m_araEntryPoint) return false;
+        if (!m_araEntryPoint) {
+            stopAraSession();
+            return false;
+        }
         const ARA::ARAFactory* factory = m_araEntryPoint->getFactory();
         if (!factory || !factory->factoryID) {
             m_araEntryPoint = nullptr;
+            stopAraSession();
             return false;
         }
         m_araFactory = factory;
+        g_araFactoryArchiveId = factory->documentArchiveID;
         const uint32_t desired = std::clamp<uint32_t>(
             static_cast<uint32_t>(ARA::kARAAPIGeneration_2_0_Final),
             static_cast<uint32_t>(factory->lowestSupportedApiGeneration),
@@ -773,6 +819,24 @@ public:
         m_araPlaybackRef = documentInterface->createPlaybackRegion(
             m_araDocumentRef, m_araModificationRef,
             reinterpret_cast<ARA::ARAPlaybackRegionHostRef>(5), &playbackProperties);
+        // Restore the host-persisted archive into the rebuilt graph
+        // (same editing session, per the ARA contract) when present.
+        {
+            const uint32_t archiveSize =
+                mailbox->araArchiveSize.load(std::memory_order_acquire);
+            if (archiveSize > 0 &&
+                documentInterface->structSize >=
+                    ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentControllerInterface,
+                                                restoreObjectsFromArchive) &&
+                documentInterface->restoreObjectsFromArchive) {
+                const ARA::ARABool restored = documentInterface->restoreObjectsFromArchive(
+                    m_araDocumentRef, reinterpret_cast<ARA::ARAArchiveReaderHostRef>(31), nullptr);
+                mailbox->araArchiveRestoreOk.store(restored == ARA::kARATrue ? 1 : 0,
+                                                   std::memory_order_relaxed);
+                araDebug("archive_restore_ok", restored == ARA::kARATrue ? 1 : 0);
+                araDebug("archive_restore_size", static_cast<long long>(archiveSize));
+            }
+        }
         documentInterface->endEditing(m_araDocumentRef);
         documentInterface->enableAudioSourceSamplesAccess(m_araDocumentRef, m_araSourceRef,
                                                           ARA::kARATrue);
@@ -854,6 +918,10 @@ public:
         m_araPlaybackRef = nullptr;
         m_araSessionActive = false;
         m_araAnalysisRequested = false;
+        if (g_araMailbox == m_araMailbox) g_araMailbox = nullptr;
+        m_araMailbox = nullptr;
+        g_araFactoryArchiveId = nullptr;
+        g_araArchiveWriteExtent.store(0, std::memory_order_relaxed);
         g_araSourceChannels.store(1, std::memory_order_relaxed);
     }
 
@@ -990,6 +1058,51 @@ public:
         shared.araNoteSegmentCount.store(written, std::memory_order_release);
         shared.araHarvestRequested.store(0, std::memory_order_release);
         g_araModelChanged.store(0, std::memory_order_relaxed);
+    }
+
+    // Stores the live document archive into the mailbox staging cells
+    // when the host has requested a new sequence. Safe to call on
+    // every idle tick: pending work is detected by sequence compare.
+    bool storeAraArchive(SandboxProtocol::SharedAudioBlock& shared) {
+        const uint64_t request =
+            shared.araArchiveRequestSequence.load(std::memory_order_acquire);
+        if (request == shared.araArchiveCompletedSequence.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        bool ok = false;
+        uint64_t extent = 0;
+        if (m_araSessionActive && m_araDocument && m_araFactory) {
+            AraMailboxScope araScope(&shared);
+            const char* fid = m_araFactory->documentArchiveID;
+            std::memset(shared.araArchiveId, 0, sizeof(shared.araArchiveId));
+            uint32_t idLen = 0;
+            if (fid) {
+                const size_t len = std::strlen(fid);
+                idLen = static_cast<uint32_t>(
+                    std::min<size_t>(len, SandboxProtocol::kAraArchiveIdBytes - 1));
+                std::memcpy(shared.araArchiveId, fid, idLen);
+            }
+            shared.araArchiveIdLen.store(idLen, std::memory_order_relaxed);
+            g_araArchiveWriteExtent.store(0, std::memory_order_relaxed);
+            const auto* docIf = m_araDocument->documentControllerInterface;
+            if (docIf &&
+                docIf->structSize >=
+                    ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentControllerInterface,
+                                                storeObjectsToArchive) &&
+                docIf->storeObjectsToArchive) {
+                ok = docIf->storeObjectsToArchive(
+                         m_araDocumentRef, reinterpret_cast<ARA::ARAArchiveWriterHostRef>(32),
+                         nullptr) == ARA::kARATrue;
+            }
+            extent = g_araArchiveWriteExtent.load(std::memory_order_relaxed);
+            araDebug("archive_store_ok", ok ? 1 : 0);
+            araDebug("archive_store_size", static_cast<long long>(extent));
+        }
+        shared.araArchiveSize.store(ok ? static_cast<uint32_t>(extent) : 0,
+                                     std::memory_order_relaxed);
+        shared.araArchiveStoreOk.store(ok ? 1 : 0, std::memory_order_relaxed);
+        shared.araArchiveCompletedSequence.store(request, std::memory_order_release);
+        return ok;
     }
 #endif
 
@@ -1509,6 +1622,7 @@ private:
     ARA::ARAPlaybackRegionRef m_araPlaybackRef = nullptr;
     bool m_araSessionActive = false;
     bool m_araAnalysisRequested = false;
+    SandboxProtocol::SharedAudioBlock* m_araMailbox = nullptr;
     double m_araSourceRate = 48000.0;
     uint64_t m_araSourceSampleCount = 0;
 #endif

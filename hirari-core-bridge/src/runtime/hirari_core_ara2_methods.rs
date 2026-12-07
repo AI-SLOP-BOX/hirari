@@ -179,6 +179,8 @@ impl HirariCore {
             "audio_window_frames": hirari_plugin_protocol::mailbox::MAX_ARA_AUDIO_FRAMES,
             "audio_block_protocol": hirari_plugin_protocol::mailbox::AUDIO_BLOCK_PROTOCOL_VERSION,
             "session_mode": "bind-at-load",
+            "archive_bridge": "mailbox-document-archive",
+            "archive_max_bytes": hirari_plugin_protocol::mailbox::MAX_ARA_ARCHIVE_BYTES,
             "verified": false,
         })
         .to_string()
@@ -368,9 +370,11 @@ impl HirariCore {
         };
         let mut applied = false;
         let mut slot_found = false;
+        let mut found_slot = 0usize;
         for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
             if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
                 slot_found = true;
+                found_slot = slot;
                 applied = unsafe {
                     hirari_effect_chain_sandbox_set_ara_session(
                         chain,
@@ -390,6 +394,34 @@ impl HirariCore {
         if !applied {
             return serde_json::json!({"ok": false, "code": "ara2_session_publish_failed"}).to_string();
         }
+        // Seed any persisted archive from the bound endpoint snapshot
+        // so the next worker start restores it during bind.
+        let mut seeded_archive_bytes = 0u32;
+        if enabled {
+            let region_key = format!("track:{track_id}:region:{region_id}");
+            let snapshot = self
+                .ara2_protocol
+                .lock()
+                .ok()
+                .and_then(|endpoint| endpoint.snapshot())
+                .filter(|s| s.region_id == region_key && !s.archive_bytes.is_empty());
+            if let Some(snapshot) = snapshot {
+                use crate::effect_chain_host::hirari_effect_chain_sandbox_set_ara_archive;
+                let id_c = std::ffi::CString::new(snapshot.archive_id.clone())
+                    .unwrap_or_default();
+                if unsafe {
+                    hirari_effect_chain_sandbox_set_ara_archive(
+                        chain,
+                        found_slot,
+                        id_c.as_ptr(),
+                        snapshot.archive_bytes.as_ptr(),
+                        snapshot.archive_bytes.len() as u32,
+                    )
+                } {
+                    seeded_archive_bytes = snapshot.archive_bytes.len() as u32;
+                }
+            }
+        }
         serde_json::json!({
             "ok": true,
             "operation": if enabled { "ara2_bind_session" } else { "ara2_unbind_session" },
@@ -400,6 +432,7 @@ impl HirariCore {
             "sample_rate": sample_rate,
             "channels": channels,
             "binds_on": "worker_restart",
+            "archive_bytes": seeded_archive_bytes,
         }).to_string()
     }
 
@@ -542,6 +575,106 @@ impl HirariCore {
             "plugin_index": plugin_index,
             "region_id": region_id,
             "segments": segment_count,
+        })
+        .to_string()
+    }
+
+    /// Stores the live plug-in document archive from the worker,
+    /// records it on the bound endpoint snapshot (so it persists
+    /// with the project), and caches it host-side for the next
+    /// worker restart.
+    pub fn ara2_store_session_archive_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+    ) -> String {
+        const MAX_ARCHIVE_BYTES: usize = hirari_plugin_protocol::mailbox::MAX_ARA_ARCHIVE_BYTES;
+        if track_id == 0 || region_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        if engine.get_region_source_frame_count(track_id, region_id) == 0 {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        }
+        let region_key = format!("track:{track_id}:region:{region_id}");
+        {
+            let endpoint = match self.ara2_protocol.lock() {
+                Ok(endpoint) => endpoint,
+                Err(_) => {
+                    return serde_json::json!({"ok": false, "code": "ara2_state_unavailable"})
+                        .to_string()
+                }
+            };
+            let Some(snapshot) = endpoint.snapshot() else {
+                return serde_json::json!({"ok": false, "code": "ara2_document_unbound"}).to_string();
+            };
+            if snapshot.region_id != region_key {
+                return serde_json::json!({"ok": false, "code": "ara2_document_mismatch"}).to_string();
+            }
+        }
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+            hirari_effect_chain_sandbox_store_ara_archive,
+        };
+        let mut slot = None;
+        for candidate in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, candidate) } == plugin_index {
+                slot = Some(candidate);
+                break;
+            }
+        }
+        let Some(slot) = slot else {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
+                .to_string();
+        };
+        let mut id_buffer = [0u8; 64];
+        let mut bytes = vec![0u8; MAX_ARCHIVE_BYTES];
+        let copied = unsafe {
+            hirari_effect_chain_sandbox_store_ara_archive(
+                chain,
+                slot,
+                id_buffer.as_mut_ptr() as *mut std::ffi::c_char,
+                id_buffer.len() as u32,
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+            )
+        } as usize;
+        if copied == 0 {
+            return serde_json::json!({"ok": false, "code": "ara2_archive_store_failed"}).to_string();
+        }
+        bytes.truncate(copied);
+        let id_len = id_buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(id_buffer.len());
+        let archive_id = String::from_utf8_lossy(&id_buffer[..id_len]).into_owned();
+        let set_result = self
+            .ara2_protocol
+            .lock()
+            .map_err(|_| "ARA2 state unavailable".to_owned())
+            .and_then(|mut endpoint| endpoint.set_archive(archive_id.clone(), bytes.clone()));
+        if let Err(error) = set_result {
+            return serde_json::json!({"ok": false, "code": "ara2_archive_failed", "message": error})
+                .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_store_session_archive",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "region_id": region_id,
+            "archive_id": archive_id,
+            "archive_bytes": copied,
         })
         .to_string()
     }

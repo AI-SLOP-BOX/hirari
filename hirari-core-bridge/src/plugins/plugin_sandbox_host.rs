@@ -23,8 +23,8 @@ use hirari_plugin_protocol::{
 
 pub use hirari_plugin_protocol::mailbox::AUDIO_BLOCK_PROTOCOL_VERSION;
 pub use hirari_plugin_protocol::mailbox::{
-    MAX_ARA_NOTE_SEGMENTS, MAX_CHANNELS, MAX_FRAMES, MAX_MIDI_EVENTS, MAX_MIDI_PAYLOAD_BYTES,
-    MAX_PARAMETER_CHANGES,
+    MAX_ARA_ARCHIVE_BYTES, MAX_ARA_NOTE_SEGMENTS, MAX_CHANNELS, MAX_FRAMES, MAX_MIDI_EVENTS,
+    MAX_MIDI_PAYLOAD_BYTES, MAX_PARAMETER_CHANGES,
 };
 
 pub const FAILURE_NONE: u8 = 0;
@@ -135,6 +135,32 @@ pub(crate) struct StateControl {
     cache: Vec<u8>,
 }
 
+/// Host-side ARA session request + archive cache. The worker binds
+/// (and restores) at load from the fresh shared mapping, so the
+/// request and the persisted archive must live here across restarts
+/// and be re-seeded into each new mapping before spawn.
+pub(crate) struct AraSessionCache {
+    enabled: bool,
+    sample_count: u64,
+    sample_rate: f64,
+    channels: u32,
+    archive_id: String,
+    archive: Vec<u8>,
+}
+
+impl Default for AraSessionCache {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sample_count: 0,
+            sample_rate: 0.0,
+            channels: 0,
+            archive_id: String::new(),
+            archive: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct Control {
     plugin_path: String,
     requested_format: String,
@@ -193,6 +219,9 @@ pub struct SandboxHost {
     sidechain_track: AtomicU32,
     sidechain_plugin: AtomicU32,
     parameter_cache: crate::plugin_parameter_snapshot::Snapshot,
+    /// ARA session request + archive cache, re-seeded into every new
+    /// shared mapping at worker start (see `AraSessionCache`).
+    ara_session: Mutex<AraSessionCache>,
 }
 
 // SAFETY: The audio-thread-owned `audio` cell is only touched by `process`,
@@ -287,6 +316,7 @@ impl SandboxHost {
             sidechain_track: AtomicU32::new(0),
             sidechain_plugin: AtomicU32::new(0),
             parameter_cache: crate::plugin_parameter_snapshot::Snapshot::new(),
+            ara_session: Mutex::new(AraSessionCache::default()),
         })
     }
 

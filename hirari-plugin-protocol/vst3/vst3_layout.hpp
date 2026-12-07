@@ -31,8 +31,10 @@ inline constexpr uint32_t kMaxParameterChanges = 4096;
 inline constexpr uint32_t kMaxMidiPayloadBytes = 256;
 inline constexpr uint32_t kMaxStateBytes = 4u * 1024u * 1024u;
 inline constexpr uint32_t kStateProtocolVersion = 1u;
-inline constexpr uint32_t kAudioBlockProtocolVersion = 10u;
+inline constexpr uint32_t kAudioBlockProtocolVersion = 11u;
 inline constexpr uint32_t kMaxAraNoteSegments = 64;
+inline constexpr uint32_t kMaxAraArchiveBytes = 4u * 1024u * 1024u;
+inline constexpr uint32_t kAraArchiveIdBytes = 64;
 // RING_STORAGE_BYTES in mailbox.rs: 4 slots * (16 + 1024*1024) + 128.
 inline constexpr std::size_t kRingStorageBytes = 4u * (16u + 1024u * 1024u) + 128u;
 
@@ -126,6 +128,16 @@ struct SharedAudioBlock {
     std::atomic<uint32_t> araNoteSegmentCount{0};
     std::atomic<uint32_t> araHarvestRequested{0};
     AraNoteSegmentStaging araNoteSegments[kMaxAraNoteSegments]{};
+    // ARA document archive (protocol v11): host-published for restore
+    // at bind, worker-stored on request into the same staging cells.
+    std::atomic<uint64_t> araArchiveRequestSequence{0};
+    std::atomic<uint64_t> araArchiveCompletedSequence{0};
+    std::atomic<uint32_t> araArchiveSize{0};
+    std::atomic<uint32_t> araArchiveIdLen{0};
+    std::atomic<uint32_t> araArchiveRestoreOk{0};
+    std::atomic<uint32_t> araArchiveStoreOk{0};
+    uint8_t araArchiveId[kAraArchiveIdBytes]{};
+    uint8_t araArchiveBytes[kMaxAraArchiveBytes]{};
 };
 
 static_assert(offsetof(SharedAudioBlock, requestSequence) == 8);
@@ -160,6 +172,14 @@ static_assert(offsetof(SharedAudioBlock, araSessionActive) == 9'273'784);
 static_assert(offsetof(SharedAudioBlock, araNoteSegmentCount) == 9'273'788);
 static_assert(offsetof(SharedAudioBlock, araHarvestRequested) == 9'273'792);
 static_assert(offsetof(SharedAudioBlock, araNoteSegments) == 9'273'800);
+static_assert(offsetof(SharedAudioBlock, araArchiveRequestSequence) == 9'275'848);
+static_assert(offsetof(SharedAudioBlock, araArchiveCompletedSequence) == 9'275'856);
+static_assert(offsetof(SharedAudioBlock, araArchiveSize) == 9'275'864);
+static_assert(offsetof(SharedAudioBlock, araArchiveIdLen) == 9'275'868);
+static_assert(offsetof(SharedAudioBlock, araArchiveRestoreOk) == 9'275'872);
+static_assert(offsetof(SharedAudioBlock, araArchiveStoreOk) == 9'275'876);
+static_assert(offsetof(SharedAudioBlock, araArchiveId) == 9'275'880);
+static_assert(offsetof(SharedAudioBlock, araArchiveBytes) == 9'275'944);
 static_assert(offsetof(SharedAudioBlock, input) % 64 == 0);
 static_assert(offsetof(SharedAudioBlock, extendedMidi) % 64 == 0);
 

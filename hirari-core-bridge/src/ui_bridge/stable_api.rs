@@ -188,6 +188,16 @@ impl CoreApiV1 {
             .ara2_harvest_and_apply_json(track_id, plugin_index, region_id)
     }
 
+    pub fn ara2_store_session_archive_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+    ) -> String {
+        self.core
+            .ara2_store_session_archive_json(track_id, plugin_index, region_id)
+    }
+
     pub fn ara2_unbind_session_json(
         &self,
         track_id: u32,

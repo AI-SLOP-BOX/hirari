@@ -64,6 +64,16 @@ extern "C" bool hirari_worker_vst3_ara_session_active(void* instance) {
     return runtime && runtime->araSessionActive();
 }
 
+// Stores the live ARA document archive into the mailbox staging
+// cells when the host has requested a new sequence (idle-safe).
+extern "C" bool hirari_worker_vst3_ara_store_archive(void* instance, void* mailbox) {
+    auto* runtime = static_cast<Hirari::Core::Plugins::SandboxVST3::Runtime*>(instance);
+    if (!runtime || !mailbox) return false;
+    return runtime->storeAraArchive(*static_cast<
+                                     Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock*>(
+        mailbox));
+}
+
 extern "C" bool hirari_worker_vst3_ara_factory_info(void* instance, char* outId,
                                                     uint32_t capacity, uint32_t* lowest,
                                                     uint32_t* highest) {
