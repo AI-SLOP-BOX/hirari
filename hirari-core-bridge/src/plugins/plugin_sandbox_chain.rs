@@ -191,6 +191,19 @@ use crate::plugin_sandbox_status_text::{
             self.host.set_sidechain_context(gate, track, plugin);
         }
 
+        /// Publishes one ARA audio window into the worker mailbox.
+        /// See `SandboxHost::publish_ara_audio_window`.
+        pub fn publish_ara_audio_window(
+            &self,
+            start_frame: u64,
+            channels: u32,
+            left: &[f32],
+            right: &[f32],
+        ) -> bool {
+            self.host
+                .publish_ara_audio_window(start_frame, channels, left, right)
+        }
+
         /// One realtime block. A false return tells the chain traversal to keep
         /// the block silent; MIDI the worker already consumed is cleared.
         pub fn process(&self, audio: &BlockAudio, midi: &mut MidiView) -> bool {

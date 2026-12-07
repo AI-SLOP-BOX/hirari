@@ -299,6 +299,22 @@ impl ChainNode {
         }
     }
 
+    /// Publishes one ARA audio window for sandbox nodes; built-ins have
+    /// no worker mailbox and ignore the call.
+    pub fn publish_ara_audio_window(
+        &self,
+        start_frame: u64,
+        channels: u32,
+        left: &[f32],
+        right: &[f32],
+    ) -> bool {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.publish_ara_audio_window(start_frame, channels, left, right)
+        } else {
+            false
+        }
+    }
+
     pub fn latency_samples(&self) -> u32 {
         match &self.kind {
             NodeKind::Internal(host) => unsafe { hirari_native_plugin_host_latency_samples(*host) },

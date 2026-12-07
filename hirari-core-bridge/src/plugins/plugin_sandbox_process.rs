@@ -480,6 +480,28 @@ impl SandboxHost {
         self.sidechain_plugin.store(plugin, Ordering::Relaxed);
     }
 
+    /// Publishes one window of region audio into the worker mailbox
+    /// for the worker-side ARA audio-access reader. Control-plane
+    /// only: the caller fills the window ahead of need and the worker
+    /// serves positions inside it (silence outside). Returns false
+    /// when no live worker mapping is available.
+    pub(in crate::plugin_sandbox_host) fn publish_ara_audio_window(
+        &self,
+        start_frame: u64,
+        channels: u32,
+        left: &[f32],
+        right: &[f32],
+    ) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
+        // SAFETY: `access` pins the mapping and excludes state
+        // transitions; the publish method writes through the cell with
+        // Release metadata ordering (see mailbox.rs).
+        unsafe { (*access.ptr).publish_ara_audio_window(start_frame, channels, left, right) };
+        true
+    }
+
     pub(in crate::plugin_sandbox_host) fn set_state(&self, data: &[u8]) -> bool {
         let mut control = lock_control(&self.control);
         let mut state = lock_control(&self.state);

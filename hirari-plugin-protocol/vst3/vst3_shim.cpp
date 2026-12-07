@@ -64,17 +64,22 @@ extern "C" bool hirari_worker_vst3_ara_factory_info(void* instance, char* outId,
 extern "C" bool hirari_worker_vst3_ara_probe_session(const char* path, char* outId,
                                                      uint32_t capacity, uint32_t* lowest,
                                                      uint32_t* highest, uint32_t* renderedFrames,
-                                                     double* outputEnergy) {
+                                                     double* outputEnergy, void* mailbox,
+                                                     uint64_t* samplesServed) {
     if (!path || !outId || capacity == 0 || !lowest || !highest || !renderedFrames ||
-        !outputEnergy)
+        !outputEnergy || !samplesServed)
         return false;
     *renderedFrames = 0;
     *outputEnergy = 0.0;
+    *samplesServed = 0;
     Hirari::Core::Plugins::SandboxVST3::Runtime runtime;
     std::string factoryId;
     uint32_t lo = 0;
     uint32_t hi = 0;
-    if (!runtime.araProbeSession(path, factoryId, lo, hi, *renderedFrames, *outputEnergy))
+    if (!runtime.araProbeSession(
+            path, factoryId, lo, hi, *renderedFrames, *outputEnergy,
+            static_cast<Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock*>(mailbox),
+            *samplesServed))
         return false;
     const auto take = std::min(capacity - 1, static_cast<uint32_t>(factoryId.size()));
     std::memcpy(outId, factoryId.data(), take);

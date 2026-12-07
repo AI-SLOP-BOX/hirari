@@ -38,10 +38,13 @@
 #if defined(HIRARI_HAS_ARA_SDK)
 namespace {
 
-// Minimal ARA host controller tables for the session probe, modeled on
-// the official MiniHost example: silent audio access, stub archiving,
-// fixed 120 bpm / 4-4 musical context content, no-op model updates.
-// Real region audio bridging replaces the silent reader later.
+// Minimal ARA host controller tables, modeled on the official MiniHost
+// example: mailbox-backed audio access, stub archiving, fixed
+// 120 bpm / 4-4 musical context content, no-op model updates. The
+// host publishes one window of region audio into the shared mailbox
+// (`ara_audio_samples`); when no Runtime has attached a mailbox the
+// reader falls back to a deterministic tone so probe sessions stay
+// exercisable without a host.
 constexpr ARA::ARASize kAraFakeSourceSamples = 240000; // 5 s at 48 kHz
 constexpr double kAraFakeSourceRate = 48000.0;
 
@@ -51,6 +54,26 @@ ARA::ARAAudioReaderHostRef ARA_CALL araCreateAudioReader(
                            : reinterpret_cast<ARA::ARAAudioReaderHostRef>(20);
 }
 
+// Mailbox attached by the Runtime for the duration of a process call
+// or probe session; nullptr selects the synthesized-tone fallback.
+// The worker is single-threaded across these entry points, so a plain
+// pointer plus an atomic served-counter is sufficient.
+Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* g_araMailbox = nullptr;
+std::atomic<uint64_t> g_araSamplesServed{0};
+
+// RAII attachment of the mailbox the audio-access reader serves from;
+// restores the previous attachment on every exit path.
+struct AraMailboxScope {
+    Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* previous;
+    explicit AraMailboxScope(Hirari::Core::Plugins::SandboxProtocol::SharedAudioBlock* mailbox)
+        : previous(g_araMailbox) {
+        g_araMailbox = mailbox;
+    }
+    ~AraMailboxScope() { g_araMailbox = previous; }
+    AraMailboxScope(const AraMailboxScope&) = delete;
+    AraMailboxScope& operator=(const AraMailboxScope&) = delete;
+};
+
 ARA::ARABool ARA_CALL araReadAudioSamples(ARA::ARAAudioAccessControllerHostRef,
                                           ARA::ARAAudioReaderHostRef readerRef,
                                           ARA::ARASamplePosition samplePosition,
@@ -58,18 +81,42 @@ ARA::ARABool ARA_CALL araReadAudioSamples(ARA::ARAAudioAccessControllerHostRef,
                                           void* const buffers[]) {
     if (!buffers || !buffers[0]) return ARA::kARAFalse;
     const bool is64Bit = readerRef == reinterpret_cast<ARA::ARAAudioReaderHostRef>(21);
-    // Deterministic 440 Hz tone at half amplitude: the probe session
-    // reads real samples through this callback exactly like a host
-    // serving region audio (region-backed reads replace this later).
+    // Host-published mailbox window first: positions inside
+    // [araAudioStartFrame, +araAudioFrames) serve plane 0; everything
+    // else is silence (the host owns the source extent). Without an
+    // attached mailbox, fall back to the deterministic 440 Hz tone so
+    // probe sessions remain exercisable without a host.
+    const auto* mailbox = g_araMailbox;
+    const uint64_t windowStart =
+        mailbox ? mailbox->araAudioStartFrame.load(std::memory_order_acquire) : 0;
+    const uint64_t windowFrames =
+        mailbox ? mailbox->araAudioFrames.load(std::memory_order_acquire) : 0;
+    uint64_t servedNow = 0;
     for (ARA::ARASampleCount index = 0; index < samplesPerChannel; ++index) {
-        const double phase = 2.0 * 3.141592653589793 * 440.0 *
-                             static_cast<double>(samplePosition + index) / kAraFakeSourceRate;
-        const double value = std::sin(phase) * 0.5;
+        double value;
+        if (mailbox) {
+            const uint64_t position = static_cast<uint64_t>(samplePosition + index);
+            if (windowFrames > 0 && position >= windowStart &&
+                position - windowStart < windowFrames) {
+                value = static_cast<double>(
+                    mailbox->araAudioSamples[0][static_cast<size_t>(position - windowStart)]);
+                ++servedNow;
+            } else {
+                value = 0.0;
+            }
+        } else {
+            const double phase = 2.0 * 3.141592653589793 * 440.0 *
+                                 static_cast<double>(samplePosition + index) / kAraFakeSourceRate;
+            value = std::sin(phase) * 0.5;
+        }
         if (is64Bit) {
             static_cast<double*>(buffers[0])[index] = value;
         } else {
             static_cast<float*>(buffers[0])[index] = static_cast<float>(value);
         }
+    }
+    if (servedNow > 0) {
+        g_araSamplesServed.fetch_add(servedNow, std::memory_order_relaxed);
     }
     return ARA::kARATrue;
 }
@@ -317,11 +364,18 @@ public:
     // renderer role, then tears everything down in MiniHost order.
     // Returns true only when the bind produced an extension instance.
     bool araProbeSession(const char* path, std::string& factoryId, uint32_t& lowest,
-                         uint32_t& highest, uint32_t& renderedFrames, double& outputEnergy) {
+                         uint32_t& highest, uint32_t& renderedFrames, double& outputEnergy,
+                         SandboxProtocol::SharedAudioBlock* mailbox,
+                         uint64_t& samplesServed) {
         renderedFrames = 0;
         outputEnergy = 0.0;
+        samplesServed = 0;
 #if defined(HIRARI_HAS_ARA_SDK)
         if (!loadInternal(path, 48000.0, 512, false)) return false;
+        // Serve audio-access reads from the host-published mailbox
+        // window for the whole session (nullptr keeps the tone).
+        AraMailboxScope araScope(mailbox);
+        g_araSamplesServed.store(0, std::memory_order_relaxed);
         auto entryPoint = araEntryPoint();
         const ARA::ARAFactory* factory = entryPoint ? entryPoint->getFactory() : nullptr;
         if (!factory || !factory->factoryID) {
@@ -364,6 +418,7 @@ public:
         const ARA::ARADocumentControllerInstance* documentInstance =
             factory->createDocumentControllerWithDocument(&hostInstance, &documentProperties);
         if (!documentInstance || !documentInstance->documentControllerInterface) {
+            samplesServed = g_araSamplesServed.load(std::memory_order_relaxed);
             factory->uninitializeARA();
             shutdown();
             return false;
@@ -447,9 +502,9 @@ public:
 
         // Playback rendering proof: attach the playback region while
         // rendering is disabled (the plug-in validates this order),
-        // then activate and process ten blocks. The sine-backed audio
-        // reader above feeds the plug-in's own analysis/render path
-        // exactly like a host serving samples.
+        // then activate and process ten blocks. The audio reader above
+        // feeds the plug-in's own analysis/render path exactly like a
+        // host serving samples (mailbox window, or tone fallback).
         if (bound_ok && bound->playbackRendererInterface) {
             bound->playbackRendererInterface->addPlaybackRegion(
                 bound->playbackRendererRef, playbackRef);
@@ -528,12 +583,14 @@ public:
         documentInterface->endEditing(documentRef);
         documentInterface->destroyDocumentController(documentRef);
         factory->uninitializeARA();
+        samplesServed = g_araSamplesServed.load(std::memory_order_relaxed);
         return bound_ok;
 #else
         (void)path;
         (void)factoryId;
         (void)lowest;
         (void)highest;
+        (void)mailbox;
         return false;
 #endif
     }
@@ -625,6 +682,9 @@ public:
 
     bool process(SandboxProtocol::SharedAudioBlock& shared,
                  uint32_t channels, uint32_t frames) noexcept {
+        // Attach the live mailbox so any ARA audio-access reads during
+        // this block serve the host-published region window.
+        AraMailboxScope araScope(&shared);
         // Instruments commonly expose no audio input bus. A zero-input,
         // output-producing VST3 is valid and must still receive process calls;
         // only an absent output bus is a hard failure.

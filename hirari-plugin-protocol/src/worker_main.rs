@@ -63,6 +63,8 @@ extern "C" {
         highest: *mut u32,
         rendered_frames: *mut u32,
         output_energy: *mut f64,
+        mailbox: *mut c_void,
+        samples_served: *mut u64,
     ) -> bool;
 }
 use crate::clap_events::{
@@ -376,6 +378,8 @@ fn probe_print(
     ara_session_bound: bool,
     ara_rendered_frames: u32,
     ara_output_energy: f64,
+    ara_audio_source: &str,
+    ara_samples_served: u64,
 ) -> bool {
     let mut line = String::from("{\"parameters\":[");
     for (index, info) in parameters.iter().enumerate() {
@@ -418,13 +422,71 @@ fn probe_print(
         ));
         if ara_session_bound {
             line.push_str(&format!(
-                ",\"ara_session\":\"bound\",\"ara_rendered_frames\":{},\"ara_output_energy\":{:.6}",
-                ara_rendered_frames, ara_output_energy,
+                ",\"ara_session\":\"bound\",\"ara_rendered_frames\":{},\"ara_output_energy\":{:.6},\"ara_audio_source\":\"{}\",\"ara_samples_served\":{}",
+                ara_rendered_frames, ara_output_energy, ara_audio_source, ara_samples_served,
             ));
         }
     }
     line.push_str("}\n");
     unsafe { write_all(1, line.as_bytes()) }
+}
+
+/// Reads a 48 kHz PCM16 WAV and downmixes it to mono floats for the
+/// probe session's mailbox window (first window only; the live host
+/// publishes region windows the same way).
+fn decode_pcm16_wav_mono_48k(path: &str) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let u16le = |off: usize| -> Option<u16> {
+        bytes
+            .get(off..off + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+    };
+    let u32le = |off: usize| -> Option<u32> {
+        bytes
+            .get(off..off + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let mut channels = 0u32;
+    let mut sample_rate = 0u32;
+    let mut bits = 0u16;
+    let mut data: Option<(usize, usize)> = None;
+    let mut off = 12usize;
+    while off + 8 <= bytes.len() {
+        let len = u32le(off + 4)? as usize;
+        match &bytes[off..off + 4] {
+            b"fmt " if len >= 16 => {
+                channels = u32::from(u16le(off + 10)?);
+                sample_rate = u32le(off + 12)?;
+                bits = u16le(off + 22)?;
+            }
+            b"data" => {
+                data = Some((off + 8, len));
+                break;
+            }
+            _ => {}
+        }
+        off += 8 + len + (len & 1);
+    }
+    let (data_off, data_len) = data?;
+    if channels == 0 || sample_rate != 48_000 || bits != 16 {
+        return None;
+    }
+    let channels = channels as usize;
+    let frames = (data_len / (2 * channels)).min(mailbox::MAX_ARA_AUDIO_FRAMES);
+    let mut mono = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let mut sum = 0.0f32;
+        for channel in 0..channels {
+            let at = data_off + (frame * channels + channel) * 2;
+            let sample = bytes.get(at..at + 2)?;
+            sum += f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0;
+        }
+        mono.push(sum / channels as f32);
+    }
+    Some(mono)
 }
 
 /// `--params` probe body. Returns the process exit status.
@@ -436,6 +498,8 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     let mut ara_session_bound = false;
     let mut ara_rendered_frames = 0u32;
     let mut ara_output_energy = 0.0f64;
+    let mut ara_audio_source = "tone";
+    let mut ara_samples_served = 0u64;
     if lower.ends_with(".vst3") {
         #[cfg(vst3_sdk)]
         unsafe {
@@ -477,6 +541,23 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                 let mut id_buffer = [0u8; 128];
                 let mut lowest = 0u32;
                 let mut highest = 0u32;
+                // Host role for the probe: when HIRARI_ARA_AUDIO_WAV
+                // names a 48 kHz PCM16 WAV, publish its first window
+                // into a mailbox and serve the session from it,
+                // exactly like the live host publishes region audio.
+                let mut mailbox: Option<Box<SharedAudioBlock>> =
+                    std::env::var_os("HIRARI_ARA_AUDIO_WAV")
+                        .and_then(|path| path.into_string().ok())
+                        .and_then(|path| decode_pcm16_wav_mono_48k(&path))
+                        .map(|mono| {
+                            let block: Box<SharedAudioBlock> =
+                                unsafe { Box::new_zeroed().assume_init() };
+                            block.publish_ara_audio_window(0, 1, &mono, &mono);
+                            block
+                        });
+                if mailbox.is_some() {
+                    ara_audio_source = "mailbox";
+                }
                 ara_session_bound = hirari_worker_vst3_ara_probe_session(
                     cpath.as_ptr(),
                     id_buffer.as_mut_ptr() as *mut c_char,
@@ -485,6 +566,12 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                     &mut highest,
                     &mut ara_rendered_frames,
                     &mut ara_output_energy,
+                    mailbox
+                        .as_deref_mut()
+                        .map_or(core::ptr::null_mut(), |block| {
+                            core::ptr::from_mut(block).cast::<c_void>()
+                        }),
+                    &mut ara_samples_served,
                 );
             }
         }
@@ -552,6 +639,8 @@ unsafe fn run_params_probe(path: &str) -> i32 {
         ara_session_bound,
         ara_rendered_frames,
         ara_output_energy,
+        ara_audio_source,
+        ara_samples_served,
     ) {
         0
     } else {

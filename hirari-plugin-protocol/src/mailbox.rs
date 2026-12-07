@@ -5,7 +5,7 @@
 //! host publishes requests into them, while C++ keeps only the numeric bounds
 //! it validates before crossing into Rust.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub const MAX_FRAMES: usize = 8192;
 pub const MAX_CHANNELS: usize = 2;
@@ -48,7 +48,11 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 7;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 8;
+
+/// Frames in one host-published ARA audio window (see
+/// [`SharedAudioBlock::publish_ara_audio_window`]).
+pub const MAX_ARA_AUDIO_FRAMES: usize = MAX_FRAMES;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -123,11 +127,66 @@ pub struct SharedAudioBlock {
     pub sidechain_left: [f32; MAX_FRAMES],
     pub sidechain_right: [f32; MAX_FRAMES],
     pub sidechain_frames: AtomicU32,
+    /// ARA host audio window (protocol v8): one host-published slice of
+    /// the bound region's samples that the worker's ARA audio-access
+    /// reader serves to the plug-in. `ara_audio_sequence` is bumped
+    /// (Release) after each publish; `ara_audio_frames == 0` means no
+    /// window is bound and reads fall back to the adapter default.
+    /// The sample planes live in an `UnsafeCell` because the host
+    /// publishes through a shared reference while the worker reads its
+    /// current window inside `process`.
+    pub ara_audio_sequence: AtomicU64,
+    pub ara_audio_start_frame: AtomicU64,
+    pub ara_audio_frames: AtomicU32,
+    pub ara_audio_channels: AtomicU32,
+    pub ara_audio_samples: core::cell::UnsafeCell<[[f32; MAX_FRAMES]; MAX_CHANNELS]>,
+}
+
+impl SharedAudioBlock {
+    /// Publishes one window of region audio for the worker's ARA
+    /// audio-access reader. Mono publishes mirror plane 0 into plane 1
+    /// so an adapter never reads uninitialized plane data. Returns the
+    /// number of frames actually stored (clamped to the window bound).
+    pub fn publish_ara_audio_window(
+        &self,
+        start_frame: u64,
+        channels: u32,
+        left: &[f32],
+        right: &[f32],
+    ) -> u32 {
+        let channels = channels.clamp(1, MAX_CHANNELS as u32) as usize;
+        let frames = if channels == 1 {
+            left.len().min(MAX_ARA_AUDIO_FRAMES)
+        } else {
+            left.len().min(right.len()).min(MAX_ARA_AUDIO_FRAMES)
+        };
+        // SAFETY: The cell owns the window planes; the host is the sole
+        // writer and publishes the metadata with Release ordering after
+        // the samples land, so the worker's Acquire load of the frame
+        // count observes a complete window.
+        let planes = unsafe { &mut *self.ara_audio_samples.get() };
+        for index in 0..frames {
+            planes[0][index] = left[index];
+            planes[1][index] = if channels == 1 {
+                left[index]
+            } else {
+                right[index]
+            };
+        }
+        self.ara_audio_channels
+            .store(channels as u32, Ordering::Relaxed);
+        self.ara_audio_frames
+            .store(frames as u32, Ordering::Relaxed);
+        self.ara_audio_start_frame
+            .store(start_frame, Ordering::Relaxed);
+        self.ara_audio_sequence.fetch_add(1, Ordering::Release);
+        frames as u32
+    }
 }
 
 // The host allocates exactly this many bytes for the mailbox, so a layout
 // change here must be made together with the request/response framing.
-const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 9_208_256);
+const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 9_273_792);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, request_sequence) == 8);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, heartbeat) == 24);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, frames) == 32);
@@ -148,6 +207,11 @@ const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, plugin_latency_sam
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, sidechain_left) == 9_142_660);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, sidechain_right) == 9_175_428);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, sidechain_frames) == 9_208_196);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_sequence) == 9_208_200);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_start_frame) == 9_208_208);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_frames) == 9_208_216);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_channels) == 9_208_220);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_audio_samples) == 9_208_224);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 
@@ -161,5 +225,27 @@ mod tests {
         assert_eq!(core::mem::offset_of!(WireMidiEvent, data), 12);
         assert_eq!(core::mem::offset_of!(WireMidiEvent, articulation_id), 268);
         assert_eq!(core::mem::size_of::<WireParameterChange>(), 16);
+    }
+
+    #[test]
+    fn ara_audio_window_publish_clamps_and_mirrors_mono() {
+        use core::sync::atomic::Ordering;
+        let block: Box<SharedAudioBlock> = unsafe { Box::new_zeroed().assume_init() };
+        assert_eq!(block.ara_audio_frames.load(Ordering::Acquire), 0);
+        let published = block.publish_ara_audio_window(48_000, 1, &[0.25, -0.5, 0.75], &[]);
+        assert_eq!(published, 3);
+        assert_eq!(block.ara_audio_start_frame.load(Ordering::Acquire), 48_000);
+        assert_eq!(block.ara_audio_channels.load(Ordering::Acquire), 1);
+        assert_eq!(block.ara_audio_frames.load(Ordering::Acquire), 3);
+        assert!(block.ara_audio_sequence.load(Ordering::Acquire) >= 1);
+        // SAFETY: single-threaded test; the cell holds the published planes.
+        let planes = unsafe { &*block.ara_audio_samples.get() };
+        assert_eq!(planes[0][1], -0.5);
+        assert_eq!(planes[1][1], -0.5, "mono publish mirrors plane 1");
+
+        // Stereo publishes clamp to the shorter plane.
+        let published = block.publish_ara_audio_window(0, 2, &[1.0, 2.0, 3.0], &[4.0, 5.0]);
+        assert_eq!(published, 2);
+        assert_eq!(planes[1][1], 5.0);
     }
 }

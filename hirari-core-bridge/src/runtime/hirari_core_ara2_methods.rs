@@ -175,6 +175,9 @@ impl HirariCore {
             "desired_api_generation": ARA_DESIRED_API_GENERATION,
             "config_min_size": config_min_size,
             "host_mode": if vendored { "native-headers-linked" } else { "sdk-neutral" },
+            "audio_bridge": "mailbox-window",
+            "audio_window_frames": hirari_plugin_protocol::mailbox::MAX_ARA_AUDIO_FRAMES,
+            "audio_block_protocol": hirari_plugin_protocol::mailbox::AUDIO_BLOCK_PROTOCOL_VERSION,
             "verified": false,
         })
         .to_string()
@@ -231,6 +234,100 @@ impl HirariCore {
             "sample_rate": sample_rate,
             "sample_count": sample_count,
             "samples": audio,
+        }).to_string()
+    }
+
+    /// Publishes one decoded window of a live region into the worker
+    /// mailbox of the track's sandbox plug-in at `plugin_index`, where
+    /// the worker-side ARA audio-access reader serves it. This is the
+    /// host half of the mailbox bridge: the plug-in process reads only
+    /// the published window, so callers publish ahead of the playhead.
+    pub fn ara2_publish_region_audio_window_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+        start_frame: u64,
+        frames: u32,
+    ) -> String {
+        const MAX_WINDOW_FRAMES: u32 = 8192;
+        if track_id == 0 || region_id == 0 || frames == 0 || frames > MAX_WINDOW_FRAMES {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let channels = engine.get_region_channel_count(track_id, region_id);
+        let sample_rate = engine.get_region_sample_rate(track_id, region_id);
+        let sample_count = engine.get_region_source_frame_count(track_id, region_id);
+        if channels == 0 || channels > 2 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return serde_json::json!({"ok": false, "code": "ara2_source_unavailable"}).to_string();
+        }
+        let Some(end_frame) = start_frame.checked_add(u64::from(frames)) else {
+            return serde_json::json!({"ok": false, "code": "ara2_range_overflow"}).to_string();
+        };
+        if start_frame >= sample_count || end_frame > sample_count {
+            return serde_json::json!({"ok": false, "code": "ara2_range_out_of_bounds", "available_frames": sample_count}).to_string();
+        }
+        let audio = engine.get_region_audio_interleaved_range(
+            track_id, region_id, start_frame, frames, channels);
+        let frames_usize = frames as usize;
+        if audio.len() != frames_usize * channels as usize {
+            return serde_json::json!({"ok": false, "code": "ara2_audio_read_failed"}).to_string();
+        }
+        let mut left = Vec::with_capacity(frames_usize);
+        let mut right = Vec::with_capacity(frames_usize);
+        for frame in 0..frames_usize {
+            let base = frame * channels as usize;
+            left.push(audio[base]);
+            right.push(if channels > 1 { audio[base + 1] } else { audio[base] });
+        }
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        )
+        else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_publish_ara_window,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+        };
+        let mut published = false;
+        let mut slot_found = false;
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
+                slot_found = true;
+                published = unsafe {
+                    hirari_effect_chain_sandbox_publish_ara_window(
+                        chain,
+                        slot,
+                        start_frame,
+                        channels,
+                        left.as_ptr(),
+                        right.as_ptr(),
+                        frames,
+                    )
+                };
+                break;
+            }
+        }
+        if !slot_found {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"}).to_string();
+        }
+        if !published {
+            return serde_json::json!({"ok": false, "code": "ara2_audio_publish_failed"}).to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_publish_region_audio_window",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "region_id": region_id,
+            "start_frame": start_frame,
+            "frames": frames,
+            "channels": channels,
         }).to_string()
     }
 

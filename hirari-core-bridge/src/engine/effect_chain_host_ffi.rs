@@ -498,6 +498,43 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_status(
     true
 }
 
+/// Publishes one ARA audio window into one slot's worker mailbox.
+/// `channels` is 1 or 2; plane pointers must cover `frames` samples
+/// (right may be null for mono). Returns false without a live worker.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_publish_ara_window(
+    state: *mut c_void,
+    slot: usize,
+    start_frame: u64,
+    channels: u32,
+    left: *const f32,
+    right: *const f32,
+    frames: u32,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    if channels == 0 || channels > 2 || left.is_null() || frames == 0 {
+        return false;
+    }
+    if channels > 1 && right.is_null() {
+        return false;
+    }
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    let left_slice = unsafe { core::slice::from_raw_parts(left, frames as usize) };
+    let right_slice: &[f32] = if channels > 1 {
+        unsafe { core::slice::from_raw_parts(right, frames as usize) }
+    } else {
+        left_slice
+    };
+    sandbox.publish_ara_audio_window(start_frame, channels, left_slice, right_slice)
+}
+
 /// Restarts one worker. `record_success` distinguishes the explicit user
 /// restart from the retry path, which also clears the path's scan-cache fault.
 #[no_mangle]

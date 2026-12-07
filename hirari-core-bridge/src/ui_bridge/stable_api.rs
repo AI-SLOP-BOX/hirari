@@ -151,6 +151,23 @@ impl CoreApiV1 {
             .ara2_read_region_audio_json(track_id, region_id, start_frame, frames, channels)
     }
 
+    pub fn ara2_publish_region_audio_window_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        region_id: u32,
+        start_frame: u64,
+        frames: u32,
+    ) -> String {
+        self.core.ara2_publish_region_audio_window_json(
+            track_id,
+            plugin_index,
+            region_id,
+            start_frame,
+            frames,
+        )
+    }
+
     pub fn ara2_bind_region_document_json(
         &self,
         plugin_id: &str,

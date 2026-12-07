@@ -4911,6 +4911,52 @@ fn ara2_analysis_finalize_publishes_pitch_segments() {
     );
 }
 
+// ARA2 mailbox window publish: argument bounds refuse first, an
+// out-of-range window refuses, and a track without a sandbox plug-in
+// reports the missing slot instead of pretending to publish.
+#[test]
+fn ara2_publish_region_audio_window_validates_and_reports_missing_slot() {
+    let fixture = CoreProjectLoadFixture::new("ara2-publish-window");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("ara2-window-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_publish_region_audio_window_json(
+            audio, 0, region_id, 0, 0,
+        ))
+        .unwrap();
+    assert_eq!(invalid["code"], "invalid_ara2_audio_request");
+
+    let oversized: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_publish_region_audio_window_json(
+            audio, 0, region_id, 0, 8_193,
+        ))
+        .unwrap();
+    assert_eq!(oversized["code"], "invalid_ara2_audio_request");
+
+    let out_of_bounds: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_publish_region_audio_window_json(
+            audio, 0, region_id, 4_700, 512,
+        ))
+        .unwrap();
+    assert_eq!(out_of_bounds["code"], "ara2_range_out_of_bounds");
+    assert_eq!(out_of_bounds["available_frames"], 4_800);
+
+    let missing_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_publish_region_audio_window_json(
+            audio, 0, region_id, 0, 512,
+        ))
+        .unwrap();
+    assert_eq!(missing_slot["ok"], false);
+    assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]
