@@ -4,6 +4,17 @@ The Hirari source repository contains Hirari-owned code and integration code. It
 does not redistribute installed commercial applications, plugin binaries,
 voicebanks, rendered audio, or build products.
 
+## ARA SDK (Celemony)
+
+The ARA Audio Random Access SDK is vendored as a Git submodule at
+`third_party/ARA_SDK` (pinned to the upstream public release) and used
+by the real ARA2 host integration. It is published by Celemony
+Software GmbH under the Apache License, Version 2.0
+(<https://github.com/Celemony/ARA_SDK>). The submodule bundles the
+ARA API headers, the ARA Library C++ classes, and the ARA Examples;
+their own notices (including the third-party components listed in
+`third_party/ARA_SDK/NOTICE.txt`) remain intact in the submodule.
+
 ## OpenUtau
 
 OpenUtau is maintained in the local review clone at `.openutau-review/` and is

@@ -83,5 +83,9 @@ release-metadata/
 
 # Optional local vendor checkouts.  These are fetched for development or
 # contract tests and must not become part of the Hirari source distribution.
-third_party/
+# Exception: the ARA SDK submodule (Apache-2.0 Celemony ARA_SDK) is a
+# tracked dependency for the real ARA2 host integration.
+third_party/*
+!third_party/ARA_SDK
+!third_party/ARA_SDK/**
 third_party_synths/
