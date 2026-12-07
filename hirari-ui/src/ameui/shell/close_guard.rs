@@ -2099,6 +2099,34 @@ mod tests {
                 feedback_of(&harness)
             );
         }
+        let button = harness
+            .find_button("TGT+")
+            .expect("pitch target+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(harness.app().variaudio_target_pitch.get(), 70.0);
+        let button = harness
+            .find_button("SET TGT")
+            .expect("set pitch target button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio pitch set:"),
+            "pitch target must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("FTGT+")
+            .expect("formant target+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(harness.app().variaudio_formant_target.get(), 100.0);
+        let button = harness
+            .find_button("SET FTGT")
+            .expect("set formant target button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio formant set to +100¢:"),
+            "formant target must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

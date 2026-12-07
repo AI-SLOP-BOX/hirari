@@ -710,6 +710,10 @@ pub struct HirariAmeApp {
     variaudio_anchors: State<Vec<(f64, f64, f64)>>,
     /// Anchor cycler position into `variaudio_anchors`.
     variaudio_anchor_cursor: State<usize>,
+    /// VariAudio pitch-target value (MIDI note number) for SET TGT.
+    variaudio_target_pitch: State<f32>,
+    /// VariAudio formant-target value (cents) for SET FTGT.
+    variaudio_formant_target: State<f32>,
     status: State<String>,
     waveform_image: Option<CanvasTexture>,
     waveform_reusable: Option<wgpu::Texture>,
@@ -1197,6 +1201,8 @@ pub fn create_app(
         variaudio_all: context.state(false),
         variaudio_anchors: context.state(Vec::new()),
         variaudio_anchor_cursor: context.state(0),
+        variaudio_target_pitch: context.state(69.0),
+        variaudio_formant_target: context.state(0.0),
         status: context.state(status),
         waveform_image: None,
         waveform_reusable: None,

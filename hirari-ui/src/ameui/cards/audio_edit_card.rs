@@ -1262,6 +1262,131 @@ impl HirariAmeApp {
             } else {
                 View::HStack(va_extract_children)
             };
+            // Pitch/formant targets: cyclers for the target values plus
+            // SET buttons applying them to the selected segments.
+            let va_target_pitch = self.variaudio_target_pitch.get();
+            let va_target_name = {
+                let midi = va_target_pitch.round() as i32;
+                const PITCH_NAMES: [&str; 12] = [
+                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                ];
+                format!(
+                    "{}{}",
+                    PITCH_NAMES[midi.rem_euclid(12) as usize],
+                    midi.div_euclid(12) - 1
+                )
+            };
+            let va_formant_target = self.variaudio_formant_target.get();
+            let mut va_target_children: Vec<View> =
+                vec![View::Caption(format!("TGT {va_target_name}"))];
+            for (label, delta) in [("TGT-", -1.0f32), ("TGT+", 1.0f32)] {
+                let tgt_state = self.variaudio_target_pitch.clone();
+                let tgt_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_target_pitch.{label}"))
+                    .secondary()
+                    .disabled(va_disabled)
+                    .on_press(move |_| {
+                        tgt_state.set((tgt_state.get() + delta).clamp(0.0, 127.0));
+                    });
+                va_target_children.push(tgt_button.into());
+            }
+            {
+                let set_core = self.core.clone();
+                let set_refresh = self.tracks.clone();
+                let set_feedback = self.transport_feedback.clone();
+                let set_segments = self.variaudio_segments.clone();
+                let set_cursor = self.variaudio_cursor.clone();
+                let set_all = self.variaudio_all.clone();
+                let set_target = self.variaudio_target_pitch.clone();
+                let set_button = ButtonView::new("SET TGT")
+                    .action_id("audioedit.variaudio_pitch_target_set")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Set selected segment base pitch to the target note")
+                    .on_press(move |_| {
+                        let Some(core) = &set_core else { return };
+                        let starts =
+                            va_op_starts(&set_segments.get(), set_cursor.get(), set_all.get());
+                        if starts.is_empty() {
+                            set_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        let target = f64::from(set_target.get());
+                        match core.set_region_audio_note_selected_pitch_target(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                            target,
+                        ) {
+                            Some(set) => {
+                                set_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                set_feedback
+                                    .set(Some(format!("VariAudio pitch set: {set} segment(s)")));
+                            }
+                            None => {
+                                set_feedback.set(Some("VariAudio pitch target rejected".to_owned()))
+                            }
+                        }
+                    });
+                va_target_children.push(set_button.into());
+            }
+            va_target_children.push(View::Caption(format!("FTGT {va_formant_target:+.0}¢")));
+            for (label, delta) in [("FTGT-", -100.0f32), ("FTGT+", 100.0f32)] {
+                let ftgt_state = self.variaudio_formant_target.clone();
+                let ftgt_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_target_formant.{label}"))
+                    .secondary()
+                    .disabled(va_disabled)
+                    .on_press(move |_| {
+                        ftgt_state.set((ftgt_state.get() + delta).clamp(-2400.0, 2400.0));
+                    });
+                va_target_children.push(ftgt_button.into());
+            }
+            {
+                let fset_core = self.core.clone();
+                let fset_refresh = self.tracks.clone();
+                let fset_feedback = self.transport_feedback.clone();
+                let fset_segments = self.variaudio_segments.clone();
+                let fset_cursor = self.variaudio_cursor.clone();
+                let fset_all = self.variaudio_all.clone();
+                let fset_target = self.variaudio_formant_target.clone();
+                let fset_button = ButtonView::new("SET FTGT")
+                    .action_id("audioedit.variaudio_formant_target_set")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Set selected segment formant offsets to the target cents")
+                    .on_press(move |_| {
+                        let Some(core) = &fset_core else { return };
+                        let starts =
+                            va_op_starts(&fset_segments.get(), fset_cursor.get(), fset_all.get());
+                        if starts.is_empty() {
+                            fset_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        let target = f64::from(fset_target.get());
+                        match core.set_region_audio_note_selected_formant_target(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                            target,
+                        ) {
+                            Some(set) => {
+                                fset_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                fset_feedback.set(Some(format!(
+                                    "VariAudio formant set to {target:+.0}¢: {set} segment(s)"
+                                )));
+                            }
+                            None => fset_feedback
+                                .set(Some("VariAudio formant target rejected".to_owned())),
+                        }
+                    });
+                va_target_children.push(fset_button.into());
+            }
+            let va_target_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(va_target_children)
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -1376,6 +1501,7 @@ impl HirariAmeApp {
                 va_anchor_time_row,
                 va_formant_row,
                 va_extract_row,
+                va_target_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
