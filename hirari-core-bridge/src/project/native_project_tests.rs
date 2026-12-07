@@ -342,3 +342,167 @@
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn binary_encoders_reject_oversize_and_invalid_instead_of_truncating() {
+        use crate::ffi::{
+            NativeArrangerPartState, NativeMarkerState, NativeNoteAnchor, NativeNoteSegment,
+            NativeProcessingStep, NativeRangeEdit, NativeWarpMarker,
+        };
+
+        let sentinel: &[u8] = b"pre-existing-project-bytes";
+        // Mirrors save_state: a non-default fade shape forces v43.
+        let effective_version = |candidate: &NativeProjectState| {
+            if candidate.version < 43
+                && candidate
+                    .regions
+                    .iter()
+                    .any(|region| region.fadeInShape != 0 || region.fadeOutShape != 0)
+            {
+                43
+            } else {
+                candidate.version
+            }
+        };
+        let assert_region_rejected =
+            |candidate: &NativeProjectState, suffix: &str, what: &str| {
+                assert!(
+                    crate::project_region_decoder::encode_regions(
+                        effective_version(candidate),
+                        candidate.sampleRate,
+                        &candidate.regions,
+                    )
+                    .is_none(),
+                    "encode_regions must reject {what}"
+                );
+                let path = native_project_path(suffix);
+                std::fs::write(&path, sentinel).expect("pre-existing file is writable");
+                let path_text = path.to_string_lossy().into_owned();
+                assert!(
+                    !native_project_save(&path_text, candidate),
+                    "native_project_save must reject {what}"
+                );
+                assert_eq!(
+                    std::fs::read(&path).expect("pre-existing file is readable"),
+                    sentinel,
+                    "pre-existing file must be unchanged after rejecting {what}"
+                );
+                let _ = std::fs::remove_file(&path);
+            };
+        let assert_tail_rejected = |candidate: &NativeProjectState, suffix: &str, what: &str| {
+            assert!(
+                crate::project_tail_decoder::encode_tail(
+                    effective_version(candidate),
+                    &candidate.sidechains,
+                    &candidate.routes,
+                    &candidate.markers,
+                    &candidate.arrangerParts,
+                    &candidate.tempoEvents,
+                )
+                .is_none(),
+                "encode_tail must reject {what}"
+            );
+            let path = native_project_path(suffix);
+            std::fs::write(&path, sentinel).expect("pre-existing file is writable");
+            let path_text = path.to_string_lossy().into_owned();
+            assert!(
+                !native_project_save(&path_text, candidate),
+                "native_project_save must reject {what}"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("pre-existing file is readable"),
+                sentinel,
+                "pre-existing file must be unchanged after rejecting {what}"
+            );
+            let _ = std::fs::remove_file(&path);
+        };
+
+        let mut candidate = v42_document();
+        candidate.regions[0].audioNoteSegments = vec![NativeNoteSegment::default(); 100_001];
+        assert_region_rejected(&candidate, "encoder-segments", "100001 segments");
+
+        let mut candidate = v42_document();
+        let mut segment = NativeNoteSegment::default();
+        segment.anchors = vec![NativeNoteAnchor::default(); 10_001];
+        candidate.regions[0].audioNoteSegments = vec![segment];
+        assert_region_rejected(&candidate, "encoder-anchors", "10001 anchors");
+
+        let mut candidate = v42_document();
+        candidate.regions[0].processingHistory = vec![
+            NativeProcessingStep {
+                id: 1,
+                operation: "op".into(),
+                parameter: 0.0,
+                enabled: true,
+            };
+            4097
+        ];
+        assert_region_rejected(&candidate, "encoder-history", "4097 history steps");
+
+        let mut candidate = v42_document();
+        candidate.regions[0].processingHistory = vec![NativeProcessingStep {
+            id: 1,
+            operation: "x".repeat(257),
+            parameter: 0.0,
+            enabled: true,
+        }];
+        assert_region_rejected(&candidate, "encoder-operation", "a 257-byte operation");
+
+        let mut candidate = v42_document();
+        candidate.regions[0].rangeEdits = vec![NativeRangeEdit {
+            start: 0,
+            end: 10,
+            gain: f32::NAN,
+            fadeIn: 0,
+            fadeOut: 0,
+        }];
+        assert_region_rejected(&candidate, "encoder-invalid-edit", "a NaN-gain range edit");
+
+        let mut candidate = v42_document();
+        candidate.regions[0].rangeEdits = vec![
+            NativeRangeEdit {
+                start: 0,
+                end: 10,
+                gain: 1.0,
+                fadeIn: 0,
+                fadeOut: 0,
+            };
+            4097
+        ];
+        assert_region_rejected(&candidate, "encoder-range-edits", "4097 range edits");
+
+        let mut candidate = v42_document();
+        candidate.regions[0].warpMarkers = vec![NativeWarpMarker::default(); 100_001];
+        assert_region_rejected(&candidate, "encoder-warp-markers", "100001 warp markers");
+
+        let mut candidate = v42_document();
+        candidate.regions[0].fadeInShape = 4;
+        assert_region_rejected(&candidate, "encoder-fade-shape", "fade shape code 4");
+
+        let mut candidate = v42_document();
+        candidate.markers = (0..100_001u64)
+            .map(|sample| NativeMarkerState {
+                sample,
+                name: "m".into(),
+                color: 0,
+            })
+            .collect();
+        assert_tail_rejected(&candidate, "encoder-tail-markers", "100001 tail markers");
+
+        let mut candidate = v42_document();
+        candidate.arrangerParts = vec![NativeArrangerPartState {
+            start: 0,
+            length: 1,
+            name: "x".repeat(1025),
+            repeats: 1,
+        }];
+        assert_tail_rejected(&candidate, "encoder-part-name", "a 1025-byte part name");
+
+        let mut candidate = v42_document();
+        candidate.markers = vec![NativeMarkerState {
+            sample: 0,
+            name: "x".repeat(1025),
+            color: 0,
+        }];
+        assert_tail_rejected(&candidate, "encoder-marker-name", "a 1025-byte marker name");
+    }

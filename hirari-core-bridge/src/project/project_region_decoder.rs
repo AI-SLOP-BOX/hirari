@@ -487,6 +487,12 @@ fn encode_text(output: &mut Vec<u8>, value: &str) -> bool {
     output.extend_from_slice(value.as_bytes());
     true
 }
+fn checked_count(length: usize, maximum: usize) -> Option<u32> {
+    if length > maximum {
+        return None;
+    }
+    u32::try_from(length).ok()
+}
 
 /// Encode the region section, including its leading region count.
 pub(crate) fn encode_regions(
@@ -556,17 +562,17 @@ pub(crate) fn encode_regions(
             encode_u32(&mut output, region.loopCount);
         }
         if version >= 33 {
-            let segment_count = region.audioNoteSegments.len().min(100_000);
-            encode_u32(&mut output, segment_count as u32);
-            for segment in region.audioNoteSegments.iter().take(segment_count) {
+            let segment_count = checked_count(region.audioNoteSegments.len(), 100_000)?;
+            encode_u32(&mut output, segment_count);
+            for segment in &region.audioNoteSegments {
                 encode_f64(&mut output, segment.startSeconds);
                 encode_f64(&mut output, segment.endSeconds);
                 encode_f64(&mut output, segment.detectedPitchCents);
                 encode_f64(&mut output, segment.pitchOffsetCents);
                 encode_f64(&mut output, segment.formantOffsetCents);
-                let anchor_count = segment.anchors.len().min(10_000);
-                encode_u32(&mut output, anchor_count as u32);
-                for anchor in segment.anchors.iter().take(anchor_count) {
+                let anchor_count = checked_count(segment.anchors.len(), 10_000)?;
+                encode_u32(&mut output, anchor_count);
+                for anchor in &segment.anchors {
                     encode_f64(&mut output, anchor.positionSeconds);
                     encode_f64(&mut output, anchor.pitchCents);
                     encode_f64(&mut output, anchor.formantCents);
@@ -576,11 +582,14 @@ pub(crate) fn encode_regions(
         if version >= 35 {
             encode_u8(&mut output, u8::from(region.locked));
             encode_u32(&mut output, region.syncGroup);
-            let step_count = region.processingHistory.len().min(4096);
-            encode_u32(&mut output, step_count as u32);
-            for step in region.processingHistory.iter().take(step_count) {
-                let operation_size = step.operation.len().min(256);
-                let operation = &step.operation.as_bytes()[..operation_size];
+            let step_count = checked_count(region.processingHistory.len(), 4096)?;
+            encode_u32(&mut output, step_count);
+            for step in &region.processingHistory {
+                let operation_size = step.operation.len();
+                if operation_size == 0 || operation_size > 256 {
+                    return None;
+                }
+                let operation = step.operation.as_bytes();
                 encode_u32(&mut output, step.id);
                 encode_f32(&mut output, step.parameter);
                 encode_u8(&mut output, u8::from(step.enabled));
@@ -589,20 +598,17 @@ pub(crate) fn encode_regions(
             }
         }
         if version >= 36 {
-            let valid_edits: Vec<&NativeRangeEdit> = region
-                .rangeEdits
-                .iter()
-                .filter(|edit| {
-                    edit.start < edit.end
-                        && edit.gain.is_finite()
-                        && (0.0..=16.0).contains(&edit.gain)
-                        && edit.fadeIn <= edit.end - edit.start
-                        && edit.fadeOut <= edit.end - edit.start
-                })
-                .take(4096)
-                .collect();
-            encode_u32(&mut output, valid_edits.len() as u32);
-            for edit in valid_edits {
+            let edit_count = checked_count(region.rangeEdits.len(), 4096)?;
+            encode_u32(&mut output, edit_count);
+            for edit in &region.rangeEdits {
+                if !(edit.start < edit.end
+                    && edit.gain.is_finite()
+                    && (0.0..=16.0).contains(&edit.gain)
+                    && edit.fadeIn <= edit.end - edit.start
+                    && edit.fadeOut <= edit.end - edit.start)
+                {
+                    return None;
+                }
                 encode_u64(&mut output, edit.start);
                 encode_u64(&mut output, edit.end);
                 encode_f32(&mut output, edit.gain);
@@ -611,31 +617,20 @@ pub(crate) fn encode_regions(
             }
         }
         if version >= 41 {
-            let marker_count = region.warpMarkers.len().min(100_000);
-            encode_u32(&mut output, marker_count as u32);
-            for marker in region.warpMarkers.iter().take(marker_count) {
+            let marker_count = checked_count(region.warpMarkers.len(), 100_000)?;
+            encode_u32(&mut output, marker_count);
+            for marker in &region.warpMarkers {
                 encode_u64(&mut output, marker.sourceSample);
                 encode_u64(&mut output, marker.timelineSample);
                 encode_u8(&mut output, u8::from(marker.transient));
             }
         }
         if version >= 43 {
-            encode_u8(
-                &mut output,
-                if region.fadeInShape > 3 {
-                    0
-                } else {
-                    region.fadeInShape
-                },
-            );
-            encode_u8(
-                &mut output,
-                if region.fadeOutShape > 3 {
-                    0
-                } else {
-                    region.fadeOutShape
-                },
-            );
+            if region.fadeInShape > 3 || region.fadeOutShape > 3 {
+                return None;
+            }
+            encode_u8(&mut output, region.fadeInShape);
+            encode_u8(&mut output, region.fadeOutShape);
         }
     }
     Some(output)

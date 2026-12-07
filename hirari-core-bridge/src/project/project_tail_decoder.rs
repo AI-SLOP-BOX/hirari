@@ -219,10 +219,22 @@ fn append_f32(output: &mut Vec<u8>, value: f32) {
 fn append_f64(output: &mut Vec<u8>, value: f64) {
     output.extend_from_slice(&value.to_ne_bytes());
 }
-fn append_text(output: &mut Vec<u8>, value: &str) {
-    let length = value.len().min(1024);
-    append_u32(output, length as u32);
-    output.extend_from_slice(&value.as_bytes()[..length]);
+fn append_text(output: &mut Vec<u8>, value: &str) -> bool {
+    if value.is_empty() || value.len() > 1024 {
+        return false;
+    }
+    let Ok(length) = u32::try_from(value.len()) else {
+        return false;
+    };
+    append_u32(output, length);
+    output.extend_from_slice(value.as_bytes());
+    true
+}
+fn checked_count(length: usize, maximum: usize) -> Option<u32> {
+    if length > maximum {
+        return None;
+    }
+    u32::try_from(length).ok()
 }
 
 /// Encode the routing and arrangement tail.
@@ -239,7 +251,7 @@ pub(crate) fn encode_tail(
     }
     let mut output = Vec::new();
     if version >= 26 {
-        append_u32(&mut output, u32::try_from(sidechains.len()).ok()?);
+        append_u32(&mut output, checked_count(sidechains.len(), 100_000)?);
         for sidechain in sidechains {
             append_u32(&mut output, sidechain.sourceId);
             append_u32(&mut output, sidechain.destinationId);
@@ -248,7 +260,7 @@ pub(crate) fn encode_tail(
         }
     }
     if version >= 31 {
-        append_u32(&mut output, u32::try_from(routes.len()).ok()?);
+        append_u32(&mut output, checked_count(routes.len(), 100_000)?);
         for route in routes {
             append_u32(&mut output, route.sourceId);
             append_u32(&mut output, route.destinationId);
@@ -260,24 +272,28 @@ pub(crate) fn encode_tail(
         }
     }
     if version >= 34 {
-        let marker_count = markers.len().min(100_000);
-        append_u32(&mut output, marker_count as u32);
-        for marker in markers.iter().take(marker_count) {
+        let marker_count = checked_count(markers.len(), 100_000)?;
+        append_u32(&mut output, marker_count);
+        for marker in markers {
             append_u64(&mut output, marker.sample);
             append_u32(&mut output, marker.color);
-            append_text(&mut output, &marker.name);
+            if !append_text(&mut output, &marker.name) {
+                return None;
+            }
         }
-        let part_count = arranger_parts.len().min(100_000);
-        append_u32(&mut output, part_count as u32);
-        for part in arranger_parts.iter().take(part_count) {
+        let part_count = checked_count(arranger_parts.len(), 100_000)?;
+        append_u32(&mut output, part_count);
+        for part in arranger_parts {
             append_u64(&mut output, part.start);
             append_u64(&mut output, part.length);
             append_u32(&mut output, part.repeats);
-            append_text(&mut output, &part.name);
+            if !append_text(&mut output, &part.name) {
+                return None;
+            }
         }
-        let tempo_count = tempo_events.len().min(100_000);
-        append_u32(&mut output, tempo_count as u32);
-        for event in tempo_events.iter().take(tempo_count) {
+        let tempo_count = checked_count(tempo_events.len(), 100_000)?;
+        append_u32(&mut output, tempo_count);
+        for event in tempo_events {
             append_u64(&mut output, event.sample);
             append_f64(&mut output, event.bpm);
             append_u8(&mut output, event.ramp);
