@@ -53,13 +53,24 @@ ARA::ARAAudioReaderHostRef ARA_CALL araCreateAudioReader(
 
 ARA::ARABool ARA_CALL araReadAudioSamples(ARA::ARAAudioAccessControllerHostRef,
                                           ARA::ARAAudioReaderHostRef readerRef,
-                                          ARA::ARASamplePosition,
+                                          ARA::ARASamplePosition samplePosition,
                                           ARA::ARASampleCount samplesPerChannel,
                                           void* const buffers[]) {
     if (!buffers || !buffers[0]) return ARA::kARAFalse;
     const bool is64Bit = readerRef == reinterpret_cast<ARA::ARAAudioReaderHostRef>(21);
-    std::memset(buffers[0], 0,
-                static_cast<size_t>(samplesPerChannel) * (is64Bit ? sizeof(double) : sizeof(float)));
+    // Deterministic 440 Hz tone at half amplitude: the probe session
+    // reads real samples through this callback exactly like a host
+    // serving region audio (region-backed reads replace this later).
+    for (ARA::ARASampleCount index = 0; index < samplesPerChannel; ++index) {
+        const double phase = 2.0 * 3.141592653589793 * 440.0 *
+                             static_cast<double>(samplePosition + index) / kAraFakeSourceRate;
+        const double value = std::sin(phase) * 0.5;
+        if (is64Bit) {
+            static_cast<double*>(buffers[0])[index] = value;
+        } else {
+            static_cast<float*>(buffers[0])[index] = static_cast<float>(value);
+        }
+    }
     return ARA::kARATrue;
 }
 
@@ -250,15 +261,21 @@ public:
             // IPlugInEntryPoint2::bindToDocumentControllerWithRoles).
             return true;
         }
+        return activateForRender();
+    }
+
+    // Bus activation + processing setup shared by load() and the ARA
+    // session probe (which activates only after binding).
+    bool activateForRender() {
         for (int32_t bus = 0; bus < m_component->getBusCount(Steinberg::Vst::kAudio, Steinberg::Vst::kInput); ++bus)
             m_component->activateBus(Steinberg::Vst::kAudio, Steinberg::Vst::kInput, bus, true);
         for (int32_t bus = 0; bus < m_component->getBusCount(Steinberg::Vst::kAudio, Steinberg::Vst::kOutput); ++bus)
             m_component->activateBus(Steinberg::Vst::kAudio, Steinberg::Vst::kOutput, bus, true);
-        if (!m_processData.prepare(*m_component, static_cast<Steinberg::int32>(maxFrames), Steinberg::Vst::kSample32))
+        if (!m_processData.prepare(*m_component, static_cast<Steinberg::int32>(m_maxFrames), Steinberg::Vst::kSample32))
             return fail("VST3 process buffer preparation failed");
 
         Steinberg::Vst::ProcessSetup setup{Steinberg::Vst::kRealtime, Steinberg::Vst::kSample32,
-                                           static_cast<Steinberg::int32>(maxFrames), sampleRate};
+                                           static_cast<Steinberg::int32>(m_maxFrames), m_sampleRate};
         if (m_processor->setupProcessing(setup) != Steinberg::kResultOk)
             return fail("VST3 setupProcessing failed");
         if (m_component->setActive(true) != Steinberg::kResultOk)
@@ -300,7 +317,9 @@ public:
     // renderer role, then tears everything down in MiniHost order.
     // Returns true only when the bind produced an extension instance.
     bool araProbeSession(const char* path, std::string& factoryId, uint32_t& lowest,
-                         uint32_t& highest) {
+                         uint32_t& highest, uint32_t& renderedFrames, double& outputEnergy) {
+        renderedFrames = 0;
+        outputEnergy = 0.0;
 #if defined(HIRARI_HAS_ARA_SDK)
         if (!loadInternal(path, 48000.0, 512, false)) return false;
         auto entryPoint = araEntryPoint();
@@ -425,6 +444,75 @@ public:
             }
         }
         const bool bound_ok = bound != nullptr;
+
+        // Playback rendering proof: attach the playback region while
+        // rendering is disabled (the plug-in validates this order),
+        // then activate and process ten blocks. The sine-backed audio
+        // reader above feeds the plug-in's own analysis/render path
+        // exactly like a host serving samples.
+        if (bound_ok && bound->playbackRendererInterface) {
+            bound->playbackRendererInterface->addPlaybackRegion(
+                bound->playbackRendererRef, playbackRef);
+        }
+        if (bound_ok && activateForRender()) {
+            m_events.clear();
+            m_outputEvents.clear();
+            m_processData.inputEvents = &m_events;
+            m_processData.outputEvents = &m_outputEvents;
+            m_processData.inputParameterChanges = nullptr;
+            m_processData.outputParameterChanges = nullptr;
+            m_processData.numSamples = 128;
+            // ARA playback rendering reads the transport context: give
+            // the processor a minimal valid one (120 bpm, 4/4) instead
+            // of the null context the mailbox process path tolerates.
+            Steinberg::Vst::ProcessContext context{};
+            context.state = Steinberg::Vst::ProcessContext::kPlaying |
+                            Steinberg::Vst::ProcessContext::kTempoValid |
+                            Steinberg::Vst::ProcessContext::kTimeSigValid |
+                            Steinberg::Vst::ProcessContext::kBarPositionValid |
+                            Steinberg::Vst::ProcessContext::kProjectTimeMusicValid;
+            context.sampleRate = m_sampleRate;
+            context.tempo = 120.0;
+            context.timeSigNumerator = 4;
+            context.timeSigDenominator = 4;
+            context.projectTimeSamples = 0;
+            context.projectTimeMusic = 0.0;
+            context.barPositionMusic = 0.0;
+            m_processData.processContext = &context;
+            for (int32_t bus = 0; bus < m_processData.numInputs; ++bus) {
+                for (int32_t channel = 0; channel < m_processData.inputs[bus].numChannels; ++channel) {
+                    Steinberg::Vst::AudioBusBuffers& buffers = m_processData.inputs[bus];
+                    if (buffers.channelBuffers32 && buffers.channelBuffers32[channel]) {
+                        std::fill_n(buffers.channelBuffers32[channel], 128, 0.0f);
+                    }
+                }
+            }
+            for (int32_t block = 0; block < 10; ++block) {
+                context.projectTimeSamples = static_cast<Steinberg::int64>(block) * 128;
+                context.projectTimeMusic =
+                    static_cast<double>(context.projectTimeSamples) / m_sampleRate * 2.0;
+                context.barPositionMusic =
+                    std::floor(context.projectTimeMusic / 4.0) * 4.0;
+                if (m_processor->process(m_processData) != Steinberg::kResultOk) break;
+                renderedFrames += 128;
+                if (m_processData.numOutputs > 0 && m_processData.outputs[0].channelBuffers32) {
+                    for (int32_t channel = 0; channel < m_processData.outputs[0].numChannels; ++channel) {
+                        const float* samples = m_processData.outputs[0].channelBuffers32[channel];
+                        if (!samples) continue;
+                        for (int32_t index = 0; index < 128; ++index) {
+                            outputEnergy += std::fabs(static_cast<double>(samples[index]));
+                        }
+                    }
+                }
+            }
+            if (m_processor) (void)m_processor->setProcessing(false);
+            if (m_component) (void)m_component->setActive(false);
+            m_ready = false;
+            if (bound->playbackRendererInterface) {
+                bound->playbackRendererInterface->removePlaybackRegion(
+                    bound->playbackRendererRef, playbackRef);
+            }
+        }
 
         // Teardown in MiniHost order: component first, then document.
         entryPoint = nullptr;

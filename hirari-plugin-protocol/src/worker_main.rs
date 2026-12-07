@@ -61,6 +61,8 @@ extern "C" {
         capacity: u32,
         lowest: *mut u32,
         highest: *mut u32,
+        rendered_frames: *mut u32,
+        output_energy: *mut f64,
     ) -> bool;
 }
 use crate::clap_events::{
@@ -372,6 +374,8 @@ fn probe_print(
     parameters: &[crate::mailbox::PluginParameterInfo],
     ara_factory: Option<(&str, u32, u32)>,
     ara_session_bound: bool,
+    ara_rendered_frames: u32,
+    ara_output_energy: f64,
 ) -> bool {
     let mut line = String::from("{\"parameters\":[");
     for (index, info) in parameters.iter().enumerate() {
@@ -413,7 +417,10 @@ fn probe_print(
             highest,
         ));
         if ara_session_bound {
-            line.push_str(",\"ara_session\":\"bound\"");
+            line.push_str(&format!(
+                ",\"ara_session\":\"bound\",\"ara_rendered_frames\":{},\"ara_output_energy\":{:.6}",
+                ara_rendered_frames, ara_output_energy,
+            ));
         }
     }
     line.push_str("}\n");
@@ -427,6 +434,8 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     let mut parameters: Vec<crate::mailbox::PluginParameterInfo> = Vec::new();
     let mut ara_factory: Option<(String, u32, u32)> = None;
     let mut ara_session_bound = false;
+    let mut ara_rendered_frames = 0u32;
+    let mut ara_output_energy = 0.0f64;
     if lower.ends_with(".vst3") {
         #[cfg(vst3_sdk)]
         unsafe {
@@ -474,6 +483,8 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                     id_buffer.len() as u32,
                     &mut lowest,
                     &mut highest,
+                    &mut ara_rendered_frames,
+                    &mut ara_output_energy,
                 );
             }
         }
@@ -539,6 +550,8 @@ unsafe fn run_params_probe(path: &str) -> i32 {
             .as_ref()
             .map(|(id, lowest, highest)| (id.as_str(), *lowest, *highest)),
         ara_session_bound,
+        ara_rendered_frames,
+        ara_output_energy,
     ) {
         0
     } else {
