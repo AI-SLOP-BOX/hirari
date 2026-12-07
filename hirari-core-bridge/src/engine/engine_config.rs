@@ -26,6 +26,19 @@ use crate::engine_block_host::{
 };
 use crate::tempo::hirari_tempo_map_set_current_bpm;
 
+/// Outcome of one configuration transaction. `Applied` means the requested
+/// format landed and is observable at a new generation; `Rejected` means the
+/// request was refused before preparation (invalid format, playing transport,
+/// or a running driver host that would not reconfigure); `PrepareFailed`
+/// means the detached graph preparation itself failed, so the caller can
+/// distinguish a retryable preparation failure from a plain rejection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyConfigOutcome {
+    Applied,
+    Rejected,
+    PrepareFailed,
+}
+
 /// Holds the session lock for one configuration transaction. Two UI or CLI
 /// callers must never interleave a device reconfigure with a second prepare, or
 /// the published generation describes neither request.
@@ -93,17 +106,17 @@ unsafe fn pinned_core(
 /// sequence lives here once instead of in a per-driver-branch copy. The tempo map
 /// keeps its current tempo; only the format changes.
 #[cfg(not(target_os = "linux"))]
-fn apply_negotiated_driver_config(engine: &crate::AudioEngine) {
+fn apply_negotiated_driver_config(engine: &crate::AudioEngine) -> bool {
     let host = driver_host(engine);
     if host.is_null() || block_state(engine).is_null() {
-        return;
+        return false;
     }
     engine.get_core().join_audio_callbacks();
     // The engine prepared its buffers from an integral rate, so the truncated
     // driver rate is what the graph sees.
     let sample_rate = f64::from(hirari_audio_driver_host_sample_rate(host) as u32);
     let block_size = hirari_audio_driver_host_buffer_size(host);
-    unsafe { pinned_core(engine) }.prepare_to_play(sample_rate, block_size);
+    unsafe { pinned_core(engine) }.prepare_to_play(sample_rate, block_size)
 }
 
 /// The transaction itself. Returns whether the requested format was applied; a
@@ -112,9 +125,18 @@ fn apply_negotiated_driver_config(engine: &crate::AudioEngine) {
 /// automation, isolated tests, a platform with no backend) has nothing to
 /// reconfigure, so its detached graph is prepared directly.
 fn apply_config_locked(engine: &crate::AudioEngine, tempo: f32, sr: u32, bs: u32) -> bool {
+    apply_config_locked_outcome(engine, tempo, sr, bs) == ApplyConfigOutcome::Applied
+}
+
+fn apply_config_locked_outcome(
+    engine: &crate::AudioEngine,
+    tempo: f32,
+    sr: u32,
+    bs: u32,
+) -> ApplyConfigOutcome {
     let block = block_state(engine);
     if block.is_null() || !apply_config_valid(tempo, f64::from(sr), bs) {
-        return false;
+        return ApplyConfigOutcome::Rejected;
     }
     // A configuration transition is a stop-the-world control operation. Do not
     // silently stop a live transport here: callers must perform the explicit
@@ -122,25 +144,40 @@ fn apply_config_locked(engine: &crate::AudioEngine, tempo: f32, sr: u32, bs: u32
     // held so a concurrent start cannot slip between the UI preflight and the
     // driver reconfiguration.
     if unsafe { hirari_engine_block_is_playing(block) } != 0 {
-        return false;
+        return ApplyConfigOutcome::Rejected;
     }
     let host = driver_host(engine);
     if !hirari_native_test_isolation() && hirari_audio_driver_host_is_running(host) {
         #[cfg(not(target_os = "linux"))]
-        return crate::audio_driver_host::hirari_audio_driver_host_reconfigure(host, f64::from(sr), bs);
+        return if crate::audio_driver_host::hirari_audio_driver_host_reconfigure(
+            host,
+            f64::from(sr),
+            bs,
+        ) {
+            ApplyConfigOutcome::Applied
+        } else {
+            ApplyConfigOutcome::Rejected
+        };
         #[cfg(target_os = "linux")]
-        return crate::audio_driver_host::linux::configure_processing(host as usize, sr, || {
-            prepare_engine(engine, tempo, sr, bs);
-        });
+        return if crate::audio_driver_host::linux::configure_processing(host as usize, sr, || {
+            prepare_engine(engine, tempo, sr, bs)
+        }) {
+            ApplyConfigOutcome::Applied
+        } else {
+            ApplyConfigOutcome::Rejected
+        };
     }
-    prepare_engine(engine, tempo, sr, bs);
-    true
+    if prepare_engine(engine, tempo, sr, bs) {
+        ApplyConfigOutcome::Applied
+    } else {
+        ApplyConfigOutcome::PrepareFailed
+    }
 }
 
-fn prepare_engine(engine: &crate::AudioEngine, tempo: f32, sample_rate: u32, block_size: u32) {
+fn prepare_engine(engine: &crate::AudioEngine, tempo: f32, sample_rate: u32, block_size: u32) -> bool {
     engine.get_core().join_audio_callbacks();
     unsafe { hirari_tempo_map_set_current_bpm(tempo_state(engine), tempo) };
-    unsafe { pinned_core(engine) }.prepare_to_play(f64::from(sample_rate), block_size);
+    unsafe { pinned_core(engine) }.prepare_to_play(f64::from(sample_rate), block_size)
 }
 
 /// The void entry point every caller that does not need the outcome uses. Invalid
@@ -153,19 +190,35 @@ pub fn apply_config(engine: &crate::AudioEngine, tempo: f32, sr: u32, bs: u32) {
 /// The reporting entry point: the transaction must both land and be observable as a
 /// new generation at the requested format. There is no separate device-reconciliation
 /// step, because `apply_config_locked` already rebuilds a running host with the graph.
-pub fn try_apply_config(engine: &crate::AudioEngine, tempo: f32, sr: u32, bs: u32) -> bool {
+pub fn try_apply_config_outcome(
+    engine: &crate::AudioEngine,
+    tempo: f32,
+    sr: u32,
+    bs: u32,
+) -> ApplyConfigOutcome {
     let core = engine.get_core();
     if block_state(engine).is_null() || !apply_config_valid(tempo, f64::from(sr), bs) {
-        return false;
+        return ApplyConfigOutcome::Rejected;
     }
     let _lock = ConfigLock::new(engine);
     let before = generation(engine);
-    if !apply_config_locked(engine, tempo, sr, bs) {
-        return false;
+    match apply_config_locked_outcome(engine, tempo, sr, bs) {
+        ApplyConfigOutcome::Applied => {
+            if generation(engine) != before
+                && (core.get_sample_rate() - f64::from(sr)).abs() < 0.5
+                && block_frames(engine) == bs
+            {
+                ApplyConfigOutcome::Applied
+            } else {
+                ApplyConfigOutcome::Rejected
+            }
+        }
+        outcome => outcome,
     }
-    generation(engine) != before
-        && (core.get_sample_rate() - f64::from(sr)).abs() < 0.5
-        && block_frames(engine) == bs
+}
+
+pub fn try_apply_config(engine: &crate::AudioEngine, tempo: f32, sr: u32, bs: u32) -> bool {
+    try_apply_config_outcome(engine, tempo, sr, bs) == ApplyConfigOutcome::Applied
 }
 
 /// Selects a device and applies the format it negotiated as one answer, then checks
@@ -190,9 +243,8 @@ pub fn select_audio_device(
 
     #[cfg(not(target_os = "linux"))]
     {
-        apply_negotiated_driver_config(engine);
-        let core = engine.get_core();
-        (core.get_sample_rate() - sample_rate).abs() < 0.5
+        apply_negotiated_driver_config(engine)
+            && (engine.get_core().get_sample_rate() - sample_rate).abs() < 0.5
             && block_frames(engine) == hirari_audio_driver_host_buffer_size(host)
     }
 }
@@ -204,6 +256,10 @@ impl crate::AudioEngine {
 
     pub fn try_apply_config(&self, tempo: f32, sr: u32, bs: u32) -> bool {
         try_apply_config(self, tempo, sr, bs)
+    }
+
+    pub fn try_apply_config_outcome(&self, tempo: f32, sr: u32, bs: u32) -> ApplyConfigOutcome {
+        try_apply_config_outcome(self, tempo, sr, bs)
     }
 
     pub fn select_audio_device(&self, device_id: u32, sample_rate: f64, buffer_size: u32) -> bool {
@@ -230,5 +286,28 @@ mod tests {
         assert_ne!(generation(&engine), before);
         assert_eq!(block_frames(&engine), 128);
         assert!((engine.get_core().get_sample_rate() - 48_000.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_failed_prepare_reports_prepare_failed_without_panicking() {
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        // An invalid format is refused before any generation bump.
+        let before = generation(&engine);
+        assert!(!core.prepare_to_play(0.0, 256));
+        assert_eq!(generation(&engine), before);
+
+        // Force the track-preparation status the old code panicked on (3 =
+        // exhausted allocation). The transaction must answer false /
+        // PrepareFailed instead of unwinding, and must recover once the
+        // seam is disarmed.
+        core.set_forced_prepare_status_for_test(3);
+        let outcome = try_apply_config_outcome(&engine, 120.0, 48_000, 128);
+        let applied = try_apply_config(&engine, 120.0, 48_000, 128);
+        core.set_forced_prepare_status_for_test(0);
+
+        assert_eq!(outcome, ApplyConfigOutcome::PrepareFailed);
+        assert!(!applied);
+        assert!(try_apply_config(&engine, 120.0, 48_000, 128));
     }
 }

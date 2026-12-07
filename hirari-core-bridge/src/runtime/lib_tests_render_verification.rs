@@ -132,6 +132,35 @@ fn audio_device_diagnostics_preserve_configuration_boundaries() {
 }
 
 #[test]
+fn audio_config_prepare_failure_is_reported_instead_of_panicking() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let engine_core = core
+        .engine_opt()
+        .expect("engine must exist")
+        .get_core();
+    // Force the track-preparation failure status the old code panicked on.
+    // The bool entry point answers false and the diagnostic names the
+    // failure instead of unwinding; disarming restores normal application.
+    engine_core.set_forced_prepare_status_for_test(3);
+    let applied = core.apply_audio_config(48_000, 256);
+    let failed: serde_json::Value =
+        serde_json::from_str(&core.apply_audio_config_diagnostic_json(48_000, 256))
+            .expect("audio config diagnostic must be JSON");
+    engine_core.set_forced_prepare_status_for_test(0);
+
+    assert!(!applied);
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["code"], "prepare_failed");
+    assert_eq!(failed["retryable"], true);
+    assert_eq!(failed["sample_rate"], 48_000);
+    assert_eq!(failed["buffer_size"], 256);
+    assert!(failed["audio_generation"].as_u64().is_some());
+    assert!(!failed["project_generation"].is_null());
+    assert!(core.apply_audio_config(48_000, 256));
+}
+
+#[test]
 fn tpdf_dither_is_reproducible_and_separates_the_two_channels() {
     // The TPDF dither used to derive its seed from the wall clock. Every bounce
     // therefore rendered a different noise sequence and two bounces of the same

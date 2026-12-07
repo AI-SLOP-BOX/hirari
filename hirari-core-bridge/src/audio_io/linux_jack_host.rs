@@ -493,7 +493,7 @@ pub(super) fn start(handle: *mut c_void) -> bool {
 pub(crate) fn configure_processing(
     handle: usize,
     project_rate: u32,
-    prepare: impl FnOnce(),
+    prepare: impl FnOnce() -> bool,
 ) -> bool {
     let Some(host) = host(handle) else {
         return false;
@@ -519,10 +519,13 @@ pub(crate) fn configure_processing(
     unsafe { *state.bridge.get() = bridge };
     state.project_rate.store(project_rate, Ordering::Relaxed);
     state.queue.discard_pending();
-    prepare();
+    let prepared = prepare();
     let running = state.running.load(Ordering::Acquire);
-    state.enabled.store(running, Ordering::SeqCst);
-    running
+    // A failed preparation leaves callbacks silent (disabled) instead of
+    // re-enabling processing against a graph prepared for another format.
+    let enabled = running && prepared;
+    state.enabled.store(enabled, Ordering::SeqCst);
+    enabled
 }
 
 pub(super) fn stop(handle: *mut c_void) {

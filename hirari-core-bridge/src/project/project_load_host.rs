@@ -327,7 +327,9 @@ fn load(host: *mut c_void, path: &str) -> bool {
     // A project carries its own timeline rate, so the graph is re-prepared for
     // it: opening a 48 or 96 kHz document must not leave the engine running at
     // the previous device format.
-    prepare_graph(host, sample_rate, block_frames);
+    if !prepare_graph(host, sample_rate, block_frames) {
+        return false;
+    }
 
     for sidechain in &state.sidechains {
         if !unsafe {
@@ -351,14 +353,15 @@ fn load(host: *mut c_void, path: &str) -> bool {
     true
 }
 
-/// Re-prepares the graph at the document's format through the engine. The
-/// allocation failures this raises are C++ exceptions, so the sequence stays
-/// with the engine object that catches them; everything else it calls is Rust.
-fn prepare_graph(host: *mut c_void, sample_rate: f64, block_frames: u32) {
+/// Re-prepares the graph at the document's format through the engine.
+/// Returns false when there is no engine core or the engine reports the
+/// preparation failed (invalid format or track preparation), so the load
+/// fails instead of leaving the previous format's graph in place.
+fn prepare_graph(host: *mut c_void, sample_rate: f64, block_frames: u32) -> bool {
     let core = host.cast::<crate::HirariUnifiedEngine>();
     if core.is_null() {
-        return;
+        return false;
     }
     let core = unsafe { core::pin::Pin::new_unchecked(&mut *core) };
-    core.prepare_to_play(sample_rate, block_frames);
+    core.prepare_to_play(sample_rate, block_frames)
 }

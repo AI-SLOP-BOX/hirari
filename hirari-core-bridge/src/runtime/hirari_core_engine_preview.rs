@@ -373,23 +373,34 @@ impl HirariCore {
             engine.select_audio_device(device_id, sample_rate as f64, buffer_size)
         })
     }
-    pub fn apply_audio_config(&self, sample_rate: u32, buffer_size: u32) -> bool {
+    fn apply_audio_config_outcome(
+        &self,
+        sample_rate: u32,
+        buffer_size: u32,
+    ) -> crate::engine_config::ApplyConfigOutcome {
+        use crate::engine_config::ApplyConfigOutcome;
         if !matches!(sample_rate, 44_100 | 48_000 | 88_200 | 96_000 | 192_000)
             || !matches!(buffer_size, 32 | 64 | 128 | 256 | 512 | 1024 | 2048)
         {
-            return false;
+            return ApplyConfigOutcome::Rejected;
         }
         // Reconfiguration changes the native audio generation and capture
         // format. Do not invalidate an active recording spool mid-session.
         if self.recording_preview_active() {
-            return false;
+            return ApplyConfigOutcome::Rejected;
         }
-        self.engine_opt().is_some_and(|engine| {
-            if engine.is_playing() {
-                crate::engine_transport::set_playing(engine, engine.get_core(), false);
-            }
-            engine.try_apply_config(engine.get_tempo(), sample_rate, buffer_size)
-        })
+        let Some(engine) = self.engine_opt() else {
+            return ApplyConfigOutcome::Rejected;
+        };
+        if engine.is_playing() {
+            crate::engine_transport::set_playing(engine, engine.get_core(), false);
+        }
+        engine.try_apply_config_outcome(engine.get_tempo(), sample_rate, buffer_size)
+    }
+
+    pub fn apply_audio_config(&self, sample_rate: u32, buffer_size: u32) -> bool {
+        self.apply_audio_config_outcome(sample_rate, buffer_size)
+            == crate::engine_config::ApplyConfigOutcome::Applied
     }
     pub fn apply_audio_config_diagnostic_json(&self, sample_rate: u32, buffer_size: u32) -> String {
         if !matches!(sample_rate, 44_100 | 48_000 | 88_200 | 96_000 | 192_000) {
@@ -404,23 +415,33 @@ impl HirariCore {
         if self.engine_none() {
             return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
         }
-        if self.apply_audio_config(sample_rate, buffer_size) {
-            return serde_json::json!({
+        match self.apply_audio_config_outcome(sample_rate, buffer_size) {
+            crate::engine_config::ApplyConfigOutcome::Applied => serde_json::json!({
                 "ok": true,
                 "sample_rate": sample_rate,
                 "buffer_size": buffer_size,
                 "audio_generation": self.audio_config_generation(),
             })
-            .to_string();
+            .to_string(),
+            crate::engine_config::ApplyConfigOutcome::PrepareFailed => serde_json::json!({
+                "ok": false,
+                "code": "prepare_failed",
+                "retryable": true,
+                "sample_rate": sample_rate,
+                "buffer_size": buffer_size,
+                "audio_generation": self.audio_config_generation(),
+                "project_generation": self.project_generation(),
+            })
+            .to_string(),
+            crate::engine_config::ApplyConfigOutcome::Rejected => serde_json::json!({
+                "ok": false,
+                "code": "audio_config_rejected",
+                "retryable": true,
+                "driver": serde_json::from_str::<serde_json::Value>(&self.audio_driver_diagnostic_json())
+                    .unwrap_or_else(|_| serde_json::json!({"status": "unknown", "error_code": 0})),
+                "project_generation": self.project_generation(),
+                "audio_generation": self.audio_config_generation(),
+            }).to_string(),
         }
-        serde_json::json!({
-            "ok": false,
-            "code": "audio_config_rejected",
-            "retryable": true,
-            "driver": serde_json::from_str::<serde_json::Value>(&self.audio_driver_diagnostic_json())
-                .unwrap_or_else(|_| serde_json::json!({"status": "unknown", "error_code": 0})),
-            "project_generation": self.project_generation(),
-            "audio_generation": self.audio_config_generation(),
-        }).to_string()
     }
 }

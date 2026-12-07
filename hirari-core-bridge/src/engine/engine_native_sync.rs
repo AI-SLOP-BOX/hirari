@@ -2,6 +2,36 @@
 //! engine_native_core.rs.
 use super::*;
 
+/// Test-only fault seam: a forced `hirari_engine_block_prepare_tracks`
+/// status consulted by [`effective_prepare_status`]. Compiled out of
+/// production builds, so it cannot change shipped behavior; tests use it to
+/// prove a failed preparation propagates as `false` instead of panicking.
+#[cfg(test)]
+thread_local! {
+    static FORCED_PREPARE_STATUS: std::cell::Cell<u8> = std::cell::Cell::new(0);
+}
+
+/// The preparation status the caller acts on. Identity outside tests; under
+/// `cfg(test)` a non-zero forced status replaces the real one.
+fn effective_prepare_status(real_status: u8) -> u8 {
+    #[cfg(test)]
+    {
+        let forced = FORCED_PREPARE_STATUS.with(|status| status.get());
+        if forced != 0 {
+            return forced;
+        }
+    }
+    real_status
+}
+
+#[cfg(test)]
+impl HirariUnifiedEngine {
+    /// Arms the fault seam above for the current thread. Pass 0 to disarm.
+    pub(crate) fn set_forced_prepare_status_for_test(&self, status: u8) {
+        FORCED_PREPARE_STATUS.with(|forced| forced.set(status));
+    }
+}
+
 impl HirariUnifiedEngine {
     pub fn mark_project_layout_changed(&self) {
         let block = self.block();
@@ -145,13 +175,16 @@ impl HirariUnifiedEngine {
     }
 
     /// The whole device format transaction: validity gate, quiesce, format
-    /// swap, graph preparation and the structural rebuild.
-    pub fn prepare_to_play(&self, sample_rate: f64, block_size: u32) {
+    /// swap, graph preparation and the structural rebuild. Returns false
+    /// without the structural rebuild when the format is invalid or track
+    /// preparation fails, so callers report the failure instead of running
+    /// on a graph prepared for a different format.
+    pub fn prepare_to_play(&self, sample_rate: f64, block_size: u32) -> bool {
         // A failed device negotiation must not advance the audio configuration
         // generation or partially replace the currently valid preparation
         // state. The rate/block bounds live in Rust (audio_config_rules.rs).
         if !crate::audio_config_rules::hirari_audio_format_valid(sample_rate, block_size) {
-            return;
+            return false;
         }
         let _format = self.freeze_format.lock();
         // Close callback admission before waiting for in-flight callbacks.
@@ -198,22 +231,22 @@ impl HirariUnifiedEngine {
             // replay is dropped and retired with the layout marked, the
             // track's blocks and DSP retune, and a work block that reached the
             // new length re-offers its taps to the sidechain graph at this
-            // generation. Status 2 is an impossible size and 3 an exhausted
-            // allocation; the C++ facade threw across the bridge, so a Rust
-            // panic reports the failed preparation the same way.
+            // generation. Any non-zero status (2 is an impossible size and 3
+            // an exhausted allocation) is an honest preparation failure:
+            // report false to the caller rather than panicking across the
+            // bridge or publishing a structural rebuild for a graph that did
+            // not prepare.
             let status = unsafe {
                 crate::engine_block_host::hirari_engine_block_prepare_tracks(block)
             };
-            if status == 2 {
-                panic!("prepareToPlay: track block size exceeds the allocation limit");
-            }
-            if status == 3 {
-                panic!("prepareToPlay: track buffer allocation failed");
+            if effective_prepare_status(status) != 0 {
+                return false;
             }
         }
         // sync_structural_changes takes the graph lock itself. Never call it
         // while the preparation lock is held.
         self.sync_structural_changes();
+        true
     }
 
     /// Starts or stops the transport. Stopping also reclaims retired region

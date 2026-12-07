@@ -109,7 +109,7 @@ impl AudioEngine {
     #[cfg(target_os = "linux")]
     fn prepare_linux_device(&self, rate: f64, frames: u32) {
         let _ = crate::audio_driver_host::linux::configure_processing(self.driver as usize, rate as u32, || {
-            self.engine.prepare_to_play(rate, frames);
+            self.engine.prepare_to_play(rate, frames)
         });
     }
 
