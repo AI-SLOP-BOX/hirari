@@ -196,13 +196,58 @@ pub(crate) fn mark_capture_saved(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn recoverable_managed_captures(directory: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(directory) else { return Vec::new() };
+/// Structured result of a recovery-candidate scan: the candidates that did
+/// open as recoverable audio, the first scan-level error (storage-root
+/// resolution or `read_dir` failure) if any, and how many candidate-looking
+/// entries had to be skipped because they could not be read. Keeping these
+/// distinct prevents an unreadable directory from looking identical to an
+/// empty one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoverableSpoolsDiagnostic {
+    pub candidates: Vec<PathBuf>,
+    pub root_error: Option<String>,
+    pub dropped_count: usize,
+}
+
+impl RecoverableSpoolsDiagnostic {
+    pub(crate) fn absorb(&mut self, other: Self) {
+        self.candidates.extend(other.candidates);
+        self.dropped_count += other.dropped_count;
+        if self.root_error.is_none() {
+            self.root_error = other.root_error;
+        }
+    }
+}
+
+pub(crate) fn recoverable_managed_captures_diagnostic(
+    directory: &Path,
+) -> RecoverableSpoolsDiagnostic {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return RecoverableSpoolsDiagnostic {
+                candidates: Vec::new(),
+                root_error: Some(error.to_string()),
+                dropped_count: 0,
+            };
+        }
+    };
+    let mut diagnostic = RecoverableSpoolsDiagnostic::default();
     let mut candidates = std::collections::BTreeMap::new();
-    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
-        if !is_managed_capture(&path)
-            || !lease_managed_capture(&path).is_ok_and(|_lease| open_recovery_audio(&path).is_ok())
-        {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                diagnostic.dropped_count += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !is_managed_capture(&path) {
+            continue;
+        }
+        if !lease_managed_capture(&path).is_ok_and(|_lease| open_recovery_audio(&path).is_ok()) {
+            diagnostic.dropped_count += 1;
             continue;
         }
         let key = capture_sidecar(&path, "wav");
@@ -212,32 +257,59 @@ pub(crate) fn recoverable_managed_captures(directory: &Path) -> Vec<PathBuf> {
             candidates.entry(key).or_insert(path);
         }
     }
-    candidates.into_values().collect()
+    diagnostic.candidates = candidates.into_values().collect();
+    diagnostic
 }
 
 /// Finds crash-surviving recording spools in a directory. A candidate must
 /// have a complete supported WAV header and at least one complete frame;
 /// malformed partial files are ignored rather than surfaced as recoverable audio.
 pub fn recoverable_spools(directory: impl AsRef<Path>) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return Vec::new();
+    recoverable_spools_diagnostic(directory).candidates
+}
+
+pub fn recoverable_spools_diagnostic(
+    directory: impl AsRef<Path>,
+) -> RecoverableSpoolsDiagnostic {
+    let entries = match fs::read_dir(directory.as_ref()) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return RecoverableSpoolsDiagnostic {
+                candidates: Vec::new(),
+                root_error: Some(error.to_string()),
+                dropped_count: 0,
+            };
+        }
     };
-    let mut candidates = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.starts_with("hirari-capture-")
-                        && !name.starts_with("hirari-capture-pending-")
-                        && name.ends_with(".wav.part")
-                })
-        })
-        .filter(|path| open_recovery_audio(path).is_ok())
-        .collect::<Vec<_>>();
-    candidates.sort();
-    candidates
+    let mut diagnostic = RecoverableSpoolsDiagnostic::default();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                diagnostic.dropped_count += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let is_candidate = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with("hirari-capture-")
+                    && !name.starts_with("hirari-capture-pending-")
+                    && name.ends_with(".wav.part")
+            });
+        if !is_candidate {
+            continue;
+        }
+        if open_recovery_audio(&path).is_ok() {
+            diagnostic.candidates.push(path);
+        } else {
+            diagnostic.dropped_count += 1;
+        }
+    }
+    diagnostic.candidates.sort();
+    diagnostic
 }
 
 #[derive(Clone, Copy)]

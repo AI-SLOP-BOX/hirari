@@ -234,15 +234,36 @@ impl HirariCore {
     }
 
     pub fn find_recording_recovery_candidates() -> Vec<std::path::PathBuf> {
-        let mut candidates = recording_stream::recoverable_spools(std::env::temp_dir());
-        if let Ok(root) = recording_stream::recording_storage_root() {
-            let directory = root.join("Capture Spools");
-            candidates.extend(recording_stream::recoverable_spools(&directory));
-            candidates.extend(recording_stream::recoverable_managed_captures(&directory));
+        Self::find_recording_recovery_candidates_diagnostic().candidates
+    }
+
+    /// Like `find_recording_recovery_candidates`, but keeps scan
+    /// failures visible instead of collapsing them into an empty list: a
+    /// storage-root/`read_dir` error lands in `root_error`, and candidates
+    /// that look recoverable but cannot be opened are counted in
+    /// `dropped_count`. Partial results from a directory that did scan are
+    /// still returned alongside the error.
+    pub fn find_recording_recovery_candidates_diagnostic(
+    ) -> recording_stream::RecoverableSpoolsDiagnostic {
+        let mut diagnostic =
+            recording_stream::recoverable_spools_diagnostic(std::env::temp_dir());
+        match recording_stream::recording_storage_root() {
+            Ok(root) => {
+                let directory = root.join("Capture Spools");
+                diagnostic.absorb(recording_stream::recoverable_spools_diagnostic(&directory));
+                diagnostic.absorb(recording_stream::recoverable_managed_captures_diagnostic(
+                    &directory,
+                ));
+            }
+            Err(error) => {
+                if diagnostic.root_error.is_none() {
+                    diagnostic.root_error = Some(error.to_string());
+                }
+            }
         }
-        candidates.sort();
-        candidates.dedup();
-        candidates
+        diagnostic.candidates.sort();
+        diagnostic.candidates.dedup();
+        diagnostic
     }
 
     pub fn recover_recording_spool_to_track(

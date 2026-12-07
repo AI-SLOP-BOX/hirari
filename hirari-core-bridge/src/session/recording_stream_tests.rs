@@ -1,7 +1,8 @@
 //! Tests split out of recording_stream.rs.
 
     use super::{
-        copy_recovered_recording, recording_wav_metadata, recoverable_spools, write_header, RecordingStreamError,
+        copy_recovered_recording, recording_wav_metadata, recoverable_managed_captures_diagnostic,
+        recoverable_spools, recoverable_spools_diagnostic, write_header, RecordingStreamError,
         StreamingRecordingWriter,
     };
     use std::io::Write;
@@ -241,4 +242,57 @@
         assert!(!candidates.iter().any(|candidate| candidate == &invalid));
         let _ = std::fs::remove_file(part);
         let _ = std::fs::remove_file(invalid);
+    }
+
+    #[test]
+    fn recoverable_spools_diagnostic_surfaces_unreadable_directory() {
+        // A directory that cannot be read must surface its error rather
+        // than looking identical to an empty scan.
+        let missing = unique_test_path("missing-scan");
+        let _ = std::fs::remove_dir_all(&missing);
+
+        let diagnostic = recoverable_spools_diagnostic(&missing);
+        assert!(diagnostic.candidates.is_empty());
+        assert!(
+            diagnostic.root_error.is_some(),
+            "unreadable dir must carry an error, got {diagnostic:?}"
+        );
+        assert_eq!(diagnostic.dropped_count, 0);
+
+        let managed = recoverable_managed_captures_diagnostic(&missing);
+        assert!(managed.candidates.is_empty());
+        assert!(
+            managed.root_error.is_some(),
+            "unreadable managed dir must carry an error, got {managed:?}"
+        );
+        assert_eq!(managed.dropped_count, 0);
+    }
+
+    #[test]
+    fn recoverable_spools_diagnostic_counts_unreadable_candidates() {
+        let directory = std::env::temp_dir().join(format!(
+            "hirari-recovery-scan-{}-{}",
+            std::process::id(),
+            TEST_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let valid = directory.join("hirari-capture-valid.wav.part");
+        {
+            let mut file = std::fs::File::create(&valid).unwrap();
+            write_header(&mut file, 48_000, 1, 2).unwrap();
+            file.write_all(&[0x7f, 0x00]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let invalid = directory.join("hirari-capture-invalid.wav.part");
+        std::fs::write(&invalid, b"partial").unwrap();
+        // Non-candidates are ignored outright, not counted as dropped.
+        std::fs::write(directory.join("notes.wav.part"), b"unrelated").unwrap();
+
+        let diagnostic = recoverable_spools_diagnostic(&directory);
+        assert_eq!(diagnostic.candidates, vec![valid]);
+        assert_eq!(diagnostic.root_error, None);
+        assert_eq!(diagnostic.dropped_count, 1);
+        let _ = std::fs::remove_dir_all(&directory);
     }
