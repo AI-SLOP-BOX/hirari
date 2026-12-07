@@ -8,10 +8,16 @@ fn recording_input_id(channels: &[u16]) -> String {
         .join(",")
 }
 
-fn recording_input_label(channels: &[u16]) -> String {
+fn recording_input_label(channels: &[u16], channel_names: &[String]) -> String {
+    let name = |channel: u16| {
+        channel_names
+            .get(channel as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("In {}", channel + 1))
+    };
     match channels {
-        [mono] => format!("In {}", mono + 1),
-        [left, right] => format!("In {}–{}", left + 1, right + 1),
+        [mono] => name(*mono),
+        [left, right] => format!("{}–{}", name(*left), name(*right)),
         _ => format!("{}-channel input", channels.len()),
     }
 }
@@ -32,16 +38,25 @@ impl HirariAmeApp {
                 core.get_audio_input_channel_count().min(32),
             )
         });
+        let channel_names = match &core {
+            Some(core) => core.audio_device_input_channel_names(&uid),
+            None => Vec::new(),
+        };
         // With no device attached the project can still be prepared offline.
         let available_choices = if channel_count == 0 {
             32
         } else {
             channel_count
         };
-        let default_label = match channel_count {
-            0 => "Default",
-            1 => "Default · In 1",
-            _ => "Default · In 1–2",
+        let default_label = if channel_count == 0 {
+            "Default".to_owned()
+        } else if channel_count == 1 {
+            format!("Default · {}", recording_input_label(&[0], &channel_names))
+        } else {
+            format!(
+                "Default · {}",
+                recording_input_label(&[0, 1], &channel_names)
+            )
         };
         let mut choices = vec![SelectOption::new("default", default_label)];
         let mut routes = Vec::new();
@@ -58,7 +73,7 @@ impl HirariAmeApp {
         choices.extend(routes.iter().map(|channels| {
             SelectOption::new(
                 recording_input_id(channels),
-                recording_input_label(channels),
+                recording_input_label(channels, &channel_names),
             )
         }));
         let selected = match current.filter(|_| recordable) {
@@ -72,7 +87,7 @@ impl HirariAmeApp {
                 if !mismatched_device && !missing_channels && routes.contains(&input.channels) {
                     recording_input_id(&input.channels)
                 } else {
-                    let label = recording_input_label(&input.channels);
+                    let label = recording_input_label(&input.channels, &channel_names);
                     let label = if mismatched_device || missing_channels {
                         format!("{label} · Missing")
                     } else {
@@ -893,5 +908,52 @@ fn direct_routing_row(
             spacing: 4,
             children: chips,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_input_labels_prefer_device_channel_names() {
+        let names = vec!["Mic 1".to_owned(), "Mic 2".to_owned(), "Line 3".to_owned()];
+        assert_eq!(recording_input_label(&[0], &names), "Mic 1");
+        assert_eq!(recording_input_label(&[0, 1], &names), "Mic 1–Mic 2");
+        assert_eq!(recording_input_label(&[2], &names), "Line 3");
+        // Unnamed channels fall back to the numbered form.
+        assert_eq!(recording_input_label(&[3], &names), "In 4");
+        assert_eq!(recording_input_label(&[1, 3], &names), "Mic 2–In 4");
+        assert_eq!(recording_input_label(&[0, 1, 2], &names), "3-channel input");
+        assert_eq!(recording_input_label(&[0], &[]), "In 1");
+    }
+
+    #[test]
+    fn previews_track_inspector_input_selector() {
+        let Ok(output) = std::env::var("HIRARI_INPUT_NAMES_SHOT") else {
+            return;
+        };
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
     }
 }
