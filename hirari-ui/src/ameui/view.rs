@@ -1243,14 +1243,16 @@ impl HirariAmeApp {
                 button.frame(None, Some(24))
             };
             let browser_search_state = self.library_query.clone();
-            let browser_search =
-                TextFieldView::new(
-                    self.library_query.get(),
-                    "\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}Search Sounds & Devices…",
-                )
-                    .change_action_id("browser.search")
-                    .submit_action_id("browser.search")
-                    .on_change(move |value| browser_search_state.set(value));
+            let browser_search = TextFieldView::new(
+                self.library_query.get(),
+                // Short placeholder: the browser column is ~120 px
+                // wide at the minimum window size, and the previous
+                // "Search Sounds & Devices…" truncated mid-word.
+                "\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}\u{00a0}Search…",
+            )
+            .change_action_id("browser.search")
+            .submit_action_id("browser.search")
+            .on_change(move |value| browser_search_state.set(value));
             let search_input: View = browser_search.into();
             let mut search_layers = vec![search_input];
             if self.library_query.get().is_empty() {

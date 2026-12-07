@@ -598,7 +598,6 @@ impl HirariAmeApp {
                 let bypass_button = ButtonView::new("Power")
                     .content(icon("power"))
                     .small()
-                    .ghost()
                     .tooltip(if bypassed {
                         "Enable effect"
                     } else {
@@ -612,6 +611,14 @@ impl HirariAmeApp {
                             }
                         }
                     });
+                // Filled = effect enabled (the shell's active-toggle
+                // convention); bypassed effects stay ghosted so the
+                // row reads correctly at a glance.
+                let bypass_button = if bypassed {
+                    bypass_button.ghost()
+                } else {
+                    bypass_button.secondary()
+                };
                 let label = match *plugin_type {
                     hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE => {
                         "EQ".to_owned()

@@ -83,10 +83,12 @@ impl HirariAmeApp {
                         });
                     }
                 });
+            // Filled = active, matching every other toggle in the shell:
+            // an enabled EQ is filled, a bypassed one is ghosted.
             if bypassed {
-                button.secondary()
-            } else {
                 button.ghost()
+            } else {
+                button.secondary()
             }
         } else {
             let core = self.core.clone();
@@ -123,13 +125,13 @@ impl HirariAmeApp {
             .ghost()
             .tooltip("Expand EQ workspace")
             .on_press(move |_| focus_mode.set(!focus_mode.get()));
+        // Only real controls in the title row: chevron/headphone/
+        // automation glyphs were bare Views styled like buttons but
+        // wired to nothing, so they are gone rather than decorative.
         let title = View::HStack(vec![
             button.into(),
             View::Text("EQ".to_owned()),
-            View::Text("⌄".to_owned()),
             View::Spacer,
-            icon("headphones").frame(Some(14), Some(14)),
-            icon("automation").frame(Some(14), Some(14)),
             expand_eq.into(),
         ]);
         let eq_card = View::CardStyled {
