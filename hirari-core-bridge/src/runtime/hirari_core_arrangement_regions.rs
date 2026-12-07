@@ -588,6 +588,119 @@ impl HirariCore {
         })
     }
 
+    /// Groove variant of [`Self::quantize_region_sync_group`]: the named
+    /// template's points (converted from 960-PPQN ticks to beats) replace
+    /// swing entirely.
+    pub fn quantize_region_sync_group_with_groove(
+        &self,
+        tid: u32,
+        rid: u32,
+        groove_id: u32,
+        strength: f32,
+        grid_index: u8,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || groove_id == 0
+            || !strength.is_finite()
+            || !(0.0..=1.0).contains(&strength)
+        {
+            return false;
+        }
+        const GRID_BEATS: [f64; 13] = [
+            1.0,
+            0.5,
+            0.25,
+            0.125,
+            0.0625,
+            2.0 / 3.0,
+            1.0 / 3.0,
+            1.0 / 6.0,
+            1.0 / 12.0,
+            1.5,
+            0.75,
+            0.375,
+            0.1875,
+        ];
+        let Some(grid_beats) = GRID_BEATS.get(grid_index as usize).copied() else {
+            return false;
+        };
+        let Some(template) = self.groove_template(groove_id) else {
+            return false;
+        };
+        let ppqn = crate::project_contracts::GROOVE_TICKS_PER_BEAT as f64;
+        let points: Vec<crate::audio_quantizer::HirariAudioQuantizerGroovePoint> = template
+            .points
+            .iter()
+            .map(|point| crate::audio_quantizer::HirariAudioQuantizerGroovePoint {
+                tick_beats: point.source_tick as f64 / ppqn,
+                offset_beats: f64::from(point.tick_offset) / ppqn,
+            })
+            .collect();
+        let length_beats = template.length_ticks as f64 / ppqn;
+        self.engine_opt().is_some_and(|engine| {
+            engine.quantize_region_sync_group_groove(
+                tid,
+                rid,
+                strength,
+                grid_beats,
+                &points,
+                length_beats,
+            )
+        })
+    }
+
+    pub fn quantize_region_sync_group_with_groove_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        groove_id: u32,
+        strength: f32,
+        grid_index: u8,
+    ) -> String {
+        if tid == 0
+            || rid == 0
+            || groove_id == 0
+            || !strength.is_finite()
+            || !(0.0..=1.0).contains(&strength)
+            || grid_index > 12
+        {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_groove_quantize",
+                "retryable": false,
+                "groove_id": groove_id,
+            })
+            .to_string();
+        }
+        if self.groove_template(groove_id).is_none() {
+            return serde_json::json!({
+                "ok": false,
+                "code": "groove_not_found",
+                "retryable": false,
+                "groove_id": groove_id,
+            })
+            .to_string();
+        }
+        if !self.quantize_region_sync_group_with_groove(tid, rid, groove_id, strength, grid_index)
+        {
+            return serde_json::json!({
+                "ok": false,
+                "code": "groove_quantize_rejected",
+                "retryable": false,
+                "groove_id": groove_id,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "quantize_region_sync_group_groove",
+            "groove_id": groove_id,
+            "grid_index": grid_index,
+        })
+        .to_string()
+    }
+
     pub fn region_quantize_status(&self, tid: u32, rid: u32) -> u8 {
         self.engine_opt()
             .map_or(0, |engine| engine.region_quantize_status(tid, rid))

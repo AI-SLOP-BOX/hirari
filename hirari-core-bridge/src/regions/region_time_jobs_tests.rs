@@ -544,3 +544,72 @@
         assert!(!quantize_with(&fixture.ops, fixture.host, 1, 2, 1.0, 0.25, 2.0));
         assert_eq!(status_of(quantize_registry(), fixture.host, region_key(1, 2)), 0);
     }
+
+    #[test]
+    fn groove_quantize_produces_monotonic_markers_with_forced_endpoints() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let fixture = Fixture::new(vec![track(
+            1,
+            vec![region(2, state(0, 8192, 0), pattern(8192, 512))],
+        )]);
+        let ops = fixture.ops;
+        let groove_point = |tick_beats: f64, offset_beats: f64| {
+            crate::audio_quantizer::HirariAudioQuantizerGroovePoint {
+                tick_beats,
+                offset_beats,
+            }
+        };
+
+        // Non-strictly-increasing groove points are refused up front.
+        assert!(!quantize_with_groove(
+            &ops,
+            fixture.host,
+            1,
+            2,
+            1.0,
+            0.25,
+            0.0,
+            vec![groove_point(0.25, 0.01), groove_point(0.25, -0.01)],
+            0.0,
+        ));
+        assert_eq!(status_of(quantize_registry(), fixture.host, region_key(1, 2)), 0);
+
+        assert!(quantize_with_groove(
+            &ops,
+            fixture.host,
+            1,
+            2,
+            1.0,
+            0.25,
+            0.0,
+            vec![
+                groove_point(0.0, 0.02),
+                groove_point(0.25, -0.02),
+                groove_point(0.5, 0.03),
+            ],
+            0.0,
+        ));
+        assert_eq!(
+            fixture.wait(quantize_registry(), region_key(1, 2)),
+            STATUS_READY,
+            "groove quantize must reach READY, not fail on monotonicity"
+        );
+        assert!(quantize_finalize(&ops, fixture.host, 1, 2));
+
+        let inner = fixture.inner();
+        let markers = &inner.tracks[0].regions[0].markers;
+        assert!(markers.len() >= 2, "endpoints must survive: {markers:?}");
+        assert_eq!(
+            (markers.first().unwrap().source_sample, markers.first().unwrap().timeline_sample),
+            (0, 0)
+        );
+        assert_eq!(
+            (markers.last().unwrap().source_sample, markers.last().unwrap().timeline_sample),
+            (8192, 8192),
+            "the far endpoint must be forced"
+        );
+        assert!(markers.windows(2).all(|pair| {
+            pair[1].source_sample > pair[0].source_sample
+                && pair[1].timeline_sample > pair[0].timeline_sample
+        }), "warp points must strictly increase in both coordinates: {markers:?}");
+    }

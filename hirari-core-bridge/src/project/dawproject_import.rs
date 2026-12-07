@@ -294,6 +294,7 @@ mod media_;
         track_stack_base_volumes: Vec::new(),
         markers,
         arranger_sections: Vec::new(),
+        groove_templates: Vec::new(),
         vca_groups: Vec::new(),
         hardware_inserts: Vec::new(),
         control_room: None,

@@ -357,6 +357,78 @@ fn validate_track_and_mixer_action(action: &CommandAction) -> Result<(), String>
                         return Err("marker id must be nonzero".into());
                     }
                 }
+                CommandAction::UpsertGroove {
+                    groove_id,
+                    name,
+                    points,
+                    length_ticks,
+                } => {
+                    let candidate = crate::project_contracts::GrooveMapContract {
+                        id: *groove_id,
+                        name: name.clone(),
+                        points: points.clone(),
+                        length_ticks: *length_ticks,
+                    };
+                    if candidate.validate().is_err() {
+                        return Err("invalid groove template".into());
+                    }
+                }
+                CommandAction::DeleteGroove { groove_id } => {
+                    if *groove_id == 0 {
+                        return Err("groove id must be nonzero".into());
+                    }
+                }
+                CommandAction::ExtractGroove {
+                    track_id,
+                    grid_beats,
+                    start_sample,
+                    end_sample,
+                } => {
+                    if *track_id == 0
+                        || !grid_beats.is_finite()
+                        || !(0.001..=16.0).contains(grid_beats)
+                        || start_sample
+                            .zip(*end_sample)
+                            .is_some_and(|(start, end)| start >= end)
+                    {
+                        return Err("groove extract parameters are out of range".into());
+                    }
+                }
+                CommandAction::ApplyGrooveMidi {
+                    track_id,
+                    groove_id,
+                    strength,
+                    start_sample,
+                    end_sample,
+                } => {
+                    if *track_id == 0
+                        || *groove_id == 0
+                        || !strength.is_finite()
+                        || !(0.0..=1.0).contains(strength)
+                        || start_sample
+                            .zip(*end_sample)
+                            .is_some_and(|(start, end)| start >= end)
+                    {
+                        return Err("groove MIDI apply parameters are out of range".into());
+                    }
+                }
+                CommandAction::ApplyGrooveAudio {
+                    track_id,
+                    region_id,
+                    groove_id,
+                    strength,
+                    grid_index,
+                } => {
+                    if *track_id == 0
+                        || *region_id == 0
+                        || *groove_id == 0
+                        || !strength.is_finite()
+                        || !(0.0..=1.0).contains(strength)
+                        || *grid_index > 12
+                    {
+                        return Err("groove audio apply parameters are out of range".into());
+                    }
+                }
                 CommandAction::SetTrackStackGain { master_gain, .. } => {
                     if !master_gain.is_finite() || !(0.0..=2.0).contains(master_gain) {
                         return Err("track stack gain is outside 0..=2".into());

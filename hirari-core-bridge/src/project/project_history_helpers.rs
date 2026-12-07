@@ -19,7 +19,8 @@ fn append_entity_changes(
         "openutau_vocals" => "source_path",
         "freeze_artifacts" => "track_id",
         "audio_routes" | "feedback_routes" => "source_destination",
-        "markers" | "arranger_sections" | "vca_groups" | "comp_takes" | "track_stacks" => "id",
+        "markers" | "arranger_sections" | "groove_templates" | "vca_groups" | "comp_takes"
+        | "track_stacks" => "id",
         "mix_snapshots" => "name",
         "audio_input_assignments" | "track_stack_base_volumes" => "track_id",
         "hardware_inserts" => "input_output",

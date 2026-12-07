@@ -33,6 +33,8 @@ pub(in crate::region_time_jobs) enum JobKind {
         sample_rate: f64,
         base_tempo: f64,
         tempo_events: Vec<HirariAudioQuantizerTempoEvent>,
+        groove_points: Vec<crate::audio_quantizer::HirariAudioQuantizerGroovePoint>,
+        groove_length_beats: f64,
     },
 }
 
@@ -430,6 +432,49 @@ pub(in crate::region_time_jobs) fn quantize_with(
     grid_beats: f64,
     swing: f32,
 ) -> bool {
+    quantize_with_groove(
+        ops,
+        host,
+        track_id,
+        region_id,
+        strength,
+        grid_beats,
+        swing,
+        Vec::new(),
+        0.0,
+    )
+}
+
+/// Groove variant: `groove_points` already carry beat-converted ticks and
+/// offsets (snapshot-style, like `tempo_events`); when non-empty they
+/// replace the swing target in the worker compute.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::region_time_jobs) fn quantize_with_groove(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    strength: f32,
+    grid_beats: f64,
+    swing: f32,
+    groove_points: Vec<crate::audio_quantizer::HirariAudioQuantizerGroovePoint>,
+    groove_length_beats: f64,
+) -> bool {
+    if !groove_points.is_empty() {
+        let valid_length = groove_length_beats == 0.0
+            || (groove_length_beats.is_finite()
+                && groove_length_beats > groove_points.last().unwrap().tick_beats);
+        if !valid_length
+            || groove_points.iter().any(|point| {
+                !point.tick_beats.is_finite() || !point.offset_beats.is_finite()
+            })
+            || !groove_points
+                .windows(2)
+                .all(|pair| pair[0].tick_beats < pair[1].tick_beats)
+        {
+            return false;
+        }
+    }
     if !regions_quantize_available(ops)
         || !hirari_audio_quantizer_settings_validate(
             track_id, region_id, strength, grid_beats, swing,
@@ -492,6 +537,8 @@ pub(in crate::region_time_jobs) fn quantize_with(
             sample_rate,
             base_tempo,
             tempo_events,
+            groove_points,
+            groove_length_beats,
         },
         after: Mutex::new(None),
     });

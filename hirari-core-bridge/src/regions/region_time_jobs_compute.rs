@@ -37,6 +37,7 @@ pub(in crate::region_time_jobs) fn compute_alignment(
     Some(after)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::region_time_jobs) fn compute_quantize(
     targets: &[CapturedRegion],
     timeline_span: u64,
@@ -47,6 +48,8 @@ pub(in crate::region_time_jobs) fn compute_quantize(
     sample_rate: f64,
     base_tempo: f64,
     tempo_events: &[HirariAudioQuantizerTempoEvent],
+    groove_points: &[crate::audio_quantizer::HirariAudioQuantizerGroovePoint],
+    groove_length_beats: f64,
 ) -> Option<Vec<Vec<HirariWarpMarker>>> {
     let mut channels = Vec::new();
     let mut views = Vec::with_capacity(targets.len());
@@ -66,22 +69,45 @@ pub(in crate::region_time_jobs) fn compute_quantize(
             source_frames_per_timeline_frame: rate,
         });
     }
-    let projected = unsafe {
-        hirari_audio_quantizer_build_group_warp_maps(
-            channels.as_ptr(),
-            channels.len(),
-            views.as_ptr(),
-            views.len(),
-            timeline_span,
-            timeline_start,
-            grid_beats,
-            strength,
-            swing,
-            sample_rate,
-            base_tempo,
-            tempo_events.as_ptr(),
-            tempo_events.len(),
-        )
+    let projected = if groove_points.is_empty() {
+        unsafe {
+            hirari_audio_quantizer_build_group_warp_maps(
+                channels.as_ptr(),
+                channels.len(),
+                views.as_ptr(),
+                views.len(),
+                timeline_span,
+                timeline_start,
+                grid_beats,
+                strength,
+                swing,
+                sample_rate,
+                base_tempo,
+                tempo_events.as_ptr(),
+                tempo_events.len(),
+            )
+        }
+    } else {
+        unsafe {
+            crate::audio_quantizer::hirari_audio_quantizer_build_group_warp_maps_groove(
+                channels.as_ptr(),
+                channels.len(),
+                views.as_ptr(),
+                views.len(),
+                timeline_span,
+                timeline_start,
+                grid_beats,
+                strength,
+                swing,
+                sample_rate,
+                base_tempo,
+                tempo_events.as_ptr(),
+                tempo_events.len(),
+                groove_points.as_ptr(),
+                groove_points.len(),
+                groove_length_beats,
+            )
+        }
     };
     if projected.is_null() {
         return None;
@@ -106,6 +132,16 @@ pub(in crate::region_time_jobs) fn compute_quantize(
             ok = false;
             break;
         }
+        // A groove (or any map) whose warp points do not strictly increase
+        // in both coordinates would fold the timeline; fail the job here
+        // instead of silently dropping points downstream.
+        if markers.windows(2).any(|pair| {
+            pair[1].source_sample <= pair[0].source_sample
+                || pair[1].timeline_sample <= pair[0].timeline_sample
+        }) {
+            ok = false;
+            break;
+        }
         after.push(markers);
     }
     unsafe { hirari_audio_quantizer_group_warp_maps_destroy(projected) };
@@ -125,6 +161,8 @@ pub(in crate::region_time_jobs) fn run_job(job: Arc<Job>) {
             sample_rate,
             base_tempo,
             tempo_events,
+            groove_points,
+            groove_length_beats,
         } => compute_quantize(
             targets,
             *timeline_span,
@@ -135,6 +173,8 @@ pub(in crate::region_time_jobs) fn run_job(job: Arc<Job>) {
             *sample_rate,
             *base_tempo,
             tempo_events,
+            groove_points,
+            *groove_length_beats,
         ),
     };
     let mut slot = job

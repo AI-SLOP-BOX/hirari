@@ -344,6 +344,11 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Arranger section lock poisoned"))?
             .clone();
+        document.groove_templates = self
+            .groove_templates
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Groove template lock poisoned"))?
+            .clone();
         document.vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
             .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
         let project_track_ids: std::collections::HashSet<u32> =

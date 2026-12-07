@@ -392,6 +392,45 @@ pub enum CommandAction {
     DeleteMarker {
         marker_id: u32,
     },
+    UpsertGroove {
+        groove_id: u32,
+        name: String,
+        #[serde(default)]
+        points: Vec<crate::project_contracts::GroovePointContract>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        length_ticks: u64,
+    },
+    DeleteGroove {
+        groove_id: u32,
+    },
+    ExtractGroove {
+        track_id: u32,
+        #[serde(default = "default_groove_grid_beats")]
+        grid_beats: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_sample: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_sample: Option<u64>,
+    },
+    ApplyGrooveMidi {
+        track_id: u32,
+        groove_id: u32,
+        #[serde(default = "default_one_f32")]
+        strength: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_sample: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_sample: Option<u64>,
+    },
+    ApplyGrooveAudio {
+        track_id: u32,
+        region_id: u32,
+        groove_id: u32,
+        #[serde(default = "default_one_f32")]
+        strength: f32,
+        #[serde(default)]
+        grid_index: u8,
+    },
     SetTrackStackGain {
         stack_id: u32,
         master_gain: f32,
@@ -732,4 +771,13 @@ fn default_silence_threshold() -> f32 {
 }
 fn default_silence_min_length() -> u32 {
     256
+}
+fn default_one_f32() -> f32 {
+    1.0
+}
+fn default_groove_grid_beats() -> f32 {
+    0.25
+}
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }

@@ -795,6 +795,31 @@ impl ProjectDocument {
         }) {
             bail!("arranger sections are not in canonical timeline order");
         }
+        // Groove templates: the restore/upsert paths keep the table sorted
+        // by id and reject anything `GrooveMapContract::validate` refuses,
+        // so admission applies the same rules. No contract-version bump:
+        // the field is skipped when empty, keeping legacy documents
+        // byte-identical, and old builds ignore the key when present.
+        if self.groove_templates.len() > 4096 {
+            bail!("too many groove templates");
+        }
+        let mut groove_ids = HashSet::with_capacity(self.groove_templates.len());
+        let mut groove_points_total = 0usize;
+        let mut previous_groove_id = None;
+        for groove in &self.groove_templates {
+            groove.validate()?;
+            if !groove_ids.insert(groove.id) {
+                bail!("duplicate groove template id {}", groove.id);
+            }
+            if previous_groove_id.is_some_and(|previous| groove.id <= previous) {
+                bail!("groove templates are not in canonical id order");
+            }
+            previous_groove_id = Some(groove.id);
+            groove_points_total += groove.points.len();
+            if groove_points_total > 1_000_000 {
+                bail!("groove templates exceed the aggregate point limit");
+            }
+        }
         if self.vca_groups.len() > 2048 {
             bail!("too many VCA groups");
         }

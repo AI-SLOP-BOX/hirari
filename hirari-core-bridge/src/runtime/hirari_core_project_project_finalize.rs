@@ -316,6 +316,17 @@ impl HirariCore {
             )));
         }
 
+        let grooves_json = serde_json::to_string(&document.groove_templates).map_err(|error| {
+            rollback_error(anyhow::anyhow!(
+                "groove template snapshot serialization failed: {error}"
+            ))
+        })?;
+        if !self.restore_grooves_json(&grooves_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid groove templates"
+            )));
+        }
+
         {
             let mut endpoint = self
                 .ara2_protocol

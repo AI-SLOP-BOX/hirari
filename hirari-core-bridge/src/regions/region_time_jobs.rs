@@ -204,6 +204,46 @@ pub unsafe extern "C" fn hirari_region_quantize_sync_group(
     quantize_with(&ops, host, track_id, region_id, strength, grid_beats, swing)
 }
 
+/// Groove variant of [`hirari_region_quantize_sync_group`]: the groove
+/// replaces swing. Points arrive beat-converted (ticks / 960) and are
+/// snapshotted into the job payload like the tempo events. The existing
+/// `#[no_mangle]` signature above is unchanged.
+///
+/// # Safety
+/// `host` must be the handle the installed region host ops expect, and
+/// `groove_points` must be valid for `groove_point_count` reads.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_quantize_sync_group_groove(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    strength: f32,
+    grid_beats: f64,
+    groove_points: *const crate::audio_quantizer::HirariAudioQuantizerGroovePoint,
+    groove_point_count: usize,
+    groove_length_beats: f64,
+) -> bool {
+    if groove_point_count == 0 || groove_points.is_null() {
+        return false;
+    }
+    let points: Vec<crate::audio_quantizer::HirariAudioQuantizerGroovePoint> =
+        unsafe { std::slice::from_raw_parts(groove_points, groove_point_count) }.to_vec();
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    quantize_with_groove(
+        &ops,
+        host,
+        track_id,
+        region_id,
+        strength,
+        grid_beats,
+        0.0,
+        points,
+        groove_length_beats,
+    )
+}
+
 /// # Safety
 /// `host` must be the handle the installed region host ops expect.
 #[no_mangle]

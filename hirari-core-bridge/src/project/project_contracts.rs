@@ -679,6 +679,71 @@ impl MarkerContract {
     }
 }
 
+/// Ticks per beat used by groove templates. Matches the engine clock
+/// (`MusicalTime::TICKS_PER_BEAT`) and the MIDI quantizer, so a groove
+/// point's ±240 tick clamp is one 16th note at 960 PPQN.
+pub const GROOVE_TICKS_PER_BEAT: u64 = 960;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroovePointContract {
+    pub source_tick: u64,
+    pub tick_offset: i32,
+    #[serde(default = "one")]
+    pub velocity_mult: f32,
+}
+
+/// A named groove template: per-grid-line timing/velocity offsets in
+/// 960-PPQN ticks, persisted beside the markers. `length_ticks == 0`
+/// keeps the legacy absolute semantics (points apply by absolute tick);
+/// a positive length wraps the template every cycle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrooveMapContract {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub points: Vec<GroovePointContract>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub length_ticks: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+impl GrooveMapContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.id == 0
+            || self.name.trim().is_empty()
+            || self.name.len() > 128
+            || self.name.contains('\0')
+            || self.points.is_empty()
+            || self.points.len() > 1_000_000
+        {
+            bail!("invalid groove template");
+        }
+        for (index, point) in self.points.iter().enumerate() {
+            if !point.velocity_mult.is_finite()
+                || !(0.0..=4.0).contains(&point.velocity_mult)
+                || !(-240..=240).contains(&point.tick_offset)
+            {
+                bail!("invalid groove point in template {}", self.id);
+            }
+            if index > 0 && point.source_tick <= self.points[index - 1].source_tick {
+                bail!("groove template {} points are not strictly increasing", self.id);
+            }
+        }
+        if self.length_ticks != 0
+            && self
+                .points
+                .last()
+                .is_some_and(|last| self.length_ticks <= last.source_tick)
+        {
+            bail!("groove template {} length does not exceed its last point", self.id);
+        }
+        Ok(())
+    }
+}
+
 /// One arranger track segment: a named time range the arranger surface
 /// edits and the section primitives (move / delete / repeat) operate on.
 /// Ranges are half-open `[start_sample, end_sample)` and never overlap.

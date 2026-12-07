@@ -72,6 +72,7 @@
             track_stack_base_volumes: vec![],
             markers: vec![],
             arranger_sections: Vec::new(),
+            groove_templates: Vec::new(),
             vca_groups: vec![],
             hardware_inserts: vec![],
             control_room: None,

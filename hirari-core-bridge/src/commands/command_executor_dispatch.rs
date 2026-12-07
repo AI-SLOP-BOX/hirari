@@ -491,6 +491,33 @@ pub(super) fn execute_action(
                     Err(BridgeError::new("marker_not_found", "arrangement marker was not found"))
                 }
             }
+            CommandAction::UpsertGroove { groove_id, name, points, length_ticks } => {
+                let candidate = crate::project_contracts::GrooveMapContract {
+                    id: *groove_id,
+                    name: name.clone(),
+                    points: points.clone(),
+                    length_ticks: *length_ticks,
+                };
+                native_result(core.upsert_groove_diagnostic_json(&candidate))
+            }
+            CommandAction::DeleteGroove { groove_id } => native_result(core.delete_groove_diagnostic_json(*groove_id)),
+            CommandAction::ExtractGroove { track_id, grid_beats, start_sample, end_sample } => {
+                native_result(core.extract_groove_diagnostic_json(
+                    *track_id,
+                    *grid_beats,
+                    start_sample.unwrap_or(0),
+                    end_sample.unwrap_or(u64::MAX),
+                ))
+            }
+            CommandAction::ApplyGrooveMidi { track_id, groove_id, strength, start_sample, end_sample } => {
+                match (start_sample, end_sample) {
+                    (Some(start), Some(end)) => native_result(core.apply_groove_to_midi_range_diagnostic_json(*track_id, *start, *end, *groove_id, *strength)),
+                    _ => native_result(core.apply_groove_to_track_midi_diagnostic_json(*track_id, *groove_id, *strength)),
+                }
+            }
+            CommandAction::ApplyGrooveAudio { track_id, region_id, groove_id, strength, grid_index } => {
+                native_result(core.quantize_region_sync_group_with_groove_diagnostic_json(*track_id, *region_id, *groove_id, *strength, *grid_index))
+            }
             CommandAction::SetTrackStackGain { stack_id, master_gain } => {
                 if core.set_track_stack_gain(*stack_id, *master_gain) {
                     Ok(json!({"ok":true,"operation":"set_track_stack_gain","stack_id":stack_id,"master_gain":master_gain}))

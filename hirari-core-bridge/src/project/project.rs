@@ -4,11 +4,12 @@ use crate::midi::{MIDIEvent, MIDIEventKind};
 use crate::persistence::{ProjectMetadata, SovereignPersistence};
 use crate::project_contracts::{
     validate_contracts, AudioRouteContract, AutomationPointContract, CompSegmentContract,
-    CompTakeContract, FeedbackRouteContract, FreezeArtifactContract, MacroMappingContract,
-    MarkerContract, MidiLearnMappingContract, MidiNoteContract, OpenUtauVocalContract,
-    PluginFormat, PluginInstanceContract, RenderTargetContract, SidechainRouteContract,
-    TempoEventContract, TimeSignatureEventContract, TrackStackBaseVolumeContract,
-    TrackStackContract, VcaGroupContract, WarpMarkerContract, PROJECT_CONTRACT_VERSION,
+    CompTakeContract, FeedbackRouteContract, FreezeArtifactContract, GrooveMapContract,
+    MacroMappingContract, MarkerContract, MidiLearnMappingContract, MidiNoteContract,
+    OpenUtauVocalContract, PluginFormat, PluginInstanceContract, RenderTargetContract,
+    SidechainRouteContract, TempoEventContract, TimeSignatureEventContract,
+    TrackStackBaseVolumeContract, TrackStackContract, VcaGroupContract, WarpMarkerContract,
+    PROJECT_CONTRACT_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -159,6 +160,11 @@ pub struct ProjectDocument {
     pub markers: Vec<MarkerContract>,
     #[serde(default)]
     pub arranger_sections: Vec<crate::project_contracts::ArrangerSectionContract>,
+    /// Groove templates. Empty in legacy documents; the
+    /// skip-if-empty keeps those files byte-identical and old builds
+    /// simply ignore the key when present (no deny_unknown_fields).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groove_templates: Vec<GrooveMapContract>,
     #[serde(default)]
     pub vca_groups: Vec<VcaGroupContract>,
     /// External hardware inserts are project-scoped routing contracts. The

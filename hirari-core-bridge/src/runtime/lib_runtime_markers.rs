@@ -873,3 +873,129 @@ impl HirariCore {
         true
     }
 }
+
+impl HirariCore {
+    pub fn grooves_json(&self) -> String {
+        self.groove_templates
+            .lock()
+            .ok()
+            .and_then(|value| serde_json::to_string(&*value).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    pub fn groove_template(&self, id: u32) -> Option<crate::project_contracts::GrooveMapContract> {
+        self.groove_templates
+            .lock()
+            .ok()?
+            .iter()
+            .find(|groove| groove.id == id)
+            .cloned()
+    }
+
+    pub fn restore_grooves_json(&self, snapshot: &str) -> bool {
+        let Ok(mut candidate) =
+            serde_json::from_str::<Vec<crate::project_contracts::GrooveMapContract>>(snapshot)
+        else {
+            return false;
+        };
+        if candidate.len() > 4096 {
+            return false;
+        }
+        let mut ids = HashSet::with_capacity(candidate.len());
+        let mut total_points = 0usize;
+        for groove in &candidate {
+            if groove.validate().is_err() || !ids.insert(groove.id) {
+                return false;
+            }
+            total_points += groove.points.len();
+            if total_points > 1_000_000 {
+                return false;
+            }
+        }
+        candidate.sort_by_key(|groove| groove.id);
+        let Ok(mut current) = self.groove_templates.lock() else {
+            return false;
+        };
+        *current = candidate;
+        true
+    }
+
+    pub fn upsert_groove(&self, groove: crate::project_contracts::GrooveMapContract) -> bool {
+        if groove.validate().is_err() {
+            return false;
+        }
+        let id = groove.id;
+        let Ok(mut current) = self.groove_templates.lock() else {
+            return false;
+        };
+        if let Some(existing) = current.iter_mut().find(|item| item.id == id) {
+            *existing = groove;
+        } else if current.len() >= 4096 {
+            return false;
+        } else {
+            current.push(groove);
+            current.sort_by_key(|item| item.id);
+        }
+        true
+    }
+
+    pub fn upsert_groove_json(&self, snapshot: &str) -> bool {
+        let Ok(groove) =
+            serde_json::from_str::<crate::project_contracts::GrooveMapContract>(snapshot)
+        else {
+            return false;
+        };
+        self.upsert_groove(groove)
+    }
+
+    pub fn upsert_groove_diagnostic_json(
+        &self,
+        groove: &crate::project_contracts::GrooveMapContract,
+    ) -> String {
+        if !self.upsert_groove(groove.clone()) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "groove_rejected",
+                "retryable": false,
+                "groove_id": groove.id,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "upsert_groove",
+            "groove_id": groove.id,
+            "name": groove.name,
+            "point_count": groove.points.len(),
+            "length_ticks": groove.length_ticks,
+        })
+        .to_string()
+    }
+
+    pub fn delete_groove(&self, id: u32) -> bool {
+        let Ok(mut current) = self.groove_templates.lock() else {
+            return false;
+        };
+        let before = current.len();
+        current.retain(|groove| groove.id != id);
+        current.len() != before
+    }
+
+    pub fn delete_groove_diagnostic_json(&self, id: u32) -> String {
+        if !self.delete_groove(id) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "groove_not_found",
+                "retryable": false,
+                "groove_id": id,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "delete_groove",
+            "groove_id": id,
+        })
+        .to_string()
+    }
+}

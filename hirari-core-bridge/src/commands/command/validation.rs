@@ -167,6 +167,11 @@ pub fn diff(command: &ValidatedCommand) -> Vec<CommandDiff> {
                 CommandAction::DeleteTrackStack { stack_id } => format!("delete track stack {stack_id}"),
                 CommandAction::UpsertMarker { marker_id, label, beat, .. } => format!("set marker {marker_id} {label} at {beat:.2} beats"),
                 CommandAction::DeleteMarker { marker_id } => format!("delete marker {marker_id}"),
+                CommandAction::UpsertGroove { groove_id, name, points, .. } => format!("set groove {groove_id} {name} ({} points)", points.len()),
+                CommandAction::DeleteGroove { groove_id } => format!("delete groove {groove_id}"),
+                CommandAction::ExtractGroove { track_id, grid_beats, .. } => format!("extract groove from track {track_id} at {grid_beats} beat grid"),
+                CommandAction::ApplyGrooveMidi { track_id, groove_id, strength, .. } => format!("apply groove {groove_id} to MIDI on track {track_id} at strength {strength}"),
+                CommandAction::ApplyGrooveAudio { track_id, region_id, groove_id, strength, .. } => format!("apply groove {groove_id} to audio region {region_id} on track {track_id} at strength {strength}"),
                 CommandAction::SetTrackStackGain { stack_id, master_gain } => {
                     format!("set track stack {stack_id} gain {master_gain}")
                 }
@@ -354,6 +359,11 @@ pub fn mutation_class(action: &CommandAction) -> MutationClass {
         | CommandAction::DeleteTrackStack { .. }
         | CommandAction::UpsertMarker { .. }
         | CommandAction::DeleteMarker { .. }
+        | CommandAction::UpsertGroove { .. }
+        | CommandAction::DeleteGroove { .. }
+        | CommandAction::ExtractGroove { .. }
+        | CommandAction::ApplyGrooveMidi { .. }
+        | CommandAction::ApplyGrooveAudio { .. }
         | CommandAction::SetTrackStackGain { .. }
         | CommandAction::SetTrackStackCollapsed { .. }
         | CommandAction::SetMidiNote { .. }

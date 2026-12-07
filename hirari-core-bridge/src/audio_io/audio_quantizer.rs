@@ -70,6 +70,86 @@ pub struct HirariAudioQuantizerTempoEvent {
     pub world_beats: f64,
 }
 
+/// One groove point already converted from ticks to beats by the control
+/// plane (`tick / 960.0`, `tick_offset / 960.0`). Points must be strictly
+/// increasing in `tick_beats`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HirariAudioQuantizerGroovePoint {
+    pub tick_beats: f64,
+    pub offset_beats: f64,
+}
+
+/// Nearest groove offset (in beats) for `beat`. `length_beats > 0` wraps
+/// the search modulo the cycle, including across the seam; ties resolve
+/// to the later point, mirroring `midi::groove` tick semantics converted
+/// to beats. Returns 0.0 for an empty template.
+pub fn groove_offset_beats(
+    points: &[HirariAudioQuantizerGroovePoint],
+    length_beats: f64,
+    beat: f64,
+) -> f64 {
+    let Some(first) = points.first() else {
+        return 0.0;
+    };
+    if !beat.is_finite() {
+        return 0.0;
+    }
+    let wrapped = length_beats > 0.0 && length_beats.is_finite();
+    let local = if wrapped {
+        beat.rem_euclid(length_beats)
+    } else {
+        beat
+    };
+    let index = points.partition_point(|point| point.tick_beats < local);
+    let offset_of = |point: &HirariAudioQuantizerGroovePoint| {
+        if point.offset_beats.is_finite() {
+            point.offset_beats
+        } else {
+            0.0
+        }
+    };
+    if index == 0 {
+        if wrapped && points.len() > 1 {
+            let last = &points[points.len() - 1];
+            let wrap_distance = local + (length_beats - last.tick_beats);
+            if wrap_distance < first.tick_beats - local {
+                return offset_of(last);
+            }
+        }
+        return offset_of(first);
+    }
+    if index == points.len() {
+        let last = &points[index - 1];
+        if wrapped && points.len() > 1 {
+            let wrap_distance = (length_beats - local) + first.tick_beats;
+            if wrap_distance <= local - last.tick_beats {
+                return offset_of(first);
+            }
+        }
+        return offset_of(last);
+    }
+    let previous = &points[index - 1];
+    let next = &points[index];
+    if local - previous.tick_beats < next.tick_beats - local {
+        offset_of(previous)
+    } else {
+        offset_of(next)
+    }
+}
+
+fn groove_points_valid(points: &[HirariAudioQuantizerGroovePoint], length_beats: f64) -> bool {
+    (length_beats == 0.0 || (length_beats.is_finite() && length_beats > 0.0))
+        && points.iter().all(|point| {
+            point.tick_beats.is_finite() && point.offset_beats.is_finite()
+        })
+        && points.windows(2).all(|pair| pair[0].tick_beats < pair[1].tick_beats)
+        && (length_beats == 0.0
+            || points
+                .last()
+                .is_none_or(|last| length_beats > last.tick_beats))
+}
+
 struct HirariAudioQuantizerGroupMaps {
     targets: Vec<Vec<HirariWarpMarker>>,
 }
@@ -92,6 +172,92 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_warp_maps(
     base_tempo: f64,
     tempo_events: *const HirariAudioQuantizerTempoEvent,
     tempo_event_count: usize,
+) -> *mut c_void {
+    unsafe {
+        hirari_audio_quantizer_build_group_warp_maps_inner(
+            channels,
+            channel_count,
+            targets,
+            target_count,
+            timeline_length,
+            timeline_start,
+            grid_beats,
+            strength,
+            swing,
+            sample_rate,
+            base_tempo,
+            tempo_events,
+            tempo_event_count,
+            None,
+        )
+    }
+}
+
+/// Groove variant of [`hirari_audio_quantizer_build_group_warp_maps`]: the
+/// groove target replaces the swing target. The existing `#[no_mangle]`
+/// signature above is unchanged for current callers.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_audio_quantizer_build_group_warp_maps_groove(
+    channels: *const HirariAudioQuantizeChannelView,
+    channel_count: usize,
+    targets: *const HirariAudioQuantizerTargetView,
+    target_count: usize,
+    timeline_length: u64,
+    timeline_start: u64,
+    grid_beats: f64,
+    strength: f32,
+    swing: f32,
+    sample_rate: f64,
+    base_tempo: f64,
+    tempo_events: *const HirariAudioQuantizerTempoEvent,
+    tempo_event_count: usize,
+    groove_points: *const HirariAudioQuantizerGroovePoint,
+    groove_point_count: usize,
+    groove_length_beats: f64,
+) -> *mut c_void {
+    if groove_point_count == 0 || groove_points.is_null() {
+        return std::ptr::null_mut();
+    }
+    let points = unsafe { std::slice::from_raw_parts(groove_points, groove_point_count) };
+    if !groove_points_valid(points, groove_length_beats) {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        hirari_audio_quantizer_build_group_warp_maps_inner(
+            channels,
+            channel_count,
+            targets,
+            target_count,
+            timeline_length,
+            timeline_start,
+            grid_beats,
+            strength,
+            swing,
+            sample_rate,
+            base_tempo,
+            tempo_events,
+            tempo_event_count,
+            Some((points, groove_length_beats)),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn hirari_audio_quantizer_build_group_warp_maps_inner(
+    channels: *const HirariAudioQuantizeChannelView,
+    channel_count: usize,
+    targets: *const HirariAudioQuantizerTargetView,
+    target_count: usize,
+    timeline_length: u64,
+    timeline_start: u64,
+    grid_beats: f64,
+    strength: f32,
+    swing: f32,
+    sample_rate: f64,
+    base_tempo: f64,
+    tempo_events: *const HirariAudioQuantizerTempoEvent,
+    tempo_event_count: usize,
+    groove: Option<(&[HirariAudioQuantizerGroovePoint], f64)>,
 ) -> *mut c_void {
     if channels.is_null()
         || targets.is_null()
@@ -158,7 +324,7 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_warp_maps(
     }
     let inputs = [envelope.as_ptr()];
     let map = unsafe {
-        hirari_audio_quantizer_build_group_map(
+        hirari_audio_quantizer_build_group_map_inner(
             inputs.as_ptr(),
             1,
             timeline_length,
@@ -168,6 +334,7 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_warp_maps(
             swing,
             tempo_map,
             sample_rate,
+            groove,
         )
     };
     unsafe { crate::tempo::hirari_tempo_map_destroy(tempo_map) };
@@ -449,6 +616,76 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_map(
     tempo_map: *mut c_void,
     sample_rate: f64,
 ) -> *mut c_void {
+    unsafe {
+        hirari_audio_quantizer_build_group_map_inner(
+            inputs,
+            channels,
+            len,
+            timeline_start,
+            grid_beats,
+            strength,
+            swing,
+            tempo_map,
+            sample_rate,
+            None,
+        )
+    }
+}
+
+/// Groove variant of [`hirari_audio_quantizer_build_group_map`]: each grid
+/// line's target is `grid_beat + groove_offset_at(grid_beat)` instead of
+/// the swing-shifted grid line.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_audio_quantizer_build_group_map_groove(
+    inputs: *const *const f32,
+    channels: u32,
+    len: u64,
+    timeline_start: u64,
+    grid_beats: f64,
+    strength: f32,
+    swing: f32,
+    tempo_map: *mut c_void,
+    sample_rate: f64,
+    groove_points: *const HirariAudioQuantizerGroovePoint,
+    groove_point_count: usize,
+    groove_length_beats: f64,
+) -> *mut c_void {
+    if groove_point_count == 0 || groove_points.is_null() {
+        return std::ptr::null_mut();
+    }
+    let points = unsafe { std::slice::from_raw_parts(groove_points, groove_point_count) };
+    if !groove_points_valid(points, groove_length_beats) {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        hirari_audio_quantizer_build_group_map_inner(
+            inputs,
+            channels,
+            len,
+            timeline_start,
+            grid_beats,
+            strength,
+            swing,
+            tempo_map,
+            sample_rate,
+            Some((points, groove_length_beats)),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn hirari_audio_quantizer_build_group_map_inner(
+    inputs: *const *const f32,
+    channels: u32,
+    len: u64,
+    timeline_start: u64,
+    grid_beats: f64,
+    strength: f32,
+    swing: f32,
+    tempo_map: *mut c_void,
+    sample_rate: f64,
+    groove: Option<(&[HirariAudioQuantizerGroovePoint], f64)>,
+) -> *mut c_void {
     if inputs.is_null()
         || channels == 0
         || channels > 32
@@ -604,7 +841,14 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_map(
             } else {
                 0.0
             };
-            let target_beat = peak_beat + strength * (grid_beat + swing_beat - peak_beat);
+            // A groove replaces swing entirely: the target grid line is
+            // shifted by the groove offset nearest that line.
+            let groove_target_beat = groove.map(|(points, length_beats)| {
+                grid_beat + groove_offset_beats(points, length_beats, grid_beat)
+            });
+            let target_beat = peak_beat
+                + strength
+                    * (groove_target_beat.unwrap_or(grid_beat + swing_beat) - peak_beat);
             if !target_beat.is_finite() {
                 return std::ptr::null_mut();
             }
@@ -621,6 +865,12 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_map(
                 && timeline_sample > markers.last().unwrap().1
             {
                 markers.push((source_sample, timeline_sample));
+            } else if groove.is_some() {
+                // In groove mode a non-increasing warp point would make
+                // the timeline ambiguous; fail the whole map instead of
+                // silently dropping the point (the compute layer also
+                // re-checks monotonicity before publishing markers).
+                return std::ptr::null_mut();
             }
         }
         grid_index += 1.0;
@@ -724,6 +974,27 @@ mod group_envelope_tests {
                 channels.as_ptr(), channels.len(), 4, output.as_mut_ptr(), output.len() - 1,
             )
         });
+    }
+
+    #[test]
+    fn groove_offset_nearest_tie_and_wrap() {
+        use super::{groove_offset_beats, HirariAudioQuantizerGroovePoint};
+        let points = [
+            HirariAudioQuantizerGroovePoint { tick_beats: 0.0, offset_beats: 0.1 },
+            HirariAudioQuantizerGroovePoint { tick_beats: 1.0, offset_beats: 0.2 },
+            HirariAudioQuantizerGroovePoint { tick_beats: 2.0, offset_beats: 0.3 },
+        ];
+        assert!((groove_offset_beats(&points, 0.0, 0.9) - 0.2).abs() < 1.0e-12);
+        // Midpoint tie resolves to the later point.
+        assert!((groove_offset_beats(&points, 0.0, 0.5) - 0.2).abs() < 1.0e-12);
+        // Absolute edges clamp to the end points.
+        assert!((groove_offset_beats(&points, 0.0, 99.0) - 0.3).abs() < 1.0e-12);
+        // Wrapped: beat 4.1 lands at local 1.1 of a 3-beat cycle.
+        assert!((groove_offset_beats(&points, 3.0, 4.1) - 0.2).abs() < 1.0e-12);
+        // Wrapped seam: local 2.9 is nearer the wrapped first point
+        // (distance 0.1 across the seam) than the last point (0.9).
+        assert!((groove_offset_beats(&points, 3.0, 2.9) - 0.1).abs() < 1.0e-12);
+        assert_eq!(groove_offset_beats(&[], 3.0, 1.0), 0.0);
     }
 
     #[test]

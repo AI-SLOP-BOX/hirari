@@ -388,6 +388,301 @@ impl HirariCore {
         })
     }
 
+    /// Extracts a new groove template from one track's played notes in a
+    /// sample range. Notes are snapped to the `grid_beats` grid in ticks;
+    /// several notes on the same grid tick (a chord) are deduped by
+    /// averaging their offsets, so the resulting points are strictly
+    /// increasing as the contract requires. Returns the new template id
+    /// (`max existing id + 1`), or `None` when the grid/range is invalid,
+    /// no note overlaps, or the extracted template fails validation.
+    pub fn extract_groove_from_midi(
+        &self,
+        track_id: u32,
+        grid_beats: f32,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Option<u32> {
+        if track_id == 0
+            || start_sample >= end_sample
+            || !grid_beats.is_finite()
+            || !(0.001..=16.0).contains(&grid_beats)
+        {
+            return None;
+        }
+        let grid = f64::from(grid_beats);
+        let ppqn = crate::project_contracts::GROOVE_TICKS_PER_BEAT as f64;
+        let mut by_grid: std::collections::BTreeMap<u64, (i64, u64)> =
+            std::collections::BTreeMap::new();
+        {
+            let notes = self.scheduled_midi_notes.lock().ok()?;
+            for note in notes.iter().filter(|note| {
+                note.track_id == track_id
+                    && note.start_sample < end_sample
+                    && note.start_sample.saturating_add(note.length_samples) > start_sample
+            }) {
+                let beat = self.samples_to_beats(note.start_sample);
+                if !beat.is_finite() || beat < 0.0 {
+                    continue;
+                }
+                let played_tick = (beat * ppqn).round();
+                let grid_tick = (beat / grid).round() * grid * ppqn;
+                if !played_tick.is_finite()
+                    || !grid_tick.is_finite()
+                    || played_tick < 0.0
+                    || grid_tick < 0.0
+                    || played_tick > u64::MAX as f64
+                    || grid_tick > u64::MAX as f64
+                {
+                    continue;
+                }
+                let played_tick = played_tick.round() as u64;
+                let grid_tick = grid_tick.round() as u64;
+                let offset = played_tick as i64 - grid_tick as i64;
+                let entry = by_grid.entry(grid_tick).or_insert((0, 0));
+                entry.0 += offset;
+                entry.1 += 1;
+            }
+        }
+        if by_grid.is_empty() {
+            return None;
+        }
+        let grid_ticks: Vec<u64> = by_grid.keys().copied().collect();
+        let played_ticks: Vec<u64> = by_grid
+            .iter()
+            .map(|(&grid_tick, &(sum, count))| {
+                let averaged = (sum as f64 / count as f64).round() as i64;
+                (grid_tick as i64 + averaged.clamp(-240, 240)).max(0) as u64
+            })
+            .collect();
+        let mut orchestrator = crate::groove::GrooveOrchestrator::new();
+        let index = orchestrator.extract_groove(&played_ticks, &grid_ticks);
+        let extracted = orchestrator.library.get(index)?;
+        if extracted.points.is_empty() {
+            return None;
+        }
+        let next_id = self
+            .groove_templates
+            .lock()
+            .ok()?
+            .iter()
+            .map(|groove| groove.id)
+            .max()
+            .map(|max| max.checked_add(1))
+            .unwrap_or(Some(1))?;
+        let contract = crate::project_contracts::GrooveMapContract {
+            id: next_id,
+            name: extracted.name.clone(),
+            points: extracted
+                .points
+                .iter()
+                .map(|point| crate::project_contracts::GroovePointContract {
+                    source_tick: point.source_tick,
+                    tick_offset: point.tick_offset,
+                    velocity_mult: point.velocity_mult,
+                })
+                .collect(),
+            length_ticks: 0,
+        };
+        self.upsert_groove(contract).then_some(next_id)
+    }
+
+    pub fn extract_groove_diagnostic_json(
+        &self,
+        track_id: u32,
+        grid_beats: f32,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> String {
+        if track_id == 0
+            || start_sample >= end_sample
+            || !grid_beats.is_finite()
+            || !(0.001..=16.0).contains(&grid_beats)
+        {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_groove_extract",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string();
+        }
+        match self.extract_groove_from_midi(track_id, grid_beats, start_sample, end_sample) {
+            Some(groove_id) => serde_json::json!({
+                "ok": true,
+                "operation": "extract_groove",
+                "track_id": track_id,
+                "grid_beats": grid_beats,
+                "groove_id": groove_id,
+            })
+            .to_string(),
+            None => serde_json::json!({
+                "ok": false,
+                "code": "groove_extract_rejected",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string(),
+        }
+    }
+
+    fn apply_groove_counts(
+        &self,
+        track_id: u32,
+        range: Option<(u64, u64)>,
+        groove_id: u32,
+        strength: f32,
+    ) -> Result<(usize, usize), &'static str> {
+        if track_id == 0
+            || groove_id == 0
+            || !strength.is_finite()
+            || !(0.0..=1.0).contains(&strength)
+            || range.is_some_and(|(start, end)| start >= end)
+        {
+            return Err("invalid_groove_apply");
+        }
+        let Some(template) = self.groove_template(groove_id) else {
+            return Err("groove_not_found");
+        };
+        let orchestrator = crate::groove::GrooveOrchestrator {
+            library: vec![crate::groove::GrooveMap {
+                name: template.name.clone(),
+                points: template
+                    .points
+                    .iter()
+                    .map(|point| crate::groove::GroovePoint {
+                        source_tick: point.source_tick,
+                        tick_offset: point.tick_offset,
+                        velocity_mult: point.velocity_mult,
+                    })
+                    .collect(),
+                length_ticks: template.length_ticks,
+            }],
+        };
+        let ppqn = crate::project_contracts::GROOVE_TICKS_PER_BEAT as f64;
+        let matched = std::cell::Cell::new(0usize);
+        let changed = std::cell::Cell::new(0usize);
+        let applied = self.transform_scheduled_midi_notes(|notes| {
+            for note in notes.iter_mut().filter(|note| {
+                note.track_id == track_id
+                    && range.is_none_or(|(start, end)| {
+                        note.start_sample < end
+                            && note.start_sample.saturating_add(note.length_samples) > start
+                    })
+            }) {
+                matched.set(matched.get() + 1);
+                let beat = self.samples_to_beats(note.start_sample);
+                let tick = beat * ppqn;
+                if !tick.is_finite() || tick < 0.0 || tick > u64::MAX as f64 {
+                    return false;
+                }
+                let mut positions = [tick.round() as u64];
+                let mut velocities = [f32::from(note.velocity)];
+                orchestrator.apply_groove(&mut positions, Some(&mut velocities), 0, strength);
+                if !velocities[0].is_finite() {
+                    return false;
+                }
+                let new_start = self.beats_to_samples(positions[0] as f64 / ppqn);
+                let new_velocity = velocities[0].round().clamp(1.0, 127.0) as u8;
+                if new_start != note.start_sample || new_velocity != note.velocity {
+                    changed.set(changed.get() + 1);
+                    note.start_sample = new_start;
+                    note.velocity = new_velocity;
+                }
+            }
+            true
+        });
+        if !applied {
+            return Err("scheduled_midi_groove_rejected");
+        }
+        Ok((matched.get(), changed.get()))
+    }
+
+    /// Applies a groove template to every note of one track inside one
+    /// native undo step, preserving lyrics and other note attributes.
+    pub fn apply_groove_to_track_midi(
+        &self,
+        track_id: u32,
+        groove_id: u32,
+        strength: f32,
+    ) -> bool {
+        self.apply_groove_counts(track_id, None, groove_id, strength)
+            .is_ok()
+    }
+
+    pub fn apply_groove_to_track_midi_diagnostic_json(
+        &self,
+        track_id: u32,
+        groove_id: u32,
+        strength: f32,
+    ) -> String {
+        match self.apply_groove_counts(track_id, None, groove_id, strength) {
+            Ok((matched, changed)) => serde_json::json!({
+                "ok": true,
+                "operation": "apply_groove_midi_range",
+                "matched": matched,
+                "changed": changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+                "groove_id": groove_id,
+            })
+            .to_string(),
+        }
+    }
+
+    pub fn apply_groove_to_midi_range(
+        &self,
+        track_id: u32,
+        start_sample: u64,
+        end_sample: u64,
+        groove_id: u32,
+        strength: f32,
+    ) -> bool {
+        self.apply_groove_counts(
+            track_id,
+            Some((start_sample, end_sample)),
+            groove_id,
+            strength,
+        )
+        .is_ok()
+    }
+
+    pub fn apply_groove_to_midi_range_diagnostic_json(
+        &self,
+        track_id: u32,
+        start_sample: u64,
+        end_sample: u64,
+        groove_id: u32,
+        strength: f32,
+    ) -> String {
+        match self.apply_groove_counts(
+            track_id,
+            Some((start_sample, end_sample)),
+            groove_id,
+            strength,
+        ) {
+            Ok((matched, changed)) => serde_json::json!({
+                "ok": true,
+                "operation": "apply_groove_midi_range",
+                "matched": matched,
+                "changed": changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+                "groove_id": groove_id,
+            })
+            .to_string(),
+        }
+    }
+
     /// Per-track swing: offsets every off-cell note of one track toward the
     /// following grid line by `amount` of half a cell (same contract as the
     /// project-wide [`HirariCore::apply_midi_swing`]).

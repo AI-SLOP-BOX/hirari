@@ -3763,6 +3763,141 @@ fn marker_range_upsert_and_set_semantics() {
     assert!(cleared.get("end_beat").is_none(), "point upsert must clear the range: {cleared:?}");
 }
 
+fn groove_contract(id: u32) -> crate::project_contracts::GrooveMapContract {
+    crate::project_contracts::GrooveMapContract {
+        id,
+        name: format!("Groove {id}"),
+        points: vec![
+            crate::project_contracts::GroovePointContract {
+                source_tick: 0,
+                tick_offset: 10,
+                velocity_mult: 1.0,
+            },
+            crate::project_contracts::GroovePointContract {
+                source_tick: 960,
+                tick_offset: -20,
+                velocity_mult: 1.5,
+            },
+        ],
+        length_ticks: 0,
+    }
+}
+
+#[test]
+fn groove_templates_survive_document_and_core_round_trip() {
+    let fixture = CoreProjectLoadFixture::new("groove-roundtrip");
+    let mut wrapped = groove_contract(3);
+    wrapped.length_ticks = 3_840;
+    assert!(fixture.core.upsert_groove(groove_contract(1)));
+    assert!(fixture.core.upsert_groove(wrapped.clone()));
+
+    let document = fixture.document();
+    assert_eq!(
+        document.groove_templates.iter().map(|g| g.id).collect::<Vec<_>>(),
+        vec![1, 3],
+        "the snapshot must carry templates in canonical id order"
+    );
+    document.save_atomic(&fixture.path).unwrap();
+    let raw = String::from_utf8(std::fs::read(&fixture.path).unwrap()).unwrap();
+    assert!(raw.contains("groove_templates"), "templates must serialize: {raw}");
+
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    assert_eq!(loaded.groove_templates, document.groove_templates);
+    assert_eq!(loaded.groove_templates[1].length_ticks, 3_840);
+
+    // Hydration through a fresh Core restores the mirror.
+    fixture.core.load_project_v2(&fixture.path).unwrap();
+    let grooves: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.grooves_json()).unwrap();
+    assert_eq!(grooves.len(), 2);
+    assert_eq!(grooves[0]["id"].as_u64(), Some(1));
+    assert_eq!(grooves[1]["id"].as_u64(), Some(3));
+    assert_eq!(grooves[1]["length_ticks"].as_u64(), Some(3_840));
+    assert_eq!(grooves[1]["points"][0]["tick_offset"].as_i64(), Some(10));
+}
+
+#[test]
+fn groove_templates_legacy_document_is_byte_identical_without_key() {
+    let fixture = CoreProjectLoadFixture::new("groove-legacy");
+    let document = fixture.document();
+    assert!(document.groove_templates.is_empty());
+    document.save_atomic(&fixture.path).unwrap();
+    let first = std::fs::read(&fixture.path).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&first).contains("groove_templates"),
+        "an empty template library must not serialize a key"
+    );
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    let second_path = fixture
+        .directory
+        .join("resaved-legacy.hirari")
+        .to_string_lossy()
+        .into_owned();
+    loaded.save_atomic(&second_path).unwrap();
+    assert_eq!(std::fs::read(&second_path).unwrap(), first);
+}
+
+#[test]
+fn groove_restore_canonicalizes_id_order() {
+    let fixture = CoreProjectLoadFixture::new("groove-restore-order");
+    assert!(fixture.core.restore_grooves_json(
+        "[{\"id\":3,\"name\":\"C\",\"points\":[{\"source_tick\":0,\"tick_offset\":5,\"velocity_mult\":1.0}]},\
+         {\"id\":1,\"name\":\"A\",\"points\":[{\"source_tick\":0,\"tick_offset\":-5}]}]"
+    ));
+    let grooves: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.grooves_json()).unwrap();
+    let ids: Vec<u64> = grooves.iter().map(|g| g["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, vec![1, 3]);
+    // Legacy points without velocity_mult restore with the default 1.0.
+    assert_eq!(grooves[0]["points"][0]["velocity_mult"].as_f64(), Some(1.0));
+    // A duplicate tick inside one template is refused whole.
+    assert!(!fixture.core.restore_grooves_json(
+        "[{\"id\":9,\"name\":\"bad\",\"points\":[{\"source_tick\":0,\"tick_offset\":0},{\"source_tick\":0,\"tick_offset\":1}]}]"
+    ));
+    let after: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.grooves_json()).unwrap();
+    assert_eq!(after.len(), 2, "a refused restore must leave the store untouched");
+}
+
+#[test]
+fn invalid_groove_templates_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("groove-invalid");
+    let mut duplicate_tick = groove_contract(1);
+    duplicate_tick.points[1].source_tick = 0;
+    let mut offset_too_far = groove_contract(1);
+    offset_too_far.points[0].tick_offset = 241;
+    let mut nan_velocity = groove_contract(1);
+    nan_velocity.points[0].velocity_mult = f32::NAN;
+    let cases: Vec<Vec<crate::project_contracts::GrooveMapContract>> = vec![
+        vec![groove_contract(1), groove_contract(1)],
+        vec![duplicate_tick],
+        vec![offset_too_far],
+        vec![nan_velocity],
+    ];
+    for templates in cases {
+        let mut document = fixture.document();
+        document.groove_templates = templates;
+        assert!(
+            document.save_atomic(&fixture.path).is_err(),
+            "an invalid groove library must be refused"
+        );
+        assert!(!std::path::Path::new(&fixture.path).exists());
+    }
+    // The live upsert path refuses the same shapes.
+    assert!(!fixture.core.upsert_groove(groove_contract(0)));
+    let bad = crate::project_contracts::GrooveMapContract {
+        id: 5,
+        name: "bad".into(),
+        points: vec![crate::project_contracts::GroovePointContract {
+            source_tick: 0,
+            tick_offset: 241,
+            velocity_mult: 1.0,
+        }],
+        length_ticks: 0,
+    };
+    assert!(!fixture.core.upsert_groove(bad));
+}
+
 // The engine stores expression-map JSON as opaque bytes, so document
 // order inside ExpressionMapPro (articulations and sound slots) must
 // survive a full save/load cycle untouched. Lock that in: if the store

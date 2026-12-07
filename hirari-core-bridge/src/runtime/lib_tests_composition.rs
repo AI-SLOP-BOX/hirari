@@ -527,3 +527,216 @@
         wav.truncate(45);
         assert!(!crate::valid_pcm_or_float_wav(&wav));
     }
+
+    fn groove_test_template(id: u32) -> crate::project_contracts::GrooveMapContract {
+        crate::project_contracts::GrooveMapContract {
+            id,
+            name: "Test groove".to_string(),
+            points: vec![
+                crate::project_contracts::GroovePointContract {
+                    source_tick: 0,
+                    tick_offset: 120,
+                    velocity_mult: 2.0,
+                },
+                crate::project_contracts::GroovePointContract {
+                    source_tick: 960,
+                    tick_offset: -120,
+                    velocity_mult: 1.0,
+                },
+            ],
+            length_ticks: 0,
+        }
+    }
+
+    #[test]
+    fn groove_apply_is_track_and_range_scoped_undoable_and_rejects_unknown() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let track_a = core.add_midi_track();
+        let track_b = core.add_midi_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        assert!(core.upsert_groove(groove_test_template(7)));
+
+        let beat1 = core.beats_to_samples(1.0);
+        assert!(core.set_midi_note_lyric(track_a, 60, 100, 0, 480, "la"));
+        core.set_midi_note(track_a, 64, 80, beat1, 480);
+        core.set_midi_note(track_b, 72, 90, beat1, 480);
+        let find = |track: u32, pitch: u64| -> serde_json::Value {
+            let notes: serde_json::Value = serde_json::from_str(&core.midi_notes_json()).unwrap();
+            notes
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|note| {
+                    note["track_id"].as_u64() == Some(track as u64)
+                        && note["pitch"].as_u64() == Some(pitch)
+                })
+                .expect("note must exist")
+                .clone()
+        };
+
+        // Unknown id and non-finite strength refuse wholesale: no mutation.
+        let before = core.midi_notes_json();
+        assert!(!core.apply_groove_to_track_midi(track_a, 999, 1.0));
+        assert!(!core.apply_groove_to_track_midi(track_a, 7, f32::NAN));
+        assert!(!core.apply_groove_to_track_midi(track_a, 7, 1.5));
+        assert_eq!(core.midi_notes_json(), before);
+        let rejected: serde_json::Value =
+            serde_json::from_str(&core.apply_groove_to_midi_range_diagnostic_json(track_a, 0, beat1, 999, 1.0))
+                .unwrap();
+        assert_eq!(rejected["code"], "groove_not_found");
+
+        // Range apply touches only overlapping notes of track A: the note
+        // at beat 0 shifts +120 ticks (velocity x2 clamped to 127), the
+        // note starting exactly at the range end and track B stay put.
+        assert!(core.apply_groove_to_midi_range(track_a, 0, beat1, 7, 1.0));
+        let moved = find(track_a, 60);
+        assert_eq!(moved["start_sample"].as_u64(), Some(core.beats_to_samples(0.125)));
+        assert_eq!(moved["velocity"].as_u64(), Some(127));
+        assert_eq!(moved["lyric"], "la", "lyrics must survive groove apply");
+        assert_eq!(find(track_a, 64)["start_sample"].as_u64(), Some(beat1));
+        assert_eq!(find(track_b, 72)["start_sample"].as_u64(), Some(beat1));
+        assert_eq!(find(track_b, 72)["velocity"].as_u64(), Some(90));
+
+        // One undo step restores the pre-apply snapshot exactly.
+        core.undo();
+        assert_eq!(find(track_a, 60)["start_sample"].as_u64(), Some(0));
+        assert_eq!(find(track_a, 60)["velocity"].as_u64(), Some(100));
+
+        // Track apply reaches the beat-1 note too (-120 ticks, x1.0).
+        assert!(core.apply_groove_to_track_midi(track_a, 7, 1.0));
+        assert_eq!(
+            find(track_a, 64)["start_sample"].as_u64(),
+            Some(core.beats_to_samples(0.875))
+        );
+        assert_eq!(find(track_b, 72)["start_sample"].as_u64(), Some(beat1));
+        core.undo();
+        assert_eq!(find(track_a, 64)["start_sample"].as_u64(), Some(beat1));
+    }
+
+    #[test]
+    fn groove_extract_dedupes_chords_by_grid_tick() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        // Two chord notes played 10 ticks after the 0.25-beat grid line.
+        let played = core.beats_to_samples(0.25 + 10.0 / 960.0);
+        core.set_midi_note(track, 60, 100, played, 480);
+        core.set_midi_note(track, 64, 90, played, 480);
+        let groove_id = core
+            .extract_groove_from_midi(track, 0.25, 0, core.beats_to_samples(4.0))
+            .expect("extraction must produce a template");
+        let grooves: Vec<serde_json::Value> =
+            serde_json::from_str(&core.grooves_json()).unwrap();
+        assert_eq!(grooves.len(), 1);
+        assert_eq!(grooves[0]["id"].as_u64(), Some(groove_id as u64));
+        let points = grooves[0]["points"].as_array().unwrap();
+        assert_eq!(points.len(), 1, "chord notes must dedupe to one grid point: {points:?}");
+        assert_eq!(points[0]["source_tick"].as_u64(), Some(240));
+        let offset = points[0]["tick_offset"].as_i64().unwrap();
+        assert!((9..=11).contains(&offset), "offset must average the chord at ~10 ticks: {offset}");
+        // An empty range extracts nothing.
+        assert_eq!(core.extract_groove_from_midi(track, 0.25, 10_000_000, 20_000_000), None);
+    }
+
+    #[test]
+    fn groove_commands_validate_dispatch_and_delete() {
+        use crate::command_api::{validate, CommandAction, CommandDocument, Permission};
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let run = |core: &crate::HirariCore, transaction: &str, action: CommandAction| {
+            let command = validate(CommandDocument {
+                schema_version: 1,
+                command_version: 1,
+                transaction: transaction.to_string(),
+                permission: Permission::ProjectWrite,
+                expected_generation: Some(core.project_generation()),
+                expected_audio_generation: Some(core.audio_config_generation()),
+                actions: vec![action],
+            })
+            .expect("command must validate");
+            assert_eq!(command.mutation_class, crate::command_api::MutationClass::Reversible);
+            crate::command_executor::execute(core, &command)
+        };
+
+        // Invalid candidate (offset past the 16th clamp) is refused at
+        // validation, before any dispatch.
+        let invalid = validate(CommandDocument {
+            schema_version: 1,
+            command_version: 1,
+            transaction: "groove-invalid".into(),
+            permission: Permission::ProjectWrite,
+            expected_generation: Some(core.project_generation()),
+            expected_audio_generation: Some(core.audio_config_generation()),
+            actions: vec![CommandAction::UpsertGroove {
+                groove_id: 7,
+                name: "bad".into(),
+                points: vec![crate::project_contracts::GroovePointContract {
+                    source_tick: 0,
+                    tick_offset: 241,
+                    velocity_mult: 1.0,
+                }],
+                length_ticks: 0,
+            }],
+        });
+        assert!(invalid.is_err());
+
+        let report = run(
+            &core,
+            "groove-upsert",
+            CommandAction::UpsertGroove {
+                groove_id: 7,
+                name: "Cmd groove".into(),
+                points: vec![
+                    crate::project_contracts::GroovePointContract {
+                        source_tick: 0,
+                        tick_offset: 120,
+                        velocity_mult: 1.0,
+                    },
+                    crate::project_contracts::GroovePointContract {
+                        source_tick: 960,
+                        tick_offset: -120,
+                        velocity_mult: 1.0,
+                    },
+                ],
+                length_ticks: 0,
+            },
+        )
+        .expect("upsert must dispatch");
+        assert_eq!(report.results[0]["operation"], "upsert_groove");
+        assert!(core.grooves_json().contains("\"id\":7"));
+
+        core.set_midi_note(track, 60, 100, core.beats_to_samples(1.0), 480);
+        let report = run(
+            &core,
+            "groove-apply",
+            CommandAction::ApplyGrooveMidi {
+                track_id: track,
+                groove_id: 7,
+                strength: 1.0,
+                start_sample: None,
+                end_sample: None,
+            },
+        )
+        .expect("apply must dispatch");
+        assert_eq!(report.results[0]["operation"], "apply_groove_midi_range");
+        assert_eq!(report.results[0]["changed"].as_u64(), Some(1));
+
+        let report = run(
+            &core,
+            "groove-delete",
+            CommandAction::DeleteGroove { groove_id: 7 },
+        )
+        .expect("delete must dispatch");
+        assert_eq!(report.results[0]["operation"], "delete_groove");
+        // Second delete surfaces groove_not_found through the diagnostic.
+        let again = run(&core, "groove-delete-again", CommandAction::DeleteGroove { groove_id: 7 });
+        assert!(again.is_err(), "deleting a missing groove must fail: {again:?}");
+    }

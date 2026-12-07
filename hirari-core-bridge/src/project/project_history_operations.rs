@@ -119,6 +119,7 @@ impl ProjectHistoryStore {
             "track_stack_base_volumes",
             "markers",
             "arranger_sections",
+            "groove_templates",
             "vca_groups",
             "hardware_inserts",
             "control_room",
@@ -206,6 +207,9 @@ impl ProjectHistoryStore {
                 "markers" => result.markers = source.markers.clone(),
                 "arranger_sections" => {
                     result.arranger_sections = source.arranger_sections.clone()
+                }
+                "groove_templates" => {
+                    result.groove_templates = source.groove_templates.clone()
                 }
                 "vca_groups" => result.vca_groups = source.vca_groups.clone(),
                 "hardware_inserts" => result.hardware_inserts = source.hardware_inserts.clone(),
