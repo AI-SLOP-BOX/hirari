@@ -5078,6 +5078,13 @@ fn ara2_editor_view_state_validates_and_reports_missing_slot() {
         serde_json::from_str(&fixture.core.ara2_editor_view_state_json(audio, 0)).unwrap();
     assert_eq!(missing_slot["ok"], false);
     assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
+
+    let invalid_parent: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_set_editor_parent_json(0, 0, 42)).unwrap();
+    assert_eq!(invalid_parent["code"], "invalid_ara2_audio_request");
+    let missing_parent_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_set_editor_parent_json(audio, 0, 42)).unwrap();
+    assert_eq!(missing_parent_slot["code"], "ara2_sandbox_slot_unavailable");
 }
 
 // Tempo detection: a 126 BPM click region detects within tolerance,

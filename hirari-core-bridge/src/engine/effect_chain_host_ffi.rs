@@ -703,7 +703,8 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_store_ara_archive(
 }
 
 /// ARA editor-view lifecycle bitmask for one slot: bit0 role object
-/// available, bit1 native view created, bit2 selection notified.
+/// available, bit1 native view created, bit2 selection notified,
+/// bit3 native view attached to the host parent window.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_view_state(
     state: *mut c_void,
@@ -719,7 +720,30 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_view_state(
         return 0;
     };
     let (available, created, notified) = sandbox.ara_editor_view_state();
-    (u32::from(available)) | (u32::from(created) << 1) | (u32::from(notified) << 2)
+    (u32::from(available))
+        | (u32::from(created) << 1)
+        | (u32::from(notified) << 2)
+        | (u32::from(sandbox.ara_editor_view_attached()) << 3)
+}
+
+/// Records the host native parent handle for one slot's editor-view
+/// attach (X11 Window ID on Linux, NSView pointer on macOS).
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_set_ara_editor_parent(
+    state: *mut c_void,
+    slot: usize,
+    parent_handle: u64,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    sandbox.set_ara_editor_parent_handle(parent_handle)
 }
 
 /// Restarts one worker. `record_success` distinguishes the explicit user

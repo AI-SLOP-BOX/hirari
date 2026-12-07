@@ -611,6 +611,34 @@ impl SandboxHost {
         }
     }
 
+    /// Records the host native parent handle for editor-view attach.
+    /// Cached host-side and re-seeded into every fresh mapping (the
+    /// attach itself happens when the worker binds/loads).
+    pub(in crate::plugin_sandbox_host) fn set_ara_editor_parent_handle(&self, handle: u64) -> bool {
+        {
+            let mut cache = lock_control(&self.ara_session);
+            cache.editor_parent_handle = handle;
+        }
+        if let Some(access) = self.acquire_shared_access() {
+            // SAFETY: `access` pins the mapping for this write.
+            unsafe {
+                (*access.ptr)
+                    .ara_editor_parent_handle
+                    .store(handle, Ordering::Release)
+            };
+        }
+        true
+    }
+
+    /// Whether the worker attached its native editor view.
+    pub(in crate::plugin_sandbox_host) fn ara_editor_view_attached(&self) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
+        // SAFETY: `access` pins the mapping for this read.
+        unsafe { (*access.ptr).ara_editor_view_attached.load(Ordering::Acquire) != 0 }
+    }
+
     /// Asks the worker to harvest the plug-in's analyzed note segments
     /// into the mailbox staging snapshot on its next process block.
     pub(in crate::plugin_sandbox_host) fn request_ara_harvest(&self) -> bool {

@@ -72,6 +72,16 @@ g++ -shared -fPIC -std=c++17 -DRELEASE=1 -I"$SDK" -I"$OUT/inc" \
   $CORE_TUS \
   -o "$OUT/adelay.vst3/Contents/$ARCH-linux/adelay.so"
 
+# gui: sine processor + controller with a real X11 editor view
+# (Linux only; links libX11). Used to verify sandboxed editor attach.
+if [ "$(uname)" = Linux ]; then
+  mkdir -p "$OUT/hirari-gui.vst3/Contents/$ARCH-linux"
+  g++ -shared -fPIC -std=c++17 -DRELEASE=1 -I"$SDK" -I"$OUT/inc" -I"$SRC" \
+    "$SRC/gui_factory.cpp" "$SRC/gui_controller.cpp" "$SRC/gui_view.cpp" "$SRC/sine_processor.cpp" \
+    $CORE_TUS -lX11 \
+    -o "$OUT/hirari-gui.vst3/Contents/$ARCH-linux/hirari-gui.so"
+fi
+
 echo "fixtures built in $OUT:"
 echo "  $OUT/adelay.vst3      (effect: load/render/state)"
 echo "  $OUT/hirarisine.vst3  (instrument: midi note-on)"

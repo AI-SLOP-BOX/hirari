@@ -398,7 +398,52 @@ public:
             (void)startAraSession(mailbox);
         }
 #endif
-        return activateForRender();
+        if (!activateForRender()) return false;
+        if (mailbox && !araSessionActive() &&
+            mailbox->araEditorParentHandle.load(std::memory_order_acquire) != 0) {
+            runNativeEditorAttach(mailbox);
+        }
+        return true;
+    }
+
+    // Native editor attach: create the VST3 editor view and attach it
+    // to the host-published parent handle (X11 Window ID on Linux,
+    // NSView pointer on macOS). The view stays referenced in
+    // m_editorView until shutdown removes it.
+    void runNativeEditorAttach(SandboxProtocol::SharedAudioBlock* mailbox) {
+        if (!mailbox || !m_controller) return;
+        const uint64_t parent = mailbox->araEditorParentHandle.load(std::memory_order_acquire);
+        if (parent == 0) return;
+        Steinberg::FUnknownPtr<Steinberg::IPlugView> view(
+            m_controller->createView(Steinberg::Vst::ViewType::kEditor));
+        if (!view) {
+            araDebug("editor_attach_no_view", 1);
+            return;
+        }
+        mailbox->araEditorViewCreated.store(1, std::memory_order_relaxed);
+#if defined(__APPLE__)
+        const char* platformType = Steinberg::kPlatformTypeNSView;
+#elif defined(__linux__)
+        const char* platformType = Steinberg::kPlatformTypeX11EmbedWindowID;
+#else
+        (void)parent;
+        return;
+#endif
+        if (view->isPlatformTypeSupported(platformType) != Steinberg::kResultOk) {
+            araDebug("editor_attach_unsupported", 1);
+            return;
+        }
+        Steinberg::ViewRect size{};
+        (void)view->getSize(&size);
+        araDebug("editor_native_view_width", size.getWidth());
+        araDebug("editor_native_view_height", size.getHeight());
+        if (view->attached(reinterpret_cast<void*>(static_cast<uintptr_t>(parent)),
+                           platformType) == Steinberg::kResultOk) {
+            mailbox->araEditorViewAttached.store(1, std::memory_order_relaxed);
+            m_editorView = view;
+        } else {
+            araDebug("editor_attach_failed", 1);
+        }
     }
 
     // Bus activation + processing setup shared by load() and the ARA
@@ -881,10 +926,9 @@ public:
         }
         // Editor-view role path: the plug-in library created the view
         // object at bind because we assigned the role. Report it,
-        // deliver the initial host selection, and probe native VST3
-        // view creation in-sandbox. Attaching the native view into a
-        // host window needs a parent handle from the host process and
-        // is the embedding step that follows from this lifecycle.
+        // deliver the initial host selection, and create the native
+        // VST3 view in-sandbox — attaching it to the host-published
+        // parent handle when one is offered.
         araDebug("editor_view_interface_null", bound->editorViewInterface ? 0 : 1);
         araDebug("editor_renderer_interface_null", bound->editorRendererInterface ? 0 : 1);
         araDebug("editor_view_struct_size",
@@ -911,7 +955,9 @@ public:
                 mailbox->araEditorSelectionNotified.store(1, std::memory_order_relaxed);
             }
         }
-        if (m_controller) {
+        if (mailbox->araEditorParentHandle.load(std::memory_order_acquire) != 0) {
+            runNativeEditorAttach(mailbox);
+        } else if (m_controller) {
             Steinberg::FUnknownPtr<Steinberg::IPlugView> nativeView(
                 m_controller->createView(Steinberg::Vst::ViewType::kEditor));
             araDebug("editor_native_view_null", nativeView ? 0 : 1);
@@ -1629,6 +1675,10 @@ private:
             m_processor->setProcessing(false);
             m_component->setActive(false);
         }
+        if (m_editorView) {
+            (void)m_editorView->removed();
+            m_editorView = nullptr;
+        }
 #if defined(HIRARI_HAS_ARA_SDK)
         stopAraSession();
 #endif
@@ -1682,6 +1732,7 @@ private:
 #endif
     Steinberg::Vst::ProcessContext m_araProcessContext{};
     uint64_t m_transportSamples = 0;
+    Steinberg::FUnknownPtr<Steinberg::IPlugView> m_editorView;
 #if HIRARI_HAS_VST3_PARAMETER_CHANGES
     Steinberg::Vst::ParameterChanges m_parameterChanges{SandboxProtocol::kMaxParameterChanges};
 #endif

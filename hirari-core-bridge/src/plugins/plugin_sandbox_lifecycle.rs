@@ -324,6 +324,11 @@ impl SandboxHost {
             if !cache.archive.is_empty() {
                 (*mapped).publish_ara_archive(&cache.archive_id, &cache.archive);
             }
+            if cache.editor_parent_handle != 0 {
+                (*mapped)
+                    .ara_editor_parent_handle
+                    .store(cache.editor_parent_handle, Ordering::Relaxed);
+            }
         }
         control.mapped = mapped;
         control.mapped_len = length;

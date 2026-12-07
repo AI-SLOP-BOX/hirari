@@ -146,6 +146,9 @@ pub(crate) struct AraSessionCache {
     channels: u32,
     archive_id: String,
     archive: Vec<u8>,
+    /// Host native parent window handle for editor-view attach
+    /// (X11 Window ID on Linux, NSView pointer on macOS; 0 = none).
+    editor_parent_handle: u64,
 }
 
 impl Default for AraSessionCache {
@@ -157,6 +160,7 @@ impl Default for AraSessionCache {
             channels: 0,
             archive_id: String::new(),
             archive: Vec::new(),
+            editor_parent_handle: 0,
         }
     }
 }

@@ -48,7 +48,7 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 12;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 13;
 
 /// Frames in one host-published ARA audio window (see
 /// [`SharedAudioBlock::publish_ara_audio_window`]).
@@ -203,6 +203,13 @@ pub struct SharedAudioBlock {
     pub ara_editor_view_available: AtomicU32,
     pub ara_editor_view_created: AtomicU32,
     pub ara_editor_selection_notified: AtomicU32,
+    /// Native editor parent handle (protocol v13): the host publishes
+    /// its window handle (X11 Window ID on Linux, NSView pointer on
+    /// macOS) before spawn; the worker attaches a created native view
+    /// to it during load and reports success in
+    /// `ara_editor_view_attached`. Zero means no parent offered.
+    pub ara_editor_parent_handle: AtomicU64,
+    pub ara_editor_view_attached: AtomicU32,
 }
 
 impl SharedAudioBlock {
@@ -314,7 +321,7 @@ impl SharedAudioBlock {
 // The host allocates exactly this many bytes for the mailbox, so a layout
 // change here must be made together with the request/response framing.
 const _: () = assert!(core::mem::size_of::<AraNoteSegmentStaging>() == 32);
-const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 13_470_272);
+const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 13_470_336);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, request_sequence) == 8);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, heartbeat) == 24);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, frames) == 32);
@@ -366,6 +373,10 @@ const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_view_created) == 13_470_252);
 const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_selection_notified) == 13_470_256);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_parent_handle) == 13_470_264);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_view_attached) == 13_470_272);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 

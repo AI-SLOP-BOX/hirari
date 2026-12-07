@@ -181,7 +181,7 @@ impl HirariCore {
             "session_mode": "bind-at-load",
             "archive_bridge": "mailbox-document-archive",
             "archive_max_bytes": hirari_plugin_protocol::mailbox::MAX_ARA_ARCHIVE_BYTES,
-            "editor_view_mode": "sandbox-create-notify",
+            "editor_view_mode": "sandbox-create-attach-notify",
             "verified": false,
         })
         .to_string()
@@ -729,6 +729,67 @@ impl HirariCore {
             "available": mask & 1 != 0,
             "created": mask & 2 != 0,
             "selection_notified": mask & 4 != 0,
+            "attached": mask & 8 != 0,
+        })
+        .to_string()
+    }
+
+    /// Records the host native parent window handle for the track's
+    /// plug-in editor-view attach. The worker attaches during load
+    /// (or the next restart); `parent_handle = 0` clears the offer.
+    pub fn ara2_set_editor_parent_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        parent_handle: u64,
+    ) -> String {
+        if track_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"})
+                .to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_set_ara_editor_parent,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+        };
+        let mut applied = false;
+        let mut slot_found = false;
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
+                slot_found = true;
+                applied = unsafe {
+                    hirari_effect_chain_sandbox_set_ara_editor_parent(
+                        chain,
+                        slot,
+                        parent_handle,
+                    )
+                };
+                break;
+            }
+        }
+        if !slot_found {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
+                .to_string();
+        }
+        if !applied {
+            return serde_json::json!({"ok": false, "code": "ara2_editor_parent_failed"})
+                .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_set_editor_parent",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "parent_handle": parent_handle,
         })
         .to_string()
     }

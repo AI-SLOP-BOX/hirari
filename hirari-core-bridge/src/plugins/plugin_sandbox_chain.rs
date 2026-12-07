@@ -246,6 +246,16 @@ use crate::plugin_sandbox_status_text::{
             self.host.ara_editor_view_state()
         }
 
+        /// Records the host native parent handle for editor attach.
+        pub fn set_ara_editor_parent_handle(&self, handle: u64) -> bool {
+            self.host.set_ara_editor_parent_handle(handle)
+        }
+
+        /// Whether the worker attached its native editor view.
+        pub fn ara_editor_view_attached(&self) -> bool {
+            self.host.ara_editor_view_attached()
+        }
+
         /// One realtime block. A false return tells the chain traversal to keep
         /// the block silent; MIDI the worker already consumed is cleared.
         pub fn process(&self, audio: &BlockAudio, midi: &mut MidiView) -> bool {

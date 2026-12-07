@@ -203,6 +203,16 @@ impl CoreApiV1 {
             .ara2_editor_view_state_json(track_id, plugin_index)
     }
 
+    pub fn ara2_set_editor_parent_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        parent_handle: u64,
+    ) -> String {
+        self.core
+            .ara2_set_editor_parent_json(track_id, plugin_index, parent_handle)
+    }
+
     pub fn detect_region_tempo_json(&self, track_id: u32, region_id: u32, apply: bool) -> String {
         self.core
             .detect_region_tempo_json(track_id, region_id, apply)
