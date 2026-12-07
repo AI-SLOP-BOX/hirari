@@ -349,6 +349,24 @@
     }
 
     #[test]
+    fn split_rejects_a_locked_region() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let ops = fake_ops();
+        let host = 1usize as *mut c_void;
+        reset(HirariRegionState {
+            start: 100,
+            locked: true,
+            ..splittable_state()
+        });
+
+        assert_eq!(split_region_with(&ops, host, 1, 2, 600.0), 0);
+        let guard = fake().lock().unwrap();
+        assert!(guard.applied.is_empty());
+        assert!(guard.cloned_states.is_empty());
+        assert!(guard.undo.is_empty());
+    }
+
+    #[test]
     fn split_applies_both_sides_and_records_the_restore_pair() {
         let _guard = TEST_LOCK.lock().unwrap();
         let ops = fake_ops();
@@ -475,6 +493,22 @@
             assert!(guard.undo.is_empty());
             drop(guard);
         }
+    }
+
+    #[test]
+    fn duplicate_rejects_a_locked_region() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let ops = fake_ops();
+        let host = 1usize as *mut c_void;
+        reset(HirariRegionState {
+            locked: true,
+            ..splittable_state()
+        });
+
+        assert_eq!(duplicate_region_with(&ops, host, 1, 2, 5000), 0);
+        let guard = fake().lock().unwrap();
+        assert!(guard.cloned_states.is_empty());
+        assert!(guard.undo.is_empty());
     }
 
     #[test]

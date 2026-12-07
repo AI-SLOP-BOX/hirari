@@ -325,6 +325,87 @@ fn arranger_flatten_in_place_bakes_and_removes_the_source() {
 }
 
 #[test]
+fn locked_region_refuses_duplicate_split_and_copy_until_unlocked() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let unique = unique_section_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    let source = source_path.to_str().unwrap();
+    let track_id = core.add_track(0);
+    assert!(core.bounce_project(source, 0));
+    assert!(core.add_region(track_id, source, 0.0));
+    let before = regions_of(&core);
+    assert_eq!(before.len(), 1);
+    let (_, region_id, start, len) = before[0];
+    assert!(len > 0, "fixture region must have a splittable span");
+    let mid_beat = core.samples_to_beats(start + len / 2);
+
+    assert!(core.set_region_locked(track_id, region_id, true));
+    let depth = core.undo_depth();
+
+    // Duplicate must refuse a locked clip with the same 0-id shape as
+    // every other refused edit, leaving the region table and the undo
+    // history untouched.
+    assert_eq!(
+        core.duplicate_region(track_id, region_id, core.samples_to_beats(start + len)),
+        0
+    );
+    assert_eq!(regions_of(&core), before);
+    assert_eq!(core.undo_depth(), depth);
+
+    // Split refuses through the same seal.
+    assert!(!core.split_region(track_id, region_id, mid_beat));
+    assert_eq!(regions_of(&core), before);
+    assert_eq!(core.undo_depth(), depth);
+
+    // The section-copy path refuses locked participants atomically too.
+    assert_eq!(core.arranger_section_copy(0.0, 1.0e6, 16.0), 0);
+    assert_eq!(regions_of(&core), before);
+    assert_eq!(core.undo_depth(), depth);
+
+    let _ = std::fs::remove_file(source_path);
+}
+
+#[test]
+fn unlocked_duplicate_works_and_undo_restores() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new().expect("core must initialize");
+    let unique = unique_section_tag();
+    let source_path = std::env::temp_dir().join(format!("{unique}.wav"));
+    let source = source_path.to_str().unwrap();
+    let track_id = core.add_track(0);
+    assert!(core.bounce_project(source, 0));
+    assert!(core.add_region(track_id, source, 0.0));
+    let before = regions_of(&core);
+    assert_eq!(before.len(), 1);
+    let (_, region_id, start, len) = before[0];
+    assert!(len > 0, "fixture region must have a splittable span");
+    let mid_beat = core.samples_to_beats(start + len / 2);
+
+    let duplicate_id =
+        core.duplicate_region(track_id, region_id, core.samples_to_beats(start + len));
+    assert_ne!(duplicate_id, 0);
+    let after = regions_of(&core);
+    assert_eq!(after.len(), 2);
+    assert!(
+        after.iter().any(|r| r.1 == duplicate_id
+            && r.2 == core.beats_to_samples(core.samples_to_beats(start + len)))
+    );
+
+    // One undo step removes the duplicate whole.
+    core.undo();
+    assert_eq!(regions_of(&core), before);
+
+    // Split follows the same pattern while unlocked.
+    assert!(core.split_region(track_id, region_id, mid_beat));
+    assert_eq!(regions_of(&core).len(), 2);
+    core.undo();
+    assert_eq!(regions_of(&core), before);
+
+    let _ = std::fs::remove_file(source_path);
+}
+
+#[test]
 fn bounce_range_renders_only_the_armed_span() {
     let _guard = native_engine_test_guard();
     let core = crate::HirariCore::new().expect("core must initialize");

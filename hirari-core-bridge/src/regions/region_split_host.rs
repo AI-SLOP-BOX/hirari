@@ -111,7 +111,9 @@ pub(in crate::region_edit_host) fn split_region_with(
     if !unsafe { find(host, track_id, region_id, &mut state) } {
         return 0;
     }
-    if state.len == 0 || state.start.checked_add(state.len).is_none() {
+    // A locked clip refuses to split, exactly as the move, trim and delete
+    // paths refuse it; the lock is the region's edit seal.
+    if state.locked || state.len == 0 || state.start.checked_add(state.len).is_none() {
         return 0;
     }
     let end = state.start as f64 + state.len as f64;
@@ -316,7 +318,9 @@ pub(in crate::region_edit_host) fn duplicate_region_with(
         return 0;
     };
     let mut state = HirariRegionState::default();
-    if !unsafe { find(host, track_id, region_id, &mut state) } {
+    // A locked clip refuses duplication, exactly as the move, trim and
+    // delete paths refuse it; the lock is the region's edit seal.
+    if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
         return 0;
     }
     let mut duplicate = HirariRegionState::default();
