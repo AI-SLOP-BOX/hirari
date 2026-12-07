@@ -273,6 +273,79 @@
     }
 
     #[test]
+    fn comping_undo_redo_failure_keeps_entry_on_source_stack() {
+        // A snapshot that fails the comping audit (take id 0) makes
+        // restore_comping_snapshot_json return false. Undo/redo must
+        // then report the failure and leave the entry on its source
+        // stack instead of moving it across as if it had succeeded.
+        let invalid = crate::comping::CompingOrchestrator {
+            takes: vec![crate::comping::Take {
+                id: 0,
+                name: "bad".to_owned(),
+                start_sample: 0,
+                end_sample: 10,
+                regions: Vec::new(),
+            }],
+            current_comp: Vec::new(),
+        };
+        let valid = crate::comping::CompingOrchestrator::default();
+
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(
+            !core.restore_comping_snapshot_json(
+                &serde_json::to_string(&invalid).expect("serialize invalid snapshot")
+            ),
+            "fixture snapshot must actually fail restore"
+        );
+        core.comping_history
+            .lock()
+            .expect("comping history lock")
+            .push(crate::CompingHistoryEntry {
+                before: invalid.clone(),
+                after: valid.clone(),
+                native_undo_depth: None,
+            });
+        let undo: serde_json::Value =
+            serde_json::from_str(&core.undo_diagnostic_json()).expect("undo diagnostic JSON");
+        assert_eq!(undo["ok"], false, "failed restore must not report success: {undo}");
+        assert_eq!(undo["code"], "comping_undo_restore_failed");
+        assert_eq!(
+            core.comping_history.lock().expect("history lock").len(),
+            1,
+            "entry must stay on the undo stack"
+        );
+        assert_eq!(
+            core.comping_redo_history.lock().expect("redo lock").len(),
+            0,
+            "entry must not move to the redo stack"
+        );
+
+        let core = crate::HirariCore::new().expect("core must initialize");
+        core.comping_redo_history
+            .lock()
+            .expect("comping redo lock")
+            .push(crate::CompingHistoryEntry {
+                before: valid,
+                after: invalid,
+                native_undo_depth: None,
+            });
+        let redo: serde_json::Value =
+            serde_json::from_str(&core.redo_diagnostic_json()).expect("redo diagnostic JSON");
+        assert_eq!(redo["ok"], false, "failed restore must not report success: {redo}");
+        assert_eq!(redo["code"], "comping_redo_restore_failed");
+        assert_eq!(
+            core.comping_redo_history.lock().expect("redo lock").len(),
+            1,
+            "entry must stay on the redo stack"
+        );
+        assert_eq!(
+            core.comping_history.lock().expect("history lock").len(),
+            0,
+            "entry must not move to the undo stack"
+        );
+    }
+
+    #[test]
     fn low_latency_mode_is_exposed_through_the_core_boundary() {
         let core = crate::HirariCore::new().expect("core must initialize");
         assert!(!core.low_latency_mode());

@@ -145,11 +145,18 @@ impl HirariCore {
                         .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
                     {
                         if let Some(entry) = history.pop() {
-                            let _ = self.restore_comping_snapshot_json(
+                            let restored = self.restore_comping_snapshot_json(
                                 &serde_json::to_string(&entry.before).unwrap_or_default(),
                             );
-                            if let Ok(mut redo) = self.comping_redo_history.lock() {
-                                redo.push(entry);
+                            if restored {
+                                if let Ok(mut redo) = self.comping_redo_history.lock() {
+                                    redo.push(entry);
+                                }
+                            } else {
+                                // Restore failed: the entry must stay on
+                                // the undo stack, not move to redo as if
+                                // the undo had happened.
+                                history.push(entry);
                             }
                         }
                     }
@@ -388,9 +395,19 @@ impl HirariCore {
                     .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
                 {
                     if let Some(entry) = history.pop() {
-                        let _ = self.restore_comping_snapshot_json(
+                        let restored = self.restore_comping_snapshot_json(
                             &serde_json::to_string(&entry.before).unwrap_or_default(),
                         );
+                        if !restored {
+                            history.push(entry);
+                            return serde_json::json!({
+                                "ok": false,
+                                "code": "comping_undo_restore_failed",
+                                "retryable": true,
+                                "undo_depth": 0,
+                            })
+                            .to_string();
+                        }
                         if let Ok(mut redo) = self.comping_redo_history.lock() {
                             redo.push(entry);
                         }
@@ -463,11 +480,15 @@ impl HirariCore {
                         .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
                     {
                         if let Some(entry) = redo.pop() {
-                            let _ = self.restore_comping_snapshot_json(
+                            let restored = self.restore_comping_snapshot_json(
                                 &serde_json::to_string(&entry.after).unwrap_or_default(),
                             );
-                            if let Ok(mut history) = self.comping_history.lock() {
-                                history.push(entry);
+                            if restored {
+                                if let Ok(mut history) = self.comping_history.lock() {
+                                    history.push(entry);
+                                }
+                            } else {
+                                redo.push(entry);
                             }
                         }
                     }
@@ -516,9 +537,19 @@ impl HirariCore {
                     .is_some_and(|entry| entry.native_undo_depth.is_none_or(|depth| depth == 0))
                 {
                     if let Some(entry) = redo.pop() {
-                        let _ = self.restore_comping_snapshot_json(
+                        let restored = self.restore_comping_snapshot_json(
                             &serde_json::to_string(&entry.after).unwrap_or_default(),
                         );
+                        if !restored {
+                            redo.push(entry);
+                            return serde_json::json!({
+                                "ok": false,
+                                "code": "comping_redo_restore_failed",
+                                "retryable": true,
+                                "redo_depth": 0,
+                            })
+                            .to_string();
+                        }
                         if let Ok(mut history) = self.comping_history.lock() {
                             history.push(entry);
                         }
