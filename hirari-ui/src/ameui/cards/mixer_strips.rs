@@ -178,8 +178,10 @@ impl HirariAmeApp {
 
     fn scrollable_mixer_view(&self, width: u32, height: u32, full: bool) -> View {
         let channels = self.tracks.with(Vec::len);
-        let min_scale_percent = if full { 120 } else { 78 };
-        let content_width = ((channels as u32 * 63 + 144) * min_scale_percent).div_ceil(100) + 4;
+        let logical = channels as u32 * 63 + 144;
+        let fit_percent = (width.saturating_sub(4) * 100) / logical.max(1);
+        let min_scale_percent = if full { fit_percent.clamp(78, 120) } else { 78 };
+        let content_width = (logical * min_scale_percent).div_ceil(100) + 4;
         let scroll_height = height + if full && content_width > width { 9 } else { 0 };
         View::HorizontalScrollView {
             width,

@@ -3,6 +3,7 @@
 //! than fragile positions in a changing track list.
 use crate::ameui::shell::draw_mixer::{
     aux_send_dest_ids, fader_gain, is_mixer_return, mixer_columns, mixer_fader_extent,
+    mixer_full_layout,
 };
 use crate::ameui::*;
 use hirari_core_bridge::{MixerDragTarget, MixerSendDrag};
@@ -83,7 +84,7 @@ impl HirariAmeApp {
     pub(in crate::ameui) fn on_mixer_pointer(&mut self, event: CanvasPointerEvent) -> bool {
         let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
         let height = f64::from(self.mixer_canvas_height);
-        let full = scale_x > 1.15;
+        let full = mixer_full_layout(scale_x, height);
         let (top, bottom) = mixer_fader_extent(height, full);
 
         // Finish an owned gesture before allowing the EQ thumbnails or any
@@ -569,6 +570,113 @@ mod tests {
     }
 
     #[test]
+    fn desk_mix_fits_narrow_window_without_scrolling() {
+        use ame_ui::view::{ViewKind, ViewNode};
+
+        fn canvas_id(node: &ViewNode) -> Option<ame_ui::view::ViewId> {
+            if matches!(&node.kind, ViewKind::Canvas { canvas_id } if canvas_id == "mixer_dock") {
+                return Some(node.id);
+            }
+            node.children.iter().find_map(canvas_id)
+        }
+
+        // (tracks, window width, expected scale): 13 tracks fit a 900px
+        // window at ~93%; the former 18-track @1024 setup fits at ~80%
+        // (fit_percent 79) instead of overflowing at the old 120% floor.
+        // Both scales are below 1.15, so the M/S/R buttons and insert
+        // chips only appear because the desk canvas is tall (>= 300px).
+        for (track_count, window_width, expected_scale) in [(13, 900, 0.93), (18, 1024, 0.80)] {
+            let context = StateContext::default();
+            let app = create_app(&context, None, None);
+            let core = app.core.clone().unwrap();
+            let mut first_track = 0;
+            for _ in 0..track_count {
+                let track_id = core.add_audio_track();
+                assert_ne!(track_id, 0);
+                if first_track == 0 {
+                    first_track = track_id;
+                }
+            }
+            app.show_genesis.set(false);
+            app.workspace_screen.set("MIXER".to_owned());
+            app.refresh_arrange_state(&core);
+            let viewport = ame_ui::app::Viewport {
+                width: window_width,
+                height: 600,
+            };
+            let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+            harness.set_full_bleed(true).unwrap();
+            harness.resize(viewport).unwrap();
+            let id = canvas_id(&harness.tree().root).expect("the full mixer is visible");
+            let [_x, _y, width, height] = harness.layout_metrics(id).unwrap().bounds.map(f64::from);
+            assert!(
+                (width - f64::from(window_width)).abs() <= 8.0,
+                "canvas {width} must fit the {window_width}px window without scrolling"
+            );
+            assert!(
+                height >= 300.0,
+                "desk canvas height {height} must take the height-gated full layout"
+            );
+            let _ = harness.capture_snapshot().unwrap();
+            let scale = f64::from(harness.app().mixer_canvas_scale_x);
+            assert!(
+                (scale - expected_scale).abs() < 0.02,
+                "scale {scale} must be ~{expected_scale} at {track_count} tracks / {window_width}px"
+            );
+            assert!(scale < 1.15, "fit scale must be below the old full gate");
+            let columns = harness
+                .app()
+                .tracks
+                .with(|tracks| mixer_columns(tracks).len());
+            assert_eq!(columns, track_count as usize);
+            let master_x = 2.0 + (columns as f64 * 63.0 + 78.0) * scale;
+            assert!(
+                master_x < f64::from(window_width),
+                "Master at {master_x} must be reachable without scrolling"
+            );
+            // The M button on the first strip (local x 6..=20, y 21..=39)
+            // toggles mute at fit scale.
+            let mute_x = 2.0 + 13.0 * scale;
+            assert!(harness
+                .canvas_pointer(
+                    "mixer_dock",
+                    CanvasPointerPhase::Down,
+                    mute_x,
+                    30.0,
+                    Default::default(),
+                )
+                .unwrap());
+            let muted = harness.app().tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == first_track)
+                    .map(|track| track.muted)
+            });
+            assert_eq!(muted, Some(true), "M button must toggle mute at fit scale");
+            // The Master fader drags at fit scale, without any scrolling.
+            assert!(harness
+                .canvas_pointer(
+                    "mixer_dock",
+                    CanvasPointerPhase::Down,
+                    master_x,
+                    80.0,
+                    Default::default(),
+                )
+                .unwrap());
+            assert!(harness.app().master_gain.get() > 1.7);
+            assert!(harness
+                .canvas_pointer(
+                    "mixer_dock",
+                    CanvasPointerPhase::Up,
+                    master_x,
+                    80.0,
+                    Default::default(),
+                )
+                .unwrap());
+        }
+    }
+
+    #[test]
     fn narrow_mix_keeps_full_channel_width_and_scrolls_to_the_master() {
         use ame_ui::view::{ViewKind, ViewNode};
 
@@ -582,7 +690,9 @@ mod tests {
         let context = StateContext::default();
         let app = create_app(&context, None, None);
         let core = app.core.clone().unwrap();
-        for _ in 0..18 {
+        // 30 tracks at 1024px: fit is ~50%, below the 78% floor, so the
+        // desk keeps 78% strips and scrolls horizontally to Master.
+        for _ in 0..30 {
             assert_ne!(core.add_audio_track(), 0);
         }
         app.show_genesis.set(false);
@@ -598,8 +708,16 @@ mod tests {
         let id = canvas_id(&harness.tree().root).expect("the full mixer is visible");
         let [x, y, width, height] = harness.layout_metrics(id).unwrap().bounds.map(f64::from);
         assert!(width > f64::from(viewport.width));
+        assert!(
+            (width - 1591.0).abs() <= 8.0,
+            "canvas {width} must be the 78% floor width for 30 tracks"
+        );
         let before = harness.capture_snapshot().unwrap();
-        assert!(harness.app().mixer_canvas_scale_x >= 1.19);
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        assert!(
+            (scale - 0.78).abs() < 0.02,
+            "scale {scale} must sit on the 78% floor when fit is below it"
+        );
         let columns = harness
             .app()
             .tracks
@@ -610,8 +728,7 @@ mod tests {
             .unwrap());
         let after = harness.capture_snapshot().unwrap();
         assert_ne!(before, after, "the visible channels must move");
-        let master_x =
-            2.0 + (columns as f64 * 63.0 + 78.0) * f64::from(harness.app().mixer_canvas_scale_x);
+        let master_x = 2.0 + (columns as f64 * 63.0 + 78.0) * scale;
         assert!(master_x - distance < f64::from(viewport.width));
         assert!(harness
             .canvas_pointer(

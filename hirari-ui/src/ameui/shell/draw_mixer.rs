@@ -136,6 +136,17 @@ pub(in crate::ameui) fn mixer_fader_extent(height: f64, full: bool) -> (f64, f64
     (top.min(bottom - 20.0), bottom)
 }
 
+/// Full mixer layout (M/S/R buttons, send chips, insert chips) is
+/// available either on a wide strip scale or on a tall canvas. Height
+/// alone separates the two surfaces: the arrange dock's height clamp
+/// keeps its canvas <= 282px, while the desk page's floor is 312px
+/// (600px minimum window - 288px chrome). Gating on scale alone hid
+/// those controls on the desk once the dynamic fit dropped its scale
+/// below 1.15 at narrow window widths.
+pub(in crate::ameui) fn mixer_full_layout(scale_x: f64, height: f64) -> bool {
+    scale_x > 1.15 || height >= 300.0
+}
+
 pub(in crate::ameui) fn is_mixer_return(track: &ArrangeTrack) -> bool {
     track.kind.trim() == "Aux" || matches!(track.name.as_str(), "Room Verb" | "Delay 1/4")
 }
@@ -434,7 +445,7 @@ impl HirariAmeApp {
         // those same SVG parts to occupy its available width.
         let regular = 60.0 * scale_x;
         let stride = 63.0 * scale_x;
-        let full_mixer = scale_x > 1.15;
+        let full_mixer = mixer_full_layout(scale_x, height);
         // The send row occupies one 12px band below the pan rail; only the
         // full Mix page is tall enough to give up that band.
         let (top, bottom) = mixer_fader_extent(height, full_mixer);
