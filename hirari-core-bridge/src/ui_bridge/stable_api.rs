@@ -218,6 +218,14 @@ impl CoreApiV1 {
             .detect_region_tempo_json(track_id, region_id, apply)
     }
 
+    pub fn video_clip_at_json(&self, seconds: f64) -> String {
+        self.core.video_clip_at_json(seconds)
+    }
+
+    pub fn sync_video_preview_json(&self, seconds: f64) -> String {
+        self.core.sync_video_preview_json(seconds)
+    }
+
     pub fn ara2_unbind_session_json(
         &self,
         track_id: u32,

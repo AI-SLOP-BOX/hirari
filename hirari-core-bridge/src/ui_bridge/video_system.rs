@@ -161,6 +161,7 @@ fn video_worker_loop(shared: Arc<VideoRuntimeShared>) {
 /// the UI polls it from the render loop.
 pub struct VideoService {
     runtime: Option<VideoRuntime>,
+    current_path: std::sync::Mutex<Option<String>>,
 }
 
 static VIDEO_SERVICE: OnceLock<VideoService> = OnceLock::new();
@@ -168,13 +169,25 @@ static VIDEO_SERVICE: OnceLock<VideoService> = OnceLock::new();
 pub fn video_service() -> &'static VideoService {
     VIDEO_SERVICE.get_or_init(|| VideoService {
         runtime: VideoRuntime::new(Arc::new(AvFoundationSource::new())),
+        current_path: std::sync::Mutex::new(None),
     })
 }
 
 impl VideoService {
     pub fn load_video(&self, path: &str) -> bool {
         if path.is_empty() { return false; }
-        self.runtime.as_ref().is_some_and(|runtime| runtime.load(path))
+        let loaded = self.runtime.as_ref().is_some_and(|runtime| runtime.load(path));
+        if loaded {
+            if let Ok(mut slot) = self.current_path.lock() {
+                *slot = Some(path.to_string());
+            }
+        }
+        loaded
+    }
+
+    /// Path of the asset currently loaded for preview, if any.
+    pub fn current_path(&self) -> Option<String> {
+        self.current_path.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub fn request_frame(&self, seconds: f64) -> bool {

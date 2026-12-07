@@ -324,6 +324,108 @@ impl HirariCore {
         crate::video_system::video_service().load_video(path)
     }
 
+    /// Maps a timeline position to the video clip covering it on a
+    /// Video track (layout regions carry start/len in project samples
+    /// and a source offset in source samples). Warp ratios are not
+    /// applied in this mapping.
+    pub fn video_clip_at_json(&self, seconds: f64) -> String {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return serde_json::json!({"ok": false, "code": "invalid_video_request"}).to_string();
+        }
+        let sample_rate = self.get_sample_rate();
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        }
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).unwrap_or_default();
+        let Some(tracks) = layout.as_array() else {
+            return serde_json::json!({"ok": false, "code": "no_video_clip_at_position"})
+                .to_string();
+        };
+        let position = seconds * sample_rate;
+        for track in tracks {
+            if track.get("type").and_then(serde_json::Value::as_str) != Some("Video") {
+                continue;
+            }
+            let Some(regions) = track.get("regions").and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for region in regions {
+                let start = region.get("start").and_then(serde_json::Value::as_f64);
+                let len = region.get("len").and_then(serde_json::Value::as_f64);
+                let (Some(start), Some(len)) = (start, len) else {
+                    continue;
+                };
+                if position < start || position >= start + len {
+                    continue;
+                }
+                let source_rate = region
+                    .get("source_sample_rate")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|rate| *rate > 0.0)
+                    .unwrap_or(sample_rate);
+                let source_offset = region
+                    .get("source_offset")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                // Timeline span is in project-rate samples; the source
+                // offset is in source-rate samples — convert each in
+                // its own domain.
+                let clip_seconds =
+                    (position - start) / sample_rate + source_offset / source_rate;
+                return serde_json::json!({
+                    "ok": true,
+                    "operation": "video_clip_at",
+                    "track_id": track.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    "region_id": region.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    "path": region.get("path").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    "clip_seconds": clip_seconds,
+                    "timeline_seconds": seconds,
+                })
+                .to_string();
+            }
+        }
+        serde_json::json!({"ok": false, "code": "no_video_clip_at_position"}).to_string()
+    }
+
+    /// Syncs the preview service to the clip covering a timeline
+    /// position: loads the clip's asset when it changed and requests
+    /// the frame at clip-local time.
+    pub fn sync_video_preview_json(&self, seconds: f64) -> String {
+        let clip: serde_json::Value =
+            serde_json::from_str(&self.video_clip_at_json(seconds)).unwrap_or_default();
+        if clip.get("ok") != Some(&serde_json::Value::Bool(true)) {
+            return clip.to_string();
+        }
+        let path = clip
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let clip_seconds = clip
+            .get("clip_seconds")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let service = crate::video_system::video_service();
+        let mut loaded = false;
+        if service.current_path().as_deref() != Some(path.as_str()) {
+            loaded = self.load_video(&path);
+        }
+        let frame_requested = self.request_video_frame(clip_seconds);
+        serde_json::json!({
+            "ok": true,
+            "operation": "sync_video_preview",
+            "track_id": clip.get("track_id").cloned().unwrap_or_default(),
+            "region_id": clip.get("region_id").cloned().unwrap_or_default(),
+            "path": path,
+            "clip_seconds": clip_seconds,
+            "loaded": loaded,
+            "frame_requested": frame_requested,
+        })
+        .to_string()
+    }
+
     pub fn get_song_structure_json(&self) -> String {
         let Some(engine) = self.engine_opt() else {
             return String::new();

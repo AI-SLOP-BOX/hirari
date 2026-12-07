@@ -311,7 +311,14 @@ impl HirariAmeApp {
         }
         let sample_rate = core.get_sample_rate().max(1.0);
         let seconds = core.get_playhead() as f64 / sample_rate;
-        let _ = core.request_video_frame(seconds);
+        // Prefer the video-track clip covering the playhead (loads its
+        // asset and requests clip-local time); fall back to the raw
+        // single-asset request when no clip covers the position.
+        let synced: serde_json::Value =
+            serde_json::from_str(&core.sync_video_preview_json(seconds)).unwrap_or_default();
+        if synced.get("ok") != Some(&serde_json::Value::Bool(true)) {
+            let _ = core.request_video_frame(seconds);
+        }
         let revision = core.get_video_frame_revision();
         let last = self.video_revision.lock().map(|last| *last).unwrap_or(0);
         if revision == 0 || revision == last {

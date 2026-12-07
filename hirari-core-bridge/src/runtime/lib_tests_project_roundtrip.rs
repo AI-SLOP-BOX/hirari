@@ -5202,6 +5202,60 @@ fn video_track_kind_persists_and_round_trips() {
     assert_eq!(track["type"], "Video");
 }
 
+// Video clip binding: a region on a Video track maps timeline
+// seconds to clip-local seconds, positions outside the clip refuse,
+// and preview sync reports the same mapping.
+#[test]
+fn video_clip_at_maps_timeline_to_clip_local_time() {
+    let fixture = CoreProjectLoadFixture::new("video-clip-map");
+    assert!(fixture.core.apply_audio_config(48_000, 512));
+    let video = fixture.core.add_video_track();
+    assert_ne!(video, 0);
+    let wav = fixture.directory.join("video-clip-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 48_000);
+    assert!(
+        fixture
+            .core
+            .add_region(video, wav.to_string_lossy().as_ref(), 48_000.0),
+        "video region must be created"
+    );
+    let region_id = fixture.region_id(video);
+
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.video_clip_at_json(-1.0)).unwrap();
+    assert_eq!(invalid["code"], "invalid_video_request");
+
+    let before: serde_json::Value =
+        serde_json::from_str(&fixture.core.video_clip_at_json(0.5)).unwrap();
+    assert_eq!(before["code"], "no_video_clip_at_position");
+
+    let clip: serde_json::Value =
+        serde_json::from_str(&fixture.core.video_clip_at_json(1.5)).unwrap();
+    assert_eq!(clip["ok"], true, "clip lookup must succeed: {clip}");
+    assert_eq!(clip["track_id"], video);
+    assert_eq!(clip["region_id"], region_id);
+    let clip_seconds = clip["clip_seconds"].as_f64().expect("clip_seconds");
+    assert!(
+        (clip_seconds - 0.5).abs() <= 0.02,
+        "expected ~0.5 clip seconds, got {clip_seconds}"
+    );
+    assert!(clip["path"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("video-clip-tone.wav"));
+
+    let synced: serde_json::Value =
+        serde_json::from_str(&fixture.core.sync_video_preview_json(1.5)).unwrap();
+    assert_eq!(synced["ok"], true, "preview sync must succeed: {synced}");
+    assert!(
+        (synced["clip_seconds"].as_f64().unwrap() - 0.5).abs() <= 0.02,
+        "sync must use clip-local time: {synced}"
+    );
+    let unsynced: serde_json::Value =
+        serde_json::from_str(&fixture.core.sync_video_preview_json(0.5)).unwrap();
+    assert_eq!(unsynced["code"], "no_video_clip_at_position");
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]
