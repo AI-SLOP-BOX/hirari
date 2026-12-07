@@ -334,6 +334,195 @@ fn process_audio_rejects_gain_above_linear_cap() {
     assert_eq!(codes, ["invalid_gain", "invalid_gain"]);
 }
 
+/// Minimal valid stereo PCM16 WAV (44100 Hz tone) for `process_audio` tests.
+fn write_process_audio_fixture_wav(path: &Path) {
+    let sample_rate = 44_100u32;
+    let frames = 4_800u32;
+    let mut wav = Vec::with_capacity(44 + frames as usize * 4);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(frames * 4).to_le_bytes());
+    for i in 0..frames {
+        let sample =
+            (i as f32 / sample_rate as f32 * 440.0 * 2.0 * std::f32::consts::PI).sin() * 0.5;
+        let pcm = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    std::fs::write(path, &wav).expect("fixture wav must be writable");
+}
+
+fn process_audio_temp_path(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "hirari-stable-api-process-audio-{label}-{}-{}.wav",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ))
+}
+
+/// Headless API whose shared core is seeded with a distinctive marker track.
+fn api_seeded_with_marker_track() -> (CoreApiV1, u32, String) {
+    let api = CoreApiV1::new_headless().expect("offline core should initialize");
+    let marker_track = api.core().add_track(0);
+    assert_ne!(marker_track, 0, "marker track must be created");
+    assert!(api.core().set_volume(marker_track, 0.8));
+    let layout_before = api.core().get_project_layout_json();
+    (api, marker_track, layout_before)
+}
+
+/// The shared project's marker track must survive `process_audio` untouched:
+/// same layout snapshot, marker still present in the layout, volume intact.
+fn assert_shared_project_unchanged(api: &CoreApiV1, marker_track: u32, layout_before: &str) {
+    assert_eq!(
+        api.core().track_volume(marker_track),
+        Some(0.8),
+        "marker track volume must be unchanged"
+    );
+    let layout_after = api.core().get_project_layout_json();
+    assert_eq!(layout_after, layout_before, "shared project layout changed");
+    let tracks: Vec<serde_json::Value> =
+        serde_json::from_str(&layout_after).expect("project layout must be a JSON track array");
+    assert!(
+        tracks
+            .iter()
+            .any(|track| track["id"].as_u64() == Some(u64::from(marker_track))),
+        "marker track {marker_track} must still be present: {layout_after}"
+    );
+}
+
+#[test]
+fn process_audio_bad_parameter_leaves_shared_project_unchanged() {
+    let (api, marker_track, layout_before) = api_seeded_with_marker_track();
+    let input_path = process_audio_temp_path("bad-param-input");
+    let output_path = process_audio_temp_path("bad-param-output");
+    write_process_audio_fixture_wav(&input_path);
+
+    // Normalized parameter values must be 0..=1; 2.0 is the invalid shape
+    // rejected before any core construction.
+    let error = api
+        .process_audio(AudioProcessRequest {
+            input_path: input_path.clone(),
+            output_path: output_path.clone(),
+            plugins: vec![AudioPluginSpec {
+                alias: "Hirari Compressor".into(),
+                parameters: vec![PluginParameterValue {
+                    parameter_id: 0,
+                    value: 2.0,
+                }],
+            }],
+            gain_db: 0.0,
+        })
+        .expect_err("out-of-range plugin parameter must be rejected");
+    assert_eq!(error.code, "invalid_plugin_parameter");
+
+    assert_shared_project_unchanged(&api, marker_track, &layout_before);
+    let _ = std::fs::remove_file(&input_path);
+    let _ = std::fs::remove_file(&output_path);
+}
+
+#[test]
+fn process_audio_unknown_alias_leaves_shared_project_unchanged() {
+    let (api, marker_track, layout_before) = api_seeded_with_marker_track();
+    let input_path = process_audio_temp_path("unknown-alias-input");
+    let output_path = process_audio_temp_path("unknown-alias-output");
+    write_process_audio_fixture_wav(&input_path);
+
+    let error = api
+        .process_audio(AudioProcessRequest {
+            input_path: input_path.clone(),
+            output_path: output_path.clone(),
+            plugins: vec![AudioPluginSpec {
+                alias: "Hirari No Such Plugin Round7".into(),
+                parameters: Vec::new(),
+            }],
+            gain_db: 0.0,
+        })
+        .expect_err("unknown plugin alias must be rejected");
+    assert_eq!(error.code, "plugin_not_found");
+
+    assert_shared_project_unchanged(&api, marker_track, &layout_before);
+    let _ = std::fs::remove_file(&input_path);
+    let _ = std::fs::remove_file(&output_path);
+}
+
+#[test]
+fn process_audio_success_leaves_shared_project_unchanged() {
+    let (api, marker_track, layout_before) = api_seeded_with_marker_track();
+    let input_path = process_audio_temp_path("success-input");
+    let output_path = process_audio_temp_path("success-output");
+    write_process_audio_fixture_wav(&input_path);
+
+    // Internal-plugin success path on the scratch offline core: verifies
+    // add_track/add_region/add_plugin/bounce equivalence without a worker.
+    let result = api
+        .process_audio(AudioProcessRequest {
+            input_path: input_path.clone(),
+            output_path: output_path.clone(),
+            plugins: vec![AudioPluginSpec {
+                alias: "Hirari Compressor".into(),
+                parameters: vec![
+                    PluginParameterValue {
+                        parameter_id: 0,
+                        value: 0.55,
+                    },
+                    PluginParameterValue {
+                        parameter_id: 1,
+                        value: 0.20,
+                    },
+                ],
+            }],
+            gain_db: -3.0,
+        })
+        .expect("valid process_audio request must succeed on the scratch core");
+    assert!(result.bytes_written > 0, "output must be non-empty");
+    assert_eq!(result.plugin_count, 1);
+    assert_eq!(
+        std::fs::metadata(&output_path)
+            .expect("processed output must exist")
+            .len(),
+        result.bytes_written
+    );
+
+    assert_shared_project_unchanged(&api, marker_track, &layout_before);
+    let _ = std::fs::remove_file(&input_path);
+    let _ = std::fs::remove_file(&output_path);
+}
+
+#[test]
+fn process_audio_excess_gain_leaves_shared_project_unchanged() {
+    let (api, marker_track, layout_before) = api_seeded_with_marker_track();
+    let input_path = process_audio_temp_path("excess-gain-input");
+    let output_path = process_audio_temp_path("excess-gain-output");
+    write_process_audio_fixture_wav(&input_path);
+
+    // +24 dB (~15.85 linear) exceeds the native 2.0 linear cap.
+    let error = api
+        .process_audio(AudioProcessRequest {
+            input_path: input_path.clone(),
+            output_path: output_path.clone(),
+            plugins: Vec::new(),
+            gain_db: 24.0,
+        })
+        .expect_err("gain above the linear 2.0 cap must be rejected");
+    assert_eq!(error.code, "invalid_gain");
+
+    assert_shared_project_unchanged(&api, marker_track, &layout_before);
+    let _ = std::fs::remove_file(&input_path);
+    let _ = std::fs::remove_file(&output_path);
+}
+
 #[test]
 fn validated_output_bytes_rejects_empty_output() {
     let path = std::env::temp_dir().join(format!(

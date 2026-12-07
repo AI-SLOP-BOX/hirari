@@ -537,6 +537,13 @@ impl CoreApiV1 {
 
     /// Build a temporary graph from an audio file, process it, and render it.
     /// This API has no dependency on Hirari's project document or GUI concepts.
+    ///
+    /// The temporary graph is built and bounced on a scratch offline core
+    /// created for this call alone; `self.core` is never read or mutated, so
+    /// an embedder sharing a core via `from_shared_core` keeps its loaded
+    /// project intact whether processing succeeds or fails. Pure request
+    /// validation (paths, gain, plugin aliases and parameters) runs before
+    /// any core is constructed, so invalid requests fail without doing work.
     pub fn process_audio(
         &self,
         request: AudioProcessRequest,
@@ -577,38 +584,16 @@ impl CoreApiV1 {
                 "a processing chain may contain at most 64 plugins",
             ));
         }
-
-        self.core.new_project();
-        let track_id = self.core.add_track(0);
-        if track_id == 0 {
-            return Err(BridgeError::new(
-                "track_create_failed",
-                "native graph rejected the audio node",
-            ));
-        }
-        require_ok(
-            self.core
-                .add_region_diagnostic_json(track_id, input_text, 0.0),
-            "audio_input_rejected",
-        )?;
-
-        require_ok(
-            self.core.set_volume_diagnostic_json(track_id, linear_gain),
-            "gain_rejected",
-        )?;
-
-        for (plugin_index, plugin) in request.plugins.iter().enumerate() {
+        // Pure validation of every plugin spec happens before any core is
+        // constructed, so a malformed chain fails without touching shared
+        // state or paying for a scratch engine.
+        for plugin in &request.plugins {
             if plugin.alias.trim().is_empty() || plugin.alias.len() > 512 {
                 return Err(BridgeError::new(
                     "invalid_plugin_alias",
                     "plugin alias must be 1..=512 characters",
                 ));
             }
-            require_nested_ok(
-                self.core
-                    .add_named_sandboxed_plugin_diagnostic_json(track_id, &plugin.alias),
-                "plugin_insert_rejected",
-            )?;
             for parameter in &plugin.parameters {
                 if !parameter.value.is_finite() || !(0.0..=1.0).contains(&parameter.value) {
                     return Err(BridgeError::new(
@@ -616,8 +601,41 @@ impl CoreApiV1 {
                         "plugin parameter values must be normalized to 0..=1",
                     ));
                 }
+            }
+        }
+
+        // The entire build and bounce runs on a per-call scratch offline
+        // core. The shared core (possibly embedder-owned via
+        // `from_shared_core`) is never mutated, so its project survives
+        // both successful processing and every failure below.
+        let scratch = HirariCore::new_offline()
+            .map_err(|error| BridgeError::new("core_initialization_failed", error.to_string()))?;
+        scratch.new_project();
+        let track_id = scratch.add_track(0);
+        if track_id == 0 {
+            return Err(BridgeError::new(
+                "track_create_failed",
+                "native graph rejected the audio node",
+            ));
+        }
+        require_ok(
+            scratch.add_region_diagnostic_json(track_id, input_text, 0.0),
+            "audio_input_rejected",
+        )?;
+
+        require_ok(
+            scratch.set_volume_diagnostic_json(track_id, linear_gain),
+            "gain_rejected",
+        )?;
+
+        for (plugin_index, plugin) in request.plugins.iter().enumerate() {
+            require_nested_ok(
+                scratch.add_named_sandboxed_plugin_diagnostic_json(track_id, &plugin.alias),
+                "plugin_insert_rejected",
+            )?;
+            for parameter in &plugin.parameters {
                 require_ok(
-                    self.core.set_plugin_parameter_diagnostic_json(
+                    scratch.set_plugin_parameter_diagnostic_json(
                         track_id,
                         plugin_index as u32,
                         parameter.parameter_id,
@@ -629,7 +647,7 @@ impl CoreApiV1 {
         }
 
         require_ok(
-            self.core.bounce_project_diagnostic_json(output_text, 0),
+            scratch.bounce_project_diagnostic_json(output_text, 0),
             "audio_process_failed",
         )?;
         let bytes_written = validated_output_bytes(&request.output_path)?;
