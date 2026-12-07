@@ -18,6 +18,7 @@
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
 
@@ -583,7 +584,9 @@ public:
                     static_cast<ARA::ARAPlugInInstanceRoleFlags>(
                         ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole |
                         ARA::kARAEditorViewRole),
-                    ARA::kARAPlaybackRendererRole);
+                    static_cast<ARA::ARAPlugInInstanceRoleFlags>(ARA::kARAPlaybackRendererRole |
+                                                     ARA::kARAEditorRendererRole |
+                                                     ARA::kARAEditorViewRole));
             } else {
                 bound = entryPoint->bindToDocumentController(documentRef);
             }
@@ -850,13 +853,17 @@ public:
                 rawEntryPoint2) {
                 m_araEntryPoint2 =
                     Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint2>(rawEntryPoint2);
+                araDebug("bind_entrypoint2", 1);
                 bound = m_araEntryPoint2->bindToDocumentControllerWithRoles(
                     m_araDocumentRef,
                     static_cast<ARA::ARAPlugInInstanceRoleFlags>(
                         ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole |
                         ARA::kARAEditorViewRole),
-                    ARA::kARAPlaybackRendererRole);
+                    static_cast<ARA::ARAPlugInInstanceRoleFlags>(ARA::kARAPlaybackRendererRole |
+                                                     ARA::kARAEditorRendererRole |
+                                                     ARA::kARAEditorViewRole));
             } else {
+                araDebug("bind_entrypoint2", 0);
                 bound = m_araEntryPoint->bindToDocumentController(m_araDocumentRef);
             }
         }
@@ -871,6 +878,53 @@ public:
         if (bound->playbackRendererInterface) {
             bound->playbackRendererInterface->addPlaybackRegion(
                 bound->playbackRendererRef, m_araPlaybackRef);
+        }
+        // Editor-view role path: the plug-in library created the view
+        // object at bind because we assigned the role. Report it,
+        // deliver the initial host selection, and probe native VST3
+        // view creation in-sandbox. Attaching the native view into a
+        // host window needs a parent handle from the host process and
+        // is the embedding step that follows from this lifecycle.
+        araDebug("editor_view_interface_null", bound->editorViewInterface ? 0 : 1);
+        araDebug("editor_renderer_interface_null", bound->editorRendererInterface ? 0 : 1);
+        araDebug("editor_view_struct_size",
+                 static_cast<long long>(bound->structSize));
+        araDebug("editor_view_ref_null", bound->editorViewRef ? 0 : 1);
+        if (bound->editorViewInterface && bound->editorViewRef) {
+            mailbox->araEditorViewAvailable.store(1, std::memory_order_relaxed);
+            const auto* viewIf = bound->editorViewInterface;
+            if (viewIf->structSize >=
+                ARA_IMPLEMENTED_STRUCT_SIZE(ARAEditorViewInterface, notifyHideRegionSequences)) {
+                ARA::ARAViewSelection selection{};
+                selection.structSize = ARA_IMPLEMENTED_STRUCT_SIZE(ARAViewSelection, timeRange);
+                selection.playbackRegionRefsCount = 1;
+                selection.playbackRegionRefs = &m_araPlaybackRef;
+                selection.regionSequenceRefsCount = 1;
+                selection.regionSequenceRefs = &m_araSequenceRef;
+                selection.timeRange = nullptr;
+                if (viewIf->notifySelection) {
+                    viewIf->notifySelection(bound->editorViewRef, &selection);
+                }
+                if (viewIf->notifyHideRegionSequences) {
+                    viewIf->notifyHideRegionSequences(bound->editorViewRef, 0, nullptr);
+                }
+                mailbox->araEditorSelectionNotified.store(1, std::memory_order_relaxed);
+            }
+        }
+        if (m_controller) {
+            Steinberg::FUnknownPtr<Steinberg::IPlugView> nativeView(
+                m_controller->createView(Steinberg::Vst::ViewType::kEditor));
+            araDebug("editor_native_view_null", nativeView ? 0 : 1);
+            if (nativeView) {
+                mailbox->araEditorViewCreated.store(1, std::memory_order_relaxed);
+                Steinberg::ViewRect size{};
+                (void)nativeView->getSize(&size);
+                araDebug("editor_native_view_width", size.getWidth());
+                araDebug("editor_native_view_height", size.getHeight());
+                // Never attached in-sandbox; releasing the reference
+                // is the complete teardown for a detached view.
+                nativeView = nullptr;
+            }
         }
         return true;
     }

@@ -702,6 +702,26 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_store_ara_archive(
     copied as u32
 }
 
+/// ARA editor-view lifecycle bitmask for one slot: bit0 role object
+/// available, bit1 native view created, bit2 selection notified.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_view_state(
+    state: *mut c_void,
+    slot: usize,
+) -> u32 {
+    let Some(host) = (unsafe { host(state) }) else {
+        return 0;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return 0;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return 0;
+    };
+    let (available, created, notified) = sandbox.ara_editor_view_state();
+    (u32::from(available)) | (u32::from(created) << 1) | (u32::from(notified) << 2)
+}
+
 /// Restarts one worker. `record_success` distinguishes the explicit user
 /// restart from the retry path, which also clears the path's scan-cache fault.
 #[no_mangle]

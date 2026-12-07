@@ -5062,6 +5062,24 @@ fn ara2_store_session_archive_validates_binding_and_slot() {
     assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
 }
 
+// ARA2 editor-view state: an invalid track refuses, and a track
+// without a sandbox plug-in reports the missing slot.
+#[test]
+fn ara2_editor_view_state_validates_and_reports_missing_slot() {
+    let fixture = CoreProjectLoadFixture::new("ara2-editor-view");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_editor_view_state_json(0, 0)).unwrap();
+    assert_eq!(invalid["code"], "invalid_ara2_audio_request");
+
+    let missing_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_editor_view_state_json(audio, 0)).unwrap();
+    assert_eq!(missing_slot["ok"], false);
+    assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]

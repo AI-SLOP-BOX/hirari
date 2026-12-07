@@ -241,6 +241,11 @@ use crate::plugin_sandbox_status_text::{
             self.host.store_ara_archive()
         }
 
+        /// ARA editor-view lifecycle report from the worker mailbox.
+        pub fn ara_editor_view_state(&self) -> (bool, bool, bool) {
+            self.host.ara_editor_view_state()
+        }
+
         /// One realtime block. A false return tells the chain traversal to keep
         /// the block silent; MIDI the worker already consumed is cleared.
         pub fn process(&self, audio: &BlockAudio, midi: &mut MidiView) -> bool {

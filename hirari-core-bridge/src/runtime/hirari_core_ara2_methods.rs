@@ -181,6 +181,7 @@ impl HirariCore {
             "session_mode": "bind-at-load",
             "archive_bridge": "mailbox-document-archive",
             "archive_max_bytes": hirari_plugin_protocol::mailbox::MAX_ARA_ARCHIVE_BYTES,
+            "editor_view_mode": "sandbox-create-notify",
             "verified": false,
         })
         .to_string()
@@ -675,6 +676,59 @@ impl HirariCore {
             "region_id": region_id,
             "archive_id": archive_id,
             "archive_bytes": copied,
+        })
+        .to_string()
+    }
+
+    /// Reports the sandboxed ARA editor-view lifecycle for the
+    /// track's plug-in at `plugin_index`: whether the plug-in created
+    /// its editor-view role object at bind, whether a native VST3
+    /// view object could be created inside the worker, and whether
+    /// the initial host selection was delivered. Embedding the native
+    /// view into a host window is the remaining host-side step.
+    pub fn ara2_editor_view_state_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+    ) -> String {
+        if track_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"}).to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_ara_editor_view_state,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+        };
+        let mut mask = None;
+        for candidate in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, candidate) } == plugin_index {
+                mask = Some(unsafe {
+                    hirari_effect_chain_sandbox_ara_editor_view_state(chain, candidate)
+                });
+                break;
+            }
+        }
+        let Some(mask) = mask else {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
+                .to_string();
+        };
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_editor_view_state",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "available": mask & 1 != 0,
+            "created": mask & 2 != 0,
+            "selection_notified": mask & 4 != 0,
         })
         .to_string()
     }

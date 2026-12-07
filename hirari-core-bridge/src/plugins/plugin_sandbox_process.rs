@@ -594,6 +594,23 @@ impl SandboxHost {
         unsafe { (*access.ptr).ara_session_active.load(Ordering::Acquire) != 0 }
     }
 
+    /// ARA editor-view lifecycle report published by the worker at
+    /// bind: `(role_object_available, native_view_created,
+    /// selection_notified)`.
+    pub(in crate::plugin_sandbox_host) fn ara_editor_view_state(&self) -> (bool, bool, bool) {
+        let Some(access) = self.acquire_shared_access() else {
+            return (false, false, false);
+        };
+        // SAFETY: `access` pins the mapping for these reads.
+        unsafe {
+            (
+                (*access.ptr).ara_editor_view_available.load(Ordering::Acquire) != 0,
+                (*access.ptr).ara_editor_view_created.load(Ordering::Acquire) != 0,
+                (*access.ptr).ara_editor_selection_notified.load(Ordering::Acquire) != 0,
+            )
+        }
+    }
+
     /// Asks the worker to harvest the plug-in's analyzed note segments
     /// into the mailbox staging snapshot on its next process block.
     pub(in crate::plugin_sandbox_host) fn request_ara_harvest(&self) -> bool {

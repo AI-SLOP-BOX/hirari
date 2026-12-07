@@ -31,7 +31,7 @@ inline constexpr uint32_t kMaxParameterChanges = 4096;
 inline constexpr uint32_t kMaxMidiPayloadBytes = 256;
 inline constexpr uint32_t kMaxStateBytes = 4u * 1024u * 1024u;
 inline constexpr uint32_t kStateProtocolVersion = 1u;
-inline constexpr uint32_t kAudioBlockProtocolVersion = 11u;
+inline constexpr uint32_t kAudioBlockProtocolVersion = 12u;
 inline constexpr uint32_t kMaxAraNoteSegments = 64;
 inline constexpr uint32_t kMaxAraArchiveBytes = 4u * 1024u * 1024u;
 inline constexpr uint32_t kAraArchiveIdBytes = 64;
@@ -138,6 +138,10 @@ struct SharedAudioBlock {
     std::atomic<uint32_t> araArchiveStoreOk{0};
     uint8_t araArchiveId[kAraArchiveIdBytes]{};
     uint8_t araArchiveBytes[kMaxAraArchiveBytes]{};
+    // ARA editor-view lifecycle report (protocol v12).
+    std::atomic<uint32_t> araEditorViewAvailable{0};
+    std::atomic<uint32_t> araEditorViewCreated{0};
+    std::atomic<uint32_t> araEditorSelectionNotified{0};
 };
 
 static_assert(offsetof(SharedAudioBlock, requestSequence) == 8);
@@ -180,6 +184,9 @@ static_assert(offsetof(SharedAudioBlock, araArchiveRestoreOk) == 9'275'872);
 static_assert(offsetof(SharedAudioBlock, araArchiveStoreOk) == 9'275'876);
 static_assert(offsetof(SharedAudioBlock, araArchiveId) == 9'275'880);
 static_assert(offsetof(SharedAudioBlock, araArchiveBytes) == 9'275'944);
+static_assert(offsetof(SharedAudioBlock, araEditorViewAvailable) == 13'470'248);
+static_assert(offsetof(SharedAudioBlock, araEditorViewCreated) == 13'470'252);
+static_assert(offsetof(SharedAudioBlock, araEditorSelectionNotified) == 13'470'256);
 static_assert(offsetof(SharedAudioBlock, input) % 64 == 0);
 static_assert(offsetof(SharedAudioBlock, extendedMidi) % 64 == 0);
 

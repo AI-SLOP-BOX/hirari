@@ -48,7 +48,7 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 11;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 12;
 
 /// Frames in one host-published ARA audio window (see
 /// [`SharedAudioBlock::publish_ara_audio_window`]).
@@ -195,6 +195,14 @@ pub struct SharedAudioBlock {
     pub ara_archive_store_ok: AtomicU32,
     pub ara_archive_id: core::cell::UnsafeCell<[u8; ARA_ARCHIVE_ID_BYTES]>,
     pub ara_archive_bytes: core::cell::UnsafeCell<[u8; MAX_ARA_ARCHIVE_BYTES]>,
+    /// ARA editor-view lifecycle report (protocol v12), published by
+    /// the worker after bind: the role object exists, a native VST3
+    /// view object could be created in-sandbox, and the initial host
+    /// selection was notified. Embedding the view into a host window
+    /// remains host-side work; these flags prove the sandboxed path.
+    pub ara_editor_view_available: AtomicU32,
+    pub ara_editor_view_created: AtomicU32,
+    pub ara_editor_selection_notified: AtomicU32,
 }
 
 impl SharedAudioBlock {
@@ -352,6 +360,12 @@ const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_restor
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_store_ok) == 9_275_876);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_id) == 9_275_880);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, ara_archive_bytes) == 9_275_944);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_view_available) == 13_470_248);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_view_created) == 13_470_252);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_selection_notified) == 13_470_256);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 

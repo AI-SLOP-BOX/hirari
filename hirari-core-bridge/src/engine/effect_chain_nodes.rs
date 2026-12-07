@@ -369,6 +369,15 @@ impl ChainNode {
         }
     }
 
+    /// ARA editor-view lifecycle report for sandbox nodes.
+    pub fn ara_editor_view_state(&self) -> (bool, bool, bool) {
+        if let NodeKind::Sandbox(node) = &self.kind {
+            node.ara_editor_view_state()
+        } else {
+            (false, false, false)
+        }
+    }
+
     pub fn latency_samples(&self) -> u32 {
         match &self.kind {
             NodeKind::Internal(host) => unsafe { hirari_native_plugin_host_latency_samples(*host) },
