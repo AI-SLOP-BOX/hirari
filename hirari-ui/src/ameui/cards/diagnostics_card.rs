@@ -34,6 +34,28 @@ impl HirariAmeApp {
         self.ara_editor_parent.set(native_editor_parent_handle());
     }
 
+    /// Publishes the resolved native parent handle to the first
+    /// sandbox plug-in slot, once per session. The Core side caches
+    /// the handle and restarts that worker so it rebinds and attaches
+    /// its native editor view under this window.
+    pub(crate) fn publish_ara_editor_parent(&mut self, core: &hirari_core_bridge::HirariCore) {
+        if self.ara_editor_parent_published {
+            return;
+        }
+        let handle = self.ara_editor_parent.get();
+        if handle == 0 {
+            return;
+        }
+        let Some(snapshot) = core.sandbox_snapshots().into_iter().next() else {
+            return;
+        };
+        let result =
+            core.ara2_set_editor_parent_json(snapshot.track_id, snapshot.plugin_index, handle);
+        if result.contains("\"ok\":true") {
+            self.ara_editor_parent_published = true;
+        }
+    }
+
     pub(crate) fn diagnostics_card_view(&self) -> View {
         // Diagnostics card (diagnostics page parity): engine, audio
         // drops/overruns, plugin sandbox health and range overflow.

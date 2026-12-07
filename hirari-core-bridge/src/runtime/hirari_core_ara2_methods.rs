@@ -763,9 +763,11 @@ impl HirariCore {
         };
         let mut applied = false;
         let mut slot_found = false;
+        let mut found_slot = 0usize;
         for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
             if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
                 slot_found = true;
+                found_slot = slot;
                 applied = unsafe {
                     hirari_effect_chain_sandbox_set_ara_editor_parent(
                         chain,
@@ -784,12 +786,23 @@ impl HirariCore {
             return serde_json::json!({"ok": false, "code": "ara2_editor_parent_failed"})
                 .to_string();
         }
+        // The attach itself happens when the worker binds at load, so
+        // a running worker needs a restart for the new handle to take
+        // effect (the cache re-seeds the fresh mapping before spawn).
+        let mut restarted = false;
+        if parent_handle != 0 {
+            use crate::effect_chain_host::hirari_effect_chain_sandbox_restart;
+            restarted = unsafe {
+                hirari_effect_chain_sandbox_restart(chain, found_slot, true, false)
+            };
+        }
         serde_json::json!({
             "ok": true,
             "operation": "ara2_set_editor_parent",
             "track_id": track_id,
             "plugin_index": plugin_index,
             "parent_handle": parent_handle,
+            "restarted": restarted,
         })
         .to_string()
     }

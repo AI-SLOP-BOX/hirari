@@ -23,6 +23,7 @@ impl HirariAmeApp {
         self.poll_transport_recording(&core);
         self.poll_render();
         self.poll_moufu();
+        self.publish_ara_editor_parent(&core);
         self.poll_autosave(&core);
         self.poll_track_stacks();
         if self.show_midi.get() {
@@ -504,6 +505,13 @@ impl HirariAmeApp {
                 self.status
                     .set(format!("AUTOSAVE RECOVERY AVAILABLE: {}", path.display()));
                 log::warn!("recovery autosave surfaced to the UI: {}", path.display());
+                // Opt-in for automation/dev runs: load the recovery
+                // project immediately instead of waiting for the
+                // Recover button (same transition the button starts).
+                if std::env::var_os("HIRARI_AUTO_RECOVER").is_some() {
+                    let path = path.clone();
+                    self.request_project_transition(ProjectTransition::Recover(path));
+                }
             } else if let Some(report) = self.crash_notice.as_ref() {
                 self.recovery_seen.set(true);
                 self.status
