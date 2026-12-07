@@ -1863,6 +1863,33 @@ mod tests {
             "all-segments quantize must report: {}",
             feedback_of(&harness)
         );
+        let button = harness
+            .find_button("SMOOTH")
+            .expect("smooth button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio smoothed:"),
+            "segment smooth must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("PITCH+100")
+            .expect("pitch up button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio pitch +100"),
+            "pitch up must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("PITCH-100")
+            .expect("pitch down button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio pitch -100"),
+            "pitch down must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

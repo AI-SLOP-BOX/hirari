@@ -350,6 +350,92 @@ impl HirariAmeApp {
                     va_flatten.into(),
                 ])
             };
+            // Anchor smoothing + pitch shifting for the same selection.
+            let va_smooth_core = self.core.clone();
+            let va_smooth_refresh = self.tracks.clone();
+            let va_smooth_feedback = self.transport_feedback.clone();
+            let va_smooth_segments = self.variaudio_segments.clone();
+            let va_smooth_cursor = self.variaudio_cursor.clone();
+            let va_smooth_all = self.variaudio_all.clone();
+            let va_smooth = ButtonView::new("SMOOTH")
+                .action_id("audioedit.variaudio_smooth")
+                .secondary()
+                .disabled(va_empty)
+                .tooltip("Smooth the selected segment pitch curves ([1,2,1] anchor pass)")
+                .on_press(move |_| {
+                    let Some(core) = &va_smooth_core else { return };
+                    let starts = va_op_starts(
+                        &va_smooth_segments.get(),
+                        va_smooth_cursor.get(),
+                        va_smooth_all.get(),
+                    );
+                    if starts.is_empty() {
+                        va_smooth_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                        return;
+                    }
+                    match core.smooth_region_audio_note_selected_pitch(
+                        track_id,
+                        clip_id as u32,
+                        &starts,
+                    ) {
+                        Some(moved) => {
+                            va_smooth_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            va_smooth_feedback
+                                .set(Some(format!("VariAudio smoothed: {moved} segment(s)")));
+                        }
+                        None => {
+                            va_smooth_feedback.set(Some("VariAudio smooth rejected".to_owned()))
+                        }
+                    }
+                });
+            let mut va_ops_children: Vec<View> =
+                vec![View::Caption("SEGMENT OPS".to_owned()), va_smooth.into()];
+            for (label, delta_cents) in [("PITCH-100", -100.0f64), ("PITCH+100", 100.0f64)] {
+                let shift_core = self.core.clone();
+                let shift_refresh = self.tracks.clone();
+                let shift_feedback = self.transport_feedback.clone();
+                let shift_segments = self.variaudio_segments.clone();
+                let shift_cursor = self.variaudio_cursor.clone();
+                let shift_all = self.variaudio_all.clone();
+                let shift_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_shift.{label}"))
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Shift the selected segment pitch offset by a semitone")
+                    .on_press(move |_| {
+                        let Some(core) = &shift_core else { return };
+                        let starts = va_op_starts(
+                            &shift_segments.get(),
+                            shift_cursor.get(),
+                            shift_all.get(),
+                        );
+                        if starts.is_empty() {
+                            shift_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.shift_region_audio_note_selected_pitch(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                            delta_cents,
+                        ) {
+                            Some(moved) => {
+                                shift_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                shift_feedback.set(Some(format!(
+                                    "VariAudio pitch {delta_cents:+.0}¢: {moved} segment(s)"
+                                )));
+                            }
+                            None => shift_feedback
+                                .set(Some("VariAudio pitch shift rejected".to_owned())),
+                        }
+                    });
+                va_ops_children.push(shift_button.into());
+            }
+            let va_ops_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(va_ops_children)
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -458,6 +544,7 @@ impl HirariAmeApp {
                     delete_button.into(),
                 ]),
                 seg_row,
+                va_ops_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
