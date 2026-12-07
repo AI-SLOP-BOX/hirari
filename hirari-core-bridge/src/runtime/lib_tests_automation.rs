@@ -345,10 +345,16 @@
         let info: serde_json::Value =
             serde_json::from_str(&core.ara2_sdk_info_json()).expect("ARA SDK info JSON");
         assert_eq!(info["ok"], true);
-        assert_eq!(info["license"], "Apache-2.0");
-        assert_eq!(info["verified"], false, "no plug-in session has verified the host yet");
+        assert_eq!(
+            info["verified"], false,
+            "verified flips only after one ARA plug-in with an editor is pixel-proven in-app"
+        );
         let vendored = info["vendored"].as_bool().expect("vendored flag");
         if vendored {
+            assert_eq!(
+                info["license"], "Apache-2.0",
+                "vendored build must report the SDK license: {info}"
+            );
             assert_eq!(info["host_mode"], "native-headers-linked");
             assert_eq!(info["probe_ok"], true, "vendored probe TU must pass: {info}");
             assert_eq!(info["api_version"], "2.3.0", "vendored SDK version: {info}");
@@ -363,6 +369,10 @@
             );
         } else {
             assert_eq!(info["host_mode"], "sdk-neutral");
+            assert!(
+                info["license"].is_null(),
+                "SDK-neutral build linked no SDK code and must not claim its license: {info}"
+            );
         }
     }
 

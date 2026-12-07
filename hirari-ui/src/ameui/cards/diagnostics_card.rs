@@ -1,6 +1,16 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
 
+/// Parses the `ok` field of a Core JSON result. Substring checks on
+/// serialized JSON (`contains("\"ok\":true")`) are brittle against
+/// key ordering/spacing, so every success decision goes through here.
+fn json_result_ok(result: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(result)
+        .ok()
+        .and_then(|value| value["ok"].as_bool())
+        .unwrap_or(false)
+}
+
 /// Resolves the host native parent window handle through AmeUI's
 /// registered winit window (X11 Window ID on Linux, NSView pointer
 /// on macOS). Returns 0 when no native window is registered (the
@@ -51,7 +61,7 @@ impl HirariAmeApp {
         };
         let result =
             core.ara2_set_editor_parent_json(snapshot.track_id, snapshot.plugin_index, handle);
-        if result.contains("\"ok\":true") {
+        if json_result_ok(&result) {
             self.ara_editor_parent_published = true;
         }
     }
@@ -94,12 +104,18 @@ impl HirariAmeApp {
                 serde_json::from_str(&core.ara2_sdk_info_json()).unwrap_or_default();
             let ara_label = if ara_info["vendored"].as_bool() == Some(true) {
                 format!(
-                    "ARA SDK {} · Apache-2.0 · headers linked · host layout {} (integration pending)",
+                    "ARA SDK {} · {} · headers linked · host layout {} ({})",
                     ara_info["api_version"].as_str().unwrap_or("?"),
+                    ara_info["license"].as_str().unwrap_or("?"),
                     if ara_info["host_layout_ok"].as_bool() == Some(true) {
                         "OK"
                     } else {
                         "MISMATCH"
+                    },
+                    if ara_info["verified"].as_bool() == Some(true) {
+                        "verified"
+                    } else {
+                        "unverified"
                     }
                 )
             } else {
@@ -159,7 +175,11 @@ impl HirariAmeApp {
                     } else if let Some(core) = &parent_core {
                         let result =
                             core.ara2_set_editor_parent_json(editor_track, editor_plugin, handle);
-                        parent_status.set(format!("ARA EDITOR PARENT SET · {result}"));
+                        if json_result_ok(&result) {
+                            parent_status.set(format!("ARA EDITOR PARENT SET · {result}"));
+                        } else {
+                            parent_status.set(format!("ARA EDITOR PARENT FAILED · {result}"));
+                        }
                     }
                 });
             rows.push(View::HStack(vec![
@@ -201,6 +221,16 @@ mod tests {
         for child in &node.children {
             collect_labels(child, out);
         }
+    }
+
+    #[test]
+    fn json_result_ok_parses_structured_ok() {
+        assert!(json_result_ok(r#"{"ok":true,"restarted":true}"#));
+        assert!(json_result_ok(r#"{"restarted":true,"ok":true}"#));
+        assert!(!json_result_ok(r#"{"ok":false,"code":"no_slot"}"#));
+        assert!(!json_result_ok(r#"{"code":"no_slot"}"#));
+        assert!(!json_result_ok("not json"));
+        assert!(!json_result_ok(""));
     }
 
     #[test]

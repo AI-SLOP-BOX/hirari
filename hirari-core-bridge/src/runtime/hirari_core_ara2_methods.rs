@@ -137,9 +137,17 @@ fn ara_host_layout_ok() -> bool {
 impl HirariCore {
     /// Reports the vendored Celemony ARA SDK state: whether the ARA_API
     /// headers were compiled into this build (probe TU), the packed SDK
-    /// version from `ARA_Version.cmake`, and the license. `verified`
-    /// stays false until a real plug-in factory session completes
-    /// through the host controller.
+    /// version from `ARA_Version.cmake`, and the license (only claimed
+    /// when the headers are actually vendored into this build).
+    ///
+    /// `verified` stays false until one real ARA-capable plug-in with
+    /// an editor completes the whole chain in this host — factory
+    /// discovery, document bind, audio sourcing, harvest, archive
+    /// round-trip, and pixel-visible editor presentation inside the
+    /// app window. Those stages have each been proven separately
+    /// (official ARATestPlugIn for ARA session/audio/harvest/archive;
+    /// the GUI fixture for pixel-visible generic VST3 attach), but not
+    /// yet together in a single plug-in, so the claim is not made.
     pub fn ara2_sdk_info_json(&self) -> String {
         #[cfg(hirari_ara_sdk)]
         let (vendored, api_version, probe_ok, host_layout_ok, config_min_size) = {
@@ -165,11 +173,14 @@ impl HirariCore {
         #[cfg(not(hirari_ara_sdk))]
         let (vendored, api_version, probe_ok, host_layout_ok, config_min_size) =
             (false, None, false, false, None);
+        // The Apache-2.0 license applies to the vendored SDK sources;
+        // an SDK-neutral build linked no SDK code and must not claim it.
+        let license = if vendored { Some("Apache-2.0") } else { None };
         serde_json::json!({
             "ok": true,
             "vendored": vendored,
             "api_version": api_version,
-            "license": "Apache-2.0",
+            "license": license,
             "probe_ok": probe_ok,
             "host_layout_ok": host_layout_ok,
             "desired_api_generation": ARA_DESIRED_API_GENERATION,
