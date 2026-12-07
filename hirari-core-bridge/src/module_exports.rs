@@ -486,6 +486,8 @@ pub mod sidechain_manager;
 pub mod signalsmith_fft;
 #[path = "analysis/silence_detector.rs"]
 pub mod silence_detector;
+#[path = "analysis/tempo_detection.rs"]
+pub mod tempo_detection;
 #[path = "regions/slicing.rs"]
 pub mod slicing;
 #[path = "support/smart.rs"]

@@ -203,6 +203,11 @@ impl CoreApiV1 {
             .ara2_editor_view_state_json(track_id, plugin_index)
     }
 
+    pub fn detect_region_tempo_json(&self, track_id: u32, region_id: u32, apply: bool) -> String {
+        self.core
+            .detect_region_tempo_json(track_id, region_id, apply)
+    }
+
     pub fn ara2_unbind_session_json(
         &self,
         track_id: u32,

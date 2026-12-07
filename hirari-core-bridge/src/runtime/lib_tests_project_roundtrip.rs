@@ -5080,6 +5080,82 @@ fn ara2_editor_view_state_validates_and_reports_missing_slot() {
     assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
 }
 
+// Tempo detection: a 126 BPM click region detects within tolerance,
+// detection alone leaves the project tempo untouched, and applying
+// moves the project tempo to the detected value.
+#[test]
+fn detect_region_tempo_finds_click_tempo_and_applies() {
+    let fixture = CoreProjectLoadFixture::new("tempo-detect");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let sample_rate = 48_000u32;
+    let frames = sample_rate * 8;
+    let beat = sample_rate as f64 * 60.0 / 126.0;
+    let mut mono = vec![0.0f32; frames as usize];
+    let mut position = 0.0f64;
+    while (position as usize) < frames as usize {
+        let start = position as usize;
+        for i in 0..(sample_rate as usize * 3 / 100) {
+            if start + i >= mono.len() {
+                break;
+            }
+            let decay = (-(i as f64) / (sample_rate as f64 * 0.008)).exp();
+            let noise = ((i * 37 + 11) % 13) as f32 / 13.0 - 0.5;
+            mono[start + i] = (0.9 * decay as f32) * (0.5 + noise);
+        }
+        position += beat;
+    }
+    let mut wav = Vec::with_capacity(44 + frames as usize * 4);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(frames * 4).to_le_bytes());
+    for sample in &mono {
+        let pcm = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    let wav_path = fixture.directory.join("tempo-clicks.wav");
+    std::fs::write(&wav_path, &wav).expect("fixture wav must be writable");
+    assert!(fixture
+        .core
+        .add_region(audio, wav_path.to_string_lossy().as_ref(), 0.0));
+    let region_id = fixture.region_id(audio);
+
+    let invalid: serde_json::Value =
+        serde_json::from_str(&fixture.core.detect_region_tempo_json(0, 0, false)).unwrap();
+    assert_eq!(invalid["code"], "invalid_tempo_detection_request");
+    let missing: serde_json::Value =
+        serde_json::from_str(&fixture.core.detect_region_tempo_json(audio, 999, false)).unwrap();
+    assert_eq!(missing["code"], "tempo_source_unavailable");
+
+    let before = fixture.core.get_tempo();
+    let detected: serde_json::Value =
+        serde_json::from_str(&fixture.core.detect_region_tempo_json(audio, region_id, false))
+            .unwrap();
+    assert_eq!(detected["ok"], true, "detection must succeed: {detected}");
+    let bpm = detected["bpm"].as_f64().expect("bpm field");
+    assert!((bpm - 126.0).abs() <= 2.0, "expected ~126 BPM, got {bpm}");
+    assert!(detected["confidence"].as_f64().unwrap() > 0.5);
+    assert_eq!(detected["applied"], false);
+    assert_eq!(fixture.core.get_tempo(), before);
+
+    let applied: serde_json::Value =
+        serde_json::from_str(&fixture.core.detect_region_tempo_json(audio, region_id, true))
+            .unwrap();
+    assert_eq!(applied["ok"], true, "apply must succeed: {applied}");
+    assert_eq!(applied["applied"], true);
+    assert!((f64::from(fixture.core.get_tempo()) - 126.0).abs() <= 2.0);
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]

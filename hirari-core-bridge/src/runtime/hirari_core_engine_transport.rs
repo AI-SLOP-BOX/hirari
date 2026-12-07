@@ -323,6 +323,72 @@ impl HirariCore {
         .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
     }
 
+    /// Detects the steady tempo of a region's decoded audio via
+    /// onset-envelope autocorrelation. With `apply`, the detected
+    /// tempo also becomes the project tempo. Long regions are
+    /// analyzed over their first two minutes.
+    pub fn detect_region_tempo_json(&self, tid: u32, rid: u32, apply: bool) -> String {
+        if tid == 0 || rid == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_tempo_detection_request"})
+                .to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let channels = engine.get_region_channel_count(tid, rid);
+        let sample_rate = engine.get_region_sample_rate(tid, rid);
+        let sample_count = engine.get_region_source_frame_count(tid, rid);
+        if channels == 0
+            || channels > 32
+            || !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || sample_count == 0
+        {
+            return serde_json::json!({"ok": false, "code": "tempo_source_unavailable"}).to_string();
+        }
+        let frames = sample_count.min((120.0 * sample_rate) as u64);
+        let audio =
+            engine.get_region_audio_interleaved_range(tid, rid, 0, frames as u32, channels);
+        if audio.len() != frames as usize * channels as usize {
+            return serde_json::json!({"ok": false, "code": "tempo_audio_read_failed"}).to_string();
+        }
+        let mut mono = Vec::with_capacity(frames as usize);
+        for frame in 0..frames as usize {
+            let base = frame * channels as usize;
+            let mut sum = 0.0f32;
+            for channel in 0..channels as usize {
+                sum += audio[base + channel];
+            }
+            mono.push(sum / channels as f32);
+        }
+        let Some(detection) = crate::tempo_detection::detect_tempo(&mono, sample_rate) else {
+            return serde_json::json!({"ok": false, "code": "tempo_not_detected"}).to_string();
+        };
+        let mut applied = false;
+        if apply {
+            applied = self.set_tempo(detection.bpm as f32);
+            if !applied {
+                return serde_json::json!({
+                    "ok": false,
+                    "code": "tempo_apply_failed",
+                    "bpm": detection.bpm,
+                    "confidence": detection.confidence,
+                })
+                .to_string();
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "detect_region_tempo",
+            "track_id": tid,
+            "region_id": rid,
+            "bpm": detection.bpm,
+            "confidence": detection.confidence,
+            "applied": applied,
+        })
+        .to_string()
+    }
+
     pub fn master_gain(&self) -> f32 {
         self.engine_opt()
             .map_or(1.0, |engine| engine.get_master_gain())
