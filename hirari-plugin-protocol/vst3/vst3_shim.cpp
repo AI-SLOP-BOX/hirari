@@ -19,6 +19,7 @@ const Steinberg::FUID IPlugInEntryPoint2::iid(0xCD9A5913, 0xC9EB46D7, 0x96CA53AD
 } // namespace ARA
 #endif
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -135,6 +136,16 @@ struct ParameterInfoOut {
     uint8_t name[64]{};
     uint8_t unit[32]{};
 };
+
+static_assert(sizeof(ParameterInfoOut) == 128);
+static_assert(alignof(ParameterInfoOut) == 8);
+static_assert(offsetof(ParameterInfoOut, id) == 0);
+static_assert(offsetof(ParameterInfoOut, flags) == 4);
+static_assert(offsetof(ParameterInfoOut, minValue) == 8);
+static_assert(offsetof(ParameterInfoOut, maxValue) == 16);
+static_assert(offsetof(ParameterInfoOut, defaultValue) == 24);
+static_assert(offsetof(ParameterInfoOut, name) == 32);
+static_assert(offsetof(ParameterInfoOut, unit) == 96);
 } // namespace
 
 extern "C" uint32_t hirari_worker_vst3_parameter_count(void* instance) {

@@ -321,15 +321,69 @@ impl SharedAudioBlock {
 // The host allocates exactly this many bytes for the mailbox, so a layout
 // change here must be made together with the request/response framing.
 const _: () = assert!(core::mem::size_of::<AraNoteSegmentStaging>() == 32);
+const _: () = assert!(core::mem::align_of::<AraNoteSegmentStaging>() == 8);
+const _: () = assert!(core::mem::offset_of!(AraNoteSegmentStaging, start_sample) == 0);
+const _: () = assert!(core::mem::offset_of!(AraNoteSegmentStaging, end_sample) == 8);
+const _: () = assert!(core::mem::offset_of!(AraNoteSegmentStaging, pitch) == 16);
+const _: () = assert!(core::mem::offset_of!(AraNoteSegmentStaging, gain_db) == 20);
+const _: () = assert!(core::mem::offset_of!(AraNoteSegmentStaging, formant) == 24);
+const _: () = assert!(core::mem::offset_of!(AraNoteSegmentStaging, reserved) == 28);
+const _: () = assert!(core::mem::size_of::<PluginParameterInfo>() == 128);
+const _: () = assert!(core::mem::align_of::<PluginParameterInfo>() == 8);
+const _: () = assert!(core::mem::offset_of!(PluginParameterInfo, id) == 0);
+const _: () = assert!(core::mem::offset_of!(PluginParameterInfo, flags) == 4);
+const _: () = assert!(core::mem::offset_of!(PluginParameterInfo, min_value) == 8);
+const _: () = assert!(core::mem::offset_of!(PluginParameterInfo, max_value) == 16);
+const _: () = assert!(core::mem::offset_of!(PluginParameterInfo, default_value) == 24);
+const _: () = assert!(core::mem::offset_of!(PluginParameterInfo, name) == 32);
+const _: () = assert!(core::mem::offset_of!(PluginParameterInfo, unit) == 96);
+const _: () = assert!(core::mem::size_of::<WireMidiEvent>() == 272);
+const _: () = assert!(core::mem::align_of::<WireMidiEvent>() == 8);
+const _: () = assert!(core::mem::offset_of!(WireMidiEvent, sample_offset) == 0);
+const _: () = assert!(core::mem::offset_of!(WireMidiEvent, size) == 8);
+const _: () = assert!(core::mem::offset_of!(WireMidiEvent, data) == 12);
+const _: () = assert!(core::mem::offset_of!(WireMidiEvent, articulation_id) == 268);
+const _: () = assert!(core::mem::size_of::<WireParameterChange>() == 16);
+const _: () = assert!(core::mem::align_of::<WireParameterChange>() == 8);
+const _: () =
+    assert!(core::mem::offset_of!(WireParameterChange, parameter_id) == 0);
+const _: () =
+    assert!(core::mem::offset_of!(WireParameterChange, sample_offset) == 4);
+const _: () = assert!(core::mem::offset_of!(WireParameterChange, value) == 8);
 const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 13_470_336);
+const _: () = assert!(core::mem::align_of::<SharedAudioBlock>() == 64);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, protocol_version) == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, request_sequence) == 8);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, completed_sequence) == 16);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, heartbeat) == 24);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, frames) == 32);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, channels) == 36);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, active_sample_rate) == 40);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, active_channels) == 44);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, midi_events) == 48);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, parameter_changes) == 52);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, output_midi_events) == 56);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, output_midi_dropped) == 60);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, mailbox_overruns) == 64);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, input_midi_truncations) == 68);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, process_errors) == 72);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, midi_instrument) == 76);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_request_sequence) == 80);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, state_completed_sequence) == 88);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, state_project_generation) == 96);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, state_plugin_generation) == 104);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, state_audio_generation) == 112);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_generation) == 120);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_size) == 128);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_checksum) == 136);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_version) == 144);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_mode) == 148);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_result) == 149);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, state_error) == 150);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) == 192);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) == 4_194_688);

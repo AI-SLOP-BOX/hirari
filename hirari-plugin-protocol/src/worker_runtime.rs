@@ -266,6 +266,8 @@ const COMMAND_SHUTDOWN: u8 = 0xA2;
 const COMMAND_RESET: u8 = 0xA4;
 const MAX_FRAMES: u32 = 8192;
 const MAX_CHANNELS: u32 = 2;
+const _: () = assert!(MAX_CHANNELS as usize == crate::mailbox::MAX_CHANNELS);
+const _: () = assert!(MAX_FRAMES as usize == crate::mailbox::MAX_FRAMES);
 const STATE_ERROR_PLUGIN: u8 = 4;
 const STATE_ERROR_NONE: u8 = 0;
 const STATE_MODE_SAVE: u8 = 1;
@@ -554,14 +556,42 @@ struct SharedAudioPrefix {
     state_error: AtomicU8,
 }
 
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, protocol_version) == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, request_sequence) == 8);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, completed_sequence) == 16);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, heartbeat) == 24);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, frames) == 32);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, channels) == 36);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, active_sample_rate) == 40);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, active_channels) == 44);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, midi_events) == 48);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, parameter_changes) == 52);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, output_midi_events) == 56);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, output_midi_dropped) == 60);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, mailbox_overruns) == 64);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioPrefix, input_midi_truncations) == 68);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, process_errors) == 72);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, midi_instrument) == 76);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, _padding) == 77);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_request_sequence) == 80);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioPrefix, state_completed_sequence) == 88);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioPrefix, state_project_generation) == 96);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioPrefix, state_plugin_generation) == 104);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioPrefix, state_audio_generation) == 112);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_generation) == 120);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_size) == 128);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_checksum) == 136);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_version) == 144);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_mode) == 148);
+const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_result) == 149);
 const _: () = assert!(core::mem::offset_of!(SharedAudioPrefix, state_error) == 150);
 const _: () = assert!(core::mem::size_of::<SharedAudioPrefix>() == 152);
+const _: () = assert!(core::mem::align_of::<SharedAudioPrefix>() == 8);
 
 #[repr(C)]
 pub struct WorkerBackend {

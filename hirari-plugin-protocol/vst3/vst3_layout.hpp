@@ -50,7 +50,13 @@ struct AraNoteSegmentStaging {
 };
 
 static_assert(sizeof(AraNoteSegmentStaging) == 32);
+static_assert(alignof(AraNoteSegmentStaging) == 8);
+static_assert(offsetof(AraNoteSegmentStaging, startSample) == 0);
+static_assert(offsetof(AraNoteSegmentStaging, endSample) == 8);
 static_assert(offsetof(AraNoteSegmentStaging, pitch) == 16);
+static_assert(offsetof(AraNoteSegmentStaging, gainDb) == 20);
+static_assert(offsetof(AraNoteSegmentStaging, formant) == 24);
+static_assert(offsetof(AraNoteSegmentStaging, reserved) == 28);
 
 struct MidiEvent {
     uint64_t sampleOffset = 0;
@@ -66,9 +72,16 @@ struct ParameterChange {
 };
 
 static_assert(sizeof(MidiEvent) == 272);
+static_assert(alignof(MidiEvent) == 8);
+static_assert(offsetof(MidiEvent, sampleOffset) == 0);
+static_assert(offsetof(MidiEvent, size) == 8);
 static_assert(offsetof(MidiEvent, data) == 12);
 static_assert(offsetof(MidiEvent, articulationId) == 268);
 static_assert(sizeof(ParameterChange) == 16);
+static_assert(alignof(ParameterChange) == 8);
+static_assert(offsetof(ParameterChange, parameterId) == 0);
+static_assert(offsetof(ParameterChange, sampleOffset) == 4);
+static_assert(offsetof(ParameterChange, value) == 8);
 
 struct SharedAudioBlock {
     std::atomic<uint32_t> protocolVersion{0};
@@ -147,13 +160,35 @@ struct SharedAudioBlock {
     std::atomic<uint32_t> araEditorViewAttached{0};
 };
 
+static_assert(sizeof(SharedAudioBlock) == 13'470'336);
+static_assert(alignof(SharedAudioBlock) == 64);
+static_assert(offsetof(SharedAudioBlock, protocolVersion) == 0);
 static_assert(offsetof(SharedAudioBlock, requestSequence) == 8);
+static_assert(offsetof(SharedAudioBlock, completedSequence) == 16);
 static_assert(offsetof(SharedAudioBlock, heartbeat) == 24);
 static_assert(offsetof(SharedAudioBlock, frames) == 32);
+static_assert(offsetof(SharedAudioBlock, channels) == 36);
+static_assert(offsetof(SharedAudioBlock, activeSampleRate) == 40);
+static_assert(offsetof(SharedAudioBlock, activeChannels) == 44);
+static_assert(offsetof(SharedAudioBlock, midiEvents) == 48);
+static_assert(offsetof(SharedAudioBlock, parameterChanges) == 52);
+static_assert(offsetof(SharedAudioBlock, outputMidiEvents) == 56);
+static_assert(offsetof(SharedAudioBlock, outputMidiDropped) == 60);
+static_assert(offsetof(SharedAudioBlock, mailboxOverruns) == 64);
+static_assert(offsetof(SharedAudioBlock, inputMidiTruncations) == 68);
 static_assert(offsetof(SharedAudioBlock, processErrors) == 72);
+static_assert(offsetof(SharedAudioBlock, midiInstrument) == 76);
 static_assert(offsetof(SharedAudioBlock, stateRequestSequence) == 80);
+static_assert(offsetof(SharedAudioBlock, stateCompletedSequence) == 88);
+static_assert(offsetof(SharedAudioBlock, stateProjectGeneration) == 96);
+static_assert(offsetof(SharedAudioBlock, statePluginGeneration) == 104);
+static_assert(offsetof(SharedAudioBlock, stateAudioGeneration) == 112);
+static_assert(offsetof(SharedAudioBlock, stateGeneration) == 120);
 static_assert(offsetof(SharedAudioBlock, stateSize) == 128);
 static_assert(offsetof(SharedAudioBlock, stateChecksum) == 136);
+static_assert(offsetof(SharedAudioBlock, stateVersion) == 144);
+static_assert(offsetof(SharedAudioBlock, stateMode) == 148);
+static_assert(offsetof(SharedAudioBlock, stateResult) == 149);
 static_assert(offsetof(SharedAudioBlock, stateError) == 150);
 static_assert(offsetof(SharedAudioBlock, extendedMidi) == 192);
 static_assert(offsetof(SharedAudioBlock, input) == 4'194'688);
