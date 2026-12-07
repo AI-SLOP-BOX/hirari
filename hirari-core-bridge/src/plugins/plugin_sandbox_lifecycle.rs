@@ -75,6 +75,17 @@ impl SandboxHost {
         if self.is_alive() {
             return false;
         }
+        // A previous teardown that timed out draining audio calls (or
+        // reaping its worker) still owns the shared mapping / fds. Finish
+        // that release before creating anything new; starting on top of
+        // the deferred state would leak or double-release it.
+        if !self.retry_deferred_locked(control) {
+            if self.failure() == FAILURE_NONE {
+                self.failure
+                    .store(FAILURE_PROCESS_HUNG, Ordering::Release);
+            }
+            return false;
+        }
         let Some(helper_path) = resolve_helper_path() else {
             self.failure
                 .store(FAILURE_MISSING_HELPER, Ordering::Release);
@@ -368,15 +379,82 @@ impl SandboxHost {
         self.process_alive.store(false, Ordering::SeqCst);
     }
 
+    /// Finish a teardown that previously timed out. Returns true when
+    /// nothing is pending any more: every deferred child has been reaped
+    /// and, if a release was deferred, the audio calls have drained and
+    /// the IPC/shared-memory release has run.
+    #[cfg(unix)]
+    pub(crate) fn retry_deferred_locked(&self, control: &mut Control) -> bool {
+        if !control.unreaped_pids.is_empty() {
+            let mut still_running = false;
+            let mut still: Vec<i32> = Vec::new();
+            for &pid in &control.unreaped_pids {
+                match wait_for_child(pid) {
+                    ChildWait::Exited | ChildWait::Absent => {}
+                    ChildWait::Running | ChildWait::Interrupted => {
+                        still_running = true;
+                        still.push(pid);
+                    }
+                    ChildWait::Failed => still.push(pid),
+                }
+            }
+            control.unreaped_pids = still;
+            if still_running
+                && self.process_calls.load(Ordering::SeqCst) == 0
+                && self.shared_users.load(Ordering::SeqCst) == 0
+            {
+                for &pid in &control.unreaped_pids {
+                    signal_child_group(pid, libc::SIGKILL);
+                }
+                let mut still: Vec<i32> = Vec::new();
+                for &pid in &control.unreaped_pids {
+                    match wait_for_child(pid) {
+                        ChildWait::Exited | ChildWait::Absent => {}
+                        _ => still.push(pid),
+                    }
+                }
+                control.unreaped_pids = still;
+            }
+        }
+        if !control.unreaped_pids.is_empty() {
+            return false;
+        }
+        if !control.deferred_release {
+            return true;
+        }
+        if !self.wait_for_audio_calls() {
+            return false;
+        }
+        self.close_ipc_fds(control);
+        self.release_shared(control);
+        control.pid = -1;
+        control.deferred_release = false;
+        true
+    }
+
     #[cfg(unix)]
     pub(crate) fn stop_locked(&self, control: &mut Control) {
         // Publish the stop before touching the mapping. The audio callback
         // observes this flag and leaves without dereferencing shared memory.
         self.process_alive.store(false, Ordering::SeqCst);
-        while self.process_calls.load(Ordering::SeqCst) != 0
-            || self.shared_users.load(Ordering::SeqCst) != 0
-        {
-            usleep(100);
+        if !self.wait_for_audio_calls() {
+            // Bounded drain timed out: audio calls may still touch the
+            // mapping, so closing/releasing here would race them. Latch
+            // the hang, remember the still-open worker (and kill its whole
+            // group so it cannot linger), and defer the release + reap to
+            // `retry_deferred_locked` on the next lifecycle tick.
+            if self.failure() == FAILURE_NONE {
+                self.failure
+                    .store(FAILURE_PROCESS_HUNG, Ordering::Release);
+            }
+            control.deferred_release = true;
+            if control.pid > 0 && !control.unreaped_pids.contains(&control.pid) {
+                control.unreaped_pids.push(control.pid);
+            }
+            if control.pid > 0 {
+                signal_child_group(control.pid, libc::SIGKILL);
+            }
+            return;
         }
         if control.control_fd >= 0 {
             let command = [0xA2u8];
@@ -387,51 +465,67 @@ impl SandboxHost {
             control.control_fd = -1;
         }
         if control.pid <= 0 {
+            control.deferred_release = false;
             self.process_alive.store(false, Ordering::SeqCst);
             self.close_ipc_fds(control);
             self.release_shared(control);
             return;
         }
         let child = control.pid;
+        // Observe without reaping first: even a leader that already exited
+        // (unreaped zombie) still reserves its process group, so the group
+        // SIGTERM below also reaches any descendants it left behind.
+        let mut last_wait = observe_child_exit(child);
+        if last_wait != ChildWait::Absent {
+            signal_child_group(child, libc::SIGTERM);
+            for _ in 0..100 {
+                last_wait = observe_child_exit(child);
+                if !matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
+                    break;
+                }
+                usleep(5000);
+            }
+        }
+        if matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
+            signal_child_group(child, libc::SIGKILL);
+            for _ in 0..100 {
+                last_wait = observe_child_exit(child);
+                if !matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
+                    break;
+                }
+                usleep(5000);
+            }
+        }
+        // Only now that group termination had its chance, reap the leader.
         let mut last_wait = wait_for_child(child);
-        if matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
-            unsafe {
-                libc::kill(child, libc::SIGTERM);
+        for _ in 0..100 {
+            if matches!(last_wait, ChildWait::Exited | ChildWait::Absent | ChildWait::Failed) {
+                break;
             }
-            for _ in 0..100 {
-                last_wait = wait_for_child(child);
-                if !matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
-                    break;
-                }
-                usleep(5000);
-            }
+            usleep(5000);
+            last_wait = wait_for_child(child);
         }
-        let mut reaped = matches!(last_wait, ChildWait::Exited | ChildWait::Absent);
-        if matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
-            // Only signal while waitpid still proves this is our live child.
-            // ECHILD or an unexpected wait error must never turn a stale PID
-            // into a signal aimed at an unrelated process.
-            unsafe {
-                libc::kill(child, libc::SIGKILL);
+        let reaped = matches!(last_wait, ChildWait::Exited | ChildWait::Absent);
+        if !reaped {
+            if self.failure() == FAILURE_NONE {
+                let failure = if last_wait == ChildWait::Failed {
+                    FAILURE_PROCESS_FAILED
+                } else {
+                    FAILURE_PROCESS_EXITED
+                };
+                self.failure.store(failure, Ordering::Release);
             }
-            for _ in 0..100 {
-                last_wait = wait_for_child(child);
-                if !matches!(last_wait, ChildWait::Running | ChildWait::Interrupted) {
-                    break;
-                }
-                usleep(5000);
+            // Do not forget the child (and do not release the mapping under
+            // it): park its pid for `retry_deferred_locked` to reap, then
+            // run the deferred close/release once the reap lands.
+            if !control.unreaped_pids.contains(&child) {
+                control.unreaped_pids.push(child);
             }
-            reaped = matches!(last_wait, ChildWait::Exited | ChildWait::Absent);
-        }
-        if !reaped && self.failure() == FAILURE_NONE {
-            let failure = if last_wait == ChildWait::Failed {
-                FAILURE_PROCESS_FAILED
-            } else {
-                FAILURE_PROCESS_EXITED
-            };
-            self.failure.store(failure, Ordering::Release);
+            control.deferred_release = true;
+            return;
         }
         control.pid = -1;
+        control.deferred_release = false;
         self.process_alive.store(false, Ordering::SeqCst);
         self.close_ipc_fds(control);
         self.release_shared(control);
@@ -568,11 +662,19 @@ impl SandboxHost {
 
     #[cfg(unix)]
     pub(crate) fn poll_health_locked(&self, control: &mut Control) -> bool {
+        // A previous teardown may have deferred its release (bounded drain
+        // or reap timed out). Retry it first; only fall through to the
+        // normal health check once the cleanup has completed.
+        if (control.deferred_release || !control.unreaped_pids.is_empty())
+            && !self.retry_deferred_locked(control)
+        {
+            return false;
+        }
         let child = control.pid;
         if !self.is_alive() || child <= 0 {
             return false;
         }
-        let failure = match wait_for_child(child) {
+        let failure = match observe_child_exit(child) {
             ChildWait::Running => {
                 let shared = self.shared();
                 if !shared.is_null() {
@@ -610,17 +712,48 @@ impl SandboxHost {
                 return true;
             }
             ChildWait::Interrupted => return true,
-            ChildWait::Exited => FAILURE_PROCESS_EXITED,
+            ChildWait::Exited => {
+                // The leader is an unreaped zombie: its pid/pgid is still
+                // reserved to us, so killing the group is safe and takes
+                // any descendants down with it. Reap (bounded) before the
+                // pid=-1 handling below; if the reap times out, park the
+                // pid in `unreaped_pids` for the deferred retry instead of
+                // forgetting it.
+                signal_child_group(child, libc::SIGKILL);
+                let mut reap_wait = wait_for_child(child);
+                for _ in 0..100 {
+                    if matches!(
+                        reap_wait,
+                        ChildWait::Exited | ChildWait::Absent | ChildWait::Failed
+                    ) {
+                        break;
+                    }
+                    usleep(5000);
+                    reap_wait = wait_for_child(child);
+                }
+                if !matches!(reap_wait, ChildWait::Exited | ChildWait::Absent) {
+                    self.failure
+                        .store(FAILURE_PROCESS_EXITED, Ordering::Release);
+                    if !control.unreaped_pids.contains(&child) {
+                        control.unreaped_pids.push(child);
+                    }
+                    control.deferred_release = true;
+                    return false;
+                }
+                FAILURE_PROCESS_EXITED
+            }
             ChildWait::Absent | ChildWait::Failed => FAILURE_PROCESS_FAILED,
         };
         self.failure.store(failure, Ordering::Release);
         control.pid = -1;
         self.process_alive.store(false, Ordering::SeqCst);
-        while self.process_calls.load(Ordering::SeqCst) != 0
-            || self.shared_users.load(Ordering::SeqCst) != 0
-        {
-            usleep(100);
+        if !self.wait_for_audio_calls() {
+            // Audio calls may still touch the mapping; leave the
+            // close/release to the deferred retry on the next tick.
+            control.deferred_release = true;
+            return false;
         }
+        control.deferred_release = false;
         self.close_ipc_fds(control);
         self.release_shared(control);
         false
@@ -666,6 +799,15 @@ impl SandboxHost {
         }
         let saved = self.get_state_locked(control, &mut state);
         self.stop_locked(control);
+        // If the stop (or an earlier teardown) deferred its release, do not
+        // count this as a restart attempt and do not arm a backoff for it:
+        // the next restart call retries the deferred cleanup first.
+        #[cfg(unix)]
+        if (control.deferred_release || !control.unreaped_pids.is_empty())
+            && !self.retry_deferred_locked(control)
+        {
+            return false;
+        }
         control.restart_attempts = control.restart_attempts.saturating_add(1);
         if !self.start_locked(control) {
             let shift = (control.restart_attempts.saturating_sub(1)).min(8);

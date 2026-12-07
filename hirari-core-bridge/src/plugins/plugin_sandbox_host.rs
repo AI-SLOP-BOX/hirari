@@ -187,6 +187,15 @@ pub(crate) struct Control {
     /// When the current worker process started; a long stable run
     /// earns back the automatic-restart budget (see poll_health).
     worker_started_at: Instant,
+    /// PIDs of former workers that have not been reaped yet (killed as a
+    /// group but still our zombies). Kept so a deferred teardown can reap
+    /// them before their pid/pgid could ever be reused.
+    unreaped_pids: Vec<i32>,
+    /// A teardown stopped with the shared mapping still held by audio
+    /// calls (or an unreaped child); `close_ipc_fds`/`release_shared`
+    /// must be retried via `retry_deferred_locked` instead of running
+    /// inline.
+    deferred_release: bool,
 }
 
 /// Opaque host handle. The engine's audio thread calls `process`/`stage_*`
@@ -284,6 +293,8 @@ impl SandboxHost {
                 last_heartbeat_time: now,
                 last_progress_time: now,
                 worker_started_at: now,
+                unreaped_pids: Vec::new(),
+                deferred_release: false,
             }),
             state: Mutex::new(StateControl {
                 generation: Generation {
@@ -398,8 +409,8 @@ impl SandboxHost {
 mod supervision;
 #[cfg(unix)]
 use supervision::{
-    configure_spawn_attributes, configure_spawn_file_actions, create_cloexec_pipe, wait_for_child,
-    ChildWait,
+    configure_spawn_attributes, configure_spawn_file_actions, create_cloexec_pipe,
+    observe_child_exit, signal_child_group, wait_for_child, ChildWait,
 };
 #[path = "plugin_sandbox_lifecycle.rs"]
 mod lifecycle;

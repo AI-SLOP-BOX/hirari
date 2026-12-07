@@ -1,5 +1,110 @@
 use super::*;
 
+#[cfg(unix)]
+fn new_test_host() -> Box<SandboxHost> {
+    SandboxHost::new(
+        "unused.clap".to_owned(),
+        44_100.0,
+        64,
+        2,
+        "CLAP".to_owned(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_with_blocked_audio_calls_defers_release_and_retry_clears_it() {
+    let host = new_test_host();
+    let mut control = lock_control(&host.control);
+    // Simulate an audio call that never drains within the bounded wait.
+    host.process_calls.fetch_add(1, Ordering::SeqCst);
+    let started = Instant::now();
+    host.stop_locked(&mut control);
+    let elapsed = started.elapsed();
+    host.process_calls.fetch_sub(1, Ordering::SeqCst);
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stop_locked must use the bounded drain, took {elapsed:?}"
+    );
+    assert!(control.deferred_release, "drain timeout must defer");
+    assert_eq!(host.failure(), FAILURE_PROCESS_HUNG);
+
+    assert!(host.retry_deferred_locked(&mut control));
+    assert!(!control.deferred_release);
+    assert_eq!(control.pid, -1);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreaped_retry_reaps_a_group_leader_sleep_process() {
+    if !std::path::Path::new("/bin/sleep").exists() {
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+
+    let host = new_test_host();
+    let mut control = lock_control(&host.control);
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("/bin/sleep must spawn");
+    let pid = child.id() as i32;
+    // The retry path reaps via waitpid; forget the std handle so its drop
+    // cannot wait on the same child a second time.
+    std::mem::forget(child);
+    assert_eq!(
+        unsafe { libc::getpgid(pid) },
+        pid,
+        "sleep must be its own process-group leader"
+    );
+    control.unreaped_pids.push(pid);
+    control.deferred_release = true;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        if host.retry_deferred_locked(&mut control) {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !cleared {
+        signal_child_group(pid, libc::SIGKILL);
+    }
+    assert!(cleared, "deferred retry never reaped pid {pid}");
+    assert!(control.unreaped_pids.is_empty());
+    assert!(!control.deferred_release);
+    assert_eq!(control.pid, -1);
+    assert_eq!(wait_for_child(pid), ChildWait::Absent);
+}
+
+#[cfg(unix)]
+#[test]
+fn poll_health_defers_then_cleans_up_after_audio_calls_drain() {
+    let host = new_test_host();
+    let mut control = lock_control(&host.control);
+    assert!(host.create_shared_memory(&mut control));
+    assert!(control.shared_fd >= 0);
+    control.deferred_release = true;
+    host.process_calls.fetch_add(1, Ordering::SeqCst);
+
+    // Draining is blocked: the top-of-function deferred retry must defer
+    // and leave the mapping alone.
+    assert!(!host.poll_health_locked(&mut control));
+    assert!(control.deferred_release);
+    assert!(control.shared_fd >= 0, "deferred poll must not release");
+
+    host.process_calls.fetch_sub(1, Ordering::SeqCst);
+    assert!(!host.poll_health_locked(&mut control));
+    assert!(!control.deferred_release);
+    assert_eq!(control.pid, -1);
+    assert_eq!(control.shared_fd, -1, "retry must release shared memory");
+    assert!(control.mapped.is_null());
+}
+
 #[test]
 fn shared_memory_is_mapped_and_marked_close_on_exec() {
     let host = SandboxHost::new(

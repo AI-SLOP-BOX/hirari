@@ -915,14 +915,16 @@ impl SandboxHost {
         // The worker may still be blocked inside a vendor state callback. It
         // must leave the graph, but unmapping here would race the unwinding
         // control call, so only kill; the serialized teardown path reaps.
+        // Kill the whole process group (the worker may have spawned helpers
+        // of its own), but deliberately do not reap here: this call runs on
+        // the unwinding control path and the serialized teardown owns the
+        // waitpid / shared-memory release.
         self.failure
             .store(FAILURE_PROCESS_HUNG, Ordering::Release);
         self.process_alive.store(false, Ordering::SeqCst);
         #[cfg(unix)]
         if control.pid > 0 {
-            unsafe {
-                libc::kill(control.pid, libc::SIGKILL);
-            }
+            signal_child_group(control.pid, libc::SIGKILL);
         }
         false
     }

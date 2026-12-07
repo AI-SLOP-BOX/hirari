@@ -32,6 +32,68 @@ pub(super) fn wait_for_child(child: i32) -> ChildWait {
     classify_wait_result(result, child, error)
 }
 
+/// Signal the worker's whole process group. The worker is spawned as a
+/// group leader (`POSIX_SPAWN_SETPGROUP` with pgid 0), so `-child` targets
+/// the leader and any descendants it spawned. While the leader is our
+/// unreaped zombie that pid/pgid is still reserved to us, so the group
+/// signal cannot hit an unrelated process. If the group is already gone
+/// (`ESRCH`) fall back to signalling the leader alone.
+pub(super) fn signal_child_group(child: i32, signal: i32) -> bool {
+    if child <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(-child, signal) } == 0 {
+        return true;
+    }
+    let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    error == libc::ESRCH && unsafe { libc::kill(child, signal) } == 0
+}
+
+/// Observe whether the child has exited without reaping it, mirroring
+/// `observe_probe_child` in `plugin_catalog_scan.rs` (including its
+/// Linux/macOS `si_pid` split). `WNOWAIT` keeps the zombie — and therefore
+/// its pid/pgid reservation — in place so a subsequent group signal stays
+/// aimed at our own process group.
+pub(super) fn observe_child_exit(child: i32) -> ChildWait {
+    if child <= 0 {
+        return ChildWait::Absent;
+    }
+    // Zeroed so the no-event `WNOHANG` reply (pid 0) does not read
+    // uninitialized `siginfo` storage.
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child as libc::id_t,
+                information.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            let information = unsafe { information.assume_init() };
+            #[cfg(target_os = "linux")]
+            // SAFETY: waitid initialized the SIGCHLD payload on success.
+            let pid = unsafe { information.si_pid() };
+            #[cfg(not(target_os = "linux"))]
+            let pid = information.si_pid;
+            return if pid == 0 {
+                ChildWait::Running
+            } else {
+                ChildWait::Exited
+            };
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return match error.raw_os_error() {
+            Some(libc::ECHILD) => ChildWait::Absent,
+            _ => ChildWait::Failed,
+        };
+    }
+}
+
 /// The close callback is injected so tests can assert the cleanup order
 /// without racing other tests for descriptor numbers.
 #[cfg(any(not(target_os = "linux"), test))]
@@ -89,12 +151,23 @@ pub(super) fn configure_spawn_attributes(attributes: *mut libc::posix_spawnattr_
     unsafe {
         libc::posix_spawnattr_setflags(
             attributes,
-            libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short,
-        ) == 0
+            (libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short)
+                | (libc::POSIX_SPAWN_SETPGROUP as libc::c_short),
+        ) == 0 && libc::posix_spawnattr_setpgroup(attributes, 0) == 0
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(super) fn configure_spawn_attributes(attributes: *mut libc::posix_spawnattr_t) -> bool {
+    unsafe {
+        libc::posix_spawnattr_setflags(
+            attributes,
+            libc::POSIX_SPAWN_SETPGROUP as libc::c_short,
+        ) == 0 && libc::posix_spawnattr_setpgroup(attributes, 0) == 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn configure_spawn_attributes(_attributes: *mut libc::posix_spawnattr_t) -> bool {
     true
 }
