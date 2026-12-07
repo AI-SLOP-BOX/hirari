@@ -8,6 +8,23 @@ fn recording_input_id(channels: &[u16]) -> String {
         .join(",")
 }
 
+/// Formats one track's plugin-delay-compensation readout. Non-finite or
+/// negative engine values render as zero rather than nonsense.
+fn pdc_readout(latency_ms: f32, compensation_ms: f32) -> String {
+    let sanitized = |value: f32| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    };
+    format!(
+        "LAT {:.1}ms · COMP +{:.1}ms",
+        sanitized(latency_ms),
+        sanitized(compensation_ms)
+    )
+}
+
 fn recording_input_label(channels: &[u16], channel_names: &[String]) -> String {
     let name = |channel: u16| {
         channel_names
@@ -196,6 +213,15 @@ impl HirariAmeApp {
                 }
             });
         let pan_track = track.id;
+        let pdc_text = core.as_ref().map_or_else(
+            || pdc_readout(0.0, 0.0),
+            |core| {
+                pdc_readout(
+                    core.get_track_latency_ms(track.id),
+                    core.get_track_pdc_compensation_ms(track.id),
+                )
+            },
+        );
         let pan_core = core;
         let pan_value = track.pan.clamp(-1.0, 1.0);
         let pan_label = if pan_value.abs() < 0.005 {
@@ -417,6 +443,12 @@ impl HirariAmeApp {
                     .frame(Some(43), None),
                 View::from(pan).frame(Some(mutating_slider_width), Some(24)),
                 value_field(pan_label),
+            ]),
+            row(vec![
+                View::Text("PDC".to_owned())
+                    .font_size(11)
+                    .frame(Some(43), None),
+                View::Caption(pdc_text),
             ]),
         ]);
         let sends_page = self.workspace_screen.clone();
@@ -929,6 +961,14 @@ mod tests {
     }
 
     #[test]
+    fn pdc_readout_sanitizes_engine_values() {
+        assert_eq!(pdc_readout(2.34, 4.68), "LAT 2.3ms · COMP +4.7ms");
+        assert_eq!(pdc_readout(0.0, 0.0), "LAT 0.0ms · COMP +0.0ms");
+        assert_eq!(pdc_readout(-1.0, f32::NAN), "LAT 0.0ms · COMP +0.0ms");
+        assert_eq!(pdc_readout(f32::INFINITY, -3.0), "LAT 0.0ms · COMP +0.0ms");
+    }
+
+    #[test]
     fn previews_track_inspector_input_selector() {
         let Ok(output) = std::env::var("HIRARI_INPUT_NAMES_SHOT") else {
             return;
@@ -938,6 +978,13 @@ mod tests {
         let core = app.core.clone().expect("headless core must exist");
         let track = core.add_audio_track();
         assert_ne!(track, 0);
+        let latency = core.get_track_latency_ms(track);
+        let compensation = core.get_track_pdc_compensation_ms(track);
+        assert!(latency.is_finite() && latency >= 0.0, "latency: {latency}");
+        assert!(
+            compensation.is_finite() && compensation >= 0.0,
+            "compensation: {compensation}"
+        );
         app.piano_track.set(track);
         app.show_genesis.set(false);
         app.workspace_screen.set("ARRANGE".to_owned());
