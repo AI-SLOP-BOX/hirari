@@ -835,3 +835,75 @@ fn comping_crossfade_parses_from_current_comp() {
     );
     assert_eq!(parse_comping_crossfade("not json"), None);
 }
+
+#[test]
+fn try_parse_arrange_tracks_distinguishes_failure_empty_and_fixture() {
+    // Malformed input is a failure the poll mirror can keep last-good
+    // on; a well-formed empty layout is a legitimate empty publish.
+    assert!(try_parse_arrange_tracks("not json", |_| 0.0).is_none());
+    let empty = try_parse_arrange_tracks("[]", |_| 0.0).expect("[] must parse");
+    assert!(empty.is_empty());
+    let json = r#"[{"id":7,"name":"Drums","type":"Audio","volume":0.5,"pan":0.0,"mute":false,"regions":[{"id":1,"name":"Kick","start":0,"len":48000}]}]"#;
+    let tracks = try_parse_arrange_tracks(json, |samples| samples as f64 / 48000.0)
+        .expect("fixture must parse");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].id, 7);
+    assert_eq!(tracks[0].clips.len(), 1);
+    // The legacy wrapper keeps its unwrap-to-empty contract.
+    assert!(parse_arrange_tracks("not json", |_| 0.0).is_empty());
+    assert!(parse_arrange_tracks("[]", |_| 0.0).is_empty());
+}
+
+#[test]
+fn try_parse_midi_notes_with_onsets_distinguishes_failure_empty_and_fixture() {
+    assert!(try_parse_midi_notes_with_onsets("nope", |_| 0.0).is_none());
+    assert!(try_parse_midi_notes_with_onsets("[]", |_| 0.0).is_some_and(|notes| notes.is_empty()));
+    let json =
+        r#"[{"track_id":3,"pitch":60,"velocity":90,"start_sample":960,"length_samples":480}]"#;
+    let notes = try_parse_midi_notes_with_onsets(json, |samples| samples as f64 / 480.0)
+        .expect("fixture must parse");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].0.track_id, 3);
+    assert_eq!(notes[0].0.start_beat, 2.0);
+    assert_eq!(notes[0].1, 960, "the onset sample rides along");
+    // The legacy wrapper keeps its unwrap-to-empty contract.
+    assert!(parse_midi_notes_with_onsets("nope", |_| 0.0).is_empty());
+}
+
+#[test]
+fn try_parse_comping_takes_distinguishes_failure_empty_and_fixture() {
+    assert!(try_parse_comping_takes("not json").is_err());
+    assert!(try_parse_comping_takes(r#"{"takes":[],"current_comp":[]}"#)
+        .expect("empty comp must parse")
+        .is_empty());
+    let takes = try_parse_comping_takes(
+        r#"{"takes":[{"id":4,"name":"Take A","start_sample":10,"end_sample":20}],"current_comp":[]}"#,
+    )
+    .expect("fixture must parse");
+    assert_eq!(takes.len(), 1);
+    assert_eq!(takes[0].id, 4);
+    assert_eq!(takes[0].name, "Take A");
+    // The legacy wrapper keeps its unwrap-to-empty contract.
+    assert!(parse_comping_takes("not json").is_empty());
+}
+
+#[test]
+fn try_parse_markers_and_sections_distinguish_failure_empty_and_fixture() {
+    assert!(try_parse_markers("not json").is_none());
+    assert!(try_parse_markers("[]").is_some_and(|markers| markers.is_empty()));
+    let markers =
+        try_parse_markers(r#"[{"id":1,"label":"A","beat":4.0}]"#).expect("fixture must parse");
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].label, "A");
+
+    assert!(try_parse_arranger_sections("not json", |_| 0.0).is_none());
+    assert!(try_parse_arranger_sections("[]", |_| 0.0).is_some_and(|sections| sections.is_empty()));
+    let sections = try_parse_arranger_sections(
+        r#"[{"id":2,"name":"Verse","start_sample":0,"end_sample":96000}]"#,
+        |samples| samples as f64 / 48000.0,
+    )
+    .expect("fixture must parse");
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].name, "Verse");
+    assert_eq!(sections[0].end_beat, 2.0);
+}

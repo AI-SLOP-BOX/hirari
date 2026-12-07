@@ -1,8 +1,39 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
-    group_midi_spans, parse_arranger_sections, parse_midi_notes_with_onsets, ArrangeClip,
+    group_midi_spans, try_parse_arrange_tracks, try_parse_arranger_sections, try_parse_markers,
+    try_parse_midi_notes_with_onsets, ArrangeClip,
 };
+
+/// Whether a freshly read arrangement may replace the mirrored one.
+/// A parse failure or a layout revision that moved mid-read always
+/// keeps the last good state. A well-formed empty layout also keeps
+/// it when the revision has not advanced past the published one (a
+/// spurious empty read must never blank the arranger); an empty
+/// layout at a new revision (e.g. after `new_project`) publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrangePublishDecision {
+    Publish,
+    KeepLastGood,
+}
+
+fn arrange_publish_decision(
+    parse_failed: bool,
+    rev_changed_mid_read: bool,
+    parsed_empty: bool,
+    current_nonempty: bool,
+    rev: u64,
+    stored_rev: u64,
+) -> ArrangePublishDecision {
+    if parse_failed || rev_changed_mid_read {
+        return ArrangePublishDecision::KeepLastGood;
+    }
+    if parsed_empty && current_nonempty && rev == stored_rev {
+        ArrangePublishDecision::KeepLastGood
+    } else {
+        ArrangePublishDecision::Publish
+    }
+}
 
 impl HirariAmeApp {
     /// Builds the same combined track list for canvas gestures and card callbacks.
@@ -11,12 +42,19 @@ impl HirariAmeApp {
     }
 
     fn read_arrangement(core: &HirariCore) -> (Vec<ArrangeTrack>, Vec<PianoNote>) {
-        let mut tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+        Self::try_read_arrangement(core).unwrap_or_default()
+    }
+
+    /// Like `read_arrangement`, but `None` when either the layout or
+    /// the MIDI notes fail to parse, so the refresh gate can keep the
+    /// last good arrange state instead of blanking it.
+    fn try_read_arrangement(core: &HirariCore) -> Option<(Vec<ArrangeTrack>, Vec<PianoNote>)> {
+        let mut tracks = try_parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
             core.samples_to_beats(samples)
-        });
-        let notes = parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
+        })?;
+        let notes = try_parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
-        });
+        })?;
         for track in &mut tracks {
             let first = notes.partition_point(|(note, _)| note.track_id < track.id);
             let end = notes.partition_point(|(note, _)| note.track_id <= track.id);
@@ -79,7 +117,7 @@ impl HirariAmeApp {
                 });
             }
         }
-        (tracks, notes.into_iter().map(|(note, _)| note).collect())
+        Some((tracks, notes.into_iter().map(|(note, _)| note).collect()))
     }
 
     /// Republishes lanes, markers, ruler and timeline end from the engine.
@@ -89,7 +127,41 @@ impl HirariAmeApp {
         // The neutral arrange model is the one layout parser for both
         // surfaces, so this shell and the arranger reduce the
         // same native layout to the same lanes, ruler and timeline.
-        let (tracks, notes) = Self::read_arrangement(core);
+        let rev_before = core.project_layout_revision();
+        let parsed = Self::try_read_arrangement(core);
+        let rev_after = core.project_layout_revision();
+        // Gate on last-good state: a failed parse, a revision that
+        // moved mid-read, or a spurious empty layout at the published
+        // revision keeps the current tracks/selection untouched
+        // (no sets, no prunes, no dirty-layout bump below).
+        let parse_failed = parsed.is_none();
+        let rev_changed_mid_read = rev_after != rev_before;
+        let parsed_empty = parsed
+            .as_ref()
+            .is_some_and(|(tracks, _notes)| tracks.is_empty());
+        let current_nonempty = !self.tracks.get().is_empty();
+        let decision = arrange_publish_decision(
+            parse_failed,
+            rev_changed_mid_read,
+            parsed_empty,
+            current_nonempty,
+            rev_after,
+            self.arrange_layout_revision.get(),
+        );
+        if decision == ArrangePublishDecision::KeepLastGood {
+            let err = if parse_failed {
+                "arrange layout parse failed"
+            } else if rev_changed_mid_read {
+                "arrange layout changed during read"
+            } else {
+                "arrange layout returned empty unexpectedly"
+            };
+            self.note_poll_mirror_error("arrange layout", err.to_owned());
+            return;
+        }
+        self.clear_poll_mirror_error("arrange layout");
+        self.arrange_layout_revision.set(rev_after);
+        let (tracks, notes) = parsed.expect("publish decision implies a parsed arrangement");
         // The negative IDs are list indices and can change when another
         // group is inserted or removed. Keep the exact selected note range.
         if let Some((track_id, id)) = self.selected_clip.get().filter(|(_, id)| *id < 0) {
@@ -117,13 +189,39 @@ impl HirariAmeApp {
         }
         self.recording_inputs.set(core.audio_input_assignments());
         let raw_time_signatures = core.get_time_signature_events();
-        self.markers.set(parse_markers(&core.markers_json()));
-        self.arranger_sections.set(parse_arranger_sections(
-            &core.arranger_sections_json(),
-            |samples| core.samples_to_beats(samples),
-        ));
-        self.step_seq_patterns
-            .set(serde_json::from_str(&core.step_sequencer_patterns_json()).unwrap_or_default());
+        // Markers, arranger sections and step-sequencer patterns are
+        // gated per source: a bad payload keeps that source's last
+        // good state without blocking the arrangement publish above.
+        match try_parse_markers(&core.markers_json()) {
+            Some(markers) => {
+                self.clear_poll_mirror_error("markers");
+                self.markers.set(markers);
+            }
+            None => self.note_poll_mirror_error("markers", "markers parse failed".to_owned()),
+        }
+        match try_parse_arranger_sections(&core.arranger_sections_json(), |samples| {
+            core.samples_to_beats(samples)
+        }) {
+            Some(sections) => {
+                self.clear_poll_mirror_error("arranger sections");
+                self.arranger_sections.set(sections);
+            }
+            None => self.note_poll_mirror_error(
+                "arranger sections",
+                "arranger sections parse failed".to_owned(),
+            ),
+        }
+        match serde_json::from_str::<Vec<hirari_core_bridge::project::StepSequencerPatternContract>>(
+            &core.step_sequencer_patterns_json(),
+        ) {
+            Ok(patterns) => {
+                self.clear_poll_mirror_error("step sequencer");
+                self.step_seq_patterns.set(patterns);
+            }
+            Err(err) => {
+                self.note_poll_mirror_error("step sequencer", err.to_string());
+            }
+        }
         // The loop brace paints real transport state, not a UI-only guess.
         self.cycle_start_beats
             .set(core.samples_to_beats(core.cycle_start_sample()) as f32);
@@ -175,5 +273,65 @@ impl HirariAmeApp {
         self.tracks.set(tracks);
         self.dirty_layout
             .set(self.dirty_layout.get().wrapping_add(1));
+    }
+}
+
+#[cfg(test)]
+mod arrange_gate_tests {
+    use super::{arrange_publish_decision, ArrangePublishDecision};
+
+    #[test]
+    fn arrange_publish_decision_table() {
+        use ArrangePublishDecision::{KeepLastGood, Publish};
+        // Parse failure always keeps the last good arrangement.
+        assert_eq!(
+            arrange_publish_decision(true, false, false, true, 7, 7),
+            KeepLastGood
+        );
+        assert_eq!(
+            arrange_publish_decision(true, false, true, true, 7, 7),
+            KeepLastGood
+        );
+        // A revision that moved mid-read discards the torn read.
+        assert_eq!(
+            arrange_publish_decision(false, true, false, true, 8, 7),
+            KeepLastGood
+        );
+        assert_eq!(
+            arrange_publish_decision(false, true, true, true, 8, 7),
+            KeepLastGood
+        );
+        // Spurious empty at the published revision keeps last good.
+        assert_eq!(
+            arrange_publish_decision(false, false, true, true, 7, 7),
+            KeepLastGood
+        );
+        // Empty at an advanced revision is legitimate (new project).
+        assert_eq!(
+            arrange_publish_decision(false, false, true, true, 8, 7),
+            Publish
+        );
+        // Empty when nothing is currently shown publishes anyway.
+        assert_eq!(
+            arrange_publish_decision(false, false, true, false, 7, 7),
+            Publish
+        );
+        assert_eq!(
+            arrange_publish_decision(false, false, true, false, 8, 7),
+            Publish
+        );
+        // Ordinary non-empty reads publish at any revision.
+        assert_eq!(
+            arrange_publish_decision(false, false, false, true, 7, 7),
+            Publish
+        );
+        assert_eq!(
+            arrange_publish_decision(false, false, false, false, 7, 7),
+            Publish
+        );
+        assert_eq!(
+            arrange_publish_decision(false, false, false, true, 8, 7),
+            Publish
+        );
     }
 }

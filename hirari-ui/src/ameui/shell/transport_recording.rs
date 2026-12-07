@@ -5,6 +5,29 @@ impl HirariAmeApp {
         self.transport_feedback.set(Some(message));
     }
 
+    /// Records a poll-mirror parse failure and surfaces it once per
+    /// distinct error: the caller keeps its last good state and the
+    /// same error is not re-logged or re-shown every tick. A different
+    /// error for the same source replaces the stored one and surfaces
+    /// again; success clears the source via `clear_poll_mirror_error`.
+    pub(in crate::ameui) fn note_poll_mirror_error(&self, source: &'static str, err: String) {
+        {
+            let mut errors = self.poll_mirror_errors.borrow_mut();
+            if errors.get(source).is_some_and(|stored| stored == &err) {
+                return;
+            }
+            errors.insert(source, err.clone());
+        }
+        log::warn!("poll mirror {source} failed: {err}; keeping last good state");
+        self.set_transport_feedback(format!(
+            "{source} unavailable — keeping last good state ({err})"
+        ));
+    }
+
+    pub(in crate::ameui) fn clear_poll_mirror_error(&self, source: &'static str) {
+        self.poll_mirror_errors.borrow_mut().remove(source);
+    }
+
     pub(in crate::ameui) fn poll_transport_recording(&mut self, core: &HirariCore) {
         self.poll_recording_placement(core);
         let commands = std::mem::take(&mut *self.transport_commands.borrow_mut());
@@ -463,5 +486,35 @@ mod tests {
         restored.sort();
         assert_eq!(restored, vec![vec![0], vec![1]]);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn poll_mirror_error_surfaces_once_per_distinct_error_until_cleared() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.note_poll_mirror_error("comping takes", "boom".to_owned());
+        let first = app.transport_feedback.get();
+        assert!(first
+            .as_deref()
+            .is_some_and(|msg| msg.contains("comping takes") && msg.contains("boom")));
+        // The same error repeats silently: dismiss the notice and poll
+        // again without a new surface.
+        app.transport_feedback.set(None);
+        app.note_poll_mirror_error("comping takes", "boom".to_owned());
+        assert!(app.transport_feedback.get().is_none());
+        // A different error for the same source surfaces again.
+        app.note_poll_mirror_error("comping takes", "bang".to_owned());
+        assert!(app
+            .transport_feedback
+            .get()
+            .is_some_and(|msg| msg.contains("bang")));
+        // Clearing on success re-arms the original error.
+        app.clear_poll_mirror_error("comping takes");
+        app.transport_feedback.set(None);
+        app.note_poll_mirror_error("comping takes", "bang".to_owned());
+        assert!(app
+            .transport_feedback
+            .get()
+            .is_some_and(|msg| msg.contains("bang")));
     }
 }

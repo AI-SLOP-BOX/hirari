@@ -1,11 +1,16 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
+use crate::ui_shared::arrange_model::try_parse_comping_takes;
 
 impl HirariAmeApp {
     pub(in crate::ameui) fn poll_engine(&mut self) {
         let Some(core) = self.core.clone() else {
             return;
         };
+        // The recovery/crash notice is UI-state only: surface it even
+        // while a load, backup restore, or freeze owns the poll's
+        // early returns below (the timed autosave stays after them).
+        self.poll_recovery_notice();
         if self.poll_project_load(&core) {
             return;
         }
@@ -33,9 +38,17 @@ impl HirariAmeApp {
             self.midi_status.set("MIDI INPUT OFF".to_owned());
         }
         let snapshot = core.comping_snapshot_json();
-        self.comping_takes.set(parse_comping_takes(&snapshot));
-        if let Some(crossfade) = parse_comping_crossfade(&snapshot) {
-            self.comp_crossfade.set(crossfade);
+        match try_parse_comping_takes(&snapshot) {
+            Ok(takes) => {
+                self.clear_poll_mirror_error("comping takes");
+                self.comping_takes.set(takes);
+                if let Some(crossfade) = parse_comping_crossfade(&snapshot) {
+                    self.comp_crossfade.set(crossfade);
+                }
+            }
+            Err(err) => {
+                self.note_poll_mirror_error("comping takes", err.to_string());
+            }
         }
         if let Some(path) = self
             .pending_video_load
@@ -202,75 +215,84 @@ impl HirariAmeApp {
                 }
             }
             self.refresh_backup_candidates(&core);
-            if let Ok(state) = serde_json::from_str::<
-                hirari_core_bridge::control_room::ControlRoomState,
-            >(&core.control_room_json())
-            {
-                self.control_room_speakers.set(state.monitor_outputs);
-                self.control_room_speaker_gains
-                    .set(state.monitor_output_gains);
-                self.control_room_speaker_index
-                    .set(state.active_output as u32);
-                self.control_room_cues.set(state.cues);
-                self.control_room_active_cue.set(state.active_cue);
+            match serde_json::from_str::<hirari_core_bridge::control_room::ControlRoomState>(
+                &core.control_room_json(),
+            ) {
+                Ok(state) => {
+                    self.clear_poll_mirror_error("control room");
+                    self.control_room_speakers.set(state.monitor_outputs);
+                    self.control_room_speaker_gains
+                        .set(state.monitor_output_gains);
+                    self.control_room_speaker_index
+                        .set(state.active_output as u32);
+                    self.control_room_cues.set(state.cues);
+                    self.control_room_active_cue.set(state.active_cue);
+                }
+                Err(err) => {
+                    self.note_poll_mirror_error("control room", err.to_string());
+                }
             }
             let devices = parse_audio_devices(&core.list_audio_devices_json());
             self.device_count.set(devices.len() as u32);
             self.audio_devices.set(devices);
-            self.vca_groups.set(
-                serde_json::from_str::<Vec<hirari_core_bridge::project_contracts::VcaGroupContract>>(
-                    &core.get_vca_snapshot_json(),
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .map(|group| (group.id, group.gain, group.track_ids))
-                .collect(),
-            );
+            match HirariAmeApp::try_parse_vca_groups(&core.get_vca_snapshot_json()) {
+                Ok(groups) => {
+                    self.clear_poll_mirror_error("vca groups");
+                    self.vca_groups.set(groups);
+                }
+                Err(err) => {
+                    self.note_poll_mirror_error("vca groups", err.to_string());
+                }
+            }
         }
         // Library imports complete asynchronously; same ticket poll.
         if self.show_sends.get() {
-            let routes_value =
-                serde_json::from_str::<serde_json::Value>(&core.audio_routes_json()).ok();
-            if let Some(routes) = routes_value.as_ref().and_then(|v| v.as_array()) {
-                let source_id = self
-                    .tracks
-                    .get()
-                    .get(self.send_source.get() as usize)
-                    .map(|t| t.id)
-                    .unwrap_or(0);
-                let dest_id = self
-                    .tracks
-                    .get()
-                    .iter()
-                    .filter(|t| t.kind == "Bus" || t.kind == "Aux")
-                    .nth(self.send_dest.get() as usize)
-                    .map(|t| t.id)
-                    .unwrap_or(0);
-                let route = routes.iter().find(|route| {
-                    route
-                        .get("send")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                        && route.get("source_id").and_then(serde_json::Value::as_u64)
-                            == Some(u64::from(source_id))
-                        && route
-                            .get("destination_id")
-                            .and_then(serde_json::Value::as_u64)
-                            == Some(u64::from(dest_id))
-                });
-                if let Some(route) = route {
-                    self.send_enabled.set(true);
-                    if let Some(gain) = route.get("gain").and_then(serde_json::Value::as_f64) {
-                        self.send_gain.set(gain.clamp(0.0, 1.0) as f32);
-                    }
-                    self.send_pre.set(
+            match parse_audio_routes(&core.audio_routes_json()) {
+                Ok(routes) => {
+                    self.clear_poll_mirror_error("send routes");
+                    let source_id = self
+                        .tracks
+                        .get()
+                        .get(self.send_source.get() as usize)
+                        .map(|t| t.id)
+                        .unwrap_or(0);
+                    let dest_id = self
+                        .tracks
+                        .get()
+                        .iter()
+                        .filter(|t| t.kind == "Bus" || t.kind == "Aux")
+                        .nth(self.send_dest.get() as usize)
+                        .map(|t| t.id)
+                        .unwrap_or(0);
+                    let route = routes.iter().find(|route| {
                         route
-                            .get("pre_fader")
+                            .get("send")
                             .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false),
-                    );
-                } else {
-                    self.send_enabled.set(false);
+                            .unwrap_or(false)
+                            && route.get("source_id").and_then(serde_json::Value::as_u64)
+                                == Some(u64::from(source_id))
+                            && route
+                                .get("destination_id")
+                                .and_then(serde_json::Value::as_u64)
+                                == Some(u64::from(dest_id))
+                    });
+                    if let Some(route) = route {
+                        self.send_enabled.set(true);
+                        if let Some(gain) = route.get("gain").and_then(serde_json::Value::as_f64) {
+                            self.send_gain.set(gain.clamp(0.0, 1.0) as f32);
+                        }
+                        self.send_pre.set(
+                            route
+                                .get("pre_fader")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                        );
+                    } else {
+                        self.send_enabled.set(false);
+                    }
+                }
+                Err(err) => {
+                    self.note_poll_mirror_error("send routes", err);
                 }
             }
         }
@@ -500,12 +522,11 @@ impl HirariAmeApp {
 }
 
 impl HirariAmeApp {
-    /// Timed session autosave plus one-time recovery notice. The autosave
-    /// targets a fixed file next to the crash/log directory, so after a crash
-    /// the user has one known place to look and `diagnostics::
-    /// rotate_previous_autosave` preserved the crashed session's copy on the
-    /// next startup.
-    fn poll_autosave(&self, core: &HirariCore) {
+    /// One-time recovery/crash notice surfacing (UI-state only). Split
+    /// from the timed autosave so `poll_engine` can run it before the
+    /// load/backup/freeze early returns; the timed write itself stays
+    /// behind those returns.
+    fn poll_recovery_notice(&self) {
         if !self.recovery_seen.get() {
             if let Some(path) = self.recovery_notice.as_ref() {
                 self.recovery_seen.set(true);
@@ -526,12 +547,44 @@ impl HirariAmeApp {
                 log::warn!("crash report surfaced to the UI: {}", report.display());
             }
         }
-        if std::time::Instant::now() < self.autosave_due.get() {
+    }
+
+    /// Parses a VCA-group snapshot into the rack card's
+    /// `(id, gain, member track ids)` tuples. An associated helper so
+    /// the mixer-snapshot restore site (a closure without `&self`)
+    /// can share the exact same fallible parse.
+    pub(crate) fn try_parse_vca_groups(
+        json: &str,
+    ) -> Result<Vec<(u32, f32, Vec<u32>)>, serde_json::Error> {
+        serde_json::from_str::<Vec<hirari_core_bridge::project_contracts::VcaGroupContract>>(json)
+            .map(|groups| {
+                groups
+                    .into_iter()
+                    .map(|group| (group.id, group.gain, group.track_ids))
+                    .collect()
+            })
+    }
+}
+
+impl HirariAmeApp {
+    /// Timed session autosave. The autosave targets a fixed file next
+    /// to the crash/log directory, so after a crash the user has one
+    /// known place to look and `diagnostics::rotate_previous_autosave`
+    /// preserved the crashed session's copy on the next startup.
+    /// The due instant only advances when a write is actually
+    /// attempted; while an export is busy it is reset to now so the
+    /// next tick retries instead of waiting a full interval.
+    fn poll_autosave(&self, core: &HirariCore) {
+        let now = std::time::Instant::now();
+        if now < self.autosave_due.get() {
             return;
         }
-        self.autosave_due
-            .set(std::time::Instant::now() + AUTOSAVE_INTERVAL);
-        if self.project_dirty() && !self.audio_export_busy() {
+        if self.audio_export_busy() {
+            self.autosave_due.set(now);
+            return;
+        }
+        if self.project_dirty() {
+            self.autosave_due.set(now + AUTOSAVE_INTERVAL);
             self.write_autosave(core, &crate::diagnostics::autosave_path());
         }
     }
@@ -557,6 +610,17 @@ fn update_peak_hold(
             hold
         };
         (hold, age)
+    }
+}
+
+/// Parses `audio_routes_json` into the route list the SENDS card
+/// mirrors. A malformed payload or a non-array top level is an error
+/// so the caller keeps its last good send state.
+fn parse_audio_routes(json: &str) -> Result<Vec<serde_json::Value>, String> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|err| err.to_string())?;
+    match value {
+        serde_json::Value::Array(routes) => Ok(routes),
+        _ => Err("audio routes payload is not an array".to_owned()),
     }
 }
 
@@ -735,6 +799,32 @@ mod peak_hold_tests {
             "decode failure never reached the status line: {:?}",
             app.status.get()
         );
+    }
+
+    #[test]
+    fn try_parse_vca_groups_distinguishes_failure_empty_and_fixture() {
+        use crate::ameui::HirariAmeApp;
+        assert!(HirariAmeApp::try_parse_vca_groups("not json").is_err());
+        assert!(HirariAmeApp::try_parse_vca_groups("[]")
+            .expect("[] must parse")
+            .is_empty());
+        // The engine contract field spellings (id / gain / track_ids).
+        let groups =
+            HirariAmeApp::try_parse_vca_groups(r#"[{"id":3,"gain":0.75,"track_ids":[2,5]}]"#)
+                .expect("fixture must parse");
+        assert_eq!(groups, vec![(3, 0.75, vec![2, 5])]);
+    }
+
+    #[test]
+    fn parse_audio_routes_rejects_non_arrays_and_malformed_payloads() {
+        use super::parse_audio_routes;
+        assert!(parse_audio_routes("not json").is_err());
+        assert!(parse_audio_routes(r#"{"routes":[]}"#).is_err());
+        assert!(parse_audio_routes("[]").expect("[] must parse").is_empty());
+        let routes =
+            parse_audio_routes(r#"[{"send":true,"gain":0.5}]"#).expect("fixture must parse");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["send"], true);
     }
 }
 

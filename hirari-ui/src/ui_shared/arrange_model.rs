@@ -40,10 +40,12 @@ struct CompingSnapshot {
 
 /// Parses `comping_snapshot_json()` once per poll tick, tolerating the
 /// empty-state default (`{"takes":[],"current_comp":[]}`).
+pub fn try_parse_comping_takes(json: &str) -> Result<Vec<CompTake>, serde_json::Error> {
+    serde_json::from_str::<CompingSnapshot>(json).map(|snapshot| snapshot.takes)
+}
+
 pub fn parse_comping_takes(json: &str) -> Vec<CompTake> {
-    serde_json::from_str::<CompingSnapshot>(json)
-        .map(|snapshot| snapshot.takes)
-        .unwrap_or_default()
+    try_parse_comping_takes(json).unwrap_or_default()
 }
 
 /// The active comp's crossfade as a normalized 0..1 value (the
@@ -587,6 +589,133 @@ fn parse_automation(
         .collect()
 }
 
+/// Reduces the native project layout JSON to arrangement lanes. Malformed
+/// input yields `None` (so a poll mirror can keep its last good state);
+/// a well-formed `"[]"` yields `Some(vec![])`. [`parse_arrange_tracks`]
+/// stays the `unwrap_or_default` wrapper for the existing callers.
+pub fn try_parse_arrange_tracks(
+    layout_json: &str,
+    samples_to_beats: impl Fn(u64) -> f64,
+) -> Option<Vec<ArrangeTrack>> {
+    let layouts = serde_json::from_str::<Vec<TrackLayout>>(layout_json).ok()?;
+    Some(
+        layouts
+            .into_iter()
+            .enumerate()
+            .map(|(index, layout)| {
+                let volume_automation =
+                    parse_automation(layout.volume_automation, &samples_to_beats, 0.0, 2.0);
+                let pan_automation =
+                    parse_automation(layout.pan_automation, &samples_to_beats, -1.0, 1.0);
+                let clips = layout
+                    .regions
+                    .into_iter()
+                    .filter(|region| region.id != 0 && region.len != 0)
+                    .map(|region| {
+                        let name = display_region_name(&region.name);
+                        let start_beat = samples_to_beats(region.start);
+                        let loop_count = region.loop_count.max(1);
+                        let total_length = region.len.saturating_mul(u64::from(loop_count));
+                        let end_beat = samples_to_beats(region.start.saturating_add(total_length));
+                        ArrangeClip {
+                            id: region.id as i32,
+                            name,
+                            start_beat: start_beat.max(0.0) as f32,
+                            length_beats: (end_beat - start_beat).max(0.0) as f32,
+                            midi: false,
+                            midi_onsets: None,
+                            sync_group: region.sync_group,
+                            // Same trim-fraction formulas as the track
+                            // sync, so both surfaces trim the same window.
+                            trim_start: if region.base_length == 0 {
+                                0.0
+                            } else {
+                                region
+                                    .source_offset
+                                    .saturating_sub(region.base_source_offset)
+                                    as f32
+                                    / region.base_length as f32
+                            },
+                            trim_end: if region.base_length == 0 {
+                                1.0
+                            } else {
+                                (region
+                                    .source_offset
+                                    .saturating_sub(region.base_source_offset)
+                                    .saturating_add(if region.source_length == 0 {
+                                        region.len
+                                    } else {
+                                        region.source_length
+                                    })) as f32
+                                    / region.base_length as f32
+                            },
+                            reverse: region.reverse,
+                            fade_in: if region.len == 0 {
+                                0.0
+                            } else {
+                                region.fade_in_samples as f32 / region.len as f32
+                            },
+                            fade_out: if region.len == 0 {
+                                0.0
+                            } else {
+                                region.fade_out_samples as f32 / region.len as f32
+                            },
+                            fade_in_shape: region.fade_in_shape,
+                            fade_out_shape: region.fade_out_shape,
+                            pitch_semitones: region.pitch_semitones,
+                            warp_ratio: region.warp_ratio,
+                            pitch_preserve_warp: region.pitch_preserve_warp,
+                            loop_count,
+                            gain: region.clip_gain.clamp(0.0, 2.0),
+                            muted: region.muted,
+                            locked: region.locked,
+                            warp_markers: region
+                                .warp_markers
+                                .iter()
+                                .map(|marker| (marker.source_sample, marker.timeline_sample))
+                                .collect(),
+                            source_length: region.source_length,
+                        }
+                    })
+                    .collect();
+                ArrangeTrack {
+                    id: layout.id,
+                    name: layout.name,
+                    kind: layout.track_type,
+                    color: track_color(index),
+                    clips,
+                    volume: layout.volume,
+                    pan: layout.pan,
+                    muted: layout.mute,
+                    solo: layout.solo,
+                    record_armed: layout.record_armed,
+                    phase_inverted: layout.phase_invert,
+                    delay_samples: layout.track_delay_samples,
+                    expression_map: layout.expression_map,
+                    plugin_types: layout.plugin_types,
+                    plugin_bypass: layout.plugin_bypass,
+                    volume_automation,
+                    pan_automation,
+                    plugin_automation: layout
+                        .plugin_automation
+                        .into_iter()
+                        .map(|lane| PluginAutoLane {
+                            plugin_index: lane.plugin_index,
+                            parameter_id: lane.parameter_id,
+                            points: parse_automation(
+                                lane.points,
+                                |sample| samples_to_beats(sample),
+                                0.0,
+                                1.0,
+                            ),
+                        })
+                        .collect(),
+                }
+            })
+            .collect(),
+    )
+}
+
 /// Reduces the native project layout JSON to arrangement lanes. Malformed or
 /// empty input yields no tracks; the caller keeps its last snapshot in that
 /// case rather than blanking the arranger during startup/offline states.
@@ -594,123 +723,7 @@ pub fn parse_arrange_tracks(
     layout_json: &str,
     samples_to_beats: impl Fn(u64) -> f64,
 ) -> Vec<ArrangeTrack> {
-    let Ok(layouts) = serde_json::from_str::<Vec<TrackLayout>>(layout_json) else {
-        return Vec::new();
-    };
-    layouts
-        .into_iter()
-        .enumerate()
-        .map(|(index, layout)| {
-            let volume_automation =
-                parse_automation(layout.volume_automation, &samples_to_beats, 0.0, 2.0);
-            let pan_automation =
-                parse_automation(layout.pan_automation, &samples_to_beats, -1.0, 1.0);
-            let clips = layout
-                .regions
-                .into_iter()
-                .filter(|region| region.id != 0 && region.len != 0)
-                .map(|region| {
-                    let name = display_region_name(&region.name);
-                    let start_beat = samples_to_beats(region.start);
-                    let loop_count = region.loop_count.max(1);
-                    let total_length = region.len.saturating_mul(u64::from(loop_count));
-                    let end_beat = samples_to_beats(region.start.saturating_add(total_length));
-                    ArrangeClip {
-                        id: region.id as i32,
-                        name,
-                        start_beat: start_beat.max(0.0) as f32,
-                        length_beats: (end_beat - start_beat).max(0.0) as f32,
-                        midi: false,
-                        midi_onsets: None,
-                        sync_group: region.sync_group,
-                        // Same trim-fraction formulas as the track
-                        // sync, so both surfaces trim the same window.
-                        trim_start: if region.base_length == 0 {
-                            0.0
-                        } else {
-                            region
-                                .source_offset
-                                .saturating_sub(region.base_source_offset)
-                                as f32
-                                / region.base_length as f32
-                        },
-                        trim_end: if region.base_length == 0 {
-                            1.0
-                        } else {
-                            (region
-                                .source_offset
-                                .saturating_sub(region.base_source_offset)
-                                .saturating_add(if region.source_length == 0 {
-                                    region.len
-                                } else {
-                                    region.source_length
-                                })) as f32
-                                / region.base_length as f32
-                        },
-                        reverse: region.reverse,
-                        fade_in: if region.len == 0 {
-                            0.0
-                        } else {
-                            region.fade_in_samples as f32 / region.len as f32
-                        },
-                        fade_out: if region.len == 0 {
-                            0.0
-                        } else {
-                            region.fade_out_samples as f32 / region.len as f32
-                        },
-                        fade_in_shape: region.fade_in_shape,
-                        fade_out_shape: region.fade_out_shape,
-                        pitch_semitones: region.pitch_semitones,
-                        warp_ratio: region.warp_ratio,
-                        pitch_preserve_warp: region.pitch_preserve_warp,
-                        loop_count,
-                        gain: region.clip_gain.clamp(0.0, 2.0),
-                        muted: region.muted,
-                        locked: region.locked,
-                        warp_markers: region
-                            .warp_markers
-                            .iter()
-                            .map(|marker| (marker.source_sample, marker.timeline_sample))
-                            .collect(),
-                        source_length: region.source_length,
-                    }
-                })
-                .collect();
-            ArrangeTrack {
-                id: layout.id,
-                name: layout.name,
-                kind: layout.track_type,
-                color: track_color(index),
-                clips,
-                volume: layout.volume,
-                pan: layout.pan,
-                muted: layout.mute,
-                solo: layout.solo,
-                record_armed: layout.record_armed,
-                phase_inverted: layout.phase_invert,
-                delay_samples: layout.track_delay_samples,
-                expression_map: layout.expression_map,
-                plugin_types: layout.plugin_types,
-                plugin_bypass: layout.plugin_bypass,
-                volume_automation,
-                pan_automation,
-                plugin_automation: layout
-                    .plugin_automation
-                    .into_iter()
-                    .map(|lane| PluginAutoLane {
-                        plugin_index: lane.plugin_index,
-                        parameter_id: lane.parameter_id,
-                        points: parse_automation(
-                            lane.points,
-                            |sample| samples_to_beats(sample),
-                            0.0,
-                            1.0,
-                        ),
-                    })
-                    .collect(),
-            }
-        })
-        .collect()
+    try_parse_arrange_tracks(layout_json, samples_to_beats).unwrap_or_default()
 }
 
 /// Region snapshots often use the source path as their default label. Keep
@@ -732,7 +745,7 @@ fn display_region_name(name: &str) -> String {
 /// Parses the engine marker snapshot, dropping invalid rows. A missing or
 /// malformed `color` falls back to the same default as the marker sync
 /// uses, rather than discarding the whole snapshot.
-pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
+pub fn try_parse_markers(markers_json: &str) -> Option<Vec<ArrangeMarker>> {
     #[derive(Deserialize)]
     struct MarkerLayout {
         id: u32,
@@ -743,9 +756,7 @@ pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
         #[serde(default)]
         end_beat: Option<f64>,
     }
-    let Ok(markers) = serde_json::from_str::<Vec<MarkerLayout>>(markers_json) else {
-        return Vec::new();
-    };
+    let markers = serde_json::from_str::<Vec<MarkerLayout>>(markers_json).ok()?;
     let mut markers = markers
         .into_iter()
         .filter(|marker| marker.id != 0 && marker.beat.is_finite() && marker.beat >= 0.0)
@@ -767,7 +778,11 @@ pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
         })
         .collect::<Vec<_>>();
     markers.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-    markers
+    Some(markers)
+}
+
+pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
+    try_parse_markers(markers_json).unwrap_or_default()
 }
 
 /// One persisted arranger section as the UI sees it: beats, not samples.
@@ -781,10 +796,10 @@ pub struct ArrangeSection {
 
 /// Parses the engine arranger-section snapshot into beat-space segments,
 /// dropping invalid rows.
-pub fn parse_arranger_sections(
+pub fn try_parse_arranger_sections(
     sections_json: &str,
     samples_to_beats: impl Fn(u64) -> f64,
-) -> Vec<ArrangeSection> {
+) -> Option<Vec<ArrangeSection>> {
     #[derive(Deserialize)]
     struct SectionLayout {
         id: u32,
@@ -792,23 +807,30 @@ pub fn parse_arranger_sections(
         start_sample: u64,
         end_sample: u64,
     }
-    let Ok(sections) = serde_json::from_str::<Vec<SectionLayout>>(sections_json) else {
-        return Vec::new();
-    };
-    sections
-        .into_iter()
-        .filter(|section| section.id != 0 && section.end_sample > section.start_sample)
-        .map(|section| {
-            let start_beat = samples_to_beats(section.start_sample);
-            let end_beat = samples_to_beats(section.end_sample);
-            ArrangeSection {
-                id: section.id,
-                name: section.name,
-                start_beat: start_beat.max(0.0) as f32,
-                end_beat: end_beat.max(0.0) as f32,
-            }
-        })
-        .collect()
+    let sections = serde_json::from_str::<Vec<SectionLayout>>(sections_json).ok()?;
+    Some(
+        sections
+            .into_iter()
+            .filter(|section| section.id != 0 && section.end_sample > section.start_sample)
+            .map(|section| {
+                let start_beat = samples_to_beats(section.start_sample);
+                let end_beat = samples_to_beats(section.end_sample);
+                ArrangeSection {
+                    id: section.id,
+                    name: section.name,
+                    start_beat: start_beat.max(0.0) as f32,
+                    end_beat: end_beat.max(0.0) as f32,
+                }
+            })
+            .collect(),
+    )
+}
+
+pub fn parse_arranger_sections(
+    sections_json: &str,
+    samples_to_beats: impl Fn(u64) -> f64,
+) -> Vec<ArrangeSection> {
+    try_parse_arranger_sections(sections_json, samples_to_beats).unwrap_or_default()
 }
 
 /// The furthest clip end across all lanes, used to size the timeline.

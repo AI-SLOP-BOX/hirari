@@ -83,6 +83,15 @@ fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: Sta
 }
 
 impl HirariAmeApp {
+    /// Claims the one background ticker thread: the first caller
+    /// wins and every later claim fails (never reset), so a repeated
+    /// `on_event_loop_ready` cannot spawn duplicate tickers.
+    pub(in crate::ameui) fn claim_ticker(&self) -> bool {
+        !self
+            .ticker_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
     pub(in crate::ameui) fn arrange_desk_widths(&self) -> (u32, u32, u32) {
         let width = self.viewport_width.get();
         let browser = (width * 143 / 1000).clamp(132, 224);
@@ -1567,6 +1576,9 @@ impl App for HirariAmeApp {
     }
 
     fn on_event_loop_ready(&mut self, sender: AppEventSender) {
+        if !self.claim_ticker() {
+            return;
+        }
         // The ticker never touches the engine; it only nudges the UI thread.
         // When the loop closes the proxy disconnects and `send` returns false.
         std::thread::spawn(move || {

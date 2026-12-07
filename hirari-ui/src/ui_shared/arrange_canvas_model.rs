@@ -356,6 +356,13 @@ pub(crate) fn parse_midi_notes_with_onsets(
     notes_json: &str,
     samples_to_beats: impl Fn(u64) -> f64,
 ) -> Vec<(PianoNote, u64)> {
+    try_parse_midi_notes_with_onsets(notes_json, samples_to_beats).unwrap_or_default()
+}
+
+pub(crate) fn try_parse_midi_notes_with_onsets(
+    notes_json: &str,
+    samples_to_beats: impl Fn(u64) -> f64,
+) -> Option<Vec<(PianoNote, u64)>> {
     fn default_vibrato_rate() -> u16 {
         5_000
     }
@@ -395,9 +402,7 @@ pub(crate) fn parse_midi_notes_with_onsets(
         #[serde(default = "default_repeat_count")]
         repeat_count: u16,
     }
-    let Ok(layouts) = serde_json::from_str::<Vec<NoteLayout>>(notes_json) else {
-        return Vec::new();
-    };
+    let layouts = serde_json::from_str::<Vec<NoteLayout>>(notes_json).ok()?;
     let mut notes = layouts
         .into_iter()
         .filter_map(|layout| {
@@ -436,7 +441,7 @@ pub(crate) fn parse_midi_notes_with_onsets(
             .then_with(|| a.0.start_beat.total_cmp(&b.0.start_beat))
             .then_with(|| a.0.pitch.cmp(&b.0.pitch))
     });
-    notes
+    Some(notes)
 }
 
 /// Index (into `notes`) of the note under a canvas point, if any.

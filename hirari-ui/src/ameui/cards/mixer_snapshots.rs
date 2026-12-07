@@ -31,16 +31,21 @@ impl HirariAmeApp {
                         .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
                         .unwrap_or(false);
                     if ok {
-                        restore_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                        restore_vca.set(
-                            serde_json::from_str::<
-                                Vec<hirari_core_bridge::project_contracts::VcaGroupContract>,
-                            >(&core.get_vca_snapshot_json())
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|group| (group.id, group.gain, group.track_ids))
-                            .collect(),
-                        );
+                        // Parse the VCA snapshot before touching either
+                        // mirror: a bad payload keeps the current desk
+                        // state and surfaces through the status line
+                        // instead of blanking the groups.
+                        match HirariAmeApp::try_parse_vca_groups(&core.get_vca_snapshot_json()) {
+                            Ok(groups) => {
+                                restore_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                                restore_vca.set(groups);
+                            }
+                            Err(err) => {
+                                restore_status
+                                    .set(format!("MIXER SNAPSHOT FAILED: vca groups: {err}"));
+                                return;
+                            }
+                        }
                     }
                     restore_status.set(if ok {
                         format!("MIXER SNAPSHOT {index} RESTORED")

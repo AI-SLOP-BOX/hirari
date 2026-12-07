@@ -70,12 +70,11 @@ use crate::ui_shared::arrange_model::{
     arrange_canvas_geometry, arrangement_measure_starts, arrangement_timeline_end, clip_at,
     clip_fade_handle_at, clip_gain_handle_at, clip_gain_line_y, cycle_range_from_drag,
     last_clip_end, midi_pitch_label, note_at, parse_arrange_tracks, parse_audio_devices,
-    parse_comping_crossfade, parse_comping_takes, parse_markers, parse_midi_notes,
-    parse_preview_catalog, parse_track_stacks, piano_roll_geometry, plugin_name, snap_beats,
-    time_signature_at, trim_edge_at, valid_time_signatures, visible_arrange_tracks,
-    ArrangeCanvasGeometry, ArrangeMarker, ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake,
-    LibraryAsset, MeasureStart, PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX,
-    ARRANGE_ZOOM_MIN,
+    parse_comping_crossfade, parse_markers, parse_midi_notes, parse_preview_catalog,
+    parse_track_stacks, piano_roll_geometry, plugin_name, snap_beats, time_signature_at,
+    trim_edge_at, valid_time_signatures, visible_arrange_tracks, ArrangeCanvasGeometry,
+    ArrangeMarker, ArrangeTrack, AudioDevice, ClipFadeEdge, CompTake, LibraryAsset, MeasureStart,
+    PianoNote, PianoRollGeometry, TrimEdge, ARRANGE_ZOOM_MAX, ARRANGE_ZOOM_MIN,
 };
 use crate::ui_shared::gpu_canvas::PlotFrameStore;
 use crate::ui_shared::moufu_connection::{load_moufu_address, save_moufu_address};
@@ -407,6 +406,9 @@ pub struct HirariAmeApp {
         Option<String>,
     )>,
     transport_feedback: State<Option<String>>,
+    /// Last poll-mirror parse error per source, so a repeated failure is
+    /// surfaced only once (see `note_poll_mirror_error`).
+    poll_mirror_errors: RefCell<HashMap<&'static str, String>>,
     /// Transport readout mode: bars/beat/tick (false) or minutes:seconds
     /// (true, tempo-map accurate). Clicking the readout toggles it.
     transport_time_seconds: State<bool>,
@@ -628,6 +630,7 @@ pub struct HirariAmeApp {
     /// poll via `core.load_video`.
     pending_video_load: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     moufu_has_outbound: std::sync::atomic::AtomicBool,
+    ticker_started: std::sync::atomic::AtomicBool,
     /// Moufu card toggle.
     show_moufu: State<bool>,
     /// Selected tempo-event index in the engine's tempo map.
@@ -903,6 +906,9 @@ pub struct HirariAmeApp {
     dirty_piano: Cell<(u32, u64)>,
     dirty_layout: Cell<u64>,
     dirty_layout_seen: Cell<u64>,
+    /// Layout revision of the last published arrange state; an empty
+    /// parse at this same revision keeps the last good tracks.
+    arrange_layout_revision: Cell<u64>,
     /// In-flight dropped-file audio import: (ticket, path, track).
     pending_import: Option<(u64, String, u32)>,
     /// Library import ticket slot (dialog/async path shares the poll).
@@ -1015,6 +1021,7 @@ pub fn create_app(
         recording_processing: context.state(false),
         pending_recording: None,
         transport_feedback: context.state(None),
+        poll_mirror_errors: RefCell::new(HashMap::new()),
         transport_time_seconds: context.state(false),
         loop_enabled: context.state(false),
         arranger_sections: context.state(Vec::<ArrangeSection>::new()),
@@ -1168,6 +1175,7 @@ pub fn create_app(
         moufu_remote_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
         pending_video_load: std::sync::Arc::new(std::sync::Mutex::new(None)),
         moufu_has_outbound: std::sync::atomic::AtomicBool::new(false),
+        ticker_started: std::sync::atomic::AtomicBool::new(false),
         show_moufu: context.state(false),
         tempo_event_selected: context.state(0u32),
         tempo_event_ramp: context.state(true),
@@ -1330,6 +1338,7 @@ pub fn create_app(
         dirty_piano: Cell::new((0, 424_242)),
         dirty_layout: Cell::new(424_242),
         dirty_layout_seen: Cell::new(424_243),
+        arrange_layout_revision: Cell::new(0),
         pending_import: None,
         midi_input_started: false,
         midi_running_status: HashMap::new(),
