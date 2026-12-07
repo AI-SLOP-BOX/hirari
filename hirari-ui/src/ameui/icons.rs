@@ -130,7 +130,7 @@ pub(crate) fn tinted_icon(name: &str, color: [u8; 3]) -> View {
     let accent = format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
     let source = source
         .replace("#e7e9eb", &accent)
-        .replace("#b9acff", &accent);
+        .replace("#4d8dd9", &accent);
     View::Svg {
         source,
         width: 20,

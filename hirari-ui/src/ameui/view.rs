@@ -1528,30 +1528,28 @@ impl App for HirariAmeApp {
     }
 
     fn theme(&self) -> Theme {
-        let mut theme = Theme::dark().with_accent(Color::from_rgb8(153, 133, 245));
-        // Sampled from the generated DAW reference's exposed top-level
-        // background pixels (RGB 18, 16, 28); this is the base layer only.
-        theme.background = Color::from_rgb8(18, 16, 28);
-        // Sampled from the generated reference's mixer-channel surface.
-        theme.surface = Color::from_rgb8(25, 24, 38);
-        // Sampled from the muted violet edge used around the reference's major panels.
-        theme.surface_border = Color::from_rgb8(43, 39, 59);
-        theme.text = Color::from_rgb8(241, 239, 251);
-        theme.secondary_text = Color::from_rgb8(165, 162, 190);
-        theme.placeholder_text = Color::from_rgb8(112, 109, 141);
+        // Professional neutral dark palette (graphite surfaces, steel-blue
+        // accent, tight radii) in the commercial-DAW register; replaces
+        // the earlier violet sampled reference.
+        let mut theme = Theme::dark().with_accent(Color::from_rgb8(77, 141, 217));
+        theme.background = Color::from_rgb8(24, 25, 27);
+        theme.surface = Color::from_rgb8(33, 34, 38);
+        theme.surface_border = Color::from_rgb8(52, 54, 60);
+        theme.text = Color::from_rgb8(232, 233, 235);
+        theme.secondary_text = Color::from_rgb8(158, 161, 168);
+        theme.placeholder_text = Color::from_rgb8(105, 108, 115);
         // Match the compact reference labels and keep browser search text
         // from crowding its leading SVG icon.
         theme.body_font_size = 12.0;
-        theme.secondary_button = Color::from_rgb8(35, 34, 57);
-        theme.secondary_button_hover = Color::from_rgb8(49, 47, 76);
-        theme.secondary_button_pressed = Color::from_rgb8(60, 57, 91);
-        theme.secondary_button_text = Color::from_rgb8(232, 229, 246);
-        theme.input_background = Color::from_rgb8(17, 17, 32);
-        // Sampled from the reference browser's search-field enclosure.
-        theme.input_border = Color::from_rgb8(39, 36, 54);
-        theme.panel_radius = 16.0;
-        theme.control_radius = 9.0;
-        theme.input_radius = 10.0;
+        theme.secondary_button = Color::from_rgb8(44, 45, 50);
+        theme.secondary_button_hover = Color::from_rgb8(56, 58, 64);
+        theme.secondary_button_pressed = Color::from_rgb8(70, 72, 80);
+        theme.secondary_button_text = Color::from_rgb8(230, 231, 234);
+        theme.input_background = Color::from_rgb8(20, 21, 24);
+        theme.input_border = Color::from_rgb8(52, 54, 60);
+        theme.panel_radius = 8.0;
+        theme.control_radius = 6.0;
+        theme.input_radius = 6.0;
         theme.panel_padding_x = 20.0;
         theme.panel_padding_y = 15.0;
         theme
