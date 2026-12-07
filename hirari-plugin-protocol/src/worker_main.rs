@@ -55,6 +55,13 @@ extern "C" {
         lowest: *mut u32,
         highest: *mut u32,
     ) -> bool;
+    fn hirari_worker_vst3_ara_probe_session(
+        path: *const c_char,
+        out_id: *mut c_char,
+        capacity: u32,
+        lowest: *mut u32,
+        highest: *mut u32,
+    ) -> bool;
 }
 use crate::clap_events::{
     configure_plugin_io, hirari_clap_input_context_create, hirari_clap_input_context_destroy,
@@ -364,6 +371,7 @@ fn json_escape(text: &str) -> String {
 fn probe_print(
     parameters: &[crate::mailbox::PluginParameterInfo],
     ara_factory: Option<(&str, u32, u32)>,
+    ara_session_bound: bool,
 ) -> bool {
     let mut line = String::from("{\"parameters\":[");
     for (index, info) in parameters.iter().enumerate() {
@@ -404,6 +412,9 @@ fn probe_print(
             lowest,
             highest,
         ));
+        if ara_session_bound {
+            line.push_str(",\"ara_session\":\"bound\"");
+        }
     }
     line.push_str("}\n");
     unsafe { write_all(1, line.as_bytes()) }
@@ -415,6 +426,7 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     let mut midi_instrument = false;
     let mut parameters: Vec<crate::mailbox::PluginParameterInfo> = Vec::new();
     let mut ara_factory: Option<(String, u32, u32)> = None;
+    let mut ara_session_bound = false;
     if lower.ends_with(".vst3") {
         #[cfg(vst3_sdk)]
         unsafe {
@@ -441,7 +453,10 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                 &mut lowest,
                 &mut highest,
             ) {
-                let end = id_buffer.iter().position(|byte| *byte == 0).unwrap_or(id_buffer.len());
+                let end = id_buffer
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(id_buffer.len());
                 ara_factory = Some((
                     String::from_utf8_lossy(&id_buffer[..end]).into_owned(),
                     lowest,
@@ -449,6 +464,18 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                 ));
             }
             hirari_worker_vst3_destroy(instance);
+            if ara_factory.is_some() {
+                let mut id_buffer = [0u8; 128];
+                let mut lowest = 0u32;
+                let mut highest = 0u32;
+                ara_session_bound = hirari_worker_vst3_ara_probe_session(
+                    cpath.as_ptr(),
+                    id_buffer.as_mut_ptr() as *mut c_char,
+                    id_buffer.len() as u32,
+                    &mut lowest,
+                    &mut highest,
+                );
+            }
         }
         #[cfg(not(vst3_sdk))]
         {
@@ -511,6 +538,7 @@ unsafe fn run_params_probe(path: &str) -> i32 {
         ara_factory
             .as_ref()
             .map(|(id, lowest, highest)| (id.as_str(), *lowest, *highest)),
+        ara_session_bound,
     ) {
         0
     } else {

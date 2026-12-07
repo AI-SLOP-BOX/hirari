@@ -35,6 +35,172 @@
 #include "ARAVST3.h"
 #endif
 
+#if defined(HIRARI_HAS_ARA_SDK)
+namespace {
+
+// Minimal ARA host controller tables for the session probe, modeled on
+// the official MiniHost example: silent audio access, stub archiving,
+// fixed 120 bpm / 4-4 musical context content, no-op model updates.
+// Real region audio bridging replaces the silent reader later.
+constexpr ARA::ARASize kAraFakeSourceSamples = 240000; // 5 s at 48 kHz
+constexpr double kAraFakeSourceRate = 48000.0;
+
+ARA::ARAAudioReaderHostRef ARA_CALL araCreateAudioReader(
+    ARA::ARAAudioAccessControllerHostRef, ARA::ARAAudioSourceHostRef, ARA::ARABool use64BitSamples) {
+    return use64BitSamples ? reinterpret_cast<ARA::ARAAudioReaderHostRef>(21)
+                           : reinterpret_cast<ARA::ARAAudioReaderHostRef>(20);
+}
+
+ARA::ARABool ARA_CALL araReadAudioSamples(ARA::ARAAudioAccessControllerHostRef,
+                                          ARA::ARAAudioReaderHostRef readerRef,
+                                          ARA::ARASamplePosition,
+                                          ARA::ARASampleCount samplesPerChannel,
+                                          void* const buffers[]) {
+    if (!buffers || !buffers[0]) return ARA::kARAFalse;
+    const bool is64Bit = readerRef == reinterpret_cast<ARA::ARAAudioReaderHostRef>(21);
+    std::memset(buffers[0], 0,
+                static_cast<size_t>(samplesPerChannel) * (is64Bit ? sizeof(double) : sizeof(float)));
+    return ARA::kARATrue;
+}
+
+void ARA_CALL araDestroyAudioReader(ARA::ARAAudioAccessControllerHostRef,
+                                    ARA::ARAAudioReaderHostRef) {}
+
+const ARA::ARAAudioAccessControllerInterface kAraAudioAccessInterface = {
+    ARA_IMPLEMENTED_STRUCT_SIZE(ARAAudioAccessControllerInterface, destroyAudioReader),
+    &araCreateAudioReader, &araReadAudioSamples, &araDestroyAudioReader};
+
+ARA::ARASize ARA_CALL araGetArchiveSize(ARA::ARAArchivingControllerHostRef,
+                                        ARA::ARAArchiveReaderHostRef) {
+    return 0;
+}
+
+ARA::ARABool ARA_CALL araReadBytesFromArchive(ARA::ARAArchivingControllerHostRef,
+                                              ARA::ARAArchiveReaderHostRef, ARA::ARASize position,
+                                              ARA::ARASize length, ARA::ARAByte buffer[]) {
+    std::memset(&buffer[position], 0, length);
+    return ARA::kARAFalse;
+}
+
+ARA::ARABool ARA_CALL araWriteBytesToArchive(ARA::ARAArchivingControllerHostRef,
+                                             ARA::ARAArchiveWriterHostRef, ARA::ARASize,
+                                             ARA::ARASize, const ARA::ARAByte[]) {
+    return ARA::kARATrue;
+}
+
+void ARA_CALL araNotifyArchivingProgress(ARA::ARAArchivingControllerHostRef, float) {}
+void ARA_CALL araNotifyUnarchivingProgress(ARA::ARAArchivingControllerHostRef, float) {}
+
+ARA::ARAPersistentID ARA_CALL araGetDocumentArchiveID(ARA::ARAArchivingControllerHostRef,
+                                                      ARA::ARAArchiveReaderHostRef) {
+    return nullptr;
+}
+
+const ARA::ARAArchivingControllerInterface kAraArchivingInterface = {
+    ARA_IMPLEMENTED_STRUCT_SIZE(ARAArchivingControllerInterface, getDocumentArchiveID),
+    &araGetArchiveSize, &araReadBytesFromArchive, &araWriteBytesToArchive,
+    &araNotifyArchivingProgress, &araNotifyUnarchivingProgress, &araGetDocumentArchiveID};
+
+const ARA::ARAContentBarSignature kAraSignature{4, 4, 0.0};
+const ARA::ARAContentTempoEntry kAraTempoPoints[2] = {{0.0, 0.0}, {0.5, 1.0}};
+
+ARA::ARABool ARA_CALL araIsMusicalContextContentAvailable(
+    ARA::ARAContentAccessControllerHostRef, ARA::ARAMusicalContextHostRef, ARA::ARAContentType type) {
+    return (type == ARA::kARAContentTypeTempoEntries ||
+            type == ARA::kARAContentTypeBarSignatures)
+               ? ARA::kARATrue
+               : ARA::kARAFalse;
+}
+
+ARA::ARAContentGrade ARA_CALL araGetMusicalContextContentGrade(
+    ARA::ARAContentAccessControllerHostRef, ARA::ARAMusicalContextHostRef, ARA::ARAContentType type) {
+    return (type == ARA::kARAContentTypeTempoEntries ||
+            type == ARA::kARAContentTypeBarSignatures)
+               ? ARA::kARAContentGradeAdjusted
+               : ARA::kARAContentGradeInitial;
+}
+
+ARA::ARAContentReaderHostRef ARA_CALL araCreateMusicalContextContentReader(
+    ARA::ARAContentAccessControllerHostRef, ARA::ARAMusicalContextHostRef, ARA::ARAContentType type,
+    const ARA::ARAContentTimeRange*) {
+    if (type == ARA::kARAContentTypeTempoEntries)
+        return reinterpret_cast<ARA::ARAContentReaderHostRef>(30);
+    if (type == ARA::kARAContentTypeBarSignatures)
+        return reinterpret_cast<ARA::ARAContentReaderHostRef>(31);
+    return nullptr;
+}
+
+ARA::ARABool ARA_CALL araIsAudioSourceContentAvailable(ARA::ARAContentAccessControllerHostRef,
+                                                       ARA::ARAAudioSourceHostRef,
+                                                       ARA::ARAContentType) {
+    return ARA::kARAFalse;
+}
+
+ARA::ARAContentGrade ARA_CALL araGetAudioSourceContentGrade(ARA::ARAContentAccessControllerHostRef,
+                                                             ARA::ARAAudioSourceHostRef,
+                                                             ARA::ARAContentType) {
+    return ARA::kARAContentGradeInitial;
+}
+
+ARA::ARAContentReaderHostRef ARA_CALL araCreateAudioSourceContentReader(
+    ARA::ARAContentAccessControllerHostRef, ARA::ARAAudioSourceHostRef, ARA::ARAContentType,
+    const ARA::ARAContentTimeRange*) {
+    return nullptr;
+}
+
+ARA::ARAInt32 ARA_CALL araGetContentReaderEventCount(ARA::ARAContentAccessControllerHostRef,
+                                                     ARA::ARAContentReaderHostRef readerRef) {
+    if (readerRef == reinterpret_cast<ARA::ARAContentReaderHostRef>(30)) return 2;
+    if (readerRef == reinterpret_cast<ARA::ARAContentReaderHostRef>(31)) return 1;
+    return 0;
+}
+
+const void* ARA_CALL araGetContentReaderDataForEvent(ARA::ARAContentAccessControllerHostRef,
+                                                     ARA::ARAContentReaderHostRef readerRef,
+                                                     ARA::ARAInt32 eventIndex) {
+    if (readerRef == reinterpret_cast<ARA::ARAContentReaderHostRef>(30))
+        return &kAraTempoPoints[eventIndex];
+    if (readerRef == reinterpret_cast<ARA::ARAContentReaderHostRef>(31))
+        return &kAraSignature;
+    return nullptr;
+}
+
+void ARA_CALL araDestroyContentReader(ARA::ARAContentAccessControllerHostRef,
+                                      ARA::ARAContentReaderHostRef) {}
+
+const ARA::ARAContentAccessControllerInterface kAraContentAccessInterface = {
+    ARA_IMPLEMENTED_STRUCT_SIZE(ARAContentAccessControllerInterface, destroyContentReader),
+    &araIsMusicalContextContentAvailable, &araGetMusicalContextContentGrade,
+    &araCreateMusicalContextContentReader, &araIsAudioSourceContentAvailable,
+    &araGetAudioSourceContentGrade, &araCreateAudioSourceContentReader,
+    &araGetContentReaderEventCount, &araGetContentReaderDataForEvent, &araDestroyContentReader};
+
+void ARA_CALL araNotifyAnalysisProgress(ARA::ARAModelUpdateControllerHostRef,
+                                        ARA::ARAAudioSourceHostRef, ARA::ARAAnalysisProgressState,
+                                        float) {}
+void ARA_CALL araNotifyAudioSourceContentChanged(ARA::ARAModelUpdateControllerHostRef,
+                                                 ARA::ARAAudioSourceHostRef,
+                                                 const ARA::ARAContentTimeRange*,
+                                                 ARA::ARAContentUpdateFlags) {}
+void ARA_CALL araNotifyAudioModificationContentChanged(ARA::ARAModelUpdateControllerHostRef,
+                                                       ARA::ARAAudioModificationHostRef,
+                                                       const ARA::ARAContentTimeRange*,
+                                                       ARA::ARAContentUpdateFlags) {}
+void ARA_CALL araNotifyPlaybackRegionContentChanged(ARA::ARAModelUpdateControllerHostRef,
+                                                    ARA::ARAPlaybackRegionHostRef,
+                                                    const ARA::ARAContentTimeRange*,
+                                                    ARA::ARAContentUpdateFlags) {}
+void ARA_CALL araNotifyDocumentDataChanged(ARA::ARAModelUpdateControllerHostRef) {}
+
+const ARA::ARAModelUpdateControllerInterface kAraModelUpdateInterface = {
+    ARA_IMPLEMENTED_STRUCT_SIZE(ARAModelUpdateControllerInterface, notifyDocumentDataChanged),
+    &araNotifyAnalysisProgress, &araNotifyAudioSourceContentChanged,
+    &araNotifyAudioModificationContentChanged, &araNotifyPlaybackRegionContentChanged,
+    &araNotifyDocumentDataChanged};
+
+} // namespace
+#endif
+
 namespace Hirari::Core::Plugins::SandboxVST3 {
 
 class Runtime final {
@@ -45,6 +211,10 @@ public:
     ~Runtime() { shutdown(); }
 
     bool load(const char* path, double sampleRate, uint32_t maxFrames) {
+        return loadInternal(path, sampleRate, maxFrames, true);
+    }
+
+    bool loadInternal(const char* path, double sampleRate, uint32_t maxFrames, bool activate) {
         shutdown();
         m_error.clear();
         if (!path || *path == '\0' || !std::isfinite(sampleRate) || sampleRate <= 0.0 || maxFrames == 0)
@@ -75,6 +245,11 @@ public:
 
         m_sampleRate = sampleRate;
         m_maxFrames = maxFrames;
+        if (!activate) {
+            // ARA sessions bind before the first setActive (see
+            // IPlugInEntryPoint2::bindToDocumentControllerWithRoles).
+            return true;
+        }
         for (int32_t bus = 0; bus < m_component->getBusCount(Steinberg::Vst::kAudio, Steinberg::Vst::kInput); ++bus)
             m_component->activateBus(Steinberg::Vst::kAudio, Steinberg::Vst::kInput, bus, true);
         for (int32_t bus = 0; bus < m_component->getBusCount(Steinberg::Vst::kAudio, Steinberg::Vst::kOutput); ++bus)
@@ -102,14 +277,8 @@ public:
     // non-ARA plug-ins (and when built without the ARA headers).
     bool araFactoryInfo(std::string& factoryId, uint32_t& lowest, uint32_t& highest) {
 #if defined(HIRARI_HAS_ARA_SDK)
-        if (!m_component) return false;
-        ARA::IPlugInEntryPoint* rawEntryPoint = nullptr;
-        if (m_component->queryInterface(ARA::IPlugInEntryPoint::iid,
-                                         reinterpret_cast<void**>(&rawEntryPoint)) !=
-                Steinberg::kResultOk ||
-            !rawEntryPoint)
-            return false;
-        Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint> entryPoint(rawEntryPoint);
+        auto entryPoint = araEntryPoint();
+        if (!entryPoint) return false;
         const ARA::ARAFactory* factory = entryPoint->getFactory();
         if (!factory || !factory->factoryID) return false;
         factoryId = factory->factoryID;
@@ -117,6 +286,163 @@ public:
         highest = static_cast<uint32_t>(factory->highestSupportedApiGeneration);
         return true;
 #else
+        (void)factoryId;
+        (void)lowest;
+        (void)highest;
+        return false;
+#endif
+    }
+
+    // Full ARA session probe: loads a fresh unactivated instance,
+    // initializes ARA, creates a document (musical context, region
+    // sequence, audio source + modification, playback region) with
+    // the host tables above, binds the instance with the playback
+    // renderer role, then tears everything down in MiniHost order.
+    // Returns true only when the bind produced an extension instance.
+    bool araProbeSession(const char* path, std::string& factoryId, uint32_t& lowest,
+                         uint32_t& highest) {
+#if defined(HIRARI_HAS_ARA_SDK)
+        if (!loadInternal(path, 48000.0, 512, false)) return false;
+        auto entryPoint = araEntryPoint();
+        const ARA::ARAFactory* factory = entryPoint ? entryPoint->getFactory() : nullptr;
+        if (!factory || !factory->factoryID) {
+            shutdown();
+            return false;
+        }
+        factoryId = factory->factoryID;
+        lowest = static_cast<uint32_t>(factory->lowestSupportedApiGeneration);
+        highest = static_cast<uint32_t>(factory->highestSupportedApiGeneration);
+        const uint32_t desired = std::clamp<uint32_t>(
+            static_cast<uint32_t>(ARA::kARAAPIGeneration_2_0_Final), lowest, highest);
+        ARA::ARAInterfaceConfiguration configuration{};
+        configuration.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAInterfaceConfiguration, assertFunctionAddress);
+        configuration.desiredApiGeneration = static_cast<ARA::ARAAPIGeneration>(desired);
+        configuration.assertFunctionAddress = nullptr;
+        factory->initializeARAWithConfiguration(&configuration);
+
+        ARA::ARADocumentControllerHostInstance hostInstance{};
+        hostInstance.structSize = ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentControllerHostInstance, playbackControllerInterface);
+        hostInstance.audioAccessControllerHostRef =
+            reinterpret_cast<ARA::ARAAudioAccessControllerHostRef>(10);
+        hostInstance.audioAccessControllerInterface = &kAraAudioAccessInterface;
+        hostInstance.archivingControllerHostRef =
+            reinterpret_cast<ARA::ARAArchivingControllerHostRef>(11);
+        hostInstance.archivingControllerInterface = &kAraArchivingInterface;
+        hostInstance.contentAccessControllerHostRef =
+            reinterpret_cast<ARA::ARAContentAccessControllerHostRef>(12);
+        hostInstance.contentAccessControllerInterface = &kAraContentAccessInterface;
+        hostInstance.modelUpdateControllerHostRef =
+            reinterpret_cast<ARA::ARAModelUpdateControllerHostRef>(13);
+        hostInstance.modelUpdateControllerInterface = &kAraModelUpdateInterface;
+        hostInstance.playbackControllerHostRef = nullptr;
+        hostInstance.playbackControllerInterface = nullptr;
+
+        ARA::ARADocumentProperties documentProperties{};
+        documentProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARADocumentProperties, name);
+        documentProperties.name = "Hirari document";
+        const ARA::ARADocumentControllerInstance* documentInstance =
+            factory->createDocumentControllerWithDocument(&hostInstance, &documentProperties);
+        if (!documentInstance || !documentInstance->documentControllerInterface) {
+            factory->uninitializeARA();
+            shutdown();
+            return false;
+        }
+        const auto* documentInterface = documentInstance->documentControllerInterface;
+        const auto documentRef = documentInstance->documentControllerRef;
+
+        documentInterface->beginEditing(documentRef);
+        ARA::ARAMusicalContextProperties contextProperties{};
+        contextProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAMusicalContextProperties, color);
+        const auto contextRef = documentInterface->createMusicalContext(
+            documentRef, reinterpret_cast<ARA::ARAMusicalContextHostRef>(3),
+            &contextProperties);
+        ARA::ARARegionSequenceProperties sequenceProperties{};
+        sequenceProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARARegionSequenceProperties, color);
+        sequenceProperties.name = "Track 1";
+        sequenceProperties.musicalContextRef = contextRef;
+        const auto sequenceRef = documentInterface->createRegionSequence(
+            documentRef, reinterpret_cast<ARA::ARARegionSequenceHostRef>(4),
+            &sequenceProperties);
+        ARA::ARAAudioSourceProperties sourceProperties{};
+        sourceProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAAudioSourceProperties, merits64BitSamples);
+        sourceProperties.name = "Hirari source";
+        sourceProperties.persistentID = "hirariSourceID";
+        sourceProperties.sampleCount = kAraFakeSourceSamples;
+        sourceProperties.sampleRate = kAraFakeSourceRate;
+        sourceProperties.channelCount = 1;
+        sourceProperties.merits64BitSamples = ARA::kARAFalse;
+        sourceProperties.channelArrangementDataType = ARA::kARAChannelArrangementUndefined;
+        sourceProperties.channelArrangement = nullptr;
+        const auto sourceRef = documentInterface->createAudioSource(
+            documentRef, reinterpret_cast<ARA::ARAAudioSourceHostRef>(1), &sourceProperties);
+        ARA::ARAAudioModificationProperties modificationProperties{};
+        modificationProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAAudioModificationProperties, persistentID);
+        modificationProperties.name = "Hirari modification";
+        modificationProperties.persistentID = "hirariModificationID";
+        const auto modificationRef = documentInterface->createAudioModification(
+            documentRef, sourceRef,
+            reinterpret_cast<ARA::ARAAudioModificationHostRef>(2), &modificationProperties);
+        ARA::ARAPlaybackRegionProperties playbackProperties{};
+        playbackProperties.structSize =
+            ARA_IMPLEMENTED_STRUCT_SIZE(ARAPlaybackRegionProperties, color);
+        playbackProperties.transformationFlags = ARA::kARAPlaybackTransformationNoChanges;
+        playbackProperties.startInModificationTime = 0.0;
+        playbackProperties.durationInModificationTime = 5.0;
+        playbackProperties.startInPlaybackTime = 0.0;
+        playbackProperties.durationInPlaybackTime = 5.0;
+        playbackProperties.regionSequenceRef = sequenceRef;
+        playbackProperties.name = "Hirari playback region";
+        const auto playbackRef = documentInterface->createPlaybackRegion(
+            documentRef, modificationRef,
+            reinterpret_cast<ARA::ARAPlaybackRegionHostRef>(5), &playbackProperties);
+        documentInterface->endEditing(documentRef);
+        documentInterface->enableAudioSourceSamplesAccess(documentRef, sourceRef,
+                                                          ARA::kARATrue);
+
+        const ARA::ARAPlugInExtensionInstance* bound = nullptr;
+        {
+            ARA::IPlugInEntryPoint2* rawEntryPoint2 = nullptr;
+            Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint2> entryPoint2;
+            if (m_component->queryInterface(ARA::IPlugInEntryPoint2::iid,
+                                             reinterpret_cast<void**>(&rawEntryPoint2)) ==
+                    Steinberg::kResultOk &&
+                rawEntryPoint2) {
+                entryPoint2 = Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint2>(rawEntryPoint2);
+                bound = entryPoint2->bindToDocumentControllerWithRoles(
+                    documentRef,
+                    static_cast<ARA::ARAPlugInInstanceRoleFlags>(
+                        ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole |
+                        ARA::kARAEditorViewRole),
+                    ARA::kARAPlaybackRendererRole);
+            } else {
+                bound = entryPoint->bindToDocumentController(documentRef);
+            }
+        }
+        const bool bound_ok = bound != nullptr;
+
+        // Teardown in MiniHost order: component first, then document.
+        entryPoint = nullptr;
+        shutdown();
+        documentInterface->enableAudioSourceSamplesAccess(documentRef, sourceRef,
+                                                          ARA::kARAFalse);
+        documentInterface->beginEditing(documentRef);
+        documentInterface->destroyPlaybackRegion(documentRef, playbackRef);
+        documentInterface->destroyAudioModification(documentRef, modificationRef);
+        documentInterface->destroyAudioSource(documentRef, sourceRef);
+        documentInterface->destroyRegionSequence(documentRef, sequenceRef);
+        documentInterface->destroyMusicalContext(documentRef, contextRef);
+        documentInterface->endEditing(documentRef);
+        documentInterface->destroyDocumentController(documentRef);
+        factory->uninitializeARA();
+        return bound_ok;
+#else
+        (void)path;
         (void)factoryId;
         (void)lowest;
         (void)highest;
@@ -537,6 +863,19 @@ public:
     const char* error() const noexcept { return m_error.c_str(); }
 
 private:
+#if defined(HIRARI_HAS_ARA_SDK)
+    Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint> araEntryPoint() {
+        if (!m_component) return nullptr;
+        ARA::IPlugInEntryPoint* rawEntryPoint = nullptr;
+        if (m_component->queryInterface(ARA::IPlugInEntryPoint::iid,
+                                         reinterpret_cast<void**>(&rawEntryPoint)) !=
+                Steinberg::kResultOk ||
+            !rawEntryPoint)
+            return nullptr;
+        return Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint>(rawEntryPoint);
+    }
+#endif
+
     void shutdown() noexcept {
         if (m_processor && m_ready) {
             m_processor->setProcessing(false);

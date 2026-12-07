@@ -10,11 +10,12 @@
 #include "vst3_adapter.hpp"
 
 #if defined(HIRARI_HAS_ARA_SDK)
-// The ARA VST3 interface IID is declared in ARAVST3.h but defined by
-// the plug-in/host library TU; provide the host-side definition here
-// (GUID from DECLARE_CLASS_IID in ARAVST3.h).
+// The ARA VST3 interface IIDs are declared in ARAVST3.h but defined by
+// the plug-in/host library TU; provide the host-side definitions here
+// (GUIDs from DECLARE_CLASS_IID in ARAVST3.h).
 namespace ARA {
 const Steinberg::FUID IPlugInEntryPoint::iid(0x12814E54, 0xA1CE4076, 0x82B96813, 0x16950BD6);
+const Steinberg::FUID IPlugInEntryPoint2::iid(0xCD9A5913, 0xC9EB46D7, 0x96CA53AD, 0xD1DB89F5);
 } // namespace ARA
 #endif
 
@@ -52,6 +53,23 @@ extern "C" bool hirari_worker_vst3_ara_factory_info(void* instance, char* outId,
     uint32_t lo = 0;
     uint32_t hi = 0;
     if (!runtime->araFactoryInfo(factoryId, lo, hi)) return false;
+    const auto take = std::min(capacity - 1, static_cast<uint32_t>(factoryId.size()));
+    std::memcpy(outId, factoryId.data(), take);
+    outId[take] = '\0';
+    *lowest = lo;
+    *highest = hi;
+    return true;
+}
+
+extern "C" bool hirari_worker_vst3_ara_probe_session(const char* path, char* outId,
+                                                     uint32_t capacity, uint32_t* lowest,
+                                                     uint32_t* highest) {
+    if (!path || !outId || capacity == 0 || !lowest || !highest) return false;
+    Hirari::Core::Plugins::SandboxVST3::Runtime runtime;
+    std::string factoryId;
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    if (!runtime.araProbeSession(path, factoryId, lo, hi)) return false;
     const auto take = std::min(capacity - 1, static_cast<uint32_t>(factoryId.size()));
     std::memcpy(outId, factoryId.data(), take);
     outId[take] = '\0';
