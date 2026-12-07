@@ -14,6 +14,19 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Vendored Celemony ARA_API include dir when the submodule is checked
+/// out at the workspace root (third_party/ARA_SDK).
+fn ara_api_include() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let api = manifest_dir.join("../third_party/ARA_SDK/ARA_API");
+    if api.join("ARAInterface.h").is_file() {
+        println!("cargo:rerun-if-changed={}", api.display());
+        Some(api)
+    } else {
+        None
+    }
+}
+
 fn run(program: &str, args: &[&std::ffi::OsStr], cwd: Option<&std::path::Path>) {
     let status = Command::new(program)
         .args(args)
@@ -82,6 +95,9 @@ fn main() {
         .include(&sdk)
         .include(&vst3_dir)
         .file(vst3_dir.join("vst3_shim.cpp"));
+    if let Some(api) = ara_api_include() {
+        shim.define("HIRARI_HAS_ARA_SDK", "1").include(&api);
+    }
     // SDK hosting translation units the shim links against (plugprovider,
     // eventlist, memorystream, mac module loader).
     let extra_tus: &[&str] = &[
@@ -168,6 +184,9 @@ fn build_linux(sdk: &std::path::Path, _out_dir: PathBuf) {
         .file(vst3_dir.join("vst3_shim.cpp"));
     for tu in sdk_tus {
         build.file(sdk.join(tu));
+    }
+    if let Some(api) = ara_api_include() {
+        build.define("HIRARI_HAS_ARA_SDK", "1").include(&api);
     }
     build.compile("hirari_vst3_shim");
     println!("cargo:rustc-link-lib=dylib=dl");

@@ -31,6 +31,10 @@
 
 #include "vst3_layout.hpp"
 
+#if defined(HIRARI_HAS_ARA_SDK)
+#include "ARAVST3.h"
+#endif
+
 namespace Hirari::Core::Plugins::SandboxVST3 {
 
 class Runtime final {
@@ -90,6 +94,34 @@ public:
         (void)m_processor->setProcessing(true);
         m_ready = true;
         return true;
+    }
+
+    // ARA factory discovery: queries the component for the
+    // ARA::IPlugInEntryPoint extension and reads its factory
+    // identity + supported API generation range. Returns false for
+    // non-ARA plug-ins (and when built without the ARA headers).
+    bool araFactoryInfo(std::string& factoryId, uint32_t& lowest, uint32_t& highest) {
+#if defined(HIRARI_HAS_ARA_SDK)
+        if (!m_component) return false;
+        ARA::IPlugInEntryPoint* rawEntryPoint = nullptr;
+        if (m_component->queryInterface(ARA::IPlugInEntryPoint::iid,
+                                         reinterpret_cast<void**>(&rawEntryPoint)) !=
+                Steinberg::kResultOk ||
+            !rawEntryPoint)
+            return false;
+        Steinberg::FUnknownPtr<ARA::IPlugInEntryPoint> entryPoint(rawEntryPoint);
+        const ARA::ARAFactory* factory = entryPoint->getFactory();
+        if (!factory || !factory->factoryID) return false;
+        factoryId = factory->factoryID;
+        lowest = static_cast<uint32_t>(factory->lowestSupportedApiGeneration);
+        highest = static_cast<uint32_t>(factory->highestSupportedApiGeneration);
+        return true;
+#else
+        (void)factoryId;
+        (void)lowest;
+        (void)highest;
+        return false;
+#endif
     }
 
     uint32_t latencySamples() const noexcept {

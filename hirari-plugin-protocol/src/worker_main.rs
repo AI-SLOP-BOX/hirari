@@ -48,6 +48,13 @@ extern "C" {
         frames: u32,
     ) -> bool;
     fn hirari_worker_vst3_state(instance: *mut c_void, opaque: *mut c_void, mode: u8) -> u16;
+    fn hirari_worker_vst3_ara_factory_info(
+        instance: *mut c_void,
+        out_id: *mut c_char,
+        capacity: u32,
+        lowest: *mut u32,
+        highest: *mut u32,
+    ) -> bool;
 }
 use crate::clap_events::{
     configure_plugin_io, hirari_clap_input_context_create, hirari_clap_input_context_destroy,
@@ -354,7 +361,10 @@ fn json_escape(text: &str) -> String {
     out
 }
 
-fn probe_print(parameters: &[crate::mailbox::PluginParameterInfo]) -> bool {
+fn probe_print(
+    parameters: &[crate::mailbox::PluginParameterInfo],
+    ara_factory: Option<(&str, u32, u32)>,
+) -> bool {
     let mut line = String::from("{\"parameters\":[");
     for (index, info) in parameters.iter().enumerate() {
         if index > 0 {
@@ -386,7 +396,16 @@ fn probe_print(parameters: &[crate::mailbox::PluginParameterInfo]) -> bool {
             info.flags,
         ));
     }
-    line.push_str("]}\n");
+    line.push(']');
+    if let Some((factory_id, lowest, highest)) = ara_factory {
+        line.push_str(&format!(
+            ",\"ara_factory_id\":\"{}\",\"ara_api_lowest\":{},\"ara_api_highest\":{}",
+            json_escape(factory_id),
+            lowest,
+            highest,
+        ));
+    }
+    line.push_str("}\n");
     unsafe { write_all(1, line.as_bytes()) }
 }
 
@@ -395,6 +414,7 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     let lower = path.to_ascii_lowercase();
     let mut midi_instrument = false;
     let mut parameters: Vec<crate::mailbox::PluginParameterInfo> = Vec::new();
+    let mut ara_factory: Option<(String, u32, u32)> = None;
     if lower.ends_with(".vst3") {
         #[cfg(vst3_sdk)]
         unsafe {
@@ -410,6 +430,23 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                 if hirari_worker_vst3_parameter_info(instance, index, &mut info) {
                     parameters.push(info);
                 }
+            }
+            let mut id_buffer = [0u8; 128];
+            let mut lowest = 0u32;
+            let mut highest = 0u32;
+            if hirari_worker_vst3_ara_factory_info(
+                instance,
+                id_buffer.as_mut_ptr() as *mut c_char,
+                id_buffer.len() as u32,
+                &mut lowest,
+                &mut highest,
+            ) {
+                let end = id_buffer.iter().position(|byte| *byte == 0).unwrap_or(id_buffer.len());
+                ara_factory = Some((
+                    String::from_utf8_lossy(&id_buffer[..end]).into_owned(),
+                    lowest,
+                    highest,
+                ));
             }
             hirari_worker_vst3_destroy(instance);
         }
@@ -469,7 +506,12 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     } else {
         return 2;
     }
-    if probe_print(&parameters) {
+    if probe_print(
+        &parameters,
+        ara_factory
+            .as_ref()
+            .map(|(id, lowest, highest)| (id.as_str(), *lowest, *highest)),
+    ) {
         0
     } else {
         3

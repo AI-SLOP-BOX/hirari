@@ -9,6 +9,15 @@
 
 #include "vst3_adapter.hpp"
 
+#if defined(HIRARI_HAS_ARA_SDK)
+// The ARA VST3 interface IID is declared in ARAVST3.h but defined by
+// the plug-in/host library TU; provide the host-side definition here
+// (GUID from DECLARE_CLASS_IID in ARAVST3.h).
+namespace ARA {
+const Steinberg::FUID IPlugInEntryPoint::iid(0x12814E54, 0xA1CE4076, 0x82B96813, 0x16950BD6);
+} // namespace ARA
+#endif
+
 #include <cstdint>
 #include <cstring>
 
@@ -32,6 +41,23 @@ extern "C" void* hirari_worker_vst3_load(const char* path, double sampleRate,
     if (!runtime->load(path, sampleRate, maxFrames)) return nullptr;
     if (midiInstrument) *midiInstrument = runtime->isMidiInstrument();
     return runtime.release();
+}
+
+extern "C" bool hirari_worker_vst3_ara_factory_info(void* instance, char* outId,
+                                                    uint32_t capacity, uint32_t* lowest,
+                                                    uint32_t* highest) {
+    auto* runtime = static_cast<Hirari::Core::Plugins::SandboxVST3::Runtime*>(instance);
+    if (!runtime || !outId || capacity == 0 || !lowest || !highest) return false;
+    std::string factoryId;
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    if (!runtime->araFactoryInfo(factoryId, lo, hi)) return false;
+    const auto take = std::min(capacity - 1, static_cast<uint32_t>(factoryId.size()));
+    std::memcpy(outId, factoryId.data(), take);
+    outId[take] = '\0';
+    *lowest = lo;
+    *highest = hi;
+    return true;
 }
 
 extern "C" uint32_t hirari_worker_vst3_latency(void* instance) {
