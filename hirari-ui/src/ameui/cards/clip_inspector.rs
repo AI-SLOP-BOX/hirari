@@ -25,6 +25,26 @@ fn pdc_readout(latency_ms: f32, compensation_ms: f32) -> String {
     )
 }
 
+/// Display name for a per-edge fade shape code (0=Linear, 1=SCurve,
+/// 2=Exponential, 3=EqualPower). Unknown codes fall back to Linear,
+/// mirroring the core's `FadeType::from_code(...).unwrap_or_default()`.
+pub(super) fn fade_shape_name(code: u8) -> &'static str {
+    match code {
+        1 => "S-CURVE",
+        2 => "EXPONENTIAL",
+        3 => "EQUAL POWER",
+        _ => "LINEAR",
+    }
+}
+
+/// The next shape in cycler order (Linear→SCurve→Exponential→EqualPower→Linear).
+pub(super) fn next_fade_shape(code: u8) -> u8 {
+    match code {
+        0..=2 => code + 1,
+        _ => 0,
+    }
+}
+
 fn recording_input_label(channels: &[u16], channel_names: &[String]) -> String {
     let name = |channel: u16| {
         channel_names
@@ -812,6 +832,72 @@ impl HirariAmeApp {
                             let _ = core.abort_undo_transaction();
                         }
                     });
+                // Fade-shape cyclers: one press advances one edge's shape
+                // (preserving the other edge) in a single undo transaction,
+                // like the duration sliders above. A core refusal aborts the
+                // transaction and reports through transport feedback — never
+                // silently. Locked arrange/clip or a missing engine disables.
+                let clip_id = clip.id as u32;
+                let fade_shape_disabled = fade_locked || clip.locked || self.core.is_none();
+                let fade_shape_button = |is_in: bool| {
+                    let core = self.core.clone();
+                    let tracks = self.tracks.clone();
+                    let feedback = self.transport_feedback.clone();
+                    let current = if is_in {
+                        clip.fade_in_shape
+                    } else {
+                        clip.fade_out_shape
+                    };
+                    let other = if is_in {
+                        clip.fade_out_shape
+                    } else {
+                        clip.fade_in_shape
+                    };
+                    let edge = if is_in { "in" } else { "out" };
+                    ButtonView::new(format!(
+                        "{}: {}",
+                        edge.to_uppercase(),
+                        fade_shape_name(current)
+                    ))
+                    .small()
+                    .secondary()
+                    .tooltip(format!(
+                        "FADE {edge} SHAPE · click to cycle (Linear, S-Curve, Exponential, Equal Power)"
+                    ))
+                    .action_id(format!("clip.fade_{edge}_shape.{clip_id}"))
+                    .disabled(fade_shape_disabled)
+                    .on_press(move |_| {
+                        let Some(core) = &core else {
+                            feedback.set(Some(
+                                "Fade shape unavailable: no engine".to_owned(),
+                            ));
+                            return;
+                        };
+                        let next = next_fade_shape(current);
+                        let (in_shape, out_shape) = if is_in {
+                            (next, other)
+                        } else {
+                            (other, next)
+                        };
+                        core.begin_undo_transaction("Set Selected Clip Fade Shapes");
+                        if core.set_region_fade_shapes(selected_track, clip_id, in_shape, out_shape)
+                        {
+                            let _ = core.end_undo_transaction();
+                            tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                            feedback.set(Some(format!(
+                                "Fade {edge} shape: {}",
+                                fade_shape_name(next)
+                            )));
+                        } else {
+                            let _ = core.abort_undo_transaction();
+                            feedback.set(Some(format!(
+                                "Fade {edge} shape change rejected"
+                            )));
+                        }
+                    })
+                };
+                let fade_in_shape = fade_shape_button(true);
+                let fade_out_shape = fade_shape_button(false);
                 let gain_core = self.core.clone();
                 let gain_tracks = self.tracks.clone();
                 let gain = SliderView::new(clip.gain, 0.0, 2.0)
@@ -850,6 +936,8 @@ impl HirariAmeApp {
                     View::Text(clip.name.clone()).font_size(13),
                     field("Fade In", fade_in.into()),
                     field("Fade Out", fade_out.into()),
+                    field("Fade In Shape", fade_in_shape.into()),
+                    field("Fade Out Shape", fade_out_shape.into()),
                     field("Gain", gain.into()),
                 ]))
             });
@@ -973,6 +1061,23 @@ mod tests {
         assert_eq!(pdc_readout(0.0, 0.0), "LAT 0.0ms · COMP +0.0ms");
         assert_eq!(pdc_readout(-1.0, f32::NAN), "LAT 0.0ms · COMP +0.0ms");
         assert_eq!(pdc_readout(f32::INFINITY, -3.0), "LAT 0.0ms · COMP +0.0ms");
+    }
+
+    #[test]
+    fn fade_shape_cycler_names_and_order() {
+        assert_eq!(fade_shape_name(0), "LINEAR");
+        assert_eq!(fade_shape_name(1), "S-CURVE");
+        assert_eq!(fade_shape_name(2), "EXPONENTIAL");
+        assert_eq!(fade_shape_name(3), "EQUAL POWER");
+        // Unknown codes display (and cycle from) Linear, like the core.
+        assert_eq!(fade_shape_name(4), "LINEAR");
+        assert_eq!(fade_shape_name(u8::MAX), "LINEAR");
+        assert_eq!(next_fade_shape(0), 1);
+        assert_eq!(next_fade_shape(1), 2);
+        assert_eq!(next_fade_shape(2), 3);
+        assert_eq!(next_fade_shape(3), 0);
+        assert_eq!(next_fade_shape(4), 0);
+        assert_eq!(next_fade_shape(u8::MAX), 0);
     }
 
     #[test]

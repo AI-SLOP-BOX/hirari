@@ -121,6 +121,22 @@ fn track_control_paths() -> &'static [vello::kurbo::BezPath] {
         .as_slice()
 }
 
+/// UI mirror of the core's `fade_curve_code`: the gain envelope of a
+/// fade-in at `t` (0 at the clip edge, 1 at the end of the fade zone).
+/// Unknown codes fall back to Linear, like the core's default.
+fn fade_curve_shape(t: f32, shape: u8) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    match shape {
+        1 => t * t * (3.0 - 2.0 * t),
+        2 => t * t,
+        3 => (t * std::f32::consts::FRAC_PI_2).sin(),
+        _ => t,
+    }
+}
+
+/// Polyline segments sampling each fade wedge's curve boundary.
+const FADE_WEDGE_SAMPLES: usize = 16;
+
 fn clip_body_paths() -> &'static [vello::kurbo::BezPath] {
     static PATHS: std::sync::OnceLock<Vec<vello::kurbo::BezPath>> = std::sync::OnceLock::new();
     PATHS
@@ -1322,11 +1338,20 @@ impl HirariAmeApp {
                     };
                     let fade = |fraction: f32| f64::from(fraction.clamp(0.0, 1.0)) * clip_width;
                     // Dimmed wedges: the area the fade still suppresses.
+                    // The wedge boundary follows the clip's fade shape:
+                    // gain(t) at t across the zone, boundary at 1-gain
+                    // from the top (gain 0 at the edge meets the bottom).
+                    // Linear reproduces the old straight diagonal exactly.
                     if fade_in > 0.001 {
+                        let zone = fade(fade_in);
                         let mut wedge = vello::kurbo::BezPath::new();
                         wedge.move_to((clip_x, clip_y));
-                        wedge.line_to((clip_x + fade(fade_in), clip_y));
-                        wedge.line_to((clip_x, clip_y + clip_height));
+                        wedge.line_to((clip_x + zone, clip_y));
+                        for step in (0..=FADE_WEDGE_SAMPLES).rev() {
+                            let t = step as f64 / FADE_WEDGE_SAMPLES as f64;
+                            let gain = f64::from(fade_curve_shape(t as f32, clip.fade_in_shape));
+                            wedge.line_to((clip_x + t * zone, clip_y + (1.0 - gain) * clip_height));
+                        }
                         wedge.close_path();
                         scene.fill(
                             Fill::NonZero,
@@ -1337,10 +1362,21 @@ impl HirariAmeApp {
                         );
                     }
                     if fade_out > 0.001 {
+                        // Mirrored like the core renderer: gain across the
+                        // out-zone is shape(1-t), so the boundary at
+                        // 1-gain runs from the top of the zone to the
+                        // bottom of the clip edge.
+                        let zone = fade(fade_out);
+                        let zone_x = clip_x + clip_width - zone;
                         let mut wedge = vello::kurbo::BezPath::new();
                         wedge.move_to((clip_x + clip_width, clip_y));
-                        wedge.line_to((clip_x + clip_width - fade(fade_out), clip_y));
-                        wedge.line_to((clip_x + clip_width, clip_y + clip_height));
+                        wedge.line_to((zone_x, clip_y));
+                        for step in 0..=FADE_WEDGE_SAMPLES {
+                            let t = step as f64 / FADE_WEDGE_SAMPLES as f64;
+                            let gain =
+                                f64::from(fade_curve_shape((1.0 - t) as f32, clip.fade_out_shape));
+                            wedge.line_to((zone_x + t * zone, clip_y + (1.0 - gain) * clip_height));
+                        }
                         wedge.close_path();
                         scene.fill(
                             Fill::NonZero,
@@ -3520,5 +3556,33 @@ mod navigation_tests {
                     .muted
             );
         }
+    }
+
+    #[test]
+    fn fade_wedge_curve_matches_core_shape_table() {
+        // Same expected values as the core's `fade_curve_table_and_codes`.
+        for (shape, expected) in [
+            (0u8, [0.25f32, 0.5, 0.75]),
+            (1, [0.15625, 0.5, 0.84375]),
+            (2, [0.0625, 0.25, 0.5625]),
+            (3, [0.382_683_43, 0.707_106_77, 0.923_879_5]),
+        ] {
+            for (t, want) in [0.25f32, 0.5, 0.75].into_iter().zip(expected) {
+                let got = fade_curve_shape(t, shape);
+                assert!(
+                    (got - want).abs() <= 1.0e-6,
+                    "shape {shape} at {t}: got {got}, want {want}"
+                );
+            }
+            assert_eq!(fade_curve_shape(0.0, shape), 0.0);
+            assert_eq!(fade_curve_shape(1.0, shape), 1.0);
+        }
+        // Unknown codes render Linear, and out-of-range t clamps.
+        assert_eq!(fade_curve_shape(0.25, 4), 0.25);
+        assert_eq!(fade_curve_shape(-1.0, 3), 0.0);
+        assert_eq!(fade_curve_shape(2.0, 3), 1.0);
+        // Fade-out mirrors the curve: gain at zone progress t is shape(1-t).
+        assert!((fade_curve_shape(1.0 - 0.25, 3) - 0.923_879_5).abs() <= 1.0e-6);
+        assert!((fade_curve_shape(1.0 - 0.75, 2) - 0.0625).abs() <= 1.0e-6);
     }
 }

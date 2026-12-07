@@ -1614,6 +1614,75 @@ impl HirariAmeApp {
                         fade_out_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                     }
                 });
+            // Fade-shape cyclers beside the duration sliders: one press
+            // advances one edge's shape (preserving the other edge) in a
+            // single undo transaction; a refusal aborts it and reports
+            // through transport feedback. No/midi/locked clip, a locked
+            // arrange, or a missing engine disables both buttons.
+            use super::clip_inspector::{fade_shape_name, next_fade_shape};
+            let clip_fade_in_shape = selected_clip
+                .as_ref()
+                .map(|clip| clip.fade_in_shape)
+                .unwrap_or(0);
+            let clip_fade_out_shape = selected_clip
+                .as_ref()
+                .map(|clip| clip.fade_out_shape)
+                .unwrap_or(0);
+            let fade_shape_disabled = clip_id <= 0
+                || selected_clip
+                    .as_ref()
+                    .is_none_or(|clip| clip.midi || clip.locked)
+                || self.arrange_locked.get()
+                || self.core.is_none();
+            let fade_shape_button = |is_in: bool| {
+                let core = self.core.clone();
+                let refresh = self.tracks.clone();
+                let feedback = self.transport_feedback.clone();
+                let current = if is_in {
+                    clip_fade_in_shape
+                } else {
+                    clip_fade_out_shape
+                };
+                let other = if is_in {
+                    clip_fade_out_shape
+                } else {
+                    clip_fade_in_shape
+                };
+                let edge = if is_in { "in" } else { "out" };
+                ButtonView::new(format!(
+                    "{}: {}",
+                    edge.to_uppercase(),
+                    fade_shape_name(current)
+                ))
+                .action_id(format!("audioedit.fade_{edge}_shape"))
+                .secondary()
+                .disabled(fade_shape_disabled)
+                .tooltip(format!(
+                    "FADE {edge} SHAPE · click to cycle (Linear, S-Curve, Exponential, Equal Power)"
+                ))
+                .on_press(move |_| {
+                    let Some(core) = &core else {
+                        feedback.set(Some("Fade shape unavailable: no engine".to_owned()));
+                        return;
+                    };
+                    let next = next_fade_shape(current);
+                    let (in_shape, out_shape) = if is_in { (next, other) } else { (other, next) };
+                    core.begin_undo_transaction("Set Selected Clip Fade Shapes");
+                    if core.set_region_fade_shapes(track_id, clip_id as u32, in_shape, out_shape) {
+                        let _ = core.end_undo_transaction();
+                        refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                        feedback.set(Some(format!(
+                            "Fade {edge} shape: {}",
+                            fade_shape_name(next)
+                        )));
+                    } else {
+                        let _ = core.abort_undo_transaction();
+                        feedback.set(Some(format!("Fade {edge} shape change rejected")));
+                    }
+                })
+            };
+            let fade_in_shape_button = fade_shape_button(true);
+            let fade_out_shape_button = fade_shape_button(false);
             let loop_core = self.core.clone();
             let loop_refresh = self.tracks.clone();
             let loop_current = selected_clip
@@ -1673,6 +1742,8 @@ impl HirariAmeApp {
                     fade_in_slider.into(),
                     View::Caption("FADE OUT".to_owned()),
                     fade_out_slider.into(),
+                    fade_in_shape_button.into(),
+                    fade_out_shape_button.into(),
                     loop_button.into(),
                     duplicate_button.into(),
                     delete_button.into(),
