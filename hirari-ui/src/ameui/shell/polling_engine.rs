@@ -55,6 +55,13 @@ impl HirariAmeApp {
                 self.status.set("VIDEO LOAD FAILED".to_owned());
             }
         }
+        // Library preview: poll_preview_audio_decode triggers the
+        // engine one-shot when an async decode completes. Failures are
+        // consumed exactly once, so surface them instead of dropping
+        // them (the PLAY button only queued the decode).
+        if let Err(error) = core.poll_preview_audio_decode() {
+            self.status.set(format!("PREVIEW FAILED: {error}"));
+        }
         self.poll_video();
         // Diagnostics counters accumulate from the engine every tick.
         self.watchdog_trips.set(
@@ -702,6 +709,32 @@ mod peak_hold_tests {
     fn falling_hold_never_drops_below_the_current_level() {
         let (hold, _) = update_peak_hold(0.01, 100, 0.05, HOLD_TEST_FRAMES, HOLD_TEST_FALL);
         assert_eq!(hold, 0.05);
+    }
+
+    #[test]
+    fn failed_preview_decode_is_surfaced_in_status() {
+        // The library PLAY button queues an async decode; a missing
+        // file must surface as PREVIEW FAILED on a later poll instead
+        // of vanishing (the old button only registered the asset).
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("test app must have a core");
+        let generation = core.preview_audio_file_async("/nonexistent/hirari-preview-missing.wav");
+        assert!(generation >= 1, "queue_decode generations start at 1");
+        let mut surfaced = false;
+        for _ in 0..200 {
+            app.poll_engine();
+            if app.status.get().contains("PREVIEW FAILED") {
+                surfaced = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            surfaced,
+            "decode failure never reached the status line: {:?}",
+            app.status.get()
+        );
     }
 }
 

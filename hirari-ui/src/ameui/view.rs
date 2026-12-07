@@ -1134,12 +1134,18 @@ impl HirariAmeApp {
         }) {
             let play_core = self.core.clone();
             let play_path = asset.path.clone();
+            let play_status = self.status.clone();
+            let play_name = asset.name.clone();
             let play_button = ButtonView::new("PLAY")
                 .action_id(format!("library.preview.{}", asset.id))
                 .secondary()
                 .on_press(move |_| {
                     if let Some(core) = &play_core {
-                        let _ = core.register_preview_audio(&play_path);
+                        // Async decode: the file is decoded off the UI
+                        // thread and poll_engine triggers the one-shot
+                        // preview when the decode completes.
+                        let generation = core.preview_audio_file_async(&play_path);
+                        play_status.set(format!("PREVIEWING {play_name} · GEN {generation}"));
                     }
                 });
             let import_core = self.core.clone();
