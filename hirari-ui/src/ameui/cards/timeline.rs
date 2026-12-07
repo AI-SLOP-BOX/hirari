@@ -162,7 +162,18 @@ impl HirariAmeApp {
             else {
                 return;
             };
-            let _ = core.upsert_marker(marker.id, &marker.label, beat, "#646496");
+            let shifted_end = marker.end_beat.map(|end| end + (beat - marker.beat));
+            let color = format!(
+                "#{:02x}{:02x}{:02x}",
+                marker.color[0], marker.color[1], marker.color[2]
+            );
+            let _ = core.upsert_marker_with_end_beat(
+                marker.id,
+                &marker.label,
+                beat,
+                &color,
+                shifted_end,
+            );
         });
         let arrange_timeline: View = arrange_timeline.into();
         arrange_timeline

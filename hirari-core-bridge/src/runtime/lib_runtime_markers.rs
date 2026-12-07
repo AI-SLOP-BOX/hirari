@@ -132,12 +132,28 @@ impl HirariCore {
         true
     }
 
+    /// Upserts a point marker. This is a whole-struct replace: calling it
+    /// for an id that previously carried a range CLEARS any existing
+    /// `end_beat`. Use [`Self::upsert_marker_with_end_beat`] to preserve or
+    /// set a range explicitly.
     pub fn upsert_marker(&self, id: u32, label: &str, beat: f64, color: &str) -> bool {
+        self.upsert_marker_with_end_beat(id, label, beat, color, None)
+    }
+
+    pub fn upsert_marker_with_end_beat(
+        &self,
+        id: u32,
+        label: &str,
+        beat: f64,
+        color: &str,
+        end_beat: Option<f64>,
+    ) -> bool {
         let marker = MarkerContract {
             id,
             label: label.to_owned(),
             beat,
             color: color.to_owned(),
+            end_beat,
         };
         if marker.validate().is_err() {
             return false;
@@ -158,6 +174,213 @@ impl HirariCore {
             marker_id: id,
         });
         true
+    }
+
+    pub fn upsert_marker_diagnostic_json(
+        &self,
+        id: u32,
+        label: &str,
+        beat: f64,
+        color: &str,
+        end_beat: Option<f64>,
+    ) -> String {
+        if !self.upsert_marker_with_end_beat(id, label, beat, color, end_beat) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "marker_rejected",
+                "retryable": false,
+                "marker_id": id,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "upsert_marker",
+            "marker_id": id,
+            "beat": beat,
+            "end_beat": end_beat,
+        })
+        .to_string()
+    }
+
+    /// Sets (or, with `None`, clears) the range end of an existing marker.
+    /// Returns false for an unknown id or an invalid end, leaving the
+    /// stored marker untouched. The start beat is unchanged, so no
+    /// re-sort is needed.
+    pub fn set_marker_range(&self, id: u32, end_beat: Option<f64>) -> bool {
+        let Ok(mut markers) = self.markers.lock() else {
+            return false;
+        };
+        let Some(existing) = markers.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        let mut candidate = existing.clone();
+        candidate.end_beat = end_beat;
+        if candidate.validate().is_err() {
+            return false;
+        }
+        existing.end_beat = end_beat;
+        drop(markers);
+        self.publish_production_event(crate::production_events::ProductionEvent::MarkerChanged {
+            marker_id: id,
+        });
+        true
+    }
+
+    pub fn set_marker_range_diagnostic_json(&self, id: u32, end_beat: Option<f64>) -> String {
+        // Distinguish an absent marker from a rejected range so callers
+        // can tell "no such id" apart from "invalid end".
+        let exists = self
+            .markers
+            .lock()
+            .map(|markers| markers.iter().any(|marker| marker.id == id))
+            .unwrap_or(false);
+        if !exists {
+            return serde_json::json!({
+                "ok": false,
+                "code": "marker_not_found",
+                "retryable": false,
+                "marker_id": id,
+            })
+            .to_string();
+        }
+        if !self.set_marker_range(id, end_beat) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "marker_rejected",
+                "retryable": false,
+                "marker_id": id,
+                "end_beat": end_beat,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "set_marker_range",
+            "marker_id": id,
+            "end_beat": end_beat,
+        })
+        .to_string()
+    }
+
+    /// Engages the transport cycle over a ranged marker's span. Returns
+    /// false when the marker is unknown, is a point marker, or the engine
+    /// refuses the converted cycle range.
+    pub fn set_cycle_from_marker(&self, id: u32) -> bool {
+        let range = self
+            .markers
+            .lock()
+            .ok()
+            .and_then(|markers| {
+                markers
+                    .iter()
+                    .find(|marker| marker.id == id)
+                    .map(|marker| (marker.beat, marker.end_beat))
+            });
+        let Some((beat, Some(end_beat))) = range else {
+            return false;
+        };
+        self.set_cycle_range(
+            self.beats_to_samples(beat),
+            self.beats_to_samples(end_beat),
+            true,
+        )
+    }
+
+    pub fn set_cycle_from_marker_diagnostic_json(&self, id: u32) -> String {
+        let range = self
+            .markers
+            .lock()
+            .ok()
+            .and_then(|markers| {
+                markers
+                    .iter()
+                    .find(|marker| marker.id == id)
+                    .map(|marker| (marker.beat, marker.end_beat))
+            });
+        let Some((beat, end_beat)) = range else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "marker_not_found",
+                "retryable": false,
+                "marker_id": id,
+            })
+            .to_string();
+        };
+        let Some(end_beat) = end_beat else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "marker_has_no_range",
+                "retryable": false,
+                "marker_id": id,
+            })
+            .to_string();
+        };
+        let start_sample = self.beats_to_samples(beat);
+        let end_sample = self.beats_to_samples(end_beat);
+        if !self.set_cycle_range(start_sample, end_sample, true) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_cycle_range",
+                "retryable": false,
+                "marker_id": id,
+                "start_sample": start_sample,
+                "end_sample": end_sample,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "set_cycle_from_marker",
+            "marker_id": id,
+            "start_sample": start_sample,
+            "end_sample": end_sample,
+        })
+        .to_string()
+    }
+
+    /// Ranged markers as named export ranges, in canonical store order.
+    /// Beats are converted to samples at call time; markers whose span
+    /// collapses to an empty sample range, or whose label fails the
+    /// `NamedExportRange` name rules, are skipped.
+    pub fn cycle_marker_export_ranges(&self) -> Vec<crate::advanced_export_engine::NamedExportRange> {
+        let ranged: Vec<(u32, String, f64, f64)> = match self.markers.lock() {
+            Ok(markers) => markers
+                .iter()
+                .filter_map(|marker| {
+                    marker
+                        .end_beat
+                        .map(|end_beat| (marker.id, marker.label.clone(), marker.beat, end_beat))
+                })
+                .collect(),
+            Err(_) => return Vec::new(),
+        };
+        let mut ranges = Vec::new();
+        for (id, name, beat, end_beat) in ranged {
+            let start_sample = self.beats_to_samples(beat);
+            let end_sample = self.beats_to_samples(end_beat);
+            if start_sample >= end_sample {
+                continue;
+            }
+            // Mirror `NamedExportRange::validate` (private to its module):
+            // id nonzero, trimmed name non-empty and <= 256 bytes, no
+            // filename-unsafe characters, and start < end.
+            let unsafe_name = name.contains('\0')
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains("..")
+                || name.chars().any(char::is_control);
+            if id == 0 || name.trim().is_empty() || name.len() > 256 || unsafe_name {
+                continue;
+            }
+            ranges.push(crate::advanced_export_engine::NamedExportRange {
+                id,
+                name,
+                start_sample,
+                end_sample,
+            });
+        }
+        ranges
     }
 
     pub fn delete_marker(&self, id: u32) -> bool {
@@ -184,6 +407,7 @@ impl HirariCore {
                 label: "START".to_owned(),
                 beat: 0.0,
                 color: "#646496".to_owned(),
+                end_beat: None,
             });
         }
     }

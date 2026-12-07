@@ -386,6 +386,8 @@ pub enum CommandAction {
         beat: f64,
         #[serde(default)]
         color: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_beat: Option<f64>,
     },
     DeleteMarker {
         marker_id: u32,

@@ -337,6 +337,7 @@ fn validate_track_and_mixer_action(action: &CommandAction) -> Result<(), String>
                     label,
                     beat,
                     color,
+                    end_beat,
                 } => {
                     if *marker_id == 0
                         || label.trim().is_empty()
@@ -346,6 +347,7 @@ fn validate_track_and_mixer_action(action: &CommandAction) -> Result<(), String>
                         || *beat < 0.0
                         || color.len() > 32
                         || color.contains('\0')
+                        || end_beat.is_some_and(|end| !end.is_finite() || end <= *beat)
                     {
                         return Err("invalid arrangement marker".into());
                     }

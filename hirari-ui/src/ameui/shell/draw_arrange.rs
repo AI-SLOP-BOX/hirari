@@ -392,10 +392,15 @@ impl HirariAmeApp {
         });
         for (index, section) in sections.iter().enumerate() {
             let start = section.beat.max(0.0) as f32;
-            let end = sections
-                .get(index + 1)
-                .map(|next| next.beat as f32)
-                .unwrap_or(timeline_end)
+            let end = section
+                .end_beat
+                .map(|end_beat| end_beat as f32)
+                .unwrap_or_else(|| {
+                    sections
+                        .get(index + 1)
+                        .map(|next| next.beat as f32)
+                        .unwrap_or(timeline_end)
+                })
                 .min(timeline_end);
             let left = x_for_beat(start).max(x0 + header);
             let right = x_for_beat(end).min(x0 + width);

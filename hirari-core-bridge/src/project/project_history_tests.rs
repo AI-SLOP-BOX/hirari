@@ -260,6 +260,7 @@ mod tests {
             label: "Chorus".to_string(),
             beat: 8.0,
             color: "#ff8800".to_string(),
+            end_beat: None,
         }];
         second.arranger_sections = vec![crate::project_contracts::ArrangerSectionContract {
             id: 1,

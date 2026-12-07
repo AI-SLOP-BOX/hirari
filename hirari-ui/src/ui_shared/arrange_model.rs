@@ -233,6 +233,7 @@ pub struct ArrangeMarker {
     pub label: String,
     pub beat: f64,
     pub color: [u8; 3],
+    pub end_beat: Option<f64>,
 }
 
 /// The rotating lane palette shared with the track-sync path so a project
@@ -729,6 +730,8 @@ pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
         beat: f64,
         #[serde(default)]
         color: String,
+        #[serde(default)]
+        end_beat: Option<f64>,
     }
     let Ok(markers) = serde_json::from_str::<Vec<MarkerLayout>>(markers_json) else {
         return Vec::new();
@@ -739,11 +742,17 @@ pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
         .map(|marker| {
             let rgb =
                 u32::from_str_radix(marker.color.trim_start_matches('#'), 16).unwrap_or(0x6472a8);
+            // An invalid range end degrades to a point marker; it never
+            // drops the marker itself.
+            let end_beat = marker
+                .end_beat
+                .filter(|end| end.is_finite() && *end > marker.beat);
             ArrangeMarker {
                 id: marker.id,
                 label: marker.label,
                 beat: marker.beat,
                 color: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
+                end_beat,
             }
         })
         .collect::<Vec<_>>();

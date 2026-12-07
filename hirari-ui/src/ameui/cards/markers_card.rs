@@ -39,6 +39,7 @@ impl HirariAmeApp {
             let id = marker.id;
             let label = marker.label.clone();
             let beat = marker.beat;
+            let end_beat = marker.end_beat;
             let delete_core = self.core.clone();
             let delete_refresh = self.markers.clone();
             let delete_button = ButtonView::new("DEL")
@@ -49,12 +50,37 @@ impl HirariAmeApp {
                     let _ = core.delete_marker(id);
                     delete_refresh.set(parse_markers(&core.markers_json()));
                 });
-            marker_rows.push(View::HStack(vec![
-                View::Caption(format!("BEAT {:.2}", beat)),
+            let beat_caption = match end_beat {
+                Some(end_beat) => format!("BEAT {:.2} → {:.2}", beat, end_beat),
+                None => format!("BEAT {:.2}", beat),
+            };
+            let mut row_views: Vec<View> = vec![
+                View::Caption(beat_caption),
                 View::Caption(label),
                 View::Spacer,
-                delete_button.into(),
-            ]));
+            ];
+            if end_beat.is_some() {
+                let cycle_core = self.core.clone();
+                let cycle_status = self.status.clone();
+                let cycle_button = ButtonView::new("CYCLE")
+                    .action_id(format!("markers.cycle.{id}"))
+                    .secondary()
+                    .on_press(move |_| {
+                        let Some(core) = &cycle_core else {
+                            cycle_status.set("MARKER CYCLE FAILED: ENGINE UNAVAILABLE".to_owned());
+                            return;
+                        };
+                        let applied = core.set_cycle_from_marker(id);
+                        cycle_status.set(if applied {
+                            format!("MARKER CYCLE SET FROM MARKER {id}")
+                        } else {
+                            format!("MARKER CYCLE FAILED FOR MARKER {id}")
+                        });
+                    });
+                row_views.push(cycle_button.into());
+            }
+            row_views.push(delete_button.into());
+            marker_rows.push(View::HStack(row_views));
         }
         let markers_card = View::Card(vec![View::VStack(marker_rows)]);
 

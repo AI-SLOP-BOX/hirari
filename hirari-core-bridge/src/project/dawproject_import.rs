@@ -213,6 +213,7 @@ mod media_;
                 label,
                 beat: beat.max(0.0),
                 color: String::new(),
+                end_beat: None,
             });
         }
     }

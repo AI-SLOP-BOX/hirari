@@ -483,13 +483,7 @@ pub(super) fn execute_action(
                     Err(BridgeError::new("track_stack_delete_rejected", "track stack was not found or could not be deleted"))
                 }
             }
-            CommandAction::UpsertMarker { marker_id, label, beat, color } => {
-                if core.upsert_marker(*marker_id, label, *beat, color) {
-                    Ok(json!({"ok":true,"operation":"upsert_marker","marker_id":marker_id}))
-                } else {
-                    Err(BridgeError::new("marker_rejected", "arrangement marker was rejected"))
-                }
-            }
+            CommandAction::UpsertMarker { marker_id, label, beat, color, end_beat } => native_result(core.upsert_marker_diagnostic_json(*marker_id, label, *beat, color, *end_beat)),
             CommandAction::DeleteMarker { marker_id } => {
                 if core.delete_marker(*marker_id) {
                     Ok(json!({"ok":true,"operation":"delete_marker","marker_id":marker_id}))

@@ -493,6 +493,7 @@ mod tests {
             label: "Intro".to_string(),
             beat: 0.0,
             color: "#ff8800".to_string(),
+            end_beat: None,
         }];
         document.validate().unwrap();
 

@@ -174,6 +174,15 @@ fn markers_parse_sorted_and_drop_invalid() {
     assert_eq!(markers[0].color, [0x64, 0x72, 0xa8]);
     let markers = parse_markers(r#"[{"id":3,"label":"C","beat":2.0}]"#);
     assert_eq!(markers[0].color, [0x64, 0x72, 0xa8]);
+    // A valid end_beat is preserved; an invalid one (<= beat) degrades to
+    // a point marker without dropping the row.
+    let markers = parse_markers(
+        r#"[{"id":4,"label":"D","beat":2.0,"end_beat":6.0},{"id":5,"label":"E","beat":4.0,"end_beat":4.0},{"id":6,"label":"F","beat":8.0}]"#,
+    );
+    assert_eq!(markers.len(), 3);
+    assert_eq!(markers[0].end_beat, Some(6.0));
+    assert_eq!(markers[1].end_beat, None);
+    assert_eq!(markers[2].end_beat, None);
 }
 
 #[test]

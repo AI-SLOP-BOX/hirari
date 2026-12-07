@@ -655,6 +655,8 @@ pub struct MarkerContract {
     pub beat: f64,
     #[serde(default)]
     pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_beat: Option<f64>,
 }
 
 impl MarkerContract {
@@ -667,6 +669,9 @@ impl MarkerContract {
             || self.beat < 0.0
             || self.color.len() > 32
             || self.color.contains('\0')
+            || self
+                .end_beat
+                .is_some_and(|end| !end.is_finite() || end <= self.beat)
         {
             bail!("invalid arrangement marker");
         }

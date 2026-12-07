@@ -1233,6 +1233,7 @@ fn a_loaded_document_saves_back_byte_for_byte() {
         label: "Verse".to_string(),
         beat: 4.0,
         color: "#ff8800".to_string(),
+        end_beat: None,
     }];
     document.save_atomic(&fixture.path).unwrap();
     let first = std::fs::read(&fixture.path).expect("the first save must write a file");
@@ -1297,6 +1298,7 @@ fn hydration_preserves_every_field_the_document_carries() {
         label: "Verse".to_string(),
         beat: 4.0,
         color: "#ff8800".to_string(),
+        end_beat: None,
     }];
     // A tempo map with an explicit opening event, which is the shape any project
     // has after the first tempo edit. A brand-new engine map is empty and
@@ -3563,6 +3565,7 @@ fn out_of_order_markers_are_refused_before_the_write() {
         label: format!("M{id}"),
         beat,
         color: "#646496".to_string(),
+        end_beat: None,
     };
     document.markers = vec![marker(2, 8.0), marker(1, 2.0)];
     let error = document
@@ -3629,6 +3632,135 @@ fn restore_canonicalizes_marker_and_arranger_order() {
         .map(|section| section["id"].as_u64().unwrap())
         .collect();
     assert_eq!(ids, vec![1, 2]);
+
+    // Ranged markers canonicalize the same way and keep their end; a
+    // legacy row without the key restores as a point marker.
+    assert!(fixture.core.restore_markers_json(
+        "[{\"id\":2,\"label\":\"B\",\"beat\":8.0,\"color\":\"#646496\",\"end_beat\":12.0},\
+         {\"id\":1,\"label\":\"A\",\"beat\":2.0,\"color\":\"#646496\"}]"
+    ));
+    let markers: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture.core.markers_json()).unwrap();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(markers[0]["id"].as_u64(), Some(1));
+    assert!(markers[0].get("end_beat").is_none(), "legacy row must stay a point: {markers:?}");
+    assert_eq!(markers[1]["id"].as_u64(), Some(2));
+    assert_eq!(markers[1]["end_beat"].as_f64(), Some(12.0));
+}
+
+#[test]
+fn marker_range_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("marker-range-refused");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    for end_beat in [4.0, 2.0] {
+        let mut document = fixture.document();
+        document.markers = vec![crate::project_contracts::MarkerContract {
+            id: 1,
+            label: "Verse".to_string(),
+            beat: 4.0,
+            color: "#646496".to_string(),
+            end_beat: Some(end_beat),
+        }];
+        let error = document
+            .save_atomic(&fixture.path)
+            .expect_err("a marker range with end <= beat must be refused");
+        assert!(
+            error.to_string().contains("invalid arrangement marker"),
+            "the refusal must name the marker range: {error}"
+        );
+        assert!(!std::path::Path::new(&fixture.path).exists());
+    }
+}
+
+#[test]
+fn marker_range_survives_the_document_round_trip() {
+    let fixture = CoreProjectLoadFixture::new("marker-range-roundtrip");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+
+    let mut document = fixture.document();
+    document.markers = vec![crate::project_contracts::MarkerContract {
+        id: 1,
+        label: "Verse".to_string(),
+        beat: 4.0,
+        color: "#646496".to_string(),
+        end_beat: Some(12.0),
+    }];
+    document.save_atomic(&fixture.path).unwrap();
+    let raw = String::from_utf8(std::fs::read(&fixture.path).unwrap()).unwrap();
+    // The document writer pretty-prints, so the key carries a space.
+    assert!(raw.contains("\"end_beat\": 12.0"), "ranged marker must serialize its end: {raw}");
+
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    assert_eq!(loaded.markers.len(), 1);
+    assert_eq!(loaded.markers[0].end_beat, Some(12.0));
+
+    // A point marker omits the key entirely (legacy byte-stability), and
+    // loading + resaving it reproduces the same bytes.
+    let mut document = fixture.document();
+    document.markers = vec![crate::project_contracts::MarkerContract {
+        id: 1,
+        label: "Verse".to_string(),
+        beat: 4.0,
+        color: "#646496".to_string(),
+        end_beat: None,
+    }];
+    document.save_atomic(&fixture.path).unwrap();
+    let first = std::fs::read(&fixture.path).unwrap();
+    let first_text = String::from_utf8_lossy(&first);
+    assert!(
+        !first_text.contains("end_beat"),
+        "a point marker must not serialize an end_beat key: {first_text}"
+    );
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    assert_eq!(loaded.markers[0].end_beat, None);
+    let second_path = fixture.directory.join("resaved-legacy.hirari").to_string_lossy().into_owned();
+    loaded.save_atomic(&second_path).unwrap();
+    let second = std::fs::read(&second_path).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&second),
+        String::from_utf8_lossy(&first),
+        "a legacy point marker must resave byte-for-byte"
+    );
+}
+
+#[test]
+fn marker_range_upsert_and_set_semantics() {
+    let fixture = CoreProjectLoadFixture::new("marker-range-set");
+    // The offline core seeds START/DEVELOPMENT markers; address id 7 only.
+    let marker_seven = |core: &crate::HirariCore| {
+        let markers: Vec<serde_json::Value> =
+            serde_json::from_str(&core.markers_json()).unwrap();
+        markers
+            .into_iter()
+            .find(|marker| marker["id"].as_u64() == Some(7))
+            .expect("marker 7 must exist")
+    };
+    assert!(fixture
+        .core
+        .upsert_marker_with_end_beat(7, "Chorus", 4.0, "#646496", Some(12.0)));
+    assert_eq!(marker_seven(&fixture.core)["end_beat"].as_f64(), Some(12.0));
+
+    // An invalid end is refused and leaves the stored marker untouched.
+    assert!(!fixture.core.set_marker_range(7, Some(4.0)));
+    assert!(!fixture.core.set_marker_range(7, Some(2.0)));
+    assert_eq!(marker_seven(&fixture.core)["end_beat"].as_f64(), Some(12.0));
+
+    // Unknown ids are refused.
+    assert!(!fixture.core.set_marker_range(999, Some(8.0)));
+    assert!(!fixture.core.set_marker_range(999, None));
+
+    // None clears the range back to a point marker.
+    assert!(fixture.core.set_marker_range(7, None));
+    let cleared = marker_seven(&fixture.core);
+    assert!(cleared.get("end_beat").is_none(), "cleared marker must omit end_beat: {cleared:?}");
+
+    // The point upsert is a whole-struct replace: it clears ranges too.
+    assert!(fixture.core.set_marker_range(7, Some(12.0)));
+    assert!(fixture.core.upsert_marker(7, "Chorus", 4.0, "#646496"));
+    let cleared = marker_seven(&fixture.core);
+    assert!(cleared.get("end_beat").is_none(), "point upsert must clear the range: {cleared:?}");
 }
 
 // The engine stores expression-map JSON as opaque bytes, so document
