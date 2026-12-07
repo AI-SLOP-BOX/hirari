@@ -319,6 +319,10 @@ pub struct ProjectRegion {
     pub clip_gain: f32,
     pub fade_in_samples: u64,
     pub fade_out_samples: u64,
+    #[serde(default, skip_serializing_if = "is_default_fade_shape")]
+    pub fade_in_shape: u8,
+    #[serde(default, skip_serializing_if = "is_default_fade_shape")]
+    pub fade_out_shape: u8,
     #[serde(default = "default_warp_ratio")]
     pub warp_ratio: f64,
     #[serde(default)]
@@ -581,6 +585,10 @@ struct LayoutRegion {
     fade_in_samples: u64,
     #[serde(default)]
     fade_out_samples: u64,
+    #[serde(default)]
+    fade_in_shape: u8,
+    #[serde(default)]
+    fade_out_shape: u8,
     #[serde(default = "default_warp_ratio")]
     warp_ratio: f64,
     #[serde(default)]
@@ -632,6 +640,10 @@ fn default_warp_ratio() -> f64 {
 
 fn default_loop_count() -> u32 {
     1
+}
+
+fn is_default_fade_shape(value: &u8) -> bool {
+    *value == 0
 }
 
 fn plugin_format_for_path(path: &str) -> PluginFormat {

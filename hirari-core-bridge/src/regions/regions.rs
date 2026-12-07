@@ -10,6 +10,8 @@ pub struct AudioRegion {
     pub is_muted: bool,
     pub fade_in_samples: u64,
     pub fade_out_samples: u64,
+    pub fade_in_shape: u8,
+    pub fade_out_shape: u8,
 }
 
 pub struct RegionOrchestrator {
@@ -80,6 +82,8 @@ impl RegionOrchestrator {
             is_muted: false,
             fade_in_samples: 0,
             fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
         });
         self.source_offsets.insert((track_id, id), 0.0);
         true
@@ -194,7 +198,7 @@ impl RegionOrchestrator {
         self.source_offsets.get(&(track_id, region_id)).copied()
     }
 
-    /// Applies non-destructive clip gain, mute, and equal-power fades to a
+    /// Applies non-destructive clip gain, mute, and per-region fade shapes to a
     /// decoded stereo region.  The input buffers are never modified.
     pub fn render_region_audio(
         &self,
@@ -227,13 +231,19 @@ impl RegionOrchestrator {
         for index in 0..left.len() {
             let position = index as u64;
             let in_gain = if fade_in > 0 && position < fade_in {
-                (std::f32::consts::FRAC_PI_2 * position as f32 / fade_in as f32).sin()
+                crate::region_processing::fade_curve_code(
+                    position as f32 / fade_in as f32,
+                    region.fade_in_shape,
+                )
             } else {
                 1.0
             };
             let out_gain = if fade_out > 0 && position >= length.saturating_sub(fade_out) {
                 let remaining = length.saturating_sub(position + 1);
-                (std::f32::consts::FRAC_PI_2 * remaining as f32 / fade_out as f32).sin()
+                crate::region_processing::fade_curve_code(
+                    remaining as f32 / fade_out as f32,
+                    region.fade_out_shape,
+                )
             } else {
                 1.0
             };
@@ -256,6 +266,7 @@ impl RegionOrchestrator {
         left_b: &[f32],
         right_b: &[f32],
         crossfade_samples: usize,
+        shape: u8,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
         if crossfade_samples == 0
             || left_a.len() < crossfade_samples
@@ -275,8 +286,8 @@ impl RegionOrchestrator {
         let mut right = Vec::with_capacity(crossfade_samples);
         for index in 0..crossfade_samples {
             let phase = (index as f32 + 0.5) / crossfade_samples as f32;
-            let fade_out = (std::f32::consts::FRAC_PI_2 * (1.0 - phase)).sin();
-            let fade_in = (std::f32::consts::FRAC_PI_2 * phase).sin();
+            let fade_out = crate::region_processing::fade_curve_code(1.0 - phase, shape);
+            let fade_in = crate::region_processing::fade_curve_code(phase, shape);
             left.push(left_a[index] * fade_out + left_b[index] * fade_in);
             right.push(right_a[index] * fade_out + right_b[index] * fade_in);
         }
@@ -375,6 +386,8 @@ impl RegionOrchestrator {
             is_muted: original.is_muted,
             fade_in_samples: original.fade_in_samples.min((end - split_position) as u64),
             fade_out_samples: original.fade_out_samples.min((end - split_position) as u64),
+            fade_in_shape: original.fade_in_shape,
+            fade_out_shape: original.fade_out_shape,
         };
         regions[index].sample_len = split_position - original.sample_pos;
         self.next_region_id = new_next;
@@ -598,10 +611,10 @@ mod tests {
     fn crossfade_is_equal_power_and_bounded() {
         let a = vec![1.0; 8];
         let b = vec![0.0; 8];
-        let (left, right) = RegionOrchestrator::render_crossfade(&a, &a, &b, &b, 8).unwrap();
+        let (left, right) = RegionOrchestrator::render_crossfade(&a, &a, &b, &b, 8, 3).unwrap();
         assert_eq!(left.len(), 8);
         assert!(left[0] > left[7]);
         assert_eq!(left, right);
-        assert!(RegionOrchestrator::render_crossfade(&a, &a, &b, &b, 0).is_none());
+        assert!(RegionOrchestrator::render_crossfade(&a, &a, &b, &b, 0, 3).is_none());
     }
 }

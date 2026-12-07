@@ -691,6 +691,7 @@ pub(super) fn execute_action(
                 }
             }
             CommandAction::SetRegionFades { track_id, region_id, fade_in, fade_out } => native_result(core.set_region_fades_diagnostic_json(*track_id, *region_id, *fade_in, *fade_out)),
+            CommandAction::SetRegionFadeShapes { track_id, region_id, fade_in_shape, fade_out_shape } => native_result(core.set_region_fade_shapes_diagnostic_json(*track_id, *region_id, *fade_in_shape, *fade_out_shape)),
             CommandAction::SetRegionTrim { track_id, region_id, start, end } => native_result(core.set_region_trim_diagnostic_json(*track_id, *region_id, *start, *end)),
             CommandAction::SetRegionLoop { track_id, region_id, count } => native_result(core.set_region_loop_diagnostic_json(*track_id, *region_id, *count)),
             CommandAction::SetRegionReverse { track_id, region_id, reverse } => native_result(core.set_region_reverse_diagnostic_json(*track_id, *region_id, *reverse)),

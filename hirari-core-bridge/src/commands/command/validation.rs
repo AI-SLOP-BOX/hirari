@@ -129,6 +129,7 @@ pub fn diff(command: &ValidatedCommand) -> Vec<CommandDiff> {
                 CommandAction::DuplicateRegion { track_id, region_id, start } => format!("duplicate region {region_id} on track {track_id} at beat {start}"),
                 CommandAction::RemoveRegion { track_id, region_id } => format!("remove region {region_id} from track {track_id}"),
                 CommandAction::SetRegionFades { track_id, region_id, fade_in, fade_out } => format!("set region {region_id} on track {track_id} fades: {fade_in}/{fade_out}"),
+                CommandAction::SetRegionFadeShapes { track_id, region_id, fade_in_shape, fade_out_shape } => format!("set region {region_id} on track {track_id} fade shapes: {fade_in_shape}/{fade_out_shape}"),
                 CommandAction::SetRegionTrim { track_id, region_id, start, end } => format!("trim region {region_id} on track {track_id}: {start}..{end}"),
                 CommandAction::SetRegionLoop { track_id, region_id, count } => format!("loop region {region_id} on track {track_id}: {count}"),
                 CommandAction::SetRegionReverse { track_id, region_id, reverse } => format!("{} reverse region {region_id} on track {track_id}", if *reverse { "enable" } else { "disable" }),
@@ -332,6 +333,7 @@ pub fn mutation_class(action: &CommandAction) -> MutationClass {
         | CommandAction::DuplicateRegion { .. }
         | CommandAction::RemoveRegion { .. }
         | CommandAction::SetRegionFades { .. }
+        | CommandAction::SetRegionFadeShapes { .. }
         | CommandAction::SetRegionTrim { .. }
         | CommandAction::SetRegionLoop { .. }
         | CommandAction::SetRegionReverse { .. }

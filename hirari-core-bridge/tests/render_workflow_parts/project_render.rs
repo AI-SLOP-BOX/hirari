@@ -316,6 +316,7 @@ fn production_edit_save_reload_and_render_workflow_is_consistent() {
 
     assert!(core.set_region_gain(track_id, region_id, 0.75));
     assert!(core.set_region_fades(track_id, region_id, 0.02, 0.04));
+    assert!(core.set_region_fade_shapes(track_id, region_id, 3, 3));
     assert!(core.set_region_warp_ratio(track_id, region_id, 1.1));
     assert!(core.set_region_pitch_semitones(track_id, region_id, 2.0));
     assert!(core.set_region_loop_count(track_id, region_id, 2));
@@ -354,6 +355,7 @@ fn production_edit_save_reload_and_render_workflow_is_consistent() {
     assert!(before_reload.to_string().contains("warp_ratio"));
     assert!(before_reload.to_string().contains("pitch_semitones"));
     assert!(before_reload.to_string().contains("loop_count"));
+    assert!(before_reload.to_string().contains("fade_in_shape"));
 
     assert!(core.save_project(project_path.to_str().expect("project path must be UTF-8")));
     assert!(core.load_project(project_path.to_str().expect("project path must be UTF-8")));

@@ -5,6 +5,7 @@ use crate::region_edit_host::HirariRegionState;
 use crate::region_warp::{
     hirari_region_source_block, hirari_region_source_position_at, HirariWarpMarker,
 };
+use serde::{Deserialize, Serialize};
 use std::ptr;
 use std::slice;
 
@@ -106,6 +107,12 @@ pub unsafe extern "C" fn hirari_region_normalize_add_metadata(
     // them next to the insertion.
     state.fade_in_samples = state.fade_in_samples.min(state.len);
     state.fade_out_samples = state.fade_out_samples.min(state.len);
+    if state.fade_in_shape > 3 {
+        state.fade_in_shape = 0;
+    }
+    if state.fade_out_shape > 3 {
+        state.fade_out_shape = 0;
+    }
 
     state.start.checked_add(state.len).is_some()
 }
@@ -352,6 +359,8 @@ pub struct HirariRegionBlockConfig {
     pub crossfade_out: u64,
     pub clip_gain: f32,
     pub comp_managed: u8,
+    pub fade_in_shape: u8,
+    pub fade_out_shape: u8,
     pub sample_rate: f64,
     pub source_rate: f64,
     pub source_span: u64,
@@ -458,6 +467,7 @@ pub enum HirariRegionScalarField {
     Fades = 7,
     Locked = 8,
     PitchPreserveWarp = 9,
+    FadeShapes = 10,
 }
 
 #[repr(C)]
@@ -474,11 +484,52 @@ pub struct HirariRegionScalarEdit {
     pub region_start: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FadeType {
+    #[default]
     Linear,
     SCurve,
     Exponential,
+    EqualPower,
+}
+
+impl FadeType {
+    // Codes are the wire/FFI representation (see `from_code`); `code` is the
+    // inverse mapping kept for callers that hold a `FadeType`.
+    #[allow(dead_code)]
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            FadeType::Linear => 0,
+            FadeType::SCurve => 1,
+            FadeType::Exponential => 2,
+            FadeType::EqualPower => 3,
+        }
+    }
+
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(FadeType::Linear),
+            1 => Some(FadeType::SCurve),
+            2 => Some(FadeType::Exponential),
+            3 => Some(FadeType::EqualPower),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn fade_curve(value: f32, fade_type: FadeType) -> f32 {
+    let t = value.clamp(0.0, 1.0);
+    match fade_type {
+        FadeType::Linear => t,
+        FadeType::SCurve => t * t * (3.0 - 2.0 * t),
+        FadeType::Exponential => t * t,
+        FadeType::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
+    }
+}
+
+pub(crate) fn fade_curve_code(value: f32, code: u8) -> f32 {
+    fade_curve(value, FadeType::from_code(code).unwrap_or_default())
 }
 
 pub struct FadeInfo {

@@ -453,6 +453,8 @@ mod tests {
             clip_gain: 0.5,
             fade_in_samples: 0,
             fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
             warp_ratio: 1.0,
             pitch_preserve_warp: true,
             pitch_semitones: 0.0,

@@ -65,6 +65,8 @@ impl HirariAmeApp {
                     reverse: false,
                     fade_in: 0.0,
                     fade_out: 0.0,
+                    fade_in_shape: 0,
+                    fade_out_shape: 0,
                     warp_ratio: 1.0,
                     pitch_preserve_warp: false,
                     gain: 1.0,

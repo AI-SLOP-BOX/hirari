@@ -253,6 +253,8 @@ pub mod ffi {
         pub clipGain: f32,
         pub fadeInSamples: u64,
         pub fadeOutSamples: u64,
+        pub fadeInShape: u8,
+        pub fadeOutShape: u8,
         pub reverse: bool,
         pub warpRatio: f64,
         pub pitchPreserveWarp: bool,

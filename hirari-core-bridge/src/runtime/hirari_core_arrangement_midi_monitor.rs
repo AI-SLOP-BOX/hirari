@@ -259,6 +259,19 @@ impl HirariCore {
         })
     }
 
+    pub fn set_region_fade_shapes_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        fade_in_shape: u8,
+        fade_out_shape: u8,
+    ) -> String {
+        let valid = fade_in_shape <= 3 && fade_out_shape <= 3;
+        self.region_diagnostic("set_region_fade_shapes", tid, rid, valid, |e| {
+            e.set_region_fade_shapes(tid, rid, fade_in_shape, fade_out_shape)
+        })
+    }
+
     pub fn set_region_trim_diagnostic_json(
         &self,
         tid: u32,

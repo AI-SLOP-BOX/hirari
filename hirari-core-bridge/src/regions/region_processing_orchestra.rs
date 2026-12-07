@@ -116,15 +116,6 @@ impl RegionProcessorOrchestrator {
     }
 }
 
-fn fade_curve(value: f32, fade_type: FadeType) -> f32 {
-    let t = value.clamp(0.0, 1.0);
-    match fade_type {
-        FadeType::Linear => t,
-        FadeType::SCurve => t * t * (3.0 - 2.0 * t),
-        FadeType::Exponential => t * t,
-    }
-}
-
 /// Apply the realtime RegionProcessor gain and fade-in operation to one
 /// channel. The C++ owner supplies its already-clamped audio range; all
 /// per-sample math and non-finite handling stay in Rust.
@@ -140,11 +131,8 @@ pub unsafe extern "C" fn hirari_region_processor_apply_gain_fade(
     if samples.is_null() || frames == 0 || !gain.is_finite() {
         return false;
     }
-    let fade_type = match fade_type {
-        0 => FadeType::Linear,
-        1 => FadeType::SCurve,
-        2 => FadeType::Exponential,
-        _ => return false,
+    let Some(fade_type) = FadeType::from_code(fade_type) else {
+        return false;
     };
     let gain = gain.clamp(0.0, 4.0);
     let samples = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize) };

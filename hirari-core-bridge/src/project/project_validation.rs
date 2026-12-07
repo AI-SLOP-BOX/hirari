@@ -898,6 +898,8 @@ impl ProjectDocument {
             }
             if region.fade_in_samples > region.length
                 || region.fade_out_samples > region.length
+                || region.fade_in_shape > 3
+                || region.fade_out_shape > 3
                 || !region.clip_gain.is_finite()
                 || !(0.0..=2.0).contains(&region.clip_gain)
                 || !region.warp_ratio.is_finite()

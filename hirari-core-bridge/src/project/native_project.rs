@@ -17,7 +17,7 @@ pub(crate) const MAGIC: u32 = 0x4155_5241;
 const MAX_PROJECT_BYTES: usize = 256 * 1024 * 1024;
 const MIN_PROJECT_SAMPLE_RATE: u32 = 8_000;
 const MAX_PROJECT_SAMPLE_RATE: u32 = 384_000;
-const MAX_PROJECT_VERSION: u32 = 42;
+const MAX_PROJECT_VERSION: u32 = 43;
 
 /// Header fields shared by the reader and the writer.
 #[derive(Debug, Clone, Copy)]
@@ -185,6 +185,12 @@ fn normalize_region(
     region.clipGain = region.clipGain.clamp(0.0, 2.0);
     region.fadeInSamples = region.fadeInSamples.min(region.sampleLength);
     region.fadeOutSamples = region.fadeOutSamples.min(region.sampleLength);
+    if region.fadeInShape > 3 {
+        region.fadeInShape = 0;
+    }
+    if region.fadeOutShape > 3 {
+        region.fadeOutShape = 0;
+    }
 }
 
 /// Cross-document invariants that the per-section decoders cannot see:
@@ -334,7 +340,19 @@ pub(crate) fn save_state(path: &str, state: &NativeProjectState) -> bool {
     if path.is_empty() || !(1..=MAX_PROJECT_VERSION).contains(&state.version) {
         return false;
     }
-    let version = state.version;
+    // The layout stamper still writes 42 for default projects; a region
+    // carrying a non-default fade shape needs the v43 fields, so force the
+    // container up rather than silently dropping the shapes.
+    let version = if state.version < 43
+        && state
+            .regions
+            .iter()
+            .any(|region| region.fadeInShape != 0 || region.fadeOutShape != 0)
+    {
+        43
+    } else {
+        state.version
+    };
     let Some(tracks) = crate::project_track_decoder::encode_tracks(version, &state.tracks) else {
         return false;
     };

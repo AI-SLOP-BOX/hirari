@@ -417,6 +417,59 @@ use crate::audio_note_curve::HirariAudioNoteAnchor;
     }
 
     #[test]
+    fn fade_shapes_edit_applies_and_records_undo() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let ops = fake_ops();
+        let host = 1usize as *mut c_void;
+        reset(HirariRegionState {
+            clip_gain: 1.0,
+            len: 100,
+            start: 0,
+            ..Default::default()
+        });
+        assert_eq!(std::mem::size_of::<HirariRegionState>(), 120);
+
+        assert!(edit_scalar_with(
+            &ops,
+            host,
+            1,
+            2,
+            10,
+            f32::from_bits(3),
+            f32::from_bits(1)
+        ));
+
+        let guard = fake().lock().unwrap();
+        assert_eq!(guard.applied.len(), 1);
+        assert_eq!(guard.applied[0].state.fade_in_shape, 3);
+        assert_eq!(guard.applied[0].state.fade_out_shape, 1);
+        assert_eq!(guard.undo_name, "Region Fade Shapes");
+        assert_eq!(guard.undo.len(), 1);
+        assert_eq!(guard.redo.len(), 1);
+        assert_eq!(guard.undo[0].state.fade_in_shape, 0);
+        assert_eq!(guard.undo[0].state.fade_out_shape, 0);
+        assert_eq!(guard.redo[0].state.fade_in_shape, 3);
+        assert_eq!(guard.redo[0].state.fade_out_shape, 1);
+        drop(guard);
+
+        // Code 4 is not a shape: rejected without applying.
+        reset(HirariRegionState {
+            len: 100,
+            ..Default::default()
+        });
+        assert!(!edit_scalar_with(
+            &ops,
+            host,
+            1,
+            2,
+            10,
+            f32::from_bits(4),
+            f32::from_bits(1)
+        ));
+        assert!(fake().lock().unwrap().applied.is_empty());
+    }
+
+    #[test]
     fn scalar_edit_rejects_non_finite_without_applying() {
         let _guard = TEST_LOCK.lock().unwrap();
         let ops = fake_ops();

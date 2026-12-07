@@ -100,7 +100,7 @@ pub fn capabilities() -> serde_json::Value {
         "tonal_operations": ["set_tonal_scale"],
         "composition_operations": ["generate_chord", "suggest_next_chords", "generate_arpeggio", "inspect_chord_track", "add_chord_event", "place_generated_chord", "remove_chord_events_range", "clear_chord_track"],
         "vocal_operations": ["preview_vocal_pitch_correction", "open_utau_import", "set_midi_note_articulation"],
-        "audio_edit_operations": ["analyze_silence", "split_region", "split_region_with_crossfade", "set_region_fades", "set_region_sync_group", "move_region_sync_group", "set_region_warp", "set_region_pitch"],
+        "audio_edit_operations": ["analyze_silence", "split_region", "split_region_with_crossfade", "set_region_fades", "set_region_fade_shapes", "set_region_sync_group", "move_region_sync_group", "set_region_warp", "set_region_pitch"],
         "mix_analysis_operations": ["analyze_mix", "analyze_dynamics", "analyze_silence"],
         "mix_snapshot_operations": ["take_mix_snapshot", "capture_mix_snapshot", "diff_mix_snapshots", "recall_mix_snapshot", "apply_mix_snapshot"],
         "midi_editor_operations": ["inspect_midi_notes", "describe_drum_lane"],

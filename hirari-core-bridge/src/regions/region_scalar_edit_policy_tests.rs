@@ -50,6 +50,29 @@ use super::*;
         assert!(!decide(edit(F::Fades, 0.5, f32::NAN)).accepted);
     }
 
+    #[test]
+    fn fade_shapes_carry_codes_as_bit_patterns() {
+        for code in 0..=3u32 {
+            let d = decide(edit(
+                F::FadeShapes,
+                f32::from_bits(code),
+                f32::from_bits(3 - code),
+            ));
+            assert!(d.accepted, "code {code}");
+            assert_eq!(d.value_a.to_bits(), code);
+            assert_eq!(d.value_b.to_bits(), 3 - code);
+        }
+        // Out-of-range code, a plain numeric 3.0 (huge bit pattern), and
+        // non-finite payloads all reject.
+        assert!(!decide(edit(F::FadeShapes, f32::from_bits(4), 0.0)).accepted);
+        assert!(!decide(edit(F::FadeShapes, 0.0, f32::from_bits(9))).accepted);
+        assert!(!decide(edit(F::FadeShapes, 3.0, 0.0)).accepted);
+        assert!(!decide(edit(F::FadeShapes, f32::NAN, 0.0)).accepted);
+        let mut locked = edit(F::FadeShapes, f32::from_bits(3), f32::from_bits(3));
+        locked.locked = true;
+        assert!(!decide(locked).accepted);
+    }
+
     fn loop_count_bits(count: u32) -> f32 {
         // LoopCount travels as a raw bit pattern, not a numeric value.
         f32::from_bits(count)

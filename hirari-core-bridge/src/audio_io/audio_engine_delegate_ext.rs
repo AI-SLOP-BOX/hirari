@@ -39,6 +39,7 @@ const SCALAR_PITCH_SEMITONES: i32 = 4;
 const SCALAR_LOOP_COUNT: i32 = 5;
 const SCALAR_SYNC_GROUP: i32 = 6;
 const SCALAR_FADES: i32 = 7;
+const SCALAR_FADE_SHAPES: i32 = 10;
 const SCALAR_PITCH_PRESERVE_WARP: i32 = 9;
 
 fn core_mut(engine: &crate::AudioEngine) -> *mut crate::HirariUnifiedEngine {
@@ -237,6 +238,16 @@ impl crate::AudioEngine {
 
     pub fn set_region_fades(&self, tid: u32, rid: u32, fade_in: f32, fade_out: f32) -> bool {
         self.set_region_scalar(tid, rid, SCALAR_FADES, fade_in, fade_out)
+    }
+
+    pub fn set_region_fade_shapes(&self, tid: u32, rid: u32, fade_in_shape: u8, fade_out_shape: u8) -> bool {
+        self.set_region_scalar(
+            tid,
+            rid,
+            SCALAR_FADE_SHAPES,
+            f32::from_bits(u32::from(fade_in_shape)),
+            f32::from_bits(u32::from(fade_out_shape)),
+        )
     }
 
     pub fn set_region_reverse(&self, tid: u32, rid: u32, reverse: bool) -> bool {

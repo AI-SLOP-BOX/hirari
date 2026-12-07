@@ -16,6 +16,8 @@ use crate::vari_audio::{HirariAudioNoteSegment, HirariRegionVariAudioStore};
 use crate::audio_note_curve::HirariAudioNoteAnchor;
 use std::ffi::c_void;
 
+// Default-projects stay at v42; `build_state`/`save_state` force v43
+// when any region carries a non-default fade shape.
 const PROJECT_VERSION: u32 = 42;
 const MAX_NOTE_SEGMENTS: usize = 4096;
 const MAX_NOTE_ANCHORS: usize = MAX_NOTE_SEGMENTS * 4096;
@@ -257,6 +259,8 @@ fn region_state(region: &HirariLayoutRegion, track_id: u32) -> Option<NativeRegi
         clipGain: state.clip_gain,
         fadeInSamples: state.fade_in_samples,
         fadeOutSamples: state.fade_out_samples,
+        fadeInShape: state.fade_in_shape,
+        fadeOutShape: state.fade_out_shape,
         reverse: state.reverse,
         warpRatio: state.warp_ratio,
         pitchPreserveWarp: state.pitch_preserve_warp,
@@ -383,6 +387,13 @@ fn build_state(
         .collect();
     state.routes = project_routes(routing_state)?;
     state.tempoEvents = project_tempo(tempo_state);
+    if state
+        .regions
+        .iter()
+        .any(|region| region.fadeInShape != 0 || region.fadeOutShape != 0)
+    {
+        state.version = 43;
+    }
     Some(state)
 }
 

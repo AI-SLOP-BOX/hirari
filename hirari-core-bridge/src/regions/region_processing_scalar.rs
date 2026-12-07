@@ -100,6 +100,17 @@ impl HirariRegionScalarDecision {
                 }
                 Self::accept(edit.value_a.clamp(0.0, 1.0), edit.value_b.clamp(0.0, 1.0))
             }
+            HirariRegionScalarField::FadeShapes => {
+                if edit.locked
+                    || !edit.value_a.is_finite()
+                    || !edit.value_b.is_finite()
+                    || edit.value_a.to_bits() > 3
+                    || edit.value_b.to_bits() > 3
+                {
+                    return Self::reject();
+                }
+                Self::accept(edit.value_a, edit.value_b)
+            }
         }
     }
 }
@@ -180,6 +191,8 @@ pub unsafe extern "C" fn hirari_region_gain_block(
     comp_range_count: usize,
     range_edits: *const NativeRangeEdit,
     range_edit_count: usize,
+    fade_in_shape: u8,
+    fade_out_shape: u8,
 ) {
     if output.is_null() || frames == 0 || region_length == 0 || !clip_gain.is_finite() {
         return;
@@ -227,16 +240,25 @@ pub unsafe extern "C" fn hirari_region_gain_block(
 
         let mut fade = 1.0f32;
         if fade_in > 0 && relative < fade_in {
-            fade = relative as f32 / fade_in as f32;
+            fade = fade_curve_code(relative as f32 / fade_in as f32, fade_in_shape);
         }
         if fade_out > 0 && timeline_length > fade_out && relative >= timeline_length - fade_out {
-            fade = fade.min((timeline_length - relative) as f32 / fade_out as f32);
+            fade = fade.min(fade_curve_code(
+                (timeline_length - relative) as f32 / fade_out as f32,
+                fade_out_shape,
+            ));
         }
         if crossfade_in > 0 && relative < crossfade_in {
-            fade = fade.min(relative as f32 / crossfade_in as f32);
+            fade = fade.min(fade_curve_code(
+                relative as f32 / crossfade_in as f32,
+                fade_in_shape,
+            ));
         }
         if crossfade_out > 0 && relative >= timeline_length.saturating_sub(crossfade_out) {
-            fade = fade.min((timeline_length - relative) as f32 / crossfade_out as f32);
+            fade = fade.min(fade_curve_code(
+                (timeline_length - relative) as f32 / crossfade_out as f32,
+                fade_out_shape,
+            ));
         }
 
         let mut range_gain = 1.0f32;
@@ -365,6 +387,8 @@ pub unsafe extern "C" fn hirari_region_prepare_block(
         comp_range_count,
         range_edits,
         range_edit_count,
+        config.fade_in_shape,
+        config.fade_out_shape,
     );
     hirari_audio_note_curve_block(
         note_ranges,

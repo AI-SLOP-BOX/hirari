@@ -490,6 +490,12 @@ pub enum CommandAction {
         fade_in: f32,
         fade_out: f32,
     },
+    SetRegionFadeShapes {
+        track_id: u32,
+        region_id: u32,
+        fade_in_shape: u8,
+        fade_out_shape: u8,
+    },
     SetRegionTrim {
         track_id: u32,
         region_id: u32,

@@ -109,7 +109,11 @@ pub struct HirariRegionState {
     pub reverse: bool,
     pub locked: bool,
     pub pitch_preserve_warp: bool,
+    pub fade_in_shape: u8,
+    pub fade_out_shape: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<HirariRegionState>() == 120);
 
 // Bitwise float comparison: a region whose rate is NaN is still the same
 // region, and the tests compare states that crossed the C++ ABI.
@@ -135,6 +139,8 @@ impl PartialEq for HirariRegionState {
             && self.reverse == other.reverse
             && self.locked == other.locked
             && self.pitch_preserve_warp == other.pitch_preserve_warp
+            && self.fade_in_shape == other.fade_in_shape
+            && self.fade_out_shape == other.fade_out_shape
     }
 }
 

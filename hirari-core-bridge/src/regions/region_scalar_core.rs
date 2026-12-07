@@ -13,6 +13,7 @@ pub(in crate::region_edit_host) fn scalar_field(value: i32) -> Option<HirariRegi
         7 => HirariRegionScalarField::Fades,
         8 => HirariRegionScalarField::Locked,
         9 => HirariRegionScalarField::PitchPreserveWarp,
+        10 => HirariRegionScalarField::FadeShapes,
         _ => return None,
     })
 }
@@ -30,6 +31,7 @@ pub(in crate::region_edit_host) fn field_name(field: HirariRegionScalarField) ->
         HirariRegionScalarField::Fades => b"Region Fades\0",
         HirariRegionScalarField::Locked => return None,
         HirariRegionScalarField::PitchPreserveWarp => b"Preserve Warp Pitch\0",
+        HirariRegionScalarField::FadeShapes => b"Region Fade Shapes\0",
     })
 }
 

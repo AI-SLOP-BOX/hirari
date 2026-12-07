@@ -215,6 +215,8 @@ use super::*;
                         comp_ranges.len(),
                         range_edits.as_ptr(),
                         range_edits.len(),
+                        0,
+                        0,
                     );
                     hirari_region_gain_reference(
                         cpp.as_mut_ptr(),
@@ -257,6 +259,8 @@ use super::*;
             crossfade_out: 3,
             clip_gain: 1.25,
             comp_managed: 1,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
             sample_rate: 1_000.0,
             source_rate: 1.25,
             source_span: 16,
@@ -535,4 +539,93 @@ use super::*;
             Some("clip gain")
         );
         assert!(buffer[0] > 1.0);
+    }
+
+    #[test]
+    fn fade_curve_table_and_codes() {
+        assert_eq!(FadeType::default(), FadeType::Linear);
+        for (shape, expected) in [
+            (
+                FadeType::Linear,
+                [0.25f32, 0.5, 0.75],
+            ),
+            (FadeType::SCurve, [0.15625, 0.5, 0.84375]),
+            (FadeType::Exponential, [0.0625, 0.25, 0.5625]),
+            (
+                FadeType::EqualPower,
+                [0.382_683_43, 0.707_106_77, 0.923_879_5],
+            ),
+        ] {
+            for (t, want) in [0.25f32, 0.5, 0.75]
+                .into_iter()
+                .zip(expected)
+            {
+                let got = fade_curve(t, shape);
+                assert!(
+                    (got - want).abs() <= 1.0e-6,
+                    "{shape:?} at {t}: got {got}, want {want}"
+                );
+            }
+            assert_eq!(FadeType::from_code(shape.code()), Some(shape));
+        }
+        assert_eq!(FadeType::from_code(4), None);
+        assert_eq!(
+            serde_json::to_string(&FadeType::EqualPower).unwrap(),
+            "\"equal_power\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FadeType>("\"s_curve\"").unwrap(),
+            FadeType::SCurve
+        );
+    }
+
+    #[test]
+    fn region_block_config_size_unchanged_by_shapes() {
+        assert_eq!(std::mem::size_of::<HirariRegionBlockConfig>(), 88);
+    }
+
+    #[test]
+    fn gain_block_linear_default_and_equal_power_midpoint() {
+        // Default (0,0) is the frozen linear renderer: at t=0.5 the
+        // envelope is 0.5. EqualPower at t=0.5 is sin(pi/4)=0.7071.
+        let run = |fade_in_shape: u8, fade_out_shape: u8| {
+            let mut output = [0.0f32; 100];
+            unsafe {
+                hirari_region_gain_block(
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                    0,
+                    100,
+                    100,
+                    10,
+                    10,
+                    0,
+                    0,
+                    2.0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    fade_in_shape,
+                    fade_out_shape,
+                );
+            }
+            output
+        };
+        let linear = run(0, 0);
+        assert!((linear[5] - 1.0).abs() <= 1.0e-6, "linear fade-in mid: {}", linear[5]);
+        assert!((linear[95] - 1.0).abs() <= 1.0e-6, "linear fade-out mid: {}", linear[95]);
+        let equal_power = run(3, 3);
+        let want = 2.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (equal_power[5] - want).abs() <= 1.0e-6,
+            "equal-power fade-in mid: {} want {want}",
+            equal_power[5]
+        );
+        assert!(
+            (equal_power[95] - want).abs() <= 1.0e-6,
+            "equal-power fade-out mid: {} want {want}",
+            equal_power[95]
+        );
     }

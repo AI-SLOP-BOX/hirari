@@ -36,6 +36,8 @@
                 clip_gain: 1.0,
                 fade_in_samples: 0,
                 fade_out_samples: 0,
+                fade_in_shape: 0,
+                fade_out_shape: 0,
                 warp_ratio: 1.0,
                 pitch_preserve_warp: false,
                 pitch_semitones: 0.0,

@@ -34,6 +34,10 @@ pub(crate) fn edited_state(
             after.fade_out_samples =
                 unsafe { hirari_region_fade_samples(decision.value_b, state.len) };
         }
+        HirariRegionScalarField::FadeShapes => {
+            after.fade_in_shape = decision.value_a.to_bits() as u8;
+            after.fade_out_shape = decision.value_b.to_bits() as u8;
+        }
     }
     after
 }

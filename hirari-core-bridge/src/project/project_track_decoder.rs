@@ -381,7 +381,7 @@ fn append_automation(output: &mut Vec<u8>, points: &[NativeAutomationPoint]) -> 
 
 /// Encode the versioned track section, including its leading track count.
 pub(crate) fn encode_tracks(version: u32, tracks: &[NativeTrackState]) -> Option<Vec<u8>> {
-    if !(1..=42).contains(&version) {
+    if !(1..=43).contains(&version) {
         return None;
     }
     let count = u32::try_from(tracks.len()).ok()?;
@@ -505,7 +505,7 @@ pub(crate) fn decode_tracks(
     version: u32,
     expected_track_count: u32,
 ) -> Option<(Vec<NativeTrackState>, usize, usize)> {
-    if !(1..=42).contains(&version) {
+    if !(1..=43).contains(&version) {
         return None;
     }
     let mut cursor = Cursor {

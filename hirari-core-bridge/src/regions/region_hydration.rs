@@ -248,6 +248,8 @@ pub unsafe extern "C" fn hirari_region_hydrate_decoded(
             source_length: region.sourceLength,
             fade_in_samples: region.fadeInSamples,
             fade_out_samples: region.fadeOutSamples,
+            fade_in_shape: region.fadeInShape,
+            fade_out_shape: region.fadeOutShape,
             warp_ratio: region.warpRatio,
             source_sample_rate: f64::from(region.sourceSampleRate),
             timeline_sample_rate: project_sample_rate,

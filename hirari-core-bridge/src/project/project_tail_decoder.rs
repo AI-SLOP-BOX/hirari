@@ -58,7 +58,7 @@ pub(crate) fn decode_tail(
     Vec<NativeTempoEventState>,
     usize,
 )> {
-    if !(1..=42).contains(&version) {
+    if !(1..=43).contains(&version) {
         return None;
     }
     let mut cursor = Cursor { bytes, offset };
@@ -234,7 +234,7 @@ pub(crate) fn encode_tail(
     arranger_parts: &[NativeArrangerPartState],
     tempo_events: &[NativeTempoEventState],
 ) -> Option<Vec<u8>> {
-    if !(1..=42).contains(&version) {
+    if !(1..=43).contains(&version) {
         return None;
     }
     let mut output = Vec::new();
@@ -298,7 +298,7 @@ pub(crate) fn assemble_payload(
     regions: &[u8],
     tail: &[u8],
 ) -> Option<Vec<u8>> {
-    if !(1..=42).contains(&version) {
+    if !(1..=43).contains(&version) {
         return None;
     }
     let total_size = 20usize

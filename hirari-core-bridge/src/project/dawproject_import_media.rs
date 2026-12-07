@@ -507,6 +507,10 @@ let mut media_path_by_source = HashMap::<String, String>::new();
                                 .unwrap_or(1.0),
                             fade_in_samples,
                             fade_out_samples,
+                            // DAWproject carries no fade-curve shape; imported
+                            // clips start at the default Linear shape.
+                            fade_in_shape: 0,
+                            fade_out_shape: 0,
                             warp_ratio: 1.0,
                             pitch_preserve_warp,
                             pitch_semitones: parse_clip_expression_value(

@@ -113,6 +113,10 @@ pub struct ArrangeClip {
     /// by the layout and consumed by `set_region_fades`.
     pub fade_in: f32,
     pub fade_out: f32,
+    /// Per-edge fade curve shapes (0=Linear, 1=SCurve, 2=Exponential,
+    /// 3=EqualPower), as published by the layout.
+    pub fade_in_shape: u8,
+    pub fade_out_shape: u8,
     /// Playback speed ratio (0.25–4×, engine range is 0.5–2×).
     pub warp_ratio: f64,
     /// Whether warp preserves pitch (WSOLA).
@@ -453,6 +457,10 @@ struct RegionLayout {
     fade_in_samples: u64,
     #[serde(default)]
     fade_out_samples: u64,
+    #[serde(default)]
+    fade_in_shape: u8,
+    #[serde(default)]
+    fade_out_shape: u8,
     #[serde(default = "default_clip_gain")]
     clip_gain: f32,
     #[serde(default)]
@@ -650,6 +658,8 @@ pub fn parse_arrange_tracks(
                         } else {
                             region.fade_out_samples as f32 / region.len as f32
                         },
+                        fade_in_shape: region.fade_in_shape,
+                        fade_out_shape: region.fade_out_shape,
                         pitch_semitones: region.pitch_semitones,
                         warp_ratio: region.warp_ratio,
                         pitch_preserve_warp: region.pitch_preserve_warp,

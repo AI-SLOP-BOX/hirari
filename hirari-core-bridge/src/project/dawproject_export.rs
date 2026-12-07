@@ -156,6 +156,8 @@ pub(in crate::dawproject) fn build_project_xml(
             let clip_duration = (clip_end - clip_start).max(0.000_001);
             let source_offset = region.source_offset as f64 / f64::from(sample_rate);
             let source_duration = source_frames as f64 / f64::from(sample_rate);
+            // DAWproject v1 carries fade lengths but no fade-curve shape;
+            // shapes are dropped on export (re-import defaults to Linear).
             let fade_in = region.fade_in_samples as f64 / document.sample_rate;
             let fade_out = region.fade_out_samples as f64 / document.sample_rate;
             let mut region_warps = document

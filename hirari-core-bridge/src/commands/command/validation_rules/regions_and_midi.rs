@@ -283,6 +283,13 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
                 {
                     return Err("region fades must be finite and within 0..=1".into());
                 }
+                CommandAction::SetRegionFadeShapes {
+                    fade_in_shape,
+                    fade_out_shape,
+                    ..
+                } if *fade_in_shape > 3 || *fade_out_shape > 3 => {
+                    return Err("region fade shapes must be within 0..=3".into());
+                }
                 CommandAction::SetRegionTrim { start, end, .. }
                     if !start.is_finite()
                         || !end.is_finite()

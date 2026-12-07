@@ -291,6 +291,14 @@ pub(crate) unsafe fn write_region(writer: &mut LayoutWriter, region: &HirariLayo
     writer.raw(state.fade_in_samples.to_string().as_bytes());
     writer.raw(b",\"fade_out_samples\":");
     writer.raw(state.fade_out_samples.to_string().as_bytes());
+    if state.fade_in_shape != 0 {
+        writer.raw(b",\"fade_in_shape\":");
+        writer.raw(state.fade_in_shape.to_string().as_bytes());
+    }
+    if state.fade_out_shape != 0 {
+        writer.raw(b",\"fade_out_shape\":");
+        writer.raw(state.fade_out_shape.to_string().as_bytes());
+    }
     writer.raw(b",\"reverse\":");
     writer.boolean(state.reverse);
     writer.raw(b",\"warp_ratio\":");

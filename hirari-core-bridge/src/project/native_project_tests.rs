@@ -228,6 +228,47 @@
     }
 
     #[test]
+    fn fade_shapes_survive_v43_round_trip_and_v42_reads_linear() {
+        // A v42 container decodes with the default Linear shapes.
+        let legacy = v42_document();
+        let path = native_project_path("fade-shapes");
+        let path_text = path.to_string_lossy().into_owned();
+        assert!(native_project_save(&path_text, &legacy));
+        let restored = native_project_load(&path_text);
+        assert!(restored.valid);
+        assert_eq!(restored.version, 42);
+        assert_eq!(restored.regions[0].fadeInShape, 0);
+        assert_eq!(restored.regions[0].fadeOutShape, 0);
+
+        // Non-default shapes force the container to v43 (the stamper writes
+        // 42), and the shapes survive the round trip.
+        let mut shaped = v42_document();
+        shaped.regions[0].fadeInShape = 3;
+        shaped.regions[0].fadeOutShape = 1;
+        assert_eq!(shaped.version, 42);
+        assert!(native_project_save(&path_text, &shaped));
+        let restored = native_project_load(&path_text);
+        assert!(restored.valid, "v43 container must hydrate");
+        assert_eq!(restored.version, 43);
+        assert_eq!(restored.regions[0].fadeInShape, 3);
+        assert_eq!(restored.regions[0].fadeOutShape, 1);
+
+        // An explicit v43 state round-trips identically.
+        let mut explicit = v42_document();
+        explicit.version = 43;
+        explicit.regions[0].fadeInShape = 3;
+        explicit.regions[0].fadeOutShape = 1;
+        assert!(native_project_save(&path_text, &explicit));
+        let restored = native_project_load(&path_text);
+        assert!(restored.valid);
+        assert_eq!(restored.version, 43);
+        assert_eq!(restored.regions[0].fadeInShape, 3);
+        assert_eq!(restored.regions[0].fadeOutShape, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn rejects_cross_section_inconsistencies_at_load() {
         let state = v42_document();
         let path = native_project_path("cross-validation");

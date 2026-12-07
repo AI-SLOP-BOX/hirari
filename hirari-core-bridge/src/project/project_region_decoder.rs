@@ -73,6 +73,8 @@ struct Region<'a> {
     clip_gain: f32,
     fade_in: u64,
     fade_out: u64,
+    fade_in_shape: u8,
+    fade_out_shape: u8,
     reverse: u8,
     warp_ratio: f64,
     pitch_preserve: u8,
@@ -111,6 +113,8 @@ fn parse_region<'a>(
         clip_gain: 1.0,
         fade_in: 64,
         fade_out: 64,
+        fade_in_shape: 0,
+        fade_out_shape: 0,
         reverse: 0,
         warp_ratio: 1.0,
         pitch_preserve: 0,
@@ -356,6 +360,13 @@ fn parse_region<'a>(
                 });
             }
         }
+        if version >= 43 {
+            region.fade_in_shape = cursor.u8()?;
+            region.fade_out_shape = cursor.u8()?;
+            if region.fade_in_shape > 3 || region.fade_out_shape > 3 {
+                return None;
+            }
+        }
     }
     Some(region)
 }
@@ -382,6 +393,8 @@ fn owned_region(region: Region<'_>) -> NativeRegionState {
         clipGain: region.clip_gain,
         fadeInSamples: region.fade_in,
         fadeOutSamples: region.fade_out,
+        fadeInShape: region.fade_in_shape,
+        fadeOutShape: region.fade_out_shape,
         reverse: region.reverse != 0,
         warpRatio: region.warp_ratio,
         pitchPreserveWarp: region.pitch_preserve != 0,
@@ -425,7 +438,7 @@ pub(crate) fn decode_regions(
     track_ids: &[u32],
     initial_string_bytes: usize,
 ) -> Option<(Vec<NativeRegionState>, usize)> {
-    if !(1..=42).contains(&version) {
+    if !(1..=43).contains(&version) {
         return None;
     }
     let mut cursor = Cursor { bytes, offset };
@@ -481,7 +494,7 @@ pub(crate) fn encode_regions(
     sample_rate: u32,
     regions: &[NativeRegionState],
 ) -> Option<Vec<u8>> {
-    if !(1..=42).contains(&version) {
+    if !(1..=43).contains(&version) {
         return None;
     }
     let count = u32::try_from(regions.len()).ok()?;
@@ -605,6 +618,24 @@ pub(crate) fn encode_regions(
                 encode_u64(&mut output, marker.timelineSample);
                 encode_u8(&mut output, u8::from(marker.transient));
             }
+        }
+        if version >= 43 {
+            encode_u8(
+                &mut output,
+                if region.fadeInShape > 3 {
+                    0
+                } else {
+                    region.fadeInShape
+                },
+            );
+            encode_u8(
+                &mut output,
+                if region.fadeOutShape > 3 {
+                    0
+                } else {
+                    region.fadeOutShape
+                },
+            );
         }
     }
     Some(output)

@@ -54,6 +54,8 @@ pub struct HirariTrackRegionRenderInput {
     pub reverse: u8,
     pub pitch_preserve_warp: u8,
     pub needs_spectral_stretch: u8,
+    pub fade_in_shape: u8,
+    pub fade_out_shape: u8,
 }
 
 /// Resolves an active region's timeline intersection, derives its DSP configs,
@@ -164,6 +166,8 @@ pub unsafe extern "C" fn hirari_track_render_region(
         crossfade_out: input.crossfade_out,
         clip_gain: input.clip_gain,
         comp_managed: input.comp_managed,
+        fade_in_shape: input.fade_in_shape,
+        fade_out_shape: input.fade_out_shape,
         sample_rate: input.sample_rate,
         source_rate,
         source_span,

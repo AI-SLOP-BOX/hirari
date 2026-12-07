@@ -158,6 +158,8 @@ impl ProjectDocument {
                     clip_gain: region.clip_gain,
                     fade_in_samples: region.fade_in_samples,
                     fade_out_samples: region.fade_out_samples,
+                    fade_in_shape: region.fade_in_shape,
+                    fade_out_shape: region.fade_out_shape,
                     warp_ratio: region.warp_ratio,
                     pitch_preserve_warp: region.pitch_preserve_warp,
                     pitch_semitones: region.pitch_semitones,

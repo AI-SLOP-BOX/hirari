@@ -251,6 +251,10 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
 
             entry.state.fade_out_samples = state.fade_out_samples;
 
+            entry.state.fade_in_shape = state.fade_in_shape;
+
+            entry.state.fade_out_shape = state.fade_out_shape;
+
             entry.state.warp_ratio = state.warp_ratio;
 
             publish(track);
@@ -537,6 +541,10 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             entry.state.fade_in_samples = state.fade_in_samples;
 
             entry.state.fade_out_samples = state.fade_out_samples;
+
+            entry.state.fade_in_shape = state.fade_in_shape;
+
+            entry.state.fade_out_shape = state.fade_out_shape;
 
             entry.state.locked = state.locked;
 

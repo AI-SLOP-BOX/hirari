@@ -145,6 +145,44 @@ mod tests {
         let _ = std::fs::remove_file(wav);
     }
 
+    #[test]
+    fn fade_shapes_round_trip_json_and_default_when_absent() {
+        let wav = temp_path("take.wav");
+        std::fs::write(&wav, b"media-present-for-save-admission").unwrap();
+        // No shape keys: legacy documents read back as Linear (0).
+        let legacy = r#"[{"id":7,"name":"Keys","type":"Instrument","volume":0.8,"pan":-0.2,"mute":false,"solo":true,"record_armed":true,"phase_invert":true,"regions":[{"id":3,"name":"Take","start":256,"len":2048,"source_offset":256,"base_source_offset":0,"base_length":4096,"muted":false,"path":"audio/take.wav","clip_gain":0.75,"fade_in_samples":8,"fade_out_samples":16,"reverse":true,"warp_ratio":1.25,"pitch_semitones":-3.0,"loop_count":3}]}]"#
+            .replace("audio/take.wav", &wav.to_string_lossy());
+        let document =
+            ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &legacy).unwrap();
+        assert_eq!(document.regions[0].fade_in_shape, 0);
+        assert_eq!(document.regions[0].fade_out_shape, 0);
+        let saved = serde_json::to_string(&document).unwrap();
+        assert!(
+            !saved.contains("fade_in_shape"),
+            "default shapes are skipped on write: {saved}"
+        );
+
+        let shaped = legacy.replace(
+            r#""fade_out_samples":16,"#,
+            r#""fade_out_samples":16,"fade_in_shape":3,"fade_out_shape":1,"#,
+        );
+        let document =
+            ProjectDocument::from_layout_json("Demo", 128.0, 48_000.0, &shaped).unwrap();
+        assert_eq!(document.regions[0].fade_in_shape, 3);
+        assert_eq!(document.regions[0].fade_out_shape, 1);
+        let path = temp_path("hirari");
+        document.save_atomic(path.to_str().unwrap()).unwrap();
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("\"fade_in_shape\": 3"), "{saved_text}");
+        assert!(saved_text.contains("\"fade_out_shape\": 1"), "{saved_text}");
+        let loaded = ProjectDocument::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded, document);
+        assert_eq!(loaded.regions[0].fade_in_shape, 3);
+        assert_eq!(loaded.regions[0].fade_out_shape, 1);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(wav);
+    }
+
     // The legacy native writer is the reference the Rust port must reproduce.
     // Before comparing bytes across implementations, pin the stronger property
     // that matters for a golden file: two saves of the same state are equal.

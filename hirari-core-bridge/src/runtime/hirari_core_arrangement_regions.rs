@@ -518,6 +518,20 @@ impl HirariCore {
         self.engine_opt()
             .is_some_and(|e| e.set_region_fades(tid, rid, fade_in, fade_out))
     }
+    pub fn set_region_fade_shapes(
+        &self,
+        tid: u32,
+        rid: u32,
+        fade_in_shape: u8,
+        fade_out_shape: u8,
+    ) -> bool {
+        if fade_in_shape > 3 || fade_out_shape > 3 {
+            return false;
+        }
+        self.engine_opt().is_some_and(|e| {
+            e.set_region_fade_shapes(tid, rid, fade_in_shape, fade_out_shape)
+        })
+    }
     pub fn set_region_reverse(&self, tid: u32, rid: u32, reverse: bool) -> bool {
         self.engine_opt()
             .is_some_and(|e| e.set_region_reverse(tid, rid, reverse))

@@ -186,6 +186,8 @@ pub unsafe extern "C" fn hirari_track_build_region_render_inputs(
             reverse: state.reverse as u8,
             pitch_preserve_warp: state.pitch_preserve_warp as u8,
             needs_spectral_stretch: needs_spectral_stretch as u8,
+            fade_in_shape: state.fade_in_shape,
+            fade_out_shape: state.fade_out_shape,
         };
     }
     count
@@ -210,14 +212,20 @@ mod tests {
 
     #[test]
     fn crosses_overlapping_regions_and_maps_state_fields() {
+        let mut first_state = state(0, 1000, 48_000.0);
+        first_state.fade_in_shape = 3;
+        first_state.fade_out_shape = 2;
+        let mut second_state = state(500, 1000, 48_000.0);
+        second_state.fade_in_shape = 1;
+        second_state.fade_out_shape = 3;
         let sources = [
             HirariRegionRenderSource {
-                state: state(0, 1000, 48_000.0),
+                state: first_state,
                 id: 7,
                 ..Default::default()
             },
             HirariRegionRenderSource {
-                state: state(500, 1000, 48_000.0),
+                state: second_state,
                 id: 9,
                 ..Default::default()
             },
@@ -245,6 +253,11 @@ mod tests {
         assert_eq!(out[0].cache_snapshot, 2);
         assert_eq!(out[0].sample_rate, 48_000.0);
         assert_eq!(out[0].needs_spectral_stretch, 0);
+        assert_eq!(std::mem::size_of::<HirariTrackRegionRenderInput>(), 312);
+        assert_eq!(out[0].fade_in_shape, 3);
+        assert_eq!(out[0].fade_out_shape, 2);
+        assert_eq!(out[1].fade_in_shape, 1);
+        assert_eq!(out[1].fade_out_shape, 3);
     }
 
     #[test]

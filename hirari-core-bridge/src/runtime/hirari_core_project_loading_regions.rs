@@ -269,6 +269,15 @@ impl HirariCore {
                 engine.set_region_fades(native_track_id, native_region.id, fade_in, fade_out)
             );
             restore_step!(
+                "fade_shapes",
+                engine.set_region_fade_shapes(
+                    native_track_id,
+                    native_region.id,
+                    region.fade_in_shape,
+                    region.fade_out_shape
+                )
+            );
+            restore_step!(
                 "pitch_preserve_warp",
                 engine.set_region_pitch_preserve_warp(
                     native_track_id,
