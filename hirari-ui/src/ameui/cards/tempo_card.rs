@@ -72,6 +72,30 @@ fn apply_tonal_scale(
     }
 }
 
+/// Parses a `detect_region_tempo_json` response into `(bpm,
+/// confidence)`. On refusal the core's error `code` is returned (or a
+/// generic code for malformed/missing fields), so the caller can
+/// surface it in the status line instead of failing silently.
+fn parse_tempo_detection(response: &str) -> Result<(f64, f64), String> {
+    let value: serde_json::Value = serde_json::from_str(response)
+        .map_err(|_| "invalid_tempo_detection_response".to_owned())?;
+    if value["ok"].as_bool() != Some(true) {
+        return Err(value["code"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "tempo_detect_failed".to_owned()));
+    }
+    let bpm = value["bpm"]
+        .as_f64()
+        .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+        .ok_or_else(|| "invalid_tempo_detection_response".to_owned())?;
+    let confidence = value["confidence"]
+        .as_f64()
+        .filter(|confidence| confidence.is_finite())
+        .ok_or_else(|| "invalid_tempo_detection_response".to_owned())?;
+    Ok((bpm, confidence.clamp(0.0, 1.0)))
+}
+
 impl HirariAmeApp {
     pub(crate) fn tempo_card_view(&self) -> View {
         // TEMPO card (global tempo editor parity): base tempo ±,
@@ -132,6 +156,51 @@ impl HirariAmeApp {
                     }
                 } else {
                     tap_status.set("TAP TEMPO: TAP AGAIN".to_owned());
+                }
+            });
+        // Tempo detection: analyze the selected audio clip (positive
+        // region ids only; negative ids are MIDI ranges/placeholders)
+        // and apply the result through the same `set_tempo` path as
+        // TAP TEMPO above. Detection runs with `apply: false`, so the
+        // decoded-audio analysis happens once and the returned bpm is
+        // applied locally — a second `apply: true` call would re-decode
+        // and re-analyze the region for the same answer.
+        let detect_core = self.core.clone();
+        let detect_selected_clip = self.selected_clip.clone();
+        let detect_status = self.status.clone();
+        let detect_tempo = self.tempo.clone();
+        let tempo_detect = ButtonView::new("DETECT")
+            .action_id("tempo.detect")
+            .tooltip("Detect tempo from the selected clip and apply it")
+            .secondary()
+            .on_press(move |_| {
+                let Some(core) = &detect_core else {
+                    detect_status.set("TEMPO DETECT FAILED: engine_unavailable".to_owned());
+                    return;
+                };
+                let Some((track_id, clip_id)) = detect_selected_clip
+                    .get()
+                    .filter(|&(track_id, clip_id)| track_id > 0 && clip_id > 0)
+                else {
+                    detect_status.set("NO CLIP SELECTED FOR TEMPO DETECT".to_owned());
+                    return;
+                };
+                let response = core.detect_region_tempo_json(track_id, clip_id as u32, false);
+                match parse_tempo_detection(&response) {
+                    Ok((bpm, confidence)) => {
+                        if core.set_tempo(bpm as f32) {
+                            detect_tempo.set(bpm as f32);
+                            detect_status.set(format!(
+                                "TEMPO DETECTED {bpm:.1} BPM ({:.0}%)",
+                                confidence * 100.0
+                            ));
+                        } else {
+                            detect_status.set("TEMPO DETECT FAILED: tempo_apply_failed".to_owned());
+                        }
+                    }
+                    Err(code) => {
+                        detect_status.set(format!("TEMPO DETECT FAILED: {code}"));
+                    }
                 }
             });
         // Time-signature controls: the displayed meter is derived
@@ -334,9 +403,14 @@ impl HirariAmeApp {
             // curves.
             View::canvas("tempo_graph").frame(None, Some(132)),
             View::grid(
-                3,
+                2,
                 8,
-                vec![tempo_down.into(), tempo_up.into(), tempo_tap.into()],
+                vec![
+                    tempo_down.into(),
+                    tempo_up.into(),
+                    tempo_tap.into(),
+                    tempo_detect.into(),
+                ],
             ),
             View::HStack(vec![
                 View::Caption(format!("TS {sig_num}/{sig_den}")),
@@ -385,6 +459,56 @@ mod tests {
         // Before the first event the implicit 4/4 segment applies.
         assert_eq!(bar_snapped_beat(&[(8.0, 3, 4)], 5.0), 4.0);
         assert_eq!(bar_snapped_beat(&[], 5.0), 4.0);
+    }
+
+    #[test]
+    fn parse_tempo_detection_reads_success_and_refusals() {
+        // Real success shape from detect_region_tempo_json(apply: false).
+        let detected = parse_tempo_detection(
+            "{\"ok\":true,\"operation\":\"detect_region_tempo\",\"track_id\":1,\
+             \"region_id\":2,\"bpm\":126.0,\"confidence\":0.84,\"applied\":false}",
+        );
+        assert_eq!(detected, Ok((126.0, 0.84)));
+        // Refusal surfaces the core error code.
+        assert_eq!(
+            parse_tempo_detection("{\"ok\":false,\"code\":\"tempo_not_detected\"}"),
+            Err("tempo_not_detected".to_owned())
+        );
+        // Missing fields / malformed JSON are errors, never a panic.
+        assert!(parse_tempo_detection("{\"ok\":true,\"bpm\":126.0}").is_err());
+        assert!(parse_tempo_detection("{\"ok\":true,\"confidence\":0.84}").is_err());
+        assert!(parse_tempo_detection("not json").is_err());
+        assert!(parse_tempo_detection("{\"ok\":false}").is_err());
+    }
+
+    #[test]
+    fn tempo_detect_without_clip_says_so_in_status() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let _core = app.core.clone().expect("headless core must exist");
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        app.selected_clip.set(None);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        let button = harness
+            .find_button("DETECT")
+            .expect("tempo detect button must paint");
+        // Rendering/polling may reselect a clip; clear again so the
+        // no-clip branch is the one exercised.
+        harness.app().selected_clip.set(None);
+        assert!(harness.click_button(button).unwrap());
+        assert_eq!(
+            harness.app().status.get(),
+            "NO CLIP SELECTED FOR TEMPO DETECT"
+        );
     }
 
     #[test]
