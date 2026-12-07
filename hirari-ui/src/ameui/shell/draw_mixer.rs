@@ -1416,8 +1416,13 @@ impl HirariAmeApp {
                 &dash,
             );
             if major {
+                // +6 dB sits above unity: it must read "+6", not "−6"
+                // (the old format negated every value through a literal
+                // minus sign, duplicating the −6 label at the top).
                 let label = if value == 0 {
                     "0".to_owned()
+                } else if value > 0 {
+                    format!("+{value}")
                 } else {
                     format!("−{}", -value)
                 };

@@ -57,7 +57,7 @@ use ame_ui::event::{AmeEvent, KeyModifiers};
 use ame_ui::theme::Theme;
 use ame_ui::view::{
     ButtonView as NativeButtonView, CheckboxView, SelectOption, SelectView, SliderView,
-    TextFieldView, TimelineView, View, ViewTree,
+    TextFieldView, TimelineMarker, TimelineView, View, ViewTree,
 };
 use ame_ui::CanvasTexture;
 use hirari_core_bridge::HirariCore;

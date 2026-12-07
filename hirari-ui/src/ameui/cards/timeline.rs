@@ -101,6 +101,16 @@ impl HirariAmeApp {
             )
             .scroll_beats,
         )))
+        // Hand the ruler the marker list itself: without .markers(...)
+        // the widget hit-tests an empty list, so its flag drag/delete
+        // gestures could never fire the callbacks below (only marker
+        // add via empty-area double-click worked). Order must stay the
+        // sorted order sorted_marker_ids was derived from.
+        .markers(
+            sorted_markers
+                .into_iter()
+                .map(|marker| TimelineMarker::new(marker.beat, marker.label)),
+        )
         .on_scrub(move |beat| {
             if (beat - timeline_playhead.get()).abs() < f64::EPSILON {
                 return;
