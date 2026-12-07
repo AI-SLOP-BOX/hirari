@@ -2127,6 +2127,37 @@ mod tests {
             "formant target must report: {}",
             feedback_of(&harness)
         );
+        let button = harness
+            .find_button("SEG RESET")
+            .expect("segment reset button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio segment reset:"),
+            "segment reset must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("FDEV+")
+            .expect("formant deviation+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio formant deviations scaled:"),
+            "formant deviation scale must report: {}",
+            feedback_of(&harness)
+        );
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        let button = harness
+            .find_button("FTIME+")
+            .expect("formant anchor time+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchor formant moved:"),
+            "formant anchor move must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

@@ -1387,6 +1387,146 @@ impl HirariAmeApp {
             } else {
                 View::HStack(va_target_children)
             };
+            // Remaining pilots on the same selection: per-segment reset,
+            // formant-deviation scaling, and formant anchor time moves.
+            let mut va_more_children: Vec<View> = Vec::new();
+            {
+                let sr_core = self.core.clone();
+                let sr_refresh = self.tracks.clone();
+                let sr_feedback = self.transport_feedback.clone();
+                let sr_segments = self.variaudio_segments.clone();
+                let sr_cursor = self.variaudio_cursor.clone();
+                let sr_all = self.variaudio_all.clone();
+                let sr_button = ButtonView::new("SEG RESET")
+                    .action_id("audioedit.variaudio_segment_reset")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Reset the selected segment(s) to detected pitch/formant")
+                    .on_press(move |_| {
+                        let Some(core) = &sr_core else { return };
+                        let starts =
+                            va_op_starts(&sr_segments.get(), sr_cursor.get(), sr_all.get());
+                        if starts.is_empty() {
+                            sr_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.reset_region_audio_note_selected_segment(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                        ) {
+                            Some(reset) => {
+                                sr_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                sr_feedback.set(Some(format!(
+                                    "VariAudio segment reset: {reset} segment(s)"
+                                )));
+                            }
+                            None => {
+                                sr_feedback.set(Some("VariAudio segment reset rejected".to_owned()))
+                            }
+                        }
+                    });
+                va_more_children.push(sr_button.into());
+            }
+            for (label, factor) in [("FDEV-", 0.5f64), ("FDEV+", 2.0f64)] {
+                let fd_core = self.core.clone();
+                let fd_refresh = self.tracks.clone();
+                let fd_feedback = self.transport_feedback.clone();
+                let fd_segments = self.variaudio_segments.clone();
+                let fd_cursor = self.variaudio_cursor.clone();
+                let fd_all = self.variaudio_all.clone();
+                let fd_button = ButtonView::new(label)
+                    .action_id(format!(
+                        "audioedit.variaudio_formant_deviation_scale.{label}"
+                    ))
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Scale the selected segment formant deviations (x0.5 / x2)")
+                    .on_press(move |_| {
+                        let Some(core) = &fd_core else { return };
+                        let starts =
+                            va_op_starts(&fd_segments.get(), fd_cursor.get(), fd_all.get());
+                        if starts.is_empty() {
+                            fd_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.scale_region_audio_note_selected_formant_deviations(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                            factor,
+                        ) {
+                            Some(moved) => {
+                                fd_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                fd_feedback.set(Some(format!(
+                                    "VariAudio formant deviations scaled: {moved} segment(s)"
+                                )));
+                            }
+                            None => fd_feedback.set(Some(
+                                "VariAudio formant deviation scale rejected".to_owned(),
+                            )),
+                        }
+                    });
+                va_more_children.push(fd_button.into());
+            }
+            for (label, sign) in [("FTIME-", -1.0f64), ("FTIME+", 1.0f64)] {
+                let ft_core = self.core.clone();
+                let ft_refresh = self.tracks.clone();
+                let ft_feedback = self.transport_feedback.clone();
+                let ft_segments = self.variaudio_segments.clone();
+                let ft_cursor = self.variaudio_cursor.clone();
+                let ft_anchors = self.variaudio_anchors.clone();
+                let ft_acursor = self.variaudio_anchor_cursor.clone();
+                let ft_snap = self.arrange_snap_division.clone();
+                let ft_tempo = self.tempo.clone();
+                let ft_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_anchor_formant_move.{label}"))
+                    .secondary()
+                    .disabled(anchor_cursor_empty)
+                    .tooltip("Move the current anchor along time, keeping its formant value")
+                    .on_press(move |_| {
+                        let Some(core) = &ft_core else { return };
+                        let segments = ft_segments.get();
+                        let anchors = ft_anchors.get();
+                        let Some(segment) = segments.get(ft_cursor.get()) else {
+                            return;
+                        };
+                        let Some(anchor) = anchors.get(ft_acursor.get()) else {
+                            return;
+                        };
+                        let step_seconds = (4.0 / f64::from(ft_snap.get().max(1.0)))
+                            * (60.0 / f64::from(ft_tempo.get().max(1.0)));
+                        let new_position = anchor.0 + sign * step_seconds;
+                        if new_position < segment.0 || new_position > segment.1 {
+                            ft_feedback
+                                .set(Some("VariAudio anchor formant move rejected".to_owned()));
+                            return;
+                        }
+                        if core.move_region_audio_note_anchor(
+                            track_id,
+                            clip_id as u32,
+                            segment.0,
+                            anchor.0,
+                            new_position,
+                            anchor.2,
+                            true,
+                        ) {
+                            ft_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            ft_feedback.set(Some(format!(
+                                "VariAudio anchor formant moved: {new_position:.2}s"
+                            )));
+                        } else {
+                            ft_feedback
+                                .set(Some("VariAudio anchor formant move rejected".to_owned()));
+                        }
+                    });
+                va_more_children.push(ft_button.into());
+            }
+            let va_more_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(va_more_children)
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -1502,6 +1642,7 @@ impl HirariAmeApp {
                 va_formant_row,
                 va_extract_row,
                 va_target_row,
+                va_more_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
