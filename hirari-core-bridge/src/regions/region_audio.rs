@@ -150,6 +150,39 @@ fn opened_region(
     decode(ops, &path)
 }
 
+/// Decodes one region's full source file to mono samples at its native
+/// sample rate. The slice spans the whole source (not the trimmed
+/// region window); callers offset by the region's source offset.
+/// Returns `None` for undecodable regions or absurdly long sources.
+pub(crate) fn region_source_mono_samples(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+) -> Option<(Vec<f32>, f64)> {
+    const MAX_FRAMES: u64 = 1 << 24;
+    if host.is_null() || track_id == 0 || region_id == 0 {
+        return None;
+    }
+    let ops = host_ops()?;
+    let (audio, sample_rate) = opened_region(&ops, host, track_id, region_id)?;
+    let (channels, samples, pointers) = audio.view()?;
+    if samples == 0 || samples > MAX_FRAMES {
+        return None;
+    }
+    let slices = channel_slices(&pointers, samples);
+    let frames = samples as usize;
+    let mut mono = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let mut sum = 0.0f32;
+        for slice in &slices {
+            sum += finite(slice[frame]);
+        }
+        mono.push(sum / slices.len().max(1) as f32);
+    }
+    let _ = channels;
+    Some((mono, sample_rate))
+}
+
 fn channel_slices(pointers: &[*const f32], samples: u64) -> Vec<&[f32]> {
     pointers
         .iter()

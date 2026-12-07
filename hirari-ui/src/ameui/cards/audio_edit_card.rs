@@ -82,6 +82,37 @@ impl HirariAmeApp {
                     let _ = core.split_region(track_id, clip_id as u32, beat);
                     split_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                 });
+            // Split at silence: engine-side decode + detect + split in one
+            // undo transaction (threshold 0.02, min silence 50 ms).
+            let silence_core = self.core.clone();
+            let silence_refresh = self.tracks.clone();
+            let silence_feedback = self.transport_feedback.clone();
+            let silence_rate = self.sample_rate.clone();
+            let silence_button = ButtonView::new("SPLIT SILENCE")
+                .action_id("audioedit.split_silence")
+                .secondary()
+                .disabled(clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi))
+                .tooltip("Split this clip at every silent gap (threshold 0.02, min 50 ms)")
+                .on_press(move |_| {
+                    let Some(core) = &silence_core else { return };
+                    let rate = silence_rate.get().round() as usize;
+                    let min_length = (rate / 20).max(1);
+                    let applied = core.split_region_at_silence_auto(
+                        track_id,
+                        clip_id as u32,
+                        0.02,
+                        min_length,
+                    );
+                    silence_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                    if applied > 0 {
+                        silence_feedback.set(Some(format!("Split at silence: {applied} cut(s)")));
+                    } else {
+                        silence_feedback.set(Some(
+                            "No silence split applied (no qualifying gaps or unsupported region)"
+                                .to_owned(),
+                        ));
+                    }
+                });
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -175,6 +206,7 @@ impl HirariAmeApp {
                 pitch_down.into(),
                 pitch_up.into(),
                 split_button.into(),
+                silence_button.into(),
                 View::Caption("FADE IN".to_owned()),
                 fade_in_slider.into(),
                 View::Caption("FADE OUT".to_owned()),

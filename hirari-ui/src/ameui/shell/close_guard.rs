@@ -1625,6 +1625,116 @@ mod tests {
     }
 
     #[test]
+    fn split_silence_button_splits_audio_at_gaps() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        // Loud - silent - loud mono WAV (0.5 s each at 48 kHz).
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-silence-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames: u32 = 72_000;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            let sample: i16 = if (24_000..48_000).contains(&i) {
+                0
+            } else if i % 2 == 0 {
+                26_000
+            } else {
+                -26_000
+            };
+            bytes.extend(sample.to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("AUDIO".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+        let clip_count = |app: &HirariAmeApp| {
+            app.tracks
+                .get()
+                .iter()
+                .find(|item| item.id == track)
+                .map(|item| item.clips.len())
+                .unwrap_or(0)
+        };
+        assert_eq!(clip_count(&app), 1);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button("SPLIT SILENCE")
+            .expect("split silence button must paint");
+        assert!(harness.click_button(button).unwrap());
+        let feedback = harness.app().transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("Split at silence: 2 cut(s)"),
+            "expected two silence cuts: {feedback}"
+        );
+        assert_eq!(
+            clip_count(harness.app()),
+            3,
+            "silence gap must split into three clips"
+        );
+        if let Ok(output) = std::env::var("HIRARI_SILENCE_SHOT") {
+            harness
+                .render_frame_png(std::path::Path::new(&output))
+                .unwrap();
+        }
+        core.undo();
+        harness.app().refresh_arrange_state(&core);
+        assert_eq!(
+            clip_count(harness.app()),
+            1,
+            "silence splits must undo in one step"
+        );
+        core.redo();
+        harness.app().refresh_arrange_state(&core);
+        assert_eq!(
+            clip_count(harness.app()),
+            3,
+            "silence splits must redo in one step"
+        );
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;

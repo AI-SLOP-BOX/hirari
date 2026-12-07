@@ -414,6 +414,123 @@ impl HirariCore {
         applied
     }
 
+    /// `split_region_at_silence` over the region's own decoded source
+    /// audio: reads the track-scoped layout entry for the source
+    /// offset/length, decodes the full source file on the engine side,
+    /// slices the region window (linear-resampling when the file rate
+    /// differs from the project rate), and applies every silence
+    /// boundary inside one undo transaction. Looped, reversed, or
+    /// warped regions have no single-pass source window and refuse.
+    pub fn split_region_at_silence_auto(
+        &self,
+        tid: u32,
+        rid: u32,
+        threshold: f32,
+        min_length_samples: usize,
+    ) -> u32 {
+        if tid == 0
+            || rid == 0
+            || !threshold.is_finite()
+            || !(0.0..=1.0).contains(&threshold)
+            || min_length_samples == 0
+        {
+            return 0;
+        }
+        let Ok(layout) = serde_json::from_str::<serde_json::Value>(&self.get_project_layout_json())
+        else {
+            return 0;
+        };
+        let region = layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks.iter().find(|track| {
+                    track.get("id").and_then(serde_json::Value::as_u64) == Some(tid as u64)
+                })
+            })
+            .and_then(|track| {
+                track
+                    .get("regions")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|regions| {
+                        regions.iter().find(|region| {
+                            region.get("id").and_then(serde_json::Value::as_u64) == Some(rid as u64)
+                        })
+                    })
+            })
+            .cloned();
+        let Some(region) = region else {
+            return 0;
+        };
+        let unsupported = region
+            .get("loop_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1)
+            != 1
+            || region
+                .get("reverse")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            || (region
+                .get("warp_ratio")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0)
+                - 1.0)
+                .abs()
+                > 1.0e-9;
+        if unsupported {
+            return 0;
+        }
+        let region_length = region
+            .get("len")
+            .or_else(|| region.get("length"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let source_offset = region
+            .get("source_offset")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let Some(engine) = self.engine_opt() else {
+            return 0;
+        };
+        let host = crate::audio_engine_delegate_ext::host(engine);
+        let Some((source, file_rate)) = crate::region_audio::region_source_mono_samples(host, tid, rid)
+        else {
+            return 0;
+        };
+        if source_offset >= source.len() {
+            return 0;
+        }
+        let window_end = if region_length == 0 {
+            source.len()
+        } else {
+            source.len().min(source_offset.saturating_add(region_length))
+        };
+        let mut window: Vec<f32> = source[source_offset..window_end].to_vec();
+        let project_rate = self.get_sample_rate();
+        if file_rate > 0.0 && project_rate > 0.0 && (file_rate - project_rate).abs() > 0.5 {
+            let ratio = project_rate / file_rate;
+            let out_len = ((window.len() as f64) * ratio) as usize;
+            let mut resampled = Vec::with_capacity(out_len);
+            for index in 0..out_len {
+                let position = index as f64 / ratio;
+                let base = position.floor() as usize;
+                let fraction = (position - base as f64) as f32;
+                let current = window.get(base).copied().unwrap_or(0.0);
+                let next = window.get(base + 1).copied().unwrap_or(current);
+                resampled.push(current + (next - current) * fraction);
+            }
+            window = resampled;
+        }
+        self.begin_undo_transaction("Split Region at Silence");
+        let applied = self.split_region_at_silence(tid, rid, &window, threshold, min_length_samples);
+        if applied > 0 {
+            self.end_undo_transaction();
+        } else {
+            self.abort_undo_transaction();
+        }
+        applied
+    }
+
     /// Splits a region and applies a symmetric non-destructive crossfade at
     /// the new boundary by resolving the native-created right region ID.
     pub fn split_region_with_auto_crossfade(
