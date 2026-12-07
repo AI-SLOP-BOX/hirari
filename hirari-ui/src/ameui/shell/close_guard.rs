@@ -2063,6 +2063,42 @@ mod tests {
             "formant shift must report: {}",
             feedback_of(&harness)
         );
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        let seg_total = harness.app().variaudio_segments.get().len();
+        assert!(seg_total > 0, "segments must mirror before extraction");
+        let button = harness
+            .find_button("TO MIDI")
+            .expect("extract button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains(&format!("VariAudio extracted: {seg_total}")),
+            "extraction must report every segment: {} (segments {seg_total})",
+            feedback_of(&harness)
+        );
+        let extracted = parse_midi_notes(&core.midi_notes_json(), |samples| {
+            core.samples_to_beats(samples)
+        })
+        .into_iter()
+        .filter(|note| note.track_id == track)
+        .count();
+        assert_eq!(extracted, seg_total, "one MIDI note per segment must exist");
+        for (label, phrase) in [
+            ("DEV-", "VariAudio deviations scaled:"),
+            ("DEV+", "VariAudio deviations scaled:"),
+        ] {
+            let button = harness
+                .find_button(label)
+                .unwrap_or_else(|| panic!("{label} button must paint"));
+            assert!(harness.click_button(button).unwrap(), "{label}");
+            assert!(
+                feedback_of(&harness).contains(phrase),
+                "{label} must report: {}",
+                feedback_of(&harness)
+            );
+        }
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

@@ -1194,6 +1194,74 @@ impl HirariAmeApp {
             } else {
                 View::HStack(va_formant_children)
             };
+            // Extraction + deviation scaling: render the analyzed
+            // segments as MIDI notes, and scale anchor pitch deviations.
+            let va_extract_core = self.core.clone();
+            let va_extract_refresh = self.tracks.clone();
+            let va_extract_feedback = self.transport_feedback.clone();
+            let va_extract = ButtonView::new("TO MIDI")
+                .action_id("audioedit.variaudio_extract_midi")
+                .secondary()
+                .disabled(va_empty)
+                .tooltip("Create MIDI notes from every analyzed segment (nearest semitone)")
+                .on_press(move |_| {
+                    let Some(core) = &va_extract_core else { return };
+                    match core.extract_region_audio_note_midi(track_id, clip_id as u32) {
+                        Some(extracted) => {
+                            va_extract_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            va_extract_feedback
+                                .set(Some(format!("VariAudio extracted: {extracted} note(s)")));
+                        }
+                        None => {
+                            va_extract_feedback.set(Some("VariAudio extract rejected".to_owned()))
+                        }
+                    }
+                });
+            let mut va_extract_children: Vec<View> =
+                vec![View::Caption("EXTRACT".to_owned()), va_extract.into()];
+            for (label, factor) in [("DEV-", 0.5f64), ("DEV+", 2.0f64)] {
+                let dev_core = self.core.clone();
+                let dev_refresh = self.tracks.clone();
+                let dev_feedback = self.transport_feedback.clone();
+                let dev_segments = self.variaudio_segments.clone();
+                let dev_cursor = self.variaudio_cursor.clone();
+                let dev_all = self.variaudio_all.clone();
+                let dev_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_deviation_scale.{label}"))
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Scale the selected segment pitch deviations (x0.5 / x2)")
+                    .on_press(move |_| {
+                        let Some(core) = &dev_core else { return };
+                        let starts =
+                            va_op_starts(&dev_segments.get(), dev_cursor.get(), dev_all.get());
+                        if starts.is_empty() {
+                            dev_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.scale_region_audio_note_selected_pitch_deviations(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                            factor,
+                        ) {
+                            Some(moved) => {
+                                dev_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                dev_feedback.set(Some(format!(
+                                    "VariAudio deviations scaled: {moved} segment(s)"
+                                )));
+                            }
+                            None => dev_feedback
+                                .set(Some("VariAudio deviation scale rejected".to_owned())),
+                        }
+                    });
+                va_extract_children.push(dev_button.into());
+            }
+            let va_extract_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(va_extract_children)
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -1307,6 +1375,7 @@ impl HirariAmeApp {
                 va_anchor_row,
                 va_anchor_time_row,
                 va_formant_row,
+                va_extract_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
