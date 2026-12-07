@@ -1735,6 +1735,125 @@ mod tests {
     }
 
     #[test]
+    fn variaudio_buttons_analyze_reset_and_clear() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        // 1 s of 440 Hz sine at 48 kHz: the engine analysis must find
+        // pitch segments near A4 (mirrors the core ARA2 publish test).
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-variaudio-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames: u32 = 48_000;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(i) / 48_000.0;
+            bytes.extend(((phase.sin() * 20_000.0) as i16).to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("AUDIO".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+        assert_eq!(
+            core.region_audio_note_analysis_status(track, clip_id as u32),
+            0
+        );
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
+        let feedback_of = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+            harness.app().transport_feedback.get().unwrap_or_default()
+        };
+        let button = harness
+            .find_button("ANALYZE")
+            .expect("analyze button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio analyzed"),
+            "analysis must succeed: {}",
+            feedback_of(&harness)
+        );
+        assert_eq!(
+            core.region_audio_note_analysis_status(track, clip_id as u32),
+            3,
+            "finalized analysis must report APPLIED"
+        );
+        if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
+            harness
+                .render_frame_png(std::path::Path::new(&output))
+                .unwrap();
+        }
+
+        let button = harness
+            .find_button("VA RESET")
+            .expect("reset button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio reset:"),
+            "reset must report its segment count: {}",
+            feedback_of(&harness)
+        );
+
+        let button = harness
+            .find_button("VA CLEAR")
+            .expect("clear button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio segments cleared"),
+            "clear must succeed: {}",
+            feedback_of(&harness)
+        );
+        core.undo();
+        let button = harness
+            .find_button("VA RESET")
+            .expect("reset button must repaint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio reset:"),
+            "one undo must restore cleared segments: {}",
+            feedback_of(&harness)
+        );
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;

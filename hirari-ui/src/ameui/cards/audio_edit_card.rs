@@ -113,6 +113,89 @@ impl HirariAmeApp {
                         ));
                     }
                 });
+            // VariAudio: pitch-segment analysis of this clip plus whole-
+            // region reset/clear. Status mirrors the engine job state
+            // (0 idle, 1 analyzing, 2 ready to finalize, 3 applied,
+            // 4 failed); ANALYZE finalizes a ready job or runs the
+            // synchronous analyze loop.
+            let va_status_label = {
+                let status = if clip_id > 0 {
+                    self.core.as_ref().map(|core| {
+                        core.region_audio_note_analysis_status(track_id, clip_id as u32)
+                    })
+                } else {
+                    None
+                };
+                match status {
+                    Some(1) => "ANALYZING",
+                    Some(2) => "READY",
+                    Some(3) => "APPLIED",
+                    Some(4) => "FAILED",
+                    _ => "NOT ANALYZED",
+                }
+            };
+            let va_disabled = clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi);
+            let va_core = self.core.clone();
+            let va_refresh = self.tracks.clone();
+            let va_feedback = self.transport_feedback.clone();
+            let va_analyze = ButtonView::new("ANALYZE")
+                .action_id("audioedit.variaudio_analyze")
+                .secondary()
+                .disabled(va_disabled)
+                .tooltip("VariAudio pitch analysis of this clip (finalizes a completed analysis)")
+                .on_press(move |_| {
+                    let Some(core) = &va_core else { return };
+                    let ok =
+                        if core.region_audio_note_analysis_status(track_id, clip_id as u32) == 2 {
+                            core.finalize_region_audio_note_analysis(track_id, clip_id as u32)
+                        } else {
+                            let rate = core.get_sample_rate();
+                            core.analyze_region_audio_note_segments(track_id, clip_id as u32, rate)
+                        };
+                    va_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                    va_feedback.set(Some(if ok {
+                        "VariAudio analyzed".to_owned()
+                    } else {
+                        "VariAudio analysis failed".to_owned()
+                    }));
+                });
+            let va_reset_core = self.core.clone();
+            let va_reset_refresh = self.tracks.clone();
+            let va_reset_feedback = self.transport_feedback.clone();
+            let va_reset = ButtonView::new("VA RESET")
+                .action_id("audioedit.variaudio_reset")
+                .secondary()
+                .disabled(va_disabled)
+                .tooltip("Reset every VariAudio segment to its detected pitch/formant")
+                .on_press(move |_| {
+                    let Some(core) = &va_reset_core else { return };
+                    match core.reset_region_audio_note_segments(track_id, clip_id as u32) {
+                        Some(attempted) => {
+                            va_reset_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            va_reset_feedback
+                                .set(Some(format!("VariAudio reset: {attempted} segment(s)")));
+                        }
+                        None => va_reset_feedback.set(Some("VariAudio reset rejected".to_owned())),
+                    }
+                });
+            let va_clear_core = self.core.clone();
+            let va_clear_refresh = self.tracks.clone();
+            let va_clear_feedback = self.transport_feedback.clone();
+            let va_clear = ButtonView::new("VA CLEAR")
+                .action_id("audioedit.variaudio_clear")
+                .secondary()
+                .disabled(va_disabled)
+                .tooltip("Remove all VariAudio segments from this clip")
+                .on_press(move |_| {
+                    let Some(core) = &va_clear_core else { return };
+                    let cleared = core.clear_region_audio_note_segments(track_id, clip_id as u32);
+                    va_clear_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                    va_clear_feedback.set(Some(if cleared {
+                        "VariAudio segments cleared".to_owned()
+                    } else {
+                        "VariAudio clear rejected".to_owned()
+                    }));
+                });
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -207,6 +290,10 @@ impl HirariAmeApp {
                 pitch_up.into(),
                 split_button.into(),
                 silence_button.into(),
+                View::Caption(format!("VARIAUDIO · {va_status_label}")),
+                va_analyze.into(),
+                va_reset.into(),
+                va_clear.into(),
                 View::Caption("FADE IN".to_owned()),
                 fade_in_slider.into(),
                 View::Caption("FADE OUT".to_owned()),
