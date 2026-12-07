@@ -569,23 +569,25 @@ impl HirariCore {
     /// multiplier. This prevents the next stack edit from snapping the fader
     /// back to an older baseline.
     pub fn set_track_volume_with_stack(&self, track_id: u32, value: f32) -> bool {
-        let Some((applied, base)) = self.track_fader_values(track_id, value) else {
-            return false;
-        };
-        let Some(engine) = self.engine_opt() else {
-            return false;
-        };
+        self.set_track_volume_with_stack_applied(track_id, value)
+            .is_some()
+    }
+
+    /// Like [`Self::set_track_volume_with_stack`], but returns the applied
+    /// (stack-scaled, clamped) gain on success so callers can publish it
+    /// instead of the raw user-facing value.
+    fn set_track_volume_with_stack_applied(&self, track_id: u32, value: f32) -> Option<f32> {
+        let (applied, base) = self.track_fader_values(track_id, value)?;
+        let engine = self.engine_opt()?;
         if let Some(base) = base {
-            let Ok(mut bases) = self.track_stack_base_volumes.lock() else {
-                return false;
-            };
+            let mut bases = self.track_stack_base_volumes.lock().ok()?;
             if !engine.set_track_volume(track_id, applied) {
-                return false;
+                return None;
             }
             bases.insert(track_id, base);
-            return true;
+            return Some(applied);
         }
-        engine.set_track_volume(track_id, applied)
+        engine.set_track_volume(track_id, applied).then_some(applied)
     }
 
     /// Returns the effective gain and, for a stack member, its unscaled gain.

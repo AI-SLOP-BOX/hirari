@@ -123,7 +123,7 @@ impl HirariCore {
         if let MixerDragTarget::TrackFader(track_id) = target {
             self.publish_production_event(crate::production_events::ProductionEvent::TrackGainChanged {
                 track_id,
-                gain: value,
+                gain: after,
             });
         }
         true
@@ -196,16 +196,16 @@ impl HirariCore {
     }
 
     pub fn set_volume(&self, tid: u32, val: f32) -> bool {
-        let changed = self.set_track_volume_with_stack(tid, val);
-        if changed {
-            self.publish_production_event(
-                crate::production_events::ProductionEvent::TrackGainChanged {
-                    track_id: tid,
-                    gain: val,
-                },
-            );
-        }
-        changed
+        let Some(gain) = self.set_track_volume_with_stack_applied(tid, val) else {
+            return false;
+        };
+        self.publish_production_event(
+            crate::production_events::ProductionEvent::TrackGainChanged {
+                track_id: tid,
+                gain,
+            },
+        );
+        true
     }
 
     pub fn set_volume_diagnostic_json(&self, tid: u32, val: f32) -> String {

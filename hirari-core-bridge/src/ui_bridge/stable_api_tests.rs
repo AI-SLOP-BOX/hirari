@@ -85,6 +85,48 @@ fn shared_core_publishes_state_changes_to_api_subscribers() {
 }
 
 #[test]
+fn finish_mixer_drag_publishes_applied_stack_gain() {
+    let api = CoreApiV1::new_headless().expect("offline core should initialize");
+    let track_id = api.core().add_track(0);
+    assert_ne!(track_id, 0);
+    assert!(api.core().set_volume(track_id, 0.8));
+    assert!(api
+        .core()
+        .upsert_track_stack(1, "Group", &[track_id], 0.5, false));
+    let target = crate::MixerDragTarget::TrackFader(track_id);
+    // The 0.5 stack gain scales the 0.8 base to a live fader value of 0.4.
+    assert_eq!(api.core().mixer_drag_value(target), Some(0.4));
+    // Drain setup events so only the drag-finish event is observed below.
+    let drained = api
+        .subscribe_events(EventCursor { after: 0 }, 4096)
+        .expect("event subscription should work");
+    let cursor = EventCursor {
+        after: drained.current_sequence,
+    };
+
+    assert!(api.core().finish_mixer_drag(target, 0.4, 1.5));
+
+    // track_fader_values: base = clamp(1.5 / 0.5) = 2.0, so the applied
+    // (stack-scaled) gain is 2.0 * 0.5 = 1.0, not the raw drag value 1.5.
+    let batch = api
+        .subscribe_events(cursor, 16)
+        .expect("event subscription should work");
+    assert!(
+        batch.events.iter().any(|event| matches!(
+            event.event,
+            ProductionEvent::TrackGainChanged { track_id: id, gain } if id == track_id && gain == 1.0
+        )),
+        "expected TrackGainChanged with applied gain 1.0, got {:?}",
+        batch.events
+    );
+    assert!(batch.events.iter().all(|event| !matches!(
+        event.event,
+        ProductionEvent::TrackGainChanged { gain, .. } if gain == 1.5
+    )));
+    assert_eq!(api.core().mixer_drag_value(target), Some(1.0));
+}
+
+#[test]
 fn ara2_region_wrappers_reject_invalid_arguments() {
     let api = CoreApiV1::new_headless().expect("offline core should initialize");
     let parse = |raw: String| -> serde_json::Value {
