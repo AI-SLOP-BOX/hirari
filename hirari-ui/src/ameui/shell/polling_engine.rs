@@ -316,7 +316,6 @@ impl HirariAmeApp {
                         }
                     }
                     1 => {
-                        let _ = core.register_preview_audio(&ticket.1);
                         self.status.set(format!(
                             "IMPORTED: {}",
                             std::path::Path::new(&ticket.1)
@@ -324,6 +323,15 @@ impl HirariAmeApp {
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| ticket.1.clone())
                         ));
+                        let report = self.status.clone();
+                        engine_checked(
+                            core.register_preview_audio(&ticket.1).is_ok(),
+                            "Preview registration",
+                            move |_| {
+                                report
+                                    .set(format!("{} · PREVIEW REGISTRATION FAILED", report.get()));
+                            },
+                        );
                         self.refresh_arrange_state(&core);
                     }
                     _ => self.status.set("IMPORT FAILED".to_owned()),
@@ -336,14 +344,19 @@ impl HirariAmeApp {
             match core.complete_region_import(ticket) {
                 0 => self.pending_import = Some((ticket, path, imported_track)),
                 1 => {
-                    let _ = core.register_preview_audio(&path);
-                    self.status.set(format!(
-                        "IMPORTED: {}",
-                        std::path::Path::new(&path)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or(path)
-                    ));
+                    let imported_label = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone());
+                    self.status.set(format!("IMPORTED: {imported_label}"));
+                    let report = self.status.clone();
+                    engine_checked(
+                        core.register_preview_audio(&path).is_ok(),
+                        "Preview registration",
+                        move |_| {
+                            report.set(format!("{} · PREVIEW REGISTRATION FAILED", report.get()));
+                        },
+                    );
                     self.refresh_arrange_state(&core);
                 }
                 _ => self.status.set("IMPORT FAILED".to_owned()),
@@ -427,11 +440,6 @@ impl HirariAmeApp {
                     self.openutau_caption
                         .set("OPENUTAU IMPORT FAILED: COULD NOT CREATE VOCAL REGION".to_owned());
                 } else {
-                    let _ = core.register_openutau_vocal(
-                        &source.to_string_lossy(),
-                        &render.to_string_lossy(),
-                    );
-                    self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                     self.openutau_caption.set(format!(
                         "VOCAL IMPORTED: {} · SOURCE KEPT: {}",
                         render
@@ -443,6 +451,19 @@ impl HirariAmeApp {
                             .and_then(|name| name.to_str())
                             .unwrap_or("score"),
                     ));
+                    let report = self.openutau_caption.clone();
+                    engine_checked(
+                        core.register_openutau_vocal(
+                            &source.to_string_lossy(),
+                            &render.to_string_lossy(),
+                        )
+                        .is_ok(),
+                        "Preview registration",
+                        move |_| {
+                            report.set(format!("{} · PREVIEW REGISTRATION FAILED", report.get()));
+                        },
+                    );
+                    self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             }
         }

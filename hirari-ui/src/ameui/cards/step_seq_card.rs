@@ -300,7 +300,7 @@ impl HirariAmeApp {
                                     });
                                 }
                                 if let Some(core) = &cell_core {
-                                    replace_notes(core, &cell_notes, notes);
+                                    replace_notes(core, &cell_notes, notes, None);
                                 }
                             });
                         cells.push(cell_button.into());

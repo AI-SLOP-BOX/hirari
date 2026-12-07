@@ -33,12 +33,27 @@ impl HirariAmeApp {
                             let target = (!address.is_empty()).then_some(address.as_str());
                             match publisher.set_address(target) {
                                 Ok(()) => {
-                                    let _ = save_moufu_address(&address);
                                     connect_status.set(if address.is_empty() {
                                         "MOUFU NOT CONFIGURED".to_owned()
                                     } else {
                                         "MOUFU CONNECTING".to_owned()
                                     });
+                                    let save_result = save_moufu_address(&address);
+                                    let save_error =
+                                        save_result.as_ref().err().map(|e| e.to_string());
+                                    let report = connect_status.clone();
+                                    engine_checked(
+                                        save_result.is_ok(),
+                                        "Save Moufu address",
+                                        move |_| {
+                                            if let Some(error) = save_error {
+                                                report.set(format!(
+                                                    "{} FAILED: {error}",
+                                                    report.get()
+                                                ));
+                                            }
+                                        },
+                                    );
                                 }
                                 Err(error) => {
                                     connect_status
@@ -58,7 +73,8 @@ impl HirariAmeApp {
                     .secondary()
                     .on_press(move |_| {
                         disconnect_state.set(String::new());
-                        let _ = save_moufu_address("");
+                        let save_result = save_moufu_address("");
+                        let save_error = save_result.as_ref().err().map(|e| e.to_string());
                         match &disconnect_publisher {
                             Some(publisher) => match publisher.set_address(None) {
                                 Ok(()) => disconnect_status.set("MOUFU NOT CONFIGURED".to_owned()),
@@ -68,6 +84,12 @@ impl HirariAmeApp {
                             None => disconnect_status
                                 .set("MOUFU UNAVAILABLE IN THIS RUN MODE".to_owned()),
                         }
+                        let report = disconnect_status.clone();
+                        engine_checked(save_result.is_ok(), "Save Moufu address", move |_| {
+                            if let Some(error) = save_error {
+                                report.set(format!("{} FAILED: {error}", report.get()));
+                            }
+                        });
                     });
             let refresh_publisher = self.moufu_publisher.clone();
             let refresh_status = self.moufu_status.clone();

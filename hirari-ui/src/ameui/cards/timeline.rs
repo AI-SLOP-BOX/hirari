@@ -77,6 +77,9 @@ impl HirariAmeApp {
         });
         let marker_add_core = self.core.clone();
         let marker_add_refresh = self.markers.clone();
+        let marker_add_feedback = self.transport_feedback.clone();
+        let marker_delete_feedback = self.transport_feedback.clone();
+        let marker_move_feedback = self.transport_feedback.clone();
         let marker_refresh = self.markers.clone();
         // 26px ruler numbers + a 10px band under them: the loop brace lives
         // in the track area the ruler paints below its numbers, so the
@@ -130,14 +133,22 @@ impl HirariAmeApp {
             };
             let markers = marker_add_refresh.get();
             let next_id = markers.iter().map(|marker| marker.id).max().unwrap_or(0) + 1;
-            let _ = core.upsert_marker(next_id, &format!("Mark {next_id}"), beat, "#646496");
+            let report = marker_add_feedback.clone();
+            engine_checked(
+                core.upsert_marker(next_id, &format!("Mark {next_id}"), beat, "#646496"),
+                "Add marker",
+                move |msg| report.set(Some(msg)),
+            );
         })
         .on_marker_delete(move |index| {
             let Some(core) = &timeline_delete_core else {
                 return;
             };
             if let Some(id) = sorted_marker_delete_ids.get(index) {
-                let _ = core.delete_marker(*id);
+                let report = marker_delete_feedback.clone();
+                engine_checked(core.delete_marker(*id), "Delete marker", move |msg| {
+                    report.set(Some(msg))
+                });
             }
         })
         // The loop brace is the engine's real cycle range, edited by
@@ -177,12 +188,17 @@ impl HirariAmeApp {
                 "#{:02x}{:02x}{:02x}",
                 marker.color[0], marker.color[1], marker.color[2]
             );
-            let _ = core.upsert_marker_with_end_beat(
-                marker.id,
-                &marker.label,
-                beat,
-                &color,
-                shifted_end,
+            let report = marker_move_feedback.clone();
+            engine_checked(
+                core.upsert_marker_with_end_beat(
+                    marker.id,
+                    &marker.label,
+                    beat,
+                    &color,
+                    shifted_end,
+                ),
+                "Move marker",
+                move |msg| report.set(Some(msg)),
             );
         });
         let arrange_timeline: View = arrange_timeline.into();

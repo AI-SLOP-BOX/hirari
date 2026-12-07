@@ -209,7 +209,7 @@ impl HirariAmeApp {
                         && !self.stem_export_active.get()
                         && self.render_in_place.borrow().is_none()),
             );
-        View::Card(vec![View::VStack(vec![
+        let mut rows = vec![
             View::HStack(vec![icon("export"), View::Text("Export".to_owned())]),
             View::HStack(vec![
                 View::Caption("Format".to_owned()),
@@ -233,14 +233,23 @@ impl HirariAmeApp {
                 queue_run_button.into(),
                 View::Caption(self.export_queue_readout.get()),
             ]),
-            View::Caption(self.render_caption.get()),
-            View::Caption(
-                self.audio_export_destination
-                    .get()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default(),
-            ),
-        ])])
+        ];
+        // Idle state has neither a render caption nor a destination:
+        // omit both rows instead of spending two caption heights (and
+        // their stack spacing) on empty text.
+        let render_caption = self.render_caption.get();
+        if !render_caption.is_empty() {
+            rows.push(View::Caption(render_caption));
+        }
+        let destination = self
+            .audio_export_destination
+            .get()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        if !destination.is_empty() {
+            rows.push(View::Caption(destination));
+        }
+        View::Card(vec![View::VStack(rows)])
     }
 }
 

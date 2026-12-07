@@ -82,6 +82,27 @@ fn panel_toggle(label: &str, glyph: &str, action: &str, active: bool, state: Sta
     }
 }
 
+/// Elide a browser-row label to at most `max_chars` characters (counted in
+/// `char`s, not bytes), appending a single `…` when truncating. `View::Text`
+/// has no max-lines/elide modifier (only the canvas/table paint paths use
+/// `TextOverflow`), and a long label inside the fixed-height browser row
+/// wrapped onto a second line that painted over the divider below it, so the
+/// ARRANGE browser truncates by character budget instead. A budget of 0
+/// yields an empty string; a budget of 1 yields just `…`.
+fn elide_browser_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        return label.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let kept: String = label.chars().take(max_chars - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
 impl HirariAmeApp {
     /// Claims the one background ticker thread: the first caller
     /// wins and every later claim fails (never reset), so a repeated
@@ -103,6 +124,12 @@ impl HirariAmeApp {
     fn describe(&mut self) -> View {
         let project_bar = self.project_bar_view();
         if self.show_genesis.get() {
+            let viewport_height = self.viewport_height.get().max(480);
+            let viewport_width = self.viewport_width.get().max(900);
+            // Genesis cards stay readable instead of stretching edge to
+            // edge on wide windows: cap at 880 (never wider than the
+            // clamped viewport) and center on the cross axis.
+            let genesis_card_width = viewport_width.min(880);
             let mut template_buttons = Vec::new();
             for label in [
                 "ELECTRONIC",
@@ -149,12 +176,25 @@ impl HirariAmeApp {
                 View::HStack(template_buttons),
                 View::Caption("RECENT PROJECTS".to_owned()),
                 View::HStack(recent_buttons),
-            ]);
-            return self.with_project_confirmation(View::VStack(vec![
-                project_bar,
-                genesis,
-                self.recording_recovery_card(),
-            ]));
+            ])
+            .max_width(genesis_card_width)
+            .align(ame_ui::view::CrossAlignment::Center);
+            let recovery = self
+                .recording_recovery_card()
+                .max_width(genesis_card_width)
+                .align(ame_ui::view::CrossAlignment::Center);
+            // The spacers absorb the leftover height so the cards sit in
+            // the middle of the window instead of hugging the project bar.
+            return self.with_project_confirmation(
+                View::VStack(vec![
+                    project_bar,
+                    View::Spacer,
+                    genesis,
+                    recovery,
+                    View::Spacer,
+                ])
+                .frame(None, Some(viewport_height.saturating_sub(28))),
+            );
         }
         let export_card = self.export_card_view();
         let diagnostics_card = self.diagnostics_card_view();
@@ -896,6 +936,7 @@ impl HirariAmeApp {
                             )
                         );
                         let mut param_rows: Vec<View> = Vec::new();
+                        let param_feedback = self.transport_feedback.clone();
                         for parameter in &parameters[first..end] {
                             let parameter_id = parameter.id;
                             let label = parameter.name.clone();
@@ -928,6 +969,7 @@ impl HirariAmeApp {
                                 label
                             };
                             let param_core = self.core.clone();
+                            let param_feedback = param_feedback.clone();
                             let action_id = format!("plugin.param.{plugin_index}.{parameter_id}");
                             if is_eq_toggle {
                                 let checkbox = CheckboxView::new(label, value >= 0.5)
@@ -936,11 +978,16 @@ impl HirariAmeApp {
                                     .on_toggle(move |enabled| {
                                         if !param_locked {
                                             if let Some(core) = &param_core {
-                                                let _ = core.set_plugin_parameter(
-                                                    params_track_id,
-                                                    plugin_index,
-                                                    parameter_id,
-                                                    if enabled { 1.0 } else { 0.0 },
+                                                let report = param_feedback.clone();
+                                                engine_checked(
+                                                    core.set_plugin_parameter(
+                                                        params_track_id,
+                                                        plugin_index,
+                                                        parameter_id,
+                                                        if enabled { 1.0 } else { 0.0 },
+                                                    ),
+                                                    "Plugin parameter",
+                                                    move |msg| report.set(Some(msg)),
                                                 );
                                             }
                                         }
@@ -972,11 +1019,16 @@ impl HirariAmeApp {
                                     };
                                     if selected <= 3 {
                                         if let Some(core) = &param_core {
-                                            let _ = core.set_plugin_parameter(
-                                                params_track_id,
-                                                plugin_index,
-                                                parameter_id,
-                                                selected as f32 / 3.0,
+                                            let report = param_feedback.clone();
+                                            engine_checked(
+                                                core.set_plugin_parameter(
+                                                    params_track_id,
+                                                    plugin_index,
+                                                    parameter_id,
+                                                    selected as f32 / 3.0,
+                                                ),
+                                                "Plugin parameter",
+                                                move |msg| report.set(Some(msg)),
                                             );
                                         }
                                     }
@@ -994,11 +1046,21 @@ impl HirariAmeApp {
                                             return;
                                         }
                                         if let Some(core) = &param_core {
-                                            let _ = core.set_plugin_parameter(
-                                                params_track_id,
-                                                plugin_index,
-                                                parameter_id,
-                                                new_value.clamp(0.0, 1.0),
+                                            let report = param_feedback.clone();
+                                            engine_checked(
+                                                core.set_plugin_parameter(
+                                                    params_track_id,
+                                                    plugin_index,
+                                                    parameter_id,
+                                                    new_value.clamp(0.0, 1.0),
+                                                ),
+                                                "Plugin parameter",
+                                                move |msg| {
+                                                    if report.get().as_deref() != Some(msg.as_str())
+                                                    {
+                                                        report.set(Some(msg));
+                                                    }
+                                                },
                                             );
                                         }
                                     });
@@ -1296,11 +1358,22 @@ impl HirariAmeApp {
                 )
             })
             .collect::<Vec<_>>();
+            // Widths are resolved before the rows below so each label can be
+            // elided to the space the (clamped) browser column actually has.
+            let (browser_width, center_width, inspector_width) = self.arrange_desk_widths();
             let browser_row = |label: &str, glyph: &str, indent: bool| {
+                let indent_width = if indent { 11 } else { 0 };
+                // Room left for the 12pt label inside the frosted panel:
+                // 6px panel padding on both sides, the 16px icon, and the
+                // HStack's default 10px gaps around it. At ~7px per 12pt
+                // character this budget keeps every row on one line inside
+                // its fixed 21px frame instead of wrapping over the divider.
+                let overhead = 12 + indent_width + 16 + 20;
+                let max_chars = ((browser_width.saturating_sub(overhead) / 7).max(1)) as usize;
                 View::HStack(vec![
-                    View::Spacer.frame(Some(if indent { 11 } else { 0 }), None),
+                    View::Spacer.frame(Some(indent_width), None),
                     icon(glyph).frame(Some(16), Some(16)),
-                    View::Text(label.to_owned()).font_size(12),
+                    View::Text(elide_browser_label(label, max_chars)).font_size(12),
                 ])
                 .frame(None, Some(21))
             };
@@ -1408,7 +1481,6 @@ impl HirariAmeApp {
                 spacing: 3,
                 children: browser_items,
             };
-            let (browser_width, center_width, inspector_width) = self.arrange_desk_widths();
             let browser_scroll = View::ScrollView {
                 height: arrange_page_height.saturating_sub(44),
                 follow_bottom: false,
@@ -1511,6 +1583,324 @@ impl HirariAmeApp {
             spacing: 0,
             children: shell_views,
         })
+    }
+}
+
+impl HirariAmeApp {
+    /// Full note-list replace for keyboard edits, replicating the
+    /// underlying core calls of the shared `replace_notes` committer
+    /// (`replace_midi_note_contracts` over `notes_to_contracts` in one
+    /// undo transaction, then republish from the engine) rather than
+    /// calling that helper: its signature is mid-edit elsewhere, and
+    /// the keyboard path must not break when it lands differently.
+    /// Returns false when the replace is refused (after a checked
+    /// abort) or the undo commit fails; feedback mirrors the committer.
+    fn keyboard_replace_notes(&self, notes: Vec<PianoNote>) -> bool {
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return false;
+        };
+        let before = self.transport_feedback.get();
+        core.begin_undo_transaction("Edit MIDI Notes");
+        let applied =
+            core.replace_midi_note_contracts(super::notes_to_contracts(&core, &notes), true);
+        let ok = if applied {
+            end_undo_checked(&core, "MIDI edit", |msg| self.set_transport_feedback(msg))
+        } else {
+            abort_undo_checked(&core, "MIDI edit", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
+            false
+        };
+        republish_notes_from_engine(&core, &self.piano_notes);
+        if !ok && self.transport_feedback.get() == before {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+        }
+        ok
+    }
+
+    /// The effective piano selection: Shift extras plus the primary
+    /// note, deduped (mirrors the piano DELETE button).
+    fn keyboard_effective_selected_notes(&self) -> Vec<usize> {
+        let mut indexes = self.selected_notes.get();
+        if let Some(primary) = self.selected_note.get() {
+            if !indexes.contains(&primary) {
+                indexes.push(primary);
+            }
+        }
+        indexes.sort_unstable();
+        indexes.dedup();
+        indexes
+    }
+
+    /// Delete/Backspace in the piano roll: removes the effective
+    /// note selection as one undo entry, like the DELETE button.
+    fn delete_selected_notes_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let indexes = self.keyboard_effective_selected_notes();
+        if indexes.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let mut notes = self.piano_notes.get();
+        let mut removed = 0;
+        for index in indexes.iter().rev() {
+            if *index < notes.len() {
+                notes.remove(*index);
+                removed += 1;
+            }
+        }
+        if removed == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.selected_note.set(None);
+            self.selected_notes.set(Vec::new());
+            self.status.set(format!("{removed} NOTES DELETED"));
+        }
+    }
+
+    /// Up/Down in the piano roll: transposes the primary selected
+    /// note by `delta` semitones, mirroring the TR-/TR+ buttons
+    /// (same track guard and pitch clamp).
+    fn transpose_selected_note_keyboard(&self, delta: i32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let Some(index) = self.selected_note.get() else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        let track_id = self.piano_track.get();
+        if track_id == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let mut notes = self.piano_notes.get();
+        let Some(note) = notes.get_mut(index) else {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        };
+        if note.track_id != track_id {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        note.pitch = (i32::from(note.pitch) + delta).clamp(1, 127) as u8;
+        self.keyboard_replace_notes(notes);
+    }
+
+    /// Delete in automation mode: removes the selected automation
+    /// point from its lane in one undo transaction (mirrors the
+    /// toolbar DEL PT button over the direct core automation calls).
+    fn delete_selected_auto_point_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("Automation edit FAILED".to_owned());
+            return;
+        };
+        let Some(index) = self.auto_point.get() else {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return;
+        };
+        let tracks = self.tracks.get();
+        let track_id = self.auto_track.get();
+        let lane = self.auto_lane.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(plugin_lane_data) = track.plugin_automation.get((lane_index - 2) as usize)
+                else {
+                    self.set_transport_feedback("No automation point selected".to_owned());
+                    return;
+                };
+                plugin_lane = Some((plugin_lane_data.plugin_index, plugin_lane_data.parameter_id));
+                plugin_lane_data.points.clone()
+            }
+        };
+        if index >= points.len() {
+            self.set_transport_feedback("No automation point selected".to_owned());
+            return;
+        }
+        points.remove(index);
+        let native: Vec<f64> = points
+            .iter()
+            .flat_map(|point| {
+                let time = core.beats_to_samples(f64::from(point.beat.max(0.0))) as f64;
+                [time, f64::from(point.value), 0.0]
+            })
+            .collect();
+        core.begin_undo_transaction("Edit Automation");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let _ended = end_undo_checked(&core, "Automation edit", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+            self.status.set("AUTOMATION POINT DELETED".to_owned());
+        } else {
+            abort_undo_checked(&core, "Automation edit", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
+        }
+        self.auto_point.set(None);
+    }
+
+    /// Ctrl+D in the arrangement: duplicates the primary selected
+    /// clip right after itself (the canvas duplicate tool's core
+    /// paths: `duplicate_midi_clip` for MIDI groups,
+    /// `duplicate_region` for audio regions).
+    fn duplicate_selected_clip_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("Duplicate clip FAILED".to_owned());
+            return;
+        };
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        let tracks = self.tracks.get();
+        let Some(clip) = tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+            .cloned()
+        else {
+            self.set_transport_feedback("Could not duplicate the selected clip".to_owned());
+            return;
+        };
+        if clip.locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return;
+        }
+        if clip.midi {
+            if clip.midi_onsets.is_none() {
+                self.set_transport_feedback("Could not duplicate the selected clip".to_owned());
+                return;
+            }
+            self.duplicate_midi_clip(&core, &tracks, track_id, clip_id);
+            return;
+        }
+        let step = 4.0 / f64::from(self.arrange_snap_division.get().max(1.0));
+        let end = f64::from(clip.start_beat + clip.length_beats);
+        let target = (end / step).ceil() * step;
+        let new_id = core.duplicate_region(track_id, clip_id as u32, target);
+        if engine_checked(new_id != 0, "Duplicate clip", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            self.selected_clip.set(Some((track_id, new_id as i32)));
+            self.status.set("CLIP DUPLICATED".to_owned());
+            self.refresh_arrange_state(&core);
+        }
+    }
+
+    /// Escape outside the load/freeze overlays: cancels a live canvas
+    /// drag. Only preview-only gestures are cleared here (they commit
+    /// to the engine on release, so dropping the state cancels them);
+    /// the tempo drag mirrors its pointer-Cancelled phase, which
+    /// likewise only drops the tracking state. Live-engine drags
+    /// (mixer/EQ/warp) have no app-level cancel API and are left
+    /// alone. Returns true when a drag was cancelled.
+    fn cancel_active_canvas_drag_keyboard(&mut self) -> bool {
+        let mut cancelled = false;
+        if self.tempo_drag.take().is_some() {
+            cancelled = true;
+        }
+        if self.move_clip.is_some() {
+            cancelled = true;
+            self.move_clip = None;
+            self.move_copy = false;
+            self.move_midi_onsets = None;
+            self.move_destination = None;
+            self.move_audio_across_tracks = false;
+            self.move_delta_beats = 0.0;
+            self.dirty_layout
+                .set(self.dirty_layout.get().wrapping_add(1));
+        }
+        if self.trim_clip.is_some() {
+            cancelled = true;
+            self.trim_clip = None;
+            self.trim_delta_beats = 0.0;
+        }
+        if self.slip_clip.is_some() {
+            cancelled = true;
+            self.slip_clip = None;
+            self.slip_delta_beats = 0.0;
+        }
+        if self.clip_fade_drag.is_some()
+            || self.clip_gain_drag.is_some()
+            || self.clip_fade_preview.is_some()
+            || self.clip_gain_preview.is_some()
+        {
+            cancelled = true;
+            self.clear_clip_level_preview();
+        }
+        if self.auto_edit.take().is_some() {
+            cancelled = true;
+        }
+        if self.arranger_lane_drag.take().is_some() {
+            cancelled = true;
+        }
+        if self.arrange_marquee.take().is_some() {
+            cancelled = true;
+        }
+        if self.piano_marquee.take().is_some() {
+            cancelled = true;
+        }
+        if self.piano_edit.take().is_some() {
+            cancelled = true;
+        }
+        if self.piano_velocity_drag.take().is_some() {
+            cancelled = true;
+            if let Some(core) = self.core.clone() {
+                republish_notes_from_engine(&core, &self.piano_notes);
+            }
+        }
+        if self.seeking || self.panning {
+            cancelled = true;
+            self.seeking = false;
+            self.panning = false;
+        }
+        cancelled
     }
 }
 
@@ -1710,6 +2100,11 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        // Escape cancels a live canvas drag when one is active; with
+        // no drag it stays unhandled, as before.
+        if key == "Named(Escape)" {
+            return self.cancel_active_canvas_drag_keyboard();
+        }
         if (modifiers.control || modifiers.super_key) && matches!(key, "s" | "S") {
             if modifiers.shift {
                 if !self.close_confirm.get() {
@@ -1738,6 +2133,62 @@ impl App for HirariAmeApp {
             }
             return true;
         }
+        // Ctrl/Cmd+A selects every note in the piano roll (indexes
+        // into `piano_notes`) or every clip in the arrangement.
+        // Selection stays available under the edit lock, as clip
+        // drags remain selection-only while locked.
+        if (modifiers.control || modifiers.super_key) && matches!(key, "a" | "A") {
+            if self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let count = self.piano_notes.get().len();
+                self.selected_notes.set((0..count).collect());
+                self.status.set(format!("{count} NOTES SELECTED"));
+                return true;
+            }
+            if self.workspace_screen.get() == "ARRANGE"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                let tracks = self.tracks.get();
+                let all: Vec<(u32, i32)> = tracks
+                    .iter()
+                    .flat_map(|track| track.clips.iter().map(|clip| (track.id, clip.id)))
+                    .collect();
+                let count = all.len();
+                self.selected_clips.set(all);
+                self.status.set(format!("{count} CLIPS SELECTED"));
+                return true;
+            }
+        }
+        // Ctrl/Cmd+D duplicates the selected clip in the arrangement.
+        // Piano-note duplication has no direct core path (range copies
+        // would over-copy interleaved notes), so it refuses on the
+        // feedback line instead of silently doing nothing.
+        if (modifiers.control || modifiers.super_key) && matches!(key, "d" | "D") {
+            if self.workspace_screen.get() == "MIDI"
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                if self.arrange_locked.get() {
+                    self.set_transport_feedback("Arrange is locked".to_owned());
+                } else {
+                    self.set_transport_feedback(
+                        "Duplicating notes is not available yet".to_owned(),
+                    );
+                }
+                return true;
+            }
+            if self.workspace_screen.get() == "ARRANGE"
+                && !self.auto_mode.get()
+                && !self.show_spotlight.get()
+                && !self.close_confirm.get()
+            {
+                self.duplicate_selected_clip_keyboard();
+                return true;
+            }
+        }
         if modifiers.control || modifiers.alt || modifiers.super_key {
             return false;
         }
@@ -1749,6 +2200,28 @@ impl App for HirariAmeApp {
             && !self.close_confirm.get()
         {
             self.delete_arrange_clip();
+            return true;
+        }
+        // Delete in automation mode removes the selected automation
+        // point instead of a clip (the toolbar DEL PT path).
+        if matches!(key, "Named(Delete)" | "Named(Backspace)")
+            && self.workspace_screen.get() == "ARRANGE"
+            && self.auto_mode.get()
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.delete_selected_auto_point_keyboard();
+            return true;
+        }
+        // Delete in the piano roll removes the selected notes (the
+        // DELETE button path). The framework only calls this with no
+        // text editor focused, so Backspace still edits lyric text.
+        if matches!(key, "Named(Delete)" | "Named(Backspace)")
+            && self.workspace_screen.get() == "MIDI"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            self.delete_selected_notes_keyboard();
             return true;
         }
         // Click toggle, as Cubase's C.
@@ -1779,8 +2252,34 @@ impl App for HirariAmeApp {
                     | "Named(Return)"
                     | "Named(Home)"
                     | "Named(End)"
+                    | "Named(Up)"
+                    | "Named(Down)"
             )
         {
+            return true;
+        }
+        // Arrange tools 1-9, in toolbar order (1=Select .. 9=Warp).
+        // Like the letters below, this only fires when no text field
+        // owns the keyboard, and the toolbar buttons themselves stay
+        // enabled under the edit lock, so tool selection is not
+        // lock-gated either; AUTO follows tool 6 (index 5), exactly
+        // as the toolbar buttons set it.
+        if matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
+            let tool = match key {
+                "1" => 0,
+                "2" => 1,
+                "3" => 2,
+                "4" => 3,
+                "5" => 4,
+                "6" => 5,
+                "7" => 6,
+                "8" => 7,
+                _ => 8,
+            };
+            self.arrange_tool.set(tool);
+            self.auto_mode.set(tool == 5);
+            self.dirty_layout
+                .set(self.dirty_layout.get().wrapping_add(1));
             return true;
         }
         match key {
@@ -1821,6 +2320,21 @@ impl App for HirariAmeApp {
                     self.playhead_beats.set(0.0);
                 }
                 true
+            }
+            // Up/Down nudge the selected piano note by a semitone
+            // (Shift: an octave), as the roll's TR-/TR+ buttons do.
+            "Named(Up)" | "Named(Down)" => {
+                if self.workspace_screen.get() == "MIDI"
+                    && !self.show_spotlight.get()
+                    && !self.close_confirm.get()
+                {
+                    let step = if modifiers.shift { 12 } else { 1 };
+                    let delta = if key == "Named(Up)" { step } else { -step };
+                    self.transpose_selected_note_keyboard(delta);
+                    true
+                } else {
+                    false
+                }
             }
             // Cubase-standard transport edits: Home rewinds to the project
             // start, End jumps to the timeline end.
@@ -2426,5 +2940,288 @@ impl App for HirariAmeApp {
             return;
         }
         self.draw_canvas_impl(canvas_id, scene, bounds, context, _viewport, _tree)
+    }
+}
+
+#[cfg(test)]
+mod browser_label_tests {
+    use super::elide_browser_label;
+
+    #[test]
+    fn short_label_fits_unchanged() {
+        assert_eq!(elide_browser_label("Bass", 10), "Bass");
+    }
+
+    #[test]
+    fn exact_boundary_fits_unchanged() {
+        assert_eq!(elide_browser_label("Sound Design", 12), "Sound Design");
+    }
+
+    #[test]
+    fn over_boundary_elides_within_budget() {
+        assert_eq!(elide_browser_label("Sound Design", 11), "Sound Desi…");
+        assert_eq!(elide_browser_label("Sound Design", 10), "Sound Des…");
+        // A kept trailing space is trimmed before the ellipsis.
+        assert_eq!(elide_browser_label("Sound Design", 7), "Sound…");
+    }
+
+    #[test]
+    fn tiny_budgets_stay_bounded() {
+        assert_eq!(elide_browser_label("Sound Design", 1), "…");
+        assert_eq!(elide_browser_label("Sound Design", 0), "");
+        assert_eq!(elide_browser_label("", 0), "");
+    }
+
+    #[test]
+    fn counts_chars_not_bytes() {
+        assert_eq!(elide_browser_label("Luminé Core", 7), "Luminé…");
+    }
+}
+
+#[cfg(test)]
+mod keyboard_shortcut_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn press(app: &mut HirariAmeApp, key: &str, modifiers: KeyModifiers) -> bool {
+        <HirariAmeApp as ame_ui::app::App>::on_shortcut(app, key, modifiers)
+    }
+
+    fn ctrl() -> KeyModifiers {
+        KeyModifiers {
+            control: true,
+            ..Default::default()
+        }
+    }
+
+    /// App on the MIDI screen with one track holding `pitches` at
+    /// beats 0, 1, 2, ...; returns the app, its engine and the track.
+    fn app_with_notes(pitches: &[u8]) -> (HirariAmeApp, Rc<HirariCore>, u32) {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let duration = core.beats_to_samples(0.5);
+        for (index, pitch) in pitches.iter().enumerate() {
+            core.set_midi_note(
+                track,
+                *pitch,
+                100,
+                core.beats_to_samples(index as f64),
+                duration,
+            );
+        }
+        // Leak the context so the app's states outlive this helper;
+        // the states are reference-counted cells, so this is the same
+        // lifetime the harness tests get from their local context.
+        std::mem::forget(context);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.piano_notes.get().len(), pitches.len());
+        (app, core, track)
+    }
+
+    fn note_index(app: &HirariAmeApp, pitch: u8) -> usize {
+        app.piano_notes
+            .get()
+            .iter()
+            .position(|note| note.pitch == pitch)
+            .expect("seeded note must be mirrored")
+    }
+
+    fn engine_pitches(core: &HirariCore) -> Vec<u8> {
+        let mut pitches: Vec<u8> = parse_midi_notes(&core.midi_notes_json(), |samples| {
+            core.samples_to_beats(samples)
+        })
+        .into_iter()
+        .map(|note| note.pitch)
+        .collect();
+        pitches.sort_unstable();
+        pitches
+    }
+
+    #[test]
+    fn tool_keys_set_arrange_tool_and_auto_mode() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+
+        assert!(press(&mut app, "6", KeyModifiers::default()));
+        assert_eq!(app.arrange_tool.get(), 5);
+        assert!(app.auto_mode.get());
+
+        assert!(press(&mut app, "1", KeyModifiers::default()));
+        assert_eq!(app.arrange_tool.get(), 0);
+        assert!(!app.auto_mode.get());
+
+        assert!(press(&mut app, "9", KeyModifiers::default()));
+        assert_eq!(app.arrange_tool.get(), 8);
+        assert!(!app.auto_mode.get());
+
+        // Ctrl+digit is not a tool key: the control guard refuses it.
+        assert!(!press(&mut app, "2", ctrl()));
+        assert_eq!(app.arrange_tool.get(), 8);
+    }
+
+    #[test]
+    fn piano_delete_removes_selected_notes_and_respects_lock() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 72]);
+        let primary = note_index(&app, 64);
+        let extra = note_index(&app, 72);
+        app.selected_note.set(Some(primary));
+        app.selected_notes.set(vec![extra]);
+
+        // Locked: refused on the feedback line, notes untouched.
+        app.arrange_locked.set(true);
+        assert!(press(&mut app, "Named(Delete)", KeyModifiers::default()));
+        assert_eq!(engine_pitches(&core), vec![60, 64, 72]);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+
+        app.arrange_locked.set(false);
+        assert!(press(&mut app, "Named(Backspace)", KeyModifiers::default()));
+        assert_eq!(engine_pitches(&core), vec![60]);
+        assert_eq!(app.selected_note.get(), None);
+        assert!(app.selected_notes.get().is_empty());
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_notes_then_all_clips() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 72]);
+
+        assert!(press(&mut app, "a", ctrl()));
+        assert_eq!(app.selected_notes.get(), vec![0, 1, 2]);
+
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+        let total_clips: usize = app.tracks.get().iter().map(|track| track.clips.len()).sum();
+        assert!(total_clips > 0);
+        assert!(press(&mut app, "a", ctrl()));
+        assert_eq!(app.selected_clips.get().len(), total_clips);
+    }
+
+    #[test]
+    fn up_down_transpose_selected_note_by_semitone_and_octave() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+        let index = note_index(&app, 60);
+        app.selected_note.set(Some(index));
+
+        assert!(press(&mut app, "Named(Up)", KeyModifiers::default()));
+        assert_eq!(engine_pitches(&core), vec![61, 64]);
+
+        let shift_up = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(press(&mut app, "Named(Up)", shift_up));
+        assert_eq!(engine_pitches(&core), vec![64, 73]);
+
+        assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
+        assert_eq!(engine_pitches(&core), vec![64, 72]);
+    }
+
+    #[test]
+    fn escape_cancels_active_drag_state() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.tempo_drag = Some((4.0, 120.0));
+        app.move_clip = Some((1, 2));
+        app.move_delta_beats = 1.5;
+        app.trim_clip = Some((1, 2));
+        app.seeking = true;
+
+        assert!(press(&mut app, "Named(Escape)", KeyModifiers::default()));
+        assert!(app.tempo_drag.is_none());
+        assert!(app.move_clip.is_none());
+        assert_eq!(app.move_delta_beats, 0.0);
+        assert!(app.trim_clip.is_none());
+        assert!(!app.seeking);
+
+        // Nothing left to cancel: Escape is unhandled again.
+        assert!(!press(&mut app, "Named(Escape)", KeyModifiers::default()));
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_selected_audio_clip_after_itself() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 2.0));
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+        let audio = app
+            .tracks
+            .get()
+            .iter()
+            .flat_map(|item| item.clips.iter().map(|clip| (item.id, clip.id, clip.midi)))
+            .find(|(_, _, midi)| !*midi)
+            .expect("audio clip must be mirrored");
+        app.selected_clip.set(Some((audio.0, audio.1)));
+
+        assert!(press(&mut app, "d", ctrl()));
+        let clips: Vec<(u32, i32)> = HirariAmeApp::read_arrange_tracks(&core)
+            .iter()
+            .flat_map(|item| item.clips.iter().map(|clip| (item.id, clip.id)))
+            .filter(|(track_id, _)| *track_id == track)
+            .collect();
+        assert_eq!(clips.len(), 2, "duplicate must add one region");
+        let selected = app.selected_clip.get().expect("duplicate selected");
+        assert_ne!(selected.1, audio.1);
+        assert!(clips.contains(&selected));
+    }
+
+    #[test]
+    fn delete_in_auto_mode_removes_selected_automation_point() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        let native = vec![
+            core.beats_to_samples(0.0) as f64,
+            0.75,
+            0.0,
+            core.beats_to_samples(2.0) as f64,
+            0.5,
+            0.0,
+        ];
+        assert!(core.set_automation_data(track, 0, native));
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(0));
+        app.refresh_arrange_state(&core);
+        // refresh may reseat the point index semantics; re-arm it.
+        app.auto_point.set(Some(0));
+        let before = app
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .map(|item| item.volume_automation.len())
+            .unwrap_or(0);
+        assert_eq!(before, 2);
+
+        assert!(press(&mut app, "Named(Delete)", KeyModifiers::default()));
+        let after_track = HirariAmeApp::read_arrange_tracks(&core);
+        let after = after_track
+            .iter()
+            .find(|item| item.id == track)
+            .map(|item| item.volume_automation.len())
+            .unwrap_or(0);
+        assert_eq!(after, 1);
+        assert_eq!(app.auto_point.get(), None);
     }
 }

@@ -7,12 +7,25 @@ impl HirariAmeApp {
         // persisted events with per-event delete and a clear-all.
         let chord_lane_card = {
             let clear_core = self.core.clone();
+            let clear_feedback = self.transport_feedback.clone();
             let clear_button = ButtonView::new("CLEAR ALL")
                 .action_id("chords.clear_all")
                 .secondary()
                 .on_press(move |_| {
                     if let Some(core) = &clear_core {
-                        let _ = core.clear_chord_track();
+                        let report = clear_feedback.clone();
+                        // `clear_chord_track` returns the removed count:
+                        // clearing an already-empty lane is a success,
+                        // not a refusal.
+                        let was_empty = serde_json::from_str::<Vec<serde_json::Value>>(
+                            &core.chord_track_json(),
+                        )
+                        .map(|events| events.is_empty())
+                        .unwrap_or(false);
+                        let removed = core.clear_chord_track();
+                        engine_checked(was_empty || removed > 0, "Clear chord lane", move |msg| {
+                            report.set(Some(msg))
+                        });
                     }
                 });
             let mut rows: Vec<View> = Vec::new();
@@ -74,13 +87,21 @@ impl HirariAmeApp {
                             })
                             .unwrap_or_default();
                         let del_core = self.core.clone();
+                        let del_feedback = self.transport_feedback.clone();
                         let del_tick = tick;
                         let delete_button = ButtonView::new("DEL")
                             .action_id(format!("chords.del.{tick}"))
                             .secondary()
                             .on_press(move |_| {
                                 if let Some(core) = &del_core {
-                                    let _ = core.remove_chord_events_range(del_tick, del_tick);
+                                    let report = del_feedback.clone();
+                                    // The row exists, so removing its tick
+                                    // range must remove at least one event.
+                                    engine_checked(
+                                        core.remove_chord_events_range(del_tick, del_tick) > 0,
+                                        "Delete chord event",
+                                        move |msg| report.set(Some(msg)),
+                                    );
                                 }
                             });
                         rows.push(View::HStack(vec![

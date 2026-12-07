@@ -53,7 +53,7 @@ impl HirariAmeApp {
                     }
                 }
                 if let Some(core) = &delete_core {
-                    replace_notes(core, &delete_notes, notes);
+                    replace_notes(core, &delete_notes, notes, None);
                 }
                 delete_selected.set(None);
                 delete_multi.set(Vec::new());
@@ -163,6 +163,241 @@ impl HirariAmeApp {
                 }
             });
         piano_tool_buttons.push(swing_button.into());
+        // Groove templates: cycle the selected template, apply it to the
+        // selection (or the whole track), extract a new template from the
+        // selection (or the whole track), and delete the selection. The
+        // strength cycler above drives APPLY exactly like quantize.
+        let groove_list = self.groove_templates.get();
+        let groove_selected_id = self.groove_selected.get();
+        let groove_label_name = groove_list
+            .iter()
+            .find(|groove| groove.id == groove_selected_id)
+            .map(|groove| groove.name.clone())
+            .unwrap_or_else(|| "NONE".to_owned());
+        let groove_cycle_selected = self.groove_selected.clone();
+        let groove_cycle_templates = self.groove_templates.clone();
+        let groove_cycler = ButtonView::new(format!("GROOVE {groove_label_name}"))
+            .action_id("piano.groove.cycle")
+            .secondary()
+            .tooltip("Cycle the selected groove template (NONE, then each template)")
+            .on_press(move |_| {
+                let ids: Vec<u32> = groove_cycle_templates
+                    .get()
+                    .iter()
+                    .map(|groove| groove.id)
+                    .collect();
+                let next = match ids.iter().position(|id| *id == groove_cycle_selected.get()) {
+                    Some(index) if index + 1 < ids.len() => ids[index + 1],
+                    Some(_) => 0,
+                    None => ids.first().copied().unwrap_or(0),
+                };
+                groove_cycle_selected.set(next);
+            });
+        piano_tool_buttons.push(groove_cycler.into());
+        let groove_apply_disabled =
+            groove_selected_id == 0 || groove_list.is_empty() || self.arrange_locked.get();
+        let apply_groove_core = self.core.clone();
+        let apply_groove_notes = self.piano_notes.clone();
+        let apply_groove_track = self.piano_track.clone();
+        let apply_groove_selected = self.selected_note.clone();
+        let apply_groove_multi = self.selected_notes.clone();
+        let apply_groove_locked = self.arrange_locked.clone();
+        let apply_groove_strength = self.quantize_strength.clone();
+        let apply_groove_id = self.groove_selected.clone();
+        let apply_groove_templates = self.groove_templates.clone();
+        let apply_groove_status = self.status.clone();
+        let groove_apply_button = ButtonView::new("APPLY")
+            .action_id("piano.groove_apply")
+            .secondary()
+            .disabled(groove_apply_disabled)
+            .tooltip("Apply the selected groove to the selected notes (or this track)")
+            .on_press(move |_| {
+                if apply_groove_locked.get() {
+                    return;
+                }
+                let Some(core) = &apply_groove_core else {
+                    return;
+                };
+                let groove_id = apply_groove_id.get();
+                if groove_id == 0 {
+                    return;
+                }
+                let track_id = apply_groove_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                let strength = QUANTIZE_STRENGTHS[apply_groove_strength.get() as usize];
+                let notes = apply_groove_notes.get();
+                let mut indexes = apply_groove_multi.get();
+                if let Some(primary) = apply_groove_selected.get() {
+                    if !indexes.contains(&primary) {
+                        indexes.push(primary);
+                    }
+                }
+                let mut range: Option<(f32, f32)> = None;
+                for index in &indexes {
+                    if let Some(note) = notes.get(*index).filter(|note| note.track_id == track_id) {
+                        let start = note.start_beat;
+                        let end = note.start_beat + note.length_beats.max(0.0);
+                        range = Some(match range {
+                            Some((range_start, range_end)) => {
+                                (range_start.min(start), range_end.max(end))
+                            }
+                            None => (start, end),
+                        });
+                    }
+                }
+                let applied = match range {
+                    Some((start, end)) if end > start => core.apply_groove_to_midi_range(
+                        track_id,
+                        core.beats_to_samples(f64::from(start.max(0.0))),
+                        core.beats_to_samples(f64::from(end.max(0.0))),
+                        groove_id,
+                        strength,
+                    ),
+                    _ => core.apply_groove_to_track_midi(track_id, groove_id, strength),
+                };
+                let report_status = apply_groove_status.clone();
+                if engine_checked(applied, "Apply groove", move |msg| {
+                    report_status.set(msg);
+                }) {
+                    republish_notes_from_engine(core, &apply_groove_notes);
+                    let name = apply_groove_templates
+                        .get()
+                        .iter()
+                        .find(|groove| groove.id == groove_id)
+                        .map(|groove| groove.name.clone())
+                        .unwrap_or_else(|| groove_id.to_string());
+                    apply_groove_status.set(format!("GROOVE APPLIED: {name}"));
+                }
+            });
+        piano_tool_buttons.push(groove_apply_button.into());
+        let extract_groove_core = self.core.clone();
+        let extract_groove_notes = self.piano_notes.clone();
+        let extract_groove_track = self.piano_track.clone();
+        let extract_groove_selected_note = self.selected_note.clone();
+        let extract_groove_multi = self.selected_notes.clone();
+        let extract_groove_selected = self.groove_selected.clone();
+        let extract_groove_templates = self.groove_templates.clone();
+        let extract_groove_locked = self.arrange_locked.clone();
+        let extract_groove_snap = self.arrange_snap_division.clone();
+        let extract_groove_status = self.status.clone();
+        let groove_extract_button = ButtonView::new("EXTRACT")
+            .action_id("piano.groove_extract")
+            .secondary()
+            .disabled(self.arrange_locked.get())
+            .tooltip("Extract a new groove template from the selected notes (or this track)")
+            .on_press(move |_| {
+                if extract_groove_locked.get() {
+                    return;
+                }
+                let Some(core) = &extract_groove_core else {
+                    return;
+                };
+                let track_id = extract_groove_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                let notes = extract_groove_notes.get();
+                let mut indexes = extract_groove_multi.get();
+                if let Some(primary) = extract_groove_selected_note.get() {
+                    if !indexes.contains(&primary) {
+                        indexes.push(primary);
+                    }
+                }
+                let mut range: Option<(f32, f32)> = None;
+                for index in &indexes {
+                    if let Some(note) = notes.get(*index).filter(|note| note.track_id == track_id) {
+                        let start = note.start_beat;
+                        let end = note.start_beat + note.length_beats.max(0.0);
+                        range = Some(match range {
+                            Some((range_start, range_end)) => {
+                                (range_start.min(start), range_end.max(end))
+                            }
+                            None => (start, end),
+                        });
+                    }
+                }
+                let (start_sample, end_sample) = match range {
+                    Some((start, end)) if end > start => (
+                        core.beats_to_samples(f64::from(start.max(0.0))),
+                        core.beats_to_samples(f64::from(end.max(0.0))),
+                    ),
+                    _ => (0, u64::MAX / 4),
+                };
+                let grid = 4.0 / extract_groove_snap.get().max(1.0);
+                match core.extract_groove_from_midi(track_id, grid, start_sample, end_sample) {
+                    Some(id) => {
+                        extract_groove_selected.set(id);
+                        let parsed = crate::ui_shared::arrange_model::try_parse_grooves(
+                            &core.grooves_json(),
+                        );
+                        let name = parsed
+                            .as_ref()
+                            .and_then(|templates| {
+                                templates
+                                    .iter()
+                                    .find(|groove| groove.id == id)
+                                    .map(|groove| groove.name.clone())
+                            })
+                            .unwrap_or_else(|| id.to_string());
+                        if let Some(templates) = parsed {
+                            extract_groove_templates.set(templates);
+                        }
+                        extract_groove_status.set(format!("GROOVE EXTRACTED: {name}"));
+                    }
+                    None => {
+                        let report_status = extract_groove_status.clone();
+                        engine_checked(false, "Extract groove", move |msg| {
+                            report_status.set(msg);
+                        });
+                    }
+                }
+            });
+        piano_tool_buttons.push(groove_extract_button.into());
+        let delete_groove_core = self.core.clone();
+        let delete_groove_selected = self.groove_selected.clone();
+        let delete_groove_templates = self.groove_templates.clone();
+        let delete_groove_locked = self.arrange_locked.clone();
+        let delete_groove_status = self.status.clone();
+        let groove_delete_button = ButtonView::new("DEL")
+            .action_id("piano.groove_delete")
+            .secondary()
+            .disabled(groove_apply_disabled)
+            .tooltip("Delete the selected groove template")
+            .on_press(move |_| {
+                if delete_groove_locked.get() {
+                    return;
+                }
+                let Some(core) = &delete_groove_core else {
+                    return;
+                };
+                let groove_id = delete_groove_selected.get();
+                if groove_id == 0 {
+                    return;
+                }
+                let name = delete_groove_templates
+                    .get()
+                    .iter()
+                    .find(|groove| groove.id == groove_id)
+                    .map(|groove| groove.name.clone())
+                    .unwrap_or_else(|| groove_id.to_string());
+                let report_status = delete_groove_status.clone();
+                if engine_checked(core.delete_groove(groove_id), "Delete groove", move |msg| {
+                    report_status.set(msg);
+                }) {
+                    if delete_groove_selected.get() == groove_id {
+                        delete_groove_selected.set(0);
+                    }
+                    if let Some(templates) =
+                        crate::ui_shared::arrange_model::try_parse_grooves(&core.grooves_json())
+                    {
+                        delete_groove_templates.set(templates);
+                    }
+                    delete_groove_status.set(format!("GROOVE DELETED: {name}"));
+                }
+            });
+        piano_tool_buttons.push(groove_delete_button.into());
         // Selection-scoped edits through the UI note-contract replace (one
         // undo entry per press): Q-SEL snaps only the selected note's
         // start, TR- / TR+ transpose it by a semitone. The engine-wide
@@ -194,7 +429,7 @@ impl HirariAmeApp {
                 }
                 let step = 4.0 / f64::from(qsel_snap.get().max(1.0));
                 note.start_beat = ((f64::from(note.start_beat) / step).round() * step) as f32;
-                replace_notes(core, &qsel_notes, notes);
+                replace_notes(core, &qsel_notes, notes, None);
             });
         piano_tool_buttons.push(qsel_button.into());
         for (label, delta) in [("TR-", -1), ("TR+", 1)] {
@@ -223,7 +458,7 @@ impl HirariAmeApp {
                         return;
                     }
                     note.pitch = note.pitch.saturating_add_signed(delta).clamp(1, 127);
-                    replace_notes(core, &transpose_notes, notes);
+                    replace_notes(core, &transpose_notes, notes, None);
                 });
             piano_tool_buttons.push(button.into());
         }
@@ -248,7 +483,7 @@ impl HirariAmeApp {
                         return;
                     };
                     note.velocity = (i32::from(note.velocity) + delta).clamp(1, 127) as u8;
-                    replace_notes(core, &velocity_notes, notes);
+                    replace_notes(core, &velocity_notes, notes, None);
                 });
             piano_tool_buttons.push(button.into());
         }
@@ -395,7 +630,7 @@ impl HirariAmeApp {
                 let intervals_u8: Vec<u8> =
                     intervals.iter().map(|i| (*i).clamp(0, 127) as u8).collect();
                 let _ = core.add_chord_event(tick, root.clamp(0, 127) as u8, intervals_u8, &name);
-                replace_notes(core, &chord_notes, notes);
+                replace_notes(core, &chord_notes, notes, None);
             });
         let clear_core = self.core.clone();
         let clear_notes = self.piano_notes.clone();
@@ -415,7 +650,7 @@ impl HirariAmeApp {
                     .into_iter()
                     .filter(|note| note.track_id != track_id)
                     .collect();
-                replace_notes(core, &clear_notes, notes);
+                replace_notes(core, &clear_notes, notes, None);
             });
         piano_tool_buttons.extend([
             root_down.into(),
@@ -653,7 +888,7 @@ impl HirariAmeApp {
                         );
                     }
                 }
-                replace_notes(core, &prog_notes, notes);
+                replace_notes(core, &prog_notes, notes, None);
             });
         piano_tool_buttons.push(preset_button.into());
         piano_tool_buttons.push(prog_button.into());
@@ -872,7 +1107,7 @@ impl HirariAmeApp {
                     return;
                 }
                 note.lyric = lyric;
-                replace_notes(core, &lyric_notes, notes);
+                replace_notes(core, &lyric_notes, notes, None);
             });
         piano_tool_buttons.push(lyric_field.into());
         // Articulation stepper for the selected note.
@@ -897,7 +1132,7 @@ impl HirariAmeApp {
                         return;
                     };
                     note.articulation = (i32::from(note.articulation) + delta).clamp(0, 127) as u8;
-                    replace_notes(core, &art_notes, notes);
+                    replace_notes(core, &art_notes, notes, None);
                 });
             piano_tool_buttons.push(button.into());
         }
@@ -919,5 +1154,114 @@ impl HirariAmeApp {
         ])]);
 
         piano_selector
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groove_extract_cycle_apply_and_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                // Notes played an eighth-note grid step late (0.375 beat
+                // against the default 16th snap) so extraction captures a
+                // real offset and applying it moves the notes again.
+                for (pitch, beat) in [(60u8, 0.375f64), (64, 1.375), (67, 2.375)] {
+                    let start = core.beats_to_samples(beat);
+                    let end = core.beats_to_samples(beat + 0.25);
+                    core.set_midi_note(track, pitch, 100, start, end - start);
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.arrange_snap_division.set(16.0);
+                app.refresh_arrange_state(&core);
+                assert!(app.groove_templates.get().is_empty());
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let starts_of = |app: &HirariAmeApp| {
+                    let mut starts: Vec<f32> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| note.start_beat)
+                        .collect();
+                    starts.sort_by(|a, b| a.total_cmp(b));
+                    starts
+                };
+                let before = starts_of(harness.app());
+                assert_eq!(before.len(), 3, "seeded notes must mirror into the roll");
+
+                let extract = harness
+                    .find_button("EXTRACT")
+                    .expect("groove extract button must paint");
+                assert!(harness.click_button(extract).unwrap());
+                harness.refresh().unwrap();
+                let templates = harness.app().groove_templates.get();
+                assert_eq!(templates.len(), 1, "extraction must publish one template");
+                let groove_id = templates[0].id;
+                assert_ne!(groove_id, 0);
+                assert_eq!(
+                    harness.app().groove_selected.get(),
+                    groove_id,
+                    "extraction must select the new template"
+                );
+                assert!(
+                    harness.app().status.get().starts_with("GROOVE EXTRACTED:"),
+                    "extraction must report success in the status line"
+                );
+
+                // The cycler wraps 0 -> the only template -> 0 -> template.
+                for expected in [0, groove_id] {
+                    let cycler = harness
+                        .find_button_by_action("piano.groove.cycle")
+                        .expect("groove cycler must paint");
+                    assert!(harness.click_button(cycler).unwrap());
+                    assert_eq!(harness.app().groove_selected.get(), expected);
+                    harness.refresh().unwrap();
+                }
+
+                let apply = harness
+                    .find_button("APPLY")
+                    .expect("groove apply button must paint");
+                assert!(harness.click_button(apply).unwrap());
+                let after = starts_of(harness.app());
+                assert_eq!(after.len(), before.len());
+                assert!(
+                    after
+                        .iter()
+                        .zip(&before)
+                        .any(|(moved, original)| (moved - original).abs() > 0.01),
+                    "applying the groove must move notes: before={before:?} after={after:?}"
+                );
+                assert!(
+                    harness.app().status.get().starts_with("GROOVE APPLIED:"),
+                    "apply must report success in the status line"
+                );
+
+                // One engine undo restores the pre-apply starts exactly.
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_eq!(starts_of(harness.app()), before);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

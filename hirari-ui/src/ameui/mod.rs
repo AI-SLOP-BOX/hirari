@@ -272,19 +272,172 @@ struct AutoEdit {
     delta_value: f32,
 }
 
+/// Checked engine result: on failure, warn and report `"{what} FAILED"`
+/// through `report`; on success the report closure is never called.
+pub(in crate::ameui) fn engine_checked(ok: bool, what: &str, report: impl FnOnce(String)) -> bool {
+    if ok {
+        return true;
+    }
+    log::warn!("{what} FAILED");
+    report(format!("{what} FAILED"));
+    false
+}
+
+/// Checked undo commit: on failure the edit has already applied, so warn
+/// and report `"{what} applied but undo commit FAILED"`.
+pub(in crate::ameui) fn end_undo_checked(
+    core: &HirariCore,
+    what: &str,
+    report: impl FnOnce(String),
+) -> bool {
+    if core.end_undo_transaction() {
+        return true;
+    }
+    log::warn!("{what} applied but undo commit FAILED");
+    report(format!("{what} applied but undo commit FAILED"));
+    false
+}
+
+/// Checked undo abort: on failure, warn and report
+/// `"{what} FAILED: undo abort FAILED"`. Callers that already wrote a
+/// primary refusal message should pass an append closure (read the
+/// current feedback and append ` · UNDO ABORT FAILED`) so the primary
+/// message is never overwritten.
+pub(in crate::ameui) fn abort_undo_checked(
+    core: &HirariCore,
+    what: &str,
+    report: impl FnOnce(String),
+) -> bool {
+    if core.abort_undo_transaction() {
+        return true;
+    }
+    log::warn!("{what} FAILED: undo abort FAILED");
+    report(format!("{what} FAILED: undo abort FAILED"));
+    false
+}
+
 /// Full note-list replace in one undo transaction, then republish from
 /// the engine (mirrors `sync_midi_notes_to_core`). Free function so view
-/// closures (which cannot borrow the app) can commit too.
-fn replace_notes(core: &HirariCore, notes_state: &State<Vec<PianoNote>>, notes: Vec<PianoNote>) {
+/// closures (which cannot borrow the app) can commit too. Returns false
+/// when the replace is refused (after a checked abort) or when the undo
+/// commit fails; the notes republish from the engine either way. When
+/// `feedback` is given, undo commit/abort failures are reported there
+/// (abort failures append to any existing message).
+fn replace_notes(
+    core: &HirariCore,
+    notes_state: &State<Vec<PianoNote>>,
+    notes: Vec<PianoNote>,
+    feedback: Option<&State<Option<String>>>,
+) -> bool {
     core.begin_undo_transaction("Edit MIDI Notes");
-    if core.replace_midi_note_contracts(notes_to_contracts(core, &notes), true) {
-        let _ = core.end_undo_transaction();
+    let applied = core.replace_midi_note_contracts(notes_to_contracts(core, &notes), true);
+    let ok = if applied {
+        end_undo_checked(core, "MIDI edit", |msg| {
+            if let Some(slot) = feedback {
+                slot.set(Some(msg));
+            }
+        })
     } else {
-        let _ = core.abort_undo_transaction();
-    }
+        abort_undo_checked(core, "MIDI edit", |msg| {
+            if let Some(slot) = feedback {
+                let current = slot.get();
+                slot.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            }
+        });
+        false
+    };
     notes_state.set(parse_midi_notes(&core.midi_notes_json(), |samples| {
         core.samples_to_beats(samples)
     }));
+    ok
+}
+
+#[cfg(test)]
+mod undo_checked_tests {
+    use super::*;
+
+    #[test]
+    fn engine_checked_reports_only_on_failure() {
+        let context = StateContext::default();
+        let fb: State<Option<String>> = context.state(Some("keep".to_owned()));
+        assert!(engine_checked(true, "TRIM", |msg| fb.set(Some(msg))));
+        assert_eq!(fb.get().as_deref(), Some("keep"));
+        assert!(!engine_checked(false, "TRIM", |msg| fb.set(Some(msg))));
+        assert_eq!(fb.get().as_deref(), Some("TRIM FAILED"));
+    }
+
+    #[test]
+    fn end_and_abort_checked_report_only_on_failure() {
+        let context = StateContext::default();
+        let fb: State<Option<String>> = context.state(Some("keep".to_owned()));
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+
+        // Undo commit with no active transaction fails and reports.
+        assert!(!end_undo_checked(&core, "TRIM", |msg| fb.set(Some(msg))));
+        assert_eq!(
+            fb.get().as_deref(),
+            Some("TRIM applied but undo commit FAILED")
+        );
+
+        // Successful commit/abort leave the feedback slot untouched.
+        core.begin_undo_transaction("Trim Selected Clips");
+        assert!(end_undo_checked(&core, "TRIM", |msg| fb.set(Some(msg))));
+        assert_eq!(
+            fb.get().as_deref(),
+            Some("TRIM applied but undo commit FAILED")
+        );
+        core.begin_undo_transaction("Trim Selected Clips");
+        assert!(abort_undo_checked(&core, "TRIM", |msg| fb.set(Some(msg))));
+        assert_eq!(
+            fb.get().as_deref(),
+            Some("TRIM applied but undo commit FAILED")
+        );
+    }
+
+    #[test]
+    fn replace_notes_refusal_returns_false_and_republishes_unchanged() {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let notes_state: State<Vec<PianoNote>> = context.state(Vec::new());
+        let valid = PianoNote {
+            track_id: 1,
+            region_id: 0,
+            pitch: 60,
+            midi_channel: 0,
+            articulation: 0,
+            velocity: 100,
+            start_beat: 0.0,
+            length_beats: 1.0,
+            lyric: "base".to_owned(),
+            phoneme: String::new(),
+            pitch_curve_cents: Vec::new(),
+            vibrato_depth_cents: 0,
+            vibrato_rate_millihz: 5_000,
+            portamento_samples: 0,
+            probability: 100,
+            repeat_count: 1,
+        };
+        assert!(replace_notes(
+            &core,
+            &notes_state,
+            vec![valid.clone()],
+            None
+        ));
+        let before = notes_state.get();
+        assert_eq!(before.len(), 1);
+
+        // A NUL in the lyric passes the UI-side clamping but fails core
+        // contract validation, so the replace is refused.
+        let mut refused = valid;
+        refused.pitch = 61;
+        refused.lyric = "bad\0lyric".to_owned();
+        assert!(!replace_notes(&core, &notes_state, vec![refused], None));
+        assert_eq!(notes_state.get(), before);
+    }
 }
 
 impl HirariAmeApp {
@@ -365,7 +518,15 @@ fn notes_to_contracts(core: &HirariCore, notes: &[PianoNote]) -> Vec<MidiNoteCon
 }
 
 enum RecordingRecoveryResult {
-    Candidates(Vec<std::path::PathBuf>),
+    Candidates {
+        paths: Vec<std::path::PathBuf>,
+        dropped_count: usize,
+    },
+    ScanError {
+        paths: Vec<std::path::PathBuf>,
+        error: String,
+        dropped_count: usize,
+    },
     Prepared {
         source: std::path::PathBuf,
         target: u32,
@@ -380,6 +541,7 @@ struct PendingRecordingRecovery {
     layout_revision: u64,
     ticket: u64,
     prepared: hirari_core_bridge::PreparedRecordingRecovery,
+    started: std::time::Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -640,6 +802,10 @@ pub struct HirariAmeApp {
     /// Quantize strength cycler: 100/75/50/25% toward the grid; the engine
     /// applies the fraction so repeated presses walk notes in iteratively.
     quantize_strength: State<u32>,
+    /// Groove templates mirrored from `grooves_json()` each refresh.
+    groove_templates: State<Vec<hirari_core_bridge::project_contracts::GrooveMapContract>>,
+    /// Selected groove template id (0 = none).
+    groove_selected: State<u32>,
     /// Tempo-graph drag: the original event beat plus its bpm; the drag
     /// edits through the engine (upsert/remove), the paint mirrors the
     /// engine's own tempo list.
@@ -1180,6 +1346,8 @@ pub fn create_app(
         tempo_event_selected: context.state(0u32),
         tempo_event_ramp: context.state(true),
         quantize_strength: context.state(0u32),
+        groove_templates: context.state(Vec::new()),
+        groove_selected: context.state(0u32),
         tempo_drag: None,
         tempo_graph_click: None,
         tempo_graph_bounds: None,

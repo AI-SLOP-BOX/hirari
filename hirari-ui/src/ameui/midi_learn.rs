@@ -382,12 +382,18 @@ pub(crate) fn insert_retrospective_notes(
     notes.extend(take.notes);
     core.begin_undo_transaction("Insert Retrospective MIDI");
     if !core.replace_midi_note_contracts(notes, true) {
-        let _ = core.abort_undo_transaction();
-        return Err("RETROSPECTIVE MIDI INSERT FAILED: CORE REJECTED NOTES".to_owned());
+        let mut message = "RETROSPECTIVE MIDI INSERT FAILED: CORE REJECTED NOTES".to_owned();
+        let _ = crate::ameui::abort_undo_checked(core, "Retrospective MIDI insert", |_| {
+            message.push_str(" · UNDO ABORT FAILED")
+        });
+        return Err(message);
     }
     if !core.end_undo_transaction() {
-        let _ = core.abort_undo_transaction();
-        return Err("RETROSPECTIVE MIDI INSERT FAILED: UNDO COMMIT".to_owned());
+        let mut message = "RETROSPECTIVE MIDI INSERT FAILED: UNDO COMMIT".to_owned();
+        let _ = crate::ameui::abort_undo_checked(core, "Retrospective MIDI insert", |_| {
+            message.push_str(" · UNDO ABORT FAILED")
+        });
+        return Err(message);
     }
     Ok(recorded_count)
 }

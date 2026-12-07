@@ -221,8 +221,14 @@ impl HirariAmeApp {
                             && last_instant.elapsed().as_millis() < 400
                         {
                             self.tempo_graph_click = None;
-                            let _ = core.remove_tempo_event(orig_beat);
-                            self.tempo_event_selected.set(0);
+                            let report = self.status.clone();
+                            if engine_checked(
+                                core.remove_tempo_event(orig_beat),
+                                "Tempo event delete",
+                                move |msg| report.set(msg),
+                            ) {
+                                self.tempo_event_selected.set(0);
+                            }
                             return true;
                         }
                     }
@@ -278,12 +284,31 @@ impl HirariAmeApp {
                     return true;
                 }
                 if moved {
-                    let _ = core.remove_tempo_event(orig_beat);
+                    let report = self.status.clone();
+                    // P0: if the remove refuses, abort the move instead of
+                    // stranding the event at its old beat with a new one
+                    // also written (or vice versa).
+                    if !engine_checked(
+                        core.remove_tempo_event(orig_beat),
+                        "Tempo event remove",
+                        move |msg| {
+                            if report.get() != msg {
+                                report.set(msg);
+                            }
+                        },
+                    ) {
+                        return true;
+                    }
                 }
                 if !core.set_tempo_event(snapped.max(0.0), new_bpm.clamp(20.0, 300.0), ramp) {
                     if moved {
                         // Never strand the map without the original point.
-                        let _ = core.set_tempo_event(orig_beat, orig_bpm, ramp);
+                        if !core.set_tempo_event(orig_beat, orig_bpm, ramp) {
+                            log::warn!(
+                                "tempo event restore failed at {orig_beat} beats after failed move"
+                            );
+                            self.status.set("TEMPO EVENT RESTORE FAILED".to_owned());
+                        }
                     }
                     return true;
                 }

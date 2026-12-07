@@ -1,8 +1,8 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
-    group_midi_spans, try_parse_arrange_tracks, try_parse_arranger_sections, try_parse_markers,
-    try_parse_midi_notes_with_onsets, ArrangeClip,
+    group_midi_spans, try_parse_arrange_tracks, try_parse_arranger_sections, try_parse_grooves,
+    try_parse_markers, try_parse_midi_notes_with_onsets, ArrangeClip,
 };
 
 /// Whether a freshly read arrangement may replace the mirrored one.
@@ -198,6 +198,16 @@ impl HirariAmeApp {
                 self.markers.set(markers);
             }
             None => self.note_poll_mirror_error("markers", "markers parse failed".to_owned()),
+        }
+        match try_parse_grooves(&core.grooves_json()) {
+            Some(grooves) => {
+                self.clear_poll_mirror_error("groove templates");
+                self.groove_templates.set(grooves);
+            }
+            None => self.note_poll_mirror_error(
+                "groove templates",
+                "groove templates parse failed".to_owned(),
+            ),
         }
         match try_parse_arranger_sections(&core.arranger_sections_json(), |samples| {
             core.samples_to_beats(samples)

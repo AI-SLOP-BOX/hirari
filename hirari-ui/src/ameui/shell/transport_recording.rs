@@ -47,7 +47,9 @@ impl HirariAmeApp {
                 TransportCommand::ToggleRecord if self.recording_routes.is_some() => {
                     self.finish_transport_recording(core, None);
                 }
-                TransportCommand::ToggleRecord if self.recording_processing.get() => {}
+                TransportCommand::ToggleRecord if self.recording_processing.get() => {
+                    self.set_transport_feedback("Preparing recorded audio…".to_owned());
+                }
                 TransportCommand::ToggleRecord if self.audio_export_busy() => {
                     self.set_transport_feedback(
                         "Finish or cancel the audio export before recording".to_owned(),
@@ -141,6 +143,7 @@ impl HirariAmeApp {
             0
         };
         let precount_frames = precount_frames.min(playhead);
+        let track_count = routes.len();
         if punching {
             // Cycle punch: the pre-roll until the cycle start is consumed as
             // count-in and nothing outside the range lands in the take.
@@ -178,15 +181,30 @@ impl HirariAmeApp {
 
             if core.is_loop_enabled() {
                 if cycle_start < cycle_end && core.get_playhead() < cycle_end {
-                    core.set_recording_capture_cycle_range(Some((cycle_start, cycle_end)));
+                    if !core.set_recording_capture_cycle_range(Some((cycle_start, cycle_end))) {
+                        // `finish_transport_recording` only queues the batch
+                        // when routes are registered (it takes
+                        // `recording_routes`), so register them before
+                        // finishing. Returning Err stops the caller from
+                        // restarting playback for a recording that is being
+                        // finalized instead; the queued batch still reports
+                        // the interruption reason when it lands.
+                        self.recording_routes = Some(routes);
+                        self.recording_active.set(true);
+                        self.finish_transport_recording(
+                            core,
+                            Some("Cycle recording range could not be applied"),
+                        );
+                        return Err("Cycle recording range could not be applied".to_owned());
+                    }
                 }
             }
         }
 
         self.set_transport_feedback(format!(
             "Recording {} {}",
-            routes.len(),
-            if routes.len() == 1 { "track" } else { "tracks" },
+            track_count,
+            if track_count == 1 { "track" } else { "tracks" },
         ));
         self.recording_routes = Some(routes);
         self.recording_active.set(true);
@@ -226,7 +244,9 @@ impl HirariAmeApp {
         else {
             return;
         };
-        let (_, track_count, interruption) = self.pending_recording.take().unwrap();
+        let Some((_, track_count, interruption)) = self.pending_recording.take() else {
+            return;
+        };
         self.recording_processing.set(false);
         self.report_recording_placement(core, result, track_count, interruption);
     }

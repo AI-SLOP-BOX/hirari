@@ -23,13 +23,19 @@ impl HirariAmeApp {
                     .unwrap_or(false);
                 let preserve_core = self.core.clone();
                 let preserve_refresh = self.tracks.clone();
+                let preserve_feedback = self.transport_feedback.clone();
                 let preserve_button = CheckboxView::new("Preserve pitch (WSOLA)", preserve_current)
                     .action_id("flex.preserve_pitch")
                     .on_toggle(move |next| {
                         if let Some(core) = &preserve_core {
-                            let _ =
-                                core.set_region_pitch_preserve_warp(track_id, clip_id as u32, next);
-                            preserve_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            let report = preserve_feedback.clone();
+                            if engine_checked(
+                                core.set_region_pitch_preserve_warp(track_id, clip_id as u32, next),
+                                "Set pitch preserve warp",
+                                move |msg| report.set(Some(msg)),
+                            ) {
+                                preserve_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            }
                         }
                     });
                 let warp_value = selected_clip
@@ -38,13 +44,24 @@ impl HirariAmeApp {
                     .unwrap_or(1.0);
                 let warp_core = self.core.clone();
                 let warp_refresh = self.tracks.clone();
+                let warp_feedback = self.transport_feedback.clone();
                 let warp_slider = SliderView::new(warp_value as f32, 0.5, 2.0)
                     .action_id("flex.warp_ratio")
                     .on_change(move |value| {
                         if let Some(core) = &warp_core {
                             let clamped = value.clamp(0.5, 2.0) as f64;
-                            let _ = core.set_region_warp_ratio(track_id, clip_id as u32, clamped);
-                            warp_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            let report = warp_feedback.clone();
+                            if engine_checked(
+                                core.set_region_warp_ratio(track_id, clip_id as u32, clamped),
+                                "Set warp ratio",
+                                move |msg| {
+                                    if report.get().as_deref() != Some(msg.as_str()) {
+                                        report.set(Some(msg));
+                                    }
+                                },
+                            ) {
+                                warp_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            }
                         }
                     });
                 let pitch_value = selected_clip
@@ -53,13 +70,23 @@ impl HirariAmeApp {
                     .unwrap_or(0.0);
                 let pitch_core = self.core.clone();
                 let pitch_refresh = self.tracks.clone();
+                let pitch_feedback = self.transport_feedback.clone();
                 let pitch_slider = SliderView::new(pitch_value, -24.0, 24.0)
                     .action_id("flex.pitch_semitones")
                     .on_change(move |value| {
                         if let Some(core) = &pitch_core {
-                            let _ =
-                                core.set_region_pitch_semitones(track_id, clip_id as u32, value);
-                            pitch_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            let report = pitch_feedback.clone();
+                            if engine_checked(
+                                core.set_region_pitch_semitones(track_id, clip_id as u32, value),
+                                "Set flex pitch",
+                                move |msg| {
+                                    if report.get().as_deref() != Some(msg.as_str()) {
+                                        report.set(Some(msg));
+                                    }
+                                },
+                            ) {
+                                pitch_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            }
                         }
                     });
                 let sync_value = selected_clip
@@ -70,6 +97,7 @@ impl HirariAmeApp {
                 let sync_text_submit = self.flex_sync_group_text.clone();
                 let sync_apply_core = self.core.clone();
                 let sync_refresh = self.tracks.clone();
+                let sync_feedback = self.transport_feedback.clone();
                 let sync_field = TextFieldView::new(sync_value, "sync group id (0=unlinked)")
                     .change_action_id("flex.sync.text")
                     .submit_action_id("flex.sync.apply")
@@ -80,8 +108,14 @@ impl HirariAmeApp {
                         let parsed = sync_text_submit.get().trim().parse::<u32>().ok();
                         let Some(group) = parsed else { return };
                         let Some(core) = &sync_apply_core else { return };
-                        let _ = core.set_region_sync_group(track_id, clip_id as u32, group);
-                        sync_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                        let report = sync_feedback.clone();
+                        if engine_checked(
+                            core.set_region_sync_group(track_id, clip_id as u32, group),
+                            "Set sync group",
+                            move |msg| report.set(Some(msg)),
+                        ) {
+                            sync_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                        }
                     });
                 const GRID_NAMES: [&str; 13] = [
                     "1/4", "1/8", "1/16", "1/32", "1/64", "1/4T", "1/8T", "1/16T", "1/32T", "1/4D",
@@ -112,6 +146,7 @@ impl HirariAmeApp {
                     });
                 let quant_core = self.core.clone();
                 let quant_refresh = self.tracks.clone();
+                let quant_feedback = self.transport_feedback.clone();
                 let quant_strength = self.flex_quantize_strength.clone();
                 let quant_grid = self.flex_quantize_grid.clone();
                 let quant_swing = self.flex_quantize_swing.clone();
@@ -120,16 +155,87 @@ impl HirariAmeApp {
                     .primary()
                     .on_press(move |_| {
                         if let Some(core) = &quant_core {
-                            let _ = core.quantize_region_sync_group(
-                                track_id,
-                                clip_id as u32,
-                                quant_strength.get(),
-                                quant_grid.get() as u8,
-                                quant_swing.get(),
-                            );
-                            quant_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            let report = quant_feedback.clone();
+                            if engine_checked(
+                                core.quantize_region_sync_group(
+                                    track_id,
+                                    clip_id as u32,
+                                    quant_strength.get(),
+                                    quant_grid.get() as u8,
+                                    quant_swing.get(),
+                                ),
+                                "Quantize sync group",
+                                move |msg| report.set(Some(msg)),
+                            ) {
+                                quant_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            }
                         }
                     });
+                let groove_name = self
+                    .groove_templates
+                    .get()
+                    .iter()
+                    .find(|groove| groove.id == self.groove_selected.get())
+                    .map(|groove| groove.name.clone())
+                    .unwrap_or_else(|| "NONE".to_owned());
+                let groove_cycle_selected = self.groove_selected.clone();
+                let groove_cycle_templates = self.groove_templates.clone();
+                let groove_cycler = ButtonView::new(groove_name)
+                    .action_id("flex.groove.cycle")
+                    .secondary()
+                    .tooltip("Cycle the selected groove template (NONE, then each template)")
+                    .on_press(move |_| {
+                        let ids: Vec<u32> = groove_cycle_templates
+                            .get()
+                            .iter()
+                            .map(|groove| groove.id)
+                            .collect();
+                        let next =
+                            match ids.iter().position(|id| *id == groove_cycle_selected.get()) {
+                                Some(index) if index + 1 < ids.len() => ids[index + 1],
+                                Some(_) => 0,
+                                None => ids.first().copied().unwrap_or(0),
+                            };
+                        groove_cycle_selected.set(next);
+                    });
+                let mut groove_row: Vec<View> =
+                    vec![View::Caption("GROOVE".to_owned()), groove_cycler.into()];
+                if self.groove_selected.get() != 0 {
+                    let groove_quant_core = self.core.clone();
+                    let groove_quant_refresh = self.tracks.clone();
+                    let groove_quant_feedback = self.transport_feedback.clone();
+                    let groove_quant_strength = self.flex_quantize_strength.clone();
+                    let groove_quant_grid = self.flex_quantize_grid.clone();
+                    let groove_quant_id = self.groove_selected.clone();
+                    let quantize_groove_button = ButtonView::new("QUANTIZE GROOVE")
+                        .action_id("flex.quantize_groove")
+                        .primary()
+                        .tooltip("Quantize this clip's sync group with the selected groove")
+                        .on_press(move |_| {
+                            if let Some(core) = &groove_quant_core {
+                                let groove_id = groove_quant_id.get();
+                                if groove_id == 0 {
+                                    return;
+                                }
+                                let report = groove_quant_feedback.clone();
+                                if engine_checked(
+                                    core.quantize_region_sync_group_with_groove(
+                                        track_id,
+                                        clip_id as u32,
+                                        groove_id,
+                                        groove_quant_strength.get(),
+                                        groove_quant_grid.get() as u8,
+                                    ),
+                                    "Quantize groove",
+                                    move |msg| report.set(Some(msg)),
+                                ) {
+                                    groove_quant_refresh
+                                        .set(HirariAmeApp::read_arrange_tracks(&core));
+                                }
+                            }
+                        });
+                    groove_row.push(quantize_groove_button.into());
+                }
                 View::Card(vec![View::VStack(vec![
                     View::HStack(vec![icon("pitch"), View::Text("FLEX & PITCH".to_owned())]),
                     View::HStack(vec![
@@ -149,6 +255,7 @@ impl HirariAmeApp {
                     View::HStack(vec![View::Caption("GRID".to_owned()), grid_button.into()]),
                     View::HStack(vec![View::Caption("SWING".to_owned()), swing_slider.into()]),
                     View::HStack(vec![quantize_button.into()]),
+                    View::HStack(groove_row),
                 ])])
             } else {
                 View::Card(vec![View::HStack(vec![View::Caption(
@@ -162,5 +269,107 @@ impl HirariAmeApp {
         };
 
         flex_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groove_quantize_sync_group_succeeds_on_selected_audio_clip() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources/demo_audio/drums_short.wav");
+                assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 0.0));
+                assert!(core.upsert_groove(
+                    hirari_core_bridge::project_contracts::GrooveMapContract {
+                        id: 7,
+                        name: "Test groove".to_owned(),
+                        points: vec![
+                            hirari_core_bridge::project_contracts::GroovePointContract {
+                                source_tick: 0,
+                                tick_offset: 120,
+                                velocity_mult: 1.0,
+                            },
+                            hirari_core_bridge::project_contracts::GroovePointContract {
+                                source_tick: 960,
+                                tick_offset: -120,
+                                velocity_mult: 1.0,
+                            },
+                        ],
+                        length_ticks: 0,
+                    }
+                ));
+                app.show_genesis.set(false);
+                app.workspace_screen.set("AUDIO".to_owned());
+                app.refresh_arrange_state(&core);
+                assert_eq!(
+                    app.groove_templates.get().len(),
+                    1,
+                    "poll must mirror the seeded groove template"
+                );
+                let clip_id = {
+                    let tracks = app.tracks.get();
+                    tracks
+                        .iter()
+                        .find(|item| item.id == track)
+                        .and_then(|item| item.clips.first())
+                        .map(|clip| clip.id)
+                        .expect("audio clip must exist")
+                };
+                assert!(clip_id > 0);
+                app.selected_clip.set(Some((track, clip_id)));
+                // The page scroll view sizes its clip from this state,
+                // which the harness viewport alone does not update;
+                // match it to the harness height below.
+                app.viewport_height.set(1400);
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                // The flex card sits below the fold of the AUDIO page's
+                // scroll view (after the tall audio-edit card), so its
+                // buttons are culled from the retained layout until the
+                // page is scrolled down to them.
+                assert!(harness.scroll_at(800.0, 600.0, 0.0, -300.0, false).unwrap());
+                let cycler = harness
+                    .find_button_by_action("flex.groove.cycle")
+                    .expect("flex groove cycler must paint");
+                assert!(harness.click_button(cycler).unwrap());
+                assert_eq!(harness.app().groove_selected.get(), 7);
+                harness.refresh().unwrap();
+
+                harness.app().transport_feedback.set(None);
+                let quantize = harness
+                    .find_button("QUANTIZE GROOVE")
+                    .expect("quantize groove button must paint once a groove is selected");
+                assert!(harness.click_button(quantize).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get(),
+                    None,
+                    "quantize groove must succeed without FAILED feedback"
+                );
+                assert_ne!(
+                    core.region_quantize_status(track, clip_id as u32),
+                    0,
+                    "quantize groove job must have started on the engine"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

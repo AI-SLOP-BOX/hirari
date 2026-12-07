@@ -19,6 +19,11 @@ impl HirariAmeApp {
         let add_marker_playhead = self.playhead_beats.clone();
         let add_marker_refresh = self.markers.clone();
         let add_marker_button = ButtonView::new("ADD MARKER")
+            // The ButtonView wrapper swaps conventional labels for icon-only
+            // content ("marker" matched the ADD MARKER label), which is why
+            // this button showed only a flag glyph. Override the content
+            // with the centered label text, as the clip inspector tabs do.
+            .content(ame_kit::button_glyph(View::Text("ADD MARKER".to_owned())))
             .action_id("markers.add")
             .secondary()
             .on_press(move |_| {
@@ -34,7 +39,13 @@ impl HirariAmeApp {
             icon("marker"),
             View::Text(format!("MARKERS · {}", sorted_for_card.len())),
         ]));
-        marker_rows.push(View::HStack(vec![add_marker_button.into()]));
+        // Fixed 120px width: as the sole child of this row's HStack the
+        // button measured only 20px wide (its icon content), so the label
+        // never fit. The delete/cycle row buttons below keep their natural
+        // width.
+        marker_rows.push(View::HStack(vec![
+            View::from(add_marker_button).frame(Some(120), None)
+        ]));
         for marker in sorted_for_card {
             let id = marker.id;
             let label = marker.label.clone();

@@ -24,6 +24,47 @@ fn prioritize_recovery_candidates(paths: Vec<std::path::PathBuf>) -> Vec<std::pa
     paths
 }
 
+/// Pure collapse predicate for the recovery card: once the initial scan
+/// has finished and found nothing, the selectors and caption row are dead
+/// space, so only the header (with its scan / add-track actions) remains.
+/// Any work in flight (`busy`, a pending import, or candidates waiting),
+/// a scan that has not run yet, or a caption carrying real information
+/// (progress, errors, a recovered take) keeps the card expanded.
+fn recovery_card_collapsed(
+    busy: bool,
+    candidate_count: usize,
+    has_import: bool,
+    initial_scan_done: bool,
+    caption: &str,
+) -> bool {
+    !busy
+        && candidate_count == 0
+        && !has_import
+        && initial_scan_done
+        && matches!(caption, "" | "No recordings to recover")
+}
+
+/// How long a queued prepared import may stay unsettled before the poll
+/// discards it instead of re-polling `finish_prepared_recording` forever.
+const RECOVERY_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Pure timeout predicate for a pending import: strictly past the deadline
+/// (exactly at it the import still has its chance this poll). A `now`
+/// before `started` saturates to no elapsed time rather than panicking.
+fn recovery_import_timed_out(started: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(started) > RECOVERY_IMPORT_TIMEOUT
+}
+
+/// Appends the dropped-candidate suffix to a scan caption when the scan had
+/// to skip entries it could not read.
+fn append_dropped_suffix(caption: String, dropped_count: usize) -> String {
+    if dropped_count > 0 {
+        format!("{caption} ({dropped_count} unreadable candidate(s) skipped)")
+    } else {
+        caption
+    }
+}
+
 fn start_scan(
     sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
     busy: &State<bool>,
@@ -35,8 +76,19 @@ fn start_scan(
     match std::thread::Builder::new()
         .name("recording-recovery-scan".into())
         .spawn(move || {
-            let candidates = HirariCore::find_recording_recovery_candidates();
-            let _ = sender.send(RecordingRecoveryResult::Candidates(candidates));
+            let diagnostic = HirariCore::find_recording_recovery_candidates_diagnostic();
+            let message = match diagnostic.root_error {
+                Some(error) => RecordingRecoveryResult::ScanError {
+                    paths: diagnostic.candidates,
+                    error,
+                    dropped_count: diagnostic.dropped_count,
+                },
+                None => RecordingRecoveryResult::Candidates {
+                    paths: diagnostic.candidates,
+                    dropped_count: diagnostic.dropped_count,
+                },
+            };
+            let _ = sender.send(message);
         }) {
         Ok(_) => {
             busy.set(true);
@@ -199,21 +251,29 @@ impl HirariAmeApp {
                     }
                 }
             });
-        View::Card(vec![View::VStack(vec![
-            View::HStack(vec![
-                icon("import"),
-                View::Text("Recording recovery".to_owned()),
-                View::Spacer,
-                scan.into(),
-                add_track.into(),
-            ]),
-            View::HStack(vec![
+        let collapsed = recovery_card_collapsed(
+            busy,
+            candidates.len(),
+            self.recovery_import.borrow().is_some(),
+            self.recovery_initial_scan.get(),
+            &self.recovery_caption.get(),
+        );
+        let mut rows = vec![View::HStack(vec![
+            icon("import"),
+            View::Text("Recording recovery".to_owned()),
+            View::Spacer,
+            scan.into(),
+            add_track.into(),
+        ])];
+        if !collapsed {
+            rows.push(View::HStack(vec![
                 source_selector.into(),
                 track_selector.into(),
                 recover.into(),
-            ]),
-            View::Caption(self.recovery_caption.get()).frame(Some(460), None),
-        ])])
+            ]));
+            rows.push(View::Caption(self.recovery_caption.get()).frame(Some(460), None));
+        }
+        View::Card(vec![View::VStack(rows)])
     }
 
     pub(in crate::ameui) fn poll_recording_recovery(&self, core: &HirariCore) {
@@ -225,51 +285,94 @@ impl HirariAmeApp {
             );
         }
         let mut queued = self.recovery_import.borrow_mut();
-        while let Ok(message) = self.recovery_results.try_recv() {
-            match message {
-                RecordingRecoveryResult::Candidates(paths) => {
-                    self.recovery_busy.set(false);
-                    let total = paths.len();
-                    let newest = prioritize_recovery_candidates(paths);
-                    self.recovery_caption.set(if total == 0 {
-                        "No recordings to recover".to_owned()
-                    } else if newest.len() < total {
-                        format!(
-                            "Showing {} newest of {total} recordings to recover",
-                            newest.len()
-                        )
-                    } else if newest.len() == 1 {
-                        "1 recording to recover".to_owned()
-                    } else {
-                        format!("{} recordings to recover", newest.len())
-                    });
-                    self.recovery_source.set(None);
-                    self.recovery_candidates.set(newest);
-                }
-                RecordingRecoveryResult::Prepared {
-                    source,
-                    target,
-                    layout_revision,
-                    start_sample,
-                    result,
-                } => {
-                    let started = result.and_then(|prepared| {
-                        if core.project_layout_revision() != layout_revision {
-                            return Err("The arrangement changed during recovery. Choose a track and retry.".to_owned());
-                        }
-                        let ticket = core.queue_prepared_recording(&prepared, target, start_sample);
-                        if ticket == 0 {
-                            return Err("Could not start importing the repaired recording".to_owned());
-                        }
-                        Ok(PendingRecordingRecovery { source, layout_revision, ticket, prepared })
-                    });
-                    match started {
-                        Ok(import) => *queued = Some(import),
-                        Err(error) => {
-                            self.recovery_busy.set(false);
-                            self.recovery_caption.set(error);
+        loop {
+            match self.recovery_results.try_recv() {
+                Ok(message) => match message {
+                    RecordingRecoveryResult::Candidates {
+                        paths,
+                        dropped_count,
+                    } => {
+                        self.recovery_busy.set(false);
+                        let total = paths.len();
+                        let newest = prioritize_recovery_candidates(paths);
+                        let caption = if total == 0 {
+                            "No recordings to recover".to_owned()
+                        } else if newest.len() < total {
+                            format!(
+                                "Showing {} newest of {total} recordings to recover",
+                                newest.len()
+                            )
+                        } else if newest.len() == 1 {
+                            "1 recording to recover".to_owned()
+                        } else {
+                            format!("{} recordings to recover", newest.len())
+                        };
+                        self.recovery_caption
+                            .set(append_dropped_suffix(caption, dropped_count));
+                        self.recovery_source.set(None);
+                        self.recovery_candidates.set(newest);
+                    }
+                    RecordingRecoveryResult::ScanError {
+                        paths,
+                        error,
+                        dropped_count,
+                    } => {
+                        self.recovery_busy.set(false);
+                        let caption = append_dropped_suffix(
+                            format!("Could not search for recordings: {error}"),
+                            dropped_count,
+                        );
+                        self.recovery_caption.set(caption);
+                        self.recovery_source.set(None);
+                        self.recovery_candidates
+                            .set(prioritize_recovery_candidates(paths));
+                    }
+                    RecordingRecoveryResult::Prepared {
+                        source,
+                        target,
+                        layout_revision,
+                        start_sample,
+                        result,
+                    } => {
+                        let started = result.and_then(|prepared| {
+                            if core.project_layout_revision() != layout_revision {
+                                return Err("The arrangement changed during recovery. Choose a track and retry.".to_owned());
+                            }
+                            let ticket = core.queue_prepared_recording(&prepared, target, start_sample);
+                            if ticket == 0 {
+                                return Err("Could not start importing the repaired recording".to_owned());
+                            }
+                            Ok(PendingRecordingRecovery {
+                                source,
+                                layout_revision,
+                                ticket,
+                                prepared,
+                                started: std::time::Instant::now(),
+                            })
+                        });
+                        match started {
+                            Ok(import) => *queued = Some(import),
+                            Err(error) => {
+                                self.recovery_busy.set(false);
+                                self.recovery_caption.set(error);
+                            }
                         }
                     }
+                },
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // A worker that died before sending would otherwise
+                    // leave `recovery_busy` latched forever (with the card
+                    // expanded and every control disabled). Only a busy
+                    // scan/copy with no import already queued needs the
+                    // reset; an idle disconnect is normal teardown, and a
+                    // queued import still settles through the path below.
+                    if self.recovery_busy.get() && queued.is_none() {
+                        self.recovery_busy.set(false);
+                        self.recovery_caption
+                            .set("Recovery worker stopped unexpectedly — try again".to_owned());
+                    }
+                    break;
                 }
             }
         }
@@ -277,10 +380,14 @@ impl HirariAmeApp {
         let Some(import) = queued.as_mut() else {
             return;
         };
-        let commit = core.project_layout_revision() == import.layout_revision;
+        let timed_out = recovery_import_timed_out(import.started, std::time::Instant::now());
+        let commit = !timed_out && core.project_layout_revision() == import.layout_revision;
         let Some(result) =
             core.finish_prepared_recording(&mut import.prepared, import.ticket, commit)
         else {
+            // Still decoding (or a timeout discard the decoder has not
+            // settled yet): keep re-polling; once timed out every retry
+            // keeps asking for the discard, never a late commit.
             return;
         };
         let source = queued
@@ -288,6 +395,13 @@ impl HirariAmeApp {
             .expect("only an active import can complete")
             .source;
         self.recovery_busy.set(false);
+        if timed_out {
+            self.recovery_caption.set(
+                "Recording recovery timed out after 30 seconds; the import was discarded. Try again."
+                    .to_owned(),
+            );
+            return;
+        }
         if !commit {
             self.recovery_caption.set(
                 "The arrangement changed during recovery. Choose a track and retry.".to_owned(),
@@ -372,6 +486,197 @@ mod tests {
     }
 
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn recovery_card_collapse_predicate_matrix() {
+        // Collapsed: idle, initial scan done, nothing found, and the
+        // caption is either untouched-empty or the no-recordings result.
+        assert!(recovery_card_collapsed(false, 0, false, true, ""));
+        assert!(recovery_card_collapsed(
+            false,
+            0,
+            false,
+            true,
+            "No recordings to recover"
+        ));
+        // Busy (scan or copy in flight) stays expanded.
+        assert!(!recovery_card_collapsed(
+            true,
+            0,
+            false,
+            true,
+            "No recordings to recover"
+        ));
+        assert!(!recovery_card_collapsed(true, 0, false, true, ""));
+        // Candidates waiting to be picked stay expanded.
+        assert!(!recovery_card_collapsed(
+            false,
+            1,
+            false,
+            true,
+            "1 recording to recover"
+        ));
+        assert!(!recovery_card_collapsed(
+            false,
+            3,
+            false,
+            true,
+            "3 recordings to recover"
+        ));
+        // A prepared import still running stays expanded.
+        assert!(!recovery_card_collapsed(
+            false,
+            0,
+            true,
+            true,
+            "No recordings to recover"
+        ));
+        // Before the initial scan has run the card must stay expanded so
+        // its start-up caption remains visible.
+        assert!(!recovery_card_collapsed(false, 0, false, false, ""));
+        assert!(!recovery_card_collapsed(
+            false,
+            0,
+            false,
+            false,
+            "No recordings to recover"
+        ));
+        // Informational captions stay expanded even with no candidates:
+        // progress, errors and a completed recovery must not vanish.
+        for caption in [
+            "Looking for recordings to recover…",
+            "Recovering recording…",
+            "Could not search for recordings: permission denied",
+            "Could not start recovery: resource busy",
+            "Could not create an audio track",
+            "The arrangement changed during recovery. Choose a track and retry.",
+            "Recovered 256 frames at the selected position",
+            "Showing 200 newest of 240 recordings to recover",
+        ] {
+            assert!(
+                !recovery_card_collapsed(false, 0, false, true, caption),
+                "caption {caption:?} must keep the card expanded"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_import_timeout_predicate_matrix() {
+        let started = Instant::now();
+        assert!(!recovery_import_timed_out(started, started));
+        assert!(!recovery_import_timed_out(
+            started,
+            started + Duration::from_secs(29)
+        ));
+        assert!(!recovery_import_timed_out(
+            started,
+            started + Duration::from_secs(30)
+        ));
+        assert!(recovery_import_timed_out(
+            started,
+            started + Duration::from_secs(30) + Duration::from_millis(1)
+        ));
+        assert!(recovery_import_timed_out(
+            started,
+            started + Duration::from_secs(31)
+        ));
+        // A `now` behind `started` saturates to zero elapsed, not a panic
+        // or a spurious timeout.
+        assert!(!recovery_import_timed_out(
+            started + Duration::from_secs(5),
+            started
+        ));
+    }
+
+    #[test]
+    fn recovery_poll_surfaces_scan_error_dropped_suffix_and_worker_disconnect() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_recovery_scan_diagnostics_and_disconnect)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_recovery_scan_diagnostics_and_disconnect() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        // Keep the first poll from auto-starting a real scan thread; the
+        // messages below drive the channel directly.
+        app.recovery_initial_scan.set(true);
+
+        // Scan error: caption carries the error (plus the dropped suffix),
+        // busy clears, and any partial candidates still land in the picker.
+        let partial = std::env::temp_dir().join("hirari-recovery-partial.wav.part");
+        app.recovery_busy.set(true);
+        app.recovery_sender
+            .send(RecordingRecoveryResult::ScanError {
+                paths: vec![partial.clone()],
+                error: "permission denied".to_owned(),
+                dropped_count: 2,
+            })
+            .unwrap();
+        app.poll_recording_recovery(&core);
+        assert!(!app.recovery_busy.get());
+        assert_eq!(
+            app.recovery_caption.get(),
+            "Could not search for recordings: permission denied \
+             (2 unreadable candidate(s) skipped)"
+        );
+        assert_eq!(app.recovery_candidates.get(), vec![partial]);
+        assert!(!recovery_card_collapsed(
+            false,
+            0,
+            false,
+            true,
+            &app.recovery_caption.get()
+        ));
+
+        // Normal scan with dropped candidates: suffix on the normal caption.
+        app.recovery_busy.set(true);
+        app.recovery_sender
+            .send(RecordingRecoveryResult::Candidates {
+                paths: Vec::new(),
+                dropped_count: 1,
+            })
+            .unwrap();
+        app.poll_recording_recovery(&core);
+        assert!(!app.recovery_busy.get());
+        assert_eq!(
+            app.recovery_caption.get(),
+            "No recordings to recover (1 unreadable candidate(s) skipped)"
+        );
+
+        // Worker disconnect while busy: busy clears and the caption warns
+        // instead of latching every control disabled forever.
+        app.recovery_busy.set(true);
+        app.recovery_caption
+            .set("Looking for recordings to recover…".to_owned());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        drop(receiver);
+        app.recovery_sender = sender;
+        app.poll_recording_recovery(&core);
+        assert!(!app.recovery_busy.get(), "busy must clear on disconnect");
+        assert_eq!(
+            app.recovery_caption.get(),
+            "Recovery worker stopped unexpectedly — try again"
+        );
+        assert!(!recovery_card_collapsed(
+            false,
+            0,
+            false,
+            true,
+            &app.recovery_caption.get()
+        ));
+
+        // Idle disconnect (normal teardown) stays silent: the caption is
+        // left exactly as it was.
+        app.recovery_caption.set("idle caption".to_owned());
+        app.poll_recording_recovery(&core);
+        assert!(!app.recovery_busy.get());
+        assert_eq!(app.recovery_caption.get(), "idle caption");
+    }
 
     #[test]
     fn recording_recovery_ui_scans_and_imports_a_take() {

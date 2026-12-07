@@ -785,6 +785,23 @@ pub fn parse_markers(markers_json: &str) -> Vec<ArrangeMarker> {
     try_parse_markers(markers_json).unwrap_or_default()
 }
 
+/// Parses the engine groove-template snapshot (`grooves_json()`),
+/// dropping invalid rows, mirroring [`try_parse_markers`]; malformed
+/// JSON yields `None` so a poll mirror keeps its last good state.
+/// Templates come back sorted by id (the engine's storage order) so
+/// cyclers walk them deterministically.
+pub fn try_parse_grooves(
+    grooves_json: &str,
+) -> Option<Vec<hirari_core_bridge::project_contracts::GrooveMapContract>> {
+    let mut grooves = serde_json::from_str::<
+        Vec<hirari_core_bridge::project_contracts::GrooveMapContract>,
+    >(grooves_json)
+    .ok()?;
+    grooves.retain(|groove| groove.id != 0 && groove.validate().is_ok());
+    grooves.sort_by_key(|groove| groove.id);
+    Some(grooves)
+}
+
 /// One persisted arranger section as the UI sees it: beats, not samples.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrangeSection {

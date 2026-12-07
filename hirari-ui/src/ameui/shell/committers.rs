@@ -242,13 +242,21 @@ impl HirariAmeApp {
             return;
         }
         core.begin_undo_transaction("Trim Selected Clips");
-        if !core.set_region_trim(track_id, clip_id as u32, next_start, next_end) {
-            let _ = core.abort_undo_transaction();
+        let trimmed = core.set_region_trim(track_id, clip_id as u32, next_start, next_end);
+        if !engine_checked(trimmed, "Clip trim", |msg| self.set_transport_feedback(msg)) {
+            abort_undo_checked(&core, "Clip trim", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
             return;
         }
-        if core.end_undo_transaction() {
-            self.refresh_arrange_state(&core);
-        }
+        // The edit applied even if the undo commit fails: refresh either
+        // way (the failure is reported through the feedback slot).
+        let _ended = end_undo_checked(&core, "Clip trim", |msg| self.set_transport_feedback(msg));
+        self.refresh_arrange_state(&core);
     }
 
     /// Commits an Alt-drag slip: the source window shifts by the dragged
@@ -273,13 +281,19 @@ impl HirariAmeApp {
             magnitude
         };
         core.begin_undo_transaction("Slip Selected Clips");
-        if !core.slip_region(track_id, clip_id as u32, delta_samples) {
-            let _ = core.abort_undo_transaction();
+        let slipped = core.slip_region(track_id, clip_id as u32, delta_samples);
+        if !engine_checked(slipped, "Clip slip", |msg| self.set_transport_feedback(msg)) {
+            abort_undo_checked(&core, "Clip slip", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
             return;
         }
-        if core.end_undo_transaction() {
-            self.refresh_arrange_state(&core);
-        }
+        let _ended = end_undo_checked(&core, "Clip slip", |msg| self.set_transport_feedback(msg));
+        self.refresh_arrange_state(&core);
     }
 
     /// Commits the piano-roll gesture as one full note-list replace,
@@ -374,7 +388,19 @@ impl HirariAmeApp {
 
     pub(in crate::ameui) fn replace_notes(&self, notes: Vec<PianoNote>) {
         if let Some(core) = self.core.clone() {
-            replace_notes(&core, &self.piano_notes, notes);
+            let before = self.transport_feedback.get();
+            let ok = replace_notes(
+                &core,
+                &self.piano_notes,
+                notes,
+                Some(&self.transport_feedback),
+            );
+            // Undo commit/abort failures already reported a specific
+            // message through the feedback slot; only a plain refusal
+            // (feedback unchanged) gets the generic primary message.
+            if !ok && self.transport_feedback.get() == before {
+                self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            }
         }
     }
 
@@ -447,16 +473,25 @@ impl HirariAmeApp {
                 if new_id == 0
                     || !core.move_audio_region_to_track(track_id, destination, new_id, 0.0)
                 {
-                    let _ = core.abort_undo_transaction();
                     self.set_transport_feedback(
                         "The audio clip could not be duplicated there".to_owned(),
                     );
+                    abort_undo_checked(&core, "Duplicate clip", |msg| {
+                        let current = self.transport_feedback.get();
+                        self.transport_feedback.set(Some(match current {
+                            Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                            None => msg,
+                        }));
+                    });
                     return;
                 }
-                if core.end_undo_transaction() {
+                let ended = end_undo_checked(&core, "Duplicate clip", |msg| {
+                    self.set_transport_feedback(msg)
+                });
+                self.refresh_arrange_state(&core);
+                if ended {
                     self.selected_clip.set(Some((destination, new_id as i32)));
                     self.piano_track.set(destination);
-                    self.refresh_arrange_state(&core);
                     self.status.set("AUDIO CLIP DUPLICATED".to_owned());
                 }
                 return;
@@ -482,16 +517,25 @@ impl HirariAmeApp {
             core.begin_undo_transaction("Duplicate Selected Clips");
             let new_id = core.duplicate_region(track_id, clip_id as u32, f64::from(next));
             if new_id == 0 {
-                let _ = core.abort_undo_transaction();
                 self.set_transport_feedback(
                     "The audio clip could not be duplicated there".to_owned(),
                 );
+                abort_undo_checked(&core, "Duplicate clip", |msg| {
+                    let current = self.transport_feedback.get();
+                    self.transport_feedback.set(Some(match current {
+                        Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                        None => msg,
+                    }));
+                });
                 return;
             }
-            if core.end_undo_transaction() {
+            let ended = end_undo_checked(&core, "Duplicate clip", |msg| {
+                self.set_transport_feedback(msg)
+            });
+            self.refresh_arrange_state(&core);
+            if ended {
                 self.selected_clip.set(Some((track_id, new_id as i32)));
                 self.piano_track.set(track_id);
-                self.refresh_arrange_state(&core);
                 self.status.set("AUDIO CLIP DUPLICATED".to_owned());
             }
             return;
@@ -505,13 +549,18 @@ impl HirariAmeApp {
         } else {
             core.move_region(track_id, clip_id as u32, f64::from(next))
         };
-        if !moved {
-            let _ = core.abort_undo_transaction();
+        if !engine_checked(moved, "Clip move", |msg| self.set_transport_feedback(msg)) {
+            abort_undo_checked(&core, "Clip move", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
             return;
         }
-        if core.end_undo_transaction() {
-            self.refresh_arrange_state(&core);
-        }
+        let _ended = end_undo_checked(&core, "Clip move", |msg| self.set_transport_feedback(msg));
+        self.refresh_arrange_state(&core);
     }
 
     /// Group move for a multi-selection drag. Returns true when the
@@ -715,11 +764,21 @@ impl HirariAmeApp {
             }
         }
         if !moved_all {
-            let _ = core.abort_undo_transaction();
             self.set_transport_feedback("Selected clips could not be moved together".to_owned());
+            abort_undo_checked(core, "Group move", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
             return true;
         }
-        if !core.end_undo_transaction() {
+        if !end_undo_checked(core, "Group move", |msg| self.set_transport_feedback(msg)) {
+            // The moves applied even though the undo commit failed:
+            // refresh from the engine and keep the gesture handled (the
+            // bool means "handled", so the single-clip path must not rerun).
+            self.refresh_arrange_state(core);
             return true;
         }
         let count = members.len();
@@ -930,16 +989,24 @@ impl HirariAmeApp {
                 }
             }
             if !deleted_all {
-                let _ = core.abort_undo_transaction();
-                self.refresh_arrange_state(core);
                 self.set_transport_feedback("Could not delete the selected clips".to_owned());
+                abort_undo_checked(core, "Delete clips", |msg| {
+                    let current = self.transport_feedback.get();
+                    self.transport_feedback.set(Some(match current {
+                        Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                        None => msg,
+                    }));
+                });
+                self.refresh_arrange_state(core);
                 return;
             }
-            if core.end_undo_transaction() {
+            let ended =
+                end_undo_checked(core, "Delete clips", |msg| self.set_transport_feedback(msg));
+            self.refresh_arrange_state(core);
+            if ended {
                 self.selected_clip.set(None);
                 self.selected_clips.set(Vec::new());
                 self.selected_midi_onsets.set(None);
-                self.refresh_arrange_state(core);
                 self.status.set(format!("{count} CLIPS DELETED"));
             }
             return;

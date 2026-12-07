@@ -354,13 +354,39 @@ impl HirariAmeApp {
             &timelines,
             &flags,
         );
-        if accepted {
-            let _ = core.end_undo_transaction();
+        let success = if accepted {
+            end_undo_checked(&core, "Warp markers", |msg| self.status.set(msg))
         } else {
-            let _ = core.abort_undo_transaction();
-        }
+            let _ = abort_undo_checked(&core, "Warp markers", |msg| self.status.set(msg));
+            false
+        };
         self.refresh_arrange_state(&core);
-        self.status
-            .set(format!("WARP MARKERS {count} ON CLIP {}", drag.clip_id));
+        self.status.set(if success {
+            format!("WARP MARKERS {count} ON CLIP {}", drag.clip_id)
+        } else {
+            "WARP MARKERS FAILED".to_owned()
+        });
+    }
+}
+
+#[cfg(test)]
+mod warp_up_tests {
+    use super::*;
+
+    #[test]
+    fn warp_up_with_bogus_clip_reports_failure() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.warp_working = Some(WarpDrag {
+            track_id: 999_999,
+            clip_id: 999_999,
+            span_samples: 48_000,
+            source_window: 48_000,
+            drag_index: 0,
+            markers: vec![(100, 100)],
+        });
+        app.warp_up();
+        assert_eq!(app.status.get(), "WARP MARKERS FAILED");
+        assert!(app.warp_working.is_none());
     }
 }

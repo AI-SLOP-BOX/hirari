@@ -232,13 +232,24 @@ impl HirariAmeApp {
                 });
             let dim_db_state = self.control_room_dim_db.clone();
             let dim_db_core = self.core.clone();
+            let dim_db_feedback = self.transport_feedback.clone();
             let dim_db_slider = SliderView::new(self.control_room_dim_db.get(), -60.0, 0.0)
                 .action_id("control_room.dim_db")
                 .on_change(move |value| {
                     let clamped = value.clamp(-60.0, 0.0);
-                    dim_db_state.set(clamped);
                     if let Some(core) = &dim_db_core {
-                        let _ = core.set_control_room_dim_db(clamped);
+                        let report = dim_db_feedback.clone();
+                        if engine_checked(
+                            core.set_control_room_dim_db(clamped),
+                            "Set dim depth",
+                            move |msg| {
+                                if report.get().as_deref() != Some(msg.as_str()) {
+                                    report.set(Some(msg));
+                                }
+                            },
+                        ) {
+                            dim_db_state.set(clamped);
+                        }
                     }
                 });
             let talkback_state = self.talkback_enabled.clone();
@@ -270,12 +281,18 @@ impl HirariAmeApp {
                 .map(|core| core.control_room_talkback_input_channel())
                 .unwrap_or(0);
             let tb_core = self.core.clone();
+            let tb_feedback = self.transport_feedback.clone();
             let tb_button = text_button(format!("CH {tb_channel}"), 90)
                 .action_id("control_room.talkback_channel_cycle")
                 .secondary()
                 .on_press(move |_| {
                     if let Some(core) = &tb_core {
-                        let _ = core.set_control_room_talkback_input_channel((tb_channel + 1) % 32);
+                        let report = tb_feedback.clone();
+                        engine_checked(
+                            core.set_control_room_talkback_input_channel((tb_channel + 1) % 32),
+                            "Talkback channel",
+                            move |msg| report.set(Some(msg)),
+                        );
                     }
                 });
             let tone_core = self.core.clone();
@@ -353,6 +370,7 @@ impl HirariAmeApp {
             let remove_core = self.core.clone();
             let remove_rows = self.control_room_speakers.clone();
             let remove_index = self.control_room_speaker_index.clone();
+            let remove_feedback = self.transport_feedback.clone();
             let remove_button = ButtonView::new("DEL SPK")
                 .action_id("control_room.remove_speaker")
                 .secondary()
@@ -363,7 +381,14 @@ impl HirariAmeApp {
                     if index >= current.len() {
                         return;
                     }
-                    let _ = core.remove_control_room_speaker(index as u32);
+                    let report = remove_feedback.clone();
+                    if !engine_checked(
+                        core.remove_control_room_speaker(index as u32),
+                        "Remove speaker",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        return;
+                    }
                     current.remove(index);
                     if current.is_empty() {
                         remove_index.set(0);
@@ -403,6 +428,7 @@ impl HirariAmeApp {
             } else {
                 for (index, name) in speakers.iter().enumerate() {
                     let select_core = self.core.clone();
+                    let select_feedback = self.transport_feedback.clone();
                     let select_index = self.control_room_speaker_index.clone();
                     let make_selected = index == selected_index as usize;
                     let speaker_label =
@@ -416,10 +442,15 @@ impl HirariAmeApp {
                         .secondary()
                         .on_press(move |_| {
                             if let Some(core) = &select_core {
-                                let _ = core.select_control_room_speaker(index as u32);
-                                let _ = core.set_control_room_speaker_enabled(index as u32, true);
+                                let report = select_feedback.clone();
+                                let both_ok = core.select_control_room_speaker(index as u32)
+                                    && core.set_control_room_speaker_enabled(index as u32, true);
+                                if engine_checked(both_ok, "Select speaker", move |msg| {
+                                    report.set(Some(msg))
+                                }) {
+                                    select_index.set(index as u32);
+                                }
                             }
-                            select_index.set(index as u32);
                         });
                     speaker_views.push(View::HStack(vec![select_button.into()]));
                 }

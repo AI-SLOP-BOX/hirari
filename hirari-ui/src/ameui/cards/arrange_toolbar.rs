@@ -71,6 +71,7 @@ impl HirariAmeApp {
         let auto_del_track = self.auto_track.clone();
         let auto_del_lane = self.auto_lane.clone();
         let auto_del_locked = self.arrange_locked.clone();
+        let auto_del_feedback = self.transport_feedback.clone();
         let auto_del_button = ButtonView::new("DEL PT")
             .content(icon("delete").frame(Some(15), Some(15)))
             .small()
@@ -123,11 +124,21 @@ impl HirariAmeApp {
                 } else {
                     core.set_automation_data(track_id, lane, native)
                 };
-                if accepted {
-                    let _ = core.end_undo_transaction();
+                if engine_checked(accepted, "Automation edit", |msg| {
+                    auto_del_feedback.set(Some(msg))
+                }) {
+                    let _ended = end_undo_checked(core, "Automation edit", |msg| {
+                        auto_del_feedback.set(Some(msg))
+                    });
                     auto_del_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 } else {
-                    let _ = core.abort_undo_transaction();
+                    abort_undo_checked(core, "Automation edit", |msg| {
+                        let current = auto_del_feedback.get();
+                        auto_del_feedback.set(Some(match current {
+                            Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                            None => msg,
+                        }));
+                    });
                 }
                 auto_del_point.set(None);
             });

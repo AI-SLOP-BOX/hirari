@@ -62,20 +62,32 @@ impl HirariAmeApp {
             let gain_dest = dest_id;
             let gain_enabled = self.send_enabled.clone();
             let gain_pre = self.send_pre.clone();
+            let gain_feedback = self.transport_feedback.clone();
             let gain_slider = SliderView::new(self.send_gain.get(), 0.0, 1.0)
                 .action_id("sends.gain")
                 .on_change(move |value| {
                     let value = value.clamp(0.0, 1.0);
-                    gain_state.set(value);
-                    // Live-apply on change, like the aux-sends panel.
+                    // Live-apply on change, like the aux-sends panel; the
+                    // local echo only moves when the engine accepts.
                     if let Some(core) = &gain_apply_core {
-                        let _ = core.set_send_route(
-                            gain_source,
-                            gain_dest,
-                            value,
-                            gain_pre.get(),
-                            gain_enabled.get(),
-                        );
+                        let report = gain_feedback.clone();
+                        if engine_checked(
+                            core.set_send_route(
+                                gain_source,
+                                gain_dest,
+                                value,
+                                gain_pre.get(),
+                                gain_enabled.get(),
+                            ),
+                            "Set send gain",
+                            move |msg| {
+                                if report.get().as_deref() != Some(msg.as_str()) {
+                                    report.set(Some(msg));
+                                }
+                            },
+                        ) {
+                            gain_state.set(value);
+                        }
                     }
                 });
             let pre_state = self.send_pre.clone();
@@ -84,20 +96,27 @@ impl HirariAmeApp {
             let pre_dest = dest_id;
             let pre_gain = self.send_gain.clone();
             let pre_enabled = self.send_enabled.clone();
+            let pre_feedback = self.transport_feedback.clone();
             let send_pre_button = ButtonView::new(if self.send_pre.get() { "PRE" } else { "POST" })
                 .action_id("sends.pre_toggle")
                 .secondary()
                 .on_press(move |_| {
                     let next = !pre_state.get();
-                    pre_state.set(next);
                     if let Some(core) = &pre_apply_core {
-                        let _ = core.set_send_route(
-                            pre_source,
-                            pre_dest,
-                            pre_gain.get(),
-                            next,
-                            pre_enabled.get(),
-                        );
+                        let report = pre_feedback.clone();
+                        if engine_checked(
+                            core.set_send_route(
+                                pre_source,
+                                pre_dest,
+                                pre_gain.get(),
+                                next,
+                                pre_enabled.get(),
+                            ),
+                            "Toggle send pre-fader",
+                            move |msg| report.set(Some(msg)),
+                        ) {
+                            pre_state.set(next);
+                        }
                     }
                 });
             let enable_core = self.core.clone();
@@ -106,6 +125,7 @@ impl HirariAmeApp {
             let enable_gain = self.send_gain.clone();
             let enable_pre = self.send_pre.clone();
             let enable_state = self.send_enabled.clone();
+            let enable_feedback = self.transport_feedback.clone();
             let enable_button = ButtonView::new(if self.send_enabled.get() {
                 "SEND ON"
             } else {
@@ -115,15 +135,21 @@ impl HirariAmeApp {
             .primary()
             .on_press(move |_| {
                 let next = !enable_state.get();
-                enable_state.set(next);
                 if let Some(core) = &enable_core {
-                    let _ = core.set_send_route(
-                        enable_source,
-                        enable_dest,
-                        enable_gain.get(),
-                        enable_pre.get(),
-                        next,
-                    );
+                    let report = enable_feedback.clone();
+                    if engine_checked(
+                        core.set_send_route(
+                            enable_source,
+                            enable_dest,
+                            enable_gain.get(),
+                            enable_pre.get(),
+                            next,
+                        ),
+                        "Toggle send enabled",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        enable_state.set(next);
+                    }
                 }
             });
             // Sidechain key link: source -> destination plugin slot,
@@ -326,6 +352,144 @@ mod tests {
                 assert!(
                     !core.has_sidechain_link(source, dest, 0),
                     "toggling again must remove the link"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn find_slider_by_action(
+        tree: &ame_ui::view::ViewTree,
+        action: &str,
+    ) -> Option<ame_ui::view::ViewId> {
+        let mut nodes = vec![&tree.root];
+        while let Some(node) = nodes.pop() {
+            if let ame_ui::view::ViewKind::Slider { action_id, .. } = &node.kind {
+                if action_id.as_deref() == Some(action) {
+                    return Some(node.id);
+                }
+            }
+            nodes.extend(&node.children);
+        }
+        None
+    }
+
+    #[test]
+    fn send_route_refusals_keep_local_state() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let source = core.add_audio_track();
+                let bus_id = core.add_aux_track();
+                assert_ne!(source, 0);
+                assert_ne!(bus_id, 0);
+                assert_ne!(source, bus_id);
+                app.workspace_screen.set("MIXER".to_owned());
+                app.show_sends.set(true);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let tracks = app.tracks.get();
+                let bus = tracks
+                    .iter()
+                    .find(|track| track.id == bus_id)
+                    .expect("aux return must be mirrored into the track list")
+                    .clone();
+                assert!(
+                    bus.kind == "Bus" || bus.kind == "Aux",
+                    "aux track must parse as a bus return, got {}",
+                    bus.kind
+                );
+                let bus_id = bus.id;
+                let source_index = tracks
+                    .iter()
+                    .position(|track| track.id == source)
+                    .expect("source track must be listed")
+                    as u32;
+                let bus_full_index = tracks
+                    .iter()
+                    .position(|track| track.id == bus_id)
+                    .expect("bus must be listed") as u32;
+                let bus_ordinal = tracks
+                    .iter()
+                    .filter(|track| track.kind == "Bus" || track.kind == "Aux")
+                    .position(|track| track.id == bus_id)
+                    .expect("bus must be among returns") as u32;
+
+                // Enabling a zero-gain send is refused by the engine.
+                app.send_source.set(source_index);
+                app.send_dest.set(bus_ordinal);
+                app.send_gain.set(0.0);
+                app.send_enabled.set(false);
+                app.send_pre.set(false);
+                assert!(
+                    !core.set_send_route(source, bus_id, 0.0, false, true),
+                    "probe: zero-gain enable must refuse"
+                );
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                harness.app().transport_feedback.set(None);
+                let enable = harness
+                    .find_button("SEND OFF")
+                    .expect("send enable toggle must paint");
+                assert!(harness.click_button(enable).unwrap());
+                assert!(
+                    !harness.app().send_enabled.get(),
+                    "refused enable must not move the local toggle"
+                );
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Toggle send enabled FAILED")
+                );
+
+                // A bus feeding itself is refused for every send field.
+                harness.app().send_source.set(bus_full_index);
+                harness.app().send_dest.set(bus_ordinal);
+                harness.app().send_gain.set(0.5);
+                harness.app().send_pre.set(false);
+                harness.app().send_enabled.set(false);
+                assert!(
+                    !core.set_send_route(bus_id, bus_id, 0.5, true, false),
+                    "probe: self-send must refuse"
+                );
+                harness.refresh().unwrap();
+                harness.app().transport_feedback.set(None);
+                let pre = harness
+                    .find_button("POST")
+                    .expect("pre/post toggle must paint");
+                assert!(harness.click_button(pre).unwrap());
+                assert!(
+                    !harness.app().send_pre.get(),
+                    "refused pre/post toggle must not move local state"
+                );
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Toggle send pre-fader FAILED")
+                );
+
+                harness.app().transport_feedback.set(None);
+                let slider = find_slider_by_action(harness.tree(), "sends.gain")
+                    .expect("send gain slider must paint");
+                assert!(harness.drag_slider_to(slider, 0.9).unwrap());
+                assert_eq!(
+                    harness.app().send_gain.get(),
+                    0.5,
+                    "refused gain drag must not move local state"
+                );
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Set send gain FAILED")
                 );
             })
             .unwrap()

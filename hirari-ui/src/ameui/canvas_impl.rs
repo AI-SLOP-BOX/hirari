@@ -164,17 +164,23 @@ impl HirariAmeApp {
                         });
                         let applied = core.set_region_muted(track_id, clip_id as u32, !muted);
                         if applied {
-                            let _ = core.end_undo_transaction();
-                            self.selected_clip.set(Some((track_id, clip_id)));
-                            self.status.set(if muted {
-                                "CLIP UNMUTED".to_owned()
-                            } else {
-                                "CLIP MUTED".to_owned()
-                            });
+                            let ended =
+                                end_undo_checked(&core, "Clip mute", |msg| self.status.set(msg));
                             self.refresh_arrange_state(&core);
+                            if ended {
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                self.status.set(if muted {
+                                    "CLIP UNMUTED".to_owned()
+                                } else {
+                                    "CLIP MUTED".to_owned()
+                                });
+                            }
                         } else {
-                            let _ = core.abort_undo_transaction();
                             self.status.set("CLIP MUTE REJECTED".to_owned());
+                            abort_undo_checked(&core, "Clip mute", |_| {
+                                let current = self.status.get();
+                                self.status.set(format!("{current} · UNDO ABORT FAILED"));
+                            });
                         }
                         return true;
                     }

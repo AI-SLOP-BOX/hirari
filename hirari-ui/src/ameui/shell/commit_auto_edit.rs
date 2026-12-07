@@ -80,11 +80,21 @@ impl HirariAmeApp {
         } else {
             core.set_automation_data(edit.track_id, edit.lane, native)
         };
-        if accepted {
-            let _ = core.end_undo_transaction();
+        if engine_checked(accepted, "Automation edit", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            let _ended = end_undo_checked(&core, "Automation edit", |msg| {
+                self.set_transport_feedback(msg)
+            });
             self.refresh_arrange_state(&core);
         } else {
-            let _ = core.abort_undo_transaction();
+            abort_undo_checked(&core, "Automation edit", |msg| {
+                let current = self.transport_feedback.get();
+                self.transport_feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
         }
         self.auto_point.set(None);
     }

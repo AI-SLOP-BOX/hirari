@@ -478,10 +478,13 @@ impl HirariAmeApp {
                     });
                     if had_new {
                         // A freshly linked peer needs the current snapshot
-                        // even when the project has not moved.
-                        let _ = publisher.republish_latest_layout();
-                        if let Ok(mut rev) = self.moufu_last_revision.lock() {
-                            *rev = Some(core.project_layout_revision());
+                        // even when the project has not moved. Only advance
+                        // the revision once the republish actually lands,
+                        // so a failed publish is retried next tick.
+                        if publisher.republish_latest_layout() {
+                            if let Ok(mut rev) = self.moufu_last_revision.lock() {
+                                *rev = Some(core.project_layout_revision());
+                            }
                         }
                     }
                     if outbound.is_empty() {
