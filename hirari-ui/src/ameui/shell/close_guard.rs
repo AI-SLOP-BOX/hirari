@@ -2023,6 +2023,46 @@ mod tests {
             "anchor timing snap must report: {}",
             feedback_of(&harness)
         );
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        harness.refresh().unwrap();
+        let button = harness
+            .find_button("FORM+")
+            .expect("formant+ button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio anchor formant +100"),
+            "anchor formant shift must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("FSMOOTH")
+            .expect("formant smooth button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio formant smoothed:"),
+            "formant smooth must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("FFLAT")
+            .expect("formant flatten button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio formant flattened:"),
+            "formant flatten must report: {}",
+            feedback_of(&harness)
+        );
+        let button = harness
+            .find_button("FSHIFT+")
+            .expect("formant shift button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            feedback_of(&harness).contains("VariAudio formant +100¢:"),
+            "formant shift must report: {}",
+            feedback_of(&harness)
+        );
         if let Ok(output) = std::env::var("HIRARI_VARIAUDIO_SHOT") {
             harness
                 .render_frame_png(std::path::Path::new(&output))

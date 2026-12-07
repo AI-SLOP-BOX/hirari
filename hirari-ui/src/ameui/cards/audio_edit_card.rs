@@ -1033,6 +1033,167 @@ impl HirariAmeApp {
             } else {
                 View::HStack(anch_time_children)
             };
+            // Formant ops: current-anchor formant deviation shifts plus
+            // whole-selection smooth/flatten/shift pilots.
+            let mut va_formant_children: Vec<View> = vec![View::Caption("FORMANT".to_owned())];
+            for (label, delta_cents) in [("FORM-", -100.0f64), ("FORM+", 100.0f64)] {
+                let f_core = self.core.clone();
+                let f_refresh = self.tracks.clone();
+                let f_feedback = self.transport_feedback.clone();
+                let f_segments = self.variaudio_segments.clone();
+                let f_cursor = self.variaudio_cursor.clone();
+                let f_anchors = self.variaudio_anchors.clone();
+                let f_acursor = self.variaudio_anchor_cursor.clone();
+                let f_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_anchor_formant.{label}"))
+                    .secondary()
+                    .disabled(anchor_cursor_empty)
+                    .tooltip("Shift the current anchor formant deviation by a semitone")
+                    .on_press(move |_| {
+                        let Some(core) = &f_core else { return };
+                        let segments = f_segments.get();
+                        let anchors = f_anchors.get();
+                        let Some(segment) = segments.get(f_cursor.get()) else {
+                            return;
+                        };
+                        let Some(anchor) = anchors.get(f_acursor.get()) else {
+                            return;
+                        };
+                        if core.set_region_audio_note_anchor(
+                            track_id,
+                            clip_id as u32,
+                            segment.0,
+                            anchor.0,
+                            anchor.1,
+                            anchor.2 + delta_cents,
+                        ) {
+                            f_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                            f_feedback
+                                .set(Some(format!("VariAudio anchor formant {delta_cents:+.0}¢")));
+                        } else {
+                            f_feedback.set(Some("VariAudio anchor formant rejected".to_owned()));
+                        }
+                    });
+                va_formant_children.push(f_button.into());
+            }
+            {
+                let fs_core = self.core.clone();
+                let fs_refresh = self.tracks.clone();
+                let fs_feedback = self.transport_feedback.clone();
+                let fs_segments = self.variaudio_segments.clone();
+                let fs_cursor = self.variaudio_cursor.clone();
+                let fs_all = self.variaudio_all.clone();
+                let fs_button = ButtonView::new("FSMOOTH")
+                    .action_id("audioedit.variaudio_formant_smooth")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Smooth the selected segment formant anchor curves")
+                    .on_press(move |_| {
+                        let Some(core) = &fs_core else { return };
+                        let starts =
+                            va_op_starts(&fs_segments.get(), fs_cursor.get(), fs_all.get());
+                        if starts.is_empty() {
+                            fs_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.smooth_region_audio_note_selected_formant(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                        ) {
+                            Some(moved) => {
+                                fs_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                fs_feedback.set(Some(format!(
+                                    "VariAudio formant smoothed: {moved} segment(s)"
+                                )));
+                            }
+                            None => fs_feedback
+                                .set(Some("VariAudio formant smooth rejected".to_owned())),
+                        }
+                    });
+                va_formant_children.push(fs_button.into());
+            }
+            {
+                let ff_core = self.core.clone();
+                let ff_refresh = self.tracks.clone();
+                let ff_feedback = self.transport_feedback.clone();
+                let ff_segments = self.variaudio_segments.clone();
+                let ff_cursor = self.variaudio_cursor.clone();
+                let ff_all = self.variaudio_all.clone();
+                let ff_button = ButtonView::new("FFLAT")
+                    .action_id("audioedit.variaudio_formant_flatten")
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Flatten the selected segment formant curves to their base")
+                    .on_press(move |_| {
+                        let Some(core) = &ff_core else { return };
+                        let starts =
+                            va_op_starts(&ff_segments.get(), ff_cursor.get(), ff_all.get());
+                        if starts.is_empty() {
+                            ff_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.flatten_region_audio_note_selected_formant(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                        ) {
+                            Some(moved) => {
+                                ff_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                ff_feedback.set(Some(format!(
+                                    "VariAudio formant flattened: {moved} segment(s)"
+                                )));
+                            }
+                            None => ff_feedback
+                                .set(Some("VariAudio formant flatten rejected".to_owned())),
+                        }
+                    });
+                va_formant_children.push(ff_button.into());
+            }
+            for (label, delta_cents) in [("FSHIFT-", -100.0f64), ("FSHIFT+", 100.0f64)] {
+                let sh_core = self.core.clone();
+                let sh_refresh = self.tracks.clone();
+                let sh_feedback = self.transport_feedback.clone();
+                let sh_segments = self.variaudio_segments.clone();
+                let sh_cursor = self.variaudio_cursor.clone();
+                let sh_all = self.variaudio_all.clone();
+                let sh_button = ButtonView::new(label)
+                    .action_id(format!("audioedit.variaudio_formant_shift.{label}"))
+                    .secondary()
+                    .disabled(va_empty)
+                    .tooltip("Shift the selected segment formant offsets by a semitone")
+                    .on_press(move |_| {
+                        let Some(core) = &sh_core else { return };
+                        let starts =
+                            va_op_starts(&sh_segments.get(), sh_cursor.get(), sh_all.get());
+                        if starts.is_empty() {
+                            sh_feedback.set(Some("No VariAudio segment selected".to_owned()));
+                            return;
+                        }
+                        match core.shift_region_audio_note_selected_formant(
+                            track_id,
+                            clip_id as u32,
+                            &starts,
+                            delta_cents,
+                        ) {
+                            Some(moved) => {
+                                sh_refresh.set(HirariAmeApp::read_arrange_tracks(core));
+                                sh_feedback.set(Some(format!(
+                                    "VariAudio formant {delta_cents:+.0}¢: {moved} segment(s)"
+                                )));
+                            }
+                            None => {
+                                sh_feedback.set(Some("VariAudio formant shift rejected".to_owned()))
+                            }
+                        }
+                    });
+                va_formant_children.push(sh_button.into());
+            }
+            let va_formant_row = if va_disabled {
+                View::Caption(String::new())
+            } else {
+                View::HStack(va_formant_children)
+            };
             // Fades: one slider each for fade-in and fade-out, applied against
             // the layout-tracked current value on every change.
             let clip_fade_in = selected_clip
@@ -1145,6 +1306,7 @@ impl HirariAmeApp {
                 va_edit_row,
                 va_anchor_row,
                 va_anchor_time_row,
+                va_formant_row,
             ])])
         } else {
             View::Card(vec![View::HStack(vec![View::Caption(
