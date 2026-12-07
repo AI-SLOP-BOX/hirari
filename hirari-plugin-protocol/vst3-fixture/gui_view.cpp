@@ -43,6 +43,25 @@ void GuiView::attachedToParent ()
 	XStoreName (m_display, m_window, "HirariGuiFixture");
 	XMapWindow (m_display, m_window);
 	XFlush (m_display);
+	// Bright fill + label so attach is visible in screenshots even
+	// when the host window itself presents black (headless Xvfb).
+	// Drawn after mapping so the contents land in the live pixmap.
+	{
+		XGCValues gcValues {};
+		gcValues.foreground = 0xC0288B;
+		GC gc = XCreateGC (m_display, m_window, GCForeground, &gcValues);
+		XFillRectangle (m_display, m_window, gc, 0, 0, 320, 240);
+		XSetForeground (m_display, gc, 0xFFFFFF);
+		XFontStruct* font = XLoadQueryFont (m_display, "fixed");
+		if (font)
+			XSetFont (m_display, gc, font->fid);
+		const char* label = "GUI FIXTURE";
+		XDrawString (m_display, m_window, gc, 16, 32, label, static_cast<int> (std::strlen (label)));
+		if (font)
+			XFreeFont (m_display, font);
+		XFreeGC (m_display, gc);
+	}
+	XSync (m_display, False);
 }
 
 void GuiView::removedFromParent ()
