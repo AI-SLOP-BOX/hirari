@@ -854,6 +854,7 @@ mod tests {
         assert_eq!(ProjectDocument::native_track_type_code("Bus").unwrap(), 3);
         assert_eq!(ProjectDocument::native_track_type_code("Aux").unwrap(), 3);
         assert_eq!(ProjectDocument::native_track_type_code("Vocal").unwrap(), 4);
+        assert_eq!(ProjectDocument::native_track_type_code("Video").unwrap(), 5);
         assert!(ProjectDocument::native_track_type_code("audio").is_err());
     }
 

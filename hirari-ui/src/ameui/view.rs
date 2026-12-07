@@ -410,21 +410,23 @@ impl HirariAmeApp {
         let mut page_views = vec![page_heading];
 
         // Add-track footer: a kind cycler plus the add button cover every
-        // engine track type (audio/MIDI/instrument/vocal/bus/aux) within
-        // the narrow header column. kind: 0 Audio, 1 MIDI, 2 Instrument,
-        // 3 Vocal, 4 Bus, 5 Aux.
-        const ADD_TRACK_KINDS: [(&str, &str); 6] = [
+        // engine track type (audio/MIDI/instrument/vocal/bus/aux/video)
+        // within the narrow header column. kind: 0 Audio, 1 MIDI,
+        // 2 Instrument, 3 Vocal, 4 Bus, 5 Aux, 6 Video.
+        const ADD_TRACK_KINDS: [(&str, &str); 7] = [
             ("AUDIO", "AUDIO TRACK ADDED"),
             ("MIDI", "MIDI TRACK ADDED"),
             ("INST", "INSTRUMENT TRACK ADDED"),
             ("VOCAL", "VOCAL TRACK ADDED"),
             ("BUS", "BUS TRACK ADDED"),
             ("AUX", "AUX TRACK ADDED"),
+            ("VIDEO", "VIDEO TRACK ADDED"),
         ];
         let add_kind_state = self.add_track_kind.clone();
         let add_kind_locked = self.arrange_locked.clone();
-        let add_kind_index = (self.add_track_kind.get() as usize).min(5);
-        const ADD_TRACK_ICONS: [&str; 6] = ["audio", "midi", "piano", "vocal", "link", "send"];
+        let add_kind_index = (self.add_track_kind.get() as usize).min(6);
+        const ADD_TRACK_ICONS: [&str; 7] =
+            ["audio", "midi", "piano", "vocal", "link", "send", "video"];
         let add_kind_button =
             ButtonView::new(format!("KIND:{}", ADD_TRACK_KINDS[add_kind_index].0))
                 .content(icons::centered_button_icon(
@@ -444,7 +446,7 @@ impl HirariAmeApp {
                     if add_kind_locked.get() {
                         return;
                     }
-                    add_kind_state.set((add_kind_state.get() + 1) % 6);
+                    add_kind_state.set((add_kind_state.get() + 1) % 7);
                 });
         let add_track = {
             let core = self.core.clone();
@@ -466,13 +468,14 @@ impl HirariAmeApp {
                         return;
                     }
                     let Some(core) = &core else { return };
-                    let kind = kind_state.get().min(5) as usize;
+                    let kind = kind_state.get().min(6) as usize;
                     let track_id = match kind {
                         1 => core.add_midi_track(),
                         2 => core.add_instrument_track(),
                         3 => core.add_vocal_track(),
                         4 => core.add_bus_track(),
                         5 => core.add_aux_track(),
+                        6 => core.add_video_track(),
                         _ => core.add_audio_track(),
                     };
                     if track_id == 0 {

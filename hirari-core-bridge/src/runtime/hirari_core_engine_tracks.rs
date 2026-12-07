@@ -3,7 +3,7 @@ impl HirariCore {
     /// legacy numeric entry point for ABI compatibility, but reject unknown
     /// values before they reach the engine and expose named helpers below.
     pub fn add_track(&self, t_type: u32) -> u32 {
-        if t_type > 4 {
+        if t_type > 5 {
             return 0;
         }
         let id = self.engine_opt().map_or(0, |e| e.add_track(t_type));
@@ -77,6 +77,13 @@ impl HirariCore {
 
     pub fn add_vocal_track(&self) -> u32 {
         self.add_track(4)
+    }
+
+    /// Video tracks carry picture, not signal: they share the silent
+    /// non-MIDI runtime path (no audio regions render from them) and
+    /// stay un-routed like Bus/Vocal tracks.
+    pub fn add_video_track(&self) -> u32 {
+        self.add_track(5)
     }
 
     pub fn aux_track_ids_json(&self) -> String {
@@ -313,12 +320,12 @@ impl HirariCore {
         .to_string()
     }
     pub fn add_track_diagnostic_json(&self, t_type: u32) -> String {
-        if t_type > 4 {
+        if t_type > 5 {
             return serde_json::json!({
                 "ok": false,
                 "code": "unsupported_track_type",
                 "track_type": t_type,
-                "supported_track_types": ["Audio", "Midi", "Instrument", "Bus", "Vocal"],
+                "supported_track_types": ["Audio", "Midi", "Instrument", "Bus", "Vocal", "Video"],
                 "retryable": false,
             })
             .to_string();

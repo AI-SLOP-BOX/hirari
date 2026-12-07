@@ -5163,6 +5163,45 @@ fn detect_region_tempo_finds_click_tempo_and_applies() {
     assert!((f64::from(fixture.core.get_tempo()) - 126.0).abs() <= 2.0);
 }
 
+// Video track kind: creation accepts code 5, rejects 6, layout
+// reports the Video type, and the kind survives a project save/load.
+#[test]
+fn video_track_kind_persists_and_round_trips() {
+    let fixture = CoreProjectLoadFixture::new("video-track-kind");
+
+    let unsupported: serde_json::Value =
+        serde_json::from_str(&fixture.core.add_track_diagnostic_json(6)).unwrap();
+    assert_eq!(unsupported["code"], "unsupported_track_type");
+
+    let video = fixture.core.add_video_track();
+    assert_ne!(video, 0);
+    let layout: serde_json::Value =
+        serde_json::from_str(&fixture.core.get_project_layout_json()).unwrap();
+    let tracks = layout.as_array().expect("layout tracks array");
+    let track = tracks
+        .iter()
+        .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(video)))
+        .expect("video track in layout");
+    assert_eq!(track["type"], "Video");
+
+    fixture
+        .document()
+        .save_atomic(&fixture.path)
+        .expect("project save must succeed");
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("project load must succeed");
+    let layout: serde_json::Value =
+        serde_json::from_str(&fixture.core.get_project_layout_json()).unwrap();
+    let tracks = layout.as_array().expect("layout tracks array after load");
+    let track = tracks
+        .iter()
+        .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(video)))
+        .expect("video track in layout after load");
+    assert_eq!(track["type"], "Video");
+}
+
 // Per-segment timing quantization: only the named segment snaps to
 // the beat grid; neighbours stay put.
 #[test]

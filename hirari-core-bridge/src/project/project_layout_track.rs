@@ -468,6 +468,7 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
         2 => b"Instrument",
         3 => b"Bus",
         4 => b"Vocal",
+        5 => b"Video",
         _ => b"Audio",
     };
 

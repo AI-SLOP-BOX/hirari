@@ -3039,6 +3039,38 @@ mod navigation_tests {
     }
 
     #[test]
+    fn add_track_footer_adds_video_track() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        app.show_genesis.set(false);
+        app.add_track_kind.set(6);
+        assert_ne!(core.add_audio_track(), 0);
+        app.refresh_arrange_state(&core);
+        let track_count = app.tracks.get().len();
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("KIND:VIDEO").is_some());
+        let button = harness
+            .find_button("Add track")
+            .expect("add button must paint");
+        let _ = harness.click_button(button);
+        assert!(harness.app().status.get().contains("VIDEO TRACK ADDED"));
+        let tracks = harness.app().tracks.get();
+        assert_eq!(tracks.len(), track_count + 1);
+        assert!(
+            tracks.iter().any(|track| track.kind == "Video"),
+            "video track must be created"
+        );
+    }
+
+    #[test]
     fn previews_add_track_kinds() {
         let Ok(output) = std::env::var("HIRARI_ADD_TRACK_SHOT") else {
             return;

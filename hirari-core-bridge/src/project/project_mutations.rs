@@ -206,6 +206,7 @@ impl ProjectDocument {
             "Instrument" => Ok(2),
                 "Bus" | "Aux" => Ok(3),
             "Vocal" => Ok(4),
+            "Video" => Ok(5),
             _ => bail!("unsupported track type {track_type:?}"),
         }
     }
