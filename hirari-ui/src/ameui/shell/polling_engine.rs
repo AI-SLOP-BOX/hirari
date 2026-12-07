@@ -419,6 +419,40 @@ impl HirariAmeApp {
                 )),
             }
         }
+        // Export-queue execution dialog result: run the queued WAV jobs
+        // into the picked folder (transactional in the engine).
+        if let Some(path) = self
+            .pending_export_queue
+            .lock()
+            .map(|mut slot| slot.take())
+            .unwrap_or_default()
+        {
+            let response: serde_json::Value =
+                serde_json::from_str(&core.execute_export_queue_json(&path.to_string_lossy()))
+                    .unwrap_or_default();
+            if response["ok"].as_bool().unwrap_or(false) {
+                let completed = response["completed"]
+                    .as_array()
+                    .map(|items| items.len())
+                    .unwrap_or(0);
+                self.set_transport_feedback(format!(
+                    "Export queue finished: {completed} file(s) in {}",
+                    path.display()
+                ));
+            } else {
+                let code = response["code"].as_str().unwrap_or("rejected");
+                self.set_transport_feedback(format!("Export queue failed: {code}"));
+            }
+        }
+        // Export-queue snapshot mirror (count + last error readout).
+        if self.tick % 10 == 1 {
+            if let Some((count, readout)) =
+                parse_export_queue_snapshot(&core.export_queue_snapshot_json())
+            {
+                self.export_queue_count.set(count);
+                self.export_queue_readout.set(readout);
+            }
+        }
         self.poll_audio_export_dialog(&core);
         self.poll_recording_recovery(&core);
     }
@@ -476,6 +510,21 @@ fn update_peak_hold(
         };
         (hold, age)
     }
+}
+
+/// Parses `export_queue_snapshot_json` into the EXPORT card's queue
+/// count plus readout line.
+fn parse_export_queue_snapshot(json: &str) -> Option<(u32, String)> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if value["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    let count = value["jobs"].as_array()?.len() as u32;
+    let mut readout = format!("QUEUE · {count} JOB{}", if count == 1 { "" } else { "S" });
+    if let Some(error) = value["last_error"].as_str() {
+        readout.push_str(&format!(" · {error}"));
+    }
+    Some((count, readout))
 }
 
 /// Parses `external_sync_status_json` into the AUDIO card's cycler

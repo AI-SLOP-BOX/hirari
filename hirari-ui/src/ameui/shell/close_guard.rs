@@ -1505,6 +1505,126 @@ mod tests {
     }
 
     #[test]
+    fn export_queue_enqueue_and_execute_writes_mixdown() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(0.0);
+        let length = core.beats_to_samples(1.0);
+        core.set_midi_note(track, 60, 100, start, length);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        assert_eq!(app.export_queue_count.get(), 0);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button("Queue mix")
+            .expect("queue button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(harness.app().status.get().contains("QUEUED MIX"));
+        assert_eq!(harness.app().export_queue_count.get(), 1);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).expect("queue snapshot");
+        assert_eq!(snapshot["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["jobs"][0]["codec"], "WAV");
+        assert!(
+            snapshot["jobs"][0]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("-mix"),
+            "queued job must be a mix job: {snapshot}"
+        );
+
+        // Execute into a temp folder through the pending-slot poll path.
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-export-queue-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        *harness.app_mut().pending_export_queue.lock().unwrap() = Some(dir.clone());
+        harness.app_mut().poll_engine();
+        let feedback = harness.app().transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("Export queue finished: 1"),
+            "queue execution must report completion: {feedback}"
+        );
+        let written: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(written.len(), 1, "one mixdown file must be written");
+        assert!(
+            written[0]
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "wav"),
+            "queued mix must render as WAV"
+        );
+        for _ in 0..12 {
+            harness.app_mut().poll_engine();
+        }
+        assert_eq!(
+            harness.app().export_queue_count.get(),
+            0,
+            "queue drains after execution"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn previews_export_queue() {
+        let Ok(output) = std::env::var("HIRARI_EXPORT_QUEUE_SHOT") else {
+            return;
+        };
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let job = serde_json::json!({
+            "name": "hirari-mix",
+            "codec": "WAV",
+            "bit_depth": 16,
+            "sample_rate": 48000,
+            "normalize": false,
+            "lufs_target": -23.0,
+        });
+        let queued: serde_json::Value =
+            serde_json::from_str(&core.enqueue_export_job_json(&job.to_string())).unwrap();
+        assert_eq!(queued["ok"], true);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        assert_eq!(app.export_queue_count.get(), 1);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        assert!(harness.find_button("Queue mix").is_some());
+        assert!(harness.find_button("Run export queue").is_some());
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    #[test]
     fn previews_arrange_toolbar_auto_mode() {
         let Ok(output) = std::env::var("HIRARI_AUTO_MODE_SHOT") else {
             return;

@@ -487,6 +487,12 @@ pub struct HirariAmeApp {
     /// Caption shown inside the export card (render state / progress /
     /// stem counts).
     render_caption: State<String>,
+    /// Export-queue job count mirrored from the engine each refresh.
+    export_queue_count: State<u32>,
+    /// Export-queue readout line mirrored each refresh.
+    export_queue_readout: State<String>,
+    /// Folder picked for executing the export queue; the poll runs it.
+    pending_export_queue: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     /// Currently selected track-stack id for the STACKS card (0 = none).
     stack_selected_id: State<u32>,
     /// Gain in the persisted stack, mirrored from `track_stacks_json()`.
@@ -1060,6 +1066,9 @@ pub fn create_app(
         export_tail_index: context.state(2u32),
         stem_export_active: context.state(false),
         render_caption: context.state(String::new()),
+        export_queue_count: context.state(0),
+        export_queue_readout: context.state("QUEUE · 0 JOBS".to_owned()),
+        pending_export_queue: std::sync::Arc::new(std::sync::Mutex::new(None)),
         stack_selected_id: context.state(0u32),
         stack_gain: context.state(1.0f32),
         stack_collapsed: context.state(false),

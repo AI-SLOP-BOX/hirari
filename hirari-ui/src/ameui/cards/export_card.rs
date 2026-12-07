@@ -85,6 +85,86 @@ impl HirariAmeApp {
                     }
                 });
             });
+        // Export queue: QUEUE MIX enqueues one WAV mixdown job (format
+        // bit depth + project rate, -23 LUFS target); RUN QUEUE picks a
+        // folder and the poll executes the queue transactionally.
+        let queue_core = self.core.clone();
+        let queue_format = self.export_format.clone();
+        let queue_rate = self.sample_rate.clone();
+        let queue_count = self.export_queue_count.clone();
+        let queue_project = self.untitled_project_name.clone();
+        let queue_status = self.status.clone();
+        let queue_feedback = self.transport_feedback.clone();
+        let queue_button = ButtonView::new("Queue mix")
+            .content(export_action("Queue mix", "list"))
+            .action_id("export.queue_mix")
+            .secondary()
+            .disabled(busy)
+            .on_press(move |_| {
+                let Some(core) = &queue_core else { return };
+                let bit_depth = match queue_format.get() {
+                    3 => 24,
+                    2 | 1 => 32,
+                    _ => 16,
+                };
+                let sample_rate = match queue_rate.get().round() as u32 {
+                    44_100 | 48_000 | 88_200 | 96_000 | 192_000 => queue_rate.get().round() as u32,
+                    _ => 48_000,
+                };
+                let base = queue_project.get();
+                let base = if base.trim().is_empty() {
+                    "hirari".to_owned()
+                } else {
+                    base.chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                                c
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect()
+                };
+                let job = serde_json::json!({
+                    "name": format!("{base}-mix"),
+                    "codec": "WAV",
+                    "bit_depth": bit_depth,
+                    "sample_rate": sample_rate,
+                    "normalize": false,
+                    "lufs_target": -23.0,
+                });
+                let response: serde_json::Value =
+                    serde_json::from_str(&core.enqueue_export_job_json(&job.to_string()))
+                        .unwrap_or_default();
+                if response["ok"].as_bool().unwrap_or(false) {
+                    let queued = response["queued"].as_u64().unwrap_or(0);
+                    queue_count.set(queued as u32);
+                    queue_status.set(format!("QUEUED MIX · {queued} JOB(S)"));
+                } else {
+                    let detail = response["error"]
+                        .as_str()
+                        .or_else(|| response["code"].as_str())
+                        .unwrap_or("rejected");
+                    queue_feedback.set(Some(format!("Export queue rejected: {detail}")));
+                }
+            });
+        let queue_pending = self.pending_export_queue.clone();
+        let queue_run_button = ButtonView::new("Run export queue")
+            .content(export_action("Run queue…", "play"))
+            .action_id("export.queue_run")
+            .secondary()
+            .disabled(busy || self.export_queue_count.get() == 0)
+            .on_press(move |_| {
+                let dialog = ame_ui::platform::NativeFileDialog::new();
+                let pending = queue_pending.clone();
+                dialog.pick_folder_async(move |path| {
+                    if let Some(path) = path {
+                        if let Ok(mut slot) = pending.lock() {
+                            *slot = Some(path);
+                        }
+                    }
+                });
+            });
         let cancel_button = ButtonView::new("Cancel export")
             .content(export_action("Cancel", "close"))
             .action_id("export.cancel")
@@ -111,6 +191,11 @@ impl HirariAmeApp {
                 midi_button.into(),
                 musicxml_button.into(),
                 cancel_button.into(),
+            ]),
+            View::HStack(vec![
+                queue_button.into(),
+                queue_run_button.into(),
+                View::Caption(self.export_queue_readout.get()),
             ]),
             View::Caption(self.render_caption.get()),
             View::Caption(
