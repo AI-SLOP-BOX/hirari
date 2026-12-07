@@ -657,6 +657,9 @@ pub struct HirariAmeApp {
     /// Piano roll track (0 = unset; defaults to the first track with
     /// notes) and its parsed notes.
     piano_track: State<u32>,
+    /// Add-track footer kind cycler index:
+    /// 0=Audio, 1=MIDI, 2=Instrument, 3=Vocal, 4=Bus, 5=Aux.
+    add_track_kind: State<u32>,
     piano_notes: State<Vec<PianoNote>>,
     /// Drum mode: the roll shows GM drum lanes instead of pitch rows.
     drum_mode: State<bool>,
@@ -1148,6 +1151,7 @@ pub fn create_app(
         selected_midi_onsets: Cell::new(None),
         clip_peaks: context.state(HashMap::new()),
         piano_track: context.state(0u32),
+        add_track_kind: context.state(0u32),
         piano_notes: context.state(Vec::<PianoNote>::new()),
         drum_mode: context.state(false),
         chord_root: context.state(60u32),

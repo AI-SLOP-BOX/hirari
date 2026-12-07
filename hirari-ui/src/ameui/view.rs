@@ -409,42 +409,71 @@ impl HirariAmeApp {
         ])]);
         let mut page_views = vec![page_heading];
 
-        let add_track = |instrument| {
+        // Add-track footer: a kind cycler plus the add button cover every
+        // engine track type (audio/MIDI/instrument/vocal/bus/aux) within
+        // the narrow header column. kind: 0 Audio, 1 MIDI, 2 Instrument,
+        // 3 Vocal, 4 Bus, 5 Aux.
+        const ADD_TRACK_KINDS: [(&str, &str); 6] = [
+            ("AUDIO", "AUDIO TRACK ADDED"),
+            ("MIDI", "MIDI TRACK ADDED"),
+            ("INST", "INSTRUMENT TRACK ADDED"),
+            ("VOCAL", "VOCAL TRACK ADDED"),
+            ("BUS", "BUS TRACK ADDED"),
+            ("AUX", "AUX TRACK ADDED"),
+        ];
+        let add_kind_state = self.add_track_kind.clone();
+        let add_kind_locked = self.arrange_locked.clone();
+        let add_kind_index = (self.add_track_kind.get() as usize).min(5);
+        const ADD_TRACK_ICONS: [&str; 6] = ["audio", "midi", "piano", "vocal", "link", "send"];
+        let add_kind_button =
+            ButtonView::new(format!("KIND:{}", ADD_TRACK_KINDS[add_kind_index].0))
+                .content(icons::centered_button_icon(
+                    ADD_TRACK_ICONS[add_kind_index],
+                    28,
+                    23,
+                ))
+                .small()
+                .ghost()
+                .disabled(add_kind_locked.get())
+                .tooltip(format!(
+                    "Add-track kind: {} (click to cycle)",
+                    ADD_TRACK_KINDS[add_kind_index].0
+                ))
+                .action_id("arrange.add_track_kind")
+                .on_press(move |_| {
+                    if add_kind_locked.get() {
+                        return;
+                    }
+                    add_kind_state.set((add_kind_state.get() + 1) % 6);
+                });
+        let add_track = {
             let core = self.core.clone();
             let tracks = self.tracks.clone();
             let selection = self.piano_track.clone();
             let clip = self.selected_clip.clone();
             let status = self.status.clone();
             let locked = self.arrange_locked.clone();
-            let label = if instrument {
-                "Add instrument track"
-            } else {
-                "Add audio track"
-            };
-            ButtonView::new(label)
-                .content(icons::centered_button_icon(
-                    if instrument { "piano" } else { "add" },
-                    28,
-                    23,
-                ))
+            let kind_state = self.add_track_kind.clone();
+            ButtonView::new("Add track")
+                .content(icons::centered_button_icon("add", 28, 23))
                 .small()
                 .ghost()
                 .disabled(locked.get())
-                .tooltip(label)
-                .action_id(if instrument {
-                    "arrange.add_instrument"
-                } else {
-                    "arrange.add_track"
-                })
+                .tooltip("Add a track of the cycled kind")
+                .action_id("arrange.add_track")
                 .on_press(move |_| {
                     if locked.get() {
                         return;
                     }
                     let Some(core) = &core else { return };
-                    let track_id = if instrument {
-                        core.add_instrument_track()
-                    } else {
-                        core.add_audio_track()
+                    let kind = kind_state.get().min(5) as usize;
+                    let track_id = match kind {
+                        1 => core.add_midi_track(),
+                        2 => core.add_instrument_track(),
+                        3 => core.add_vocal_track(),
+                        4 => core.add_bus_track(),
+                        5 => core.add_aux_track(),
+                        _ => core.add_audio_track(),
                     };
                     if track_id == 0 {
                         status.set("TRACK COULD NOT BE ADDED".to_owned());
@@ -453,14 +482,7 @@ impl HirariAmeApp {
                     tracks.set(HirariAmeApp::read_arrange_tracks(core));
                     selection.set(track_id);
                     clip.set(None);
-                    status.set(
-                        if instrument {
-                            "INSTRUMENT TRACK ADDED"
-                        } else {
-                            "AUDIO TRACK ADDED"
-                        }
-                        .to_owned(),
-                    );
+                    status.set(ADD_TRACK_KINDS[kind].1.to_owned());
                 })
         };
         let duplicate_track = {
@@ -512,8 +534,8 @@ impl HirariAmeApp {
                 spacing: 3,
                 children: vec![
                     View::Spacer,
-                    add_track(false).into(),
-                    add_track(true).into(),
+                    add_kind_button.into(),
+                    add_track.into(),
                     duplicate_track.into(),
                     View::Spacer,
                 ],
