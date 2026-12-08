@@ -235,6 +235,35 @@ impl HirariCore {
         true
     }
 
+    /// Clone `source_rid`'s rows onto `target_rid` (region duplication).
+    /// Count-safe: refuses rather than exceeding the project cap.
+    pub(crate) fn clone_region_hitpoints(&self, source_rid: u32, target_rid: u32) -> bool {
+        if source_rid == 0 || target_rid == 0 || source_rid == target_rid {
+            return false;
+        }
+        let Ok(mut current) = self.hitpoints.lock() else {
+            return false;
+        };
+        let cloned: Vec<crate::project_contracts::HitpointContract> = current
+            .iter()
+            .filter(|hitpoint| hitpoint.region_id == source_rid)
+            .cloned()
+            .map(|mut hitpoint| {
+                hitpoint.region_id = target_rid;
+                hitpoint
+            })
+            .collect();
+        if cloned.is_empty() {
+            return true;
+        }
+        if current.len() + cloned.len() > crate::project::MAX_PROJECT_HITPOINTS {
+            return false;
+        }
+        current.extend(cloned);
+        current.sort_by_key(|hitpoint| (hitpoint.region_id, hitpoint.source_sample));
+        true
+    }
+
     fn set_region_hitpoints_inner(
         &self,
         tid: u32,

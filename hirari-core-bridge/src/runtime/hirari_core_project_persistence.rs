@@ -354,6 +354,39 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Hitpoint lock poisoned"))?
             .clone();
+        // Save-time filter: mirror rows stranded by geometry edits
+        // (trim/slip/split/slice), undo, or region removal reference
+        // regions or source windows that no longer exist. Drop them
+        // from the document only — the mirror stays intact so undo can
+        // restore validity. `validate()` stays fail-closed for direct
+        // document writes.
+        {
+            let windows: std::collections::HashMap<u32, (u64, Option<u64>)> = document
+                .regions
+                .iter()
+                .map(|region| {
+                    let source_length = if region.source_length > 0 {
+                        region.source_length
+                    } else {
+                        region.length
+                    };
+                    (
+                        region.id,
+                        (
+                            region.source_offset,
+                            region.source_offset.checked_add(source_length),
+                        ),
+                    )
+                })
+                .collect();
+            document.hitpoints.retain(|hitpoint| {
+                windows.get(&hitpoint.region_id).is_some_and(|(offset, end)| {
+                    end.is_some_and(|end| {
+                        hitpoint.source_sample > *offset && hitpoint.source_sample < end
+                    })
+                })
+            });
+        }
         document.vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
             .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
         let project_track_ids: std::collections::HashSet<u32> =

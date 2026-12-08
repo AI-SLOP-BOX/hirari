@@ -4056,6 +4056,191 @@ fn slice_at_hitpoints_splits_in_one_undo_step() {
         .is_some());
 }
 
+fn seed_hitpoint_region_with_hits(fixture: &CoreProjectLoadFixture) -> (u32, u32) {
+    let (track, region) = seed_hitpoint_region(fixture);
+    assert!(fixture.core.set_region_hitpoints(
+        track,
+        region,
+        vec![
+            hitpoint_contract(region, 1_200),
+            hitpoint_contract(region, 2_400),
+        ],
+    ));
+    (track, region)
+}
+
+#[test]
+fn hitpoint_save_filter_trim_strands_then_undo_restores() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-trim-filter");
+    let (track, region) = seed_hitpoint_region_with_hits(&fixture);
+    // Trim keeping only the last fifth of the source: both seeded
+    // points (fractions 0.25/0.5) fall outside the trimmed window.
+    // (A 0.2..0.8 trim would keep both interior, stranding nothing.)
+    assert!(fixture.core.set_region_trim(track, region, 0.6, 0.8));
+    let document = fixture.document();
+    assert!(
+        document.hitpoints.is_empty(),
+        "stranded hitpoints must be filtered out of the saved document: {:?}",
+        document.hitpoints
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after trimming hitpoints out of the window");
+    assert_eq!(
+        fixture.core.region_hitpoints(track, region).len(),
+        2,
+        "the mirror stays intact so undo can restore validity"
+    );
+    fixture.core.undo();
+    let document = fixture.document();
+    assert_eq!(
+        document.hitpoints.len(),
+        2,
+        "undo must make the hitpoints interior again"
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after undoing the trim");
+}
+
+#[test]
+fn hitpoint_save_filter_slip_past_edge() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-slip-filter");
+    // Slip only accepts 1:1 source/timeline rates, so seed the tone at
+    // the project rate instead of the shared helper's 48 kHz.
+    let track = fixture.core.add_audio_track();
+    assert_ne!(track, 0);
+    let wav = fixture.directory.join("hitpoint-slip-tone.wav");
+    let project_rate = fixture.core.get_sample_rate();
+    assert!(project_rate > 0.0);
+    write_test_tone_wav(&wav, project_rate as u32, 4_800);
+    // Start 48000 timeline samples in (`add_region`'s start is in
+    // samples): a slipped source offset must not exceed the region's
+    // timeline position in the document builder's trim check.
+    assert!(fixture.core.add_region(
+        track,
+        wav.to_string_lossy().as_ref(),
+        48_000.0
+    ));
+    let region = fixture.region_id(track);
+    assert_ne!(region, 0);
+    assert!(fixture.core.set_region_hitpoints(
+        track,
+        region,
+        vec![
+            hitpoint_contract(region, 1_200),
+            hitpoint_contract(region, 2_400),
+        ],
+    ));
+    // Trim to the first half for slip headroom, then slip the source
+    // window right past the first hitpoint.
+    assert!(fixture.core.set_region_trim(track, region, 0.0, 0.5));
+    assert!(fixture.core.slip_region(track, region, 2_000.0));
+    let document = fixture.document();
+    assert!(
+        document.hitpoints.len() < 2,
+        "slipped-out hitpoints must be filtered: {:?}",
+        document.hitpoints
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after slipping hitpoints out of the window");
+    assert_eq!(fixture.core.region_hitpoints(track, region).len(), 2);
+}
+
+#[test]
+fn hitpoint_save_filter_split_past_hitpoint() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-split-filter");
+    let (track, region) = seed_hitpoint_region_with_hits(&fixture);
+    let beat = fixture.core.samples_to_beats(1_600);
+    assert!(fixture.core.split_region(track, region, beat));
+    let document = fixture.document();
+    assert!(
+        document.hitpoints.len() < 2,
+        "hitpoints past the split must be filtered: {:?}",
+        document.hitpoints
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after splitting past a hitpoint");
+    assert_eq!(fixture.core.region_hitpoints(track, region).len(), 2);
+}
+
+#[test]
+fn hitpoint_save_after_slice_without_undo() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-slice-filter");
+    let (track, region) = seed_hitpoint_region_with_hits(&fixture);
+    assert_eq!(fixture.core.slice_region_at_hitpoints(track, region, 0.0), Some(2));
+    // No undo: the original region is now only the first slice. Its
+    // window still contains the 1200 point; the 2400 point is stranded
+    // and must be filtered at save.
+    let document = fixture.document();
+    assert_eq!(
+        document.hitpoints,
+        vec![hitpoint_contract(region, 1_200)],
+        "hitpoints past the first slice must be filtered: {:?}",
+        document.hitpoints
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after slicing at hitpoints without undo");
+    assert_eq!(fixture.core.region_hitpoints(track, region).len(), 2);
+}
+
+#[test]
+fn hitpoint_remove_track_purges_mirror() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-remove-track");
+    let (track, region) = seed_hitpoint_region_with_hits(&fixture);
+    assert!(fixture.core.remove_track(track));
+    assert!(
+        fixture.core.region_hitpoints(track, region).is_empty(),
+        "remove_track must purge the region's hitpoint mirror rows"
+    );
+    let document = fixture.document();
+    assert!(document.hitpoints.is_empty());
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after remove_track");
+}
+
+#[test]
+fn hitpoint_duplicate_clones_and_undo_filters() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-duplicate");
+    let (track, region) = seed_hitpoint_region_with_hits(&fixture);
+    let duplicate_id = fixture.core.duplicate_region(track, region, 4.0);
+    assert_ne!(duplicate_id, 0, "duplicate_region must succeed");
+    assert_ne!(duplicate_id, region);
+    let cloned: Vec<u64> = fixture
+        .core
+        .region_hitpoints(track, duplicate_id)
+        .iter()
+        .map(|hitpoint| hitpoint.source_sample)
+        .collect();
+    assert_eq!(
+        cloned,
+        vec![1_200, 2_400],
+        "the duplicate must carry both hitpoints at the same source samples"
+    );
+    let document = fixture.document();
+    assert_eq!(document.hitpoints.len(), 4);
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed with the duplicated hitpoints");
+    fixture.core.undo();
+    // The duplicate region is gone; its cloned rows are stranded in the
+    // mirror and must be filtered out of the document at save.
+    let document = fixture.document();
+    assert_eq!(
+        document.hitpoints.len(),
+        2,
+        "only the original region's hitpoints may be saved after undo: {:?}",
+        document.hitpoints
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after undoing the duplicate");
+}
+
 // The engine stores expression-map JSON as opaque bytes, so document
 // order inside ExpressionMapPro (articulations and sound slots) must
 // survive a full save/load cycle untouched. Lock that in: if the store

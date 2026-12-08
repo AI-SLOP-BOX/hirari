@@ -97,6 +97,9 @@ impl HirariCore {
                 }
                 Ok(())
             })
+            .map_err(|error| {
+                log::error!("failed to save project to {path}: {error}");
+            })
             .is_ok();
         saved
             && self.project_generation() == save_generation

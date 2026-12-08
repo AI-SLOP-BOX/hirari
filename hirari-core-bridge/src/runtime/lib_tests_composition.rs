@@ -53,6 +53,26 @@
     }
 
     #[test]
+    fn new_project_clears_groove_hitpoint_and_arranger_mirrors() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.upsert_groove(groove_test_template(7)));
+        assert!(core.restore_hitpoints_json(
+            "[{\"region_id\":5,\"source_sample\":1200,\"strength\":2.0,\"manual\":true}]"
+        ));
+        assert!(core.upsert_arranger_section(1, "A", 0, core.beats_to_samples(4.0)));
+        assert_ne!(core.grooves_json(), "[]");
+        assert_ne!(core.hitpoints_json(), "[]");
+        assert_ne!(core.arranger_sections_json(), "[]");
+
+        core.new_project();
+
+        assert_eq!(core.grooves_json(), "[]");
+        assert_eq!(core.hitpoints_json(), "[]");
+        assert_eq!(core.arranger_sections_json(), "[]");
+    }
+
+    #[test]
     fn numeric_midi_edit_preserves_existing_lyric() {
         let _guard = native_engine_test_guard();
         let core = crate::HirariCore::new().expect("core must initialize");

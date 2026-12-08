@@ -331,6 +331,12 @@ impl HirariCore {
             }
             return 0;
         }
+        if !self.clone_region_hitpoints(rid, duplicate_id) {
+            if owns_transaction {
+                let _ = self.abort_undo_transaction();
+            }
+            return 0;
+        }
         let mut notes = match self.scheduled_midi_notes.lock() {
             Ok(notes) => notes.clone(),
             Err(_) => {

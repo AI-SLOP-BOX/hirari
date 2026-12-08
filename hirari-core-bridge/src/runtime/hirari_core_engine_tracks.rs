@@ -361,9 +361,35 @@ impl HirariCore {
             .project_transaction
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Snapshot the track's region ids before removal so their
+        // hitpoint mirror rows can be purged after success.
+        let removed_region_ids: Vec<u32> =
+            serde_json::from_str::<serde_json::Value>(&self.get_project_layout_json())
+                .ok()
+                .and_then(|layout| {
+                    layout
+                        .as_array()?
+                        .iter()
+                        .find(|track| track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(id)))
+                        .and_then(|track| track.get("regions"))
+                        .and_then(serde_json::Value::as_array)
+                        .map(|regions| {
+                            regions
+                                .iter()
+                                .filter_map(|region| {
+                                    region.get("id").and_then(serde_json::Value::as_u64)
+                                })
+                                .filter_map(|region_id| u32::try_from(region_id).ok())
+                                .collect()
+                        })
+                })
+                .unwrap_or_default();
         let removed = self.engine_opt().is_some_and(|e| e.remove_track(id));
         if !removed {
             return false;
+        }
+        for region_id in &removed_region_ids {
+            let _ = self.purge_region_hitpoints(*region_id);
         }
         let mut detached_cues = Vec::new();
         let mut restore_main_monitor = false;
@@ -616,6 +642,15 @@ impl HirariCore {
         }
         if let Ok(mut events) = self.plugin_parameter_events.lock() {
             events.clear();
+        }
+        if let Ok(mut hitpoints) = self.hitpoints.lock() {
+            hitpoints.clear();
+        }
+        if let Ok(mut grooves) = self.groove_templates.lock() {
+            grooves.clear();
+        }
+        if let Ok(mut sections) = self.arranger_sections.lock() {
+            sections.clear();
         }
         self.reset_markers();
     }
