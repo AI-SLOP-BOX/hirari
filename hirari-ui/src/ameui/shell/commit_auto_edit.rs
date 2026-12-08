@@ -2,6 +2,32 @@
 use crate::ameui::*;
 
 impl HirariAmeApp {
+    /// Live drag readout for the grabbed automation point, in the tempo
+    /// readout's `X @ Y` shape (`TEMPO {bpm} BPM @ {beat} BEATS` in
+    /// `draw_tempo`): the value being dragged to at the beat being
+    /// dragged to. Produced from gesture state on every pointer Moved
+    /// (canvas_impl), so no poll-snapshot round trip is needed; the
+    /// same text describes the point the release commit writes.
+    pub(in crate::ameui) fn auto_edit_readout(edit: &AutoEdit) -> String {
+        let (min_value, max_value) = match edit.lane {
+            0 => (0.0_f32, 2.0_f32),
+            1 => (-1.0_f32, 1.0_f32),
+            _ => (0.0_f32, 1.0_f32),
+        };
+        // An added point commits at its press beat (the commit below
+        // ignores `delta_beats` for `None`); a grabbed point rides both
+        // deltas, clamped exactly as the commit clamps it.
+        let beat = match edit.point_index {
+            Some(_) => (edit.orig_beat + edit.delta_beats).max(0.0),
+            None => edit.orig_beat.max(0.0),
+        };
+        // Both commit arms clamp `orig + delta_value` (for a grabbed
+        // point `orig_value` is its stored value, the same base the
+        // commit adds `delta_value` to).
+        let value = (edit.orig_value + edit.delta_value).clamp(min_value, max_value);
+        format!("AUTO {value:.2} @ {beat:.2} BEATS")
+    }
+
     /// Commits the automation gesture: one undo transaction around
     /// `set_automation_data` with beat-sorted native triples, mirroring
     /// the automation commit (it commits live during the drag
@@ -47,6 +73,26 @@ impl HirariAmeApp {
                         _ => 1.0,
                     },
                 );
+                // Group drag: every other selected point rides the same
+                // beat/value delta from its own originals (curve field
+                // untouched, so the pack below preserves each shape).
+                for (other_index, other_beat, other_value) in &edit.others {
+                    if let Some(other) = points.get_mut(*other_index) {
+                        other.beat = (other_beat + edit.delta_beats).max(0.0);
+                        other.value = (other_value + edit.delta_value).clamp(
+                            match edit.lane {
+                                0 => 0.0,
+                                1 => -1.0,
+                                _ => 0.0,
+                            },
+                            match edit.lane {
+                                0 => 2.0,
+                                1 => 1.0,
+                                _ => 1.0,
+                            },
+                        );
+                    }
+                }
             }
             None => {
                 points.push(crate::ui_shared::arrange_model::AutomationPoint {
@@ -94,5 +140,6 @@ impl HirariAmeApp {
             });
         }
         self.auto_point.set(None);
+        self.auto_points.set(Vec::new());
     }
 }

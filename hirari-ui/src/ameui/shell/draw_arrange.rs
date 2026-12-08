@@ -1887,6 +1887,15 @@ impl HirariAmeApp {
                                         point.beat = (edit.orig_beat + edit.delta_beats).max(0.0);
                                         point.value += edit.delta_value;
                                     }
+                                    // Group drag: the rest of the
+                                    // selection previews by the same
+                                    // delta from its own originals.
+                                    for (other_index, other_beat, other_value) in &edit.others {
+                                        if let Some(point) = points.get_mut(*other_index) {
+                                            point.beat = (other_beat + edit.delta_beats).max(0.0);
+                                            point.value = other_value + edit.delta_value;
+                                        }
+                                    }
                                 }
                                 None => {
                                     points.push(crate::ui_shared::arrange_model::AutomationPoint {
@@ -1960,6 +1969,11 @@ impl HirariAmeApp {
             }
             // Plugin-parameter lanes: every persisted lane draws in its own
             // accent (the AUTO lane cycler addresses them as lanes 2+).
+            // Previewed points are kept for the selection outlines below.
+            let mut plugin_previews: Vec<(
+                usize,
+                Vec<crate::ui_shared::arrange_model::AutomationPoint>,
+            )> = Vec::new();
             for (lane_index, lane) in track.plugin_automation.iter().enumerate() {
                 if lane.points.is_empty() {
                     continue;
@@ -1969,7 +1983,66 @@ impl HirariAmeApp {
                     1 => Color::from_rgba8(190, 160, 240, 200),
                     _ => Color::from_rgba8(150, 214, 190, 200),
                 };
-                draw_automation(&lane.points, 0.0, 1.0, tint);
+                let plugin_points = preview_points((lane_index + 2) as u32, &lane.points);
+                draw_automation(&plugin_points, 0.0, 1.0, tint);
+                plugin_previews.push((lane_index, plugin_points));
+            }
+            // Multi-selection outlines: every selected point (primary
+            // plus Shift-marquee extras) on the active lane gets a
+            // bright ring at its previewed position, mirroring the
+            // piano roll's multi-note frames. Painted after the lane
+            // closures above are done with `scene`.
+            if self.auto_track.get() == track.id {
+                let selected =
+                    effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+                if self.auto_lane.get() == 0 {
+                    for index in &selected {
+                        if let Some(point) = volume_points.get(*index) {
+                            let x = x_for_beat(point.beat);
+                            let y = top + 4.0 + inner * (1.0 - f64::from(point.value) / 2.0);
+                            scene.stroke(
+                                &Stroke::new(1.5),
+                                Affine::IDENTITY,
+                                themed(context.theme().text, 255),
+                                None,
+                                &Circle::new((x, y), 6.0),
+                            );
+                        }
+                    }
+                }
+                if self.auto_lane.get() == 1 {
+                    for index in &selected {
+                        if let Some(point) = pan_points.get(*index) {
+                            let x = x_for_beat(point.beat);
+                            let y =
+                                top + 4.0 + inner * (1.0 - (f64::from(point.value) + 1.0) / 2.0);
+                            scene.stroke(
+                                &Stroke::new(1.5),
+                                Affine::IDENTITY,
+                                themed(context.theme().text, 255),
+                                None,
+                                &Circle::new((x, y), 6.0),
+                            );
+                        }
+                    }
+                }
+                for (lane_index, plugin_points) in &plugin_previews {
+                    if self.auto_lane.get() == (*lane_index + 2) as u32 {
+                        for index in &selected {
+                            if let Some(point) = plugin_points.get(*index) {
+                                let x = x_for_beat(point.beat);
+                                let y = top + 4.0 + inner * (1.0 - f64::from(point.value));
+                                scene.stroke(
+                                    &Stroke::new(1.5),
+                                    Affine::IDENTITY,
+                                    themed(context.theme().text, 255),
+                                    None,
+                                    &Circle::new((x, y), 6.0),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 

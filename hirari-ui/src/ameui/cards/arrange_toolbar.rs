@@ -1,6 +1,83 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
 impl HirariAmeApp {
+    /// Deletes the whole automation-point selection (primary plus
+    /// Shift-marquee extras) from the active lane in ONE undo
+    /// transaction, packed through `pack_automation_points` so survivor
+    /// curves round-trip (F1). Shared by the DEL PT button below (which
+    /// cannot borrow the app) and the group-delete tests. Returns true
+    /// only when the delete applied and its undo commit ended; the
+    /// selection is cleared after a transaction attempt, mirroring the
+    /// single-point button this extends.
+    pub(in crate::ameui) fn delete_selected_auto_points(
+        core: &HirariCore,
+        tracks_state: &State<Vec<ArrangeTrack>>,
+        point_state: &State<Option<usize>>,
+        points_state: &State<Vec<usize>>,
+        track_state: &State<u32>,
+        lane_state: &State<u32>,
+        feedback: &State<Option<String>>,
+    ) -> bool {
+        let effective = effective_auto_points(point_state.get(), &points_state.get());
+        if effective.is_empty() {
+            return false;
+        }
+        let tracks = tracks_state.get();
+        let track_id = track_state.get();
+        let lane = lane_state.get();
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            return false;
+        };
+        let mut plugin_lane: Option<(u32, u32)> = None;
+        let points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+            0 => track.volume_automation.clone(),
+            1 => track.pan_automation.clone(),
+            lane_index => {
+                let Some(plugin_lane_data) = track.plugin_automation.get((lane_index - 2) as usize)
+                else {
+                    return false;
+                };
+                plugin_lane = Some((plugin_lane_data.plugin_index, plugin_lane_data.parameter_id));
+                plugin_lane_data.points.clone()
+            }
+        };
+        let before_len = points.len();
+        let points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = points
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !effective.contains(index))
+            .map(|(_, point)| point)
+            .collect();
+        if points.len() == before_len {
+            return false;
+        }
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
+        core.begin_undo_transaction("Edit Automation");
+        let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+            core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+        } else {
+            core.set_automation_data(track_id, lane, native)
+        };
+        let mut committed = false;
+        if engine_checked(accepted, "Automation edit", |msg| feedback.set(Some(msg))) {
+            committed = end_undo_checked(core, "Automation edit", |msg| feedback.set(Some(msg)));
+            tracks_state.set(HirariAmeApp::read_arrange_tracks(core));
+        } else {
+            abort_undo_checked(core, "Automation edit", |msg| {
+                let current = feedback.get();
+                feedback.set(Some(match current {
+                    Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                    None => msg,
+                }));
+            });
+        }
+        point_state.set(None);
+        points_state.set(Vec::new());
+        committed
+    }
+
     pub(crate) fn arrange_toolbar_view(&self, width: u32) -> View {
         let snap_state = self.arrange_snap_division.clone();
         let snap_layout = self.dirty_layout.clone();
@@ -72,6 +149,7 @@ impl HirariAmeApp {
         let auto_del_core = self.core.clone();
         let auto_del_tracks = self.tracks.clone();
         let auto_del_point = self.auto_point.clone();
+        let auto_del_points = self.auto_points.clone();
         let auto_del_track = self.auto_track.clone();
         let auto_del_lane = self.auto_lane.clone();
         let auto_del_locked = self.arrange_locked.clone();
@@ -79,7 +157,7 @@ impl HirariAmeApp {
         let auto_del_button = ButtonView::new("DEL PT")
             .content(icon("delete").frame(Some(15), Some(15)))
             .small()
-            .tooltip("Delete selected automation point")
+            .tooltip("Delete selected automation points")
             .action_id("arrange.auto_delete_point")
             .secondary()
             .on_press(move |_| {
@@ -87,61 +165,17 @@ impl HirariAmeApp {
                     return;
                 }
                 let Some(core) = &auto_del_core else { return };
-                let Some(index) = auto_del_point.get() else {
-                    return;
-                };
-                let tracks = auto_del_tracks.get();
-                let track_id = auto_del_track.get();
-                let lane = auto_del_lane.get();
-                let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
-                    return;
-                };
-                let mut plugin_lane: Option<(u32, u32)> = None;
-                let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
-                    0 => track.volume_automation.clone(),
-                    1 => track.pan_automation.clone(),
-                    lane_index => {
-                        let Some(plugin_lane_data) =
-                            track.plugin_automation.get((lane_index - 2) as usize)
-                        else {
-                            return;
-                        };
-                        plugin_lane =
-                            Some((plugin_lane_data.plugin_index, plugin_lane_data.parameter_id));
-                        plugin_lane_data.points.clone()
-                    }
-                };
-                if index >= points.len() {
-                    return;
-                }
-                points.remove(index);
-                let native =
-                    crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
-                        core.beats_to_samples(beat) as f64
-                    });
-                core.begin_undo_transaction("Edit Automation");
-                let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
-                    core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
-                } else {
-                    core.set_automation_data(track_id, lane, native)
-                };
-                if engine_checked(accepted, "Automation edit", |msg| {
-                    auto_del_feedback.set(Some(msg))
-                }) {
-                    let _ended = end_undo_checked(core, "Automation edit", |msg| {
-                        auto_del_feedback.set(Some(msg))
-                    });
-                    auto_del_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                } else {
-                    abort_undo_checked(core, "Automation edit", |msg| {
-                        let current = auto_del_feedback.get();
-                        auto_del_feedback.set(Some(match current {
-                            Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
-                            None => msg,
-                        }));
-                    });
-                }
-                auto_del_point.set(None);
+                // Group-aware: primary plus marquee extras delete in
+                // one transaction (see `delete_selected_auto_points`).
+                let _ = HirariAmeApp::delete_selected_auto_points(
+                    core,
+                    &auto_del_tracks,
+                    &auto_del_point,
+                    &auto_del_points,
+                    &auto_del_track,
+                    &auto_del_lane,
+                    &auto_del_feedback,
+                );
             });
         let auto_curve_core = self.core.clone();
         let auto_curve_tracks = self.tracks.clone();
@@ -380,7 +414,9 @@ impl HirariAmeApp {
             toolbar_items.push(View::from(auto_mode_button).frame(Some(96), Some(32)));
         }
         let delete = if auto_on {
-            auto_del_button.disabled(self.auto_point.get().is_none() || locked)
+            auto_del_button.disabled(
+                (self.auto_point.get().is_none() && self.auto_points.get().is_empty()) || locked,
+            )
         } else {
             ButtonView::new("Delete selected clip")
                 .content(icons::centered_button_icon("delete", 27, 32))

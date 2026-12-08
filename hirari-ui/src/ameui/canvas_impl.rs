@@ -180,6 +180,89 @@ impl HirariAmeApp {
 }
 
 impl HirariAmeApp {
+    /// Applies a finished Shift-drag marquee in AUTO mode: every point
+    /// of the active lane on the press track whose pixel position lies
+    /// in the rect joins the selection (piano-marquee geometry: add to
+    /// the existing selection, first hit becomes the primary). The rect
+    /// reuses `arrange_marquee`, so its live paint, the poll snapshot's
+    /// marquee dim, and Escape-cancel all come from the clip-marquee
+    /// machinery unchanged; selection is scoped to the press lane's
+    /// track because the selection state holds one track
+    /// (`auto_track`), mirroring the piano roll's one-track scope.
+    fn select_auto_points_in_marquee(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
+        let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+        let (min_y, max_y) = (y1.min(y2), y1.max(y2));
+        if self.arrange_geometry.lane_height <= 0.0 {
+            return;
+        }
+        let track_row = (((y1 - f64::from(self.arrange_geometry.ruler_height))
+            / f64::from(self.arrange_geometry.lane_height))
+        .floor()
+        .max(0.0)) as usize;
+        let tracks = visible_arrange_tracks(self.tracks.get());
+        let Some(track) = tracks.get(track_row) else {
+            return;
+        };
+        let lane = self.auto_lane.get();
+        let empty_points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = Vec::new();
+        let points: &[crate::ui_shared::arrange_model::AutomationPoint] = match lane {
+            0 => &track.volume_automation,
+            1 => &track.pan_automation,
+            plugin_lane => track
+                .plugin_automation
+                .get((plugin_lane - 2) as usize)
+                .map(|lane| lane.points.as_slice())
+                .unwrap_or(&empty_points),
+        };
+        let (min_value, max_value) = match lane {
+            0 => (0.0_f32, 2.0_f32),
+            1 => (-1.0_f32, 1.0_f32),
+            _ => (0.0_f32, 1.0_f32),
+        };
+        let span = max_value - min_value;
+        let lane_top = self.arrange_geometry.y_for_lane(track_row);
+        let inner = (self.arrange_geometry.lane_height - 8.0).max(4.0);
+        let hits: Vec<usize> = points
+            .iter()
+            .enumerate()
+            .filter_map(|(index, point)| {
+                let px = f64::from(self.arrange_geometry.x_for_beat(point.beat));
+                let py =
+                    f64::from(lane_top + 4.0 + inner * (1.0 - (point.value - min_value) / span));
+                (min_x <= px && px <= max_x && min_y <= py && py <= max_y).then_some(index)
+            })
+            .collect();
+        if hits.is_empty() {
+            // An empty marquee preserves the current selection (the
+            // piano/clip marquee behaviour).
+            let count = effective_auto_points(self.auto_point.get(), &self.auto_points.get()).len();
+            self.status.set(format!("{count} POINTS SELECTED"));
+            return;
+        }
+        let mut effective = if self.auto_track.get() == track.id {
+            effective_auto_points(self.auto_point.get(), &self.auto_points.get())
+        } else {
+            Vec::new()
+        };
+        effective.extend(hits.iter().copied());
+        effective.sort_unstable();
+        effective.dedup();
+        let primary = hits[0];
+        self.auto_points.set(
+            effective
+                .iter()
+                .copied()
+                .filter(|index| *index != primary)
+                .collect(),
+        );
+        self.auto_point.set(Some(primary));
+        self.auto_track.set(track.id);
+        self.status
+            .set(format!("{} POINTS SELECTED", effective.len()));
+    }
+}
+
+impl HirariAmeApp {
     pub(in crate::ameui) fn canvas_pointer_event_impl(
         &mut self,
         canvas_id: &str,
@@ -704,6 +787,16 @@ impl HirariAmeApp {
                     {
                         // Automation mode: press near a point to move it,
                         // elsewhere on the lane to add one (parity).
+                        if event.modifiers.shift {
+                            // Shift-drag marquees automation points
+                            // (selection only, so it works under the
+                            // arrange lock like the piano marquee). The
+                            // shared arrange marquee slot drives the
+                            // live rect paint and the poll repaint dim;
+                            // the release routes here by `auto_mode`.
+                            self.arrange_marquee = Some((event.x, event.y, event.x, event.y));
+                            return true;
+                        }
                         if self.arrange_locked.get() {
                             return true;
                         }
@@ -756,6 +849,45 @@ impl HirariAmeApp {
                                     + 4.0
                                     + inner * (1.0 - (point.value - min_value) / span);
                                 if (py - local_y).abs() <= 6.0 {
+                                    // A press on a point inside a
+                                    // multi-selection drags the whole
+                                    // group; any other plain press resets
+                                    // to single-point (piano precedent).
+                                    let effective = if self.auto_track.get() == track.id {
+                                        effective_auto_points(
+                                            self.auto_point.get(),
+                                            &self.auto_points.get(),
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let group_drag =
+                                        effective.len() > 1 && effective.contains(&point_index);
+                                    let others = if group_drag {
+                                        effective
+                                            .iter()
+                                            .copied()
+                                            .filter(|index| *index != point_index)
+                                            .filter_map(|index| {
+                                                points
+                                                    .get(index)
+                                                    .map(|other| (index, other.beat, other.value))
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    if group_drag {
+                                        self.auto_points.set(
+                                            effective
+                                                .iter()
+                                                .copied()
+                                                .filter(|index| *index != point_index)
+                                                .collect(),
+                                        );
+                                    } else {
+                                        self.auto_points.set(Vec::new());
+                                    }
                                     found = Some(AutoEdit {
                                         track_id: track.id,
                                         lane,
@@ -766,6 +898,7 @@ impl HirariAmeApp {
                                         orig_value: point.value,
                                         delta_beats: 0.0,
                                         delta_value: 0.0,
+                                        others,
                                     });
                                     self.auto_point.set(Some(point_index));
                                     self.auto_track.set(track.id);
@@ -786,6 +919,7 @@ impl HirariAmeApp {
                                     orig_value: value.clamp(min_value, max_value),
                                     delta_beats: 0.0,
                                     delta_value: 0.0,
+                                    others: Vec::new(),
                                 });
                             }
                         }
@@ -1133,7 +1267,10 @@ impl HirariAmeApp {
                 }
                 CanvasPointerPhase::Moved => {
                     if self.auto_edit.is_some() {
-                        if let Some(edit) = self.auto_edit.as_mut() {
+                        let readout = {
+                            let Some(edit) = self.auto_edit.as_mut() else {
+                                return true;
+                            };
                             let px_per_beat = self.arrange_geometry.px_per_beat;
                             let step = 4.0 / self.arrange_snap_division.get().max(1.0);
                             let raw_beats = if px_per_beat > 0.0 {
@@ -1149,7 +1286,12 @@ impl HirariAmeApp {
                             if inner > 0.0 {
                                 edit.delta_value = ((edit.down_y - event.y) as f32 / inner) * 2.0;
                             }
-                        }
+                            Self::auto_edit_readout(edit)
+                        };
+                        // Live readout of the grabbed point, updated on
+                        // every Moved (single or group), not only on
+                        // release — the tempo graph's status idiom.
+                        self.status.set(readout);
                         return true;
                     }
                     if self.arranger_lane_drag.is_some() {
@@ -1291,6 +1433,14 @@ impl HirariAmeApp {
                     }
                     if let Some((x1, y1, x2, y2)) = self.arrange_marquee.take() {
                         if event.phase == CanvasPointerPhase::Up {
+                            if self.auto_mode.get() {
+                                // A Shift-marquee started in AUTO mode
+                                // selects automation points, never clips.
+                                self.select_auto_points_in_marquee(x1, y1, x2, y2);
+                                self.seeking = false;
+                                self.down_clip = None;
+                                return true;
+                            }
                             let (min_x, max_x) = (x1.min(x2), x1.max(x2));
                             let (min_y, max_y) = (y1.min(y2), y1.max(y2));
                             let tracks = visible_arrange_tracks(self.tracks.get());
@@ -1724,5 +1874,291 @@ impl HirariAmeApp {
                 .set("SECTION REFUSED (overlap / locked lane)".to_owned());
         }
         self.refresh_arrange_state(core);
+    }
+}
+
+#[cfg(test)]
+mod auto_group_gesture_tests {
+    use super::*;
+    use hirari_core_bridge::project_contracts::Curve;
+
+    fn pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        }
+    }
+
+    fn shift_pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        let mut event = pointer(phase, x, y);
+        event.modifiers.shift = true;
+        event
+    }
+
+    /// An app in AUTO mode (volume lane) over one audio track carrying
+    /// four volume points with distinct Shortcut curves:
+    /// beat/value/curve = 0/0.75/0.5, 2/1.0/-0.25, 4/1.25/0.25, 6/0.5/0.
+    fn app_with_auto_points() -> (
+        HirariAmeApp,
+        Rc<HirariCore>,
+        u32,
+        usize,
+        ArrangeCanvasGeometry,
+    ) {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut native = Vec::new();
+        for (beat, value, curve) in [
+            (0.0, 0.75, 0.5),
+            (2.0, 1.0, -0.25),
+            (4.0, 1.25, 0.25),
+            (6.0, 0.5, 0.0),
+        ] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.auto_mode.set(true);
+        app.auto_lane.set(0);
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane = tracks.iter().position(|item| item.id == track).unwrap();
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        (app, core, track, lane, geometry)
+    }
+
+    fn volume_points(
+        core: &Rc<HirariCore>,
+        track: u32,
+    ) -> Vec<crate::ui_shared::arrange_model::AutomationPoint> {
+        HirariAmeApp::read_arrange_tracks(core)
+            .iter()
+            .find(|item| item.id == track)
+            .unwrap()
+            .volume_automation
+            .clone()
+    }
+
+    fn point_at(
+        points: &[crate::ui_shared::arrange_model::AutomationPoint],
+        beat: f32,
+    ) -> crate::ui_shared::arrange_model::AutomationPoint {
+        points
+            .iter()
+            .find(|point| (point.beat - beat).abs() < 0.01)
+            .unwrap_or_else(|| panic!("a point at beat {beat} must exist: {points:?}"))
+            .clone()
+    }
+
+    /// Canvas-local pixel for a volume-lane point (the press code's
+    /// mapping: 4px inset, value 0..2 across the inner band).
+    fn point_xy(
+        geometry: &ArrangeCanvasGeometry,
+        lane: usize,
+        beat: f32,
+        value: f32,
+    ) -> (f64, f64) {
+        let inner = (geometry.lane_height - 8.0).max(4.0);
+        (
+            f64::from(geometry.x_for_beat(beat)),
+            f64::from(geometry.y_for_lane(lane) + 4.0 + inner * (1.0 - value / 2.0)),
+        )
+    }
+
+    fn inner_height(geometry: &ArrangeCanvasGeometry) -> f64 {
+        f64::from((geometry.lane_height - 8.0).max(4.0))
+    }
+
+    #[test]
+    fn auto_shift_marquee_selects_group_and_group_drag_moves_all_preserving_curves() {
+        let (mut app, core, track, lane, geometry) = app_with_auto_points();
+        let before = volume_points(&core, track);
+        assert_eq!(before.len(), 4);
+        assert_eq!(point_at(&before, 0.0).curve, Curve::Shortcut(0.5));
+
+        // Shift-drag a marquee rect over the first two points only:
+        // from just past beat 2 (bottom of the lane) back to beat 0.
+        let lane_top = f64::from(geometry.y_for_lane(lane));
+        let down_x = f64::from(geometry.x_for_beat(3.0));
+        let down_y = lane_top + f64::from(geometry.lane_height) - 1.0;
+        let up_x = f64::from(geometry.x_for_beat(0.0)) - 2.0;
+        let up_y = lane_top + 1.0;
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            shift_pointer(CanvasPointerPhase::Down, down_x, down_y)
+        ));
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            shift_pointer(CanvasPointerPhase::Moved, up_x, up_y)
+        ));
+        assert!(
+            app.arrange_marquee.is_some(),
+            "marquee must be live mid-drag"
+        );
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            shift_pointer(CanvasPointerPhase::Up, up_x, up_y)
+        ));
+        assert_eq!(app.auto_point.get(), Some(0), "first hit is the primary");
+        assert_eq!(
+            app.auto_points.get(),
+            vec![1],
+            "marquee must select both points"
+        );
+        assert_eq!(app.auto_track.get(), track);
+
+        // A plain press on the primary drags the whole group.
+        let (px, py) = point_xy(&geometry, lane, 0.0, 0.75);
+        assert!(app.canvas_pointer_event_impl("arrange", pointer(CanvasPointerPhase::Down, px, py)));
+        let others = &app.auto_edit.as_ref().expect("group drag must arm").others;
+        assert_eq!(others.len(), 1, "the other selected point must ride along");
+        assert_eq!(others[0].0, 1);
+
+        // Drag +1 beat and +0.25 value (up by inner/8 over a 2-unit span).
+        let inner = inner_height(&geometry);
+        let target_x = f64::from(geometry.x_for_beat(1.0));
+        let target_y = py - inner * 0.125;
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            pointer(CanvasPointerPhase::Moved, target_x, target_y)
+        ));
+        // Live readout mid-drag, before release: value @ beat.
+        assert_eq!(app.status.get(), "AUTO 1.00 @ 1.00 BEATS");
+        assert_eq!(
+            volume_points(&core, track).len(),
+            4,
+            "the drag must not commit before release"
+        );
+
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            pointer(CanvasPointerPhase::Up, target_x, target_y)
+        ));
+        let after = volume_points(&core, track);
+        assert_eq!(after.len(), 4);
+        let moved_a = point_at(&after, 1.0);
+        assert!((moved_a.value - 1.0).abs() < 0.001);
+        assert_eq!(
+            moved_a.curve,
+            Curve::Shortcut(0.5),
+            "curve must survive the group move"
+        );
+        let moved_b = point_at(&after, 3.0);
+        assert!((moved_b.value - 1.25).abs() < 0.001);
+        assert_eq!(moved_b.curve, Curve::Shortcut(-0.25));
+        // Untouched points keep beat, value and curve.
+        let untouched = point_at(&after, 4.0);
+        assert!((untouched.value - 1.25).abs() < 0.001);
+        assert_eq!(untouched.curve, Curve::Shortcut(0.25));
+        assert!((point_at(&after, 6.0).value - 0.5).abs() < 0.001);
+        // One commit clears the selection (single-point parity).
+        assert_eq!(app.auto_point.get(), None);
+        assert!(app.auto_points.get().is_empty());
+
+        // The group move is ONE undo transaction.
+        core.undo();
+        let restored = volume_points(&core, track);
+        assert_eq!(restored.len(), 4);
+        assert!((point_at(&restored, 0.0).value - 0.75).abs() < 0.001);
+        assert!((point_at(&restored, 2.0).value - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn auto_single_point_drag_and_create_behave_as_before() {
+        let (mut app, core, track, lane, geometry) = app_with_auto_points();
+
+        // Plain press on the third point: single-point drag, no group.
+        let (px, py) = point_xy(&geometry, lane, 4.0, 1.25);
+        assert!(app.canvas_pointer_event_impl("arrange", pointer(CanvasPointerPhase::Down, px, py)));
+        let edit = app.auto_edit.as_ref().expect("drag must arm");
+        assert_eq!(edit.point_index, Some(2));
+        assert!(edit.others.is_empty());
+        assert_eq!(app.auto_point.get(), Some(2));
+        assert!(app.auto_points.get().is_empty());
+
+        // Drag +1 beat and -0.25 value (down by inner/8).
+        let inner = inner_height(&geometry);
+        let target_x = f64::from(geometry.x_for_beat(5.0));
+        let target_y = py + inner * 0.125;
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            pointer(CanvasPointerPhase::Moved, target_x, target_y)
+        ));
+        assert_eq!(app.status.get(), "AUTO 1.00 @ 5.00 BEATS");
+        assert!(app.canvas_pointer_event_impl(
+            "arrange",
+            pointer(CanvasPointerPhase::Up, target_x, target_y)
+        ));
+        let after = volume_points(&core, track);
+        assert_eq!(after.len(), 4);
+        let moved = point_at(&after, 5.0);
+        assert!((moved.value - 1.0).abs() < 0.001);
+        assert_eq!(moved.curve, Curve::Shortcut(0.25));
+        for (beat, value) in [(0.0, 0.75), (2.0, 1.0), (6.0, 0.5)] {
+            assert!(
+                (point_at(&after, beat).value - value).abs() < 0.001,
+                "only the grabbed point may move (beat {beat})"
+            );
+        }
+
+        // Plain press on empty lane space still creates a point there.
+        let (cx, cy) = point_xy(&geometry, lane, 8.0, 1.0);
+        assert!(app.canvas_pointer_event_impl("arrange", pointer(CanvasPointerPhase::Down, cx, cy)));
+        assert_eq!(
+            app.auto_edit.as_ref().expect("create must arm").point_index,
+            None
+        );
+        assert!(app.canvas_pointer_event_impl("arrange", pointer(CanvasPointerPhase::Up, cx, cy)));
+        let created = volume_points(&core, track);
+        assert_eq!(created.len(), 5);
+        assert!((point_at(&created, 8.0).value - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn auto_del_pt_deletes_the_group_in_one_undo() {
+        let (app, core, track, _lane, _geometry) = app_with_auto_points();
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1]);
+        assert!(HirariAmeApp::delete_selected_auto_points(
+            &core,
+            &app.tracks,
+            &app.auto_point,
+            &app.auto_points,
+            &app.auto_track,
+            &app.auto_lane,
+            &app.transport_feedback,
+        ));
+        let after = volume_points(&core, track);
+        assert_eq!(after.len(), 2, "both selected points must be deleted");
+        assert!((point_at(&after, 4.0).value - 1.25).abs() < 0.001);
+        assert_eq!(point_at(&after, 4.0).curve, Curve::Shortcut(0.25));
+        assert_eq!(app.auto_point.get(), None);
+        assert!(app.auto_points.get().is_empty());
+
+        // Both deletions undo in a single step.
+        core.undo();
+        let restored = volume_points(&core, track);
+        assert_eq!(restored.len(), 4);
+        assert!((point_at(&restored, 0.0).value - 0.75).abs() < 0.001);
+        assert!((point_at(&restored, 2.0).value - 1.0).abs() < 0.001);
     }
 }
