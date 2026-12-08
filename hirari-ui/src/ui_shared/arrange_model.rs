@@ -9,7 +9,7 @@
 //! live engine; the engine is reached only through the `samples_to_beats`
 //! closure passed to [`parse_arrange_tracks`], which keeps the parsers testable.
 
-use hirari_core_bridge::project_contracts::Curve;
+use hirari_core_bridge::project_contracts::{Curve, Point, Shape};
 use serde::Deserialize;
 
 /// One ruler measure line. `number` is the 1-based measure index.
@@ -636,12 +636,186 @@ pub fn visible_arrange_tracks(mut tracks: Vec<ArrangeTrack>) -> Vec<ArrangeTrack
     tracks
 }
 
-/// One automation point in beat space (curve weights are edit-time
-/// detail and are not needed for the read-only lanes).
+/// One automation point in beat space. `curve` is the segment shape
+/// from this point to the next (the left point drives its segment, as
+/// in the core evaluator); it must round-trip through every commit so
+/// editing one point never rewrites the shapes of the others. Legacy
+/// layout rows without a `curve` field parse as `Shortcut(0.0)`, the
+/// core default for a fresh point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutomationPoint {
     pub beat: f32,
     pub value: f32,
+    pub curve: Curve,
+}
+
+/// The legacy sigmoid law from the core evaluator: `curve` clamps to
+/// [-1, 1], the eased amount clamps to [0, 1].
+fn shaped_amount(amount: f32, curve: f32) -> f32 {
+    let curve = curve.clamp(-1.0, 1.0);
+    (amount + curve * amount * (1.0 - amount) * (1.0 - 2.0 * amount)).clamp(0.0, 1.0)
+}
+
+fn cubic_bezier_1d(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    let mt = 1.0 - t;
+    mt * mt * mt * p0 + 3.0 * mt * mt * t * p1 + 3.0 * mt * t * t * p2 + t * t * t * p3
+}
+
+/// Cubic Bézier ease mirroring the core evaluator: solve `x(u) ==
+/// amount` by 40 bisection steps (control x stays in [0, 1] and
+/// non-decreasing, so x(u) is invertible), then evaluate `y(u)`.
+fn bezier_raise(p: &[Point; 2], amount: f32) -> f32 {
+    let [p0, p1] = *p;
+    let amount = amount.clamp(0.0, 1.0);
+    if amount <= 0.0 {
+        return 0.0;
+    }
+    if amount >= 1.0 {
+        return 1.0;
+    }
+    let mut low = 0.0f32;
+    let mut high = 1.0f32;
+    for _ in 0..40 {
+        let mid = 0.5 * (low + high);
+        let x = cubic_bezier_1d(mid, 0.0, p0.x, p1.x, 1.0);
+        if x < amount {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let u = 0.5 * (low + high);
+    cubic_bezier_1d(u, 0.0, p0.y, p1.y, 1.0).clamp(0.0, 1.0)
+}
+
+/// The normalized ease fraction at `amount` for any curve shape,
+/// mirroring `curve_eval::evaluate_ease` in hirari-core-bridge (which
+/// is `pub(crate)` there, so the UI carries the same math): Shortcut
+/// is the legacy sigmoid, Linear is the identity, Step holds 0 until
+/// `amount == 1`, and Bézier raises through its control points.
+pub fn eased_amount(curve: Curve, amount: f32) -> f32 {
+    match curve {
+        Curve::Shortcut(weight) => shaped_amount(amount, weight),
+        Curve::Shaped(Shape::Linear) => amount,
+        Curve::Shaped(Shape::Step) => {
+            if amount >= 1.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Curve::Shaped(Shape::Bezier { p }) => bezier_raise(&p, amount),
+    }
+}
+
+/// Interpolated lane value between two neighbouring points at
+/// normalized `amount`, driven by the left point's curve.
+pub fn automation_segment_value(
+    left_value: f32,
+    right_value: f32,
+    amount: f32,
+    curve: Curve,
+) -> f32 {
+    left_value + (right_value - left_value) * eased_amount(curve, amount)
+}
+
+/// Human-readable curve shape name for edit feedback.
+pub fn curve_shape_name(curve: Curve) -> String {
+    match curve {
+        Curve::Shortcut(weight) => format!("Shortcut ({weight:.2})"),
+        Curve::Shaped(Shape::Linear) => "Linear".to_owned(),
+        Curve::Shaped(Shape::Step) => "Step".to_owned(),
+        Curve::Shaped(Shape::Bezier { .. }) => "Bezier".to_owned(),
+    }
+}
+
+/// The next shape in the curve cycler order
+/// Shortcut → Linear → Step → Bézier → Shortcut (core default). The
+/// Bézier step uses the canonical ease control points the core
+/// contract tests and docs use.
+pub fn cycle_curve(curve: Curve) -> Curve {
+    match curve {
+        Curve::Shortcut(_) => Curve::Shaped(Shape::Linear),
+        Curve::Shaped(Shape::Linear) => Curve::Shaped(Shape::Step),
+        Curve::Shaped(Shape::Step) => Curve::Shaped(Shape::Bezier {
+            p: [Point { x: 0.25, y: 0.1 }, Point { x: 0.75, y: 0.9 }],
+        }),
+        Curve::Shaped(Shape::Bezier { .. }) => Curve::default(),
+    }
+}
+
+/// Subdivisions used to bake shaped segments into the native lane,
+/// matching `LANE_BAKE_SUBDIVISIONS` in the core evaluator.
+const LANE_BAKE_SUBDIVISIONS: usize = 16;
+
+fn push_lane_point(out: &mut Vec<f64>, last_time: &mut f64, time: f64, value: f64, curve: f64) {
+    if !time.is_finite() || !value.is_finite() || time <= *last_time {
+        return;
+    }
+    *last_time = time;
+    out.extend_from_slice(&[time, value, curve]);
+}
+
+/// Packs beat-space points into the native `[time, value, curve]`
+/// triples `set_automation_data` / `set_plugin_automation` consume,
+/// mirroring the core `pack_lane_triples` bake: Shortcut weights pass
+/// through exactly, Linear is shortcut weight 0, and Step/Bézier
+/// segments (driven by the left point) bake to linear sub-points so
+/// the shaped drawing survives the f32 native lane. The final point
+/// has no segment; its Shortcut weight is still written back (the
+/// native lane stores it) so untouched points round-trip byte-wise,
+/// while a shaped final point carries no segment to bake.
+pub fn pack_automation_points(
+    points: &[AutomationPoint],
+    beats_to_samples: impl Fn(f64) -> f64,
+) -> Vec<f64> {
+    let mut out = Vec::with_capacity(points.len() * 3);
+    let mut last_time = f64::NEG_INFINITY;
+    for (index, point) in points.iter().enumerate() {
+        let time = beats_to_samples(f64::from(point.beat.max(0.0))).round();
+        let value = f64::from(point.value);
+        match points.get(index + 1) {
+            None => {
+                let curve = match point.curve {
+                    Curve::Shortcut(weight) => f64::from(weight.clamp(-1.0, 1.0)),
+                    Curve::Shaped(_) => 0.0,
+                };
+                push_lane_point(&mut out, &mut last_time, time, value, curve);
+            }
+            Some(next) => {
+                let next_time = beats_to_samples(f64::from(next.beat.max(0.0))).round();
+                let next_value = f64::from(next.value);
+                match point.curve {
+                    Curve::Shortcut(weight) => push_lane_point(
+                        &mut out,
+                        &mut last_time,
+                        time,
+                        value,
+                        f64::from(weight.clamp(-1.0, 1.0)),
+                    ),
+                    Curve::Shaped(Shape::Linear) => {
+                        push_lane_point(&mut out, &mut last_time, time, value, 0.0)
+                    }
+                    Curve::Shaped(Shape::Step) | Curve::Shaped(Shape::Bezier { .. }) => {
+                        push_lane_point(&mut out, &mut last_time, time, value, 0.0);
+                        // One sample short of the segment end: the next
+                        // point owns that time, as in the core bake.
+                        let ceiling = next_time - 1.0;
+                        for subdivision in 1..LANE_BAKE_SUBDIVISIONS {
+                            let amount = subdivision as f32 / LANE_BAKE_SUBDIVISIONS as f32;
+                            let ease = f64::from(eased_amount(point.curve, amount));
+                            let baked_time = (time + (next_time - time) * f64::from(amount))
+                                .round()
+                                .min(ceiling);
+                            let baked_value = value + (next_value - value) * ease;
+                            push_lane_point(&mut out, &mut last_time, baked_time, baked_value, 0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Display name for an engine plugin-type id, mirroring the names the
@@ -1022,6 +1196,7 @@ fn parse_automation(
             Some(AutomationPoint {
                 beat: beat as f32,
                 value: point.value.clamp(min_value, max_value),
+                curve: point.curve,
             })
         })
         .collect()

@@ -115,13 +115,10 @@ impl HirariAmeApp {
                     return;
                 }
                 points.remove(index);
-                let native: Vec<f64> = points
-                    .iter()
-                    .flat_map(|point| {
-                        let time = core.beats_to_samples(f64::from(point.beat.max(0.0))) as f64;
-                        [time, f64::from(point.value), 0.0]
-                    })
-                    .collect();
+                let native =
+                    crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+                        core.beats_to_samples(beat) as f64
+                    });
                 core.begin_undo_transaction("Edit Automation");
                 let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
                     core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
@@ -145,6 +142,83 @@ impl HirariAmeApp {
                     });
                 }
                 auto_del_point.set(None);
+            });
+        let auto_curve_core = self.core.clone();
+        let auto_curve_tracks = self.tracks.clone();
+        let auto_curve_point = self.auto_point.clone();
+        let auto_curve_track = self.auto_track.clone();
+        let auto_curve_lane = self.auto_lane.clone();
+        let auto_curve_locked = self.arrange_locked.clone();
+        let auto_curve_feedback = self.transport_feedback.clone();
+        let auto_curve_button = ButtonView::new("Curve")
+            .content(View::Text("CURVE".to_owned()).font_size(10))
+            .small()
+            .tooltip(
+                "Cycle selected automation point curve shape (Shortcut / Linear / Step / Bezier)",
+            )
+            .action_id("arrange.auto_curve_cycle")
+            .secondary()
+            .on_press(move |_| {
+                if auto_curve_locked.get() {
+                    return;
+                }
+                let Some(core) = &auto_curve_core else { return };
+                let Some(index) = auto_curve_point.get() else {
+                    return;
+                };
+                let tracks = auto_curve_tracks.get();
+                let track_id = auto_curve_track.get();
+                let lane = auto_curve_lane.get();
+                let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+                    return;
+                };
+                let mut plugin_lane: Option<(u32, u32)> = None;
+                let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+                    0 => track.volume_automation.clone(),
+                    1 => track.pan_automation.clone(),
+                    lane_index => {
+                        let Some(plugin_lane_data) =
+                            track.plugin_automation.get((lane_index - 2) as usize)
+                        else {
+                            return;
+                        };
+                        plugin_lane =
+                            Some((plugin_lane_data.plugin_index, plugin_lane_data.parameter_id));
+                        plugin_lane_data.points.clone()
+                    }
+                };
+                let Some(point) = points.get_mut(index) else {
+                    return;
+                };
+                point.curve = crate::ui_shared::arrange_model::cycle_curve(point.curve);
+                let shape_name = crate::ui_shared::arrange_model::curve_shape_name(point.curve);
+                let native =
+                    crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+                        core.beats_to_samples(beat) as f64
+                    });
+                core.begin_undo_transaction("Edit Automation");
+                let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
+                    core.set_plugin_automation(track_id, plugin_index, parameter_id, native)
+                } else {
+                    core.set_automation_data(track_id, lane, native)
+                };
+                if engine_checked(accepted, "Automation edit", |msg| {
+                    auto_curve_feedback.set(Some(msg))
+                }) {
+                    let _ended = end_undo_checked(core, "Automation edit", |msg| {
+                        auto_curve_feedback.set(Some(msg))
+                    });
+                    auto_curve_tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                    auto_curve_feedback.set(Some(format!("Automation curve: {shape_name}")));
+                } else {
+                    abort_undo_checked(core, "Automation edit", |msg| {
+                        let current = auto_curve_feedback.get();
+                        auto_curve_feedback.set(Some(match current {
+                            Some(existing) => format!("{existing} · UNDO ABORT FAILED"),
+                            None => msg,
+                        }));
+                    });
+                }
             });
         let mut toolbar_items = Vec::new();
         let active_tool = self.arrange_tool.get();
@@ -316,6 +390,12 @@ impl HirariAmeApp {
                 .action_id("arrange.delete_clip")
                 .disabled(!self.can_delete_arrange_clip())
         };
+        if auto_on {
+            toolbar_items.push(
+                View::from(auto_curve_button.disabled(self.auto_point.get().is_none() || locked))
+                    .frame(Some(39), Some(32)),
+            );
+        }
         toolbar_items.push(View::from(delete).frame(Some(27), Some(32)));
         let overview_width = width.saturating_sub(608).min(280);
         if overview_width >= 100 {

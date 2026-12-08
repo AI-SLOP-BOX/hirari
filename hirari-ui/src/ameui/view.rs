@@ -2369,13 +2369,11 @@ impl HirariAmeApp {
             return;
         }
         points.remove(index);
-        let native: Vec<f64> = points
-            .iter()
-            .flat_map(|point| {
-                let time = core.beats_to_samples(f64::from(point.beat.max(0.0))) as f64;
-                [time, f64::from(point.value), 0.0]
-            })
-            .collect();
+        // Round-13 F1 third path: pack through the shared curve-preserving
+        // packer (identical to the toolbar DEL PT call), never flat 0.0.
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
         core.begin_undo_transaction("Edit Automation");
         let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
             core.set_plugin_automation(track_id, plugin_index, parameter_id, native)

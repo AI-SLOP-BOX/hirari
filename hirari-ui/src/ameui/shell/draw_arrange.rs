@@ -1890,6 +1890,8 @@ impl HirariAmeApp {
                                 }
                                 None => {
                                     points.push(crate::ui_shared::arrange_model::AutomationPoint {
+                                        curve:
+                                            hirari_core_bridge::project_contracts::Curve::default(),
                                         beat: edit.orig_beat.max(0.0),
                                         value: (edit.orig_value + edit.delta_value).clamp(
                                             if lane == 0 { 0.0 } else { -1.0 },
@@ -1916,16 +1918,28 @@ impl HirariAmeApp {
                         let y = |value: f32| {
                             top + 4.0 + inner * (1.0 - (value - min_value) / span) as f64
                         };
-                        scene.stroke(
-                            &grid,
-                            Affine::IDENTITY,
-                            color,
-                            None,
-                            &Line::new(
-                                (x_for_beat(a.beat), y(a.value)),
-                                (x_for_beat(b.beat), y(b.value)),
-                            ),
-                        );
+                        // Sample the left point's curve per segment
+                        // (Step holds then jumps at the end point,
+                        // Bézier eases) instead of a straight chord;
+                        // the final sample lands exactly on `b`.
+                        const SUBDIVISIONS: usize = 16;
+                        let mut previous = (x_for_beat(a.beat), y(a.value));
+                        for step in 1..=SUBDIVISIONS {
+                            let amount = step as f32 / SUBDIVISIONS as f32;
+                            let value = crate::ui_shared::arrange_model::automation_segment_value(
+                                a.value, b.value, amount, a.curve,
+                            );
+                            let beat = a.beat + (b.beat - a.beat) * amount;
+                            let current = (x_for_beat(beat), y(value));
+                            scene.stroke(
+                                &grid,
+                                Affine::IDENTITY,
+                                color,
+                                None,
+                                &Line::new(previous, current),
+                            );
+                            previous = current;
+                        }
                     }
                 };
             if !volume_points.is_empty() {

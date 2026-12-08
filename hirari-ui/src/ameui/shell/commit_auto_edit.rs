@@ -50,6 +50,7 @@ impl HirariAmeApp {
             }
             None => {
                 points.push(crate::ui_shared::arrange_model::AutomationPoint {
+                    curve: hirari_core_bridge::project_contracts::Curve::default(),
                     beat: edit.orig_beat.max(0.0),
                     value: (edit.orig_value + edit.delta_value).clamp(
                         match edit.lane {
@@ -67,13 +68,9 @@ impl HirariAmeApp {
             }
         }
         points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-        let native: Vec<f64> = points
-            .iter()
-            .flat_map(|point| {
-                let time = core.beats_to_samples(f64::from(point.beat.max(0.0))) as f64;
-                [time, f64::from(point.value), 0.0]
-            })
-            .collect();
+        let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
+            core.beats_to_samples(beat) as f64
+        });
         core.begin_undo_transaction("Edit Automation");
         let accepted = if let Some((plugin_index, parameter_id)) = plugin_lane {
             core.set_plugin_automation(edit.track_id, plugin_index, parameter_id, native)

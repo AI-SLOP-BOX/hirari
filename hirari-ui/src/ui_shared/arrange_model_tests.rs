@@ -710,9 +710,169 @@ fn parses_automation_points_clamped_and_filtered() {
     assert_eq!(tracks[0].volume_automation.len(), 2);
     assert_eq!(tracks[0].volume_automation[0].beat, 1.0);
     assert_eq!(tracks[0].volume_automation[0].value, 1.5);
+    assert_eq!(
+        tracks[0].volume_automation[0].curve,
+        hirari_core_bridge::project_contracts::Curve::Shortcut(0.5)
+    );
     assert_eq!(tracks[0].volume_automation[1].value, 2.0);
     assert_eq!(tracks[0].pan_automation.len(), 1);
     assert_eq!(tracks[0].pan_automation[0].value, -1.0);
+}
+
+/// Layout JSON for one track whose volume lane is the given native
+/// `[time, value, curve]` triples (48000 samples == 1 beat in tests).
+fn layout_json_from_native(native: &[f64]) -> String {
+    let points = native
+        .chunks_exact(3)
+        .map(|chunk| {
+            format!(
+                r#"{{"time":{},"value":{},"curve":{}}}"#,
+                chunk[0], chunk[1], chunk[2]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"[{{"id":7,"name":"T","type":"Audio","volume":1.0,"pan":0.0,"mute":false,"volume_automation":[{points}],"pan_automation":[]}}]"#
+    )
+}
+
+fn seeded_shaped_points() -> Vec<AutomationPoint> {
+    use hirari_core_bridge::project_contracts::{Curve, Point, Shape};
+    let json = r#"[{"id":7,"name":"T","type":"Audio","volume":1.0,"pan":0.0,"mute":false,
+        "volume_automation":[
+            {"time":48000,"value":0.5,"curve":{"kind":"step"}},
+            {"time":96000,"value":1.0,"curve":{"kind":"bezier","p":[{"x":0.25,"y":0.1},{"x":0.75,"y":0.9}]}},
+            {"time":144000,"value":1.5,"curve":0.5},
+            {"time":192000,"value":0.75,"curve":-0.25}],
+        "pan_automation":[]}]"#;
+    let tracks = parse_arrange_tracks(json, |samples| samples as f64 / 48000.0);
+    let points = tracks[0].volume_automation.clone();
+    assert_eq!(points.len(), 4);
+    assert_eq!(points[0].curve, Curve::Shaped(Shape::Step));
+    assert_eq!(
+        points[1].curve,
+        Curve::Shaped(Shape::Bezier {
+            p: [Point { x: 0.25, y: 0.1 }, Point { x: 0.75, y: 0.9 }]
+        })
+    );
+    assert_eq!(points[2].curve, Curve::Shortcut(0.5));
+    assert_eq!(points[3].curve, Curve::Shortcut(-0.25));
+    points
+}
+
+#[test]
+fn automation_points_without_curve_field_parse_as_core_default() {
+    use hirari_core_bridge::project_contracts::Curve;
+    // Older saves carry no curve field at all.
+    let json = r#"[{"id":7,"name":"T","type":"Audio","volume":1.0,"pan":0.0,"mute":false,
+        "volume_automation":[{"time":48000,"value":1.25}],
+        "pan_automation":[{"time":48000,"value":0.25}]}]"#;
+    let tracks = parse_arrange_tracks(json, |samples| samples as f64 / 48000.0);
+    assert_eq!(tracks[0].volume_automation[0].curve, Curve::Shortcut(0.0));
+    assert_eq!(tracks[0].volume_automation[0].curve, Curve::default());
+    assert_eq!(tracks[0].pan_automation[0].curve, Curve::default());
+}
+
+#[test]
+fn dragging_an_automation_point_preserves_other_points_curves() {
+    use hirari_core_bridge::project_contracts::Curve;
+    let mut points = seeded_shaped_points();
+    // Drag the third point's value (the commit path packs the whole lane).
+    points[2].value = 1.25;
+    let native = pack_automation_points(&points, |beat| beat * 48000.0);
+    let parsed = parse_arrange_tracks(&layout_json_from_native(&native), |s| s as f64 / 48000.0);
+    let lane = &parsed[0].volume_automation;
+    // Untouched Shortcut curves survive byte-identically (including the
+    // final point, whose weight the native lane stores as written).
+    let at_beat_3 = lane.iter().find(|p| p.beat == 3.0).expect("beat 3 point");
+    assert_eq!(at_beat_3.value, 1.25);
+    assert_eq!(at_beat_3.curve, Curve::Shortcut(0.5));
+    let at_beat_4 = lane.iter().find(|p| p.beat == 4.0).expect("beat 4 point");
+    assert_eq!(at_beat_4.curve, Curve::Shortcut(-0.25));
+    // The Step segment baked to held sub-points, jumping only at beat 2.
+    for point in lane.iter().filter(|p| p.beat > 1.0 && p.beat < 2.0) {
+        assert_eq!(point.value, 0.5, "step must hold until the segment end");
+    }
+    assert_eq!(lane.iter().find(|p| p.beat == 2.0).unwrap().value, 1.0);
+    // The Bézier segment baked eased: below the linear chord at beat 2.25.
+    let at_quarter = lane.iter().find(|p| p.beat == 2.25).expect("baked point");
+    let linear = 1.0 + (1.25 - 1.0) * 0.25;
+    assert!(at_quarter.value > 1.0 && at_quarter.value < linear as f32);
+}
+
+#[test]
+fn deleting_an_automation_point_preserves_survivor_curves() {
+    use hirari_core_bridge::project_contracts::Curve;
+    let mut points = seeded_shaped_points();
+    points.remove(1);
+    let native = pack_automation_points(&points, |beat| beat * 48000.0);
+    let parsed = parse_arrange_tracks(&layout_json_from_native(&native), |s| s as f64 / 48000.0);
+    let lane = &parsed[0].volume_automation;
+    assert_eq!(
+        lane.iter().find(|p| p.beat == 3.0).unwrap().curve,
+        Curve::Shortcut(0.5)
+    );
+    assert_eq!(
+        lane.iter().find(|p| p.beat == 4.0).unwrap().curve,
+        Curve::Shortcut(-0.25)
+    );
+    // Survivor Step now drives beat 1 -> 3 and still holds its value.
+    for point in lane.iter().filter(|p| p.beat > 1.0 && p.beat < 3.0) {
+        assert_eq!(point.value, 0.5);
+    }
+    assert_eq!(lane.iter().find(|p| p.beat == 3.0).unwrap().value, 1.5);
+}
+
+#[test]
+fn automation_stroke_sampling_matches_evaluator_semantics() {
+    use hirari_core_bridge::project_contracts::{Curve, Point, Shape};
+    // Step holds the left value, then jumps at the segment end.
+    let step = Curve::Shaped(Shape::Step);
+    assert_eq!(automation_segment_value(0.25, 1.75, 0.0, step), 0.25);
+    assert_eq!(automation_segment_value(0.25, 1.75, 0.99, step), 0.25);
+    assert_eq!(automation_segment_value(0.25, 1.75, 1.0, step), 1.75);
+    // Linear and Shortcut(0) are the identity; Shortcut follows the sigmoid.
+    assert_eq!(
+        automation_segment_value(0.0, 1.0, 0.37, Curve::Shaped(Shape::Linear)),
+        0.37
+    );
+    assert_eq!(eased_amount(Curve::Shortcut(0.0), 0.37), 0.37);
+    assert_eq!(eased_amount(Curve::Shortcut(1.0), 0.25), 0.34375);
+    // Bézier: endpoints exact, slow start / fast finish for the canonical ease.
+    let bezier = Curve::Shaped(Shape::Bezier {
+        p: [Point { x: 0.25, y: 0.1 }, Point { x: 0.75, y: 0.9 }],
+    });
+    assert_eq!(eased_amount(bezier, 0.0), 0.0);
+    assert_eq!(eased_amount(bezier, 1.0), 1.0);
+    assert!(
+        eased_amount(bezier, 0.25) < 0.25,
+        "slow start must sit below linear"
+    );
+    assert!(
+        eased_amount(bezier, 0.75) > 0.75,
+        "fast finish must sit above linear"
+    );
+    assert!((eased_amount(bezier, 0.5) - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn cycle_curve_walks_shortcut_linear_step_bezier() {
+    use hirari_core_bridge::project_contracts::{Curve, Point, Shape};
+    let linear = cycle_curve(Curve::Shortcut(0.5));
+    assert_eq!(linear, Curve::Shaped(Shape::Linear));
+    let step = cycle_curve(linear);
+    assert_eq!(step, Curve::Shaped(Shape::Step));
+    let bezier = cycle_curve(step);
+    assert_eq!(
+        bezier,
+        Curve::Shaped(Shape::Bezier {
+            p: [Point { x: 0.25, y: 0.1 }, Point { x: 0.75, y: 0.9 }]
+        })
+    );
+    assert_eq!(cycle_curve(bezier), Curve::default());
+    assert!(curve_shape_name(step).contains("Step"));
+    assert!(curve_shape_name(Curve::Shortcut(0.5)).contains("Shortcut"));
 }
 
 #[test]
