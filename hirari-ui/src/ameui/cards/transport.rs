@@ -436,9 +436,7 @@ mod tests {
         );
         assert_eq!(harness.app().transport_feedback.get(), None);
 
-        let loop_button = harness
-            .find_button("Loop")
-            .expect("loop toggle must paint");
+        let loop_button = harness.find_button("Loop").expect("loop toggle must paint");
         assert!(harness.click_button(loop_button).unwrap());
         assert!(harness.app().loop_enabled.get());
         assert!(core.is_loop_enabled());

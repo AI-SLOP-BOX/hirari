@@ -486,12 +486,8 @@ impl HirariAmeApp {
                 let factor = (1.0 - event.delta_y / 220.0).clamp(0.5, 2.0) as f32;
                 let q = (current * factor).clamp(eq::Q_MIN, eq::Q_MAX);
                 if let Some(normalized) = eq::to_normalized_parameter(q_id, q) {
-                    let ok = core.set_plugin_parameter(
-                        track_id,
-                        plugin_index,
-                        q_id as u32,
-                        normalized,
-                    );
+                    let ok =
+                        core.set_plugin_parameter(track_id, plugin_index, q_id as u32, normalized);
                     self.note_eq_parameter_result(ok);
                     if ok {
                         self.status.set(format!("EQ BAND {} Q {q:.2}", band + 1));
@@ -546,14 +542,13 @@ impl HirariAmeApp {
         let Some(core) = self.core.as_ref() else {
             return;
         };
-        let set = |core: &HirariCore, id: usize, raw: f32| {
-            match eq::to_normalized_parameter(id, raw) {
+        let set =
+            |core: &HirariCore, id: usize, raw: f32| match eq::to_normalized_parameter(id, raw) {
                 Some(normalized) => {
                     core.set_plugin_parameter(track_id, plugin_index, id as u32, normalized)
                 }
                 None => true,
-            }
-        };
+            };
         match target {
             EqDockTarget::Band(band) => {
                 let base = 2 + band as usize * 4;

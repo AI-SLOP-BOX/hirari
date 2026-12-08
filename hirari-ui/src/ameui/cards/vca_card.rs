@@ -31,9 +31,9 @@ impl HirariAmeApp {
                                 }
                             },
                         ) {
-                            if let Ok(groups) = HirariAmeApp::try_parse_vca_groups(
-                                &core.get_vca_snapshot_json(),
-                            ) {
+                            if let Ok(groups) =
+                                HirariAmeApp::try_parse_vca_groups(&core.get_vca_snapshot_json())
+                            {
                                 gain_groups.set(groups);
                             }
                         }
