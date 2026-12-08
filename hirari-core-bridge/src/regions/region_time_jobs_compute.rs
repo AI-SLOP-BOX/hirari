@@ -50,6 +50,7 @@ pub(in crate::region_time_jobs) fn compute_quantize(
     tempo_events: &[HirariAudioQuantizerTempoEvent],
     groove_points: &[crate::audio_quantizer::HirariAudioQuantizerGroovePoint],
     groove_length_beats: f64,
+    hitpoints: &[u64],
 ) -> Option<Vec<Vec<HirariWarpMarker>>> {
     let mut channels = Vec::new();
     let mut views = Vec::with_capacity(targets.len());
@@ -69,7 +70,27 @@ pub(in crate::region_time_jobs) fn compute_quantize(
             source_frames_per_timeline_frame: rate,
         });
     }
-    let projected = if groove_points.is_empty() {
+    let projected = if !hitpoints.is_empty() {
+        unsafe {
+            crate::audio_quantizer::hirari_audio_quantizer_build_group_warp_maps_hitpoints(
+                channels.as_ptr(),
+                channels.len(),
+                views.as_ptr(),
+                views.len(),
+                timeline_span,
+                timeline_start,
+                grid_beats,
+                strength,
+                swing,
+                sample_rate,
+                base_tempo,
+                tempo_events.as_ptr(),
+                tempo_events.len(),
+                hitpoints.as_ptr(),
+                hitpoints.len(),
+            )
+        }
+    } else if groove_points.is_empty() {
         unsafe {
             hirari_audio_quantizer_build_group_warp_maps(
                 channels.as_ptr(),
@@ -163,6 +184,7 @@ pub(in crate::region_time_jobs) fn run_job(job: Arc<Job>) {
             tempo_events,
             groove_points,
             groove_length_beats,
+            hitpoints,
         } => compute_quantize(
             targets,
             *timeline_span,
@@ -175,6 +197,7 @@ pub(in crate::region_time_jobs) fn run_job(job: Arc<Job>) {
             tempo_events,
             groove_points,
             *groove_length_beats,
+            hitpoints,
         ),
     };
     let mut slot = job

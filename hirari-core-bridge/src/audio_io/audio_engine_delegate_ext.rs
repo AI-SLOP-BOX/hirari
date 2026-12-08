@@ -1137,6 +1137,29 @@ impl crate::AudioEngine {
         }
     }
 
+    pub fn quantize_region_sync_group_hitpoints(
+        &self,
+        tid: u32,
+        rid: u32,
+        strength: f32,
+        grid_beats: f64,
+        swing: f32,
+        hitpoints: &[u64],
+    ) -> bool {
+        unsafe {
+            crate::region_time_jobs::hirari_region_quantize_sync_group_hitpoints(
+                host(self),
+                tid,
+                rid,
+                strength,
+                grid_beats,
+                swing,
+                hitpoints.as_ptr(),
+                hitpoints.len(),
+            )
+        }
+    }
+
     pub fn set_expression_map(&self, tid: u32, packed: Vec<u32>, json: String, articulation_id: u32) -> bool {
         unsafe {
             crate::expression_map_edit_host::hirari_expression_map_edit_set(

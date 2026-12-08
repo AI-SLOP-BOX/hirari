@@ -178,6 +178,7 @@ pub fn diff(command: &ValidatedCommand) -> Vec<CommandDiff> {
                 CommandAction::ExtractGroove { track_id, grid_beats, .. } => format!("extract groove from track {track_id} at {grid_beats} beat grid"),
                 CommandAction::ApplyGrooveMidi { track_id, groove_id, strength, .. } => format!("apply groove {groove_id} to MIDI on track {track_id} at strength {strength}"),
                 CommandAction::ApplyGrooveAudio { track_id, region_id, groove_id, strength, .. } => format!("apply groove {groove_id} to audio region {region_id} on track {track_id} at strength {strength}"),
+                CommandAction::QuantizeRegionSyncGroupHitpoints { track_id, region_id, strength, .. } => format!("quantize audio region {region_id} on track {track_id} to its hitpoints at strength {strength}"),
                 CommandAction::SetTrackStackGain { stack_id, master_gain } => {
                     format!("set track stack {stack_id} gain {master_gain}")
                 }
@@ -376,6 +377,7 @@ pub fn mutation_class(action: &CommandAction) -> MutationClass {
         | CommandAction::ExtractGroove { .. }
         | CommandAction::ApplyGrooveMidi { .. }
         | CommandAction::ApplyGrooveAudio { .. }
+        | CommandAction::QuantizeRegionSyncGroupHitpoints { .. }
         | CommandAction::SetTrackStackGain { .. }
         | CommandAction::SetTrackStackCollapsed { .. }
         | CommandAction::SetMidiNote { .. }

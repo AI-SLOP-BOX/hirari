@@ -478,6 +478,16 @@ pub enum CommandAction {
         #[serde(default)]
         grid_index: u8,
     },
+    QuantizeRegionSyncGroupHitpoints {
+        track_id: u32,
+        region_id: u32,
+        #[serde(default = "default_one_f32")]
+        strength: f32,
+        #[serde(default)]
+        grid_index: u8,
+        #[serde(default)]
+        swing: f32,
+    },
     SetTrackStackGain {
         stack_id: u32,
         master_gain: f32,

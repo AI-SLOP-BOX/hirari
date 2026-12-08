@@ -138,6 +138,10 @@ pub fn groove_offset_beats(
     }
 }
 
+fn hitpoints_valid(points: &[u64]) -> bool {
+    !points.is_empty() && points.windows(2).all(|pair| pair[0] < pair[1])
+}
+
 fn groove_points_valid(points: &[HirariAudioQuantizerGroovePoint], length_beats: f64) -> bool {
     (length_beats == 0.0 || (length_beats.is_finite() && length_beats > 0.0))
         && points.iter().all(|point| {
@@ -189,6 +193,7 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_warp_maps(
             tempo_events,
             tempo_event_count,
             None,
+            None,
         )
     }
 }
@@ -238,6 +243,57 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_warp_maps_groove(
             tempo_events,
             tempo_event_count,
             Some((points, groove_length_beats)),
+            None,
+        )
+    }
+}
+
+/// Hitpoints variant of [`hirari_audio_quantizer_build_group_warp_maps`]:
+/// each stored hitpoint (region-relative timeline sample) is the peak
+/// for its grid cell instead of the scanned onset. The existing
+/// `#[no_mangle]` signatures are unchanged for current callers.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_audio_quantizer_build_group_warp_maps_hitpoints(
+    channels: *const HirariAudioQuantizeChannelView,
+    channel_count: usize,
+    targets: *const HirariAudioQuantizerTargetView,
+    target_count: usize,
+    timeline_length: u64,
+    timeline_start: u64,
+    grid_beats: f64,
+    strength: f32,
+    swing: f32,
+    sample_rate: f64,
+    base_tempo: f64,
+    tempo_events: *const HirariAudioQuantizerTempoEvent,
+    tempo_event_count: usize,
+    hitpoints: *const u64,
+    hitpoint_count: usize,
+) -> *mut c_void {
+    if hitpoint_count == 0 || hitpoints.is_null() {
+        return std::ptr::null_mut();
+    }
+    let points = unsafe { std::slice::from_raw_parts(hitpoints, hitpoint_count) };
+    if !hitpoints_valid(points) {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        hirari_audio_quantizer_build_group_warp_maps_inner(
+            channels,
+            channel_count,
+            targets,
+            target_count,
+            timeline_length,
+            timeline_start,
+            grid_beats,
+            strength,
+            swing,
+            sample_rate,
+            base_tempo,
+            tempo_events,
+            tempo_event_count,
+            None,
+            Some(points),
         )
     }
 }
@@ -258,6 +314,7 @@ unsafe fn hirari_audio_quantizer_build_group_warp_maps_inner(
     tempo_events: *const HirariAudioQuantizerTempoEvent,
     tempo_event_count: usize,
     groove: Option<(&[HirariAudioQuantizerGroovePoint], f64)>,
+    hitpoints: Option<&[u64]>,
 ) -> *mut c_void {
     if channels.is_null()
         || targets.is_null()
@@ -335,6 +392,7 @@ unsafe fn hirari_audio_quantizer_build_group_warp_maps_inner(
             tempo_map,
             sample_rate,
             groove,
+            hitpoints,
         )
     };
     unsafe { crate::tempo::hirari_tempo_map_destroy(tempo_map) };
@@ -628,6 +686,7 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_map(
             tempo_map,
             sample_rate,
             None,
+            None,
         )
     }
 }
@@ -669,6 +728,48 @@ pub unsafe extern "C" fn hirari_audio_quantizer_build_group_map_groove(
             tempo_map,
             sample_rate,
             Some((points, groove_length_beats)),
+            None,
+        )
+    }
+}
+
+/// Hitpoints variant of [`hirari_audio_quantizer_build_group_map`]: each
+/// stored hitpoint is the peak for its grid cell instead of the
+/// scanned onset. Existing `#[no_mangle]` signatures unchanged.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_audio_quantizer_build_group_map_hitpoints(
+    inputs: *const *const f32,
+    channels: u32,
+    len: u64,
+    timeline_start: u64,
+    grid_beats: f64,
+    strength: f32,
+    swing: f32,
+    tempo_map: *mut c_void,
+    sample_rate: f64,
+    hitpoints: *const u64,
+    hitpoint_count: usize,
+) -> *mut c_void {
+    if hitpoint_count == 0 || hitpoints.is_null() {
+        return std::ptr::null_mut();
+    }
+    let points = unsafe { std::slice::from_raw_parts(hitpoints, hitpoint_count) };
+    if !hitpoints_valid(points) {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        hirari_audio_quantizer_build_group_map_inner(
+            inputs,
+            channels,
+            len,
+            timeline_start,
+            grid_beats,
+            strength,
+            swing,
+            tempo_map,
+            sample_rate,
+            None,
+            Some(points),
         )
     }
 }
@@ -685,6 +786,7 @@ unsafe fn hirari_audio_quantizer_build_group_map_inner(
     tempo_map: *mut c_void,
     sample_rate: f64,
     groove: Option<(&[HirariAudioQuantizerGroovePoint], f64)>,
+    hitpoints: Option<&[u64]>,
 ) -> *mut c_void {
     if inputs.is_null()
         || channels == 0
@@ -795,6 +897,14 @@ unsafe fn hirari_audio_quantizer_build_group_map_inner(
         };
         let window = ((last - first) / 8).clamp(8, 128);
         let scan_hop = ((last - first) / 32).clamp(1, 8);
+        // Hitpoint mode: the stored hitpoint inside this grid cell is
+        // the peak by definition; cells without one produce no marker.
+        let hitpoint_peak = hitpoints
+            .and_then(|points| points.iter().copied().find(|&peak| peak >= first && peak < last));
+        if hitpoints.is_some() && hitpoint_peak.is_none() {
+            grid_index += 1.0;
+            continue;
+        }
         let mut preceding_energy = 0.0;
         let mut following_energy = 0.0;
         let preceding_start = if first > window { first - window } else { 0 };
@@ -806,27 +916,32 @@ unsafe fn hirari_audio_quantizer_build_group_map_inner(
         }
         let mut strongest_onset = 0.0;
         let mut peak_sample = first;
-        let mut candidate = first;
-        while candidate < last {
-            let preceding_rms = (preceding_energy.max(0.0) / window as f64).sqrt();
-            let following_rms = (following_energy.max(0.0) / window as f64).sqrt();
-            let onset_flux = following_rms - preceding_rms;
-            if onset_flux > strongest_onset {
-                strongest_onset = onset_flux;
-                peak_sample = candidate;
-            }
-            let next = last.min(candidate + scan_hop);
-            for frame in candidate..next {
-                if frame >= window {
-                    preceding_energy -= normalized_frame_energy(frame - window);
+        if let Some(hitpoint) = hitpoint_peak {
+            peak_sample = hitpoint;
+            strongest_onset = 1.0;
+        } else {
+            let mut candidate = first;
+            while candidate < last {
+                let preceding_rms = (preceding_energy.max(0.0) / window as f64).sqrt();
+                let following_rms = (following_energy.max(0.0) / window as f64).sqrt();
+                let onset_flux = following_rms - preceding_rms;
+                if onset_flux > strongest_onset {
+                    strongest_onset = onset_flux;
+                    peak_sample = candidate;
                 }
-                preceding_energy += normalized_frame_energy(frame);
-                following_energy -= normalized_frame_energy(frame);
-                if frame <= u64::MAX - window && frame + window < len {
-                    following_energy += normalized_frame_energy(frame + window);
+                let next = last.min(candidate + scan_hop);
+                for frame in candidate..next {
+                    if frame >= window {
+                        preceding_energy -= normalized_frame_energy(frame - window);
+                    }
+                    preceding_energy += normalized_frame_energy(frame);
+                    following_energy -= normalized_frame_energy(frame);
+                    if frame <= u64::MAX - window && frame + window < len {
+                        following_energy += normalized_frame_energy(frame + window);
+                    }
                 }
+                candidate = next;
             }
-            candidate = next;
         }
         if strongest_onset >= 0.025 {
             let peak_beat = unsafe {
@@ -865,11 +980,11 @@ unsafe fn hirari_audio_quantizer_build_group_map_inner(
                 && timeline_sample > markers.last().unwrap().1
             {
                 markers.push((source_sample, timeline_sample));
-            } else if groove.is_some() {
-                // In groove mode a non-increasing warp point would make
-                // the timeline ambiguous; fail the whole map instead of
-                // silently dropping the point (the compute layer also
-                // re-checks monotonicity before publishing markers).
+            } else if groove.is_some() || hitpoints.is_some() {
+                // In groove/hitpoint mode a non-increasing warp point
+                // would make the timeline ambiguous; fail the whole
+                // map instead of silently dropping the point (the
+                // compute layer also re-checks monotonicity).
                 return std::ptr::null_mut();
             }
         }

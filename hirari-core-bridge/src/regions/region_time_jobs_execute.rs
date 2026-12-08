@@ -35,6 +35,7 @@ pub(in crate::region_time_jobs) enum JobKind {
         tempo_events: Vec<HirariAudioQuantizerTempoEvent>,
         groove_points: Vec<crate::audio_quantizer::HirariAudioQuantizerGroovePoint>,
         groove_length_beats: f64,
+        hitpoints: Vec<u64>,
     },
 }
 
@@ -460,6 +461,61 @@ pub(in crate::region_time_jobs) fn quantize_with_groove(
     groove_points: Vec<crate::audio_quantizer::HirariAudioQuantizerGroovePoint>,
     groove_length_beats: f64,
 ) -> bool {
+    quantize_with_mode(
+        ops,
+        host,
+        track_id,
+        region_id,
+        strength,
+        grid_beats,
+        swing,
+        groove_points,
+        groove_length_beats,
+        Vec::new(),
+    )
+}
+
+/// Hitpoint variant: `hitpoints` are region-relative timeline samples
+/// (snapshot-style); when non-empty they become the peaks for their
+/// grid cells in the worker compute instead of scanned onsets.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::region_time_jobs) fn quantize_with_hitpoints(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    strength: f32,
+    grid_beats: f64,
+    swing: f32,
+    hitpoints: Vec<u64>,
+) -> bool {
+    quantize_with_mode(
+        ops,
+        host,
+        track_id,
+        region_id,
+        strength,
+        grid_beats,
+        swing,
+        Vec::new(),
+        0.0,
+        hitpoints,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_with_mode(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    strength: f32,
+    grid_beats: f64,
+    swing: f32,
+    groove_points: Vec<crate::audio_quantizer::HirariAudioQuantizerGroovePoint>,
+    groove_length_beats: f64,
+    hitpoints: Vec<u64>,
+) -> bool {
     if !groove_points.is_empty() {
         let valid_length = groove_length_beats == 0.0
             || (groove_length_beats.is_finite()
@@ -475,6 +531,11 @@ pub(in crate::region_time_jobs) fn quantize_with_groove(
             return false;
         }
     }
+    if !hitpoints.is_empty()
+        && (hitpoints[0] == 0 || !hitpoints.windows(2).all(|pair| pair[0] < pair[1]))
+    {
+        return false;
+    }
     if !regions_quantize_available(ops)
         || !hirari_audio_quantizer_settings_validate(
             track_id, region_id, strength, grid_beats, swing,
@@ -485,6 +546,15 @@ pub(in crate::region_time_jobs) fn quantize_with_groove(
     let Some(capture) = collect_quantize_targets(ops, host, track_id, region_id) else {
         return false;
     };
+    // Hitpoint quantize rewrites warp markers from the hitpoint map;
+    // refuse to clobber manual warps (grid quantize replaces them by
+    // design, hitpoint quantize must not destroy them silently).
+    if !hitpoints.is_empty() {
+        match warp_markers_of(ops, host, track_id, region_id) {
+            Some(markers) if markers.is_empty() => {}
+            _ => return false,
+        }
+    }
     let source_state = capture.targets[capture.source_index].state;
     let timeline_span = source_state.len;
     if capture.targets.is_empty()
@@ -539,6 +609,7 @@ pub(in crate::region_time_jobs) fn quantize_with_groove(
             tempo_events,
             groove_points,
             groove_length_beats,
+            hitpoints,
         },
         after: Mutex::new(None),
     });

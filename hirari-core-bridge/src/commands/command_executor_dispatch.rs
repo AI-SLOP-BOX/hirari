@@ -518,6 +518,9 @@ pub(super) fn execute_action(
             CommandAction::ApplyGrooveAudio { track_id, region_id, groove_id, strength, grid_index } => {
                 native_result(core.quantize_region_sync_group_with_groove_diagnostic_json(*track_id, *region_id, *groove_id, *strength, *grid_index))
             }
+            CommandAction::QuantizeRegionSyncGroupHitpoints { track_id, region_id, strength, grid_index, swing } => {
+                native_result(core.quantize_region_sync_group_with_hitpoints_diagnostic_json(*track_id, *region_id, *strength, *grid_index, *swing))
+            }
             CommandAction::DetectRegionHitpoints { track_id, region_id, threshold, min_distance_samples } => {
                 native_result(core.detect_region_hitpoints_diagnostic_json(*track_id, *region_id, *threshold, *min_distance_samples as usize))
             }

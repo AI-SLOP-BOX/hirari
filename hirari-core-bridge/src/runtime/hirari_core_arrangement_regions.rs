@@ -707,6 +707,115 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Hitpoints variant of [`Self::quantize_region_sync_group`]: the
+    /// region's stored hitpoints (converted to timeline offsets) are
+    /// the peaks for their grid cells. Refuses with no hitpoints,
+    /// warped/looped/reversed regions, or existing warp markers.
+    pub fn quantize_region_sync_group_with_hitpoints(
+        &self,
+        tid: u32,
+        rid: u32,
+        strength: f32,
+        grid_index: u8,
+        swing: f32,
+    ) -> bool {
+        if tid == 0
+            || rid == 0
+            || !strength.is_finite()
+            || !(0.0..=1.0).contains(&strength)
+            || !swing.is_finite()
+            || !(-1.0..=1.0).contains(&swing)
+        {
+            return false;
+        }
+        const GRID_BEATS: [f64; 13] = [
+            1.0,
+            0.5,
+            0.25,
+            0.125,
+            0.0625,
+            2.0 / 3.0,
+            1.0 / 3.0,
+            1.0 / 6.0,
+            1.0 / 12.0,
+            1.5,
+            0.75,
+            0.375,
+            0.1875,
+        ];
+        let Some(grid_beats) = GRID_BEATS.get(grid_index as usize).copied() else {
+            return false;
+        };
+        let Some(offsets) = self.hitpoint_timeline_offsets(tid, rid) else {
+            return false;
+        };
+        self.engine_opt().is_some_and(|engine| {
+            engine.quantize_region_sync_group_hitpoints(
+                tid,
+                rid,
+                strength,
+                grid_beats,
+                swing,
+                &offsets,
+            )
+        })
+    }
+
+    pub fn quantize_region_sync_group_with_hitpoints_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        strength: f32,
+        grid_index: u8,
+        swing: f32,
+    ) -> String {
+        if tid == 0
+            || rid == 0
+            || !strength.is_finite()
+            || !(0.0..=1.0).contains(&strength)
+            || !swing.is_finite()
+            || !(-1.0..=1.0).contains(&swing)
+            || grid_index > 12
+        {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_hitpoint_quantize",
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string();
+        }
+        if self.hitpoint_timeline_offsets(tid, rid).is_none() {
+            return serde_json::json!({
+                "ok": false,
+                "code": "hitpoints_required",
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string();
+        }
+        if !self.quantize_region_sync_group_with_hitpoints(tid, rid, strength, grid_index, swing) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "hitpoint_quantize_rejected",
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "quantize_region_sync_group_hitpoints",
+            "track_id": tid,
+            "region_id": rid,
+            "grid_index": grid_index,
+        })
+        .to_string()
+    }
+
     pub fn region_quantize_status(&self, tid: u32, rid: u32) -> u8 {
         self.engine_opt()
             .map_or(0, |engine| engine.region_quantize_status(tid, rid))

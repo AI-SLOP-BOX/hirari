@@ -613,3 +613,86 @@
                 && pair[1].timeline_sample > pair[0].timeline_sample
         }), "warp points must strictly increase in both coordinates: {markers:?}");
     }
+
+    #[test]
+    fn hitpoint_quantize_pulls_hitpoints_to_the_grid() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let fixture = Fixture::new(vec![track(
+            1,
+            vec![region(2, state(0, 8192, 0), pattern(8192, 512))],
+        )]);
+        let ops = fixture.ops;
+
+        // Non-strictly-increasing hitpoints are refused up front.
+        assert!(!quantize_with_hitpoints(
+            &ops,
+            fixture.host,
+            1,
+            2,
+            1.0,
+            0.25,
+            0.0,
+            vec![4_000, 4_000],
+        ));
+        assert_eq!(status_of(quantize_registry(), fixture.host, region_key(1, 2)), 0);
+
+        assert!(quantize_with_hitpoints(
+            &ops,
+            fixture.host,
+            1,
+            2,
+            1.0,
+            0.25,
+            0.0,
+            vec![4_000],
+        ));
+        assert_eq!(
+            fixture.wait(quantize_registry(), region_key(1, 2)),
+            STATUS_READY,
+            "hitpoint quantize must reach READY, not fail on monotonicity"
+        );
+        assert!(quantize_finalize(&ops, fixture.host, 1, 2));
+
+        let inner = fixture.inner();
+        let markers = &inner.tracks[0].regions[0].markers;
+        assert!(
+            markers.iter().any(|marker| {
+                marker.source_sample == 4_000 && marker.timeline_sample != 4_000
+            }),
+            "the hitpoint at 4000 must be pulled toward its grid line: {markers:?}"
+        );
+        assert_eq!(
+            (markers.last().unwrap().source_sample, markers.last().unwrap().timeline_sample),
+            (8192, 8192),
+            "the far endpoint must be forced"
+        );
+        assert!(markers.windows(2).all(|pair| {
+            pair[1].source_sample > pair[0].source_sample
+                && pair[1].timeline_sample > pair[0].timeline_sample
+        }), "warp points must strictly increase in both coordinates: {markers:?}");
+    }
+
+    #[test]
+    fn hitpoint_quantize_refuses_regions_with_existing_warp_markers() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let mut warped = region(2, state(0, 8192, 0), pattern(8192, 512));
+        warped.markers = vec![HirariWarpMarker {
+            source_sample: 100,
+            timeline_sample: 100,
+            ..Default::default()
+        }];
+        let fixture = Fixture::new(vec![track(1, vec![warped])]);
+
+        assert!(!quantize_with_hitpoints(
+            &fixture.ops,
+            fixture.host,
+            1,
+            2,
+            1.0,
+            0.25,
+            0.0,
+            vec![4_000],
+        ));
+        assert_eq!(status_of(quantize_registry(), fixture.host, region_key(1, 2)), 0);
+        assert!(fixture.inner().applied.is_empty());
+    }

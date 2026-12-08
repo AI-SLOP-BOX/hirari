@@ -236,6 +236,44 @@ impl HirariAmeApp {
                         });
                     groove_row.push(quantize_groove_button.into());
                 }
+                // Hitpoint quantize needs no template selection: the
+                // peaks are the clip's own stored hitpoints.
+                let hitpoint_count = self
+                    .core
+                    .as_ref()
+                    .map(|core| core.region_hitpoints(track_id, clip_id as u32).len())
+                    .unwrap_or(0);
+                let hitpoint_core = self.core.clone();
+                let hitpoint_refresh = self.tracks.clone();
+                let hitpoint_feedback = self.transport_feedback.clone();
+                let hitpoint_strength = self.flex_quantize_strength.clone();
+                let hitpoint_grid = self.flex_quantize_grid.clone();
+                let hitpoint_swing = self.flex_quantize_swing.clone();
+                let quantize_hitpoints_button = ButtonView::new("QUANTIZE HITPOINTS")
+                    .action_id("flex.quantize_hitpoints")
+                    .secondary()
+                    .disabled(self.core.is_none() || hitpoint_count == 0)
+                    .tooltip("Quantize this clip's sync group to its stored hitpoints")
+                    .on_press(move |_| {
+                        if let Some(core) = &hitpoint_core {
+                            let report = hitpoint_feedback.clone();
+                            if engine_checked(
+                                core.quantize_region_sync_group_with_hitpoints(
+                                    track_id,
+                                    clip_id as u32,
+                                    hitpoint_strength.get(),
+                                    hitpoint_grid.get() as u8,
+                                    hitpoint_swing.get(),
+                                ),
+                                "Quantize hitpoints",
+                                move |msg| report.set(Some(msg)),
+                            ) {
+                                hitpoint_refresh
+                                    .set(HirariAmeApp::read_arrange_tracks(&core));
+                            }
+                        }
+                    });
+                groove_row.push(quantize_hitpoints_button.into());
                 View::Card(vec![View::VStack(vec![
                     View::HStack(vec![icon("pitch"), View::Text("FLEX & PITCH".to_owned())]),
                     View::HStack(vec![

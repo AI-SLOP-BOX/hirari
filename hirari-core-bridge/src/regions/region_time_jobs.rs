@@ -244,6 +244,44 @@ pub unsafe extern "C" fn hirari_region_quantize_sync_group_groove(
     )
 }
 
+/// Hitpoints variant of [`hirari_region_quantize_sync_group`]: the
+/// stored hitpoints (region-relative timeline samples) are the peaks
+/// for their grid cells instead of scanned onsets. The existing
+/// `#[no_mangle]` signatures are unchanged.
+///
+/// # Safety
+/// `host` must be the handle the installed region host ops expect, and
+/// `hitpoints` must be valid for `hitpoint_count` reads.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_region_quantize_sync_group_hitpoints(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    strength: f32,
+    grid_beats: f64,
+    swing: f32,
+    hitpoints: *const u64,
+    hitpoint_count: usize,
+) -> bool {
+    if hitpoint_count == 0 || hitpoints.is_null() {
+        return false;
+    }
+    let points: Vec<u64> = unsafe { std::slice::from_raw_parts(hitpoints, hitpoint_count) }.to_vec();
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    quantize_with_hitpoints(
+        &ops,
+        host,
+        track_id,
+        region_id,
+        strength,
+        grid_beats,
+        swing,
+        points,
+    )
+}
+
 /// # Safety
 /// `host` must be the handle the installed region host ops expect.
 #[no_mangle]

@@ -148,6 +148,40 @@ impl HirariCore {
             .unwrap_or_default()
     }
 
+    /// Region-relative timeline offsets for the stored hitpoints, for
+    /// the hitpoint quantize feed. `None` when the region refuses
+    /// (missing, looped/reversed/warped, existing warp markers — the
+    /// quantize would clobber manual warps — or no interior points).
+    pub(crate) fn hitpoint_timeline_offsets(&self, tid: u32, rid: u32) -> Option<Vec<u64>> {
+        let window = self.hitpoint_region_window(tid, rid)?;
+        if window.unsupported() || window.has_warp_markers {
+            return None;
+        }
+        let timeline_rate = self.get_sample_rate();
+        if !(timeline_rate > 0.0) || !(window.source_sample_rate > 0.0) {
+            return None;
+        }
+        let spf = window.source_sample_rate / timeline_rate;
+        if !spf.is_finite() || spf <= 0.0 {
+            return None;
+        }
+        let mut offsets: Vec<u64> = self
+            .region_hitpoints(tid, rid)
+            .iter()
+            .map(|hitpoint| {
+                (hitpoint.source_sample.saturating_sub(window.source_offset) as f64 / spf)
+                    .round() as u64
+            })
+            .filter(|&offset| offset > 0 && offset < window.len)
+            .collect();
+        offsets.dedup();
+        if offsets.is_empty() {
+            None
+        } else {
+            Some(offsets)
+        }
+    }
+
     pub fn hitpoints_json(&self) -> String {
         self.hitpoints
             .lock()

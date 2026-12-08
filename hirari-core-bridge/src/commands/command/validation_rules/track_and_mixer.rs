@@ -429,6 +429,24 @@ fn validate_track_and_mixer_action(action: &CommandAction) -> Result<(), String>
                         return Err("groove audio apply parameters are out of range".into());
                     }
                 }
+                CommandAction::QuantizeRegionSyncGroupHitpoints {
+                    track_id,
+                    region_id,
+                    strength,
+                    grid_index,
+                    swing,
+                } => {
+                    if *track_id == 0
+                        || *region_id == 0
+                        || !strength.is_finite()
+                        || !(0.0..=1.0).contains(strength)
+                        || !swing.is_finite()
+                        || !(-1.0..=1.0).contains(swing)
+                        || *grid_index > 12
+                    {
+                        return Err("hitpoint quantize parameters are out of range".into());
+                    }
+                }
                 CommandAction::SetTrackStackGain { master_gain, .. } => {
                     if !master_gain.is_finite() || !(0.0..=2.0).contains(master_gain) {
                         return Err("track stack gain is outside 0..=2".into());
