@@ -609,12 +609,72 @@ impl HirariAmeApp {
     /// cell directly; the poll cadence (30 Hz) is acceptable for a
     /// drag preview. The piano pointer, by contrast, bumps its
     /// revision directly in `on_piano_pointer` (A3-1).
+    ///
+    /// Round 10 extends the same treatment to the other arrange
+    /// painter inputs (trim/marquee/auto-edit/arranger/warp drags,
+    /// mixer peaks, playing) whose seen-state has no `dirty_*` cell;
+    /// see `FreshDims`. The note/clip selections are XOR folds now
+    /// (R11), so a middle-member swap bumps too.
     pub(in crate::ameui) fn refresh_canvas_scene_revisions(&mut self) {
         if self.project_transition_active() {
             return;
         }
         let selected_notes = self.selected_notes.get();
         let selected_clips = self.selected_clips.get();
+        // Round-10 dims with no dedicated `dirty_*` cell (see
+        // `FreshDims`): computed live here, seen-state kept beside
+        // this snapshot in the thread-local side table.
+        let fresh = FreshDims {
+            trim: (
+                self.trim_clip,
+                self.trim_clip
+                    .map(|_| beats_milli(self.trim_delta_beats))
+                    .unwrap_or(0),
+            ),
+            marquee: self
+                .arrange_marquee
+                .map(|(x1, y1, x2, y2)| (px_milli(x1), px_milli(y1), px_milli(x2), px_milli(y2))),
+            auto_edit: match &self.auto_edit {
+                Some(edit) => (
+                    edit.track_id,
+                    edit.lane,
+                    edit.point_index,
+                    beats_milli(edit.delta_beats),
+                    value_milli(edit.delta_value),
+                ),
+                None => (0, 0, None, 0, 0),
+            },
+            arranger_drag: match &self.arranger_lane_drag {
+                Some(drag) => (
+                    drag.edge,
+                    beats_milli(drag.start_beat),
+                    beats_milli(drag.end_beat),
+                ),
+                None => (0, 0, 0),
+            },
+            warp: match &self.warp_working {
+                Some(drag) => (Some((drag.track_id, drag.clip_id)), drag.hitpoint_mode),
+                None => (None, false),
+            },
+            move_destination: if self.move_clip.is_some() {
+                self.move_destination
+            } else {
+                None
+            },
+            move_copy: self.move_clip.is_some() && self.move_copy,
+            mixer_peaks: {
+                let peaks = self.mixer_peaks.get();
+                (
+                    peaks
+                        .iter()
+                        .map(|level| (level * 1000.0).round() as i64)
+                        .sum(),
+                    peaks.len(),
+                )
+            },
+            playing: self.playing.get(),
+        };
+        let seen_fresh = seen_fresh_dims(self);
         let current = SceneSnapshot {
             playhead: self.playhead_beats.get(),
             zoom: self.arrange_zoom.get(),
@@ -626,19 +686,22 @@ impl HirariAmeApp {
             note_selection: (
                 self.selected_note.get(),
                 selected_notes.len(),
-                selected_notes.first().copied(),
-                selected_notes.last().copied(),
+                // XOR fold of every selected index (round 10 R11):
+                // a middle-member swap with the same len/first/last
+                // still changes the fold.
+                selected_notes
+                    .iter()
+                    .fold(0usize, |fold, index| fold ^ *index),
             ),
             cycle: (self.cycle_start_beats.get(), self.cycle_end_beats.get()),
-            selected_clips: (
-                selected_clips.len(),
-                selected_clips.first().map(|clip| clip.1),
-            ),
+            selected_clips: (selected_clips.len(), xor_fold_clips(&selected_clips)),
             move_drag: (
                 self.move_clip,
                 self.move_clip
                     .map(|_| beats_milli(self.move_delta_beats))
                     .unwrap_or(0),
+                fresh.move_destination,
+                fresh.move_copy,
             ),
             slip_drag: (
                 self.slip_clip,
@@ -646,7 +709,18 @@ impl HirariAmeApp {
                     .map(|_| beats_milli(self.slip_delta_beats))
                     .unwrap_or(0),
             ),
+            piano_track: self.piano_track.get(),
+            playing: fresh.playing,
+            trim: fresh.trim,
+            marquee: fresh.marquee,
+            auto_edit: fresh.auto_edit,
+            arranger_drag: fresh.arranger_drag,
+            warp: fresh.warp,
+            mixer_peaks: fresh.mixer_peaks,
         };
+        let seen_note_selection = self.dirty_note_selection.get();
+        let seen_selected_clips = self.dirty_selected_clips.get();
+        let seen_move_drag = self.dirty_move_drag.get();
         let seen = SceneSnapshot {
             playhead: self.dirty_playhead.get(),
             zoom: self.dirty_zoom.get(),
@@ -655,11 +729,33 @@ impl HirariAmeApp {
             piano: self.dirty_piano.get(),
             layout: self.dirty_layout_seen.get(),
             drum_mode: self.dirty_drum_mode.get(),
-            note_selection: self.dirty_note_selection.get(),
+            // The cell's last two slots now carry the round-10 XOR
+            // fold (see the store below); slot three is the fold.
+            note_selection: (
+                seen_note_selection.0,
+                seen_note_selection.1,
+                seen_note_selection.2.unwrap_or(usize::MAX),
+            ),
             cycle: self.dirty_cycle.get(),
-            selected_clips: self.dirty_selected_clips.get(),
-            move_drag: self.dirty_move_drag.get(),
+            selected_clips: (
+                seen_selected_clips.0,
+                seen_selected_clips.1.unwrap_or(i32::MAX),
+            ),
+            move_drag: (
+                seen_move_drag.0,
+                seen_move_drag.1,
+                seen_fresh.move_destination,
+                seen_fresh.move_copy,
+            ),
             slip_drag: self.dirty_slip_drag.get(),
+            piano_track: self.dirty_piano.get().0,
+            playing: seen_fresh.playing,
+            trim: seen_fresh.trim,
+            marquee: seen_fresh.marquee,
+            auto_edit: seen_fresh.auto_edit,
+            arranger_drag: seen_fresh.arranger_drag,
+            warp: seen_fresh.warp,
+            mixer_peaks: seen_fresh.mixer_peaks,
         };
         let (arrange_changed, piano_changed) = scene_revision_bumps(&seen, &current);
         if arrange_changed {
@@ -677,11 +773,19 @@ impl HirariAmeApp {
         self.dirty_piano.set(current.piano);
         self.dirty_layout_seen.set(current.layout);
         self.dirty_drum_mode.set(current.drum_mode);
-        self.dirty_note_selection.set(current.note_selection);
+        self.dirty_note_selection.set((
+            current.note_selection.0,
+            current.note_selection.1,
+            Some(current.note_selection.2),
+            Some(current.note_selection.2),
+        ));
         self.dirty_cycle.set(current.cycle);
-        self.dirty_selected_clips.set(current.selected_clips);
-        self.dirty_move_drag.set(current.move_drag);
+        self.dirty_selected_clips
+            .set((current.selected_clips.0, Some(current.selected_clips.1)));
+        self.dirty_move_drag
+            .set((current.move_drag.0, current.move_drag.1));
         self.dirty_slip_drag.set(current.slip_drag);
+        store_seen_fresh_dims(self, &fresh);
     }
 }
 
@@ -757,10 +861,14 @@ impl HirariAmeApp {
 /// Live inputs the arrange/piano canvas scenes are drawn from, as
 /// compared against the last seen snapshot (the old dirty-query cells).
 /// The round-9 A3 fields are cheap tuples: the note selection is the
-/// primary index plus the extras' len/first/last, the multi-clip
-/// selection is len + first clip id, and each drag preview is the
-/// dragged clip plus its beat delta rounded to 1e-3 (zeroed while
-/// inactive, so a stale delta alone never bumps).
+/// primary index plus the extras' len/XOR-fold, the multi-clip
+/// selection is len + XOR-folded member ids, and each drag preview is
+/// the dragged clip plus its beat delta rounded to 1e-3 (zeroed while
+/// inactive, so a stale delta alone never bumps). Round 10 adds the
+/// remaining arrange painter inputs in the same milli style: trim
+/// drag, marquee rect (px * 1e3), automation edit, arranger-lane
+/// drag, warp presence/mode, mixer-peak sum, piano track and the
+/// playing flag.
 #[derive(Clone)]
 struct SceneSnapshot {
     playhead: f64,
@@ -770,11 +878,92 @@ struct SceneSnapshot {
     piano: (u32, u64),
     layout: u64,
     drum_mode: bool,
-    note_selection: (Option<usize>, usize, Option<usize>, Option<usize>),
+    note_selection: (Option<usize>, usize, usize),
     cycle: (f32, f32),
-    selected_clips: (usize, Option<i32>),
-    move_drag: (Option<(u32, i32)>, i32),
+    selected_clips: (usize, i32),
+    move_drag: (Option<(u32, i32)>, i32, Option<u32>, bool),
     slip_drag: (Option<(u32, i32)>, i32),
+    piano_track: u32,
+    playing: bool,
+    trim: (Option<(u32, i32)>, i32),
+    marquee: Option<(i32, i32, i32, i32)>,
+    auto_edit: (u32, u32, Option<usize>, i32, i32),
+    arranger_drag: (u8, i32, i32),
+    warp: (Option<(u32, i32)>, bool),
+    mixer_peaks: (i64, usize),
+}
+
+/// Round-10 seen state for the dims that have no dedicated `dirty_*`
+/// cell in `mod.rs` (the struct definition sits outside this change's
+/// ownership): trim/marquee/auto-edit/arranger/warp drags, the move
+/// destination/copy folded into `move_drag`, mixer peaks and
+/// `playing`. Kept in a thread-local side table keyed by the app's
+/// address and validated against its scene revisions (a reused
+/// address starts at revision 0, below any stored post-poll pair, so
+/// it reads as the sentinel and bumps on its first poll).
+#[derive(Clone)]
+struct FreshDims {
+    trim: (Option<(u32, i32)>, i32),
+    marquee: Option<(i32, i32, i32, i32)>,
+    auto_edit: (u32, u32, Option<usize>, i32, i32),
+    arranger_drag: (u8, i32, i32),
+    warp: (Option<(u32, i32)>, bool),
+    move_destination: Option<u32>,
+    move_copy: bool,
+    mixer_peaks: (i64, usize),
+    playing: bool,
+}
+
+impl FreshDims {
+    fn sentinel() -> Self {
+        Self {
+            trim: (Some((u32::MAX, i32::MAX)), i32::MAX),
+            marquee: Some((i32::MAX, i32::MAX, i32::MAX, i32::MAX)),
+            auto_edit: (u32::MAX, u32::MAX, Some(usize::MAX), i32::MAX, i32::MAX),
+            arranger_drag: (u8::MAX, i32::MAX, i32::MAX),
+            warp: (Some((u32::MAX, i32::MAX)), false),
+            move_destination: Some(u32::MAX),
+            move_copy: true,
+            mixer_peaks: (i64::MAX, usize::MAX),
+            playing: true,
+        }
+    }
+}
+
+thread_local! {
+    static SCENE_SEEN_FRESH: std::cell::RefCell<
+        std::collections::HashMap<usize, (u64, u64, FreshDims)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn seen_fresh_dims(app: &HirariAmeApp) -> FreshDims {
+    let key = app as *const HirariAmeApp as usize;
+    SCENE_SEEN_FRESH.with(|cell| {
+        let seen = cell.borrow();
+        match seen.get(&key) {
+            Some((arrange, piano, dims))
+                if *arrange <= app.arrange_scene_revision.get()
+                    && *piano <= app.piano_scene_revision.get() =>
+            {
+                dims.clone()
+            }
+            _ => FreshDims::sentinel(),
+        }
+    })
+}
+
+fn store_seen_fresh_dims(app: &HirariAmeApp, dims: &FreshDims) {
+    let key = app as *const HirariAmeApp as usize;
+    SCENE_SEEN_FRESH.with(|cell| {
+        cell.borrow_mut().insert(
+            key,
+            (
+                app.arrange_scene_revision.get(),
+                app.piano_scene_revision.get(),
+                dims.clone(),
+            ),
+        );
+    });
 }
 
 /// Beat delta at 1e-3 resolution for drag-preview comparison.
@@ -782,11 +971,35 @@ fn beats_milli(beats: f32) -> i32 {
     (beats * 1000.0).round() as i32
 }
 
+/// Pixel coordinate at 1e-3 resolution for marquee comparison.
+fn px_milli(px: f64) -> i32 {
+    (px * 1000.0).round() as i32
+}
+
+/// Automation value delta at 1e-3 resolution for edit comparison.
+fn value_milli(value: f32) -> i32 {
+    (value * 1000.0).round() as i32
+}
+
+/// XOR fold of multi-selected clip ids (round 10 R11): the track id
+/// rides in the high bits so the same clip id on another track still
+/// folds differently, and a middle-member swap changes the fold even
+/// when len and endpoints are unchanged.
+fn xor_fold_clips(clips: &[(u32, i32)]) -> i32 {
+    clips.iter().fold(0, |fold, &(track_id, clip_id)| {
+        fold ^ clip_id ^ (track_id as i32).rotate_left(16)
+    })
+}
+
 /// Which scene revisions must bump moving from `seen` to `current`. The
 /// arrange scene depends on playhead/zoom/scroll/selection/layout plus
 /// (round 9 A3) the cycle range, the multi-clip selection and the
-/// move/slip drag previews; the piano scene (and notation, which
-/// shares its revision cell even though it draws no playhead) on
+/// move/slip drag previews, and (round 10) the trim/marquee/
+/// auto-edit/arranger/warp drag previews, the move destination/copy
+/// folded into `move_drag`, the mixer-peak sum (so the stopped meter
+/// decay keeps bumping until it reaches zero), the piano track and
+/// the playing flag; the piano scene (and notation, which shares its
+/// revision cell even though it draws no playhead) on
 /// playhead/track/note-counter/layout plus drum mode and the note
 /// selection — layout included because notes are republished with
 /// arrangement refreshes.
@@ -800,6 +1013,14 @@ fn scene_revision_bumps(seen: &SceneSnapshot, current: &SceneSnapshot) -> (bool,
         || seen.selected_clips != current.selected_clips
         || seen.move_drag != current.move_drag
         || seen.slip_drag != current.slip_drag
+        || seen.piano_track != current.piano_track
+        || seen.playing != current.playing
+        || seen.trim != current.trim
+        || seen.marquee != current.marquee
+        || seen.auto_edit != current.auto_edit
+        || seen.arranger_drag != current.arranger_drag
+        || seen.warp != current.warp
+        || seen.mixer_peaks != current.mixer_peaks
         || layout_changed;
     let piano_changed = seen.playhead != current.playhead
         || seen.piano != current.piano
@@ -1098,7 +1319,7 @@ const HOLD_TEST_FALL: f32 = 0.30 * 0.033;
 
 #[cfg(test)]
 mod scene_revision_tests {
-    use super::{scene_revision_bumps, SceneSnapshot};
+    use super::{scene_revision_bumps, xor_fold_clips, SceneSnapshot};
 
     fn snapshot() -> SceneSnapshot {
         SceneSnapshot {
@@ -1109,11 +1330,22 @@ mod scene_revision_tests {
             piano: (3, 7),
             layout: 9,
             drum_mode: false,
-            note_selection: (Some(4), 2, Some(4), Some(6)),
+            // (primary, len, XOR fold): 4 ^ 6 = 2.
+            note_selection: (Some(4), 2, 4 ^ 6),
             cycle: (0.0, 8.0),
-            selected_clips: (1, Some(2)),
-            move_drag: (None, 0),
+            // (len, XOR fold): the single clip (1, 2) folds to
+            // 2 ^ (1 << 16) = 65538.
+            selected_clips: (1, xor_fold_clips(&[(1, 2)])),
+            move_drag: (None, 0, None, false),
             slip_drag: (None, 0),
+            piano_track: 3,
+            playing: false,
+            trim: (None, 0),
+            marquee: None,
+            auto_edit: (0, 0, None, 0, 0),
+            arranger_drag: (0, 0, 0),
+            warp: (None, false),
+            mixer_peaks: (0, 0),
         }
     }
 
@@ -1148,10 +1380,18 @@ mod scene_revision_tests {
     }
 
     #[test]
-    fn piano_inputs_do_not_bump_arrange() {
+    fn piano_counter_bumps_piano_only_but_track_change_bumps_both() {
+        // Round 10 revision: the piano *counter* still leaves arrange
+        // alone, but the piano *track* is now an arrange dim too (the
+        // arrange painter reads it), so a track switch bumps both.
         let mut edited = snapshot();
         edited.piano = (3, 8);
         assert_eq!(scene_revision_bumps(&snapshot(), &edited), (false, true));
+
+        let mut retracked = snapshot();
+        retracked.piano = (9, 7);
+        retracked.piano_track = 9;
+        assert_eq!(scene_revision_bumps(&snapshot(), &retracked), (true, true));
     }
 
     #[test]
@@ -1165,22 +1405,30 @@ mod scene_revision_tests {
     fn note_selection_changes_bump_piano_only() {
         // Primary index moves.
         let mut primary = snapshot();
-        primary.note_selection = (Some(6), 2, Some(4), Some(6));
+        primary.note_selection = (Some(6), 2, 4 ^ 6);
         assert_eq!(scene_revision_bumps(&snapshot(), &primary), (false, true));
 
-        // Extras grow (len + last move).
+        // Extras grow (len + fold move).
         let mut grown = snapshot();
-        grown.note_selection = (Some(4), 3, Some(4), Some(8));
+        grown.note_selection = (Some(4), 3, 4 ^ 6 ^ 8);
         assert_eq!(scene_revision_bumps(&snapshot(), &grown), (false, true));
 
-        // Same len, different membership (first/last move).
+        // Same len, different membership (fold moves).
         let mut shifted = snapshot();
-        shifted.note_selection = (Some(5), 2, Some(5), Some(7));
+        shifted.note_selection = (Some(5), 2, 5 ^ 7);
         assert_eq!(scene_revision_bumps(&snapshot(), &shifted), (false, true));
+
+        // Middle swap (R11): same primary/len/endpoints, different
+        // middle member — only the XOR fold sees it.
+        let mut middle_a = snapshot();
+        middle_a.note_selection = (Some(4), 3, 4 ^ 6 ^ 8);
+        let mut middle_b = snapshot();
+        middle_b.note_selection = (Some(4), 3, 4 ^ 5 ^ 8);
+        assert_eq!(scene_revision_bumps(&middle_a, &middle_b), (false, true));
 
         // Selection clears entirely.
         let mut cleared = snapshot();
-        cleared.note_selection = (None, 0, None, None);
+        cleared.note_selection = (None, 0, 0);
         assert_eq!(scene_revision_bumps(&snapshot(), &cleared), (false, true));
     }
 
@@ -1195,32 +1443,125 @@ mod scene_revision_tests {
     fn selected_clips_change_bumps_arrange_only() {
         // Multi-selection grows.
         let mut grown = snapshot();
-        grown.selected_clips = (2, Some(2));
+        grown.selected_clips = (2, xor_fold_clips(&[(1, 2), (1, 5)]));
         assert_eq!(scene_revision_bumps(&snapshot(), &grown), (true, false));
 
-        // Same size, different first clip.
+        // Same size, different clip.
         let mut shifted = snapshot();
-        shifted.selected_clips = (1, Some(9));
+        shifted.selected_clips = (1, xor_fold_clips(&[(1, 9)]));
         assert_eq!(scene_revision_bumps(&snapshot(), &shifted), (true, false));
+
+        // Middle swap (R11): same len/endpoints, different middle
+        // member — only the XOR fold sees it.
+        let mut middle_a = snapshot();
+        middle_a.selected_clips = (3, xor_fold_clips(&[(1, 2), (1, 5), (1, 8)]));
+        let mut middle_b = snapshot();
+        middle_b.selected_clips = (3, xor_fold_clips(&[(1, 2), (1, 6), (1, 8)]));
+        assert_eq!(scene_revision_bumps(&middle_a, &middle_b), (true, false));
     }
 
     #[test]
     fn drag_preview_changes_bump_arrange_only() {
         // Move drag starts, then its delta moves at 1e-3 resolution.
         let mut dragging = snapshot();
-        dragging.move_drag = (Some((1, 2)), 250);
+        dragging.move_drag = (Some((1, 2)), 250, None, false);
         assert_eq!(scene_revision_bumps(&snapshot(), &dragging), (true, false));
 
         let mut moved_further = dragging.clone();
-        moved_further.move_drag = (Some((1, 2)), 251);
+        moved_further.move_drag = (Some((1, 2)), 251, None, false);
         assert_eq!(
             scene_revision_bumps(&dragging, &moved_further),
             (true, false)
         );
 
+        // Round 10: the destination track and copy flag folded into
+        // the move dim bump on their own (same clip, same delta).
+        let mut retargeted = dragging.clone();
+        retargeted.move_drag = (Some((1, 2)), 250, Some(4), false);
+        assert_eq!(scene_revision_bumps(&dragging, &retargeted), (true, false));
+
+        let mut copying = dragging.clone();
+        copying.move_drag = (Some((1, 2)), 250, None, true);
+        assert_eq!(scene_revision_bumps(&dragging, &copying), (true, false));
+
         // Slip drag previews the same way.
         let mut slipping = snapshot();
         slipping.slip_drag = (Some((3, 4)), -500);
         assert_eq!(scene_revision_bumps(&snapshot(), &slipping), (true, false));
+    }
+
+    #[test]
+    fn trim_marquee_auto_edit_changes_bump_arrange_only() {
+        // Trim drag starts, then its delta moves at 1e-3 resolution.
+        let mut trimming = snapshot();
+        trimming.trim = (Some((1, 2)), 125);
+        assert_eq!(scene_revision_bumps(&snapshot(), &trimming), (true, false));
+
+        let mut trimmed_further = trimming.clone();
+        trimmed_further.trim = (Some((1, 2)), 126);
+        assert_eq!(
+            scene_revision_bumps(&trimming, &trimmed_further),
+            (true, false)
+        );
+
+        // Marquee rect appears and grows.
+        let mut marquee = snapshot();
+        marquee.marquee = Some((10_000, 20_000, 110_000, 220_000));
+        assert_eq!(scene_revision_bumps(&snapshot(), &marquee), (true, false));
+
+        let mut marquee_grown = marquee.clone();
+        marquee_grown.marquee = Some((10_000, 20_000, 210_000, 220_000));
+        assert_eq!(
+            scene_revision_bumps(&marquee, &marquee_grown),
+            (true, false)
+        );
+
+        // Automation edit on a point: activate, then move its value.
+        let mut editing = snapshot();
+        editing.auto_edit = (7, 1, Some(3), 250, -125);
+        assert_eq!(scene_revision_bumps(&snapshot(), &editing), (true, false));
+
+        let mut edited_further = editing.clone();
+        edited_further.auto_edit = (7, 1, Some(3), 250, -124);
+        assert_eq!(
+            scene_revision_bumps(&editing, &edited_further),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn arranger_warp_peaks_and_playing_changes_bump_arrange_only() {
+        // Arranger-lane drag: edge resize moves the start milli.
+        let mut dragging = snapshot();
+        dragging.arranger_drag = (1, 2_000, 8_000);
+        assert_eq!(scene_revision_bumps(&snapshot(), &dragging), (true, false));
+
+        let mut resized = dragging.clone();
+        resized.arranger_drag = (1, 2_500, 8_000);
+        assert_eq!(scene_revision_bumps(&dragging, &resized), (true, false));
+
+        // Warp presence, then the hitpoint-mode flip on the same clip.
+        let mut warping = snapshot();
+        warping.warp = (Some((2, 5)), false);
+        assert_eq!(scene_revision_bumps(&snapshot(), &warping), (true, false));
+
+        let mut hitpointing = warping.clone();
+        hitpointing.warp = (Some((2, 5)), true);
+        assert_eq!(scene_revision_bumps(&warping, &hitpointing), (true, false));
+
+        // Mixer peaks: decay after stop keeps the sum moving until
+        // it settles at zero.
+        let mut sounding = snapshot();
+        sounding.mixer_peaks = (850, 4);
+        assert_eq!(scene_revision_bumps(&snapshot(), &sounding), (true, false));
+
+        let mut decaying = sounding.clone();
+        decaying.mixer_peaks = (700, 4);
+        assert_eq!(scene_revision_bumps(&sounding, &decaying), (true, false));
+
+        // Playing edges bump arrange even before the playhead moves.
+        let mut playing = snapshot();
+        playing.playing = true;
+        assert_eq!(scene_revision_bumps(&snapshot(), &playing), (true, false));
     }
 }

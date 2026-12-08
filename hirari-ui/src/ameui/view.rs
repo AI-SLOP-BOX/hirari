@@ -1635,6 +1635,16 @@ impl HirariAmeApp {
             false
         };
         republish_notes_from_engine(&core, &self.piano_notes);
+        // Round 10 R7: keyboard edits redraw in lockstep with the
+        // piano pointer site (`on_piano_pointer`): bump the dirty
+        // generation and the piano scene revision together, so the
+        // next frame repaints without waiting for the poll snapshot.
+        self.dirty_piano.set((
+            self.piano_track.get(),
+            self.dirty_piano.get().1.wrapping_add(1),
+        ));
+        self.piano_scene_revision
+            .set(self.piano_scene_revision.get().wrapping_add(1));
         if !ok && self.transport_feedback.get() == before {
             self.set_transport_feedback("MIDI edit FAILED".to_owned());
         }
@@ -3650,6 +3660,32 @@ mod keyboard_shortcut_tests {
 
         assert!(press(&mut app, "Named(Down)", KeyModifiers::default()));
         assert_eq!(engine_pitches(&core), vec![64, 72]);
+    }
+
+    #[test]
+    fn keyboard_transpose_bumps_piano_counter_and_revision_in_lockstep() {
+        // Round 10 R7: a keyboard transpose goes through
+        // `keyboard_replace_notes`, which must bump the dirty piano
+        // counter and the piano scene revision together (the same
+        // lockstep as the piano pointer site).
+        let (mut app, _core, _track) = app_with_notes(&[60, 64]);
+        let index = note_index(&app, 60);
+        app.selected_note.set(Some(index));
+        let counter_before = app.dirty_piano.get().1;
+        let revision_before = app.piano_scene_revision.get();
+
+        assert!(press(&mut app, "Named(Up)", KeyModifiers::default()));
+
+        assert_eq!(
+            app.dirty_piano.get().1,
+            counter_before.wrapping_add(1),
+            "the dirty counter must bump"
+        );
+        assert_eq!(
+            app.piano_scene_revision.get(),
+            revision_before.wrapping_add(1),
+            "the piano scene revision must bump in lockstep"
+        );
     }
 
     #[test]

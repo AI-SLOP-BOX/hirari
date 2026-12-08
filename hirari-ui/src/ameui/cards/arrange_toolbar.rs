@@ -3,6 +3,7 @@ use crate::ameui::*;
 impl HirariAmeApp {
     pub(crate) fn arrange_toolbar_view(&self, width: u32) -> View {
         let snap_state = self.arrange_snap_division.clone();
+        let snap_layout = self.dirty_layout.clone();
         let snap = SelectView::new(
             (snap_state.get() as u32).to_string(),
             SNAP_DIVISIONS
@@ -16,6 +17,7 @@ impl HirariAmeApp {
         .on_change(move |value| {
             if let Ok(division) = value.parse::<f32>() {
                 snap_state.set(division);
+                snap_layout.set(snap_layout.get().wrapping_add(1));
             }
         });
         let lock_state = self.arrange_locked.clone();
@@ -44,6 +46,7 @@ impl HirariAmeApp {
         // Lane cycling covers volume, pan, then every persisted
         // plugin-parameter lane (2+), so the AUTO tool edits what exists.
         let auto_lane_state = self.auto_lane.clone();
+        let auto_lane_layout = self.dirty_layout.clone();
         let auto_lane_label = match self.auto_lane.get() {
             0 => "VOL".to_owned(),
             1 => "PAN".to_owned(),
@@ -64,6 +67,7 @@ impl HirariAmeApp {
             .secondary()
             .on_press(move |_| {
                 auto_lane_state.set((auto_lane_state.get() + 1) % auto_lane_count.max(2));
+                auto_lane_layout.set(auto_lane_layout.get().wrapping_add(1));
             });
         let auto_del_core = self.core.clone();
         let auto_del_tracks = self.tracks.clone();
@@ -176,6 +180,7 @@ impl HirariAmeApp {
             toolbar_items.push(View::from(button).frame(Some(28), Some(32)));
         }
         let grid_state = self.arrange_grid_visible.clone();
+        let grid_layout = self.dirty_layout.clone();
         let grid_visible = grid_state.get();
         let grid_button = ButtonView::new("Grid")
             .content(icon("grid").frame(Some(16), Some(16)))
@@ -186,7 +191,10 @@ impl HirariAmeApp {
             })
             .action_id("arrange.grid_toggle")
             .small()
-            .on_press(move |_| grid_state.set(!grid_visible));
+            .on_press(move |_| {
+                grid_state.set(!grid_visible);
+                grid_layout.set(grid_layout.get().wrapping_add(1));
+            });
         let grid_button = if grid_visible {
             grid_button.secondary()
         } else {
