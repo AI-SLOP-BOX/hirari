@@ -41,6 +41,32 @@ impl TempoGraphGeometry {
         let t = ((bpm.clamp(20.0, 300.0) - 20.0) / 280.0).clamp(0.0, 1.0);
         self.bottom - t * (self.bottom - self.top)
     }
+
+    /// Painted points after this event's own point for one curve
+    /// segment. A step holds flat to the next event then jumps; a
+    /// ramp goes straight to the next bpm. The last event has no
+    /// successor, so it holds its bpm flat to the right edge (STEP
+    /// and RAMP alike) — a single-event map still paints a line.
+    fn segment_endpoints(
+        &self,
+        bpm: f64,
+        ramp: bool,
+        next: Option<(f64, f64, bool)>,
+    ) -> Vec<(f64, f64)> {
+        let y0 = self.y_at_bpm(bpm);
+        match next {
+            None => vec![(self.right, y0)],
+            Some((next_beat, next_bpm, _)) => {
+                let x1 = self.x_at_beat(next_beat);
+                let y1 = self.y_at_bpm(next_bpm);
+                if ramp {
+                    vec![(x1, y1)]
+                } else {
+                    vec![(x1, y0), (x1, y1)]
+                }
+            }
+        }
+    }
 }
 
 impl HirariAmeApp {
@@ -107,23 +133,16 @@ impl HirariAmeApp {
             );
         }
         // The curve: a step holds its bpm flat, a ramp interpolates toward
-        // the next event's bpm. One segment per event pair.
+        // the next event's bpm. One segment per event; the last event
+        // holds flat to the right edge (see `segment_endpoints`).
         let curve = Stroke::new(1.6);
         for (index, (beat, bpm, ramp)) in events.iter().enumerate() {
             let x0 = geometry.x_at_beat(*beat);
             let y0 = geometry.y_at_bpm(*bpm);
-            let Some((next_beat, next_bpm, _)) = events.get(index + 1) else {
-                break;
-            };
-            let x1 = geometry.x_at_beat(*next_beat);
-            let y1 = geometry.y_at_bpm(*next_bpm);
             let mut segment = vello::kurbo::BezPath::new();
             segment.move_to((px(x0), py(y0)));
-            if *ramp {
-                segment.line_to((px(x1), py(y1)));
-            } else {
-                segment.line_to((px(x1), py(y0)));
-                segment.line_to((px(x1), py(y1)));
+            for (x, y) in geometry.segment_endpoints(*bpm, *ramp, events.get(index + 1).copied()) {
+                segment.line_to((px(x), py(y)));
             }
             scene.stroke(
                 &curve,
@@ -339,5 +358,48 @@ impl HirariAmeApp {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_tempo_event_segment_runs_flat_to_right_edge() {
+        let geometry = TempoGraphGeometry::local(416.0, 128.0, 16.0);
+        // Single STEP and single RAMP events both hold flat: there is
+        // no next bpm to step or ramp to.
+        for ramp in [false, true] {
+            let endpoints = geometry.segment_endpoints(120.0, ramp, None);
+            assert_eq!(endpoints.len(), 1, "ramp={ramp}");
+            assert!(
+                (endpoints[0].0 - geometry.right).abs() < 1.0e-9,
+                "last event must paint to the right edge: {endpoints:?}"
+            );
+            assert!((endpoints[0].1 - geometry.y_at_bpm(120.0)).abs() < 1.0e-9);
+        }
+        // A last event mid-chart is flat from its own x onward too.
+        let endpoints = geometry.segment_endpoints(80.0, false, None);
+        assert_eq!(endpoints.len(), 1);
+        assert!((endpoints[0].0 - geometry.right).abs() < 1.0e-9);
+        assert!((endpoints[0].1 - geometry.y_at_bpm(80.0)).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn non_last_tempo_segments_keep_step_and_ramp_endpoints() {
+        let geometry = TempoGraphGeometry::local(416.0, 128.0, 16.0);
+        let next = Some((4.0, 120.0, false));
+        let step = geometry.segment_endpoints(60.0, false, next);
+        assert_eq!(step.len(), 2);
+        assert!((step[0].0 - geometry.x_at_beat(4.0)).abs() < 1.0e-9);
+        assert!((step[0].1 - geometry.y_at_bpm(60.0)).abs() < 1.0e-9);
+        assert!((step[1].0 - geometry.x_at_beat(4.0)).abs() < 1.0e-9);
+        assert!((step[1].1 - geometry.y_at_bpm(120.0)).abs() < 1.0e-9);
+        let ramp = geometry.segment_endpoints(60.0, true, next);
+        assert_eq!(
+            ramp,
+            vec![(geometry.x_at_beat(4.0), geometry.y_at_bpm(120.0))]
+        );
     }
 }

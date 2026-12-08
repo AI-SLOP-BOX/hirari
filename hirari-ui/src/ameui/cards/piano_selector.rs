@@ -1,5 +1,34 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// Width-aware piano tool-row count: below 1315px the two-row split
+/// still overflows row one at 900px (labels ellipsize to `Q…`,
+/// `HUMA…`), so compact widths get three tool rows; at or above
+/// 1315px the historical two-row layout is unchanged.
+fn piano_tool_row_count(viewport_width: u32) -> usize {
+    if viewport_width < 1315 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Split `buttons` into at most `rows` sequential chunks of
+/// `ceil(len / rows)` items (the last chunk may be short), preserving
+/// order. Pure so the row balance can be pinned without a harness.
+fn tool_row_chunks(mut buttons: Vec<View>, rows: usize) -> Vec<Vec<View>> {
+    if buttons.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = buttons.len().div_ceil(rows.max(1));
+    let mut chunks = Vec::new();
+    while !buttons.is_empty() {
+        let take = chunk_size.min(buttons.len());
+        chunks.push(buttons.drain(..take).collect());
+    }
+    chunks
+}
+
 impl HirariAmeApp {
     pub(crate) fn piano_selector_view(&self) -> View {
         let tracks = self.tracks.get();
@@ -25,6 +54,10 @@ impl HirariAmeApp {
         // their own row on narrow viewports (see the tool-row assembly
         // below) instead of being ellipsized in row one.
         let mut groove_tool_buttons: Vec<View> = Vec::new();
+        // Articulation-name / lyric text fields: inline in the tool
+        // row at wide widths, but on their own explicitly framed row
+        // at compact widths (see the row assembly below).
+        let mut text_field_buttons: Vec<View> = Vec::new();
 
         let delete_notes = self.piano_notes.clone();
         let delete_selected = self.selected_note.clone();
@@ -1070,7 +1103,11 @@ impl HirariAmeApp {
                     name_tracks.set(HirariAmeApp::read_arrange_tracks(&core));
                 }
             });
-        piano_tool_buttons.push(name_field.into());
+        if self.viewport_width.get() < 1315 {
+            text_field_buttons.push(View::from(name_field).frame(Some(200), Some(28)));
+        } else {
+            piano_tool_buttons.push(name_field.into());
+        }
         // Lyric editor for the selected note; commits on submit, like the
         // Lyric field. The text buffer is shared between the change
         // and submit closures so Enter commits the typed value.
@@ -1116,7 +1153,11 @@ impl HirariAmeApp {
                 note.lyric = lyric;
                 replace_notes(core, &lyric_notes, notes, None);
             });
-        piano_tool_buttons.push(lyric_field.into());
+        if self.viewport_width.get() < 1315 {
+            text_field_buttons.push(View::from(lyric_field).frame(Some(240), Some(28)));
+        } else {
+            piano_tool_buttons.push(lyric_field.into());
+        }
         // Articulation stepper for the selected note.
         for (label, delta) in [("ART-", -1), ("ART+", 1)] {
             let art_core = self.core.clone();
@@ -1144,33 +1185,42 @@ impl HirariAmeApp {
             piano_tool_buttons.push(button.into());
         }
         let picker_width = self.viewport_width.get().saturating_sub(48).max(480);
-        // Below 1315px the groove group ellipsizes in row one (the
-        // cycler reads "GROO…" and APPLY/DEL go blank at 900px), so it
-        // gets its own third row. At or above that width it stays
-        // inline at its original position, pixel-identical to before.
-        let groove_on_own_row = self.viewport_width.get() < 1315;
         // The tool row outgrows even a 1600px viewport, and a
         // HorizontalScrollView clips it with no visible affordance
-        // (the last buttons were simply cut off). Wrap tools onto two
-        // rows instead so every button is always reachable.
-        let tool_rows = if groove_on_own_row {
-            let tool_split = (piano_tool_buttons.len() + 1) / 2;
-            let mut tool_row_one = piano_tool_buttons;
-            let tool_row_two = tool_row_one.split_off(tool_split.min(tool_row_one.len()));
-            let mut rows = vec![View::HStack(tool_row_one), View::HStack(tool_row_two)];
-            if !groove_tool_buttons.is_empty() {
-                rows.push(View::HStack(groove_tool_buttons));
+        // (the last buttons were simply cut off), so tools wrap onto
+        // balanced rows instead and every button stays reachable.
+        // Below 1315px the groove group ellipsizes in row one (the
+        // cycler reads "GROO…" and APPLY/DEL go blank at 900px), so it
+        // gets its own row; the two-row split still overflows row one
+        // at 900px (HUMANIZE/SWING/TR- ellipsize), so compact widths
+        // use three tool rows, then the text-fields row, then the
+        // groove row. At or above 1315px everything stays inline at
+        // its original position on two rows, pixel-identical to before.
+        let compact = self.viewport_width.get() < 1315;
+        let tool_row_count = piano_tool_row_count(self.viewport_width.get());
+        let mut tool_rows: Vec<View> = Vec::new();
+        if compact {
+            tool_rows.extend(
+                tool_row_chunks(piano_tool_buttons, tool_row_count)
+                    .into_iter()
+                    .map(View::HStack),
+            );
+            if !text_field_buttons.is_empty() {
+                tool_rows.push(View::HStack(text_field_buttons));
             }
-            rows
+            if !groove_tool_buttons.is_empty() {
+                tool_rows.push(View::HStack(groove_tool_buttons));
+            }
         } else {
             for (offset, button) in groove_tool_buttons.into_iter().enumerate() {
                 piano_tool_buttons.insert(groove_insert_at + offset, button);
             }
-            let tool_split = (piano_tool_buttons.len() + 1) / 2;
-            let mut tool_row_one = piano_tool_buttons;
-            let tool_row_two = tool_row_one.split_off(tool_split.min(tool_row_one.len()));
-            vec![View::HStack(tool_row_one), View::HStack(tool_row_two)]
-        };
+            tool_rows.extend(
+                tool_row_chunks(piano_tool_buttons, tool_row_count)
+                    .into_iter()
+                    .map(View::HStack),
+            );
+        }
         let mut piano_rows = vec![View::HorizontalScrollView {
             width: picker_width,
             children: vec![View::HStack(track_buttons)],
@@ -1186,6 +1236,75 @@ impl HirariAmeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_buttons(count: usize) -> Vec<View> {
+        (0..count)
+            .map(|index| View::Text(format!("B{index}")))
+            .collect()
+    }
+
+    fn chunk_labels(chunks: &[Vec<View>]) -> Vec<String> {
+        chunks
+            .iter()
+            .flatten()
+            .map(|view| match view {
+                View::Text(label) => label.clone(),
+                _ => panic!("expected text button"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tool_row_chunks_balance_at_compact_and_wide_counts() {
+        // 900px compact: 29 tool buttons (31 minus the two text fields
+        // that move to their own row) over three rows, ceil-sized.
+        assert_eq!(piano_tool_row_count(900), 3);
+        let chunks = tool_row_chunks(text_buttons(29), piano_tool_row_count(900));
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![10, 10, 9]
+        );
+        assert_eq!(
+            chunk_labels(&chunks),
+            (0..29).map(|index| format!("B{index}")).collect::<Vec<_>>(),
+            "chunking must preserve button order"
+        );
+        // 1600px wide: all 35 buttons (tools + groove + text fields)
+        // inline over two rows, as before.
+        assert_eq!(piano_tool_row_count(1600), 2);
+        let chunks = tool_row_chunks(text_buttons(35), piano_tool_row_count(1600));
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![18, 17]
+        );
+        assert_eq!(
+            chunk_labels(&chunks),
+            (0..35).map(|index| format!("B{index}")).collect::<Vec<_>>()
+        );
+        // The compact/wide boundary is exactly 1315px.
+        assert_eq!(piano_tool_row_count(1314), 3);
+        assert_eq!(piano_tool_row_count(1315), 2);
+    }
+
+    #[test]
+    fn tool_row_chunks_edge_cases() {
+        assert!(tool_row_chunks(Vec::new(), 3).is_empty());
+        assert_eq!(
+            tool_row_chunks(text_buttons(2), 3)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        // Zero rows clamps to a single row rather than dropping buttons.
+        assert_eq!(
+            tool_row_chunks(text_buttons(3), 0)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
 
     #[test]
     fn groove_extract_cycle_apply_and_undo() {
