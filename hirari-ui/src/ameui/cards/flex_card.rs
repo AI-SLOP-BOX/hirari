@@ -268,8 +268,7 @@ impl HirariAmeApp {
                                 "Quantize hitpoints",
                                 move |msg| report.set(Some(msg)),
                             ) {
-                                hitpoint_refresh
-                                    .set(HirariAmeApp::read_arrange_tracks(&core));
+                                hitpoint_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                             }
                         }
                     });

@@ -17,6 +17,7 @@ impl HirariAmeApp {
         // while it is open, same as the project actions.
         let open_path = self.project_path.clone();
         let open_pending = self.pending_open.clone();
+        let open_save_dialog_open = self.save_dialog_open.clone();
         let open_button = ButtonView::new("Open")
             .content(icons::centered_button_icon("open", 32, 28))
             .tooltip("Open project")
@@ -24,6 +25,13 @@ impl HirariAmeApp {
             .small()
             .ghost()
             .on_press(move |_| {
+                // Mirror the transition guards: never launch the
+                // open dialog while the save dialog owns the session
+                // (the poll also requeues any open outcome that
+                // arrives in that state, belt and braces).
+                if open_save_dialog_open.get() {
+                    return;
+                }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .add_filter("Hirari project", &["hirari"]);
                 let dialog = match open_path.borrow().as_deref() {

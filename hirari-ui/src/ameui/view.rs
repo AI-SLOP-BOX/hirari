@@ -232,7 +232,12 @@ impl HirariAmeApp {
         let transport_feedback = self.transport_feedback.get();
         let viewport_height = self.viewport_height.get().max(480);
         let notice_height = 28;
-        let arrange_page_height = viewport_height.saturating_sub(105 + notice_height);
+        // Actual top chrome above the page scroller, from the frames
+        // the layout itself uses below: project bar 40 + spacer 7 +
+        // transport controls 58 + notice strip (always laid out,
+        // transparent while hidden) `notice_height`.
+        let top_chrome_height = 40 + 7 + 58 + notice_height;
+        let arrange_page_height = viewport_height.saturating_sub(top_chrome_height);
         let mixer_dock_height = (arrange_page_height * 29 / 100).clamp(188, 294);
         let upper_height = arrange_page_height.saturating_sub(mixer_dock_height + 8);
         let mixer_card_height = mixer_dock_height.saturating_sub(12);
@@ -684,7 +689,23 @@ impl HirariAmeApp {
                     page_views.push(self.mixer_strips_view());
                     page_views.push(master_card);
                 } else {
-                    let mixer_height = viewport_height.saturating_sub(288).max(360);
+                    // Desk height: the historic `vh - 288` fill,
+                    // floored at 240 (not 360, which pushed the
+                    // desk bottom below a 600px window), and capped
+                    // by the page height minus the above-desk block
+                    // (measured heading + toggle row + gaps ≈119px,
+                    // reserved here as 158 with the scrollbar and
+                    // first below-desk row breathing room, which
+                    // also keeps a 600px window's desk at the 300px
+                    // full-layout gate).
+                    const MIXER_ABOVE_DESK_HEIGHT: u32 = 158;
+                    const MIXER_SCROLLBAR_HEIGHT: u32 = 9;
+                    let mixer_page_height = viewport_height.saturating_sub(top_chrome_height);
+                    let mixer_height = viewport_height.saturating_sub(288).max(240).min(
+                        mixer_page_height
+                            .saturating_sub(MIXER_ABOVE_DESK_HEIGHT + MIXER_SCROLLBAR_HEIGHT)
+                            .max(240),
+                    );
                     page_views.push(self.mixer_desk_view(viewport_width, mixer_height));
                 }
                 if self.show_sends.get() {
@@ -1096,8 +1117,12 @@ impl HirariAmeApp {
                                     } else {
                                         dialog.pick_file_handle()
                                     };
-                                    *pending.borrow_mut() =
-                                        Some((is_save, preset_track, preset_plugin, handle));
+                                    pending.borrow_mut().push_back((
+                                        is_save,
+                                        preset_track,
+                                        preset_plugin,
+                                        handle,
+                                    ));
                                 });
                             preset_buttons.push(preset_button.into());
                         }
@@ -1535,12 +1560,14 @@ impl HirariAmeApp {
                 children: vec![browser, right_desk],
             }];
         }
+        // The page scroller starts below the actual top chrome, so
+        // its height is the viewport minus that chrome (not a flat
+        // 100/110): the page bottom lands on the window bottom
+        // instead of ~23px past it at 600px.
         let page_height = if active_screen == "ARRANGE" {
             arrange_page_height
         } else {
-            viewport_height
-                .saturating_sub(if self.focus_mode.get() { 100 } else { 110 })
-                .max(360)
+            viewport_height.saturating_sub(top_chrome_height).max(240)
         };
         let page = View::ScrollView {
             height: page_height,
@@ -2834,6 +2861,18 @@ impl App for HirariAmeApp {
                 if clip.locked || self.arrange_locked.get() {
                     return Some(ame_ui::CursorIcon::Pointer);
                 }
+                // Warp-tool hitpoint fallback: resize over a tick
+                // (or for the whole hitpoint drag), matching the
+                // 7px grab radius in `hitpoint_down`.
+                if self.arrange_tool.get() == 8
+                    && (self
+                        .warp_working
+                        .as_ref()
+                        .is_some_and(|drag| drag.hitpoint_mode)
+                        || self.hitpoint_tick_at(clip, x))
+                {
+                    return Some(ame_ui::CursorIcon::EwResize);
+                }
                 // Non-select tools act on click; trim/move/resize
                 // affordances would promise gestures they won't do.
                 if self.arrange_tool.get() != 0 {
@@ -3159,8 +3198,9 @@ impl App for HirariAmeApp {
     /// comparison that used to live here now runs at poll time
     /// (`refresh_canvas_scene_revisions`) and bumps the arrange/piano
     /// revision cells. Waveform/spectrum ride the shared plot-frame
-    /// revision; notation draws the piano track's notes and playhead,
-    /// so it shares the piano revision. During a project transition
+    /// revision; notation draws only the piano track, its measures
+    /// and its notes (no playhead), so it shares the piano revision.
+    /// During a project transition
     /// there is no settled revision (`None` → the dirty fallback).
     fn canvas_scene_revision(&self, canvas_id: &str) -> Option<u64> {
         if self.project_transition_active() {
@@ -3201,6 +3241,12 @@ impl App for HirariAmeApp {
         if self.move_clip.is_some()
             || self.clip_fade_drag.is_some()
             || self.clip_gain_drag.is_some()
+            // Hitpoint drags paint a live working set each move
+            // (local only, no core write until release).
+            || self
+                .warp_working
+                .as_ref()
+                .is_some_and(|drag| drag.hitpoint_mode)
         {
             None
         } else {

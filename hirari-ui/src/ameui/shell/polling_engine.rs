@@ -50,7 +50,7 @@ impl HirariAmeApp {
                 self.note_poll_mirror_error("comping takes", err.to_string());
             }
         }
-        if let Some(outcome) = take_dialog_outcome(&self.pending_video_load) {
+        for outcome in drain_dialog_outcomes(&self.pending_video_load) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
                     if core.load_video(&path.to_string_lossy()) {
@@ -368,7 +368,7 @@ impl HirariAmeApp {
         // hashes every audio file, which would freeze the UI for a large
         // library. The poll only queues the request and applies the newest
         // completed index (a fast, lock-held-only-microseconds phase).
-        if let Some(outcome) = take_dialog_outcome(&self.pending_library) {
+        for outcome in drain_dialog_outcomes(&self.pending_library) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
                     self.status.set("LIBRARY SCANNING…".to_owned());
@@ -396,22 +396,11 @@ impl HirariAmeApp {
                 self.set_transport_feedback(format!("Library scan failed: {error}"));
             }
         }
-        // Preset dialog results (path + save flag + target) execute here.
-        let preset_outcome = {
-            let mut guard = self.pending_preset.borrow_mut();
-            let taken = guard
-                .as_ref()
-                .and_then(|(save, track_id, plugin_index, handle)| {
-                    handle
-                        .try_take()
-                        .map(|outcome| (*save, *track_id, *plugin_index, outcome))
-                });
-            if taken.is_some() {
-                guard.take();
-            }
-            taken
-        };
-        if let Some((save, track_id, plugin_index, outcome)) = preset_outcome {
+        // Preset dialog results (path + save flag + target) execute
+        // here, each outcome paired with its launch-time intent.
+        for (save, track_id, plugin_index, outcome) in
+            drain_pending_preset_outcomes(&self.pending_preset)
+        {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
                     let accepted = if save {
@@ -438,7 +427,7 @@ impl HirariAmeApp {
         self.poll_project_dialogs();
         // OpenUtau dialog picks resolve into the path states the card's
         // launch/import/tuning buttons read (captions as before).
-        if let Some(outcome) = take_dialog_outcome(&self.openutau_source) {
+        for outcome in drain_dialog_outcomes(&self.openutau_source) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
                     let name = path
@@ -454,7 +443,7 @@ impl HirariAmeApp {
                     .set(format!("SCORE PICK FAILED: {error}")),
             }
         }
-        if let Some(outcome) = take_dialog_outcome(&self.openutau_render) {
+        for outcome in drain_dialog_outcomes(&self.openutau_render) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
                     let name = path
@@ -518,7 +507,7 @@ impl HirariAmeApp {
             }
         }
         // MusicXML export: engine takes care of layout + instrument names.
-        if let Some(outcome) = take_dialog_outcome(&self.pending_musicxml) {
+        for outcome in drain_dialog_outcomes(&self.pending_musicxml) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => match core.export_musicxml(&path.to_string_lossy()) {
                     Ok(count) => self.set_transport_feedback(format!(
@@ -537,7 +526,7 @@ impl HirariAmeApp {
             }
         }
         // MIDI export dialog result: write the .mid through the engine.
-        if let Some(outcome) = take_dialog_outcome(&self.pending_midi) {
+        for outcome in drain_dialog_outcomes(&self.pending_midi) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => match core.export_midi_file(&path.to_string_lossy()) {
                     Ok(count) => self.set_transport_feedback(format!(
@@ -555,7 +544,7 @@ impl HirariAmeApp {
         }
         // Export-queue execution dialog result: run the queued WAV jobs
         // into the picked folder (transactional in the engine).
-        if let Some(outcome) = take_dialog_outcome(&self.pending_export_queue) {
+        for outcome in drain_dialog_outcomes(&self.pending_export_queue) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
                     let response: serde_json::Value = serde_json::from_str(
@@ -600,10 +589,19 @@ impl HirariAmeApp {
     /// revisions on change, and only then records the seen state.
     /// Skipped (without consuming) while a project transition owns the
     /// engine, so the first post-load poll still bumps.
+    ///
+    /// Round 9 A3: the arrange move/slip drag previews are tracked
+    /// here because their pointer handlers live in `canvas_impl`
+    /// (outside this change's ownership) and cannot bump the revision
+    /// cell directly; the poll cadence (30 Hz) is acceptable for a
+    /// drag preview. The piano pointer, by contrast, bumps its
+    /// revision directly in `on_piano_pointer` (A3-1).
     pub(in crate::ameui) fn refresh_canvas_scene_revisions(&mut self) {
         if self.project_transition_active() {
             return;
         }
+        let selected_notes = self.selected_notes.get();
+        let selected_clips = self.selected_clips.get();
         let current = SceneSnapshot {
             playhead: self.playhead_beats.get(),
             zoom: self.arrange_zoom.get(),
@@ -611,6 +609,30 @@ impl HirariAmeApp {
             selected: self.selected_clip.get(),
             piano: (self.piano_track.get(), self.dirty_piano.get().1),
             layout: self.dirty_layout.get(),
+            drum_mode: self.drum_mode.get(),
+            note_selection: (
+                self.selected_note.get(),
+                selected_notes.len(),
+                selected_notes.first().copied(),
+                selected_notes.last().copied(),
+            ),
+            cycle: (self.cycle_start_beats.get(), self.cycle_end_beats.get()),
+            selected_clips: (
+                selected_clips.len(),
+                selected_clips.first().map(|clip| clip.1),
+            ),
+            move_drag: (
+                self.move_clip,
+                self.move_clip
+                    .map(|_| beats_milli(self.move_delta_beats))
+                    .unwrap_or(0),
+            ),
+            slip_drag: (
+                self.slip_clip,
+                self.slip_clip
+                    .map(|_| beats_milli(self.slip_delta_beats))
+                    .unwrap_or(0),
+            ),
         };
         let seen = SceneSnapshot {
             playhead: self.dirty_playhead.get(),
@@ -619,6 +641,12 @@ impl HirariAmeApp {
             selected: self.dirty_selected.get(),
             piano: self.dirty_piano.get(),
             layout: self.dirty_layout_seen.get(),
+            drum_mode: self.dirty_drum_mode.get(),
+            note_selection: self.dirty_note_selection.get(),
+            cycle: self.dirty_cycle.get(),
+            selected_clips: self.dirty_selected_clips.get(),
+            move_drag: self.dirty_move_drag.get(),
+            slip_drag: self.dirty_slip_drag.get(),
         };
         let (arrange_changed, piano_changed) = scene_revision_bumps(&seen, &current);
         if arrange_changed {
@@ -635,6 +663,12 @@ impl HirariAmeApp {
         self.dirty_selected.set(current.selected);
         self.dirty_piano.set(current.piano);
         self.dirty_layout_seen.set(current.layout);
+        self.dirty_drum_mode.set(current.drum_mode);
+        self.dirty_note_selection.set(current.note_selection);
+        self.dirty_cycle.set(current.cycle);
+        self.dirty_selected_clips.set(current.selected_clips);
+        self.dirty_move_drag.set(current.move_drag);
+        self.dirty_slip_drag.set(current.slip_drag);
     }
 }
 
@@ -709,6 +743,12 @@ impl HirariAmeApp {
 
 /// Live inputs the arrange/piano canvas scenes are drawn from, as
 /// compared against the last seen snapshot (the old dirty-query cells).
+/// The round-9 A3 fields are cheap tuples: the note selection is the
+/// primary index plus the extras' len/first/last, the multi-clip
+/// selection is len + first clip id, and each drag preview is the
+/// dragged clip plus its beat delta rounded to 1e-3 (zeroed while
+/// inactive, so a stale delta alone never bumps).
+#[derive(Clone)]
 struct SceneSnapshot {
     playhead: f64,
     zoom: f32,
@@ -716,22 +756,43 @@ struct SceneSnapshot {
     selected: Option<(u32, i32)>,
     piano: (u32, u64),
     layout: u64,
+    drum_mode: bool,
+    note_selection: (Option<usize>, usize, Option<usize>, Option<usize>),
+    cycle: (f32, f32),
+    selected_clips: (usize, Option<i32>),
+    move_drag: (Option<(u32, i32)>, i32),
+    slip_drag: (Option<(u32, i32)>, i32),
+}
+
+/// Beat delta at 1e-3 resolution for drag-preview comparison.
+fn beats_milli(beats: f32) -> i32 {
+    (beats * 1000.0).round() as i32
 }
 
 /// Which scene revisions must bump moving from `seen` to `current`. The
-/// arrange scene depends on playhead/zoom/scroll/selection/layout; the
-/// piano scene (and notation, which shares it) on
-/// playhead/track/note-counter/layout — layout included because notes
-/// are republished with arrangement refreshes.
+/// arrange scene depends on playhead/zoom/scroll/selection/layout plus
+/// (round 9 A3) the cycle range, the multi-clip selection and the
+/// move/slip drag previews; the piano scene (and notation, which
+/// shares its revision cell even though it draws no playhead) on
+/// playhead/track/note-counter/layout plus drum mode and the note
+/// selection — layout included because notes are republished with
+/// arrangement refreshes.
 fn scene_revision_bumps(seen: &SceneSnapshot, current: &SceneSnapshot) -> (bool, bool) {
     let layout_changed = seen.layout != current.layout;
     let arrange_changed = seen.playhead != current.playhead
         || seen.zoom != current.zoom
         || seen.scroll != current.scroll
         || seen.selected != current.selected
+        || seen.cycle != current.cycle
+        || seen.selected_clips != current.selected_clips
+        || seen.move_drag != current.move_drag
+        || seen.slip_drag != current.slip_drag
         || layout_changed;
-    let piano_changed =
-        seen.playhead != current.playhead || seen.piano != current.piano || layout_changed;
+    let piano_changed = seen.playhead != current.playhead
+        || seen.piano != current.piano
+        || seen.drum_mode != current.drum_mode
+        || seen.note_selection != current.note_selection
+        || layout_changed;
     (arrange_changed, piano_changed)
 }
 
@@ -992,6 +1053,12 @@ mod scene_revision_tests {
             selected: Some((1, 2)),
             piano: (3, 7),
             layout: 9,
+            drum_mode: false,
+            note_selection: (Some(4), 2, Some(4), Some(6)),
+            cycle: (0.0, 8.0),
+            selected_clips: (1, Some(2)),
+            move_drag: (None, 0),
+            slip_drag: (None, 0),
         }
     }
 
@@ -1030,5 +1097,75 @@ mod scene_revision_tests {
         let mut edited = snapshot();
         edited.piano = (3, 8);
         assert_eq!(scene_revision_bumps(&snapshot(), &edited), (false, true));
+    }
+
+    #[test]
+    fn drum_mode_changes_bump_piano_only() {
+        let mut changed = snapshot();
+        changed.drum_mode = true;
+        assert_eq!(scene_revision_bumps(&snapshot(), &changed), (false, true));
+    }
+
+    #[test]
+    fn note_selection_changes_bump_piano_only() {
+        // Primary index moves.
+        let mut primary = snapshot();
+        primary.note_selection = (Some(6), 2, Some(4), Some(6));
+        assert_eq!(scene_revision_bumps(&snapshot(), &primary), (false, true));
+
+        // Extras grow (len + last move).
+        let mut grown = snapshot();
+        grown.note_selection = (Some(4), 3, Some(4), Some(8));
+        assert_eq!(scene_revision_bumps(&snapshot(), &grown), (false, true));
+
+        // Same len, different membership (first/last move).
+        let mut shifted = snapshot();
+        shifted.note_selection = (Some(5), 2, Some(5), Some(7));
+        assert_eq!(scene_revision_bumps(&snapshot(), &shifted), (false, true));
+
+        // Selection clears entirely.
+        let mut cleared = snapshot();
+        cleared.note_selection = (None, 0, None, None);
+        assert_eq!(scene_revision_bumps(&snapshot(), &cleared), (false, true));
+    }
+
+    #[test]
+    fn cycle_change_bumps_arrange_only() {
+        let mut changed = snapshot();
+        changed.cycle = (0.0, 12.0);
+        assert_eq!(scene_revision_bumps(&snapshot(), &changed), (true, false));
+    }
+
+    #[test]
+    fn selected_clips_change_bumps_arrange_only() {
+        // Multi-selection grows.
+        let mut grown = snapshot();
+        grown.selected_clips = (2, Some(2));
+        assert_eq!(scene_revision_bumps(&snapshot(), &grown), (true, false));
+
+        // Same size, different first clip.
+        let mut shifted = snapshot();
+        shifted.selected_clips = (1, Some(9));
+        assert_eq!(scene_revision_bumps(&snapshot(), &shifted), (true, false));
+    }
+
+    #[test]
+    fn drag_preview_changes_bump_arrange_only() {
+        // Move drag starts, then its delta moves at 1e-3 resolution.
+        let mut dragging = snapshot();
+        dragging.move_drag = (Some((1, 2)), 250);
+        assert_eq!(scene_revision_bumps(&snapshot(), &dragging), (true, false));
+
+        let mut moved_further = dragging.clone();
+        moved_further.move_drag = (Some((1, 2)), 251);
+        assert_eq!(
+            scene_revision_bumps(&dragging, &moved_further),
+            (true, false)
+        );
+
+        // Slip drag previews the same way.
+        let mut slipping = snapshot();
+        slipping.slip_drag = (Some((3, 4)), -500);
+        assert_eq!(scene_revision_bumps(&snapshot(), &slipping), (true, false));
     }
 }

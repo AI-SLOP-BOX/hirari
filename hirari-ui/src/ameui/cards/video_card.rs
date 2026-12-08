@@ -16,10 +16,14 @@ impl HirariAmeApp {
             video_open.set(!video_open.get());
         });
         let video_pending = self.pending_video_load.clone();
+        let video_save_dialog_open = self.save_dialog_open.clone();
         let video_load = ButtonView::new("LOAD VIDEO")
             .action_id("video.load")
             .secondary()
             .on_press(move |_| {
+                if video_save_dialog_open.get() {
+                    return;
+                }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .add_filter("Video file", &["mov", "mp4", "mkv", "webm", "avi"]);
                 store_dialog_handle(&video_pending, dialog.pick_file_handle());

@@ -133,36 +133,163 @@ enum SpotlightCommand {
     Undo,
 }
 
-/// Shared slot holding the handle of the most recently launched async
-/// file dialog (#110). Producers replace the handle with the one returned
-/// by `NativeFileDialog::*_handle`; the poll drains completions with
-/// `take_dialog_outcome`. `Rc<RefCell<…>>` because view closures capture
-/// a clone and launch dialogs from `&self` methods.
-pub(in crate::ameui) type DialogSlot = Rc<RefCell<Option<FileDialogHandle<DialogOutcome>>>>;
+/// Shared FIFO slot holding the handles of every async file dialog
+/// launched (#110, adoption round 9 A1). Producers APPEND the handle
+/// returned by `NativeFileDialog::*_handle` with `store_dialog_handle`
+/// (never replace it, so a second launch while the first dialog is
+/// still open cannot orphan the first outcome); the poll drains
+/// completions in launch order with `drain_dialog_outcomes`.
+/// `Rc<RefCell<…>>` because view closures capture a clone and launch
+/// dialogs from `&self` methods.
+pub(in crate::ameui) type DialogSlot = Rc<RefCell<VecDeque<FileDialogHandle<DialogOutcome>>>>;
 
 pub(in crate::ameui) fn new_dialog_slot() -> DialogSlot {
-    Rc::new(RefCell::new(None))
+    Rc::new(RefCell::new(VecDeque::new()))
 }
 
-/// Stores a freshly launched dialog's completion handle in `slot`.
+/// Appends a freshly launched dialog's completion handle to `slot`,
+/// behind every earlier launch still awaiting its outcome.
 pub(in crate::ameui) fn store_dialog_handle(
     slot: &DialogSlot,
     handle: FileDialogHandle<DialogOutcome>,
 ) {
-    *slot.borrow_mut() = Some(handle);
+    slot.borrow_mut().push_back(handle);
 }
 
-/// Pushes an outcome into the slot's handle, creating the handle when no
-/// dialog launch preceded it (recent-project buttons, tests).
+/// Pushes an outcome into the slot's oldest handle, creating a handle
+/// when no dialog launch preceded it (recent-project buttons, tests).
 pub(in crate::ameui) fn push_dialog_outcome(slot: &DialogSlot, outcome: DialogOutcome) {
     let mut guard = slot.borrow_mut();
-    let handle = guard.get_or_insert_with(FileDialogHandle::new);
-    handle.push(outcome);
+    if let Some(handle) = guard.front() {
+        handle.push(outcome);
+    } else {
+        let handle = FileDialogHandle::new();
+        handle.push(outcome);
+        guard.push_back(handle);
+    }
 }
 
-/// Takes the oldest pending dialog outcome, if the dialog has completed.
+/// Drains every ready outcome per launched handle, in launch order:
+/// `try_take` pulls each handle's queued completions, handles whose
+/// queue is empty afterwards (exhausted) are dropped, and handles
+/// still pending (or raced by a fresh push) keep their launch
+/// position. Each returned group pairs its outcomes with the handle
+/// they arrived on, so callers that must discard the rest of one
+/// handle's queue (project open/save) or requeue a group untouched
+/// (open while the save dialog is up) can act per handle.
+pub(in crate::ameui) fn drain_dialog_outcome_groups(
+    slot: &DialogSlot,
+) -> Vec<(FileDialogHandle<DialogOutcome>, Vec<DialogOutcome>)> {
+    let mut guard = slot.borrow_mut();
+    let mut pending = VecDeque::new();
+    let mut groups = Vec::new();
+    while let Some(handle) = guard.pop_front() {
+        let mut outcomes = Vec::new();
+        while let Some(outcome) = handle.try_take() {
+            outcomes.push(outcome);
+        }
+        if outcomes.is_empty() || !handle.is_empty() {
+            // Still pending (no completion yet, or the dialog thread
+            // pushed again between the last take and this check):
+            // keep the handle at its launch position.
+            pending.push_back(handle.clone());
+        }
+        if !outcomes.is_empty() {
+            groups.push((handle, outcomes));
+        }
+    }
+    *guard = pending;
+    groups
+}
+
+/// All ready dialog outcomes in launch order (see
+/// `drain_dialog_outcome_groups` for the per-handle form).
+pub(in crate::ameui) fn drain_dialog_outcomes(slot: &DialogSlot) -> Vec<DialogOutcome> {
+    drain_dialog_outcome_groups(slot)
+        .into_iter()
+        .flat_map(|(_, outcomes)| outcomes)
+        .collect()
+}
+
+/// Pushes a drained group back onto its own handle and returns the
+/// handle to the FRONT of the slot, restoring its launch position
+/// ahead of anything drained after it. The handle's queue was just
+/// drained by the caller, so outcomes requeue in their original
+/// order (each `push` appends to the now-empty queue).
+pub(in crate::ameui) fn requeue_dialog_group(
+    slot: &DialogSlot,
+    handle: &FileDialogHandle<DialogOutcome>,
+    outcomes: Vec<DialogOutcome>,
+) {
+    for outcome in outcomes {
+        handle.push(outcome);
+    }
+    slot.borrow_mut().push_front(handle.clone());
+}
+
+/// Discards whatever remains queued on one dialog handle (used after
+/// a Picked outcome has been consumed, so a second completion queued
+/// on the same handle can never replay later).
+pub(in crate::ameui) fn discard_dialog_queue(handle: &FileDialogHandle<DialogOutcome>) {
+    let _ = handle.drain();
+}
+
+/// Takes the first ready dialog outcome in launch order, if any.
+/// Single-outcome call sites that cannot loop use this; the poll
+/// sites loop `drain_dialog_outcomes` instead.
+#[allow(dead_code)]
 pub(in crate::ameui) fn take_dialog_outcome(slot: &DialogSlot) -> Option<DialogOutcome> {
-    slot.borrow().as_ref().and_then(|handle| handle.try_take())
+    let mut guard = slot.borrow_mut();
+    let mut pending = VecDeque::new();
+    let mut taken = None;
+    while let Some(handle) = guard.pop_front() {
+        if taken.is_none() {
+            taken = handle.try_take();
+            if taken.is_some() {
+                if !handle.is_empty() {
+                    // More completions stay queued under this handle.
+                    pending.push_back(handle);
+                }
+                continue;
+            }
+        }
+        pending.push_back(handle);
+    }
+    *guard = pending;
+    taken
+}
+
+/// In-flight plugin-preset dialogs: `(save, track_id, plugin_index,
+/// handle)` per launch, in launch order. The poll pairs each
+/// outcome with the intent captured at its own launch, so a preset
+/// load that completes before an earlier preset save still loads
+/// (and the save still saves) instead of cross-applying.
+pub(in crate::ameui) type PendingPreset =
+    Rc<RefCell<VecDeque<(bool, u32, u32, FileDialogHandle<DialogOutcome>)>>>;
+
+/// Drains ready preset outcomes in launch order, each paired with
+/// its launch-time `(save, track_id, plugin_index)` intent.
+/// Exhausted entries drop; pending entries keep their position.
+pub(in crate::ameui) fn drain_pending_preset_outcomes(
+    pending: &PendingPreset,
+) -> Vec<(bool, u32, u32, DialogOutcome)> {
+    let mut guard = pending.borrow_mut();
+    let mut keep = VecDeque::new();
+    let mut drained = Vec::new();
+    while let Some((save, track_id, plugin_index, handle)) = guard.pop_front() {
+        let mut outcomes = Vec::new();
+        while let Some(outcome) = handle.try_take() {
+            outcomes.push(outcome);
+        }
+        if outcomes.is_empty() || !handle.is_empty() {
+            keep.push_back((save, track_id, plugin_index, handle.clone()));
+        }
+        for outcome in outcomes {
+            drained.push((save, track_id, plugin_index, outcome));
+        }
+    }
+    *guard = keep;
+    drained
 }
 
 /// Classifies a dialog outcome for drain sites: `Ok(Some(path))` is a
@@ -490,6 +617,96 @@ mod undo_checked_tests {
         refused.lyric = "bad\0lyric".to_owned();
         assert!(!replace_notes(&core, &notes_state, vec![refused], None));
         assert_eq!(notes_state.get(), before);
+    }
+}
+
+#[cfg(test)]
+mod dialog_slot_tests {
+    use super::*;
+
+    fn picked(name: &str) -> DialogOutcome {
+        DialogOutcome::Picked(std::path::PathBuf::from(name))
+    }
+
+    #[test]
+    fn fifo_drain_returns_outcomes_in_launch_order_and_drops_exhausted_handles() {
+        let slot = new_dialog_slot();
+        // A synthetic outcome creates the first handle; a later
+        // launch appends BEHIND it instead of replacing it.
+        push_dialog_outcome(&slot, picked("a.hirari"));
+        let handle_b = FileDialogHandle::new();
+        handle_b.push(picked("b.hirari"));
+        store_dialog_handle(&slot, handle_b);
+
+        assert_eq!(
+            drain_dialog_outcomes(&slot),
+            vec![picked("a.hirari"), picked("b.hirari")]
+        );
+        assert!(
+            slot.borrow().is_empty(),
+            "exhausted handles must be dropped, not kept for a replay"
+        );
+        assert!(drain_dialog_outcomes(&slot).is_empty());
+    }
+
+    #[test]
+    fn pending_handle_survives_a_drain_until_its_outcome_arrives() {
+        let slot = new_dialog_slot();
+        let handle = FileDialogHandle::new();
+        let completion = handle.clone();
+        store_dialog_handle(&slot, handle);
+
+        assert!(drain_dialog_outcomes(&slot).is_empty());
+        assert_eq!(slot.borrow().len(), 1, "pending handle must be kept");
+
+        completion.push(picked("late.hirari"));
+        assert_eq!(drain_dialog_outcomes(&slot), vec![picked("late.hirari")]);
+        assert!(slot.borrow().is_empty());
+    }
+
+    #[test]
+    fn requeue_group_restores_its_outcome_on_the_same_handle_at_the_front() {
+        let slot = new_dialog_slot();
+        push_dialog_outcome(&slot, picked("held.hirari"));
+        // A second, still-pending launch sits behind the first.
+        store_dialog_handle(&slot, FileDialogHandle::new());
+
+        let mut groups = drain_dialog_outcome_groups(&slot);
+        assert_eq!(groups.len(), 1);
+        let (handle, outcomes) = groups.pop().expect("one ready group");
+        requeue_dialog_group(&slot, &handle, outcomes);
+
+        let groups = drain_dialog_outcome_groups(&slot);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1, vec![picked("held.hirari")]);
+    }
+
+    #[test]
+    fn preset_pairing_survives_reverse_completion() {
+        let pending: PendingPreset = Rc::new(RefCell::new(VecDeque::new()));
+        let save_handle = FileDialogHandle::new();
+        let load_handle = FileDialogHandle::new();
+        pending
+            .borrow_mut()
+            .push_back((true, 7, 1, save_handle.clone()));
+        pending
+            .borrow_mut()
+            .push_back((false, 9, 2, load_handle.clone()));
+
+        // The load dialog completes first chronologically; each
+        // outcome must still pair with its own launch intent, and
+        // draining reports launch order (save, then load).
+        load_handle.push(picked("load.aupreset"));
+        save_handle.push(picked("save.aupreset"));
+
+        assert_eq!(
+            drain_pending_preset_outcomes(&pending),
+            vec![
+                (true, 7, 1, picked("save.aupreset")),
+                (false, 9, 2, picked("load.aupreset")),
+            ]
+        );
+        assert!(pending.borrow().is_empty());
     }
 }
 
@@ -1109,9 +1326,10 @@ pub struct HirariAmeApp {
     recovery_busy: State<bool>,
     recovery_initial_scan: Cell<bool>,
     recovery_caption: State<String>,
-    /// In-flight preset dialog: `(save, track_id, plugin_index, handle)`;
-    /// the poll pairs the outcome with the launch-time intent.
-    pending_preset: Rc<RefCell<Option<(bool, u32, u32, FileDialogHandle<DialogOutcome>)>>>,
+    /// In-flight preset dialogs in launch order: `(save, track_id,
+    /// plugin_index, handle)` each; the poll pairs every outcome
+    /// with the intent captured at its own launch.
+    pending_preset: PendingPreset,
     /// Chosen library folder; the poll queues a worker-thread scan.
     pending_library: DialogSlot,
     /// MIDI export path; a .mid save dialog drops its path here and the
@@ -1151,6 +1369,17 @@ pub struct HirariAmeApp {
     dirty_piano: Cell<(u32, u64)>,
     dirty_layout: Cell<u64>,
     dirty_layout_seen: Cell<u64>,
+    /// Seen-state cells for the extended poll snapshot (round 9 A3):
+    /// drum mode, note selection (primary + len/first/last), cycle
+    /// range, multi-selection (len + first clip id) and the arrange
+    /// move/slip drag previews (`(clip, delta_beats * 1000)` rounded,
+    /// delta zeroed while no drag is active).
+    dirty_drum_mode: Cell<bool>,
+    dirty_note_selection: Cell<(Option<usize>, usize, Option<usize>, Option<usize>)>,
+    dirty_cycle: Cell<(f32, f32)>,
+    dirty_selected_clips: Cell<(usize, Option<i32>)>,
+    dirty_move_drag: Cell<(Option<(u32, i32)>, i32)>,
+    dirty_slip_drag: Cell<(Option<(u32, i32)>, i32)>,
     /// Scene revisions for `canvas_scene_revision` (#111), bumped by the
     /// poll-time snapshot comparison (see `refresh_canvas_scene_revisions`).
     arrange_scene_revision: Cell<u64>,
@@ -1560,7 +1789,7 @@ pub fn create_app(
         recovery_busy: context.state(false),
         recovery_initial_scan: Cell::new(false),
         recovery_caption: context.state("Looking for recordings to recover…".to_owned()),
-        pending_preset: Rc::new(RefCell::new(None)),
+        pending_preset: Rc::new(RefCell::new(VecDeque::new())),
         pending_library: new_dialog_slot(),
         pending_midi: new_dialog_slot(),
         audio_export_request: RefCell::new(None),
@@ -1593,6 +1822,20 @@ pub fn create_app(
         dirty_piano: Cell::new((0, 424_242)),
         dirty_layout: Cell::new(424_242),
         dirty_layout_seen: Cell::new(424_243),
+        // Sentinels differ from every plausible first snapshot, so
+        // the first poll bumps both scene revisions (as the cells
+        // above already guarantee for playhead/zoom/layout).
+        dirty_drum_mode: Cell::new(true),
+        dirty_note_selection: Cell::new((
+            Some(usize::MAX),
+            usize::MAX,
+            Some(usize::MAX),
+            Some(usize::MAX),
+        )),
+        dirty_cycle: Cell::new((f32::NAN, f32::NAN)),
+        dirty_selected_clips: Cell::new((usize::MAX, Some(i32::MAX))),
+        dirty_move_drag: Cell::new((Some((u32::MAX, i32::MAX)), i32::MAX)),
+        dirty_slip_drag: Cell::new((Some((u32::MAX, i32::MAX)), i32::MAX)),
         arrange_scene_revision: Cell::new(0),
         piano_scene_revision: Cell::new(0),
         arrange_layout_revision: Cell::new(0),

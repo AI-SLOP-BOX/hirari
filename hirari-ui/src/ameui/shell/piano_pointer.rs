@@ -12,9 +12,14 @@ impl HirariAmeApp {
         let track_id = self.piano_track.get();
         let geometry = self.piano_geometry;
         let drum = self.drum_mode.get();
-        // Edits and previews must redraw: bump the dirty generation.
+        // Edits and previews must redraw: bump the dirty generation
+        // and, in the same lockstep (round 9 A3-1), the piano scene
+        // revision itself, so move/velocity/marquee previews repaint
+        // immediately instead of waiting for the next poll snapshot.
         self.dirty_piano
             .set((track_id, self.dirty_piano.get().1.wrapping_add(1)));
+        self.piano_scene_revision
+            .set(self.piano_scene_revision.get().wrapping_add(1));
         // The velocity controller lane owns the bottom strip of the roll:
         // pressing there rides the velocity of the bar under the pointer,
         // dragging paints that value across the notes it passes (the
@@ -282,5 +287,54 @@ impl HirariAmeApp {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn moved_pointer_bumps_piano_scene_revision_without_a_poll() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let revision_before = app.piano_scene_revision.get();
+        let counter_before = app.dirty_piano.get().1;
+
+        // A bare Moved (no edit in flight) still runs the entry
+        // lockstep bump: counter and scene revision move together,
+        // with no poll in between.
+        let _handled = app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 10.0, 20.0));
+
+        assert_eq!(
+            app.dirty_piano.get().1,
+            counter_before.wrapping_add(1),
+            "the dirty counter must bump"
+        );
+        assert_eq!(
+            app.piano_scene_revision.get(),
+            revision_before.wrapping_add(1),
+            "the piano scene revision must bump in lockstep"
+        );
     }
 }

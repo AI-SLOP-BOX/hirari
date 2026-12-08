@@ -5,12 +5,16 @@ impl HirariAmeApp {
         // OpenUtau vocal card (OpenUtau editor parity): score pick
         // + launch + render pick + import into a new Vocal track.
         let open_score_source = self.openutau_source.clone();
+        let score_save_dialog_open = self.save_dialog_open.clone();
         let open_score_button = ButtonView::new("OPEN USTX")
             .content(icons::centered_button_icon("open", 40, 36))
             .tooltip("Open vocal score")
             .action_id("openutau.open")
             .secondary()
             .on_press(move |_| {
+                if score_save_dialog_open.get() {
+                    return;
+                }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .add_filter("OpenUtau score", &["ustx", "ust"]);
                 store_dialog_handle(&open_score_source, dialog.pick_file_handle());
@@ -67,12 +71,16 @@ impl HirariAmeApp {
                 }
             });
         let open_render_source = self.openutau_render.clone();
+        let render_save_dialog_open = self.save_dialog_open.clone();
         let pick_render_button = ButtonView::new("PICK RENDER")
             .content(icons::centered_button_icon("folder", 40, 36))
             .tooltip("Choose vocal render")
             .action_id("openutau.pick_render")
             .secondary()
             .on_press(move |_| {
+                if render_save_dialog_open.get() {
+                    return;
+                }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .add_filter("Rendered vocal", &["wav", "aif", "aiff"]);
                 store_dialog_handle(&open_render_source, dialog.pick_file_handle());

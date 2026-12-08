@@ -124,40 +124,81 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn poll_project_dialogs(&self) {
-        if let Some(outcome) = take_dialog_outcome(&self.pending_open) {
-            match dialog_picked_path(outcome) {
-                Ok(Some(path)) => {
-                    self.request_project_transition(ProjectTransition::Open(path));
+        // Open outcomes drain per launched handle in launch order.
+        // While the save dialog is up, open outcomes requeue onto
+        // their own handles (front of the slot, order restored)
+        // instead of being consumed under the transition guard.
+        let open_groups = drain_dialog_outcome_groups(&self.pending_open);
+        if self.save_dialog_open.get() {
+            for (handle, outcomes) in open_groups.into_iter().rev() {
+                requeue_dialog_group(&self.pending_open, &handle, outcomes);
+            }
+        } else {
+            let mut picked = false;
+            for (handle, outcomes) in open_groups {
+                if picked {
+                    // A Picked already requested the transition:
+                    // every later drained outcome is discarded with
+                    // its handle, never replayed after the load.
+                    break;
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    self.status.set(format!("LOAD FAILED: {error}"));
-                    self.set_transport_feedback(format!("Could not open project: {error}"));
+                for outcome in outcomes {
+                    if picked {
+                        break;
+                    }
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(path)) => {
+                            // Discard the rest of THIS handle's queue
+                            // before requesting the transition.
+                            discard_dialog_queue(&handle);
+                            self.request_project_transition(ProjectTransition::Open(path));
+                            picked = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.status.set(format!("LOAD FAILED: {error}"));
+                            self.set_transport_feedback(format!("Could not open project: {error}"));
+                        }
+                    }
                 }
             }
         }
-        if let Some(outcome) = take_dialog_outcome(&self.pending_save) {
-            // Every outcome (pick, cancel, error) closes the dialog
-            // session, as the old `Some(None)` cancel did.
-            self.save_dialog_open.set(false);
-            match dialog_picked_path(outcome) {
-                Ok(Some(mut path)) => {
-                    if path.extension().is_none() {
-                        path.set_extension("hirari");
-                        if !matches!(path.try_exists(), Ok(false)) {
-                            self.set_transport_feedback(
-                                "Choose the full file name, including .hirari, to replace an existing project.".to_owned(),
-                            );
-                            self.confirm_close_cancel();
-                            return;
-                        }
-                    }
-                    self.save_to_path(path.to_string_lossy().into_owned());
+        // Save outcomes drain the same way. Every outcome (pick,
+        // cancel, error) closes the dialog session, as the old
+        // `Some(None)` cancel did.
+        let mut saved_pick = false;
+        for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_save) {
+            if saved_pick {
+                break;
+            }
+            for outcome in outcomes {
+                if saved_pick {
+                    break;
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    self.status.set(format!("SAVE FAILED: {error}"));
-                    self.set_transport_feedback(format!("Could not save the project: {error}"));
+                self.save_dialog_open.set(false);
+                match dialog_picked_path(outcome) {
+                    Ok(Some(mut path)) => {
+                        // Discard the rest of THIS handle's queue
+                        // before proceeding with the save.
+                        discard_dialog_queue(&handle);
+                        saved_pick = true;
+                        if path.extension().is_none() {
+                            path.set_extension("hirari");
+                            if !matches!(path.try_exists(), Ok(false)) {
+                                self.set_transport_feedback(
+                                    "Choose the full file name, including .hirari, to replace an existing project.".to_owned(),
+                                );
+                                self.confirm_close_cancel();
+                                return;
+                            }
+                        }
+                        self.save_to_path(path.to_string_lossy().into_owned());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.status.set(format!("SAVE FAILED: {error}"));
+                        self.set_transport_feedback(format!("Could not save the project: {error}"));
+                    }
                 }
             }
         }
@@ -825,6 +866,114 @@ mod tests {
         app.refresh_arrange_state(&core);
         assert_eq!(app.tracks.get().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_picked_open_outcomes_on_one_handle_request_one_transition() {
+        let dir = fixture_dir();
+        let target = dir.join("open.hirari");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        assert!(core.save_project(target.to_str().unwrap()));
+        assert_ne!(core.add_audio_track(), 0);
+        // Two picks queued on the same (synthetic) handle: the
+        // first requests the (dirty-guarded) transition, the rest
+        // of that handle's queue is discarded with it.
+        push_dialog_outcome(&app.pending_open, DialogOutcome::Picked(target.clone()));
+        push_dialog_outcome(&app.pending_open, DialogOutcome::Picked(target.clone()));
+        app.poll_project_dialogs();
+        assert!(app.close_confirm.get(), "dirty project must confirm first");
+        app.confirm_close_discard();
+        finish_project_load(&app, &core);
+        assert!(app.tracks.get().is_empty());
+
+        // The second pick must not replay as another open after
+        // the load settled.
+        app.poll_project_dialogs();
+        assert!(!app.close_confirm.get());
+        assert!(app.project_load_request.get().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_outcome_requeues_while_the_save_dialog_is_open() {
+        let dir = fixture_dir();
+        let target = dir.join("open.hirari");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        assert!(core.save_project(target.to_str().unwrap()));
+        app.mark_project_clean();
+        push_dialog_outcome(&app.pending_open, DialogOutcome::Picked(target));
+
+        app.save_dialog_open.set(true);
+        app.poll_project_dialogs();
+        assert!(app.save_dialog_open.get());
+        assert!(
+            !app.close_confirm.get() && app.project_load_request.get().is_none(),
+            "the open outcome must requeue, not consume, while the save dialog is open"
+        );
+
+        // Once the save dialog closes, the requeued outcome drives
+        // the open on the next poll.
+        app.save_dialog_open.set(false);
+        app.poll_project_dialogs();
+        assert!(
+            app.project_load_request.get().is_some(),
+            "the requeued open outcome must drive the load"
+        );
+        finish_project_load(&app, &core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn second_picked_save_outcome_on_one_handle_is_discarded() {
+        let dir = fixture_dir();
+        let first = dir.join("first copy");
+        let second = dir.join("second copy");
+        let mut app = test_app();
+        app.save_dialog_open.set(true);
+        push_dialog_outcome(&app.pending_save, DialogOutcome::Picked(first.clone()));
+        push_dialog_outcome(&app.pending_save, DialogOutcome::Picked(second.clone()));
+        app.poll_project_dialogs();
+        assert!(!app.save_dialog_open.get());
+        let first_saved = first.with_extension("hirari");
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(first_saved.to_str().unwrap())
+        );
+
+        // The second pick on the same handle was discarded with
+        // the first: a later poll must not save there instead.
+        app.poll_project_dialogs();
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(first_saved.to_str().unwrap())
+        );
+        assert!(!second.with_extension("hirari").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_button_launch_defers_to_an_open_save_dialog() {
+        let mut app = test_app();
+        app.show_genesis.set(false);
+        app.save_dialog_open.set(true);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 806,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button_by_action("project.open")
+            .expect("open button must paint");
+        assert!(harness.click_button(button).unwrap());
+        assert!(
+            harness.app().pending_open.borrow().is_empty(),
+            "the open launch must early-return while the save dialog is open"
+        );
     }
 
     #[test]
