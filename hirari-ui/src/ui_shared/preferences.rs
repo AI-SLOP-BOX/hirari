@@ -9,10 +9,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 struct Preferences {
     #[serde(default)]
     focus_mode: bool,
+    /// Mixer visibility override: when true the desk also draws strips
+    /// for hidden tracks (Cubase-style "show hidden"). Default false —
+    /// hidden tracks are excluded from the mixer by default.
+    #[serde(default)]
+    mixer_show_hidden: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            focus_mode: false,
+            mixer_show_hidden: false,
+        }
+    }
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -27,14 +41,18 @@ fn settings_path() -> Option<PathBuf> {
     Some(config.join("hirari-ui").join("project-path.json"))
 }
 
-fn load() -> Preferences {
-    let Some(path) = settings_path() else {
-        return Preferences { focus_mode: false };
-    };
-    fs::read_to_string(&path)
+fn load_at(path: &Path) -> Preferences {
+    fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Preferences>(&text).ok())
-        .unwrap_or(Preferences { focus_mode: false })
+        .unwrap_or_default()
+}
+
+fn load() -> Preferences {
+    let Some(path) = settings_path() else {
+        return Preferences::default();
+    };
+    load_at(&path)
 }
 
 fn store(preferences: &Preferences) -> std::io::Result<()> {
@@ -101,6 +119,11 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
         path,
         "focus_mode",
         &serde_json::Value::Bool(preferences.focus_mode),
+    )?;
+    merge_key(
+        path,
+        "mixer_show_hidden",
+        &serde_json::Value::Bool(preferences.mixer_show_hidden),
     )
 }
 
@@ -108,8 +131,22 @@ pub(crate) fn load_focus_mode() -> bool {
     load().focus_mode
 }
 
+pub(crate) fn load_mixer_show_hidden() -> bool {
+    load().mixer_show_hidden
+}
+
+/// Persist-first toggles: each store loads the current document first so
+/// writing one key never clobbers the other (the mirror in the app moves
+/// only when the store reports success — see `toggle_focus_mode_action`).
 pub(crate) fn store_focus_mode(focus_mode: bool) -> std::io::Result<()> {
-    let preferences = Preferences { focus_mode };
+    let mut preferences = load();
+    preferences.focus_mode = focus_mode;
+    store(&preferences)
+}
+
+pub(crate) fn store_mixer_show_hidden(mixer_show_hidden: bool) -> std::io::Result<()> {
+    let mut preferences = load();
+    preferences.mixer_show_hidden = mixer_show_hidden;
     store(&preferences)
 }
 
@@ -145,11 +182,19 @@ mod tests {
         )
         .unwrap();
 
-        store_at(&path, &Preferences { focus_mode: true }).unwrap();
+        store_at(
+            &path,
+            &Preferences {
+                focus_mode: true,
+                mixer_show_hidden: true,
+            },
+        )
+        .unwrap();
 
         let stored: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["focus_mode"], true);
+        assert_eq!(stored["mixer_show_hidden"], true);
         assert_eq!(stored["recent_project_paths"][0], "/tmp/example.hirari");
         assert_eq!(stored["audio_library_path"], "/tmp/audio");
         assert_eq!(stored["custom"]["keep"], true);
@@ -170,9 +215,65 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "[]").unwrap();
 
-        let error = store_at(&path, &Preferences { focus_mode: true }).unwrap_err();
+        let error = store_at(
+            &path,
+            &Preferences {
+                focus_mode: true,
+                mixer_show_hidden: false,
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixer_show_hidden_round_trips_without_clobbering_focus_mode() {
+        let root = test_directory("mixer-visibility");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Defaults: both toggles off on a missing document.
+        assert_eq!(
+            load_at(&path),
+            Preferences {
+                focus_mode: false,
+                mixer_show_hidden: false,
+            }
+        );
+
+        // Storing one key preserves the other, in both directions (the
+        // persist-first toggles load-then-store around exactly this).
+        store_at(
+            &path,
+            &Preferences {
+                focus_mode: true,
+                mixer_show_hidden: false,
+            },
+        )
+        .unwrap();
+        let mut preferences = load_at(&path);
+        preferences.mixer_show_hidden = true;
+        store_at(&path, &preferences).unwrap();
+        assert_eq!(
+            load_at(&path),
+            Preferences {
+                focus_mode: true,
+                mixer_show_hidden: true,
+            }
+        );
+
+        preferences = load_at(&path);
+        preferences.focus_mode = false;
+        store_at(&path, &preferences).unwrap();
+        assert_eq!(
+            load_at(&path),
+            Preferences {
+                focus_mode: false,
+                mixer_show_hidden: true,
+            }
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

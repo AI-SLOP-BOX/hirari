@@ -415,6 +415,31 @@ impl HirariCore {
             .map(|mut state| state.set_reference_enabled(enabled))
             .unwrap_or(false)
     }
+    /// Diagnostic twin of the sibling loudness reads (`get_master_loudness`
+    /// in the arrangement-scale pass-throughs): publishes the live master
+    /// meter's integrated/short-term values plus the loudness range.
+    ///
+    /// The live meter core (`analysis_engine`, behind the 4-stat
+    /// `hirari_master_meter_analysis_stats` FFI) publishes no range — its
+    /// per-block energy history is not exposed — and the BS.1770 range in
+    /// `loudness_analyzer::LoudnessAnalyzerEngine::loudness_range_lu` is
+    /// computed only over offline/bounce buffers. So `loudness_range_lu`
+    /// is present-but-null until the meter core publishes a range; the
+    /// master card leaves its caption unchanged while it is null.
+    pub fn master_loudness_range_json(&self) -> String {
+        let Some(engine) = self.engine_opt() else {
+            return r#"{"ok":false,"code":"engine_unavailable","retryable":true}"#.into();
+        };
+        let meter = crate::engine_analysis_reads::master_meter_data(crate::get_unified_engine(engine));
+        serde_json::json!({
+            "ok": true,
+            "integrated_lufs": meter.integrated,
+            "short_term_lufs": meter.short_term,
+            "loudness_range_lu": null,
+            "source": "master_meter_unpublished_range",
+        })
+        .to_string()
+    }
     pub fn render_queue_status_json(&self) -> String {
         match self.bounce_snapshot() {
             Some(snapshot) => serde_json::json!({"ok":true,"state":snapshot.state,"progress":snapshot.progress,"progress_available":snapshot.progress_available}).to_string(),
@@ -903,5 +928,26 @@ mod export_queue_async_tests {
             "external encoder required for requested codec"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod loudness_range_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn master_loudness_range_reports_live_meter_without_inventing_a_range() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().unwrap();
+        let response: serde_json::Value =
+            serde_json::from_str(&core.master_loudness_range_json()).unwrap();
+        assert_eq!(response["ok"], true, "response: {response}");
+        // The live meter core publishes no loudness range (see the
+        // getter's provenance note): the field stays present-but-null
+        // instead of fabricating a number the UI would present as real.
+        assert!(response["loudness_range_lu"].is_null(), "response: {response}");
+        assert_eq!(response["source"], "master_meter_unpublished_range");
+        assert!(response["integrated_lufs"].as_f64().is_some());
+        assert!(response["short_term_lufs"].as_f64().is_some());
     }
 }

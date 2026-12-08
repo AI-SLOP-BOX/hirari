@@ -1138,6 +1138,20 @@ pub struct HirariAmeApp {
     /// Monitor mode shown in the selected track inspector (track id, mode).
     monitor_mode: State<(u32, u32)>,
     focus_mode: State<bool>,
+    /// Mixer visibility override (persisted in preferences): when true
+    /// the desk also draws strips for hidden tracks; when false hidden
+    /// tracks are excluded (Cubase default). Mirrored into
+    /// `draw_mixer`'s column enumeration on every paint so the pointer
+    /// mapping in `mixer_pointer` agrees with the drawn strips.
+    mixer_show_hidden: State<bool>,
+    /// Requested mixer scroll offset in logical strip units (63 per
+    /// channel column), set by CENTER SELECTED. The framework
+    /// HorizontalScrollView owns the real pan and exposes no
+    /// programmatic offset, so the paint applies this as a
+    /// canvas-internal shift clamped to the viewport estimate; the
+    /// first strip press while it is non-zero recenters it to 0 (see
+    /// `on_strip_eq_pointer` in draw_mixer).
+    mixer_scroll_offset: State<f64>,
     /// Compact workspace sizing for shorter viewports.
     compact_layout: State<bool>,
     /// Narrow workspace sizing for transport/master controls.
@@ -1714,6 +1728,8 @@ pub fn create_app(
         arrange_header_width: context.state(0u32),
         monitor_mode: context.state((0u32, 0u32)),
         focus_mode: context.state(crate::ui_shared::preferences::load_focus_mode()),
+        mixer_show_hidden: context.state(crate::ui_shared::preferences::load_mixer_show_hidden()),
+        mixer_scroll_offset: context.state(0.0f64),
         compact_layout: context.state(false),
         narrow_layout: context.state(false),
         openutau_scoop: context.state(0.35f32),

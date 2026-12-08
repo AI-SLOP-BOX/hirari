@@ -1085,7 +1085,7 @@ impl HirariAmeApp {
         .tooltip(if track.hidden {
             "Show this track in the arrangement lanes"
         } else {
-            "Hide this track from the arrangement lanes (it stays in the mixer)"
+            "Hide this track from the arrangement lanes and the mixer (SHOW HIDDEN brings it back)"
         })
         .disabled(self.core.is_none() || rename_locked)
         .on_press(move |_| {

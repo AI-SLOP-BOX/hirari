@@ -171,13 +171,149 @@ pub(in crate::ameui) fn is_mixer_return(track: &ArrangeTrack) -> bool {
     track.kind.trim() == "Aux" || matches!(track.name.as_str(), "Room Verb" | "Delay 1/4")
 }
 
-pub(in crate::ameui) fn mixer_columns(tracks: &[ArrangeTrack]) -> Vec<(usize, &ArrangeTrack)> {
+/// Pure mixer-visibility predicate (Cubase semantics): hidden tracks
+/// are excluded from the desk unless the SHOW HIDDEN override is on.
+/// Applies uniformly to channel and return/aux strips — both are
+/// tracks in the same mirror.
+pub(in crate::ameui) fn mixer_track_visible(hidden: bool, show_hidden: bool) -> bool {
+    show_hidden || !hidden
+}
+
+/// The persisted SHOW HIDDEN mirror, published for `mixer_columns`.
+/// Pointer handling (`shell/mixer_pointer.rs`, not owned by this slice)
+/// enumerates strips through `mixer_columns` with no access to app
+/// state, so the paint publishes the cell here on every frame and both
+/// the drawn desk and the pointer mapping filter identically. Defaults
+/// to hidden-excluded, matching the persisted default.
+static MIXER_SHOW_HIDDEN_MIRROR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(in crate::ameui) fn mixer_show_hidden_mirror() -> bool {
+    MIXER_SHOW_HIDDEN_MIRROR.load(Ordering::Relaxed)
+}
+
+pub(in crate::ameui) fn set_mixer_show_hidden_mirror(show_hidden: bool) {
+    MIXER_SHOW_HIDDEN_MIRROR.store(show_hidden, Ordering::Relaxed);
+}
+
+/// Desk columns with the visibility filter applied: channels first,
+/// then returns, each in mirror order — the ordering the paint and
+/// `mixer_pointer` have always shared, now over the visible subset.
+pub(in crate::ameui) fn mixer_columns_filtered(
+    tracks: &[ArrangeTrack],
+    show_hidden: bool,
+) -> Vec<(usize, &ArrangeTrack)> {
     let (mut channels, returns): (Vec<_>, Vec<_>) = tracks
         .iter()
         .enumerate()
+        .filter(|(_, track)| mixer_track_visible(track.hidden, show_hidden))
         .partition(|(_, track)| !is_mixer_return(track));
     channels.extend(returns);
     channels
+}
+
+pub(in crate::ameui) fn mixer_columns(tracks: &[ArrangeTrack]) -> Vec<(usize, &ArrangeTrack)> {
+    mixer_columns_filtered(tracks, mixer_show_hidden_mirror())
+}
+
+/// Logical strip stride of one mixer column (the scale unit the paint
+/// and pointer both lay out in).
+pub(in crate::ameui) const MIXER_COLUMN_STRIDE: f64 = 63.0;
+
+/// Largest scroll offset (logical units) that keeps the content's far
+/// edge at or beyond the viewport's far edge.
+pub(in crate::ameui) fn mixer_max_scroll_offset(
+    content_logical: f64,
+    viewport_logical: f64,
+) -> f64 {
+    if !content_logical.is_finite() || !viewport_logical.is_finite() {
+        return 0.0;
+    }
+    (content_logical - viewport_logical).max(0.0)
+}
+
+/// Scroll offset that centers the selected column: unchanged when the
+/// strip is already fully visible (the FOLLOW no-op), clamped to the
+/// scrollable range at both ends, and the clamped current offset when
+/// nothing is selected.
+pub(in crate::ameui) fn mixer_centered_offset(
+    current_offset: f64,
+    selected_index: Option<usize>,
+    viewport_logical: f64,
+    content_logical: f64,
+) -> f64 {
+    let max = mixer_max_scroll_offset(content_logical, viewport_logical);
+    let current = if current_offset.is_finite() {
+        current_offset.clamp(0.0, max)
+    } else {
+        0.0
+    };
+    let Some(index) = selected_index else {
+        return current;
+    };
+    if !(viewport_logical > 0.0) || !(content_logical > 0.0) {
+        return 0.0;
+    }
+    let strip_left = index as f64 * MIXER_COLUMN_STRIDE;
+    let strip_right = strip_left + MIXER_COLUMN_STRIDE;
+    if strip_left >= current && strip_right <= current + viewport_logical {
+        return current;
+    }
+    let strip_center = strip_left + MIXER_COLUMN_STRIDE / 2.0;
+    (strip_center - viewport_logical / 2.0).clamp(0.0, max)
+}
+
+/// Header band height (canvas px) overlaid at the top of the desk
+/// canvas. The strip geometry below it is untouched — the canvas has
+/// no free band, so the header overlays only the first strips'
+/// readout row (y 3..20); fader/pan/M-S-R geometry and every pointer
+/// band derived from it keep their existing coordinates.
+pub(in crate::ameui) const MIXER_HEADER_H: f64 = 20.0;
+/// Canvas-local rects (x0, y0, x1, y1) of the header controls, shared
+/// by the paint and the press hit-test so they cannot diverge.
+pub(in crate::ameui) const MIXER_SHOW_HIDDEN_RECT: (f64, f64, f64, f64) = (2.0, 2.0, 108.0, 18.0);
+pub(in crate::ameui) const MIXER_CENTER_SELECTED_RECT: (f64, f64, f64, f64) =
+    (114.0, 2.0, 254.0, 18.0);
+pub(in crate::ameui) const MIXER_COUNT_RECT: (f64, f64, f64, f64) = (258.0, 2.0, 330.0, 18.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ameui) enum MixerHeaderAction {
+    ToggleShowHidden,
+    CenterSelected,
+}
+
+/// Header press hit-test in canvas-local coordinates.
+pub(in crate::ameui) fn mixer_header_action(x: f64, y: f64) -> Option<MixerHeaderAction> {
+    let inside =
+        |rect: &(f64, f64, f64, f64)| x >= rect.0 && x <= rect.2 && y >= rect.1 && y <= rect.3;
+    if inside(&MIXER_SHOW_HIDDEN_RECT) {
+        Some(MixerHeaderAction::ToggleShowHidden)
+    } else if inside(&MIXER_CENTER_SELECTED_RECT) {
+        Some(MixerHeaderAction::CenterSelected)
+    } else {
+        None
+    }
+}
+
+/// Persist-first SHOW HIDDEN toggle, mirroring
+/// `toggle_focus_mode_persist_first` (cards/mixer_strips): the
+/// preference is stored first and the mirror cell moves only when the
+/// store reports success. Returns whether the mirror moved.
+pub(in crate::ameui) fn toggle_mixer_show_hidden_persist_first(
+    show_hidden: &State<bool>,
+    status: &State<String>,
+    store: impl FnOnce(bool) -> bool,
+) -> bool {
+    let next = !show_hidden.get();
+    let report = status.clone();
+    if engine_checked(store(next), "Store mixer visibility", move |msg| {
+        report.set(msg)
+    }) {
+        show_hidden.set(next);
+        true
+    } else {
+        false
+    }
 }
 
 fn draw_centered_text_in_rect(
@@ -436,6 +572,10 @@ impl HirariAmeApp {
         }
         self.mixer_canvas_height = height as f32;
         let all_tracks = self.tracks.get();
+        // Publish the visibility mirror before enumerating columns so
+        // the paint and mixer_pointer filter identically this frame.
+        let show_hidden = self.mixer_show_hidden.get();
+        set_mixer_show_hidden_mirror(show_hidden);
         let columns = mixer_columns(&all_tracks);
         let (tracks, aux_tracks) = columns.split_at(
             columns
@@ -458,9 +598,24 @@ impl HirariAmeApp {
         let text = theme.text;
         let secondary = theme.secondary_text;
         let columns = tracks.len() + aux_tracks.len();
-        let scale_x = ((width - 4.0) / (columns as f64 * 63.0 + 144.0)).clamp(0.001, 2.2);
+        let scale_x =
+            ((width - 4.0) / (columns as f64 * MIXER_COLUMN_STRIDE + 144.0)).clamp(0.001, 2.2);
         self.mixer_canvas_scale_x = scale_x as f32;
-        let mut x = x0 + 2.0;
+        // CENTER SELECTED scroll: the framework HorizontalScrollView
+        // owns the real pan and offers no programmatic offset, so the
+        // requested offset is applied as a canvas-internal shift,
+        // clamped against the viewport estimate (window width capped
+        // at the canvas width). When the desk fits the viewport the
+        // clamp is 0 and the shift is a no-op. The first strip press
+        // while non-zero recenters it (see on_strip_eq_pointer).
+        let content_logical = columns as f64 * MIXER_COLUMN_STRIDE + 144.0;
+        let viewport_logical = f64::from(self.viewport_width.get()).min(width).max(1.0) / scale_x;
+        let max_offset = mixer_max_scroll_offset(content_logical, viewport_logical);
+        let scroll_offset = self.mixer_scroll_offset.get().clamp(0.0, max_offset);
+        if scroll_offset != self.mixer_scroll_offset.get() {
+            self.mixer_scroll_offset.set(scroll_offset);
+        }
+        let mut x = x0 + 2.0 - scroll_offset * scale_x;
         // The dock uses reference-sized strips. The full Mix page widens
         // those same SVG parts to occupy its available width.
         let regular = 60.0 * scale_x;
@@ -1645,6 +1800,111 @@ impl HirariAmeApp {
             12.0,
             text,
         );
+
+        // Mixer header overlay (SHOW HIDDEN toggle, CENTER SELECTED,
+        // visible/total caption): drawn last so it reads over the
+        // strips' readout row, in the canvas-local rects the press
+        // hit-test in on_strip_eq_pointer shares. The master strip is
+        // not a track and is never counted or filtered here.
+        {
+            let header_right = (x0 + 330.0).min(x0 + width);
+            let header_bg = RoundedRect::new(x0, y0, header_right, y0 + MIXER_HEADER_H, 0.0);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgba8(16, 15, 25, 238),
+                None,
+                &header_bg,
+            );
+            scene.stroke(
+                &Stroke::new(0.7),
+                Affine::IDENTITY,
+                Color::from_rgba8(96, 90, 119, 140),
+                None,
+                &Line::new(
+                    (x0, y0 + MIXER_HEADER_H),
+                    (header_right, y0 + MIXER_HEADER_H),
+                ),
+            );
+            let chip =
+                |rect: &(f64, f64, f64, f64), label: &str, lit: bool, scene: &mut vello::Scene| {
+                    let chip_rect =
+                        RoundedRect::new(x0 + rect.0, y0 + rect.1, x0 + rect.2, y0 + rect.3, 4.0);
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        if lit {
+                            Color::from_rgba8(109, 94, 180, 210)
+                        } else {
+                            Color::from_rgb8(30, 27, 43)
+                        },
+                        None,
+                        &chip_rect,
+                    );
+                    scene.stroke(
+                        &Stroke::new(0.8),
+                        Affine::IDENTITY,
+                        if lit {
+                            Color::from_rgb8(167, 139, 250)
+                        } else {
+                            Color::from_rgba8(96, 90, 119, 170)
+                        },
+                        None,
+                        &chip_rect,
+                    );
+                    draw_centered_text_in_rect(
+                        context,
+                        scene,
+                        &bounds,
+                        label,
+                        x0 + rect.0,
+                        y0 + rect.1,
+                        rect.2 - rect.0,
+                        rect.3 - rect.1,
+                        9.0,
+                        if lit { text } else { secondary },
+                    );
+                };
+            chip(&MIXER_SHOW_HIDDEN_RECT, "SHOW HIDDEN", show_hidden, scene);
+            chip(&MIXER_CENTER_SELECTED_RECT, "CENTER SELECTED", false, scene);
+            let visible = tracks.len() + aux_tracks.len();
+            let count_label = format!("{visible}/{}", all_tracks.len());
+            draw_centered_text_in_rect(
+                context,
+                scene,
+                &bounds,
+                &count_label,
+                x0 + MIXER_COUNT_RECT.0,
+                y0 + MIXER_COUNT_RECT.1,
+                MIXER_COUNT_RECT.2 - MIXER_COUNT_RECT.0,
+                MIXER_COUNT_RECT.3 - MIXER_COUNT_RECT.1,
+                9.5,
+                secondary,
+            );
+            // Persistent hint, never a silent unhide: when the selected
+            // track is filtered out of the desk, the header says so
+            // until SHOW HIDDEN is turned on.
+            let selected_id = self.piano_track.get();
+            let selected_is_hidden = !show_hidden
+                && selected_id != 0
+                && all_tracks
+                    .iter()
+                    .any(|track| track.id == selected_id && track.hidden);
+            if selected_is_hidden {
+                draw_centered_text_in_rect(
+                    context,
+                    scene,
+                    &bounds,
+                    "SELECTED HIDDEN",
+                    x0 + 336.0,
+                    y0 + 2.0,
+                    (width - 344.0).max(0.0),
+                    16.0,
+                    9.5,
+                    Color::from_rgb8(248, 206, 113),
+                );
+            }
+        }
     }
 }
 
@@ -1750,6 +2010,7 @@ pub(in crate::ameui) fn aux_send_dest_ids(
 ) -> Vec<u32> {
     tracks
         .iter()
+        .filter(|track| mixer_track_visible(track.hidden, mixer_show_hidden_mirror()))
         .filter(|track| is_mixer_return(track))
         .take(2)
         .map(|track| track.id)
@@ -1982,10 +2243,101 @@ fn draw_eq_thumbnail(
 /// wins on grab (a grab on an idle HPF/LPF puts it into circuit, exactly
 /// like the dock), and double-click resets the grabbed target.
 impl HirariAmeApp {
+    /// Mixer header presses: SHOW HIDDEN toggles visibility
+    /// persist-first (the mirror cell and the column mirror move only
+    /// on store success); CENTER SELECTED requests the centering
+    /// offset for the selected track's strip, reporting through the
+    /// status line — including when the selection is hidden-filtered,
+    /// which never silently unhides it.
+    pub(in crate::ameui) fn on_mixer_header_action(&mut self, action: MixerHeaderAction) {
+        // Keep the column mirror authoritative even if a press lands
+        // before the next paint republishes it.
+        set_mixer_show_hidden_mirror(self.mixer_show_hidden.get());
+        match action {
+            MixerHeaderAction::ToggleShowHidden => {
+                let cell = self.mixer_show_hidden.clone();
+                let status = self.status.clone();
+                if toggle_mixer_show_hidden_persist_first(&cell, &status, |next| {
+                    crate::ui_shared::preferences::store_mixer_show_hidden(next).is_ok()
+                }) {
+                    let on = cell.get();
+                    set_mixer_show_hidden_mirror(on);
+                    self.status.set(
+                        if on {
+                            "MIXER SHOW HIDDEN ON"
+                        } else {
+                            "MIXER SHOW HIDDEN OFF"
+                        }
+                        .to_owned(),
+                    );
+                }
+            }
+            MixerHeaderAction::CenterSelected => {
+                let tracks = self.tracks.get();
+                let selected_id = self.piano_track.get();
+                let selected = tracks
+                    .iter()
+                    .find(|track| selected_id != 0 && track.id == selected_id);
+                let Some(selected) = selected else {
+                    self.status.set("NO TRACK SELECTED".to_owned());
+                    return;
+                };
+                if !mixer_track_visible(selected.hidden, self.mixer_show_hidden.get()) {
+                    self.status
+                        .set("SELECTED TRACK IS HIDDEN — TURN ON SHOW HIDDEN".to_owned());
+                    return;
+                }
+                let columns = mixer_columns(&tracks);
+                let Some(index) = columns
+                    .iter()
+                    .position(|(_, track)| track.id == selected_id)
+                else {
+                    self.status
+                        .set("SELECTED TRACK IS HIDDEN — TURN ON SHOW HIDDEN".to_owned());
+                    return;
+                };
+                let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
+                let viewport_logical = f64::from(self.viewport_width.get()).max(1.0) / scale_x;
+                let content_logical = columns.len() as f64 * MIXER_COLUMN_STRIDE + 144.0;
+                let current = self.mixer_scroll_offset.get();
+                let next =
+                    mixer_centered_offset(current, Some(index), viewport_logical, content_logical);
+                self.mixer_scroll_offset.set(next);
+                self.status.set(if next == current {
+                    format!(
+                        "SELECTED STRIP ALREADY VISIBLE — {}",
+                        selected.name.to_uppercase()
+                    )
+                } else {
+                    format!("CENTERED SELECTED STRIP — {}", selected.name.to_uppercase())
+                });
+            }
+        }
+    }
+
     pub(in crate::ameui) fn on_strip_eq_pointer(&mut self, event: CanvasPointerEvent) -> bool {
         use crate::ameui::shell::draw_eq::EqDockDrag;
         use hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
         use hirari_core_bridge::parametric_eq as eq;
+        // Mixer header presses and the scroll-offset press guard run
+        // here: on_mixer_pointer gives this handler the first look at
+        // every press, and it is the surface draw_mixer owns. A press
+        // on a header control acts immediately. Any other press while
+        // a canvas-internal scroll offset is active recenters to 0 and
+        // is swallowed, so it can never land on the wrong strip
+        // (mixer_pointer maps x to columns without the offset; see
+        // mixer_scroll_offset in mod.rs).
+        if event.phase == CanvasPointerPhase::Down {
+            if let Some(action) = mixer_header_action(event.x, event.y) {
+                self.on_mixer_header_action(action);
+                return true;
+            }
+            if self.strip_eq_drag.is_none() && self.mixer_scroll_offset.get() != 0.0 {
+                self.mixer_scroll_offset.set(0.0);
+                self.status.set("MIXER SCROLL RESET".to_owned());
+                return true;
+            }
+        }
         let scale_x = f64::from(self.mixer_canvas_scale_x).clamp(0.001, 2.2);
         let Some(core) = self.core.clone() else {
             return false;
@@ -2264,6 +2616,276 @@ fn node_x_hp(parameters: &[f32; 20], thumb_x: f64, width: f64) -> f64 {
             / (f64::from(eq::FREQ_MAX).log10() - f64::from(eq::FREQ_MIN).log10()))
         .clamp(0.0, 1.0)
             * width
+}
+
+#[cfg(test)]
+mod mixer_visibility_scroll_tests {
+    use super::*;
+
+    fn track(id: u32, name: &str, kind: &str, hidden: bool) -> ArrangeTrack {
+        ArrangeTrack {
+            id,
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            color: [120, 130, 140],
+            clips: Vec::new(),
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            record_armed: false,
+            phase_inverted: false,
+            delay_samples: 0,
+            expression_map: Vec::new(),
+            plugin_types: Vec::new(),
+            plugin_bypass: Vec::new(),
+            volume_automation: Vec::new(),
+            pan_automation: Vec::new(),
+            plugin_automation: Vec::new(),
+            visual_color: None,
+            hidden,
+        }
+    }
+
+    #[test]
+    fn visibility_predicate_excludes_hidden_by_default_and_includes_on_override() {
+        assert!(mixer_track_visible(false, false));
+        assert!(!mixer_track_visible(true, false));
+        assert!(mixer_track_visible(false, true));
+        assert!(mixer_track_visible(true, true));
+    }
+
+    #[test]
+    fn filtered_columns_drop_hidden_channels_and_returns_unless_shown() {
+        let tracks = vec![
+            track(1, "One", "Audio", false),
+            track(2, "Two", "Audio", true),
+            track(3, "Room Verb", "Aux", true),
+            track(4, "Four", "Audio", false),
+            track(5, "Delay 1/4", "Aux", false),
+        ];
+        let ids = |columns: &[(usize, &ArrangeTrack)]| {
+            columns
+                .iter()
+                .map(|(_, track)| track.id)
+                .collect::<Vec<_>>()
+        };
+        // Default: hidden channel and hidden return both excluded;
+        // channels still precede returns in mirror order.
+        assert_eq!(ids(&mixer_columns_filtered(&tracks, false)), [1, 4, 5]);
+        // Override: every strip back, channels before returns.
+        assert_eq!(ids(&mixer_columns_filtered(&tracks, true)), [1, 2, 4, 3, 5]);
+    }
+
+    #[test]
+    fn mixer_columns_reads_the_published_show_hidden_mirror() {
+        let tracks = vec![
+            track(1, "One", "Audio", false),
+            track(2, "Two", "Audio", true),
+        ];
+        let previous = mixer_show_hidden_mirror();
+        set_mixer_show_hidden_mirror(false);
+        assert_eq!(mixer_columns(&tracks).len(), 1);
+        set_mixer_show_hidden_mirror(true);
+        assert_eq!(mixer_columns(&tracks).len(), 2);
+        set_mixer_show_hidden_mirror(previous);
+    }
+
+    #[test]
+    fn centering_offset_centers_clamps_and_noops_when_visible() {
+        // Content 10 columns + master = 774 logical; viewport 315.
+        let (content, viewport) = (774.0, 315.0);
+        // Already visible at offset 0: strip 2 spans 126..189 inside
+        // 0..315 — unchanged.
+        assert_eq!(mixer_centered_offset(0.0, Some(2), viewport, content), 0.0);
+        // Strip 0 at a scrolled offset: not visible, centers then
+        // clamps to 0 (31.5 - 157.5 < 0).
+        assert_eq!(
+            mixer_centered_offset(200.0, Some(0), viewport, content),
+            0.0
+        );
+        // Middle strip centers exactly: strip 5 center 346.5 - 157.5.
+        assert_eq!(
+            mixer_centered_offset(0.0, Some(5), viewport, content),
+            189.0
+        );
+        // Last strip centers at 598.5 - 157.5 = 441 (below the max
+        // offset 774 - 315 = 459, so no clamping needed).
+        assert_eq!(
+            mixer_centered_offset(0.0, Some(9), viewport, content),
+            441.0
+        );
+        // With a wide viewport the last strip is already fully
+        // visible at offset 0 (567..630 inside 0..700): no-op.
+        assert_eq!(mixer_centered_offset(0.0, Some(9), 700.0, content), 0.0);
+        // Without master padding after the columns, centering the
+        // last strip overshoots the max offset (630 - 315 = 315) and
+        // clamps to it.
+        assert_eq!(mixer_centered_offset(0.0, Some(9), viewport, 630.0), 315.0);
+        // No selection keeps the (clamped) current offset.
+        assert_eq!(mixer_centered_offset(120.0, None, viewport, content), 120.0);
+        assert_eq!(
+            mixer_centered_offset(9999.0, None, viewport, content),
+            459.0
+        );
+        // Content that fits the viewport never scrolls.
+        assert_eq!(mixer_centered_offset(50.0, Some(1), 900.0, 774.0), 0.0);
+        // Degenerate geometry.
+        assert_eq!(mixer_centered_offset(10.0, Some(0), 0.0, 774.0), 0.0);
+        assert_eq!(mixer_max_scroll_offset(774.0, 315.0), 459.0);
+        assert_eq!(mixer_max_scroll_offset(100.0, 315.0), 0.0);
+    }
+
+    #[test]
+    fn header_hit_test_matches_the_painted_rects() {
+        assert_eq!(
+            mixer_header_action(55.0, 10.0),
+            Some(MixerHeaderAction::ToggleShowHidden)
+        );
+        assert_eq!(
+            mixer_header_action(180.0, 10.0),
+            Some(MixerHeaderAction::CenterSelected)
+        );
+        // Count caption and strip area are not header actions.
+        assert_eq!(mixer_header_action(290.0, 10.0), None);
+        assert_eq!(mixer_header_action(55.0, 30.0), None);
+        assert_eq!(mixer_header_action(55.0, 100.0), None);
+    }
+
+    #[test]
+    fn show_hidden_toggle_persists_before_mirroring() {
+        let context = StateContext::default();
+        let cell: State<bool> = context.state(false);
+        let status: State<String> = context.state("keep".to_owned());
+
+        // Refused store: mirror stays, failure is reported.
+        let attempted = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = attempted.clone();
+        let cell_seen = cell.clone();
+        assert!(!toggle_mixer_show_hidden_persist_first(
+            &cell,
+            &status,
+            move |next| {
+                assert!(!cell_seen.get(), "mirror must not move before the store");
+                seen.set(Some(next));
+                false
+            }
+        ));
+        assert_eq!(attempted.get(), Some(true));
+        assert!(!cell.get());
+        assert_eq!(status.get(), "Store mixer visibility FAILED");
+
+        // Accepted store: mirror moves only after success.
+        let cell_seen = cell.clone();
+        assert!(toggle_mixer_show_hidden_persist_first(
+            &cell,
+            &status,
+            move |next| {
+                assert!(next);
+                assert!(!cell_seen.get(), "mirror must not move before the store");
+                true
+            }
+        ));
+        assert!(cell.get());
+    }
+
+    #[test]
+    fn desk_excludes_hidden_tracks_until_show_hidden_toggled_on() {
+        use ame_ui::view::{ViewKind, ViewNode};
+
+        fn canvas_id(node: &ViewNode) -> Option<ame_ui::view::ViewId> {
+            if matches!(&node.kind, ViewKind::Canvas { canvas_id } if canvas_id == "mixer_dock") {
+                return Some(node.id);
+            }
+            node.children.iter().find_map(canvas_id)
+        }
+
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        for index in 0..18 {
+            let track_id = core.add_audio_track();
+            assert_ne!(track_id, 0);
+            if index < 3 {
+                assert!(core.set_track_hidden(track_id, true));
+            }
+        }
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        // Explicit starting state regardless of any persisted prefs.
+        app.mixer_show_hidden.set(false);
+        set_mixer_show_hidden_mirror(false);
+        app.refresh_arrange_state(&core);
+        let mirrored_hidden = app
+            .tracks
+            .with(|tracks| tracks.iter().filter(|track| track.hidden).count());
+        assert_eq!(mirrored_hidden, 3, "hidden flags must reach the UI mirror");
+
+        let viewport = ame_ui::app::Viewport {
+            width: 900,
+            height: 600,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let id = canvas_id(&harness.tree().root).expect("the full mixer is visible");
+        let [_x, _y, width, _height] = harness.layout_metrics(id).unwrap().bounds.map(f64::from);
+        let _ = harness.capture_snapshot().unwrap();
+
+        // 18 tracks, 3 hidden: the desk fits the 15 visible columns.
+        let expected_filtered = ((width - 4.0) / (15.0 * 63.0 + 144.0)).clamp(0.001, 2.2);
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        assert!(
+            (scale - expected_filtered).abs() < 0.02,
+            "scale {scale} must fit the 15 visible columns (~{expected_filtered})"
+        );
+        assert_eq!(
+            harness
+                .app()
+                .tracks
+                .with(|tracks| mixer_columns(tracks).len()),
+            15
+        );
+
+        // SHOW HIDDEN press (canvas-local header rect) re-includes them.
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                55.0,
+                10.0,
+                Default::default(),
+            )
+            .unwrap());
+        assert!(harness.app().mixer_show_hidden.get());
+        let _ = harness.capture_snapshot().unwrap();
+        let expected_all = ((width - 4.0) / (18.0 * 63.0 + 144.0)).clamp(0.001, 2.2);
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        assert!(
+            (scale - expected_all).abs() < 0.02,
+            "scale {scale} must fit all 18 columns (~{expected_all}) after SHOW HIDDEN"
+        );
+        assert_eq!(
+            harness
+                .app()
+                .tracks
+                .with(|tracks| mixer_columns(tracks).len()),
+            18
+        );
+
+        // Restore the persisted default + mirror for later tests.
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                55.0,
+                10.0,
+                Default::default(),
+            )
+            .unwrap());
+        assert!(!harness.app().mixer_show_hidden.get());
+        set_mixer_show_hidden_mirror(false);
+    }
 }
 
 fn node_x_lp(parameters: &[f32; 20], thumb_x: f64, width: f64) -> f64 {
