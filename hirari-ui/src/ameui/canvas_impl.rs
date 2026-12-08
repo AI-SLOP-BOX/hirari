@@ -26,6 +26,14 @@ impl HirariAmeApp {
             if canvas_id != "arrange" {
                 return false;
             }
+            // Right-clicks are not arrange gestures: no tool branch
+            // below handles Secondary (the overview guard likewise
+            // accepts only None|Primary), so reject here at the
+            // arrange entry instead of letting a secondary press
+            // fall into the warp/hitpoint or seek arms.
+            if event.button == Some(ame_ui::event::PointerButton::Secondary) {
+                return false;
+            }
             match event.phase {
                 CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
                 CanvasPointerPhase::Down => {

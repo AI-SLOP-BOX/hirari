@@ -1496,7 +1496,9 @@ impl HirariAmeApp {
                         })
                         .map(|drag| drag.markers.iter().map(|(source, _)| *source).collect());
                     let sources = working_hitpoints.unwrap_or_else(|| clip.hitpoints.clone());
-                    if !sources.is_empty() {
+                    // Too narrow to read: a 6px diamond cannot sit
+                    // legibly on a sub-diamond-wide clip.
+                    if !sources.is_empty() && clip_width >= 6.0 {
                         if let Some(core) = self.core.as_ref() {
                             if let Some((span, source_window, spf)) = self.hitpoint_conversion(clip)
                             {
