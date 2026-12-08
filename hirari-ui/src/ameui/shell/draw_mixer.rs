@@ -485,6 +485,18 @@ impl HirariAmeApp {
             let label = match track.name.as_str() {
                 "Guitar L" => "Gtr L",
                 "Guitar R" => "Gtr R",
+                "Chords" => "Chord",
+                "Vocals" => "Vocal",
+                "Orchestra" => "Orch.",
+                "Strings" => "String",
+                "Percussion" => "Perc.",
+                "Mix Bus" => "MixBus",
+                "Atmos Bed" => "Atmos",
+                "Dialogue" => "Dialog",
+                "Music Bed" => "Music",
+                "Print Master" => "Print",
+                "Synth Lead" => "Synth",
+                "Main Out" => "Main",
                 other => other,
             };
             let strip_paths = channel_strip_paths();
@@ -936,7 +948,7 @@ impl HirariAmeApp {
                 } else {
                     Color::from_rgb8(235, 240, 250)
                 };
-                scene.fill(Fill::NonZero, meter_fit, hold_color, None, &hold_rect);
+                scene.fill(Fill::NonZero, Affine::IDENTITY, hold_color, None, &hold_rect);
             }
 
             // Vertical channel fader, with an actual draggable target handled

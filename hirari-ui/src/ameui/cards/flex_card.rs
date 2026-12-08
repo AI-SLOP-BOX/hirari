@@ -280,6 +280,7 @@ impl HirariAmeApp {
                         View::Caption("MODE".to_owned()),
                         preserve_button.into(),
                     ]),
+                    View::HStack(groove_row),
                     View::HStack(vec![View::Caption("SPEED".to_owned()), warp_slider.into()]),
                     View::HStack(vec![View::Caption("PITCH".to_owned()), pitch_slider.into()]),
                     View::HStack(vec![
@@ -293,7 +294,6 @@ impl HirariAmeApp {
                     View::HStack(vec![View::Caption("GRID".to_owned()), grid_button.into()]),
                     View::HStack(vec![View::Caption("SWING".to_owned()), swing_slider.into()]),
                     View::HStack(vec![quantize_button.into()]),
-                    View::HStack(groove_row),
                 ])])
             } else {
                 View::Card(vec![View::HStack(vec![View::Caption(

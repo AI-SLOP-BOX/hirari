@@ -21,6 +21,10 @@ impl HirariAmeApp {
         }
         let delete_core = self.core.clone();
         let mut piano_tool_buttons: Vec<View> = Vec::new();
+        // Groove controls are collected separately so they can move to
+        // their own row on narrow viewports (see the tool-row assembly
+        // below) instead of being ellipsized in row one.
+        let mut groove_tool_buttons: Vec<View> = Vec::new();
 
         let delete_notes = self.piano_notes.clone();
         let delete_selected = self.selected_note.clone();
@@ -163,6 +167,9 @@ impl HirariAmeApp {
                 }
             });
         piano_tool_buttons.push(swing_button.into());
+        // Inline insertion point for the groove group, used to restore
+        // the exact wide-viewport placement.
+        let groove_insert_at = piano_tool_buttons.len();
         // Groove templates: cycle the selected template, apply it to the
         // selection (or the whole track), extract a new template from the
         // selection (or the whole track), and delete the selection. The
@@ -193,7 +200,7 @@ impl HirariAmeApp {
                 };
                 groove_cycle_selected.set(next);
             });
-        piano_tool_buttons.push(groove_cycler.into());
+        groove_tool_buttons.push(groove_cycler.into());
         let groove_apply_disabled =
             groove_selected_id == 0 || groove_list.is_empty() || self.arrange_locked.get();
         let apply_groove_core = self.core.clone();
@@ -271,7 +278,7 @@ impl HirariAmeApp {
                     apply_groove_status.set(format!("GROOVE APPLIED: {name}"));
                 }
             });
-        piano_tool_buttons.push(groove_apply_button.into());
+        groove_tool_buttons.push(groove_apply_button.into());
         let extract_groove_core = self.core.clone();
         let extract_groove_notes = self.piano_notes.clone();
         let extract_groove_track = self.piano_track.clone();
@@ -354,7 +361,7 @@ impl HirariAmeApp {
                     }
                 }
             });
-        piano_tool_buttons.push(groove_extract_button.into());
+        groove_tool_buttons.push(groove_extract_button.into());
         let delete_groove_core = self.core.clone();
         let delete_groove_selected = self.groove_selected.clone();
         let delete_groove_templates = self.groove_templates.clone();
@@ -397,7 +404,7 @@ impl HirariAmeApp {
                     delete_groove_status.set(format!("GROOVE DELETED: {name}"));
                 }
             });
-        piano_tool_buttons.push(groove_delete_button.into());
+        groove_tool_buttons.push(groove_delete_button.into());
         // Selection-scoped edits through the UI note-contract replace (one
         // undo entry per press): Q-SEL snaps only the selected note's
         // start, TR- / TR+ transpose it by a semitone. The engine-wide
@@ -1137,21 +1144,40 @@ impl HirariAmeApp {
             piano_tool_buttons.push(button.into());
         }
         let picker_width = self.viewport_width.get().saturating_sub(48).max(480);
+        // Below 1315px the groove group ellipsizes in row one (the
+        // cycler reads "GROO…" and APPLY/DEL go blank at 900px), so it
+        // gets its own third row. At or above that width it stays
+        // inline at its original position, pixel-identical to before.
+        let groove_on_own_row = self.viewport_width.get() < 1315;
         // The tool row outgrows even a 1600px viewport, and a
         // HorizontalScrollView clips it with no visible affordance
         // (the last buttons were simply cut off). Wrap tools onto two
         // rows instead so every button is always reachable.
-        let tool_split = (piano_tool_buttons.len() + 1) / 2;
-        let mut tool_row_one = piano_tool_buttons;
-        let tool_row_two = tool_row_one.split_off(tool_split.min(tool_row_one.len()));
-        let piano_selector = View::Card(vec![View::VStack(vec![
-            View::HorizontalScrollView {
-                width: picker_width,
-                children: vec![View::HStack(track_buttons)],
-            },
-            View::HStack(tool_row_one),
-            View::HStack(tool_row_two),
-        ])]);
+        let tool_rows = if groove_on_own_row {
+            let tool_split = (piano_tool_buttons.len() + 1) / 2;
+            let mut tool_row_one = piano_tool_buttons;
+            let tool_row_two = tool_row_one.split_off(tool_split.min(tool_row_one.len()));
+            let mut rows = vec![View::HStack(tool_row_one), View::HStack(tool_row_two)];
+            if !groove_tool_buttons.is_empty() {
+                rows.push(View::HStack(groove_tool_buttons));
+            }
+            rows
+        } else {
+            for (offset, button) in groove_tool_buttons.into_iter().enumerate() {
+                piano_tool_buttons.insert(groove_insert_at + offset, button);
+            }
+            let tool_split = (piano_tool_buttons.len() + 1) / 2;
+            let mut tool_row_one = piano_tool_buttons;
+            let tool_row_two = tool_row_one.split_off(tool_split.min(tool_row_one.len()));
+            vec![View::HStack(tool_row_one), View::HStack(tool_row_two)]
+        };
+        let mut piano_rows = vec![View::HorizontalScrollView {
+            width: picker_width,
+            children: vec![View::HStack(track_buttons)],
+        }
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Always)];
+        piano_rows.extend(tool_rows);
+        let piano_selector = View::Card(vec![View::VStack(piano_rows)]);
 
         piano_selector
     }

@@ -1,6 +1,23 @@
 //! DAW mixer strips shown in the lower editor dock.
 use crate::ameui::*;
 
+/// Strip scale (percent of logical width) for a mixer panel of
+/// `panel_width`px whose strips span `logical`px at 100%.
+///
+/// The full desk keeps its historical 78% floor (clamped to 120% above).
+/// The arrange dock instead shrinks toward the fit percent — floored at
+/// 58% so strips stay legible, capped at the old 78% — so every strip
+/// fits the dock panel instead of overflowing and clipping the last
+/// channels (BGV/FX) off the right edge at narrow widths.
+pub(crate) fn mixer_scale_percent(panel_width: u32, logical: u32, full: bool) -> u32 {
+    let fit_percent = panel_width.saturating_sub(4).saturating_mul(100) / logical.max(1);
+    if full {
+        fit_percent.clamp(78, 120)
+    } else {
+        fit_percent.clamp(58, 78)
+    }
+}
+
 impl HirariAmeApp {
     pub(crate) fn eq_dock_view(&self, card_width: u32, card_height: u32) -> View {
         let tracks = self.tracks.get();
@@ -179,8 +196,7 @@ impl HirariAmeApp {
     fn scrollable_mixer_view(&self, width: u32, height: u32, full: bool) -> View {
         let channels = self.tracks.with(Vec::len);
         let logical = channels as u32 * 63 + 144;
-        let fit_percent = (width.saturating_sub(4) * 100) / logical.max(1);
-        let min_scale_percent = if full { fit_percent.clamp(78, 120) } else { 78 };
+        let min_scale_percent = mixer_scale_percent(width, logical, full);
         let content_width = (logical * min_scale_percent).div_ceil(100) + 4;
         let scroll_height = height + if full && content_width > width { 9 } else { 0 };
         View::HorizontalScrollView {
@@ -188,6 +204,7 @@ impl HirariAmeApp {
             children: vec![View::canvas("mixer_dock")
                 .frame(Some(width.max(content_width).min(32_768)), Some(height))],
         }
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
         .frame(Some(width), Some(scroll_height))
     }
 
@@ -414,6 +431,7 @@ impl HirariAmeApp {
             width,
             children: vec![View::HStack(strips)],
         }
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
     }
 }
 
@@ -598,5 +616,48 @@ mod eq_dock_tests {
         harness
             .render_frame_png(std::path::Path::new(&output))
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mixer_scale_percent_tests {
+    use super::mixer_scale_percent;
+
+    /// Logical width of the 13-channel dock overflow reported at 900px
+    /// (13 strips * 63px stride + 144px master strip).
+    const LOGICAL_13: u32 = 13 * 63 + 144;
+
+    #[test]
+    fn dock_shrinks_to_fit_instead_of_fixed_78_percent_floor() {
+        // The ~900px-viewport dock panel is roughly 604px wide for this
+        // desk; fitting it needs ~62%, not the old fixed 78% floor that
+        // pushed BGV/FX off the right edge.
+        assert_eq!(mixer_scale_percent(604, LOGICAL_13, false), 62);
+        // Narrower still floors at 58% so strips stay legible (and the
+        // panel scrolls) rather than crushing toward zero.
+        assert_eq!(mixer_scale_percent(320, LOGICAL_13, false), 58);
+        assert_eq!(mixer_scale_percent(0, LOGICAL_13, false), 58);
+    }
+
+    #[test]
+    fn dock_caps_at_previous_78_percent_on_wide_panels() {
+        // Panel widths spanning the 900 / 1240 / 1600px viewport checks:
+        // once the panel is wide enough the dock keeps its old ceiling.
+        assert_eq!(mixer_scale_percent(900, LOGICAL_13, false), 78);
+        assert_eq!(mixer_scale_percent(1240, LOGICAL_13, false), 78);
+        assert_eq!(mixer_scale_percent(1600, LOGICAL_13, false), 78);
+    }
+
+    #[test]
+    fn desk_scale_is_unchanged() {
+        // Full desk: same fit percent as before, floored at 78 and
+        // capped at 120, for the same 900 / 1240 / 1600 panel widths.
+        assert_eq!(mixer_scale_percent(900, LOGICAL_13, true), 93);
+        assert_eq!(mixer_scale_percent(1240, LOGICAL_13, true), 120);
+        assert_eq!(mixer_scale_percent(1600, LOGICAL_13, true), 120);
+        // An intermediate fit passes through unclamped on the desk.
+        assert_eq!(mixer_scale_percent(963 + 4, LOGICAL_13, true), 100);
+        // And the dock passes the same intermediate fit through too.
+        assert_eq!(mixer_scale_percent(800, LOGICAL_13, false), 78);
     }
 }
