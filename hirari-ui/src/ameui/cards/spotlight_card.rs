@@ -163,6 +163,41 @@ impl HirariAmeApp {
                     });
                 buttons.push(button.into());
             }
+            // Round-13 F9: every menu-table command is palette-reachable
+            // too. Entries carry the menu action id with NO on_press, so
+            // the framework fires the same central dispatch arm the menu
+            // bar uses (nothing local to double-run). Ids already covered
+            // by the specials above (direct handlers or the spotlight.*
+            // aliases) are skipped to avoid duplicate entries.
+            const COVERED_MENU_IDS: [&str; 5] = [
+                "project.save",
+                "project.new",
+                "export.render",
+                "transport.loop_toggle",
+                "project.undo",
+            ];
+            let snapshot = self.menu_snapshot();
+            let mut menu_entries: Vec<(String, String, bool, bool)> = Vec::new();
+            for (_section, items) in Self::build_menu_table(&snapshot) {
+                collect_menu_action_items(&items, &mut menu_entries);
+            }
+            for (label, action_id, disabled, checked) in menu_entries {
+                if COVERED_MENU_IDS.contains(&action_id.as_str()) {
+                    continue;
+                }
+                if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
+                    continue;
+                }
+                let button = ButtonView::new(label)
+                    .action_id(action_id)
+                    .disabled(disabled);
+                let button = if checked {
+                    button.primary()
+                } else {
+                    button.secondary()
+                };
+                buttons.push(button.into());
+            }
             View::Card(vec![
                 View::HStack(vec![
                     icon("command"),
@@ -175,6 +210,30 @@ impl HirariAmeApp {
         };
 
         spotlight_card
+    }
+}
+
+/// Flatten a menu table (recursing into submenus) into leaf entries of
+/// (label, action_id, disabled, checked), skipping separators. Pure so
+/// the palette's menu coverage can be pinned without a harness.
+fn collect_menu_action_items(
+    items: &[ame_ui::view::ContextMenuItem],
+    out: &mut Vec<(String, String, bool, bool)>,
+) {
+    for item in items {
+        if item.separator {
+            continue;
+        }
+        if !item.submenu.is_empty() {
+            collect_menu_action_items(&item.submenu, out);
+            continue;
+        }
+        out.push((
+            item.label.clone(),
+            item.action_id.clone(),
+            item.disabled,
+            item.checked,
+        ));
     }
 }
 
@@ -322,5 +381,42 @@ mod tests {
             );
             let _ = core.stop_recording_preview();
         }
+    }
+
+    #[test]
+    fn palette_covers_menu_table_commands() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        // Menu-table commands paint as palette entries carrying the menu
+        // action ids (central dispatch does the work). Asserted on
+        // menu-only ids (no transport/project-bar button carries them):
+        // the F2 import items and Help → About.
+        for action in [
+            "project.import_midi",
+            "project.import_musicxml",
+            "help.about",
+        ] {
+            assert!(
+                harness.find_button_by_action(action).is_some(),
+                "palette must carry menu action {action}"
+            );
+        }
+        // The pre-existing specials still paint alongside.
+        assert!(harness
+            .find_button_by_action("spotlight.export midi")
+            .is_some());
+        let _ = harness.refresh();
     }
 }
