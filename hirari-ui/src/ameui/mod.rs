@@ -1477,6 +1477,10 @@ pub struct HirariAmeApp {
     dirty_baseline: Cell<Option<u64>>,
     project_transition: RefCell<Option<ProjectTransition>>,
     close_confirm: State<bool>,
+    /// About modal visibility (`help.about`). Separate from
+    /// `close_confirm`: that cell's overlay is the close-specific
+    /// save/discard prompt, so it cannot generalize to About.
+    about_open: State<bool>,
 }
 
 /// Session autosave cadence. The autosave is atomic (`save_project` writes
@@ -1916,6 +1920,7 @@ pub fn create_app(
         dirty_baseline: Cell::new(None),
         project_transition: RefCell::new(None),
         close_confirm: context.state(false),
+        about_open: context.state(false),
     };
     // The initial project state is clean by definition; every later durable
     // save/open/new updates the baseline again (close_guard).

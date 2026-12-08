@@ -396,6 +396,19 @@ impl HirariAmeApp {
         store_dialog_handle(&self.pending_open, dialog.pick_file_handle());
     }
 
+    /// Folder-pick behind `library.scan` (AUDIO library SCAN button and
+    /// the browser footer `+`, both of which also carry an `on_press`
+    /// doing this same guarded launch). The pending-slot guard makes
+    /// the framework's double delivery (press closure + action event)
+    /// launch the dialog once, whichever path lands first.
+    pub(in crate::ameui) fn open_library_scan_dialog(&self) {
+        if dialog_slot_pending(&self.pending_library) {
+            return;
+        }
+        let dialog = ame_ui::platform::NativeFileDialog::new();
+        store_dialog_handle(&self.pending_library, dialog.pick_folder_handle());
+    }
+
     /// Focus-mode toggle behind `focus.toggle` (project-bar button, View
     /// menu, native menu): persists first and only moves the mirror on
     /// success, exactly as the old button closure did.
@@ -572,6 +585,44 @@ impl HirariAmeApp {
         }
     }
 
+    /// About modal, following the `with_project_confirmation` overlay
+    /// shape in `shell/close_guard.rs` (centered card over the base,
+    /// `dismiss_action_id` routes backdrop dismissal through the same
+    /// action as the button). That helper is close-specific (its card
+    /// text and save/discard/cancel wiring), so About gets this sibling
+    /// here instead of reusing `close_confirm`; the only shared state
+    /// choice is the dedicated `about_open` cell in `mod.rs`.
+    pub(in crate::ameui) fn with_about_overlay(&self, base: View) -> View {
+        if !self.about_open.get() {
+            return base;
+        }
+        let project = match self.project_path.borrow().as_deref() {
+            Some(path) if !path.is_empty() => path.to_owned(),
+            _ => "Untitled session".to_owned(),
+        };
+        let dialog = View::Card(vec![View::VStack(vec![
+            View::Text("Hirari".to_owned()).font_size(16),
+            View::Caption(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+            View::Caption(project),
+            View::HStack(vec![
+                View::Spacer,
+                ButtonView::new("Dismiss")
+                    .content(
+                        View::Center(vec![View::Text("Dismiss".to_owned())])
+                            .frame(Some(58), Some(20)),
+                    )
+                    .action_id("about.dismiss")
+                    .secondary()
+                    .into(),
+            ]),
+        ])]);
+        View::Overlay {
+            base: Box::new(base),
+            foreground: Box::new(View::Center(vec![dialog.frame(Some(380), None)])),
+            dismiss_action_id: Some("about.dismiss".to_owned()),
+        }
+    }
+
     fn describe(&mut self) -> View {
         let project_bar = self.project_bar_view();
         if self.show_genesis.get() {
@@ -639,15 +690,17 @@ impl HirariAmeApp {
                 .align(ame_ui::view::CrossAlignment::Center);
             // The spacers absorb the leftover height so the cards sit in
             // the middle of the window instead of hugging the project bar.
-            return self.with_project_confirmation(
-                View::VStack(vec![
-                    project_bar,
-                    View::Spacer,
-                    genesis,
-                    recovery,
-                    View::Spacer,
-                ])
-                .frame(None, Some(viewport_height.saturating_sub(28))),
+            return self.with_about_overlay(
+                self.with_project_confirmation(
+                    View::VStack(vec![
+                        project_bar,
+                        View::Spacer,
+                        genesis,
+                        recovery,
+                        View::Spacer,
+                    ])
+                    .frame(None, Some(viewport_height.saturating_sub(28))),
+                ),
             );
         }
         let export_card = self.export_card_view();
@@ -1803,31 +1856,49 @@ impl HirariAmeApp {
                 });
             }
             let browser_search_row = View::ZStack(search_layers).frame(None, Some(30));
-            let browser_nav = [
-                ("Library", "library"),
-                ("Favorites", "favorite"),
-                ("Recent", "recent"),
-                ("Projects", "project"),
-            ]
-            .into_iter()
-            .filter(|(label, _)| {
-                library_filter.is_empty() || label.to_ascii_lowercase().contains(&library_filter)
-            })
-            .map(|(label, glyph)| {
-                route_button(
-                    label,
-                    if label == "Projects" {
-                        "PROJECT"
-                    } else {
-                        "AUDIO"
-                    },
-                    glyph,
-                )
-            })
-            .collect::<Vec<_>>();
+            // Favorites/Recent are removed, not faked: the catalog the
+            // AUDIO library reads (`preview_audio_catalog_json` ->
+            // `parse_preview_catalog`) carries only
+            // id/name/path/size/sample_rate/frames/loaded/content_hash
+            // per asset — no favorite flag and no added/mtime timestamp
+            // (the `tags`/`set_favorite` search in core's separate
+            // `LibraryOrchestrator` never reaches this JSON, and its
+            // scan leaves `tags` empty). Both rows previously routed
+            // to the same unfiltered AUDIO page as Library, so keeping
+            // the distinction would lie. Library and Projects stay:
+            // they route to two genuinely different pages.
+            let browser_nav = [("Library", "library"), ("Projects", "project")]
+                .into_iter()
+                .filter(|(label, _)| {
+                    library_filter.is_empty()
+                        || label.to_ascii_lowercase().contains(&library_filter)
+                })
+                .map(|(label, glyph)| {
+                    route_button(
+                        label,
+                        if label == "Projects" {
+                            "PROJECT"
+                        } else {
+                            "AUDIO"
+                        },
+                        glyph,
+                    )
+                })
+                .collect::<Vec<_>>();
             // Widths are resolved before the rows below so each label can be
             // elided to the space the (clamped) browser column actually has.
             let (browser_width, center_width, inspector_width) = self.arrange_desk_widths();
+            // Category/device rows are search shortcuts, not a separate
+            // catalog tier: per asset the preview catalog carries only
+            // id/name/path/size/sample_rate/frames/loaded/content_hash
+            // — no category, device-kind, pack, favorite or timestamp
+            // field — and the library filter is name-contains-query
+            // over `LibraryAsset::name` (see the AUDIO library rows).
+            // A row click therefore sets `library_query` to the full
+            // row term, exactly what typing that term in the browser
+            // search field does (search box included), rather than
+            // pretending a typed category/device filter exists.
+            let browser_row_query = self.library_query.clone();
             let browser_row = |label: &str, glyph: &str, indent: bool| {
                 let indent_width = if indent { 11 } else { 0 };
                 // Room left for the 12pt label inside the frosted panel:
@@ -1837,12 +1908,20 @@ impl HirariAmeApp {
                 // its fixed 21px frame instead of wrapping over the divider.
                 let overhead = 12 + indent_width + 16 + 20;
                 let max_chars = ((browser_width.saturating_sub(overhead) / 7).max(1)) as usize;
-                View::HStack(vec![
-                    View::Spacer.frame(Some(indent_width), None),
-                    icon(glyph).frame(Some(16), Some(16)),
-                    View::Text(elide_browser_label(label, max_chars)).font_size(12),
-                ])
-                .frame(None, Some(21))
+                let query_state = browser_row_query.clone();
+                let term = label.to_owned();
+                let button: View = ButtonView::new(term.clone())
+                    .content(View::HStack(vec![
+                        View::Spacer.frame(Some(indent_width), None),
+                        icon(glyph).frame(Some(16), Some(16)),
+                        View::Text(elide_browser_label(&term, max_chars)).font_size(12),
+                    ]))
+                    .action_id(format!("browser.query.{term}"))
+                    .small()
+                    .ghost()
+                    .on_press(move |_| query_state.set(term.clone()))
+                    .into();
+                button.frame(None, Some(21))
             };
             let browser_group = |label: &str, glyph: &str| {
                 View::HStack(vec![
@@ -1899,6 +1978,12 @@ impl HirariAmeApp {
             }
             browser_items.push(ame_ui::view::Divider());
             browser_items.push(browser_group("Packs", "library"));
+            // Pack rows stay de-styled non-interactive labels (plain
+            // HStack, no button chrome): assets carry no pack field
+            // and these proper names are bundled-art titles, not text
+            // any scanned asset name carries, so a pack-name query
+            // would always read as an empty pack. Unlike the generic
+            // category/device terms above they are not search terms.
             browser_items.push(View::Spacer.frame(None, Some(8)));
             for (name, art) in [
                 (
@@ -1938,11 +2023,31 @@ impl HirariAmeApp {
                     .frame(None, Some(44)),
                 );
             }
-            let browser_footer = View::HStack(vec![
-                ButtonView::new("+").small().ghost().into(),
-                ButtonView::new("•••").small().ghost().into(),
-            ])
-            .frame(None, Some(28));
+            // Footer `+` mirrors the AUDIO library SCAN button exactly:
+            // same folder-pick dialog, same `pending_library` slot,
+            // same pending-slot guard (`disabled` plus the in-closure
+            // early return) so a second launch cannot stack behind a
+            // pending dialog. The old `•••` glyph is removed rather
+            // than wired to a context menu: a Rescan item would need a
+            // stored library root (the UI keeps none — a scan replaces
+            // the catalog, so there is nothing honest to rescan), and
+            // a Scan-only menu would merely duplicate `+` here.
+            let footer_pending = self.pending_library.clone();
+            let footer_busy = dialog_slot_pending(&footer_pending);
+            let add_folder_button = ButtonView::new("+")
+                .action_id("library.scan")
+                .tooltip("Scan folder")
+                .small()
+                .ghost()
+                .disabled(footer_busy)
+                .on_press(move |_| {
+                    if dialog_slot_pending(&footer_pending) {
+                        return;
+                    }
+                    let dialog = ame_ui::platform::NativeFileDialog::new();
+                    store_dialog_handle(&footer_pending, dialog.pick_folder_handle());
+                });
+            let browser_footer = View::HStack(vec![add_folder_button.into()]).frame(None, Some(28));
             let browser_content = View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
                 spacing: 3,
@@ -2049,11 +2154,11 @@ impl HirariAmeApp {
             ame_ui::view::StableKey::from(page_key),
             page,
         )]));
-        self.with_project_confirmation(View::Stack {
+        self.with_about_overlay(self.with_project_confirmation(View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 0,
             children: shell_views,
-        })
+        }))
     }
 }
 
@@ -2938,6 +3043,8 @@ impl App for HirariAmeApp {
                 "close.cancel" => self.confirm_close_cancel(),
                 "close.save" => self.confirm_close_save(),
                 "close.discard" => self.confirm_close_discard(),
+                "about.dismiss" => self.about_open.set(false),
+                "library.scan" => self.open_library_scan_dialog(),
                 "window.close" => self.request_close(),
                 "project.new" | "spotlight.new project" => {
                     self.request_project_transition(ProjectTransition::New);
@@ -2984,9 +3091,7 @@ impl App for HirariAmeApp {
                         }
                     }
                 }
-                "help.about" => {
-                    self.set_transport_feedback("Hirari — Cubase-class DAW in progress".to_owned())
-                }
+                "help.about" => self.about_open.set(true),
                 "arrange.delete_clip" => self.delete_arrange_clip(),
                 "project.recover" => {
                     if let Some(path) = self.recovery_notice.clone() {
@@ -2994,7 +3099,13 @@ impl App for HirariAmeApp {
                     }
                 }
                 action => {
-                    if let Some(template) = action.strip_prefix("genesis.template.") {
+                    if let Some(term) = action.strip_prefix("browser.query.") {
+                        // Browser category/device rows carry this id
+                        // plus an `on_press` setting the same query, so
+                        // press closure and action event are idempotent
+                        // (a set, not a toggle), like the workspace tabs.
+                        self.library_query.set(term.to_owned());
+                    } else if let Some(template) = action.strip_prefix("genesis.template.") {
                         self.request_project_transition(ProjectTransition::Template(
                             template.to_owned(),
                         ));
@@ -5127,9 +5238,14 @@ mod menu_table_tests {
         assert_eq!(app.workspace_screen.get(), "ARRANGE");
 
         invoke(&mut app, "help.about");
-        assert_eq!(
-            app.transport_feedback.get().as_deref(),
-            Some("Hirari — Cubase-class DAW in progress")
+        assert!(
+            app.about_open.get(),
+            "help.about must open the About overlay"
+        );
+        invoke(&mut app, "about.dismiss");
+        assert!(
+            !app.about_open.get(),
+            "about.dismiss must clear the About overlay"
         );
 
         // Per-kind add from the Track menu, then the header-menu mute
@@ -5224,5 +5340,238 @@ mod menu_table_tests {
                 .any(|item| item.id == track),
             "shown track must return to the arrange lanes"
         );
+    }
+
+    fn collect_view_texts(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
+        match &node.kind {
+            ame_ui::view::ViewKind::Text(text)
+            | ame_ui::view::ViewKind::Caption(text)
+            | ame_ui::view::ViewKind::Title(text) => out.push(text.clone()),
+            ame_ui::view::ViewKind::TextSized { text, .. } => out.push(text.clone()),
+            ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
+            _ => {}
+        }
+        for child in &node.children {
+            collect_view_texts(child, out);
+        }
+    }
+
+    fn harness_texts(harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>) -> Vec<String> {
+        let tree = harness.tree();
+        let mut out = Vec::new();
+        collect_view_texts(&tree.root, &mut out);
+        out
+    }
+
+    #[test]
+    fn browser_column_footer_categories_packs_and_nav() {
+        // The full ARRANGE tree needs more stack than the default test
+        // thread on Linux (same reason as the centering scenario).
+        let handle = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(browser_column_run)
+            .unwrap();
+        if let Err(panic) = handle.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn browser_column_run() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let viewport = ame_ui::app::Viewport {
+            width: 2200,
+            height: 1400,
+        };
+        let mut harness =
+            ame_ui::testing::UiTestHarness::new(app, viewport).expect("harness must build");
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+
+        // Favorites/Recent are removed (the preview catalog carries no
+        // favorite flag or timestamp); Library/Projects remain.
+        assert!(
+            harness.find_button("Favorites").is_none(),
+            "Favorites nav must be removed, not faked"
+        );
+        assert!(
+            harness.find_button("Recent").is_none(),
+            "Recent nav must be removed, not faked"
+        );
+        assert!(
+            harness.find_button("Library").is_some(),
+            "Library nav must remain"
+        );
+        assert!(
+            harness.find_button("Projects").is_some(),
+            "Projects nav must remain"
+        );
+        // The handler-less footer overflow glyph is gone.
+        assert!(
+            harness.find_button("•••").is_none(),
+            "footer overflow glyph must be removed"
+        );
+        // Packs are de-styled labels: text paints, no button exists.
+        assert!(
+            harness.find_button("Luminé Core").is_none(),
+            "pack rows must not be buttons"
+        );
+        let texts = harness_texts(&harness);
+        assert!(
+            texts.iter().any(|text| text == "Luminé Core"),
+            "pack name must still paint as a label: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Velvet Keys"),
+            "pack name must still paint as a label"
+        );
+
+        // Sounds tier: a real button setting the same library_query
+        // state the AUDIO library filter reads. Activation is pinned
+        // through the button's action id (the close_guard overlay
+        // precedent): the harness cannot retain layout for this
+        // scroll-nested row, so a physical centre-click errors with
+        // "missing retained layout node" even though the button
+        // paints — the action event is the contract the runtime
+        // dispatches, and the row's `on_press` sets the same state.
+        assert!(
+            harness.find_button("Drums").is_some(),
+            "Sounds category row must paint as a button"
+        );
+        assert!(
+            harness
+                .find_button_by_action("browser.query.Drums")
+                .is_some(),
+            "Sounds category button must carry its query action"
+        );
+        invoke(harness.app_mut(), "browser.query.Drums");
+        assert_eq!(harness.app().library_query.get(), "Drums");
+
+        // Devices tier: likewise a query-setting button (the catalog
+        // has no device-kind field, so this is the search-box term).
+        harness.app_mut().library_query.set(String::new());
+        let _ = harness.refresh();
+        assert!(
+            harness.find_button("Instruments").is_some(),
+            "Devices row must paint as a button"
+        );
+        assert!(
+            harness
+                .find_button_by_action("browser.query.Instruments")
+                .is_some(),
+            "Devices button must carry its query action"
+        );
+        invoke(harness.app_mut(), "browser.query.Instruments");
+        assert_eq!(harness.app().library_query.get(), "Instruments");
+
+        // Footer `+`: same folder-pick slot as SCAN, once only while
+        // that dialog is pending.
+        harness.app_mut().library_query.set(String::new());
+        let _ = harness.refresh();
+        ame_ui::platform::test_hooks::set_next_folder_dialog(std::env::temp_dir());
+        assert!(
+            harness.find_button_by_action("library.scan").is_some(),
+            "browser footer + must paint on ARRANGE"
+        );
+        invoke(harness.app_mut(), "library.scan");
+        assert_eq!(
+            harness.app().pending_library.borrow().len(),
+            1,
+            "footer + must occupy the pending library dialog slot"
+        );
+        assert!(dialog_slot_pending(&harness.app().pending_library));
+        invoke(harness.app_mut(), "library.scan");
+        assert_eq!(
+            harness.app().pending_library.borrow().len(),
+            1,
+            "a second footer + activation must not stack behind the pending dialog"
+        );
+    }
+
+    #[test]
+    fn about_modal_shows_version_and_project_and_dismisses() {
+        let handle = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(about_modal_run)
+            .unwrap();
+        if let Err(panic) = handle.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn about_modal_run() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        let viewport = ame_ui::app::Viewport {
+            width: 2200,
+            height: 1400,
+        };
+        let mut harness =
+            ame_ui::testing::UiTestHarness::new(app, viewport).expect("harness must build");
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let version_text = format!("Version {}", env!("CARGO_PKG_VERSION"));
+
+        let texts = harness_texts(&harness);
+        assert!(
+            !texts.iter().any(|text| text == &version_text),
+            "About version must not paint before help.about"
+        );
+
+        invoke(harness.app_mut(), "help.about");
+        assert!(harness.app().about_open.get());
+        let _ = harness.refresh();
+        let texts = harness_texts(&harness);
+        assert!(
+            texts.iter().any(|text| text == &version_text),
+            "About overlay must show the version: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Untitled session"),
+            "About overlay must name an untitled project"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Hirari"),
+            "About overlay must show the app name"
+        );
+
+        assert!(
+            harness.find_button_by_action("about.dismiss").is_some(),
+            "About Dismiss button must paint"
+        );
+        // Dismissal is dispatched by action id exactly like
+        // `close.cancel` (see the close_guard overlay test); the
+        // harness centre-click does not retain layout for the
+        // overlay foreground button in this tree.
+        invoke(harness.app_mut(), "about.dismiss");
+        assert!(
+            !harness.app().about_open.get(),
+            "Dismiss must clear the About overlay"
+        );
+        let _ = harness.refresh();
+        let texts = harness_texts(&harness);
+        assert!(
+            !texts.iter().any(|text| text == &version_text),
+            "About overlay must clear after Dismiss"
+        );
+
+        // With a project path open, About shows that path instead.
+        *harness.app().project_path.borrow_mut() = Some("/tmp/about-modal-check.hirari".to_owned());
+        invoke(harness.app_mut(), "help.about");
+        assert!(harness.app().about_open.get());
+        let _ = harness.refresh();
+        let texts = harness_texts(&harness);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "/tmp/about-modal-check.hirari"),
+            "About overlay must show the current project path: {texts:?}"
+        );
+        invoke(harness.app_mut(), "about.dismiss");
+        assert!(!harness.app().about_open.get());
     }
 }
