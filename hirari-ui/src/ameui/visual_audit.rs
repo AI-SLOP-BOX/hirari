@@ -2,7 +2,7 @@
 //! regressions can be inspected without a window. Inert unless
 //! `HIRARI_SHOT` is set (path of the output PNG). Optional:
 //! `HIRARI_SHOT_CLICK` — comma-separated button labels to press before
-//! rendering (each click pumps the poll cadence via tick messages);
+//! rendering (each click pumps the poll cadence via framework ticks);
 //! `HIRARI_SHOT_CLICK2` — same, after the first batch;
 //! `HIRARI_SHOT_BOUNDS` — print measured text/button bounds;
 //! `HIRARI_SHOT_DUMP=<needle>` — dump tree node kinds matching a needle.
@@ -19,6 +19,13 @@ mod tests {
             .spawn(run_audit)
             .expect("spawn audit thread");
         child.join().expect("audit thread must not panic");
+    }
+
+    /// Pumps one poll cadence exactly like the framework tick delivery
+    /// (`on_event(Tick)` then `on_tick()`, #104); `on_tick` does the poll.
+    fn pump_tick(app: &mut crate::ameui::HirariAmeApp) {
+        app.on_event(&ame_ui::event::AmeEvent::Tick);
+        app.on_tick();
     }
 
     fn run_audit() {
@@ -92,7 +99,7 @@ mod tests {
                         "engine accepted the probe cycle range"
                     );
                     for _ in 0..5 {
-                        app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                        pump_tick(app);
                     }
                 }
                 // refresh() rebuilds the tree, so the TimelineView spec
@@ -107,7 +114,7 @@ mod tests {
         if std::env::var("HIRARI_SHOT_LOCK").as_deref() == Ok("1") {
             for _ in 0..30 {
                 let app = harness.app_mut();
-                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                pump_tick(app);
             }
             let Some((track_id, clip_id)) = (|| {
                 let app = harness.app_mut();
@@ -133,7 +140,7 @@ mod tests {
             }
             for _ in 0..10 {
                 let app = harness.app_mut();
-                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                pump_tick(app);
             }
         }
         // Optional slip probe: fronts an Alt-drag slip on the first audio
@@ -143,7 +150,7 @@ mod tests {
         if std::env::var("HIRARI_SHOT_SLIP").as_deref() == Ok("1") {
             for _ in 0..10 {
                 let app = harness.app_mut();
-                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                pump_tick(app);
             }
             let Some((track_id, clip_id, old_start, old_length)) = (|| {
                 let app = harness.app_mut();
@@ -165,7 +172,7 @@ mod tests {
             }
             for _ in 0..10 {
                 let app = harness.app_mut();
-                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                pump_tick(app);
             }
             {
                 // Phase 1 of the audit (start sample bundle) — set aside.
@@ -179,7 +186,7 @@ mod tests {
             }
             for _ in 0..30 {
                 let app = harness.app_mut();
-                app.on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                pump_tick(app);
             }
             {
                 let app = harness.app_mut();
@@ -212,12 +219,10 @@ mod tests {
                 assert!(clicked, "button {label} must be clickable");
                 // Let the poll tick run so template creation and layout apply.
                 let _ = harness.advance_time_by(std::time::Duration::from_millis(120));
-                // Pump the poll cadence exactly like the native ticker does,
+                // Pump the poll cadence exactly like the framework tick does,
                 // so async flows (template creation) reach their settle state.
                 for _ in 0..30 {
-                    harness
-                        .app_mut()
-                        .on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                    pump_tick(harness.app_mut());
                 }
             }
         }
@@ -318,9 +323,7 @@ mod tests {
                 if let Some(id) = harness.find_button(label) {
                     let _ = harness.click_button(id);
                     for _ in 0..10 {
-                        harness
-                            .app_mut()
-                            .on_event(&ame_ui::event::AmeEvent::AppMessage("tick".to_owned()));
+                        pump_tick(harness.app_mut());
                     }
                 }
             }

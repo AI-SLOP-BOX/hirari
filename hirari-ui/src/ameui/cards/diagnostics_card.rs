@@ -12,25 +12,15 @@ fn json_result_ok(result: &str) -> bool {
 }
 
 /// Resolves the host native parent window handle through AmeUI's
-/// registered winit window (X11 Window ID on Linux, NSView pointer
-/// on macOS). Returns 0 when no native window is registered (the
-/// headless test harness) or the platform has no mapping here.
+/// typed primary-platform handle (#107): X11 Window ID (or Wayland
+/// surface) on Linux, NSView pointer on macOS, via
+/// `WindowManager::primary_platform_handle().as_u64()`. Returns 0
+/// when no native window is registered (the headless test harness)
+/// or the platform has no mapping here.
 fn native_editor_parent_handle() -> u64 {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Some(window) = ame_ui::app::WindowManager::native_window("main") {
-            if let Ok(handle) = window.window_handle() {
-                return match handle.as_raw() {
-                    #[cfg(target_os = "linux")]
-                    RawWindowHandle::Xlib(xlib) => xlib.window as u64,
-                    #[cfg(target_os = "macos")]
-                    RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr() as u64,
-                    _ => 0,
-                };
-            }
-        }
-        0
+        ame_ui::app::WindowManager::primary_platform_handle().map_or(0, |handle| handle.as_u64())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

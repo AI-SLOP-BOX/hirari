@@ -40,8 +40,8 @@
 //! real; this is the default build.
 //!
 //! HirariCore is deliberately not `Send` (its engine stores raw pointers), so
-//! every engine read happens on the UI thread. A background ticker only sends
-//! `AppMessage("tick")` through the event-loop proxy; `on_event` does the poll.
+//! every engine read happens on the UI thread. The framework tick (#104)
+//! drives the poll via `App::on_tick`.
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ame_ui::app::{
-    App, AppEventSender, CanvasAccessibilityItem, CanvasBounds, CanvasContext, CanvasGestureEvent,
+    App, CanvasAccessibilityItem, CanvasBounds, CanvasContext, CanvasGestureEvent,
     CanvasGestureKind, CanvasItemRole, CanvasPointerEvent, CanvasPointerPhase, CanvasScrollEvent,
     CanvasTextVAlign, State, StateContext, Viewport, WindowConfig,
 };

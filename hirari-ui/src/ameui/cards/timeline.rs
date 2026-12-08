@@ -61,8 +61,10 @@ impl HirariAmeApp {
         let timeline_seek_core = self.core.clone();
         let timeline_delete_core = self.core.clone();
         let timeline_move_core = self.core.clone();
+        let timeline_range_core = self.core.clone();
         let sorted_marker_ids: Vec<u32> = sorted_markers.iter().map(|marker| marker.id).collect();
         let sorted_marker_delete_ids = sorted_marker_ids.clone();
+        let sorted_marker_range_ids = sorted_marker_ids.clone();
         let sorted_marker_move_ids = sorted_marker_ids;
         let cycle_core = self.core.clone();
         let cycle_start_beats = self.cycle_start_beats.clone();
@@ -80,7 +82,9 @@ impl HirariAmeApp {
         let marker_add_feedback = self.transport_feedback.clone();
         let marker_delete_feedback = self.transport_feedback.clone();
         let marker_move_feedback = self.transport_feedback.clone();
+        let marker_range_feedback = self.transport_feedback.clone();
         let marker_refresh = self.markers.clone();
+        let marker_range_refresh = self.markers.clone();
         // 26px ruler numbers + a 10px band under them: the loop brace lives
         // in the track area the ruler paints below its numbers, so the
         // widget must own that strip for the brace to exist at all.
@@ -112,7 +116,10 @@ impl HirariAmeApp {
         .markers(
             sorted_markers
                 .into_iter()
-                .map(|marker| TimelineMarker::new(marker.beat, marker.label)),
+                .map(|marker| match marker.end_beat {
+                    Some(end) => TimelineMarker::range(marker.beat, end, marker.label),
+                    None => TimelineMarker::new(marker.beat, marker.label),
+                }),
         )
         .on_scrub(move |beat| {
             if (beat - timeline_playhead.get()).abs() < f64::EPSILON {
@@ -198,6 +205,34 @@ impl HirariAmeApp {
                     shifted_end,
                 ),
                 "Move marker",
+                move |msg| report.set(Some(msg)),
+            );
+        })
+        .on_marker_range_change(move |index, start, end| {
+            let Some(core) = &timeline_range_core else {
+                return;
+            };
+            let markers = marker_range_refresh.get();
+            let Some(marker) = sorted_marker_range_ids
+                .get(index)
+                .and_then(|id| markers.iter().find(|marker| marker.id == *id))
+            else {
+                return;
+            };
+            let color = format!(
+                "#{:02x}{:02x}{:02x}",
+                marker.color[0], marker.color[1], marker.color[2]
+            );
+            let report = marker_range_feedback.clone();
+            engine_checked(
+                core.upsert_marker_with_end_beat(
+                    marker.id,
+                    &marker.label,
+                    start,
+                    &color,
+                    Some(end),
+                ),
+                "Range marker",
                 move |msg| report.set(Some(msg)),
             );
         });

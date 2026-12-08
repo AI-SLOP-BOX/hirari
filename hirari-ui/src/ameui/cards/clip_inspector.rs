@@ -772,6 +772,7 @@ impl HirariAmeApp {
             scroll_to: None,
             children: vec![content],
         }
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
     }
 
     pub(crate) fn clip_inspector_view(&self) -> Option<View> {
