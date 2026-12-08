@@ -471,45 +471,6 @@ impl CoreApiV1 {
         Ok(paths)
     }
 
-    /// Adds a stem job to the advanced queue that is backed by the native
-    /// project renderer rather than an unconnected planning-only queue.
-    pub fn enqueue_advanced_export_job(&self, job_json: &str) -> Result<usize, BridgeError> {
-        let value = require_ok(
-            self.core.enqueue_advanced_export_job_json(job_json),
-            "advanced_export_job_rejected",
-        )?;
-        value
-            .get("queued")
-            .and_then(serde_json::Value::as_u64)
-            .map(|count| count as usize)
-            .ok_or_else(|| {
-                BridgeError::new("invalid_advanced_export_response", "queued count missing")
-            })
-    }
-
-    /// Executes advanced queued stems through the same native bounce graph as
-    /// the normal loaded-project render command.
-    pub fn execute_advanced_export(
-        &self,
-        output_dir: impl AsRef<Path>,
-    ) -> Result<usize, BridgeError> {
-        let output = valid_path(output_dir.as_ref(), "invalid_export_directory")?;
-        let value = require_ok(
-            self.core.execute_advanced_export_json(output),
-            "advanced_export_failed",
-        )?;
-        value
-            .get("completed")
-            .and_then(serde_json::Value::as_u64)
-            .map(|count| count as usize)
-            .ok_or_else(|| {
-                BridgeError::new(
-                    "invalid_advanced_export_response",
-                    "completed count missing",
-                )
-            })
-    }
-
     /// Installs a measured HRTF pair supplied by the host's SOFA/database
     /// adapter. The core keeps only the bounded realtime kernel.
     pub fn set_hrtf_kernel(&self, track_id: u32, payload_json: &str) -> Result<usize, BridgeError> {

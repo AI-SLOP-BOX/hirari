@@ -233,7 +233,7 @@ impl HirariCore {
                 {"id":"mix_snapshots","status":"implemented","verification":"engine_unit_contract","apis":["save_snapshot","restore_snapshot"]},
                 {"id":"plugin_sandbox_catalog","status":"discovery_only","verification":"installed_plugins_required","apis":["installed_plugin_catalog_json"]},
                 {"id":"vst3_sandbox_worker","status":"host_bind_required","verification":"sdk_and_vendor_matrix_required","apis":["add_sandboxed_plugin","process_sandboxed_plugin_block","process_sandboxed_plugin_midi_block"]},
-                {"id":"export_queue","status":"implemented","verification":"engine_unit_contract","apis":["enqueue_export_job_json","export_queue_snapshot_json","execute_export_queue_json","enqueue_advanced_export_job_json","advanced_export_snapshot_json","execute_advanced_export_json"]},
+                {"id":"export_queue","status":"implemented","verification":"engine_unit_contract","apis":["enqueue_export_job_json","export_queue_snapshot_json","execute_export_queue_json"]},
                 {"id":"async_waveform_decode","status":"implemented","verification":"engine_unit_contract","apis":["queue_region_waveform","poll_region_waveform","region_waveform_pending"]},
                 {"id":"midi_vibrato_rate","status":"implemented","verification":"engine_unit_contract","apis":["set_midi_note_vibrato_rate_without_undo","midi_notes_json"]},
                 {"id":"measured_hrtf_kernel","status":"integration_required","apis":["set_hrtf_kernel_json","set_hrtf_kernel","clear_hrtf_kernel"]},
