@@ -83,7 +83,7 @@ impl HirariCore {
     pub fn track_freeze_progress(&self) -> Option<u8> {
         self.freeze_worker
             .lock()
-            .ok()?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|job| job.progress.percent())
     }
@@ -100,17 +100,21 @@ impl HirariCore {
     pub fn cancel_track_freeze(&self) -> bool {
         self.freeze_worker
             .lock()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref()
-                    .map(|job| !job.thread.is_finished() && job.progress.cancel())
-            })
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|job| !job.thread.is_finished() && job.progress.cancel())
     }
 
     pub fn poll_track_freeze(&self) -> Option<anyhow::Result<()>> {
         let job = {
-            let mut slot = self.freeze_worker.lock().ok()?;
+            // Poison-safe: recover the guard instead of conflating a
+            // poisoned lock with "no worker", which would strand a
+            // finished job in the slot forever. An empty slot still
+            // yields `None` via the `as_ref()?`/`take()?` below.
+            let mut slot = self
+                .freeze_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !slot.as_ref()?.thread.is_finished() {
                 return None;
             }

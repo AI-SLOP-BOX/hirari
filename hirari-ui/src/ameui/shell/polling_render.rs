@@ -86,52 +86,56 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn poll_audio_export_dialog(&self, core: &HirariCore) {
-        let Some(outcome) = take_dialog_outcome(&self.audio_export_dialog_result) else {
-            return;
-        };
-        let Some(request) = self.audio_export_request.take() else {
-            return;
-        };
-        let destination = match dialog_picked_path(outcome) {
-            Ok(Some(path)) => path,
-            Ok(None) => {
-                self.render_caption.set("Export cancelled".to_owned());
-                return;
+        // FIFO drain (round 9 A1): each drained outcome pairs with
+        // at most one pending request, in launch order; an outcome
+        // with no request waiting is discarded, as a stray single
+        // take was before.
+        for outcome in drain_dialog_outcomes(&self.audio_export_dialog_result) {
+            let Some(request) = self.audio_export_request.take() else {
+                continue;
+            };
+            let destination = match dialog_picked_path(outcome) {
+                Ok(Some(path)) => path,
+                Ok(None) => {
+                    self.render_caption.set("Export cancelled".to_owned());
+                    continue;
+                }
+                Err(error) => {
+                    self.render_caption
+                        .set(format!("Could not start export: {error}"));
+                    continue;
+                }
+            };
+            let mut destination = destination;
+            if !matches!(request.kind, AudioExportKind::Stems) && destination.extension().is_none()
+            {
+                destination.set_extension("wav");
             }
-            Err(error) => {
+            self.audio_export_destination.set(Some(destination.clone()));
+            if self.recording_active.get() || self.recording_processing.get() {
                 self.render_caption
-                    .set(format!("Could not start export: {error}"));
-                return;
+                    .set("Finish recording before exporting audio".to_owned());
+                continue;
             }
-        };
-        let mut destination = destination;
-        if !matches!(request.kind, AudioExportKind::Stems) && destination.extension().is_none() {
-            destination.set_extension("wav");
-        }
-        self.audio_export_destination.set(Some(destination.clone()));
-        if self.recording_active.get() || self.recording_processing.get() {
-            self.render_caption
-                .set("Finish recording before exporting audio".to_owned());
-            return;
-        }
-        if matches!(request.kind, AudioExportKind::Stems) {
-            self.start_stem_export(core, &destination, request.format, request.tail_seconds);
-            return;
-        }
-        match core.queue_audio_export(
-            &destination,
-            request.format,
-            request.range,
-            request.tail_seconds,
-        ) {
-            Ok(()) => {
-                self.audio_export_active.set(true);
-                self.render_caption
-                    .set(format!("{} export queued", range_label(request.kind)));
+            if matches!(request.kind, AudioExportKind::Stems) {
+                self.start_stem_export(core, &destination, request.format, request.tail_seconds);
+                continue;
             }
-            Err(error) => self
-                .render_caption
-                .set(format!("Could not start export: {error}")),
+            match core.queue_audio_export(
+                &destination,
+                request.format,
+                request.range,
+                request.tail_seconds,
+            ) {
+                Ok(()) => {
+                    self.audio_export_active.set(true);
+                    self.render_caption
+                        .set(format!("{} export queued", range_label(request.kind)));
+                }
+                Err(error) => self
+                    .render_caption
+                    .set(format!("Could not start export: {error}")),
+            }
         }
     }
 
@@ -189,17 +193,20 @@ impl HirariAmeApp {
             self.set_transport_feedback("Cancelling render in place…".to_owned());
             return;
         }
-        if (self.audio_export_active.get() || stems)
-            && (core.cancel_render()
+        if self.audio_export_active.get() || stems {
+            if core.cancel_render()
                 || (stems
                     && core
                         .get_bounce_status()
-                        .is_some_and(|(state, _)| state == 3)))
-        {
-            self.audio_export_cancelling.set(true);
-            self.render_caption.set("Cancelling export…".to_owned());
-            if self.render_in_place.borrow().is_some() {
-                self.set_transport_feedback("Cancelling render in place…".to_owned());
+                        .is_some_and(|(state, _)| state == 3))
+            {
+                self.audio_export_cancelling.set(true);
+                self.render_caption.set("Cancelling export…".to_owned());
+                if self.render_in_place.borrow().is_some() {
+                    self.set_transport_feedback("Cancelling render in place…".to_owned());
+                }
+            } else {
+                self.set_transport_feedback("Export could not be cancelled".to_owned());
             }
         }
     }
@@ -233,8 +240,14 @@ impl HirariAmeApp {
                 ),
                 StemStep::Complete { outputs, .. } => {
                     self.stem_export_active.set(false);
+                    // The batch has already settled, so a cancellation that
+                    // landed during the final stem only changes the caption.
                     self.render_caption
-                        .set(format!("Exported {} stems", outputs.len()));
+                        .set(if self.audio_export_cancelling.get() {
+                            "Export cancelled".to_owned()
+                        } else {
+                            format!("Exported {} stems", outputs.len())
+                        });
                 }
                 step => {
                     core.stem_batch_abort();
@@ -247,7 +260,12 @@ impl HirariAmeApp {
             },
             3 => {
                 self.audio_export_active.set(false);
-                self.render_caption.set("Audio exported".to_owned());
+                self.render_caption
+                    .set(if self.audio_export_cancelling.get() {
+                        "Export cancelled".to_owned()
+                    } else {
+                        "Audio exported".to_owned()
+                    });
             }
             4 => {
                 let reason = core
@@ -294,6 +312,16 @@ impl HirariAmeApp {
             }
             6 if !self.audio_export_cancelling.get() => {
                 self.render_caption.set("Export paused".to_owned())
+            }
+            0 => {
+                // The queue paths set these flags only after the core
+                // synchronously publishes QUEUED, and no transition leads
+                // back to IDLE, so a real export cannot be seen here. The
+                // flags themselves are also the busy signal other paths
+                // poll (see the close-guard autosave test, which simulates
+                // a busy export flag-only), so do not clear them or fail
+                // the export on sight of IDLE — just make it visible.
+                log::warn!("audio export active flags set while the bounce renderer is idle");
             }
             _ => {}
         }

@@ -140,23 +140,41 @@ impl RenderJob {
         let session = unsafe { &*self.session };
         let _retire = RetireGuard(session);
         let session_handle = self.session.cast_mut().cast();
-        let ok = match self.request {
-            QueuedBounce::Export { range, tail_millis } => unsafe {
-                render_bounce_request(
-                    self.host, session_handle, self.ops, self.path.as_ptr(),
-                    self.path.len(), self.format, range, Some(tail_millis), true,
-                )
-            },
-            request => {
-                let _stem = match request {
-                    QueuedBounce::Stem(stem) => Some(StemRenderScope::enter(session_handle, stem)),
-                    _ => None,
-                };
-                let Some(run) = (unsafe { &*self.ops }).run else {
-                    session.fail("The audio engine did not supply a render callback");
-                    return;
-                };
-                unsafe { run(self.host, self.path.as_ptr(), self.path.len(), self.format) != 0 }
+        // A panicking Rust render body must still land in a terminal state:
+        // the retire guard clears `running` during unwind, but without this
+        // catch a panic outside the extern-C stem/legacy callback (which
+        // aborts instead — a documented, out-of-scope risk) would leave the
+        // session rendering forever. Guards inside the body (stream, stem
+        // scope) drop during unwinding, so no partial publish escapes.
+        let ok = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            match self.request {
+                QueuedBounce::Export { range, tail_millis } => unsafe {
+                    render_bounce_request(
+                        self.host, session_handle, self.ops, self.path.as_ptr(),
+                        self.path.len(), self.format, range, Some(tail_millis), true,
+                    )
+                },
+                request => {
+                    let _stem = match request {
+                        QueuedBounce::Stem(stem) => {
+                            Some(StemRenderScope::enter(session_handle, stem))
+                        }
+                        _ => None,
+                    };
+                    let Some(run) = (unsafe { &*self.ops }).run else {
+                        session.fail("The audio engine did not supply a render callback");
+                        return false;
+                    };
+                    unsafe { run(self.host, self.path.as_ptr(), self.path.len(), self.format) != 0 }
+                }
+            }
+        })) {
+            Ok(ok) => ok,
+            Err(_) => {
+                if !hirari_bounce_state_terminal(session.state_value()) {
+                    session.fail("The audio render worker stopped");
+                }
+                false
             }
         };
         if !ok && !hirari_bounce_state_terminal(session.state_value()) {

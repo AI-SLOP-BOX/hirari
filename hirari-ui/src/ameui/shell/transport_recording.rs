@@ -161,15 +161,22 @@ impl HirariAmeApp {
             // before the record position, then open the take exactly at the
             // requested position and keep recording until the user stops.
             core.set_playhead(playhead - precount_frames);
-            core.start_recording_capture_with_punch(
+            if core.get_playhead() != playhead - precount_frames {
+                return Err("Transport could not move to the count-in position".to_owned());
+            }
+            if let Err(error) = core.start_recording_capture_with_punch(
                 core.get_sample_rate() as f32,
                 channels,
                 PREVIEW_FRAMES,
                 playhead - precount_frames,
                 playhead,
                 u64::MAX,
-            )
-            .map_err(|error| error.to_string())?;
+            ) {
+                // Roll the transport back so a failed count-in does not
+                // strand the user at the rewound position.
+                core.set_playhead(playhead);
+                return Err(error.to_string());
+            }
         } else {
             core.start_recording_capture(
                 core.get_sample_rate() as f32,

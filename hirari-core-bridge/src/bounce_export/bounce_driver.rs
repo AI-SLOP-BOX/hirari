@@ -523,7 +523,18 @@ impl BounceSession {
             return false;
         }
         if let Some(worker) = self.worker_slot().take() {
-            let _ = worker.join();
+            // Defense in depth behind the worker's own catch_unwind: a
+            // worker that already finished (or whose join reports a panic)
+            // without publishing a terminal state must not leave the
+            // session rendering forever. `RetireGuard` has already cleared
+            // `running` by the time a finished worker is observed here.
+            let finished = worker.is_finished();
+            let joined = worker.join();
+            if (finished || joined.is_err())
+                && !hirari_bounce_state_terminal(self.state_value())
+            {
+                self.fail("The audio render worker stopped");
+            }
         }
         self.running.store(false, Ordering::Release);
         true
@@ -551,4 +562,68 @@ pub use ffi::*;
 #[cfg(test)]
 #[path = "bounce_driver_tests.rs"]
 mod bounce_driver_tests;
+
+#[cfg(test)]
+mod retire_finished_worker_tests {
+    use super::*;
+
+    /// Stores a worker that has already finished in the slot, with the
+    /// session left mid-render and `running` cleared the way
+    /// `RetireGuard` clears it as the worker unwinds or exits.
+    fn retired_session(worker: std::thread::JoinHandle<()>) -> (*mut c_void, &'static BounceSession) {
+        let handle = hirari_bounce_session_create();
+        assert!(!handle.is_null());
+        let session = unsafe { &*(handle.cast::<BounceSession>()) };
+        session.publish(0.0, BOUNCE_STATE_RENDERING);
+        session.running.store(true, Ordering::Release);
+        *session.worker_slot() = Some(worker);
+        session.running.store(false, Ordering::Release);
+        (handle, session)
+    }
+
+    fn wait_finished(session: &BounceSession) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session
+            .worker_slot()
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            assert!(Instant::now() < deadline, "worker never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_panicked_worker_is_failed_when_retired() {
+        let handle = hirari_bounce_session_create();
+        assert!(!handle.is_null());
+        let session = unsafe { &*(handle.cast::<BounceSession>()) };
+        session.publish(0.0, BOUNCE_STATE_RENDERING);
+        session.running.store(true, Ordering::Release);
+        *session.worker_slot() = Some(std::thread::spawn(|| panic!("worker died")));
+        wait_finished(session);
+        // RetireGuard clears `running` as the panicking worker unwinds.
+        session.running.store(false, Ordering::Release);
+        assert!(session.retire_finished_worker());
+        assert_eq!(hirari_bounce_state(handle), BOUNCE_STATE_FAILED);
+        assert_eq!(
+            session.failure(),
+            Some("The audio render worker stopped")
+        );
+        unsafe { hirari_bounce_session_destroy(handle) };
+    }
+
+    #[test]
+    fn a_worker_that_exits_without_publishing_is_failed_when_retired() {
+        let (handle, session) = retired_session(std::thread::spawn(|| {}));
+        wait_finished(session);
+        assert!(session.retire_finished_worker());
+        assert_eq!(hirari_bounce_state(handle), BOUNCE_STATE_FAILED);
+        assert_eq!(
+            session.failure(),
+            Some("The audio render worker stopped")
+        );
+        unsafe { hirari_bounce_session_destroy(handle) };
+    }
+}
 
