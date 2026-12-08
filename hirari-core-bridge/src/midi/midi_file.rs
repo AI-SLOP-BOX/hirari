@@ -37,10 +37,37 @@ pub struct ImportedMidiNote {
     pub lyric: String,
 }
 
+/// Continuous-controller lane an imported SMF channel event belongs
+/// to. The ordering (pitch bend before CCs, CCs by number) mirrors the
+/// clip-controller storage lane order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImportedMidiControllerKind {
+    PitchBend,
+    Cc { number: u8 },
+}
+
+/// One retained CC or pitch-bend channel event, in file order. `value`
+/// is signed pitch bend (`-8192..=8191`, decoded from the SMF 14-bit
+/// LSB/MSB pair) for [`ImportedMidiControllerKind::PitchBend`] and the
+/// 7-bit `0..=127` value for [`ImportedMidiControllerKind::Cc`];
+/// positions stay in ticks like the notes — the importer converts
+/// tick -> beat -> sample through the project tempo map, the same
+/// timeline notes take. `midi_channel` is retained for honesty even
+/// though clip-controller lanes are channel-less (the importer merges
+/// channels per kind; see `hirari_core_import.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedMidiController {
+    pub tick: u64,
+    pub kind: ImportedMidiControllerKind,
+    pub value: i32,
+    pub midi_channel: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedMidiTrack {
     pub name: String,
     pub notes: Vec<ImportedMidiNote>,
+    pub controllers: Vec<ImportedMidiController>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -264,6 +291,7 @@ fn parse_midi_track(
     let mut name = String::new();
     let mut pending = BTreeMap::<(u8, u8), VecDeque<(u64, usize)>>::new();
     let mut notes = Vec::new();
+    let mut controllers = Vec::new();
     let mut note_starts = Vec::<(u64, usize)>::new();
     let mut lyrics = BTreeMap::<u64, Vec<String>>::new();
     let mut event_count = 0usize;
@@ -376,7 +404,31 @@ fn parse_midi_track(
                 open_note_count = open_note_count.saturating_sub(1);
                 notes[index].end_tick = tick.max(start_tick.saturating_add(1));
             }
+        } else if event_type == 0xb0 {
+            // The 7-bit data validation above already guarantees the CC
+            // number and value are inside the clip-controller contract
+            // ranges (0..=127); retain verbatim.
+            controllers.push(ImportedMidiController {
+                tick,
+                kind: ImportedMidiControllerKind::Cc { number: data1 },
+                value: i32::from(data2),
+                midi_channel: channel,
+            });
+        } else if event_type == 0xe0 {
+            // 14-bit pitch bend: the same 7-bit validation bounds the
+            // raw pair to 0..=16383, so the signed value always lands
+            // in -8192..=8191 without clamping.
+            let raw = (i32::from(data2) << 7) | i32::from(data1);
+            controllers.push(ImportedMidiController {
+                tick,
+                kind: ImportedMidiControllerKind::PitchBend,
+                value: raw - 8192,
+                midi_channel: channel,
+            });
         }
+        // Programme change (0xc0), channel pressure (0xd0), and poly
+        // pressure (0xa0) stay parsed-and-discarded: clip-controller
+        // storage has lanes only for pitch bend and CCs.
     }
 
     for queue in pending.values_mut() {
@@ -401,7 +453,17 @@ fn parse_midi_track(
         }
     }
     notes.sort_by_key(|note| (note.start_tick, note.midi_channel, note.pitch));
-    Ok((ImportedMidiTrack { name, notes }, event_count))
+    // Controllers keep file order (ticks are non-decreasing in an SMF
+    // track by construction); the importer re-sorts by sample when it
+    // builds lanes.
+    Ok((
+        ImportedMidiTrack {
+            name,
+            notes,
+            controllers,
+        },
+        event_count,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -766,4 +828,138 @@ pub fn write_standard_midi_with_maps(
 #[cfg(test)]
 #[path = "midi_file_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod controller_tests {
+    use super::{
+        parse_standard_midi, ImportedMidiController, ImportedMidiControllerKind,
+    };
+
+    fn vlq(mut value: u32) -> Vec<u8> {
+        let mut bytes = vec![(value & 0x7f) as u8];
+        value >>= 7;
+        while value != 0 {
+            bytes.push(((value & 0x7f) as u8) | 0x80);
+            value >>= 7;
+        }
+        bytes.reverse();
+        bytes
+    }
+
+    fn event(delta: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut out = vlq(delta);
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    /// Format-0 SMF (PPQ 480) with pitch bend on ch0/ch1, CC1/CC11 on
+    /// ch0 (the second CC11 via running status), a programme change
+    /// that must stay discarded, and one note spanning the events.
+    fn smf_with_controllers() -> Vec<u8> {
+        let mut track = Vec::new();
+        track.extend(event(0, &[0xff, 0x03, 4, b'L', b'e', b'a', b'd']));
+        // Bend ch0 center (raw 8192 -> 0) at tick 0.
+        track.extend(event(0, &[0xe0, 0x00, 0x40]));
+        // CC1 = 42 at tick 0.
+        track.extend(event(0, &[0xb0, 1, 42]));
+        // Programme change ch0 at tick 0: parsed, never retained.
+        track.extend(event(0, &[0xc0, 7]));
+        track.extend(event(0, &[0x90, 60, 100]));
+        // Bend ch1 max (raw 16383 -> 8191) at tick 240.
+        track.extend(event(240, &[0xe1, 0x7f, 0x7f]));
+        // CC11 = 99 at tick 240, then running-status CC11 = 100 at 480.
+        track.extend(event(0, &[0xb0, 11, 99]));
+        track.extend(event(240, &[11, 100]));
+        // Bend ch0 min (raw 0 -> -8192) at tick 720.
+        track.extend(event(240, &[0xe0, 0x00, 0x00]));
+        track.extend(event(240, &[0x80, 60, 0]));
+        track.extend(event(0, &[0xff, 0x2f, 0]));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MThd");
+        out.extend_from_slice(&6u32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&480u16.to_be_bytes());
+        out.extend_from_slice(b"MTrk");
+        out.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        out.extend_from_slice(&track);
+        out
+    }
+
+    #[test]
+    fn smf_controllers_are_retained_with_values_ticks_and_channels() {
+        let parsed = parse_standard_midi(&smf_with_controllers()).expect("SMF must parse");
+        assert_eq!(parsed.tracks.len(), 1);
+        let track = &parsed.tracks[0];
+        assert_eq!(track.name, "Lead");
+        assert_eq!(track.notes.len(), 1);
+        assert_eq!(track.notes[0].start_tick, 0);
+        assert_eq!(track.notes[0].end_tick, 960);
+        assert_eq!(
+            track.controllers,
+            vec![
+                ImportedMidiController {
+                    tick: 0,
+                    kind: ImportedMidiControllerKind::PitchBend,
+                    value: 0,
+                    midi_channel: 0,
+                },
+                ImportedMidiController {
+                    tick: 0,
+                    kind: ImportedMidiControllerKind::Cc { number: 1 },
+                    value: 42,
+                    midi_channel: 0,
+                },
+                ImportedMidiController {
+                    tick: 240,
+                    kind: ImportedMidiControllerKind::PitchBend,
+                    value: 8191,
+                    midi_channel: 1,
+                },
+                ImportedMidiController {
+                    tick: 240,
+                    kind: ImportedMidiControllerKind::Cc { number: 11 },
+                    value: 99,
+                    midi_channel: 0,
+                },
+                ImportedMidiController {
+                    tick: 480,
+                    kind: ImportedMidiControllerKind::Cc { number: 11 },
+                    value: 100,
+                    midi_channel: 0,
+                },
+                ImportedMidiController {
+                    tick: 720,
+                    kind: ImportedMidiControllerKind::PitchBend,
+                    value: -8192,
+                    midi_channel: 0,
+                },
+            ],
+            "bend/CC events (incl. running status) retained in file order; \
+             the programme change has no lane kind and stays discarded"
+        );
+    }
+
+    #[test]
+    fn smf_track_without_controllers_has_an_empty_controller_list() {
+        let mut track = Vec::new();
+        track.extend(event(0, &[0x90, 60, 100]));
+        track.extend(event(480, &[0x80, 60, 0]));
+        track.extend(event(0, &[0xff, 0x2f, 0]));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"MThd");
+        bytes.extend_from_slice(&6u32.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&480u16.to_be_bytes());
+        bytes.extend_from_slice(b"MTrk");
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+
+        let parsed = parse_standard_midi(&bytes).expect("SMF must parse");
+        assert_eq!(parsed.tracks[0].notes.len(), 1);
+        assert!(parsed.tracks[0].controllers.is_empty());
+    }
+}
 

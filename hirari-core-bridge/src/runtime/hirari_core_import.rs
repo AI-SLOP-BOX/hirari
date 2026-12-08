@@ -24,14 +24,37 @@
 // notes. Where the parser provides no map, the project's map is kept and
 // notes are converted through it at face beats.
 //
-// Controller drop, explicit: the SMF parser keeps only notes+lyrics —
-// CC/pitch-bend/programme events are parsed-and-discarded inside
-// `midi_file.rs` and it exposes no controller counts, so this import
-// cannot even report them. There is likewise no clip controller storage
-// to import them into today (controller lanes are a later batch). V1 is
-// therefore notes + tempo map + signature map only; do not read the
-// absence of a controller field in the report as "no controllers were
-// dropped".
+// Controllers (SMF only): the parser retains CC and pitch-bend events
+// per track (`midi_file::ImportedMidiController`); this import writes
+// them, inside the same transaction window, as track-scoped
+// (`region_id: 0`) clip-controller lanes through the F5 whole-lane
+// setter — one pitch-bend lane plus one lane per CC number present.
+// Lanes are channel-less storage, so channels merge per kind and the
+// last event at a sample wins (the setter's own dedupe). Out-of-range
+// values (impossible from a real SMF, whose 7-bit data validation
+// bounds them, but checked anyway) are dropped and counted, never
+// clamped; a lane over the per-lane cap is skipped whole and counted,
+// and the notes import still succeeds. Programme changes have no lane
+// kind and stay discarded, as do controllers on note-less tracks
+// (skipped with the track, per the policy above). MusicXML imports
+// carry no controllers: its dynamics already fold into note velocities
+// in the parser, and controller elements there are out of scope.
+//
+// Undo truth for controllers, explicit: F5 lanes are bridge-mirror
+// swaps that are deliberately NOT recorded in the native undo history
+// and NOT part of the MIDI authoring sidecar (the transaction
+// baseline/history carry notes + vibrato rates only; see the module
+// note in `hirari_core_engine_midi_io.rs`). This import therefore
+// cannot make the post-commit Undo remove lane rows — undoing an
+// import removes its tracks, notes, and maps, while the imported
+// lanes stay stranded in the mirror keyed to the removed track ids
+// (the same documented contract as hitpoints and duplicated-region
+// clones: save-time document assembly filters rows whose track is
+// gone, and the intact mirror lets a redo reattach them). What this
+// import DOES control is its own abort path: the pre-import mirror is
+// snapshotted and restored on every transaction abort, so a refused
+// import leaves no lane residue. Do not claim "one undo removes
+// controllers" — the test below asserts the actual semantics.
 
 /// Counts returned by a successful MIDI/MusicXML import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +67,22 @@ pub struct NoteImportReport {
     pub tempo_events: usize,
     /// Time-signature events applied from the file (0 when kept).
     pub time_signature_events: usize,
+    /// Clip-controller events actually written into lanes (0 for
+    /// MusicXML, which carries none). Post-dedupe count: events that
+    /// share a lane and sample collapse last-wins before writing.
+    pub controllers_written: usize,
+    /// Controller events dropped for falling outside the F5 contract
+    /// ranges (pitch bend `-8192..=8191`, CC value `0..=127`, CC
+    /// number `0..=127`, finite non-negative beat). Always 0 for a
+    /// real SMF — the parser's 7-bit data validation bounds events
+    /// before this import ever sees them — but counted honestly
+    /// instead of clamping if a future parser admits more.
+    pub controllers_dropped_out_of_range: usize,
+    /// Controller events not written because their lane exceeded the
+    /// F5 per-lane cap (skipped whole, mirroring the setter's
+    /// refuse-whole-lane behavior) or the setter refused the lane
+    /// (aggregate cap). The notes import still succeeds.
+    pub controllers_dropped_lane_cap: usize,
 }
 
 #[derive(Debug)]
@@ -84,6 +123,88 @@ struct ImportBeatNote {
 struct ImportBeatTrack {
     name: String,
     notes: Vec<ImportBeatNote>,
+    /// Beat-space controllers (SMF only; empty for MusicXML). Channel
+    /// is intentionally dropped here: clip-controller lanes are
+    /// channel-less, so merging happens at lane-build time.
+    controllers: Vec<ImportBeatController>,
+}
+
+/// One imported controller event in beat space, before sample
+/// conversion and lane grouping.
+struct ImportBeatController {
+    start_beat: f64,
+    kind: crate::project_contracts::ClipControllerKind,
+    value: i32,
+}
+
+/// Result of grouping one track's beat-space controllers into lanes:
+/// `(kind, [(sample, value)])` pairs in canonical (kind, sample)
+/// order, already deduped last-wins per sample, plus the drop counts.
+struct PlannedControllerLanes {
+    lanes: Vec<(
+        crate::project_contracts::ClipControllerKind,
+        Vec<(u64, i32)>,
+    )>,
+    dropped_out_of_range: usize,
+    dropped_lane_cap: usize,
+}
+
+/// Validates, sample-converts, dedupes, and caps one track's
+/// controllers into setter-ready lanes. Out-of-range events drop
+/// (counted, never clamped); duplicate samples collapse last-wins in
+/// input order, matching the F5 setter; a lane whose deduped length
+/// exceeds the per-lane cap is skipped whole (counted), mirroring the
+/// setter's refuse-whole-lane behavior — lanes the setter still
+/// refuses (aggregate cap) are counted by the caller.
+fn plan_import_controller_lanes(
+    controllers: &[ImportBeatController],
+    sample_of: &dyn Fn(f64) -> u64,
+) -> PlannedControllerLanes {
+    use crate::project_contracts::ClipControllerKind;
+    let mut by_lane_sample =
+        std::collections::BTreeMap::<(ClipControllerKind, u64), i32>::new();
+    let mut dropped_out_of_range = 0usize;
+    for controller in controllers {
+        let in_range = controller.start_beat.is_finite()
+            && controller.start_beat >= 0.0
+            && match controller.kind {
+                ClipControllerKind::PitchBend => (-8192..=8191).contains(&controller.value),
+                ClipControllerKind::Cc { number } => {
+                    number <= 127 && (0..=127).contains(&controller.value)
+                }
+            };
+        if !in_range {
+            dropped_out_of_range += 1;
+            continue;
+        }
+        by_lane_sample.insert(
+            (controller.kind, sample_of(controller.start_beat)),
+            controller.value,
+        );
+    }
+    let mut lanes: Vec<(ClipControllerKind, Vec<(u64, i32)>)> = Vec::new();
+    let mut dropped_lane_cap = 0usize;
+    // BTreeMap iteration is (kind, sample)-sorted, so lanes come out
+    // grouped and sample-ordered in one pass.
+    for ((kind, sample), value) in by_lane_sample {
+        match lanes.last_mut() {
+            Some((lane_kind, events)) if *lane_kind == kind => events.push((sample, value)),
+            _ => lanes.push((kind, vec![(sample, value)])),
+        }
+    }
+    lanes.retain(|(_, events)| {
+        if events.len() > crate::project::MAX_PROJECT_CLIP_CONTROLLER_EVENTS_PER_LANE {
+            dropped_lane_cap += events.len();
+            false
+        } else {
+            true
+        }
+    });
+    PlannedControllerLanes {
+        lanes,
+        dropped_out_of_range,
+        dropped_lane_cap,
+    }
 }
 
 /// Both parsers normalized to beat space. `tempo`/`signatures` are `Some`
@@ -136,6 +257,9 @@ impl HirariCore {
                 "notes": report.notes,
                 "tempo_events": report.tempo_events,
                 "time_signature_events": report.time_signature_events,
+                "controllers_written": report.controllers_written,
+                "dropped_out_of_range": report.controllers_dropped_out_of_range,
+                "dropped_lane_cap": report.controllers_dropped_lane_cap,
                 "tempo_replaced": report.tempo_events > 0,
                 "signature_replaced": report.time_signature_events > 0,
             })
@@ -170,6 +294,9 @@ impl HirariCore {
                 "notes": report.notes,
                 "tempo_events": report.tempo_events,
                 "time_signature_events": report.time_signature_events,
+                "controllers_written": report.controllers_written,
+                "dropped_out_of_range": report.controllers_dropped_out_of_range,
+                "dropped_lane_cap": report.controllers_dropped_lane_cap,
                 "tempo_replaced": report.tempo_events > 0,
                 "signature_replaced": report.time_signature_events > 0,
             })
@@ -203,6 +330,25 @@ impl HirariCore {
             .filter(|track| !track.notes.is_empty())
             .map(|track| ImportBeatTrack {
                 name: track.name,
+                // Same tick -> beat conversion as the notes below, so
+                // controllers land on the identical timeline. Channel
+                // is dropped here (lanes merge channels per kind).
+                controllers: track
+                    .controllers
+                    .iter()
+                    .map(|controller| ImportBeatController {
+                        start_beat: controller.tick as f64 / ppq,
+                        kind: match controller.kind {
+                            crate::midi_file::ImportedMidiControllerKind::PitchBend => {
+                                crate::project_contracts::ClipControllerKind::PitchBend
+                            }
+                            crate::midi_file::ImportedMidiControllerKind::Cc { number } => {
+                                crate::project_contracts::ClipControllerKind::Cc { number }
+                            }
+                        },
+                        value: controller.value,
+                    })
+                    .collect(),
                 notes: track
                     .notes
                     .into_iter()
@@ -251,6 +397,9 @@ impl HirariCore {
             .filter(|part| !part.notes.is_empty())
             .map(|part| ImportBeatTrack {
                 name: part.name,
+                // MusicXML dynamics already fold into note velocities
+                // in the parser; controller elements are out of scope.
+                controllers: Vec::new(),
                 notes: part
                     .notes
                     .into_iter()
@@ -362,6 +511,12 @@ impl HirariCore {
             }
         }
 
+        // Clip-controller lanes are mirror swaps outside the native
+        // undo/transaction machinery (see the module note): the
+        // transaction abort below restores notes/rates but cannot
+        // touch the mirror. Snapshot it here so every abort path
+        // through `fail` leaves no lane residue behind.
+        let controllers_snapshot = self.clip_controller_events_json();
         self.begin_undo_transaction(undo_name);
         if !engine.is_undo_transaction_active() {
             return Err(NoteImportFailure::retryable(
@@ -371,6 +526,7 @@ impl HirariCore {
         }
         let fail = |failure: NoteImportFailure| {
             let _ = self.abort_undo_transaction();
+            let _ = self.restore_clip_controller_events_json(&controllers_snapshot);
             failure
         };
 
@@ -402,6 +558,7 @@ impl HirariCore {
         };
 
         let mut new_notes = Vec::with_capacity(note_count);
+        let mut imported_track_ids: Vec<u32> = Vec::with_capacity(parsed.tracks.len());
         for track in &parsed.tracks {
             let track_id = self.add_midi_track();
             if track_id == 0 {
@@ -422,6 +579,7 @@ impl HirariCore {
                     "the imported track could not be named",
                 )));
             }
+            imported_track_ids.push(track_id);
             for note in &track.notes {
                 let start_sample = self.beats_to_samples(note.start_beat);
                 let end_sample = self.beats_to_samples(note.start_beat + note.length_beats);
@@ -466,6 +624,48 @@ impl HirariCore {
                 "the imported notes could not be published to the timeline",
             )));
         }
+
+        // Controller lanes, still inside the transaction window (the
+        // new tracks exist in the layout now, which the lane setter
+        // requires). Lane writes degrade per lane instead of failing
+        // the import: an oversize lane was already skipped whole by
+        // the planner, and a setter refusal (aggregate cap) counts
+        // the same way. These mirror swaps are not undo-recorded —
+        // see the snapshot/restore note above and the module header
+        // for the exact undo semantics.
+        let mut controllers_written = 0usize;
+        let mut controllers_dropped_out_of_range = 0usize;
+        let mut controllers_dropped_lane_cap = 0usize;
+        for (track, track_id) in parsed.tracks.iter().zip(imported_track_ids.iter()) {
+            if track.controllers.is_empty() {
+                continue;
+            }
+            let planned = plan_import_controller_lanes(&track.controllers, &|beat| {
+                self.beats_to_samples(beat)
+            });
+            controllers_dropped_out_of_range += planned.dropped_out_of_range;
+            controllers_dropped_lane_cap += planned.dropped_lane_cap;
+            for (kind, events) in planned.lanes {
+                let rows: Vec<crate::project_contracts::ClipControllerEventContract> = events
+                    .iter()
+                    .map(|(sample, value)| {
+                        crate::project_contracts::ClipControllerEventContract {
+                            track_id: *track_id,
+                            region_id: 0,
+                            kind,
+                            sample: *sample,
+                            value: *value,
+                        }
+                    })
+                    .collect();
+                if self.set_clip_controller_events(*track_id, 0, kind, rows.clone()) {
+                    controllers_written += rows.len();
+                } else {
+                    controllers_dropped_lane_cap += rows.len();
+                }
+            }
+        }
+
         if !self.end_undo_transaction() {
             return Err(fail(NoteImportFailure::retryable(
                 "transaction_commit_failed",
@@ -477,6 +677,9 @@ impl HirariCore {
             notes: note_count,
             tempo_events,
             time_signature_events,
+            controllers_written,
+            controllers_dropped_out_of_range,
+            controllers_dropped_lane_cap,
         })
     }
 
@@ -799,6 +1002,61 @@ mod import_tests {
         out
     }
 
+    fn bend(delta: u32, status_channel: u8, raw: u16) -> Vec<u8> {
+        let mut out = vlq(delta);
+        out.extend_from_slice(&[
+            0xe0 | status_channel,
+            (raw & 0x7f) as u8,
+            ((raw >> 7) & 0x7f) as u8,
+        ]);
+        out
+    }
+
+    fn cc(delta: u32, number: u8, value: u8) -> Vec<u8> {
+        let mut out = vlq(delta);
+        out.extend_from_slice(&[0xb0, number, value]);
+        out
+    }
+
+    /// Format-1 SMF at 120 BPM: conductor plus a "Lead" track carrying
+    /// bend/CC1/CC11 around two notes (PPQ 480, so tick 480 = beat 1).
+    /// The second CC1 rides running status off the preceding CC11.
+    fn smf_with_controllers() -> Vec<u8> {
+        let mut conductor = Vec::new();
+        conductor.extend(meta(0, 0x51, &[0x07, 0xa1, 0x20])); // 500,000 us = 120 BPM
+        conductor.extend(meta(0, 0x2f, &[]));
+        let mut lead = Vec::new();
+        lead.extend(meta(0, 0x03, b"Lead"));
+        lead.extend(bend(0, 0, 8192)); // center, value 0 at beat 0
+        lead.extend(cc(0, 1, 42)); // CC1 = 42 at beat 0
+        lead.extend(note_on(0, 60, 100));
+        lead.extend(note_off(480, 60));
+        lead.extend(cc(0, 11, 99)); // CC11 = 99 at beat 1
+        // Running status: reuses the 0xb0 above, so this is CC1 = 43.
+        lead.extend(vlq(240));
+        lead.extend_from_slice(&[1, 43]); // at beat 1.5
+        lead.extend(bend(0, 0, 12288)); // value 4096 at beat 1.5
+        lead.extend(note_on(0, 64, 90));
+        lead.extend(note_off(480, 64));
+        lead.extend(meta(0, 0x2f, &[]));
+        let mut out = smf_header(1, 2, 480);
+        out.extend(track_chunk(&conductor));
+        out.extend(track_chunk(&lead));
+        out
+    }
+
+    fn imported_track_id(core: &HirariCore, name: &str) -> u32 {
+        layout_tracks(core)
+            .as_array()
+            .expect("layout tracks")
+            .iter()
+            .find(|track| track.get("name").and_then(serde_json::Value::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("imported track {name} must exist"))
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .expect("track id") as u32
+    }
+
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "hirari-import-test-{}-{name}",
@@ -825,6 +1083,9 @@ mod import_tests {
         assert_eq!(report.notes, 2);
         assert_eq!(report.tempo_events, 1);
         assert_eq!(report.time_signature_events, 1);
+        assert_eq!(report.controllers_written, 0, "fixture carries no controllers");
+        assert_eq!(report.controllers_dropped_out_of_range, 0);
+        assert_eq!(report.controllers_dropped_lane_cap, 0);
 
         let layout = layout_tracks(&core);
         let tracks = layout.as_array().expect("layout tracks");
@@ -1057,7 +1318,264 @@ mod import_tests {
         let notes = notes.as_array().expect("notes array");
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0]["pitch"], 67);
+        assert_eq!(report.controllers_written, 0, "MusicXML carries no controllers");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn midi_import_writes_controller_lanes_and_reports_counts() {
+        use crate::project_contracts::ClipControllerKind;
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let path = temp_path("controllers.mid");
+        std::fs::write(&path, smf_with_controllers()).expect("fixture must write");
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.import_midi_file_diagnostic_json(path.to_str().unwrap()),
+        )
+        .expect("diagnostic must parse");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["tracks"], 1);
+        assert_eq!(diagnostic["notes"], 2);
+        assert_eq!(
+            diagnostic["controllers_written"], 5,
+            "bend x2 + CC1 x2 + CC11 x1: {diagnostic}"
+        );
+        assert_eq!(diagnostic["dropped_out_of_range"], 0);
+        assert_eq!(diagnostic["dropped_lane_cap"], 0);
+
+        let track_id = imported_track_id(&core, "Lead");
+        let beat_of = |sample: u64| core.samples_to_beats(sample);
+        let lane_beats_values = |kind: ClipControllerKind| {
+            core.clip_controller_events_lane(track_id, 0, kind)
+                .iter()
+                .map(|event| {
+                    assert_eq!(event.track_id, track_id);
+                    assert_eq!(event.region_id, 0, "lanes are track-scoped");
+                    (beat_of(event.sample), event.value)
+                })
+                .collect::<Vec<_>>()
+        };
+        let bend_lane = lane_beats_values(ClipControllerKind::PitchBend);
+        assert_eq!(bend_lane.len(), 2);
+        assert!((bend_lane[0].0 - 0.0).abs() < 1.0e-3 && bend_lane[0].1 == 0);
+        assert!((bend_lane[1].0 - 1.5).abs() < 1.0e-3 && bend_lane[1].1 == 4096);
+        let cc1_lane = lane_beats_values(ClipControllerKind::Cc { number: 1 });
+        assert_eq!(cc1_lane.len(), 2);
+        assert!((cc1_lane[0].0 - 0.0).abs() < 1.0e-3 && cc1_lane[0].1 == 42);
+        assert!((cc1_lane[1].0 - 1.5).abs() < 1.0e-3 && cc1_lane[1].1 == 43);
+        let cc11_lane = lane_beats_values(ClipControllerKind::Cc { number: 11 });
+        assert_eq!(cc11_lane.len(), 1);
+        assert!((cc11_lane[0].0 - 1.0).abs() < 1.0e-3 && cc11_lane[0].1 == 99);
+
+        // The lanes persist: the saved document carries all five rows.
+        let document = core
+            .build_project_document_v2("controller-import", 120.0)
+            .expect("document must build");
+        assert_eq!(document.clip_controller_events.len(), 5);
+        assert!(
+            document
+                .clip_controller_events
+                .iter()
+                .all(|event| event.track_id == track_id && event.region_id == 0)
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Undo semantics truth (see the module header): F5 lanes are not
+    /// recorded in native undo or the MIDI sidecar, so the import's
+    /// single Undo removes tracks/notes/maps but NOT the mirror lane
+    /// rows. The stranded rows are filtered out of saved documents
+    /// (their track is gone) and reattach on redo. This test asserts
+    /// exactly that — it must be updated if/when lanes ever become
+    /// undo-recorded, not before.
+    #[test]
+    fn midi_import_controller_lanes_survive_undo_in_mirror_but_not_in_document() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let path = temp_path("controllers-undo.mid");
+        std::fs::write(&path, smf_with_controllers()).expect("fixture must write");
+        let report = core
+            .import_midi_file(path.to_str().unwrap())
+            .expect("MIDI import must succeed");
+        assert_eq!(report.controllers_written, 5);
+        let track_id = imported_track_id(&core, "Lead");
+        let undo_before = core.undo_depth();
+        assert_eq!(undo_before, 1, "one undo entry for the whole import");
+
+        core.undo();
+        let notes_after_undo: serde_json::Value =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON after undo");
+        assert!(
+            notes_after_undo.as_array().is_some_and(|notes| notes.is_empty()),
+            "one undo removes the imported notes: {notes_after_undo}"
+        );
+        assert!(
+            layout_tracks(&core)
+                .as_array()
+                .is_none_or(|tracks| tracks.iter().all(|track| {
+                    track.get("name").and_then(serde_json::Value::as_str) != Some("Lead")
+                })),
+            "one undo removes the imported track"
+        );
+        // Mirror truth: the lane rows remain, keyed to the dead track.
+        let mirror: serde_json::Value =
+            serde_json::from_str(&core.clip_controller_events_json()).expect("mirror JSON");
+        let stranded = mirror
+            .as_array()
+            .expect("mirror array")
+            .iter()
+            .filter(|event| event["track_id"] == track_id)
+            .count();
+        assert_eq!(
+            stranded, 5,
+            "lanes are NOT rolled back by undo (mirror swaps sit outside native undo)"
+        );
+        // Document truth: save-time assembly filters rows for gone tracks.
+        let document = core
+            .build_project_document_v2("controller-undo", 120.0)
+            .expect("document must build");
+        assert!(
+            document.clip_controller_events.is_empty(),
+            "stranded lanes must not reach a saved document: {:?}",
+            document.clip_controller_events
+        );
+
+        core.redo();
+        let notes_after_redo: serde_json::Value =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON after redo");
+        assert_eq!(notes_after_redo.as_array().map(Vec::len), Some(2));
+        // Redo restores the native track under its original id, so the
+        // intact mirror rows are live again and save-valid.
+        assert_eq!(imported_track_id(&core, "Lead"), track_id);
+        let document = core
+            .build_project_document_v2("controller-redo", 120.0)
+            .expect("document must build");
+        assert_eq!(
+            document.clip_controller_events.len(),
+            5,
+            "redo reattaches the imported lanes: {:?}",
+            document.clip_controller_events
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The abort path's lane cleanup mechanism: `fail` restores the
+    /// pre-import mirror snapshot. A mid-transaction abort after lane
+    /// writes cannot be forced through the public import surface
+    /// (lane writes degrade per-lane and never fail the import), so
+    /// this pins the snapshot/restore round-trip the abort relies on.
+    #[test]
+    fn controller_mirror_snapshot_restores_after_mutation() {
+        use crate::project_contracts::ClipControllerEventContract;
+        use crate::project_contracts::ClipControllerKind;
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let path = temp_path("snapshot.mid");
+        std::fs::write(&path, smf_two_notes()).expect("fixture must write");
+        core.import_midi_file(path.to_str().unwrap())
+            .expect("MIDI import must succeed");
+        let track_id = imported_track_id(&core, "Lead");
+        assert!(core.set_clip_controller_events(
+            track_id,
+            0,
+            ClipControllerKind::Cc { number: 7 },
+            vec![ClipControllerEventContract {
+                track_id,
+                region_id: 0,
+                kind: ClipControllerKind::Cc { number: 7 },
+                sample: 0,
+                value: 90,
+            }],
+        ));
+        let snapshot = core.clip_controller_events_json();
+
+        assert!(core.set_clip_controller_events(
+            track_id,
+            0,
+            ClipControllerKind::Cc { number: 7 },
+            vec![ClipControllerEventContract {
+                track_id,
+                region_id: 0,
+                kind: ClipControllerKind::Cc { number: 7 },
+                sample: 100,
+                value: 91,
+            }],
+        ));
+        assert!(core.restore_clip_controller_events_json(&snapshot));
+        let lane = core.clip_controller_events_lane(track_id, 0, ClipControllerKind::Cc { number: 7 });
+        assert_eq!(lane.len(), 1);
+        assert_eq!(lane[0].sample, 0);
+        assert_eq!(lane[0].value, 90);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn plan_lanes_drops_out_of_range_dedupes_last_wins() {
+        use crate::project_contracts::ClipControllerKind;
+        let at = |start_beat: f64, kind, value| ImportBeatController {
+            start_beat,
+            kind,
+            value,
+        };
+        let controllers = vec![
+            at(0.0, ClipControllerKind::PitchBend, 8191),
+            at(0.0, ClipControllerKind::PitchBend, -8192), // same sample: last wins
+            at(1.0, ClipControllerKind::PitchBend, 8192),  // drop: bend too high
+            at(1.0, ClipControllerKind::PitchBend, -8193), // drop: bend too low
+            at(1.0, ClipControllerKind::PitchBend, 100),
+            at(0.0, ClipControllerKind::Cc { number: 7 }, 127),
+            at(0.0, ClipControllerKind::Cc { number: 7 }, 128), // drop: CC value
+            at(0.0, ClipControllerKind::Cc { number: 128 }, 1), // drop: CC number
+            at(-1.0, ClipControllerKind::Cc { number: 7 }, 1),  // drop: negative beat
+            at(f64::NAN, ClipControllerKind::Cc { number: 7 }, 1), // drop: NaN beat
+        ];
+        let planned = plan_import_controller_lanes(&controllers, &|beat| (beat * 1000.0) as u64);
+        assert_eq!(planned.dropped_out_of_range, 6);
+        assert_eq!(planned.dropped_lane_cap, 0);
+        assert_eq!(
+            planned.lanes,
+            vec![
+                (
+                    ClipControllerKind::PitchBend,
+                    vec![(0, -8192), (1000, 100)]
+                ),
+                (ClipControllerKind::Cc { number: 7 }, vec![(0, 127)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_lanes_skips_lane_over_the_per_lane_cap_whole() {
+        use crate::project_contracts::ClipControllerKind;
+        let cap = crate::project::MAX_PROJECT_CLIP_CONTROLLER_EVENTS_PER_LANE;
+        let mut controllers: Vec<ImportBeatController> = (0..=cap)
+            .map(|index| ImportBeatController {
+                start_beat: index as f64,
+                kind: ClipControllerKind::Cc { number: 7 },
+                value: 1,
+            })
+            .collect();
+        controllers.push(ImportBeatController {
+            start_beat: 0.0,
+            kind: ClipControllerKind::PitchBend,
+            value: 5,
+        });
+        let planned = plan_import_controller_lanes(&controllers, &|beat| beat as u64);
+        assert_eq!(planned.dropped_out_of_range, 0);
+        assert_eq!(
+            planned.dropped_lane_cap,
+            cap + 1,
+            "the oversize CC lane is skipped whole, like the setter refuses it"
+        );
+        assert_eq!(
+            planned.lanes,
+            vec![(ClipControllerKind::PitchBend, vec![(0, 5)])],
+            "other lanes still import"
+        );
     }
 }
