@@ -1,6 +1,47 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 
+/// One in-flight export-queue run (round-10 R1): the folder picked for
+/// RUN QUEUE, how many jobs it started with, and how many have been
+/// confirmed. The app struct lives in `ameui/mod.rs` (outside this
+/// change's ownership) and has no field for queue-run state, and the
+/// app is `Rc`-bound to its creating thread by construction, so the
+/// run context lives in a thread-local instead. It is cleared on every
+/// terminal path (queue drained, failure, cancel) and keyed by the
+/// core's address, so a stale context from an abandoned app on the
+/// same thread can never drive a different core.
+struct ExportQueueRun {
+    core_ptr: usize,
+    output_dir: std::path::PathBuf,
+    total: usize,
+    completed: usize,
+    /// Name of the job currently on the render worker (the bridge
+    /// queue's front job, peeked not popped), `None` between jobs.
+    current_name: Option<String>,
+    current_destination: Option<std::path::PathBuf>,
+}
+
+thread_local! {
+    static EXPORT_QUEUE_RUN: std::cell::RefCell<Option<ExportQueueRun>> =
+        std::cell::RefCell::new(None);
+}
+
+fn export_queue_run_with<R>(f: impl FnOnce(&mut Option<ExportQueueRun>) -> R) -> R {
+    EXPORT_QUEUE_RUN.with(|slot| f(&mut slot.borrow_mut()))
+}
+
+/// What a queue settle decided, for the caption/advance logic in
+/// `poll_render`.
+struct ExportQueueSettled {
+    outcome: String,
+    name: String,
+    index: usize,
+    total: usize,
+    completed: usize,
+    finished_all: bool,
+    output_dir: std::path::PathBuf,
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn audio_export_busy(&self) -> bool {
         self.project_load_request.get().is_some()
@@ -180,6 +221,194 @@ impl HirariAmeApp {
         }
     }
 
+    /// Arms a queue run for the folder the RUN QUEUE dialog picked.
+    /// No-op while a job from an earlier run is still in flight: that
+    /// run keeps its own folder and the new pick is dropped, rather
+    /// than orphaning the in-flight job's settle. Returns false when
+    /// the pick was dropped.
+    pub(in crate::ameui) fn begin_export_queue_run(
+        &self,
+        core: &HirariCore,
+        output_dir: std::path::PathBuf,
+        total: usize,
+    ) -> bool {
+        let ptr = core as *const HirariCore as usize;
+        let mut armed = false;
+        export_queue_run_with(|slot| {
+            let in_flight = slot
+                .as_ref()
+                .is_some_and(|run| run.core_ptr == ptr && run.current_name.is_some());
+            if !in_flight {
+                *slot = Some(ExportQueueRun {
+                    core_ptr: ptr,
+                    output_dir,
+                    total,
+                    completed: 0,
+                    current_name: None,
+                    current_destination: None,
+                });
+                armed = true;
+            }
+        });
+        armed
+    }
+
+    /// The in-flight queue-job caption prefix (`Exporting queue job
+    /// i/N: name`) for `core`, if a queue job is on the worker.
+    fn export_queue_progress_prefix(&self, core: &HirariCore) -> Option<String> {
+        let ptr = core as *const HirariCore as usize;
+        export_queue_run_with(|slot| {
+            let run = slot.as_ref()?;
+            if run.core_ptr != ptr {
+                return None;
+            }
+            let name = run.current_name.as_ref()?;
+            Some(format!(
+                "Exporting queue job {}/{}: {}",
+                run.completed + 1,
+                run.total,
+                name
+            ))
+        })
+    }
+
+    /// Settles the in-flight queue job on the bridge (completed drops
+    /// exactly that front job; failed/cancelled drop it and stop the
+    /// run) and clears the run context on every stop condition. Starts
+    /// nothing itself — the next job is started by
+    /// `drive_export_queue` at the end of the same poll.
+    fn settle_export_queue_job(
+        &mut self,
+        core: &HirariCore,
+        outcome: &str,
+        error: Option<String>,
+    ) -> Option<ExportQueueSettled> {
+        let ptr = core as *const HirariCore as usize;
+        let (name, total, completed_before, output_dir) = export_queue_run_with(|slot| {
+            let run = slot.as_ref()?;
+            if run.core_ptr != ptr {
+                return None;
+            }
+            let name = run.current_name.clone()?;
+            Some((name, run.total, run.completed, run.output_dir.clone()))
+        })?;
+        let response: serde_json::Value = serde_json::from_str(&core.finish_export_queue_job_json(
+            &name,
+            outcome,
+            error.as_deref(),
+        ))
+        .unwrap_or_default();
+        let removed = response["removed"].as_bool().unwrap_or(false);
+        let queued_after = response["queued"].as_u64().unwrap_or(0) as usize;
+        let completed = completed_before + usize::from(outcome == "completed" && removed);
+        let finished_all = outcome == "completed" && removed && queued_after == 0;
+        let stop = outcome != "completed" || finished_all || !removed;
+        export_queue_run_with(|slot| {
+            let clear = match slot.as_mut() {
+                Some(run) if run.core_ptr == ptr => {
+                    run.completed = completed;
+                    run.current_name = None;
+                    run.current_destination = None;
+                    stop
+                }
+                _ => false,
+            };
+            if clear {
+                *slot = None;
+            }
+        });
+        Some(ExportQueueSettled {
+            outcome: outcome.to_owned(),
+            name,
+            index: completed_before + 1,
+            total,
+            completed,
+            finished_all,
+            output_dir,
+        })
+    }
+
+    /// Starts the next queue job when no bounce is active. Called from
+    /// the export-queue drain in `poll_engine` and at the end of
+    /// `poll_render` (so a settle advances the queue in the same poll
+    /// the settle was observed in). The bridge start only enqueues on
+    /// the render worker — this returns as soon as the job is queued,
+    /// never when it is rendered.
+    pub(in crate::ameui) fn drive_export_queue(&mut self, core: &HirariCore) {
+        if self.audio_export_active.get() || self.stem_export_active.get() {
+            return;
+        }
+        // Another bounce (stem batch, render-in-place, …) owns the
+        // worker; retry next poll instead of treating the bridge's
+        // bounce_busy refusal as a queue failure.
+        if core
+            .bounce_snapshot()
+            .is_some_and(|snapshot| matches!(snapshot.state, 1 | 2 | 6))
+        {
+            return;
+        }
+        let ptr = core as *const HirariCore as usize;
+        let Some((output_dir, total, completed)) = export_queue_run_with(|slot| {
+            let run = slot.as_ref()?;
+            if run.core_ptr != ptr || run.current_name.is_some() {
+                return None;
+            }
+            Some((run.output_dir.clone(), run.total, run.completed))
+        }) else {
+            return;
+        };
+        let response: serde_json::Value = serde_json::from_str(
+            &core.start_next_export_queue_job_json(&output_dir.to_string_lossy()),
+        )
+        .unwrap_or_default();
+        if response["ok"].as_bool() == Some(true) && response["started"].as_bool() == Some(true) {
+            let name = response["name"].as_str().unwrap_or_default().to_owned();
+            let destination = response["destination"]
+                .as_str()
+                .map(std::path::PathBuf::from);
+            export_queue_run_with(|slot| {
+                if let Some(run) = slot.as_mut() {
+                    if run.core_ptr == ptr {
+                        run.current_name = Some(name.clone());
+                        run.current_destination = destination.clone();
+                    }
+                }
+            });
+            if let Some(destination) = destination {
+                self.audio_export_destination.set(Some(destination));
+            }
+            self.audio_export_active.set(true);
+            self.audio_export_cancelling.set(false);
+            self.render_caption.set(format!(
+                "Exporting queue job {}/{}: {}",
+                completed + 1,
+                total,
+                name
+            ));
+        } else if response["ok"].as_bool() == Some(true) {
+            // Queue drained underneath the run (or a zero-job run):
+            // finish with the count confirmed this run.
+            export_queue_run_with(|slot| *slot = None);
+            let message = format!(
+                "Export queue finished: {completed} file(s) in {}",
+                output_dir.display()
+            );
+            self.render_caption.set(message.clone());
+            self.set_transport_feedback(message);
+        } else {
+            // Pre-start failure (codec, filename, destination): the
+            // job stays queued on the bridge; stop this run here.
+            export_queue_run_with(|slot| *slot = None);
+            let detail = response["error"]
+                .as_str()
+                .or_else(|| response["code"].as_str())
+                .unwrap_or("rejected");
+            let message = format!("Export queue failed: {detail}");
+            self.render_caption.set(message.clone());
+            self.set_transport_feedback(message);
+        }
+    }
+
     pub(in crate::ameui) fn cancel_audio_export(&self) {
         let Some(core) = &self.core else { return };
         let stems = self.stem_export_active.get();
@@ -260,22 +489,59 @@ impl HirariAmeApp {
             },
             3 => {
                 self.audio_export_active.set(false);
-                self.render_caption
-                    .set(if self.audio_export_cancelling.get() {
-                        "Export cancelled".to_owned()
+                // Queue job settled successfully (or finished despite a
+                // racing cancel, mirroring the single-export caption):
+                // confirm exactly that job on the bridge. A completed
+                // run reports the finished count; a mid-queue settle
+                // captions the done job and the drive below starts the
+                // next one.
+                let queue_outcome = if self.audio_export_cancelling.get() {
+                    "cancelled"
+                } else {
+                    "completed"
+                };
+                if let Some(settled) = self.settle_export_queue_job(&core, queue_outcome, None) {
+                    if settled.outcome == "cancelled" {
+                        self.render_caption.set("Export cancelled".to_owned());
+                    } else if settled.finished_all {
+                        let message = format!(
+                            "Export queue finished: {} file(s) in {}",
+                            settled.completed,
+                            settled.output_dir.display()
+                        );
+                        self.render_caption.set(message.clone());
+                        self.set_transport_feedback(message);
                     } else {
-                        "Audio exported".to_owned()
-                    });
+                        self.render_caption.set(format!(
+                            "Exported queue job {}/{}: {}",
+                            settled.index, settled.total, settled.name
+                        ));
+                    }
+                } else {
+                    self.render_caption
+                        .set(if self.audio_export_cancelling.get() {
+                            "Export cancelled".to_owned()
+                        } else {
+                            "Audio exported".to_owned()
+                        });
+                }
             }
             4 => {
                 let reason = core
                     .audio_export_failure()
                     .unwrap_or("The audio engine could not render the export");
+                // A queue job's destination is chosen by the bridge and
+                // a partial publish there is not the single-export
+                // "file already exists" story, so queue failures keep
+                // the bare engine reason.
+                let queue_job = !stems && self.export_queue_progress_prefix(&core).is_some();
                 let message = if stems {
                     match stem_step(&core.stem_batch_settle(false)) {
                         StemStep::Failed(detail) => format!("{reason} · {detail}"),
                         _ => reason.to_owned(),
                     }
+                } else if queue_job {
+                    reason.to_owned()
                 } else if self
                     .audio_export_destination
                     .get()
@@ -287,7 +553,19 @@ impl HirariAmeApp {
                 };
                 self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
-                self.render_caption.set(format!("Export failed: {message}"));
+                // Queue failure: drop the failed job on the bridge,
+                // record the same message as its last_error, and stop
+                // the run with the remaining jobs still queued.
+                if self
+                    .settle_export_queue_job(&core, "failed", Some(message.clone()))
+                    .is_some()
+                {
+                    let caption = format!("Export queue failed: {message}");
+                    self.render_caption.set(caption.clone());
+                    self.set_transport_feedback(caption);
+                } else {
+                    self.render_caption.set(format!("Export failed: {message}"));
+                }
             }
             5 => {
                 if stems {
@@ -295,17 +573,27 @@ impl HirariAmeApp {
                 }
                 self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
+                // Cancelled queue job: drop exactly that job on the
+                // bridge and stop the run; later jobs stay queued.
+                let _ = self.settle_export_queue_job(&core, "cancelled", None);
                 self.render_caption.set("Export cancelled".to_owned());
             }
             1 | 2 if !self.audio_export_cancelling.get() => {
+                // Queue jobs keep their per-job caption through the
+                // render, with the bounce percentage appended.
+                let queue_prefix = self.export_queue_progress_prefix(&core);
                 if snapshot.progress_available {
                     let percent = snapshot.progress * 100.0;
                     let message = if let Some((rendered, total)) = core.stem_batch_progress() {
                         format!("Rendering stem {} of {total} · {percent:.0}%", rendered + 1)
+                    } else if let Some(prefix) = &queue_prefix {
+                        format!("{prefix} · Rendering {percent:.0}%")
                     } else {
                         format!("Rendering {percent:.0}%")
                     };
                     self.render_caption.set(message);
+                } else if let Some(prefix) = &queue_prefix {
+                    self.render_caption.set(format!("{prefix} · Rendering…"));
                 } else {
                     self.render_caption.set("Rendering…".to_owned());
                 }
@@ -327,6 +615,10 @@ impl HirariAmeApp {
         }
         if !self.audio_export_active.get() && !self.stem_export_active.get() {
             self.audio_export_cancelling.set(false);
+            // A queue settle above (or a run armed by this poll's
+            // dialog drain) advances to the next job right away; the
+            // start itself only enqueues on the render worker.
+            self.drive_export_queue(&core);
         }
     }
 
@@ -865,6 +1157,166 @@ mod tests {
                 .unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn enqueue_queue_job(core: &HirariCore, name: &str) {
+        let job = serde_json::json!({
+            "name": name,
+            "codec": "WAV",
+            "bit_depth": 16,
+            "sample_rate": 48000,
+            "normalize": false,
+            "lufs_target": -23.0,
+        });
+        let response: serde_json::Value =
+            serde_json::from_str(&core.enqueue_export_job_json(&job.to_string())).unwrap();
+        assert_eq!(response["ok"], true, "enqueue {name}: {response}");
+    }
+
+    fn queue_snapshot_jobs(core: &HirariCore) -> Vec<String> {
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        snapshot["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// App whose project renders for a while (a long note), with the
+    /// given queue jobs enqueued, ready for a RUN QUEUE pick of `dir`.
+    fn queue_run_app(
+        jobs: &[&str],
+        beats: f64,
+    ) -> (HirariAmeApp, std::rc::Rc<HirariCore>, PathBuf) {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(0.0);
+        let length = core.beats_to_samples(beats);
+        core.set_midi_note(track, 60, 100, start, length);
+        for job in jobs {
+            enqueue_queue_job(&core, job);
+        }
+        let dir = destination();
+        (app, core, dir)
+    }
+
+    #[test]
+    fn export_queue_poll_starts_one_async_job_at_a_time() {
+        let (mut app, core, dir) = queue_run_app(&["queue-a", "queue-b"], 16.0);
+        push_dialog_outcome(
+            &app.pending_export_queue,
+            DialogOutcome::Picked(dir.clone()),
+        );
+
+        // The poll that consumes the pick only starts job 1 on the
+        // render worker: it returns long before the multi-second
+        // bounce could finish, nothing is removed or published yet.
+        let started = Instant::now();
+        app.poll_engine();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "starting a queue job blocked the poll for {elapsed:?}"
+        );
+        assert!(app.audio_export_active.get(), "job 1 must be started");
+        assert!(
+            app.render_caption.get().contains("job 1/2"),
+            "caption: {}",
+            app.render_caption.get()
+        );
+        assert_eq!(queue_snapshot_jobs(&core), ["queue-a", "queue-b"]);
+        // The worker may already hold streaming temp files in the
+        // folder, but no published job file exists yet — the sync
+        // executor would have written both within this poll.
+        assert!(
+            !dir.join("queue-a.wav").exists() && !dir.join("queue-b.wav").exists(),
+            "no job may be rendered synchronously by the starting poll"
+        );
+
+        // Later polls advance the queue one settle at a time. Like
+        // the other bounce tests, advancement runs through
+        // `poll_render` (the settle + drive path); a full
+        // `poll_engine` is exercised again once the bounce is idle.
+        let mut saw_job_two = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !app.render_caption.get().contains("Export queue finished") {
+            app.poll_render();
+            saw_job_two |= app.render_caption.get().contains("job 2/2");
+            assert!(
+                Instant::now() < deadline,
+                "queue never finished; caption: {}",
+                app.render_caption.get()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..3 {
+            app.poll_engine();
+        }
+        assert!(saw_job_two, "caption never showed job 2 of 2");
+        assert!(
+            app.transport_feedback
+                .get()
+                .unwrap_or_default()
+                .contains("Export queue finished: 2"),
+            "feedback: {:?}",
+            app.transport_feedback.get()
+        );
+        assert!(queue_snapshot_jobs(&core).is_empty());
+        for name in ["queue-a.wav", "queue-b.wav"] {
+            let wav = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(&wav[..4], b"RIFF", "{name} must be a WAV render");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_cancel_drops_in_flight_job_and_keeps_remaining() {
+        let (mut app, core, dir) = queue_run_app(&["queue-a", "queue-b"], 16.0);
+        push_dialog_outcome(
+            &app.pending_export_queue,
+            DialogOutcome::Picked(dir.clone()),
+        );
+        app.poll_engine();
+        assert!(app.audio_export_active.get(), "job 1 must be started");
+        assert!(app.render_caption.get().contains("job 1/2"));
+
+        // Cancel through the export.cancel action while job 1 renders;
+        // settle advancement uses `poll_render` like the other bounce
+        // tests, then idle full polls prove the run does not restart.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.render_caption.get() != "Export cancelled" {
+            if !app.audio_export_cancelling.get() {
+                invoke(&mut app, "export.cancel");
+            }
+            app.poll_render();
+            assert!(
+                Instant::now() < deadline,
+                "cancel never settled; caption: {}",
+                app.render_caption.get()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.audio_export_busy());
+
+        // The cancelled job is dropped; the remaining job stays queued
+        // and is never started by later polls.
+        assert_eq!(queue_snapshot_jobs(&core), ["queue-b"]);
+        for _ in 0..5 {
+            app.poll_engine();
+        }
+        assert_eq!(queue_snapshot_jobs(&core), ["queue-b"]);
+        assert!(
+            !dir.join("queue-b.wav").exists(),
+            "cancelled run must not render the next job"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -142,6 +142,217 @@ impl HirariCore {
         serde_json::json!({"ok":true,"completed":completed}).to_string()
     }
 
+    /// Destination for one queued job: the sync executor's safe-name and
+    /// collision-suffix rules. The `completed` list the sync loop needs
+    /// is unnecessary here — jobs run strictly one at a time, so every
+    /// earlier job's file is already published on disk (or was dropped
+    /// without a file) by the time the next destination is chosen.
+    fn export_queue_destination_path(
+        output: &std::path::Path,
+        job_name: &str,
+    ) -> Result<std::path::PathBuf, (&'static str, String)> {
+        let safe: String = job_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if safe.is_empty() {
+            return Err(("invalid_export_filename", "invalid export filename".into()));
+        }
+        let mut path = output.join(format!("{safe}.wav"));
+        let mut suffix = 2usize;
+        while path.exists() {
+            path = output.join(format!("{safe}_{suffix}.wav"));
+            suffix += 1;
+        }
+        Ok(path)
+    }
+
+    /// Starts the front queued job on the asynchronous bounce worker and
+    /// returns immediately — the UI-side counterpart of
+    /// `queue_audio_export`, so the poll that starts a job never renders.
+    ///
+    /// Semantics differ deliberately from the synchronous
+    /// `execute_export_queue_json` above (which stays transactional for
+    /// the CLI caller): the front job is *peeked*, not popped. It leaves
+    /// the queue only when the UI settles it via
+    /// `finish_export_queue_job_json` — `completed` removes exactly that
+    /// job; `failed`/`cancelled` drop it and set/stop (see there).
+    /// Pre-start validation failures (codec, filename, busy engine,
+    /// unqueueable destination) remove nothing and keep the job queued.
+    /// The queue lock is held only to peek and to stamp errors, never
+    /// across the bounce.
+    pub fn start_next_export_queue_job_json(&self, output_dir: &str) -> String {
+        let output = std::path::Path::new(output_dir);
+        if output.as_os_str().is_empty() || !output.is_dir() {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_export_directory",
+                "retryable": false
+            })
+            .to_string();
+        }
+        let Some(_engine) = self.engine_opt() else {
+            return r#"{"ok":false,"code":"engine_unavailable","retryable":true}"#.into();
+        };
+        // One bounce at a time: the render worker is the single-flight
+        // guard the UI flags mirror, so refuse to stack a second queue
+        // job onto an in-flight (or paused) bounce.
+        if self
+            .bounce_snapshot()
+            .is_some_and(|snapshot| matches!(snapshot.state, 1 | 2 | 6))
+        {
+            let queued = self
+                .export_queue
+                .lock()
+                .map(|queue| queue.jobs.len())
+                .unwrap_or(0);
+            return serde_json::json!({
+                "ok": false,
+                "code": "bounce_busy",
+                "retryable": true,
+                "queued": queued
+            })
+            .to_string();
+        }
+        // Short lock: peek the front job and resolve its destination.
+        let (job, destination, queued) = {
+            let Ok(mut queue) = self.export_queue.lock() else {
+                return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
+            };
+            let Some(job) = queue.jobs.first().cloned() else {
+                return serde_json::json!({"ok":true,"started":false,"queued":0}).to_string();
+            };
+            if !matches!(job.codec, crate::export::Codec::WAV) {
+                queue.last_error = Some("external encoder required for requested codec".into());
+                return serde_json::json!({
+                    "ok": false,
+                    "code": "external_encoder_required",
+                    "queued": queue.jobs.len()
+                })
+                .to_string();
+            }
+            match Self::export_queue_destination_path(output, &job.name) {
+                Ok(destination) => {
+                    let queued = queue.jobs.len();
+                    (job, destination, queued)
+                }
+                Err((code, message)) => {
+                    queue.last_error = Some(message);
+                    return serde_json::json!({
+                        "ok": false,
+                        "code": code,
+                        "queued": queue.jobs.len()
+                    })
+                    .to_string();
+                }
+            }
+        };
+        // Same async machinery as the single-export path
+        // (`queue_audio_export` → render worker): it re-validates the
+        // destination and range, and the UI watches the bounce snapshot
+        // for settle/cancel exactly like a single mix export. The job's
+        // bit depth maps to the engine format selector numbering
+        // (16→0, 24→3, 32→2) — the sync executor above always used
+        // format 0, but the async path honors the queued job the way
+        // the EXPORT card's format selector does.
+        let format = match job.bit_depth {
+            24 => 3,
+            32 => 2,
+            _ => 0,
+        };
+        match self.queue_audio_export(&destination, format, None, 0.0) {
+            Ok(()) => {
+                if let Ok(mut queue) = self.export_queue.lock() {
+                    queue.last_error = None;
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "started": true,
+                    "name": job.name,
+                    "destination": destination.to_string_lossy(),
+                    "format": format,
+                    "queued": queued
+                })
+                .to_string()
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if let Ok(mut queue) = self.export_queue.lock() {
+                    queue.last_error = Some(message.clone());
+                }
+                serde_json::json!({
+                    "ok": false,
+                    "code": "bounce_failed",
+                    "error": message,
+                    "name": job.name,
+                    "queued": queued
+                })
+                .to_string()
+            }
+        }
+    }
+
+    /// Settles the in-flight front job after its async bounce ends.
+    /// `outcome` is `"completed"`, `"failed"`, or `"cancelled"`.
+    ///
+    /// Only the front job is removed, and only when its name matches the
+    /// job the UI started — jobs carry no id, and a mismatch means the
+    /// queue changed underneath the run, so nothing is dropped blindly.
+    /// A failed or cancelled job is *dropped* (not requeued): retaining
+    /// it would retry the same failing bounce on the next poll forever.
+    /// Remaining jobs stay queued and `failed` records `last_error`
+    /// (the supplied `error`, or a synthesized bounce-failure line).
+    /// This is the one deliberate deviation from the sync executor's
+    /// all-or-nothing transaction, which the CLI path keeps.
+    pub fn finish_export_queue_job_json(
+        &self,
+        job_name: &str,
+        outcome: &str,
+        error: Option<&str>,
+    ) -> String {
+        if !matches!(outcome, "completed" | "failed" | "cancelled") {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_export_outcome",
+                "retryable": false
+            })
+            .to_string();
+        }
+        let Ok(mut queue) = self.export_queue.lock() else {
+            return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
+        };
+        let removed = queue
+            .jobs
+            .first()
+            .is_some_and(|front| front.name == job_name);
+        if removed {
+            queue.jobs.remove(0);
+            match outcome {
+                "failed" => {
+                    queue.last_error = Some(
+                        error
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("native bounce failed for {job_name}")),
+                    );
+                }
+                _ => queue.last_error = None,
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "removed": removed,
+            "outcome": outcome,
+            "queued": queue.jobs.len()
+        })
+        .to_string()
+    }
+
     /// Native editors need a processor that publishes a vendor UI. No node in the
     /// Rust plug-in chain does, so the open path declines and the parameter
     /// fallback stays the only editor surface — the same answers the deleted C++
@@ -554,5 +765,200 @@ impl HirariCore {
         note.vibrato_rate_millihz = rate;
         rates.insert((track, region_id, pitch, start), rate);
         true
+    }
+}
+
+#[cfg(test)]
+mod export_queue_async_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn queue_dir() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("hirari-export-queue-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn job(name: &str, codec: &str) -> String {
+        serde_json::json!({
+            "name": name,
+            "codec": codec,
+            "bit_depth": 16,
+            "sample_rate": 48000,
+            "normalize": false,
+            "lufs_target": -23.0,
+        })
+        .to_string()
+    }
+
+    fn enqueue(core: &HirariCore, name: &str, codec: &str) {
+        let response: serde_json::Value =
+            serde_json::from_str(&core.enqueue_export_job_json(&job(name, codec))).unwrap();
+        assert_eq!(response["ok"], true, "enqueue {name}: {response}");
+    }
+
+    fn queued_names(core: &HirariCore) -> Vec<String> {
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        snapshot["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A one-beat instrument region so the async bounce has a real,
+    /// non-empty project to render (mirrors the UI queue test setup).
+    fn core_with_project() -> HirariCore {
+        let core = HirariCore::new_offline().unwrap();
+        let track = core.add_instrument_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(0.0);
+        let length = core.beats_to_samples(1.0);
+        core.set_midi_note(track, 60, 100, start, length);
+        core
+    }
+
+    #[test]
+    fn export_queue_start_next_on_empty_queue_starts_nothing() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        let response: serde_json::Value =
+            serde_json::from_str(&core.start_next_export_queue_job_json(&dir.to_string_lossy()))
+                .unwrap();
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["started"], false);
+        assert_eq!(response["queued"], 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_start_next_peeks_and_suffixes_collisions() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        // Pre-existing render forces the `_2` collision suffix (the
+        // destination is the sanitized form of the job name).
+        std::fs::write(dir.join("queue_a.wav"), b"existing").unwrap();
+        enqueue(&core, "queue a", "WAV");
+        enqueue(&core, "second", "WAV");
+        let response: serde_json::Value =
+            serde_json::from_str(&core.start_next_export_queue_job_json(&dir.to_string_lossy()))
+                .unwrap();
+        assert_eq!(response["ok"], true, "start: {response}");
+        assert_eq!(response["started"], true);
+        assert_eq!(response["name"], "queue a");
+        assert!(
+            response["destination"]
+                .as_str()
+                .unwrap()
+                .ends_with("queue_a_2.wav"),
+            "sanitized collision destination: {response}"
+        );
+        // Peeked, not popped: both jobs are still queued while the
+        // bounce is in flight.
+        assert_eq!(response["queued"], 2);
+        assert_eq!(queued_names(&core), ["queue a", "second"]);
+        // Let the worker finish so its session is idle for drop, then
+        // confirm: exactly the front job leaves the queue.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !core
+            .get_bounce_status()
+            .is_some_and(|(state, _)| state == 3)
+        {
+            assert!(std::time::Instant::now() < deadline, "bounce never completed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let settled: serde_json::Value =
+            serde_json::from_str(&core.finish_export_queue_job_json("queue a", "completed", None))
+                .unwrap();
+        assert_eq!(settled["removed"], true);
+        assert_eq!(queued_names(&core), ["second"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_finish_failed_and_cancelled_drop_only_the_front_job() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        enqueue(&core, "first", "WAV");
+        enqueue(&core, "second", "WAV");
+        enqueue(&core, "third", "WAV");
+
+        // A mismatched name removes nothing (the queue changed under
+        // the run, or the UI settled a stale job).
+        let settled: serde_json::Value = serde_json::from_str(
+            &core.finish_export_queue_job_json("second", "completed", None),
+        )
+        .unwrap();
+        assert_eq!(settled["removed"], false);
+        assert_eq!(queued_names(&core), ["first", "second", "third"]);
+
+        // Failed: front dropped, error recorded, rest intact.
+        let settled: serde_json::Value = serde_json::from_str(
+            &core.finish_export_queue_job_json("first", "failed", Some("boom")),
+        )
+        .unwrap();
+        assert_eq!(settled["removed"], true);
+        assert_eq!(queued_names(&core), ["second", "third"]);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        assert_eq!(snapshot["last_error"], "boom");
+
+        // Cancelled: front dropped, error cleared, rest intact.
+        let settled: serde_json::Value = serde_json::from_str(
+            &core.finish_export_queue_job_json("second", "cancelled", None),
+        )
+        .unwrap();
+        assert_eq!(settled["removed"], true);
+        assert_eq!(queued_names(&core), ["third"]);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        assert!(snapshot["last_error"].is_null(), "snapshot: {snapshot}");
+
+        // Unknown outcome is rejected without touching the queue.
+        let settled: serde_json::Value =
+            serde_json::from_str(&core.finish_export_queue_job_json("third", "exploded", None))
+                .unwrap();
+        assert_eq!(settled["ok"], false);
+        assert_eq!(queued_names(&core), ["third"]);
+    }
+
+    #[test]
+    fn export_queue_start_next_rejects_non_wav_and_bad_directory() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        enqueue(&core, "lossy-ish", "FLAC");
+
+        let missing = dir.join("missing");
+        let response: serde_json::Value = serde_json::from_str(
+            &core.start_next_export_queue_job_json(&missing.to_string_lossy()),
+        )
+        .unwrap();
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["code"], "invalid_export_directory");
+
+        let response: serde_json::Value =
+            serde_json::from_str(&core.start_next_export_queue_job_json(&dir.to_string_lossy()))
+                .unwrap();
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["code"], "external_encoder_required");
+        // Pre-start validation keeps the job queued and stamps the error.
+        assert_eq!(queued_names(&core), ["lossy-ish"]);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+        assert_eq!(
+            snapshot["last_error"],
+            "external encoder required for requested codec"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

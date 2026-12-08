@@ -555,33 +555,37 @@ impl HirariAmeApp {
                 Err(error) => self.set_transport_feedback(format!("MIDI export failed: {error}")),
             }
         }
-        // Export-queue execution dialog result: run the queued WAV jobs
-        // into the picked folder (transactional in the engine).
+        // Export-queue execution dialog result: arm an async queue run
+        // into the picked folder. The drive below starts the front job
+        // on the render worker and returns immediately; each later job
+        // starts from the settle path in `poll_render`, one job at a
+        // time, so this poll never renders audio itself. (The sync
+        // `execute_export_queue_json` remains the CLI caller's path.)
         for outcome in drain_dialog_outcomes(&self.pending_export_queue) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
-                    let response: serde_json::Value = serde_json::from_str(
-                        &core.execute_export_queue_json(&path.to_string_lossy()),
-                    )
-                    .unwrap_or_default();
-                    if response["ok"].as_bool().unwrap_or(false) {
-                        let completed = response["completed"]
-                            .as_array()
-                            .map(|items| items.len())
-                            .unwrap_or(0);
-                        self.set_transport_feedback(format!(
-                            "Export queue finished: {completed} file(s) in {}",
-                            path.display()
-                        ));
+                    let total = parse_export_queue_snapshot(&core.export_queue_snapshot_json())
+                        .map(|(count, _)| count as usize)
+                        .unwrap_or(0);
+                    if total == 0 {
+                        let message =
+                            format!("Export queue finished: 0 file(s) in {}", path.display());
+                        self.render_caption.set(message.clone());
+                        self.set_transport_feedback(message);
                     } else {
-                        let code = response["code"].as_str().unwrap_or("rejected");
-                        self.set_transport_feedback(format!("Export queue failed: {code}"));
+                        // Dropped (with the run it would orphan) while
+                        // an earlier run's job is still in flight.
+                        self.begin_export_queue_run(&core, path, total);
                     }
                 }
                 Ok(None) => {}
                 Err(error) => self.set_transport_feedback(format!("Export queue failed: {error}")),
             }
         }
+        // Per-poll queue advance: starts the next job only when no
+        // bounce is active (a settle in this poll's `poll_render`
+        // already confirmed the finished job); otherwise a no-op.
+        self.drive_export_queue(&core);
         // Export-queue snapshot mirror (count + last error readout).
         if self.tick % 10 == 1 {
             if let Some((count, readout)) =
