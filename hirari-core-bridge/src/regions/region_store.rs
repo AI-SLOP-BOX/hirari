@@ -626,6 +626,17 @@ pub extern "C" fn hirari_region_store_clear_processing(key: *mut c_void, region_
 
     };
 
+    // A locked region refuses processing edits, exactly as the host-layer
+    // range-edit and scalar paths refuse theirs. Project load installs a
+    // saved history through `hirari_region_store_set_processing`, which
+    // stays exempt so a locked region's steps survive a reload.
+
+    if track.entries[index].state.locked {
+
+        return false;
+
+    }
+
     if unsafe { hirari_region_processing_history_count(track.entries[index].history) } == 0 {
 
         return false;
@@ -681,6 +692,17 @@ pub unsafe extern "C" fn hirari_region_store_append_processing(
         return false;
 
     };
+
+    // A locked region refuses processing edits, exactly as the host-layer
+    // range-edit and scalar paths refuse theirs. Project load installs a
+    // saved history through `hirari_region_store_set_processing`, which
+    // stays exempt so a locked region's steps survive a reload.
+
+    if track.entries[index].state.locked {
+
+        return false;
+
+    }
 
     if unsafe { !hirari_region_processing_history_append(track.entries[index].history, step) } {
 

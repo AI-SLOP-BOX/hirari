@@ -948,7 +948,13 @@ impl HirariAmeApp {
                 } else {
                     Color::from_rgb8(235, 240, 250)
                 };
-                scene.fill(Fill::NonZero, Affine::IDENTITY, hold_color, None, &hold_rect);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    hold_color,
+                    None,
+                    &hold_rect,
+                );
             }
 
             // Vertical channel fader, with an actual draggable target handled

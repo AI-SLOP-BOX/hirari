@@ -60,7 +60,11 @@ pub(in crate::region_edit_host) fn note_edit_with(
         return false;
     };
     let mut state = HirariRegionState::default();
-    if !unsafe { find(host, track_id, region_id, &mut state) } {
+    // A locked clip refuses note edits, exactly as the move/trim/range-edit
+    // host paths refuse theirs; every VariAudio mutation flows through this
+    // entry. Analysis does not: it commits through the generation-guarded
+    // pitch-commit payload, so re-analysis of a locked region still works.
+    if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
         return false;
     }
     let mut context = NoteEditContext {
@@ -5701,4 +5705,105 @@ pub unsafe extern "C" fn hirari_region_note_store_restore(
     store: *mut HirariRegionVariAudioStore,
 ) -> bool {
     vari_store_restore(store, snapshot as *mut HirariRegionVariAudioStore)
+}
+
+#[cfg(test)]
+mod locked_region_tests {
+    use super::*;
+    use crate::vari_audio::{
+        hirari_region_vari_audio_store_get, hirari_region_vari_audio_store_new,
+        hirari_region_vari_audio_store_upsert, vari_store_view, HirariAudioNoteSegment,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static NOTE_EDIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static NOTE_STORE: AtomicUsize = AtomicUsize::new(0);
+
+    fn fake_state() -> &'static Mutex<HirariRegionState> {
+        static STATE: OnceLock<Mutex<HirariRegionState>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(HirariRegionState::default()))
+    }
+
+    unsafe extern "C" fn fake_find(
+        _host: *mut c_void,
+        _track_id: u32,
+        _region_id: u32,
+        out: *mut HirariRegionState,
+    ) -> bool {
+        unsafe { out.write(*fake_state().lock().unwrap()) };
+        true
+    }
+
+    unsafe extern "C" fn fake_note_edit(
+        _host: *mut c_void,
+        _track_id: u32,
+        _region_id: u32,
+        context: *mut c_void,
+        mutate: HirariRegionNoteEditFn,
+    ) -> bool {
+        NOTE_EDIT_CALLS.fetch_add(1, Ordering::SeqCst);
+        let store = NOTE_STORE.load(Ordering::SeqCst) as *mut HirariRegionVariAudioStore;
+        unsafe { mutate(context, store) }
+    }
+
+    fn seeded_store() -> *mut HirariRegionVariAudioStore {
+        let store = unsafe { hirari_region_vari_audio_store_new() };
+        let segment = HirariAudioNoteSegment {
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            detected_pitch_cents: 42.0,
+            pitch_offset_cents: 0.0,
+            formant_offset_cents: 0.0,
+        };
+        let anchor = HirariAudioNoteAnchor {
+            position_seconds: 0.5,
+            pitch_cents: 50.0,
+            formant_cents: 0.0,
+        };
+        assert!(unsafe { hirari_region_vari_audio_store_upsert(store, segment, &anchor, 1) });
+        store
+    }
+
+    #[test]
+    fn locked_region_refuses_note_mutations_but_unlocked_region_allows_them() {
+        let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = 1usize as *mut c_void;
+        let ops = HirariRegionHostOps {
+            find_region: Some(fake_find),
+            note_edit: Some(fake_note_edit),
+            ..Default::default()
+        };
+        let store = seeded_store();
+        NOTE_STORE.store(store as usize, Ordering::SeqCst);
+        NOTE_EDIT_CALLS.store(0, Ordering::SeqCst);
+
+        // Locked: both refusal shapes (bool and Option<count>) refuse before
+        // the host note-edit callback runs, and the table is untouched.
+        *fake_state().lock().unwrap() = HirariRegionState {
+            len: 44_100,
+            locked: true,
+            ..Default::default()
+        };
+        assert!(!note_anchor_with(&ops, host, 1, 2, 0.0, 0.5, 100.0, 0.0));
+        assert_eq!(note_smooth_with(&ops, host, 1, 2), None);
+        assert_eq!(NOTE_EDIT_CALLS.load(Ordering::SeqCst), 0);
+        let mut stored = HirariAudioNoteSegment::default();
+        assert!(unsafe { hirari_region_vari_audio_store_get(store, 0, &mut stored) });
+        assert_eq!(stored.detected_pitch_cents, 42.0);
+        let view = unsafe { vari_store_view(store, 0.0) }.unwrap();
+        assert_eq!(view.anchors.len(), 1);
+        assert_eq!(view.anchors[0].pitch_cents, 50.0);
+
+        // Unlocked: the same edits apply through the same choke point.
+        fake_state().lock().unwrap().locked = false;
+        assert!(note_anchor_with(&ops, host, 1, 2, 0.0, 0.5, 100.0, 0.0));
+        assert_eq!(NOTE_EDIT_CALLS.load(Ordering::SeqCst), 1);
+        let view = unsafe { vari_store_view(store, 0.0) }.unwrap();
+        assert!(view.anchors.iter().any(|anchor| anchor.pitch_cents == 100.0));
+
+        NOTE_STORE.store(0, Ordering::SeqCst);
+        unsafe { vari_store_release(store) };
+    }
 }

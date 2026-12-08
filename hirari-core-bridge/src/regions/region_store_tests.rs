@@ -410,3 +410,109 @@
         { hirari_region_store_trim_retired(key) };
         { hirari_region_store_forget(key) };
     }
+
+    fn set_locked(key: *mut c_void, track: u32, id: u32, locked: bool) {
+
+        let mut state = HirariRegionState::default();
+
+        assert!(unsafe { hirari_region_store_find(key, id, &mut state) });
+
+        state.locked = locked;
+
+        let payload = HirariRegionEditPayload {
+
+            track_id: track,
+
+            region_id: id,
+
+            op: HIRARI_REGION_EDIT_STATE,
+
+            blob: ptr::null(),
+
+            blob_len: 0,
+
+            state,
+
+            ..Default::default()
+
+        };
+
+        assert!(unsafe { hirari_region_store_apply_edit(host(), key, &payload) });
+
+    }
+
+    fn processing_step(id: u32, operation: &str) -> HirariEventStep {
+
+        HirariEventStep {
+
+            id,
+
+            operation: operation.as_ptr(),
+
+            operation_len: operation.len(),
+
+            parameter: 0.5,
+
+            enabled: true,
+
+        }
+
+    }
+
+    #[test]
+
+    fn locked_region_refuses_processing_append_and_clear() {
+
+        let _engine_guard = crate::tests::native_engine_test_guard();
+
+        let _serial = serial();
+
+        let _host_ops = setup();
+
+        let (key, track) = (0x7800 as *mut c_void, 78u32);
+
+        unsafe { hirari_region_store_install(key, track) };
+
+        assert!(add(key, 6, 0, 1000));
+
+        assert!(unsafe {
+
+            hirari_region_store_append_processing(key, 6, processing_step(7, "gain"))
+
+        });
+
+        set_locked(key, track, 6, true);
+
+        let mut locked = HirariRegionState::default();
+
+        assert!(unsafe { hirari_region_store_find(key, 6, &mut locked) });
+
+        assert!(locked.locked);
+
+        assert!(!unsafe {
+
+            hirari_region_store_append_processing(key, 6, processing_step(8, "normalize"))
+
+        });
+
+        assert!(!hirari_region_store_clear_processing(key, 6));
+
+        // Project load installs a saved history wholesale; that path is not
+        // a user edit and stays exempt, so a locked region's steps survive
+        // a reload (the lock goes on after the history is restored).
+
+        let saved = processing_step(9, "gain");
+
+        assert!(unsafe { hirari_region_store_set_processing(key, 6, &saved, 1) });
+
+        set_locked(key, track, 6, false);
+
+        // The refused clear left the restored step in place.
+
+        assert!(hirari_region_store_clear_processing(key, 6));
+
+        assert!(!hirari_region_store_clear_processing(key, 6));
+
+        { hirari_region_store_forget(key) };
+
+    }
