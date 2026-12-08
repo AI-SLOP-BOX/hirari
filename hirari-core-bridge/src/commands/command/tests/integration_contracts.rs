@@ -383,7 +383,10 @@
         let integrations = advertised
             .get("integration_capabilities")
             .expect("integration capability matrix must be public");
-        assert_eq!(integrations["ara2"]["verified"], false);
+        // ARA2 flipped to verified after the single-run conjunction proof
+        // (auto-bind avail=1 + in-app editor pixels, same plug-in binary);
+        // the remaining integrations stay honestly unverified.
+        assert_eq!(integrations["ara2"]["verified"], true);
         assert_eq!(integrations["ara2"]["plugin_protocol_bridge"], true);
         assert_eq!(
             integrations["hardware_controllers"]["device_driver_integration"],

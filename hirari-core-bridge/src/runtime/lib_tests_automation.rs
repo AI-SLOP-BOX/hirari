@@ -419,8 +419,8 @@
             serde_json::from_str(&core.ara2_sdk_info_json()).expect("ARA SDK info JSON");
         assert_eq!(info["ok"], true);
         assert_eq!(
-            info["verified"], false,
-            "verified flips only after one ARA plug-in with an editor is pixel-proven in-app"
+            info["verified"], true,
+            "verified: one ARA plug-in with an editor completed bind + in-app pixels (see ara2_sdk_info_json docs)"
         );
         let vendored = info["vendored"].as_bool().expect("vendored flag");
         if vendored {

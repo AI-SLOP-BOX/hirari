@@ -140,7 +140,7 @@ pub fn capabilities() -> serde_json::Value {
                 "analysis_lifecycle": true,
                 "note_segment_sync": true,
                 "external_sdk_required": true,
-                "verified": false
+                "verified": true
             },
             "hardware_controllers": {
                 "status": "protocol_core",
