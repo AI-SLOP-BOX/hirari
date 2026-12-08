@@ -6,6 +6,43 @@ use crate::ameui::*;
 /// engine-facing shared modules stay free of editor-specific layout.
 pub(in crate::ameui) const PIANO_VELOCITY_LANE: f32 = 40.0;
 
+/// Ghost notes: other tracks' notes drawn faintly behind the edited
+/// track (Cubase parity, round-13 F6). Thread-local like the lane-drag
+/// and export-run precedents — the app is single-UI-threaded and no new
+/// app-struct cell exists for editor-local display toggles. Default ON.
+thread_local! {
+    static GHOST_NOTES_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub(in crate::ameui) fn ghost_notes_enabled() -> bool {
+    GHOST_NOTES_ENABLED.with(|cell| cell.get())
+}
+
+pub(in crate::ameui) fn toggle_ghost_notes() -> bool {
+    GHOST_NOTES_ENABLED.with(|cell| {
+        let next = !cell.get();
+        cell.set(next);
+        next
+    })
+}
+
+/// Whether `note` draws as a ghost: another track's note, inside the
+/// active track's fitted pitch window (the roll geometry fits the
+/// edited track only, so out-of-window ghosts would paint off-grid),
+/// and inside the drum lane filter when drum mode is on.
+pub(in crate::ameui) fn ghost_note_visible(
+    note: &PianoNote,
+    active_track: u32,
+    drum: bool,
+    bottom_pitch: u8,
+    top_pitch: u8,
+) -> bool {
+    note.track_id != active_track
+        && !(drum && !(35..=81).contains(&note.pitch))
+        && note.pitch >= bottom_pitch
+        && note.pitch <= top_pitch
+}
+
 pub(in crate::ameui) fn velocity_bar_x(geometry: &PianoRollGeometry, note: &PianoNote) -> f32 {
     geometry.x_for_beat(note.start_beat)
 }
@@ -167,9 +204,16 @@ impl HirariAmeApp {
         let track_id = self.piano_track.get();
         let notes = self.piano_notes.get();
         let drum = self.drum_mode.get();
+        // Geometry fit: the edited track only, unless ghost notes are on —
+        // then every track's notes join the fit so ghosts never clip
+        // outside the window (the roll reframes on toggle, Cubase-style;
+        // toggling ghosts off restores the tight active-track fit).
         let visible: Vec<PianoNote> = notes
             .iter()
-            .filter(|note| note.track_id == track_id && !(drum && !(35..=81).contains(&note.pitch)))
+            .filter(|note| {
+                (ghost_notes_enabled() || note.track_id == track_id)
+                    && !(drum && !(35..=81).contains(&note.pitch))
+            })
             .cloned()
             .collect();
         let timeline_end = self.timeline_end_beats.get();
@@ -262,6 +306,35 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x0, y), (x0 + width, y)),
             );
+        }
+        // Ghost notes first (under everything): other tracks faint at a
+        // plain low alpha — no dotted edge (that marks out-of-scale here)
+        // and no edit previews. Pitch window follows the active track's
+        // fitted geometry, so ghosts never paint off-grid.
+        if ghost_notes_enabled() {
+            for note in &notes {
+                if !ghost_note_visible(
+                    note,
+                    track_id,
+                    drum,
+                    geometry.bottom_pitch,
+                    geometry.top_pitch,
+                ) {
+                    continue;
+                }
+                let x = x_for_beat(note.start_beat);
+                let note_width =
+                    (f64::from(note.length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
+                let y = y0 + f64::from(geometry.y_for_pitch(note.pitch));
+                let row_height = f64::from(geometry.px_per_pitch);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    themed(context.theme().secondary_text, 64),
+                    None,
+                    &RoundedRect::new(x, y + 1.0, x + note_width, y + row_height - 1.0, 2.0),
+                );
+            }
         }
         // Notes are drawn from the full list so the edit preview can
         // find its note by global index; the preview (move/resize/add)
@@ -643,6 +716,51 @@ impl HirariAmeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn piano_note(track_id: u32, pitch: u8) -> PianoNote {
+        PianoNote {
+            track_id,
+            region_id: 1,
+            pitch,
+            midi_channel: 0,
+            articulation: 0,
+            velocity: 90,
+            start_beat: 0.0,
+            length_beats: 1.0,
+            lyric: String::new(),
+            phoneme: String::new(),
+            pitch_curve_cents: Vec::new(),
+            vibrato_depth_cents: 0,
+            vibrato_rate_millihz: 0,
+            portamento_samples: 0,
+            probability: 0,
+            repeat_count: 0,
+        }
+    }
+
+    #[test]
+    fn ghost_visibility_follows_track_window_and_drum_filter() {
+        // Other track inside the fitted window: ghost.
+        assert!(ghost_note_visible(&piano_note(2, 60), 4, false, 48, 72));
+        // Active track's own notes are never ghosts.
+        assert!(!ghost_note_visible(&piano_note(4, 60), 4, false, 48, 72));
+        // Outside the fitted pitch window: not painted (would be off-grid).
+        assert!(!ghost_note_visible(&piano_note(2, 47), 4, false, 48, 72));
+        assert!(!ghost_note_visible(&piano_note(2, 73), 4, false, 48, 72));
+        // Drum mode keeps the 35..=81 lane filter for ghosts too.
+        assert!(ghost_note_visible(&piano_note(2, 36), 4, true, 35, 81));
+        assert!(!ghost_note_visible(&piano_note(2, 90), 4, true, 35, 81));
+    }
+
+    #[test]
+    fn ghost_toggle_flips_and_restores() {
+        let before = ghost_notes_enabled();
+        let toggled = toggle_ghost_notes();
+        assert_eq!(toggled, !before);
+        assert_eq!(ghost_notes_enabled(), toggled);
+        // Restore so parallel tests on this thread see the default.
+        assert_eq!(toggle_ghost_notes(), before);
+    }
 
     fn geometry(top_pitch: u8, bottom_pitch: u8, px_per_pitch: f32) -> PianoRollGeometry {
         PianoRollGeometry {

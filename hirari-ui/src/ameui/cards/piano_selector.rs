@@ -105,6 +105,28 @@ impl HirariAmeApp {
                 drum_state.set(!drum_on);
             });
         piano_tool_buttons.push(drum_button.into());
+        // Ghost notes toggle (round-13 F6): other tracks faint behind the
+        // edited track. State is thread-local in draw_piano (editor-local
+        // display toggle, lane-drag precedent); the feedback set drives
+        // the repaint that re-reads it.
+        let ghost_feedback = self.transport_feedback.clone();
+        let ghost_on = crate::ameui::shell::draw_piano::ghost_notes_enabled();
+        let ghost_button = ButtonView::new("GHOST")
+            .action_id("piano.ghost_notes")
+            .tooltip("Show other tracks' notes faintly behind the edited track")
+            .on_press(move |_| {
+                let on = crate::ameui::shell::draw_piano::toggle_ghost_notes();
+                ghost_feedback.set(Some(format!(
+                    "Ghost notes {}",
+                    if on { "shown" } else { "hidden" }
+                )));
+            });
+        let ghost_button = if ghost_on {
+            ghost_button.primary()
+        } else {
+            ghost_button.secondary()
+        };
+        piano_tool_buttons.push(ghost_button.into());
         // Engine-side MIDI transforms: quantize/humanize/swing run inside
         // the engine's native MIDI undo history (authoring metadata such as
         // lyrics and vibrato rates is preserved), scoped to the selected
