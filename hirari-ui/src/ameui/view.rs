@@ -2187,13 +2187,37 @@ impl HirariAmeApp {
 }
 
 /// Deduped status line for a canvas draw error (#105): `Some(message)`
-/// only when it differs from the last surfaced error, so a repeating
-/// texture failure is shown once per distinct error (the
-/// `note_poll_mirror_error` discipline). A successful upload clears
-/// the stored error, so a later recurrence surfaces again.
-fn canvas_draw_error_status(last: &Option<String>, canvas_id: &str, error: &str) -> Option<String> {
+/// only when it differs from the last surfaced error FOR THAT CANVAS,
+/// so a repeating texture failure is shown once per distinct error
+/// (the `note_poll_mirror_error` discipline). The dedupe store is
+/// per canvas id (round-11 B1): a failure/success on one canvas must
+/// never disturb another canvas's entry. On a surfacing the message
+/// is recorded under `canvas_id`; a repeat of the stored message for
+/// the same canvas returns `None`.
+fn canvas_draw_error_status(
+    last_by_canvas: &mut HashMap<String, String>,
+    canvas_id: &str,
+    error: &str,
+) -> Option<String> {
     let message = format!("Canvas {canvas_id} error: {error}");
-    (last.as_deref() != Some(message.as_str())).then_some(message)
+    if last_by_canvas
+        .get(canvas_id)
+        .is_some_and(|last| last == &message)
+    {
+        return None;
+    }
+    last_by_canvas.insert(canvas_id.to_owned(), message.clone());
+    Some(message)
+}
+
+/// Clears only `canvas_id`'s dedupe entry after a successful upload
+/// of that canvas, so a later recurrence on the same canvas surfaces
+/// again while every other canvas's entry is untouched (B1).
+pub(in crate::ameui) fn clear_canvas_draw_error(
+    last_by_canvas: &mut HashMap<String, String>,
+    canvas_id: &str,
+) {
+    last_by_canvas.remove(canvas_id);
 }
 
 impl App for HirariAmeApp {
@@ -2266,14 +2290,13 @@ impl App for HirariAmeApp {
     }
 
     /// Canvas texture/draw failures (#105) surface in the status line
-    /// once per distinct error; repeats of the same error are deduped
-    /// (`canvas_draw_error_status`) until a successful upload clears
-    /// the stored error.
+    /// once per distinct error per canvas; repeats of the same error
+    /// on the same canvas are deduped (`canvas_draw_error_status`)
+    /// until a successful upload of that canvas clears its entry.
     fn on_canvas_draw_error(&mut self, canvas_id: &str, error: &str) {
         if let Some(message) =
-            canvas_draw_error_status(&self.canvas_draw_error_last, canvas_id, error)
+            canvas_draw_error_status(&mut self.canvas_draw_errors, canvas_id, error)
         {
-            self.canvas_draw_error_last = Some(message.clone());
             self.status.set(message);
         }
     }
@@ -3363,43 +3386,111 @@ mod browser_label_tests {
 
 #[cfg(test)]
 mod canvas_draw_error_tests {
-    use super::canvas_draw_error_status;
+    use super::{canvas_draw_error_status, clear_canvas_draw_error};
+    use std::collections::HashMap;
+
+    fn last_by_canvas(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(canvas_id, message)| (canvas_id.to_string(), message.to_string()))
+            .collect()
+    }
 
     #[test]
     fn first_error_surfaces_formatted() {
+        let mut last = HashMap::new();
         assert_eq!(
-            canvas_draw_error_status(&None, "waveform", "boom").as_deref(),
+            canvas_draw_error_status(&mut last, "waveform", "boom").as_deref(),
+            Some("Canvas waveform error: boom")
+        );
+        assert_eq!(
+            last.get("waveform").map(String::as_str),
             Some("Canvas waveform error: boom")
         );
     }
 
     #[test]
     fn repeat_of_same_error_is_deduped() {
-        let last = Some("Canvas waveform error: boom".to_owned());
-        assert_eq!(canvas_draw_error_status(&last, "waveform", "boom"), None);
+        let mut last = last_by_canvas(&[("waveform", "Canvas waveform error: boom")]);
+        assert_eq!(
+            canvas_draw_error_status(&mut last, "waveform", "boom"),
+            None
+        );
     }
 
     #[test]
     fn distinct_error_or_canvas_surfaces_again() {
-        let last = Some("Canvas waveform error: boom".to_owned());
+        let mut last = last_by_canvas(&[("waveform", "Canvas waveform error: boom")]);
         assert_eq!(
-            canvas_draw_error_status(&last, "waveform", "bang").as_deref(),
+            canvas_draw_error_status(&mut last, "waveform", "bang").as_deref(),
             Some("Canvas waveform error: bang")
         );
+
+        let mut last = last_by_canvas(&[("waveform", "Canvas waveform error: boom")]);
         assert_eq!(
-            canvas_draw_error_status(&last, "spectrum", "boom").as_deref(),
+            canvas_draw_error_status(&mut last, "spectrum", "boom").as_deref(),
             Some("Canvas spectrum error: boom")
+        );
+        // The spectrum surfacing is recorded under its own canvas and
+        // leaves the waveform entry intact (still deduped).
+        assert_eq!(
+            canvas_draw_error_status(&mut last, "waveform", "boom"),
+            None
         );
     }
 
     #[test]
     fn cleared_last_error_surfaces_again() {
-        // A successful upload clears the stored error (`None` here):
-        // the same failure after recovery is a new surfacing.
+        // A successful upload clears that canvas's stored error: the
+        // same failure after recovery is a new surfacing.
+        let mut last = last_by_canvas(&[("waveform", "Canvas waveform error: boom")]);
+        clear_canvas_draw_error(&mut last, "waveform");
         assert_eq!(
-            canvas_draw_error_status(&None, "waveform", "boom").as_deref(),
+            canvas_draw_error_status(&mut last, "waveform", "boom").as_deref(),
             Some("Canvas waveform error: boom")
         );
+    }
+
+    #[test]
+    fn success_on_one_canvas_does_not_clear_another_canvas_dedupe() {
+        // Round-11 B1 sequence: fail(video) → fail(spectrum) →
+        // success(spectrum) → fail(video). The spectrum success must
+        // clear ONLY the spectrum entry, so the repeated video
+        // failure stays deduped instead of re-surfacing every cycle.
+        let mut last = HashMap::new();
+        assert_eq!(
+            canvas_draw_error_status(&mut last, "video", "boom").as_deref(),
+            Some("Canvas video error: boom")
+        );
+        assert_eq!(
+            canvas_draw_error_status(&mut last, "spectrum", "bang").as_deref(),
+            Some("Canvas spectrum error: bang")
+        );
+        clear_canvas_draw_error(&mut last, "spectrum");
+        assert_eq!(canvas_draw_error_status(&mut last, "video", "boom"), None);
+        // The spectrum recurrence after its own success does surface.
+        assert_eq!(
+            canvas_draw_error_status(&mut last, "spectrum", "bang").as_deref(),
+            Some("Canvas spectrum error: bang")
+        );
+        assert_eq!(
+            last.get("video").map(String::as_str),
+            Some("Canvas video error: boom")
+        );
+    }
+
+    #[test]
+    fn success_on_same_canvas_rearms_its_error() {
+        // Round-11 B1 sequence: success(video) → fail(video) MUST
+        // surface, and the same failure dedupes again afterwards.
+        let mut last = HashMap::new();
+        assert!(canvas_draw_error_status(&mut last, "video", "boom").is_some());
+        clear_canvas_draw_error(&mut last, "video");
+        assert_eq!(
+            canvas_draw_error_status(&mut last, "video", "boom").as_deref(),
+            Some("Canvas video error: boom")
+        );
+        assert_eq!(canvas_draw_error_status(&mut last, "video", "boom"), None);
     }
 }
 

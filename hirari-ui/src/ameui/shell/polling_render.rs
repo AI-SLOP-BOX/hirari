@@ -352,28 +352,63 @@ impl HirariAmeApp {
             let _ = core.request_video_frame(seconds);
         }
         let revision = core.get_video_frame_revision();
-        let last = self.video_revision.lock().map(|last| *last).unwrap_or(0);
+        // Poison-recovering read (round-11 B3): a poisoned lock used
+        // to read as `last = 0` every poll, so the same revision was
+        // reprocessed forever. The slot is a plain `u64` with no
+        // invariant for a panic midway to break, and the `into_inner`
+        // guard stays usable even though the poison flag itself
+        // cannot be cleared on stable, so revision tracking keeps
+        // working on a poisoned lock instead of spinning.
+        let last = *self
+            .video_revision
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if revision == 0 || revision == last {
             return;
         }
         let frame = core.get_video_frame();
-        if frame.len() < 8 {
-            return;
-        }
-        let width = u32::from_le_bytes(frame[0..4].try_into().unwrap_or([0; 4]));
-        let height = u32::from_le_bytes(frame[4..8].try_into().unwrap_or([0; 4]));
+        let (width, height) = if frame.len() >= 8 {
+            (
+                u32::from_le_bytes(frame[0..4].try_into().unwrap_or([0; 4])),
+                u32::from_le_bytes(frame[4..8].try_into().unwrap_or([0; 4])),
+            )
+        } else {
+            (0, 0)
+        };
         let expected = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
-        if width == 0 || height == 0 || width > 8192 || height > 8192 || frame.len() != expected + 8
+        if width == 0
+            || height == 0
+            || width > 8192
+            || height > 8192
+            || frame.len() < 8
+            || frame.len() != expected.saturating_add(8)
         {
+            // Malformed frame (B3): deliberately drop it AND advance
+            // the revision, so the same malformed revision is not
+            // refetched every poll (previously returned without
+            // advancing, spinning on `get_video_frame` forever).
+            // Surfaced once via the poll-mirror dedupe, which reports
+            // through the transport feedback; a later valid frame
+            // clears the source so a recurrence surfaces again.
+            *self
+                .video_revision
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = revision;
+            self.note_poll_mirror_error("video frame", "Video frame invalid".to_owned());
             return;
         }
         self.video_frame = Some(frame[8..].to_vec());
         self.video_size = Some((width, height));
-        if let Ok(mut slot) = self.video_revision.lock() {
-            *slot = revision;
-        }
+        self.clear_poll_mirror_error("video frame");
+        // Advance through the poison-recovering guard too: the old
+        // `if let Ok` skipped the advance on a poisoned lock and
+        // re-stashed the identical frame every tick.
+        *self
+            .video_revision
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = revision;
     }
 
     /// Moufu connector poll. Same event discipline as the dock's live

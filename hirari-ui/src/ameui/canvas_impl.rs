@@ -1163,15 +1163,21 @@ impl HirariAmeApp {
     /// frame whose revision it already advanced past).
     ///
     /// `update_texture` failures are already queued upstream for
-    /// `App::on_canvas_draw_error`; `try_register_texture` failures are
-    /// queued here via `report_error`. A success clears
-    /// `last_error` so a later recurrence surfaces again.
+    /// `App::on_canvas_draw_error` (verified round-11 B2, mirror and
+    /// e219 `src/app/canvas.rs`: the `Err` arm of `update_texture`
+    /// pushes `err.clone()` into `draw_errors`, lines 463-465);
+    /// `try_register_texture` failures are NOT queued upstream there
+    /// (it only maps the engine result, lines 444-451), so those are
+    /// queued here via `report_error`. A success clears only this
+    /// canvas's entry in `last_error` (round-11 B1) so a later
+    /// recurrence on this canvas surfaces again.
     /// Returns whether the registered image now holds `pixels`.
     fn upload_persistent_canvas_texture(
         context: &mut CanvasContext<'_>,
         persistent: &mut Option<wgpu::Texture>,
         image_slot: &mut Option<CanvasTexture>,
-        last_error: &mut Option<String>,
+        last_error: &mut HashMap<String, String>,
+        canvas_id: &str,
         width: u32,
         height: u32,
         label: &str,
@@ -1210,11 +1216,13 @@ impl HirariAmeApp {
             let handle = image_slot.as_mut().expect("image slot checked above");
             match context.update_texture(handle, texture) {
                 Ok(()) => {
-                    *last_error = None;
+                    super::view::clear_canvas_draw_error(last_error, canvas_id);
                     true
                 }
                 // Upstream already queued this error for
-                // `on_canvas_draw_error`; the handle and the
+                // `on_canvas_draw_error` (B2-verified `draw_errors`
+                // push in `update_texture`, so no `report_error` here
+                // — that would double-queue); the handle and the
                 // persistent texture remain intact for a retry.
                 Err(_) => false,
             }
@@ -1222,7 +1230,7 @@ impl HirariAmeApp {
             match context.try_register_texture(texture) {
                 Ok(handle) => {
                     *image_slot = Some(handle);
-                    *last_error = None;
+                    super::view::clear_canvas_draw_error(last_error, canvas_id);
                     true
                 }
                 Err(error) => {
@@ -1285,7 +1293,8 @@ impl HirariAmeApp {
                 context,
                 &mut self.video_texture,
                 &mut self.video_image,
-                &mut self.canvas_draw_error_last,
+                &mut self.canvas_draw_errors,
+                "video",
                 width,
                 height,
                 "hirari-video",
@@ -1315,7 +1324,8 @@ impl HirariAmeApp {
                 context,
                 &mut self.spectrum_texture,
                 &mut self.spectrum_image,
-                &mut self.canvas_draw_error_last,
+                &mut self.canvas_draw_errors,
+                "spectrum",
                 width,
                 height,
                 "hirari-spectrum",
@@ -1361,7 +1371,8 @@ impl HirariAmeApp {
             context,
             &mut self.waveform_texture,
             &mut self.waveform_image,
-            &mut self.canvas_draw_error_last,
+            &mut self.canvas_draw_errors,
+            "waveform",
             width,
             height,
             "hirari-waveform",

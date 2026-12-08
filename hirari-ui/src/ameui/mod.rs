@@ -1282,11 +1282,14 @@ pub struct HirariAmeApp {
     video_frame: Option<Vec<u8>>,
     video_size: Option<(u32, u32)>,
     video_revision: std::sync::Mutex<u64>,
-    /// Last canvas draw error surfaced in `status`
-    /// (`Canvas {id} error: …`), so a repeating texture failure is
-    /// surfaced once per distinct error until a successful upload
-    /// clears it (see `on_canvas_draw_error`).
-    canvas_draw_error_last: Option<String>,
+    /// Last canvas draw error surfaced per canvas id (`Canvas {id}
+    /// error: …`), so a repeating texture failure is surfaced once per
+    /// distinct error per canvas until a successful upload of THAT
+    /// canvas clears only its entry (see `on_canvas_draw_error`).
+    /// Per-canvas (round-11 B1): a shared single slot let a spectrum
+    /// success clear a video error's dedupe, re-surfacing the video
+    /// failure every cycle.
+    canvas_draw_errors: HashMap<String, String>,
     show_video: State<bool>,
     /// Last drawn arrange layout, used to map pointer x back to a beat.
     arrange_geometry: ArrangeCanvasGeometry,
@@ -1772,7 +1775,7 @@ pub fn create_app(
         video_frame: None,
         video_size: None,
         video_revision: std::sync::Mutex::new(0),
-        canvas_draw_error_last: None,
+        canvas_draw_errors: HashMap::new(),
         openutau_caption: context.state(String::new()),
         openutau_source: new_dialog_slot(),
         openutau_render: new_dialog_slot(),
