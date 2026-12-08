@@ -1096,6 +1096,8 @@ impl HirariAmeApp {
                             &chip,
                         );
                     }
+                    // Scale the label with the chip so 2-3 character
+                    // codes stay inside at fit scales below 1.0.
                     draw_centered_text_in_rect(
                         context,
                         scene,
@@ -1105,7 +1107,7 @@ impl HirariAmeApp {
                         insert_top,
                         chip_right - chip_left,
                         14.0,
-                        5.6,
+                        (5.6 * scale_x.clamp(0.62, 1.0)) as f32,
                         if bypassed {
                             Color::from_rgba8(rgba[0], rgba[1], rgba[2], 110)
                         } else {
@@ -2087,12 +2089,8 @@ impl HirariAmeApp {
                     _ => (usize::MAX, false),
                 };
                 if enabled_id != usize::MAX {
-                    let ok = core.set_plugin_parameter(
-                        track.id,
-                        eq_slot as u32,
-                        enabled_id as u32,
-                        1.0,
-                    );
+                    let ok =
+                        core.set_plugin_parameter(track.id, eq_slot as u32, enabled_id as u32, 1.0);
                     self.note_eq_parameter_result(ok);
                 }
                 self.strip_eq_drag = Some(EqDockDrag {

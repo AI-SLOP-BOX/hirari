@@ -625,34 +625,39 @@ impl HirariAmeApp {
             // a compact live level hint all sit inside the header frame.
             let number = (index + 1).to_string();
             let compact = header < 175.0;
-            context.draw_text_in_rect(
-                scene,
-                &bounds,
-                &number,
-                x0 + 8.0,
-                top,
-                21.0,
-                lane_height,
-                9.0,
-                Color::from_rgb8(
-                    (f32::from(track.color[0]) * 0.75 + 62.0).min(255.0) as u8,
-                    (f32::from(track.color[1]) * 0.75 + 62.0).min(255.0) as u8,
-                    (f32::from(track.color[2]) * 0.75 + 62.0).min(255.0) as u8,
-                ),
-                None,
-                CanvasTextVAlign::Center,
-            );
+            // Compact headers drop the lane number: at 900px the
+            // 120px header otherwise leaves ~25px for the track name
+            // (\"Dr…\"/\"C…\"). The lane order is visible anyway.
+            if !compact {
+                context.draw_text_in_rect(
+                    scene,
+                    &bounds,
+                    &number,
+                    x0 + 8.0,
+                    top,
+                    21.0,
+                    lane_height,
+                    9.0,
+                    Color::from_rgb8(
+                        (f32::from(track.color[0]) * 0.75 + 62.0).min(255.0) as u8,
+                        (f32::from(track.color[1]) * 0.75 + 62.0).min(255.0) as u8,
+                        (f32::from(track.color[2]) * 0.75 + 62.0).min(255.0) as u8,
+                    ),
+                    None,
+                    CanvasTextVAlign::Center,
+                );
+            }
             let icon_size = if compact { 14.0_f64 } else { 18.0_f64 };
             let icon_size = icon_size.min(lane_height - 2.0).max(0.0);
             draw_arrange_track_icon(
                 scene,
                 &track.name,
                 icon_size,
-                x0 + if compact { 21.0 } else { 28.0 },
+                x0 + if compact { 8.0 } else { 28.0 },
                 top + (lane_height - icon_size) / 2.0,
                 Color::from_rgb8(track.color[0], track.color[1], track.color[2]),
             );
-            let name_left = x0 + if compact { 38.0 } else { 51.0 };
+            let name_left = x0 + if compact { 26.0 } else { 51.0 };
             let name_width = (x0 + geometry.track_control_rect(0).0 - 4.0 - name_left).max(0.0);
             let font_size = if compact { 11.0 } else { 12.0 };
             let name = context.elide_text(&track.name, name_width as f32, font_size, &bounds, None);

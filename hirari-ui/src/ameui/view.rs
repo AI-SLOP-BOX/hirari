@@ -177,11 +177,13 @@ impl HirariAmeApp {
                 View::Caption("RECENT PROJECTS".to_owned()),
                 View::HStack(recent_buttons),
             ])
-            .max_width(genesis_card_width)
+            // Exact frame (not just a cap) so both cards share one
+            // width and flush-align instead of intrinsic 604/500px.
+            .frame(Some(genesis_card_width), None)
             .align(ame_ui::view::CrossAlignment::Center);
             let recovery = self
                 .recording_recovery_card()
-                .max_width(genesis_card_width)
+                .frame(Some(genesis_card_width), None)
                 .align(ame_ui::view::CrossAlignment::Center);
             // The spacers absorb the leftover height so the cards sit in
             // the middle of the window instead of hugging the project bar.

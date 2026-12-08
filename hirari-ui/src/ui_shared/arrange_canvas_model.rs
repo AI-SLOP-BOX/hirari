@@ -44,7 +44,7 @@ impl ArrangeCanvasGeometry {
         let size = match self.header_width {
             width if width >= 175.0 => 18.0_f64,
             width if width >= 145.0 => 16.0,
-            _ => 13.0,
+            _ => 12.0,
         };
         let size = size.min((f64::from(self.lane_height) - 2.0).max(0.0));
         let left = f64::from(self.header_width) - (3.0 * size + 14.0) + index as f64 * (size + 3.0);

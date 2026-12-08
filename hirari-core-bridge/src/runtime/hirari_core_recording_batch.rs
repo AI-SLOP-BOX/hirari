@@ -126,14 +126,20 @@ fn prepare_recording_batch(
             (3, 32) => 4usize,
             _ => 0,
         };
-        let expected_align = source_channels
-            .checked_mul(bytes_per_sample as u16)
+        let expected_align = u32::from(source_channels)
+            .checked_mul(bytes_per_sample as u32)
             .unwrap_or(0);
-        if source_channels != region.channels
+        // Zero guards first: the frame division below must never see
+        // block_align == 0, and the comparison must not depend on
+        // three separated clauses staying in sync.
+        if block_align == 0
+            || source_channels == 0
+            || bytes_per_sample == 0
+            || source_channels != region.channels
             || !(8_000..=384_000).contains(&sample_rate)
-            || block_align != expected_align
+            || u32::from(block_align) != expected_align
             || data_bytes == 0
-            || data_bytes % u64::from(block_align.max(1)) != 0
+            || data_bytes % u64::from(block_align) != 0
             || source_file.metadata()?.len() < 80u64.saturating_add(data_bytes)
         {
             anyhow::bail!("multi-track recording spool metadata is invalid");

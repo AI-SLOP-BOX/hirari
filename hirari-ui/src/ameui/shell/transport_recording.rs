@@ -213,6 +213,9 @@ impl HirariAmeApp {
 
     fn finish_transport_recording(&mut self, core: &HirariCore, interruption: Option<&str>) {
         core.try_set_playing(false);
+        if core.is_playing() {
+            log::warn!("transport stop after recording finish did not land");
+        }
         let Some(routes) = self.recording_routes.take() else {
             return;
         };
