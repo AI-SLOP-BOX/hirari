@@ -215,6 +215,13 @@ pub struct ProjectTrack {
     pub record_armed: bool,
     #[serde(default)]
     pub phase_invert: bool,
+    /// Chord-track-follow opt-in for apply-on-demand pitch snapping
+    /// (`apply_chord_follow_to_track`). Skip-if-false keeps legacy
+    /// documents byte-identical; the running core mirrors the follower
+    /// set in `TrackChordFollowContract` rows and overlays this flag
+    /// at save time.
+    #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
+    pub follow_chord_track: bool,
     #[serde(default)]
     pub track_delay_samples: u32,
     #[serde(default)]
@@ -455,6 +462,8 @@ struct LayoutTrack {
     record_armed: bool,
     #[serde(default, alias = "phaseInvert")]
     phase_invert: bool,
+    #[serde(default)]
+    follow_chord_track: bool,
     #[serde(default, alias = "trackDelaySamples")]
     track_delay_samples: u32,
     #[serde(default)]

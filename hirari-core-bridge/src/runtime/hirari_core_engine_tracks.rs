@@ -391,6 +391,9 @@ impl HirariCore {
         for region_id in &removed_region_ids {
             let _ = self.purge_region_hitpoints(*region_id);
         }
+        if let Ok(mut followers) = self.chord_follow_tracks.lock() {
+            followers.retain(|row| row.track_id != id);
+        }
         let mut detached_cues = Vec::new();
         let mut restore_main_monitor = false;
         if let Ok(mut control_room) = self.control_room.lock() {
@@ -651,6 +654,9 @@ impl HirariCore {
         }
         if let Ok(mut sections) = self.arranger_sections.lock() {
             sections.clear();
+        }
+        if let Ok(mut followers) = self.chord_follow_tracks.lock() {
+            followers.clear();
         }
         self.reset_markers();
     }

@@ -663,6 +663,35 @@ impl VcaGroupContract {
     }
 }
 
+/// One track's chord-track-follow opt-in. This is the control-plane
+/// mirror element for [`crate::project::ProjectTrack::follow_chord_track`]:
+/// the document carries the flag on the track itself (skip-if-false, so
+/// legacy files are byte-identical), while the running core keeps the
+/// follower set in one sorted table that save overlays onto the
+/// document tracks and load restores through
+/// `restore_chord_follow_tracks_json`, mirroring the groove/marker
+/// snapshot precedent. Follow is apply-on-demand only (see
+/// `apply_chord_follow_to_track`); it never harmonizes live playback.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackChordFollowContract {
+    pub track_id: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_chord_track: bool,
+}
+
+impl TrackChordFollowContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.track_id == 0 {
+            bail!("invalid chord-follow track id");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MarkerContract {
     pub id: u32,

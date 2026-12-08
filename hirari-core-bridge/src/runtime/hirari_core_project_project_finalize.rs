@@ -193,6 +193,33 @@ impl HirariCore {
             .lock()
             .map_err(|_| rollback_error(anyhow::anyhow!("chord track lock poisoned")))? =
             document.chord_track.clone();
+        {
+            let mut followers: Vec<crate::project_contracts::TrackChordFollowContract> =
+                Vec::new();
+            for track in &document.tracks {
+                if track.follow_chord_track {
+                    let native_id = *native_track_ids.get(&track.id).ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!(
+                            "chord-follow track references an unknown track"
+                        ))
+                    })?;
+                    followers.push(crate::project_contracts::TrackChordFollowContract {
+                        track_id: native_id,
+                        follow_chord_track: true,
+                    });
+                }
+            }
+            let followers_json = serde_json::to_string(&followers).map_err(|error| {
+                rollback_error(anyhow::anyhow!(
+                    "chord-follow snapshot serialization failed: {error}"
+                ))
+            })?;
+            if !self.restore_chord_follow_tracks_json(&followers_json) {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded project contains invalid chord-follow state"
+                )));
+            }
+        }
         *self
             .midi_events
             .lock()

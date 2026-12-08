@@ -224,6 +224,7 @@ impl ProjectDocument {
             id, name, track_type: track_type.to_owned(), volume: 1.0, pan: 0.0,
             spatial_x: 0.0, spatial_y: 0.0, spatial_z: 0.0,
             muted: false, solo: false, record_armed: false, phase_invert: false,
+            follow_chord_track: false,
             track_delay_samples: 0, volume_automation: Vec::new(), pan_automation: Vec::new(),
             track_delay_automation: Vec::new(), plugin_automation: Vec::new(),
             plugin_types: Vec::new(), plugin_bypasses: Vec::new(),

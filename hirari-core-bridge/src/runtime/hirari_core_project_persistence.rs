@@ -434,6 +434,21 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("chord track lock poisoned"))?
             .clone();
+        // Chord-follow opt-ins ride on the document tracks; the core
+        // mirror is authoritative at save time (the native layout JSON
+        // carries no such flag).
+        {
+            let followers = self
+                .chord_follow_tracks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("chord follow lock poisoned"))?
+                .clone();
+            for track in &mut document.tracks {
+                track.follow_chord_track = followers.iter().any(|row| {
+                    row.track_id == track.id && row.follow_chord_track
+                });
+            }
+        }
         document.midi_events = self
             .midi_events
             .lock()

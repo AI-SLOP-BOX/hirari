@@ -357,6 +357,26 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("chord track lock poisoned"))? =
             state.document.chord_track.clone();
+        {
+            // Rollback restores the native binary snapshot, whose track
+            // ids are the document ids captured in the rollback state,
+            // so follower rows restore verbatim (no remap).
+            let followers: Vec<crate::project_contracts::TrackChordFollowContract> = state
+                .document
+                .tracks
+                .iter()
+                .filter(|track| track.follow_chord_track)
+                .map(|track| crate::project_contracts::TrackChordFollowContract {
+                    track_id: track.id,
+                    follow_chord_track: true,
+                })
+                .collect();
+            let followers_json = serde_json::to_string(&followers)
+                .map_err(|_| anyhow::anyhow!("chord-follow rollback state is malformed"))?;
+            if !self.restore_chord_follow_tracks_json(&followers_json) {
+                anyhow::bail!("failed to restore chord-follow state during project rollback");
+            }
+        }
         *self
             .chord_history
             .lock()

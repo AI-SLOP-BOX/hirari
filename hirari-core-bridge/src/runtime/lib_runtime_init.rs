@@ -72,6 +72,7 @@ impl HirariCore {
             review_notes: std::sync::Mutex::new(crate::review_notes::ReviewNoteStore::new()),
             control_room: RevisionedMutex::new(crate::control_room::ControlRoomState::default()),
             chord_track: RevisionedMutex::new(Vec::new()),
+            chord_follow_tracks: RevisionedMutex::new(Vec::new()),
             midi_lyric_history: std::sync::Mutex::new(Vec::new()),
             chord_history: std::sync::Mutex::new(Vec::new()),
             chord_redo_history: std::sync::Mutex::new(Vec::new()),

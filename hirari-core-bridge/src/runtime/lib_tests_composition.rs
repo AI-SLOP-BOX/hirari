@@ -760,3 +760,168 @@
         let again = run(&core, "groove-delete-again", CommandAction::DeleteGroove { groove_id: 7 });
         assert!(again.is_err(), "deleting a missing groove must fail: {again:?}");
     }
+
+    #[test]
+    fn chord_follow_apply_snaps_pitches_in_one_undo_step() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let track_a = core.add_midi_track();
+        let track_b = core.add_midi_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+
+        // Toggle: default off, unknown tracks refuse, diagnostic agrees.
+        assert!(!core.track_chord_follow(track_a));
+        assert!(!core.set_track_chord_follow(999_999, true));
+        let rejected: serde_json::Value =
+            serde_json::from_str(&core.set_track_chord_follow_diagnostic_json(999_999, true))
+                .unwrap();
+        assert_eq!(rejected["code"], "track_not_found");
+        assert!(core.set_track_chord_follow(track_a, true));
+        assert!(core.track_chord_follow(track_a));
+        assert!(!core.track_chord_follow(track_b));
+
+        // C major at tick 0 (960 PPQN): tones are 60/64/67 +/- octave.
+        assert!(core.add_chord_event(0, 60, vec![0, 4, 7], "C"));
+        let beat1 = core.beats_to_samples(1.0);
+        assert!(core.set_midi_note_lyric(track_a, 61, 100, 0, 480, "la"));
+        core.set_midi_note(track_a, 65, 90, beat1, 480);
+        core.set_midi_note(track_a, 67, 80, beat1, 480);
+        core.set_midi_note(track_b, 61, 100, 0, 480);
+        let pitches = |track: u32| -> Vec<serde_json::Value> {
+            let notes: serde_json::Value = serde_json::from_str(&core.midi_notes_json()).unwrap();
+            notes
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|note| note["track_id"].as_u64() == Some(track as u64))
+                .map(|note| note["pitch"].clone())
+                .collect()
+        };
+
+        let report: serde_json::Value =
+            serde_json::from_str(&core.apply_chord_follow_to_track_diagnostic_json(track_a))
+                .unwrap();
+        assert_eq!(report["ok"], true, "apply report: {report}");
+        assert_eq!(report["matched"].as_u64(), Some(3));
+        assert_eq!(report["changed"].as_u64(), Some(2));
+        // 61 -> 60, 65 -> 64, 67 already a chord tone; other track untouched.
+        let snapped = pitches(track_a);
+        assert_eq!(snapped, vec![serde_json::json!(60), serde_json::json!(64), serde_json::json!(67)]);
+        assert_eq!(pitches(track_b), vec![serde_json::json!(61)]);
+        let notes: serde_json::Value = serde_json::from_str(&core.midi_notes_json()).unwrap();
+        assert_eq!(notes.as_array().unwrap()[0]["lyric"], "la", "lyrics survive chord follow");
+
+        // One undo step restores the pre-apply pitches exactly.
+        core.undo();
+        assert_eq!(
+            pitches(track_a),
+            vec![serde_json::json!(61), serde_json::json!(65), serde_json::json!(67)]
+        );
+
+        // Toggling off clears the getter.
+        assert!(core.set_track_chord_follow(track_a, false));
+        assert!(!core.track_chord_follow(track_a));
+    }
+
+    #[test]
+    fn chord_follow_refuses_without_chord_events_and_unknown_tracks() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+        assert!(core.apply_audio_config(48_000, 1_024));
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        core.set_midi_note(track, 61, 100, 0, 480);
+
+        // No chord events: refusal with the stable diagnostic code and
+        // no mutation (mirrors the groove_not_found contract).
+        let before = core.midi_notes_json();
+        assert!(!core.apply_chord_follow_to_track(track));
+        let rejected: serde_json::Value =
+            serde_json::from_str(&core.apply_chord_follow_to_track_diagnostic_json(track))
+                .unwrap();
+        assert_eq!(rejected["code"], "no_chord_track_events");
+        assert_eq!(core.midi_notes_json(), before);
+
+        let unknown: serde_json::Value =
+            serde_json::from_str(&core.apply_chord_follow_to_track_diagnostic_json(999_999))
+                .unwrap();
+        assert_eq!(unknown["code"], "track_not_found");
+
+        // With a chord present, an empty track applies as a true no-op.
+        assert!(core.add_chord_event(0, 60, vec![0, 4, 7], "C"));
+        let empty_track = core.add_midi_track();
+        assert_ne!(empty_track, 0);
+        let report: serde_json::Value =
+            serde_json::from_str(&core.apply_chord_follow_to_track_diagnostic_json(empty_track))
+                .unwrap();
+        assert_eq!(report["ok"], true, "empty-track report: {report}");
+        assert_eq!(report["matched"].as_u64(), Some(0));
+        assert_eq!(report["changed"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn chord_follow_survives_project_round_trip_and_legacy_documents_stay_false() {
+        let _guard = native_engine_test_guard();
+        let path = std::env::temp_dir().join(format!(
+            "hirari-chord-follow-{}.hirari",
+            std::process::id()
+        ));
+        let writer = crate::HirariCore::new().expect("writer core must initialize");
+        let follower = writer.add_midi_track();
+        let plain = writer.add_midi_track();
+        assert_ne!(follower, 0);
+        assert_ne!(plain, 0);
+        assert!(writer.set_track_chord_follow(follower, true));
+        writer
+            .save_project_v2(path.to_str().unwrap(), "ChordFollow", 120.0)
+            .expect("project_v2 save must succeed");
+
+        // The saved document carries the flag on the follower track only.
+        let saved = crate::ProjectDocument::load(path.to_str().unwrap())
+            .expect("saved project must be readable");
+        assert!(saved
+            .tracks
+            .iter()
+            .any(|track| track.id == follower && track.follow_chord_track));
+        assert!(saved
+            .tracks
+            .iter()
+            .filter(|track| track.follow_chord_track)
+            .count()
+            == 1);
+
+        // Load remaps native track ids; exactly one live track follows.
+        let reader = crate::HirariCore::new().expect("reader core must initialize");
+        reader
+            .load_project_v2(path.to_str().unwrap())
+            .expect("project_v2 load must restore chord follow");
+        let layout: serde_json::Value =
+            serde_json::from_str(&reader.get_project_layout_json()).unwrap();
+        let followers: Vec<u64> = layout
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|track| track.get("id").and_then(serde_json::Value::as_u64))
+            .filter(|id| reader.track_chord_follow(*id as u32))
+            .collect();
+        assert_eq!(followers.len(), 1, "exactly one follower after reload: {followers:?}");
+        let _ = std::fs::remove_file(path);
+
+        // Legacy document: no follow key in the layout, flag loads false
+        // and reserializes byte-stably without the key.
+        let legacy = crate::ProjectDocument::from_layout_json(
+            "Legacy",
+            120.0,
+            48_000.0,
+            r#"[{"id":1,"name":"Keys","type":"Midi","volume":1.0,"pan":0.0,"regions":[]}]"#,
+        )
+        .expect("legacy layout must load");
+        assert!(!legacy.tracks[0].follow_chord_track);
+        let reserialized = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reserialized.contains("follow_chord_track"),
+            "legacy document must stay byte-stable: {reserialized}"
+        );
+    }

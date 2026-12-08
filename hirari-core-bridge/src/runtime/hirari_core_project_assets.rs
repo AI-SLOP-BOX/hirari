@@ -203,6 +203,7 @@ impl HirariCore {
             self.midi_events.revision(),
             self.control_room.revision(),
             self.chord_track.revision(),
+            self.chord_follow_tracks.revision(),
             self.openutau_vocals.revision(),
             self.audio_input_assignments.revision(),
             self.track_stacks.revision(),

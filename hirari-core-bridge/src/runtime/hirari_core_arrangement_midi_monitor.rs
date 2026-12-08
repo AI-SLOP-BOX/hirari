@@ -141,6 +141,234 @@ impl HirariCore {
         removed
     }
 
+    // --- Chord-track follow (apply-on-demand, v1) ---
+    //
+    // A track opts in with `set_track_chord_follow`; the opt-in is
+    // persisted on the document track (`ProjectTrack::follow_chord_track`,
+    // skip-if-false) via the sorted mirror table below, overlaid at save
+    // and restored with native-id remapping at load. Follow is NOT live
+    // playback harmonization: nothing re-voices notes while the transport
+    // runs. `apply_chord_follow_to_track` snaps the track's already
+    // written notes onto the active chord, in one native undo step,
+    // mirroring `apply_groove_to_track_midi`. A range variant is a
+    // follow-up; v1 is whole-track only.
+
+    fn chord_follow_track_exists(&self, track_id: u32) -> bool {
+        if track_id == 0 {
+            return false;
+        }
+        let Ok(layout) =
+            serde_json::from_str::<serde_json::Value>(&self.get_project_layout_json())
+        else {
+            return false;
+        };
+        layout.as_array().is_some_and(|tracks| {
+            tracks.iter().any(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(track_id))
+            })
+        })
+    }
+
+    pub fn chord_follow_tracks_json(&self) -> String {
+        self.chord_follow_tracks
+            .lock()
+            .ok()
+            .and_then(|rows| serde_json::to_string(&*rows).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    /// Restores the follower table from document tracks at load/rollback
+    /// time. Rows are canonicalized to sorted, unique, follow=true rows.
+    pub fn restore_chord_follow_tracks_json(&self, snapshot: &str) -> bool {
+        let Ok(mut rows) =
+            serde_json::from_str::<Vec<crate::project_contracts::TrackChordFollowContract>>(
+                snapshot,
+            )
+        else {
+            return false;
+        };
+        if rows.len() > 4096 {
+            return false;
+        }
+        let mut ids = HashSet::new();
+        if rows
+            .iter()
+            .any(|row| row.validate().is_err() || !ids.insert(row.track_id))
+        {
+            return false;
+        }
+        rows.retain(|row| row.follow_chord_track);
+        rows.sort_by_key(|row| row.track_id);
+        let Ok(mut current) = self.chord_follow_tracks.lock() else {
+            return false;
+        };
+        *current = rows;
+        true
+    }
+
+    pub fn track_chord_follow(&self, track_id: u32) -> bool {
+        self.chord_follow_tracks.lock().is_ok_and(|rows| {
+            rows.iter()
+                .any(|row| row.track_id == track_id && row.follow_chord_track)
+        })
+    }
+
+    fn set_track_chord_follow_checked(
+        &self,
+        track_id: u32,
+        follow: bool,
+    ) -> Result<(), &'static str> {
+        if track_id == 0 {
+            return Err("invalid_track_id");
+        }
+        if !self.chord_follow_track_exists(track_id) {
+            return Err("track_not_found");
+        }
+        let Ok(mut rows) = self.chord_follow_tracks.lock() else {
+            return Err("chord_follow_state_unavailable");
+        };
+        rows.retain(|row| row.track_id != track_id);
+        if follow {
+            rows.push(crate::project_contracts::TrackChordFollowContract {
+                track_id,
+                follow_chord_track: true,
+            });
+            rows.sort_by_key(|row| row.track_id);
+        }
+        Ok(())
+    }
+
+    pub fn set_track_chord_follow(&self, track_id: u32, follow: bool) -> bool {
+        self.set_track_chord_follow_checked(track_id, follow).is_ok()
+    }
+
+    pub fn set_track_chord_follow_diagnostic_json(
+        &self,
+        track_id: u32,
+        follow: bool,
+    ) -> String {
+        match self.set_track_chord_follow_checked(track_id, follow) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "set_track_chord_follow",
+                "track_id": track_id,
+                "follow_chord_track": follow,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string(),
+        }
+    }
+
+    fn apply_chord_follow_counts(
+        &self,
+        track_id: u32,
+    ) -> Result<(usize, usize), &'static str> {
+        if track_id == 0 {
+            return Err("invalid_track_id");
+        }
+        if !self.chord_follow_track_exists(track_id) {
+            return Err("track_not_found");
+        }
+        let mut chords = self
+            .chord_track
+            .lock()
+            .map_err(|_| "chord_track_unavailable")?
+            .clone();
+        if chords.is_empty() {
+            return Err("no_chord_track_events");
+        }
+        chords.sort_by_key(|event| event.tick);
+        // Exact `HarmonicOrchestrator::follow_chord_track` candidate
+        // semantics, adapted note-by-note: the active chord is the last
+        // event at or before the note tick (960 PPQN, matching the
+        // piano-roll insert), candidates are the chord tones in the
+        // root octave +/- one octave, and the nearest candidate wins
+        // (first minimum on ties). Notes before the first chord, or
+        // under a chord with no intervals, are left unchanged. There is
+        // no per-track lock field to refuse on (locks are per-region,
+        // and the groove-apply precedent transforms scheduled notes
+        // without a lock check).
+        let ppqn = crate::project_contracts::GROOVE_TICKS_PER_BEAT as f64;
+        let matched = std::cell::Cell::new(0usize);
+        let changed = std::cell::Cell::new(0usize);
+        let applied = self.transform_scheduled_midi_notes(|notes| {
+            for note in notes.iter_mut().filter(|note| note.track_id == track_id) {
+                matched.set(matched.get() + 1);
+                let tick = self.samples_to_beats(note.start_sample) * ppqn;
+                if !tick.is_finite() || tick < 0.0 || tick > u64::MAX as f64 {
+                    return false;
+                }
+                let tick = tick.round() as u64;
+                let Some(chord) = chords.iter().rev().find(|event| event.tick <= tick)
+                else {
+                    continue;
+                };
+                if chord.intervals.is_empty() {
+                    continue;
+                }
+                let mut candidates = Vec::with_capacity(chord.intervals.len() * 3);
+                for octave in -1i16..=1 {
+                    for interval in &chord.intervals {
+                        let candidate = i16::from(chord.root)
+                            + i16::from(*interval % 128)
+                            + octave * 12;
+                        if (0..=127).contains(&candidate) {
+                            candidates.push(candidate as u8);
+                        }
+                    }
+                }
+                let Some(nearest) = candidates.into_iter().min_by_key(|candidate| {
+                    (i16::from(*candidate) - i16::from(note.pitch)).abs()
+                }) else {
+                    continue;
+                };
+                if nearest != note.pitch {
+                    changed.set(changed.get() + 1);
+                    note.pitch = nearest;
+                }
+            }
+            true
+        });
+        if !applied {
+            return Err("scheduled_midi_chord_follow_rejected");
+        }
+        Ok((matched.get(), changed.get()))
+    }
+
+    /// Snaps every scheduled note of one track onto the active chord
+    /// tone in one native undo step (apply-on-demand; see the section
+    /// note above). Succeeds as a no-op when the track has no notes.
+    pub fn apply_chord_follow_to_track(&self, track_id: u32) -> bool {
+        self.apply_chord_follow_counts(track_id).is_ok()
+    }
+
+    pub fn apply_chord_follow_to_track_diagnostic_json(&self, track_id: u32) -> String {
+        match self.apply_chord_follow_counts(track_id) {
+            Ok((matched, changed)) => serde_json::json!({
+                "ok": true,
+                "operation": "apply_chord_follow_to_track",
+                "track_id": track_id,
+                "matched": matched,
+                "changed": changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string(),
+        }
+    }
+
     fn region_diagnostic<F>(&self, op: &str, tid: u32, rid: u32, valid: bool, apply: F) -> String
     where
         F: FnOnce(&crate::AudioEngine) -> bool,

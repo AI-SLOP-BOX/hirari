@@ -172,6 +172,12 @@ pub struct HirariCore {
     pub(crate) control_room: RevisionedMutex<crate::control_room::ControlRoomState>,
     /// Canonical chord-track events shared by composition UI, generators, and API clients.
     chord_track: RevisionedMutex<Vec<crate::harmonic::ChordEvent>>,
+    /// Per-track chord-follow opt-ins (apply-on-demand pitch snapping).
+    /// Sorted follower rows mirroring `ProjectTrack::follow_chord_track`;
+    /// save overlays them onto document tracks, load restores them with
+    /// native-id remapping, like the groove/marker tables.
+    chord_follow_tracks:
+        RevisionedMutex<Vec<crate::project_contracts::TrackChordFollowContract>>,
     /// Metadata snapshots keyed by native undo depth for lyric-only changes.
     midi_lyric_history: std::sync::Mutex<Vec<MidiLyricHistoryEntry>>,
     chord_history: std::sync::Mutex<Vec<ChordHistoryEntry>>,

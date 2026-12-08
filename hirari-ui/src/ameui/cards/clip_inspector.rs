@@ -461,6 +461,80 @@ impl HirariAmeApp {
             View::from(monitor_button("In", 1)).frame(Some(28), Some(28)),
             View::from(monitor_button("Off", 2)).frame(Some(32), Some(28)),
         ]);
+        // Chord-track follow (v1, apply-on-demand): ArrangeTrack carries
+        // no follow field, so the checked state is read live from the
+        // core at view build. The toggle only records the opt-in; APPLY
+        // snaps this track's written notes onto the active chord in one
+        // undo step (no live playback harmonization).
+        let follow_on = self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.track_chord_follow(track.id));
+        let follow_core = self.core.clone();
+        let follow_feedback = self.transport_feedback.clone();
+        let follow_track = track.id;
+        let follow_button = ButtonView::new("FOLLOW CHORDS")
+            .small()
+            .action_id(format!("inspector.chord_follow.{follow_track}"))
+            .tooltip(
+                "Opt this track into chord-track follow · APPLY CHORD FOLLOW snaps written notes onto the active chord",
+            )
+            .disabled(self.core.is_none())
+            .on_press(move |_| {
+                let Some(core) = &follow_core else { return };
+                let report = follow_feedback.clone();
+                let next = !follow_on;
+                if engine_checked(
+                    core.set_track_chord_follow(follow_track, next),
+                    "Follow chord track",
+                    |msg| report.set(Some(msg)),
+                ) {
+                    report.set(Some(
+                        if next {
+                            "CHORD FOLLOW ON"
+                        } else {
+                            "CHORD FOLLOW OFF"
+                        }
+                        .to_owned(),
+                    ));
+                }
+            });
+        let follow_button = if follow_on {
+            follow_button.primary()
+        } else {
+            follow_button.ghost()
+        };
+        let apply_core = self.core.clone();
+        let apply_feedback = self.transport_feedback.clone();
+        let apply_track = track.id;
+        let apply_button = ButtonView::new("APPLY CHORD FOLLOW")
+            .small()
+            .secondary()
+            .action_id(format!("inspector.chord_follow_apply.{apply_track}"))
+            .tooltip(if follow_on {
+                "Snap this track's written notes onto the active chord (one undo step)"
+            } else {
+                "Enable FOLLOW CHORDS first, then apply"
+            })
+            .disabled(self.core.is_none() || !follow_on)
+            .on_press(move |_| {
+                let Some(core) = &apply_core else { return };
+                let report = apply_feedback.clone();
+                if engine_checked(
+                    core.apply_chord_follow_to_track(apply_track),
+                    "Apply chord follow",
+                    |msg| report.set(Some(msg)),
+                ) {
+                    report.set(Some("CHORD FOLLOW APPLIED".to_owned()));
+                }
+            });
+        let chord_follow = section(vec![row(vec![
+            View::Text("Chords".to_owned())
+                .font_size(11)
+                .frame(Some(46), None),
+            View::from(follow_button).frame(Some(118), Some(28)),
+            View::from(apply_button).frame(Some(132), Some(28)),
+        ])]);
         let faders = section(vec![
             row(vec![
                 View::Text("Volume".to_owned())
@@ -772,6 +846,7 @@ impl HirariAmeApp {
                 tabs,
                 input_output,
                 monitor,
+                chord_follow,
                 faders,
                 sends,
                 effects,

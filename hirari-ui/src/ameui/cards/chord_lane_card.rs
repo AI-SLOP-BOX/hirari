@@ -35,6 +35,21 @@ impl HirariAmeApp {
                 clear_button.into(),
             ]));
             if let Some(core) = self.core.as_ref() {
+                let followers: Vec<serde_json::Value> =
+                    serde_json::from_str(&core.chord_follow_tracks_json()).unwrap_or_default();
+                let follower_count = followers
+                    .iter()
+                    .filter(|row| {
+                        row.get("follow_chord_track")
+                            .and_then(serde_json::Value::as_bool)
+                            != Some(false)
+                    })
+                    .count();
+                if follower_count > 0 {
+                    rows.push(View::Caption(format!(
+                        "{follower_count} track(s) follow chords · snap written notes with APPLY CHORD FOLLOW in the track inspector"
+                    )));
+                }
                 let events: Vec<serde_json::Value> =
                     serde_json::from_str(&core.chord_track_json()).unwrap_or_default();
                 if events.is_empty() {
