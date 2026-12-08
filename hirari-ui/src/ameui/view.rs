@@ -1213,7 +1213,11 @@ impl HirariAmeApp {
                 }
                 if self.show_notation.get() {
                     page_views.push(View::Card(vec![View::VStack(vec![
-                        View::HStack(vec![icon("note"), View::Text("MIDI NOTATION".to_owned())]),
+                        View::HStack(vec![
+                            icon("note"),
+                            View::Text("MIDI NOTATION".to_owned()),
+                            View::Caption("READ-ONLY".to_owned()),
+                        ]),
                         View::canvas("notation").frame(None, Some(260)),
                     ])]));
                 }

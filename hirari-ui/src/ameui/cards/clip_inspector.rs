@@ -25,6 +25,38 @@ fn pdc_readout(latency_ms: f32, compensation_ms: f32) -> String {
     )
 }
 
+/// Label for the inspector Output field, read from the same route
+/// snapshot the Direct chips below consume (`audio_routes_json`):
+/// the first live direct edge (`send == false`) from `source_id`
+/// names its destination track. With no explicit edge the track
+/// still reaches the master through the engine's implicit Main leg,
+/// so "Main" is shown only in that case (or when the first edge
+/// actually targets the master track, whose mirror name is used).
+fn output_field_label(
+    routes: &[serde_json::Value],
+    tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
+    source_id: u32,
+) -> String {
+    let first_destination = routes
+        .iter()
+        .find(|route| {
+            route.get("send").and_then(serde_json::Value::as_bool) == Some(false)
+                && route.get("source_id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(source_id))
+        })
+        .and_then(|route| route.get("destination_id"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok());
+    match first_destination {
+        None => "Main".to_owned(),
+        Some(destination) => tracks
+            .iter()
+            .find(|track| track.id == destination)
+            .map(|track| track.name.clone())
+            .unwrap_or_else(|| format!("Track {destination}")),
+    }
+}
+
 /// Display name for a per-edge fade shape code (0=Linear, 1=SCurve,
 /// 2=Exponential, 3=EqualPower). Unknown codes fall back to Linear,
 /// mirroring the core's `FadeType::from_code(...).unwrap_or_default()`.
@@ -435,29 +467,60 @@ impl HirariAmeApp {
         let arrange_page = self.workspace_screen.clone();
         let track_tab_page = arrange_page.clone();
         let fx_tab_page = arrange_page.clone();
+        // Tab mode follows `selected_clip`, exactly as the inspector
+        // body below does (the host swaps in the clip inspector when a
+        // clip is selected): no clip → Track highlighted; a clip
+        // selected → Clip highlighted. The Track tab mirrors the clip
+        // inspector's `inspector.track` action and clears the clip
+        // selection; the Clip tab stays enabled like the sibling
+        // segmented controls (Monitor/FX) and explains the missing
+        // prerequisite through transport feedback instead of silently
+        // doing nothing.
+        let clip_selected = self.selected_clip.get().is_some();
+        let track_tab_selected_clip = self.selected_clip.clone();
+        let track_tab = ButtonView::new("Track")
+            .content(ame_kit::button_glyph(View::Text("Track".to_owned())))
+            .small()
+            .action_id("inspector.tab.track")
+            .on_press(move |_| {
+                track_tab_selected_clip.set(None);
+                track_tab_page.set("ARRANGE".to_owned());
+            });
+        let track_tab = if clip_selected {
+            track_tab.ghost()
+        } else {
+            track_tab.primary()
+        };
+        let clip_tab_feedback = self.transport_feedback.clone();
+        let clip_tab = ButtonView::new("Clip")
+            .content(ame_kit::button_glyph(View::Text("Clip".to_owned())))
+            .tooltip(if clip_selected {
+                "Clip inspector · editing the selected clip"
+            } else {
+                "Select an audio clip to edit its fades and gain"
+            })
+            .small()
+            .action_id("inspector.tab.clip")
+            .on_press(move |_| {
+                if !clip_selected {
+                    clip_tab_feedback
+                        .set(Some("Select a clip to edit its fades and gain".to_owned()));
+                }
+            });
+        let clip_tab = if clip_selected {
+            clip_tab.primary()
+        } else {
+            clip_tab.ghost()
+        };
         let tabs = View::CardStyled {
             children: vec![row(vec![
-                View::from(
-                    ButtonView::new("Track")
-                        .content(ame_kit::button_glyph(View::Text("Track".to_owned())))
-                        .small()
-                        .primary()
-                        .on_press(move |_| track_tab_page.set("ARRANGE".to_owned())),
-                )
-                .frame(Some((width - 14) / 3), Some(28)),
-                View::from(
-                    ButtonView::new("Clip")
-                        .content(ame_kit::button_glyph(View::Text("Clip".to_owned())))
-                        .tooltip("Select an audio clip to edit its fades and gain")
-                        .small()
-                        .ghost()
-                        .disabled(true),
-                )
-                .frame(Some((width - 14) / 3), Some(28)),
+                View::from(track_tab).frame(Some((width - 14) / 3), Some(28)),
+                View::from(clip_tab).frame(Some((width - 14) / 3), Some(28)),
                 View::from(
                     ButtonView::new("FX")
                         .content(ame_kit::button_glyph(View::Text("FX".to_owned())))
                         .small()
+                        .action_id("inspector.tab.fx")
                         .ghost()
                         .on_press(move |_| fx_tab_page.set("PLUGINS".to_owned())),
                 )
@@ -480,6 +543,15 @@ impl HirariAmeApp {
             shadows: None,
         }
         .frame(Some(width), Some(32));
+        let output_routes = self
+            .core
+            .as_ref()
+            .and_then(|core| {
+                serde_json::from_str::<serde_json::Value>(&core.audio_routes_json()).ok()
+            })
+            .and_then(|routes| routes.as_array().cloned())
+            .unwrap_or_default();
+        let output_label = output_field_label(&output_routes, &tracks, track.id);
         let input_output = section(vec![
             row(vec![
                 View::Text("Input".to_owned())
@@ -495,7 +567,7 @@ impl HirariAmeApp {
                 View::Text("Output".to_owned())
                     .font_size(11)
                     .frame(Some(40), None),
-                route_field("Main"),
+                route_field(&output_label),
             ]),
             row(vec![
                 View::Text("Direct".to_owned())
@@ -1525,5 +1597,294 @@ mod tests {
         harness
             .render_frame_png(std::path::Path::new(&output))
             .unwrap();
+    }
+
+    fn collect_texts(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
+        match &node.kind {
+            ame_ui::view::ViewKind::Text(text) | ame_ui::view::ViewKind::Caption(text) => {
+                out.push(text.clone())
+            }
+            ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
+            _ => {}
+        }
+        for child in &node.children {
+            collect_texts(child, out);
+        }
+    }
+
+    fn button_state(
+        harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>,
+        action_id: &str,
+    ) -> Option<(String, bool)> {
+        fn walk(
+            node: &ame_ui::view::ViewNode,
+            action_id: &str,
+            found: &mut Option<(String, bool)>,
+        ) {
+            if let ame_ui::view::ViewKind::Button {
+                action_id: Some(id),
+                tone,
+                disabled,
+                ..
+            } = &node.kind
+            {
+                if id == action_id {
+                    *found = Some((format!("{tone:?}"), *disabled));
+                }
+            }
+            for child in &node.children {
+                walk(child, action_id, found);
+            }
+        }
+        let mut found = None;
+        walk(&harness.tree().root, action_id, &mut found);
+        found
+    }
+
+    #[test]
+    fn output_field_label_names_first_direct_edge_or_implicit_main() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let source = core.add_audio_track();
+        let bus = core.add_bus_track();
+        let bus_b = core.add_bus_track();
+        assert_ne!(source, 0);
+        assert_ne!(bus, 0);
+        assert_ne!(bus_b, 0);
+        app.piano_track.set(source);
+        app.refresh_arrange_state(&core);
+        let mirror = app.tracks.get();
+        let name_of = |mirror: &[crate::ui_shared::arrange_model::ArrangeTrack], id: u32| {
+            mirror
+                .iter()
+                .find(|track| track.id == id)
+                .map(|track| track.name.clone())
+                .expect("track must be mirrored")
+        };
+        let (bus_name, bus_b_name) = (name_of(&mirror, bus), name_of(&mirror, bus_b));
+        let routes_of = |core: &HirariCore| -> Vec<serde_json::Value> {
+            serde_json::from_str::<serde_json::Value>(&core.audio_routes_json())
+                .ok()
+                .and_then(|routes| routes.as_array().cloned())
+                .unwrap_or_default()
+        };
+
+        // No explicit edge yet: the implicit Main leg carries the track.
+        assert_eq!(
+            output_field_label(&routes_of(&core), &mirror, source),
+            "Main",
+            "no direct edge must read as the implicit Main output"
+        );
+        // A send edge is not the direct output and must not rename it.
+        let send_only = vec![serde_json::json!({
+            "send": true, "source_id": source, "destination_id": bus,
+        })];
+        assert_eq!(output_field_label(&send_only, &mirror, source), "Main");
+        // The first live direct edge names the field; later edges wait
+        // for the Direct chips below.
+        let multi = vec![
+            serde_json::json!({"send": false, "source_id": source, "destination_id": bus_b}),
+            serde_json::json!({"send": false, "source_id": source, "destination_id": bus}),
+        ];
+        assert_eq!(output_field_label(&multi, &mirror, source), bus_b_name);
+        // Seeded through the real engine the chips toggle: the field
+        // follows the live snapshot, not a static "Main".
+        assert!(core.set_route(source, bus, true));
+        app.refresh_arrange_state(&core);
+        let mirror = app.tracks.get();
+        assert_eq!(
+            output_field_label(&routes_of(&core), &mirror, source),
+            bus_name,
+            "seeded direct edge must name its destination bus"
+        );
+    }
+
+    #[test]
+    fn inspector_tabs_follow_clip_selection_honestly() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        // No clip selected: Track is the highlighted tab; Clip stays
+        // enabled (the sibling segmented-control idiom) and explains
+        // itself through transport feedback instead of being dead.
+        assert_eq!(harness.app().selected_clip.get(), None);
+        let (tone, disabled) = button_state(&harness, "inspector.tab.track")
+            .expect("Track tab must paint in the track inspector");
+        assert_eq!(
+            tone, "Primary",
+            "Track tab highlights with no clip selected"
+        );
+        assert!(!disabled);
+        let (tone, disabled) = button_state(&harness, "inspector.tab.clip")
+            .expect("Clip tab must paint in the track inspector");
+        assert_eq!(
+            tone, "Ghost",
+            "Clip tab must not highlight with no clip selected"
+        );
+        assert!(
+            !disabled,
+            "Clip tab gives feedback when pressed with no clip, so it is not disabled-dead"
+        );
+        let clip_tab = harness
+            .find_button_by_action("inspector.tab.clip")
+            .expect("Clip tab must paint in the track inspector");
+        let _ = harness.click_button(clip_tab);
+        let _ = harness.refresh();
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Select a clip to edit its fades and gain"),
+            "pressing Clip with no selection must explain the prerequisite"
+        );
+
+        // A clip is selected (a selection the clip inspector does not
+        // claim, so the tabbed track inspector stays mounted): Clip
+        // highlights, Track un-highlights, and pressing Track clears
+        // the selection — mirroring the clip inspector's
+        // `inspector.track` action — returning highlight to Track.
+        harness.app_mut().selected_clip.set(Some((track, 999)));
+        let _ = harness.refresh();
+        let (tone, disabled) = button_state(&harness, "inspector.tab.clip")
+            .expect("Clip tab must paint while a clip is selected");
+        assert_eq!(
+            tone, "Primary",
+            "Clip tab highlights when a clip is selected"
+        );
+        assert!(!disabled);
+        let (tone, _) = button_state(&harness, "inspector.tab.track")
+            .expect("Track tab must paint while a clip is selected");
+        assert_eq!(tone, "Ghost");
+        let track_tab = harness
+            .find_button_by_action("inspector.tab.track")
+            .expect("Track tab must paint while a clip is selected");
+        let _ = harness.click_button(track_tab);
+        let _ = harness.refresh();
+        assert_eq!(
+            harness.app().selected_clip.get(),
+            None,
+            "Track tab must clear the clip selection like inspector.track"
+        );
+        let (tone, _) = button_state(&harness, "inspector.tab.track")
+            .expect("Track tab must repaint after clearing");
+        assert_eq!(tone, "Primary");
+    }
+
+    #[test]
+    fn clip_body_paints_when_audio_clip_selected() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-clip-inspector-body-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let frames: u32 = 48_000;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            bytes.extend(((frame % 64) as i16 * 256).to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.piano_track.set(track);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        // The host swaps the tabbed track inspector for the clip body
+        // while an audio clip is selected: its fade/gain fields paint
+        // and its Track return button (inspector.track) is present.
+        assert!(
+            harness.find_button_by_action("inspector.track").is_some(),
+            "clip inspector must paint its Track return button for a selected audio clip"
+        );
+        let mut texts = Vec::new();
+        collect_texts(&harness.tree().root, &mut texts);
+        assert!(
+            texts.iter().any(|text| text == "Fade In"),
+            "clip body must show clip fields for a selected audio clip: {texts:?}"
+        );
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn notation_panel_labels_itself_read_only() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.show_notation.set(true);
+        let harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let mut texts = Vec::new();
+        collect_texts(&harness.tree().root, &mut texts);
+        assert!(
+            texts.iter().any(|text| text == "MIDI NOTATION"),
+            "notation panel title must paint: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "READ-ONLY"),
+            "notation panel must label itself READ-ONLY beside its title: {texts:?}"
+        );
     }
 }

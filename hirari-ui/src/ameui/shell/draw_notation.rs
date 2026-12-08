@@ -2,15 +2,16 @@
 use crate::ameui::*;
 
 impl HirariAmeApp {
-    /// Draws the selected track's notes fit-to-width, with beat grid and
-    /// playhead. Read-only for now (no add/move/resize yet); note
-    /// geometry comes from `piano_roll_geometry`.
-    /// Scene coordinates are absolute window pixels, offset by `bounds`.
     /// Grand-staff renderer for the selected MIDI/Instrument track. Two
     /// staves with 4/4 barlines (from the engine's measure-starts list),
     /// diatonic noteheads with ledger lines and stem direction per rule,
     /// hollow heads for half+ notes, accidentals as ASCII `#`. Fontless
     /// glyphs only — no music font is required.
+    /// Scene coordinates are absolute window pixels, offset by `bounds`.
+    ///
+    /// Display-only (the panel hosting this canvas labels itself
+    /// READ-ONLY): notes arrive via `piano_notes`/`piano_track` and are
+    /// painted fit-to-width — there is no add/move/resize editing here.
     pub(in crate::ameui) fn draw_notation(
         &mut self,
         scene: &mut vello::Scene,
