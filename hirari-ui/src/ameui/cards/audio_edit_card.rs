@@ -141,6 +141,48 @@ impl HirariAmeApp {
                         ));
                     }
                 });
+            // Process ops on this clip's source span: peak-normalize to
+            // 0 dBFS and remove the per-channel DC offset. Both swap the
+            // processed span in place inside one engine undo transaction
+            // and disable exactly like SPLIT SILENCE (no clip / MIDI).
+            let normalize_core = self.core.clone();
+            let normalize_refresh = self.tracks.clone();
+            let normalize_feedback = self.transport_feedback.clone();
+            let normalize_button = ButtonView::new("NORMALIZE")
+                .action_id("audioedit.normalize_peak")
+                .secondary()
+                .disabled(clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi))
+                .tooltip("Peak-normalize this clip to 0 dBFS (peak 1.0; one undo step)")
+                .on_press(move |_| {
+                    let Some(core) = &normalize_core else { return };
+                    let report = normalize_feedback.clone();
+                    if engine_checked(
+                        core.normalize_region_peak(track_id, clip_id as u32),
+                        "Normalize peak",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        normalize_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
+                });
+            let remove_dc_core = self.core.clone();
+            let remove_dc_refresh = self.tracks.clone();
+            let remove_dc_feedback = self.transport_feedback.clone();
+            let remove_dc_button = ButtonView::new("REMOVE DC")
+                .action_id("audioedit.remove_dc")
+                .secondary()
+                .disabled(clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi))
+                .tooltip("Remove the DC offset (per-channel mean) from this clip (one undo step)")
+                .on_press(move |_| {
+                    let Some(core) = &remove_dc_core else { return };
+                    let report = remove_dc_feedback.clone();
+                    if engine_checked(
+                        core.remove_region_dc(track_id, clip_id as u32),
+                        "Remove DC",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        remove_dc_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
+                });
             // Hitpoints: detect transients in this clip's source, slice
             // at them, or clear the stored set. Slice is one engine undo
             // transaction in Core; detect/clear update the mirror only.
@@ -190,14 +232,11 @@ impl HirariAmeApp {
                     let Some(core) = &hp_slice_core else { return };
                     match core.slice_region_at_hitpoints(track_id, clip_id as u32, 0.0) {
                         Some(cuts) => {
-                            hp_slice_refresh
-                                .set(HirariAmeApp::read_arrange_tracks(&core));
-                            hp_slice_feedback
-                                .set(Some(format!("Sliced at {cuts} hitpoint(s)")));
+                            hp_slice_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                            hp_slice_feedback.set(Some(format!("Sliced at {cuts} hitpoint(s)")));
                         }
                         None => {
-                            hp_slice_feedback
-                                .set(Some("Slice at hitpoints FAILED".to_owned()));
+                            hp_slice_feedback.set(Some("Slice at hitpoints FAILED".to_owned()));
                         }
                     }
                 });
@@ -1799,9 +1838,8 @@ impl HirariAmeApp {
                     let (in_shape, out_shape) = if is_in { (next, other) } else { (other, next) };
                     core.begin_undo_transaction("Set Selected Clip Fade Shapes");
                     if core.set_region_fade_shapes(track_id, clip_id as u32, in_shape, out_shape) {
-                        let ended = end_undo_checked(&core, "Fade shape", |msg| {
-                            feedback.set(Some(msg))
-                        });
+                        let ended =
+                            end_undo_checked(&core, "Fade shape", |msg| feedback.set(Some(msg)));
                         refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                         if ended {
                             feedback.set(Some(format!(
@@ -1811,9 +1849,8 @@ impl HirariAmeApp {
                         }
                     } else {
                         let _ = abort_undo_checked(&core, "Fade shape", |msg| {
-                            feedback.set(Some(format!(
-                                "Fade {edge} shape change rejected · {msg}"
-                            )));
+                            feedback
+                                .set(Some(format!("Fade {edge} shape change rejected · {msg}")));
                         });
                     }
                 })
@@ -1906,6 +1943,8 @@ impl HirariAmeApp {
                 pitch_up.into(),
                 split_button.into(),
                 silence_button.into(),
+                normalize_button.into(),
+                remove_dc_button.into(),
                 View::Caption(format!("VARIAUDIO · {va_status_label}")),
                 va_analyze.into(),
                 va_reset.into(),
@@ -2105,6 +2144,160 @@ mod tests {
             Some("Fade in FAILED")
         );
         assert_unchanged(&core);
+
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn normalize_and_remove_dc_buttons_process_selected_clip() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        // Constant +8192 PCM16 mono (peak/mean +0.25) at 48 kHz.
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-process-clip-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames: u32 = 4_800;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            bytes.extend(8192i16.to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("AUDIO".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+
+        let read_samples = |core: &HirariCore| -> Vec<f32> {
+            let response = core.ara2_read_region_audio_json(track, clip_id as u32, 0, frames, 1);
+            let value: serde_json::Value =
+                serde_json::from_str(&response).expect("ara2 read response");
+            value["samples"]
+                .as_array()
+                .expect("ara2 samples must be an array")
+                .iter()
+                .map(|sample| sample.as_f64().unwrap_or(f64::NAN) as f32)
+                .collect()
+        };
+        let peak_of = |samples: &[f32]| {
+            samples
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(
+            (peak_of(&read_samples(&core)) - 0.25).abs() < 0.01,
+            "seed clip peak must start at 0.25"
+        );
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        // NORMALIZE: peak scales to 1.0 in place (one clip, same id),
+        // and a success surfaces no failure feedback.
+        harness.app().transport_feedback.set(None);
+        let normalize = harness
+            .find_button("NORMALIZE")
+            .expect("normalize button must paint");
+        assert!(harness.click_button(normalize).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            None,
+            "successful normalize must not report a failure"
+        );
+        assert!(
+            (peak_of(&read_samples(&core)) - 1.0).abs() < 0.01,
+            "normalized clip peak must be ~1.0, got {}",
+            peak_of(&read_samples(&core))
+        );
+        let clips = HirariAmeApp::read_arrange_tracks(&core)
+            .into_iter()
+            .find(|item| item.id == track)
+            .map(|item| item.clips)
+            .unwrap_or_default();
+        assert_eq!(
+            clips.len(),
+            1,
+            "normalize must process in place, not duplicate"
+        );
+        harness.refresh().unwrap();
+
+        // Undo restores the seeded audio, then REMOVE DC takes the
+        // constant +0.25 clip to silence.
+        core.undo();
+        assert!(
+            (peak_of(&read_samples(&core)) - 0.25).abs() < 0.01,
+            "undo must restore the original peak"
+        );
+        harness.app().transport_feedback.set(None);
+        let remove_dc = harness
+            .find_button("REMOVE DC")
+            .expect("remove DC button must paint");
+        assert!(harness.click_button(remove_dc).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            None,
+            "successful DC removal must not report a failure"
+        );
+        assert!(
+            peak_of(&read_samples(&core)) < 0.01,
+            "constant DC must be removed to ~silence, got peak {}",
+            peak_of(&read_samples(&core))
+        );
+        harness.refresh().unwrap();
+
+        // Locked clip: the engine refusal surfaces like the other
+        // checked edits (the buttons disable only for no-clip/MIDI).
+        assert!(core.set_region_locked(track, clip_id as u32, true));
+        harness.app().refresh_arrange_state(&core);
+        harness.refresh().unwrap();
+        harness.app().transport_feedback.set(None);
+        let normalize = harness
+            .find_button("NORMALIZE")
+            .expect("normalize button must paint");
+        assert!(harness.click_button(normalize).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Normalize peak FAILED"),
+            "locked-clip refusal must surface in transport feedback"
+        );
 
         let _ = std::fs::remove_file(&wav);
     }

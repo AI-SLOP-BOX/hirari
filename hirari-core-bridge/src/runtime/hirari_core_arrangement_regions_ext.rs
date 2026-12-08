@@ -4384,4 +4384,630 @@ impl HirariCore {
         }
         copies.len()
     }
+
+    // ---- Sample-editor process ops (v1): peak-normalize + remove-DC ----
+    //
+    // Both ops process the region's audible source span
+    // (`source_offset`..`+source_length`, effective length falling back
+    // to the timeline `len`) at the source's native rate, read per
+    // channel through the flatten-comp read pattern, then write the
+    // processed span as a float WAV under Rendered Audio and swap it
+    // into the same region inside one undo transaction, so region
+    // identity and properties (fades, gain, position) survive and one
+    // undo restores the original audio. Semantics decisions (v1):
+    // - Normalize targets exactly 0 dBFS (peak 1.0); there is no
+    //   headroom/limit parameter yet.
+    // - Refusals mirror the precedents: locked regions refuse
+    //   (`region_locked`); looped, reversed, warped-ratio, warp-marked
+    //   (hitpoint-slice refusal), or pitch-processed (flatten refusal)
+    //   regions refuse as `unsupported_region` because the raw source
+    //   span would not reproduce what playback hears.
+    // - Normalize on an all-zero (or empty) span refuses with
+    //   `region_silent`. Remove-DC on silence is a no-op success, as
+    //   is any span whose per-channel |mean| is below 1e-6 on every
+    //   channel: it returns true with `changed: false` and opens no
+    //   undo transaction (an empty span still refuses `region_silent`
+    //   for both ops, since there is nothing to process).
+    // - Hitpoint mirror positions are expressed in original source
+    //   frames and are not remapped across the swap in v1.
+
+    /// Diagnostic twin shape shared by the two process ops below.
+    pub fn normalize_region_peak(&self, tid: u32, rid: u32) -> bool {
+        self.process_region_audio_impl(tid, rid, true).is_ok()
+    }
+
+    pub fn normalize_region_peak_diagnostic_json(&self, tid: u32, rid: u32) -> String {
+        match self.process_region_audio_impl(tid, rid, true) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "normalize_region_peak",
+                "track_id": tid,
+                "region_id": rid,
+                "peak_before": outcome.peak_before,
+                "gain_applied": outcome.gain_applied,
+                "changed": outcome.changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
+    pub fn remove_region_dc(&self, tid: u32, rid: u32) -> bool {
+        self.process_region_audio_impl(tid, rid, false).is_ok()
+    }
+
+    pub fn remove_region_dc_diagnostic_json(&self, tid: u32, rid: u32) -> String {
+        match self.process_region_audio_impl(tid, rid, false) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "remove_region_dc",
+                "track_id": tid,
+                "region_id": rid,
+                "dc_removed": outcome.dc_removed,
+                "changed": outcome.changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
+    fn process_region_audio_impl(
+        &self,
+        tid: u32,
+        rid: u32,
+        normalize: bool,
+    ) -> Result<RegionProcessOutcome, &'static str> {
+        use crate::region_jobs::PreparedRegionAudio;
+
+        if tid == 0 || rid == 0 {
+            return Err("no_region");
+        }
+        let _project = self
+            .project_transaction
+            .lock()
+            .map_err(|_| "project_busy")?;
+        let engine = self.engine_opt().ok_or("engine_unavailable")?;
+        if engine.is_undo_transaction_active() {
+            return Err("undo_transaction_active");
+        }
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).map_err(|_| "no_region")?;
+        let region = layout
+            .as_array()
+            .and_then(|tracks| {
+                tracks.iter().find(|track| {
+                    track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(tid))
+                })
+            })
+            .and_then(|track| track.get("regions"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|regions| {
+                regions.iter().find(|region| {
+                    region.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(rid))
+                })
+            })
+            .ok_or("no_region")?
+            .clone();
+        if region
+            .get("locked")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err("region_locked");
+        }
+        let loop_count = region
+            .get("loop_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+        let reverse = region
+            .get("reverse")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let warp_ratio = region
+            .get("warp_ratio")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0);
+        let pitch = region
+            .get("pitch_semitones")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let has_warp_markers = region
+            .get("warp_markers")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|markers| !markers.is_empty());
+        if loop_count != 1
+            || reverse
+            || !warp_ratio.is_finite()
+            || (warp_ratio - 1.0).abs() > 1.0e-9
+            || has_warp_markers
+            || !pitch.is_finite()
+            || pitch.abs() > 1.0e-6
+        {
+            return Err("unsupported_region");
+        }
+        let len = region
+            .get("len")
+            .or_else(|| region.get("length"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let source_length = region
+            .get("source_length")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let span_frames = if source_length > 0 { source_length } else { len };
+        if span_frames == 0 {
+            return Err("region_silent");
+        }
+        let source_offset = region
+            .get("source_offset")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let channels = engine.get_region_channel_count(tid, rid);
+        if channels == 0 || channels > 32 {
+            return Err("region_audio_read_failed");
+        }
+        // Bound the in-memory span (flatten's 64M-frame take cap, counted
+        // in samples here so multi-channel spans stay bounded too).
+        const MAX_PROCESS_SAMPLES: u64 = 64 * 1024 * 1024;
+        if span_frames.checked_mul(u64::from(channels)).map_or(true, |samples| {
+            samples > MAX_PROCESS_SAMPLES
+        }) {
+            return Err("region_span_too_large");
+        }
+        let source_rate = engine.get_region_sample_rate(tid, rid);
+        if !source_rate.is_finite() || !(8_000.0..=384_000.0).contains(&source_rate) {
+            return Err("unsupported_region");
+        }
+        let rounded_rate = source_rate.round();
+        if (source_rate - rounded_rate).abs() > 0.5 {
+            return Err("unsupported_region");
+        }
+        let rate_u32 = rounded_rate as u32;
+        if rate_u32 == 0 {
+            return Err("unsupported_region");
+        }
+
+        // Read the audible span per channel at the native source rate,
+        // in bounded chunks (the flatten-comp pattern).
+        let channels_usize = channels as usize;
+        let span_usize = usize::try_from(span_frames).map_err(|_| "region_span_too_large")?;
+        let mut interleaved = vec![0.0f32; span_usize * channels_usize];
+        const READ_CHUNK_FRAMES: u64 = 8192;
+        let mut written: u64 = 0;
+        while written < span_frames {
+            let frames = (span_frames - written).min(READ_CHUNK_FRAMES);
+            let start_frame = source_offset
+                .checked_add(written)
+                .ok_or("region_audio_read_failed")?;
+            let audio = engine.get_region_audio_interleaved_range(
+                tid,
+                rid,
+                start_frame,
+                frames as u32,
+                channels,
+            );
+            if audio.len() != frames as usize * channels_usize {
+                return Err("region_audio_read_failed");
+            }
+            let base = written as usize * channels_usize;
+            interleaved[base..base + audio.len()].copy_from_slice(&audio);
+            written += frames;
+        }
+
+        let mut outcome = RegionProcessOutcome {
+            peak_before: 0.0,
+            gain_applied: 0.0,
+            dc_removed: Vec::new(),
+            changed: false,
+        };
+        if normalize {
+            let peak = interleaved
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            if peak == 0.0 || !peak.is_finite() {
+                return Err("region_silent");
+            }
+            let gain = 1.0 / peak;
+            for sample in &mut interleaved {
+                *sample = (*sample * gain).clamp(-1.0, 1.0);
+            }
+            outcome.peak_before = peak;
+            outcome.gain_applied = gain;
+            outcome.changed = true;
+        } else {
+            let mut means = vec![0.0f64; channels_usize];
+            for frame in 0..span_usize {
+                for channel in 0..channels_usize {
+                    means[channel] +=
+                        f64::from(interleaved[frame * channels_usize + channel]);
+                }
+            }
+            for mean in &mut means {
+                *mean /= span_frames as f64;
+            }
+            outcome.dc_removed = means.clone();
+            if means.iter().all(|mean| mean.abs() < 1.0e-6) {
+                // No-op success (this also covers all-zero silence):
+                // no file, no transaction, nothing to undo.
+                return Ok(outcome);
+            }
+            for frame in 0..span_usize {
+                for channel in 0..channels_usize {
+                    interleaved[frame * channels_usize + channel] -= means[channel] as f32;
+                }
+            }
+            outcome.changed = true;
+        }
+
+        // Write the processed span where rendered audio lives, prove it
+        // decodes through the same PreparedRegionAudio pipeline flatten
+        // uses, then swap it into the region inside one undo
+        // transaction. `PreparedRegionAudio::commit` creates a *new*
+        // region (the flatten shape), so the in-place swap goes through
+        // `replace_region_audio`, which preserves region identity and
+        // properties; on any failure the transaction aborts and the
+        // written file is removed.
+        let directory = Self::create_render_in_place_directory(None)
+            .map_err(|_| "region_process_storage_failed")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "region_process_storage_failed")?
+            .as_nanos();
+        let op_name = if normalize { "normalize" } else { "remove-dc" };
+        let path = directory.join(format!(
+            "region-process-{op_name}-{}-{stamp}.wav",
+            std::process::id()
+        ));
+        let cleanup = |path: &std::path::Path, directory: &std::path::Path| {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_dir(directory);
+        };
+        let write_result = (|| -> Result<(), &'static str> {
+            let mut writer = crate::recording_stream::StreamingRecordingWriter::create_float32(
+                &path,
+                rate_u32,
+                channels as u16,
+            )
+            .map_err(|_| "region_process_storage_failed")?;
+            writer
+                .append_interleaved(&interleaved)
+                .map_err(|_| "region_process_storage_failed")?;
+            writer
+                .finalize()
+                .map(|_| ())
+                .map_err(|_| "region_process_storage_failed")
+        })();
+        if let Err(code) = write_result {
+            cleanup(&path, &directory);
+            return Err(code);
+        }
+        let path_str = match path.to_str() {
+            Some(path_str) => path_str.to_owned(),
+            None => {
+                cleanup(&path, &directory);
+                return Err("region_process_storage_failed");
+            }
+        };
+        if PreparedRegionAudio::decode(&path_str).is_none() {
+            cleanup(&path, &directory);
+            return Err("region_replace_failed");
+        }
+        self.begin_undo_transaction(if normalize {
+            "Normalize Region Peak"
+        } else {
+            "Remove Region DC"
+        });
+        if !engine.is_undo_transaction_active() {
+            cleanup(&path, &directory);
+            return Err("region_replace_failed");
+        }
+        if !self.replace_region_audio(tid, rid, &path_str) {
+            let _ = self.abort_undo_transaction();
+            cleanup(&path, &directory);
+            return Err("region_replace_failed");
+        }
+        if self.end_undo_transaction() {
+            Ok(outcome)
+        } else {
+            let _ = self.abort_undo_transaction();
+            cleanup(&path, &directory);
+            Err("region_replace_failed")
+        }
+    }
+}
+
+/// Outcome of a successful peak-normalize / remove-DC process op; see
+/// `process_region_audio_impl`.
+struct RegionProcessOutcome {
+    peak_before: f32,
+    gain_applied: f32,
+    dc_removed: Vec<f64>,
+    changed: bool,
+}
+
+#[cfg(test)]
+mod region_process_tests {
+    use super::*;
+
+    /// Writes a mono PCM16 WAV whose samples come from `sample`.
+    fn write_process_fixture_wav(
+        path: &std::path::Path,
+        frames: u32,
+        sample: impl Fn(u32) -> i16,
+    ) {
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for frame in 0..frames {
+            wav.extend_from_slice(&sample(frame).to_le_bytes());
+        }
+        std::fs::write(path, &wav).expect("fixture wav must be writable");
+    }
+
+    fn fixture_directory(test: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "hirari-region-process-{test}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let directory = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&directory).expect("fixture directory must be writable");
+        directory
+    }
+
+    /// Seeds one mono region from `sample` at 48 kHz and returns its
+    /// (track, region) ids.
+    fn seed_region(
+        core: &HirariCore,
+        directory: &std::path::Path,
+        frames: u32,
+        sample: impl Fn(u32) -> i16,
+    ) -> (u32, u32) {
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let wav = directory.join("seed.wav");
+        write_process_fixture_wav(&wav, frames, sample);
+        assert!(
+            core.add_region(track, wav.to_str().expect("wav path"), 0.0),
+            "seed region import must succeed"
+        );
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let region_id = layout
+            .as_array()
+            .expect("layout is an array")
+            .iter()
+            .find(|entry| entry["id"].as_u64() == Some(u64::from(track)))
+            .and_then(|entry| entry["regions"].as_array())
+            .and_then(|regions| regions.first())
+            .and_then(|region| region["id"].as_u64())
+            .expect("seeded region must appear in layout") as u32;
+        (track, region_id)
+    }
+
+    fn read_region_samples(core: &HirariCore, track: u32, region: u32, frames: u32) -> Vec<f32> {
+        let response = core.ara2_read_region_audio_json(track, region, 0, frames, 1);
+        let value: serde_json::Value =
+            serde_json::from_str(&response).expect("ara2 read response");
+        value["samples"]
+            .as_array()
+            .expect("ara2 samples must be an array")
+            .iter()
+            .map(|sample| sample.as_f64().unwrap_or(f64::NAN) as f32)
+            .collect()
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    fn mean(samples: &[f32]) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        samples.iter().map(|sample| f64::from(*sample)).sum::<f64>() / samples.len() as f64
+    }
+
+    #[test]
+    fn normalize_region_peak_scales_to_unity_and_undoes_in_one_step() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("normalize");
+        // Alternating +0.25 / -0.25 (8192/32768), peak 0.25.
+        let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
+            if frame % 2 == 0 { 8192 } else { -8192 }
+        });
+        let before = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(before.len(), 4_800);
+        assert!((peak(&before) - 0.25).abs() < 0.01, "seed peak {before:?}");
+
+        assert!(core.normalize_region_peak(track, region));
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(after.len(), 4_800);
+        assert!(
+            (peak(&after) - 1.0).abs() < 0.01,
+            "normalized peak must be ~1.0, got {}",
+            peak(&after)
+        );
+
+        // One undo restores the original samples in place (same region).
+        core.undo();
+        let undone = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(undone.len(), 4_800);
+        assert!(
+            (peak(&undone) - 0.25).abs() < 0.01,
+            "undo must restore the original peak, got {}",
+            peak(&undone)
+        );
+
+        // The diagnostic twin reports the measured peak and gain on a
+        // fresh application of the same op.
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.normalize_region_peak_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["operation"], "normalize_region_peak");
+        assert_eq!(diagnostic["track_id"], track as u64);
+        assert_eq!(diagnostic["region_id"], region as u64);
+        let peak_before = diagnostic["peak_before"].as_f64().expect("peak_before");
+        let gain = diagnostic["gain_applied"].as_f64().expect("gain_applied");
+        assert!((peak_before - 0.25).abs() < 0.01, "peak_before {peak_before}");
+        assert!((gain - 4.0).abs() < 0.1, "gain_applied {gain}");
+        assert_eq!(diagnostic["changed"], true);
+        let renormalized = read_region_samples(&core, track, region, 4_800);
+        assert!(
+            (peak(&renormalized) - 1.0).abs() < 0.01,
+            "diagnostic application must normalize too"
+        );
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn remove_region_dc_subtracts_the_per_channel_mean() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dc");
+        // Constant +0.25: pure DC offset, mean == peak == 0.25.
+        let (track, region) = seed_region(&core, &directory, 4_800, |_| 8192);
+        assert!((mean(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01);
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.remove_region_dc_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["operation"], "remove_region_dc");
+        assert_eq!(diagnostic["changed"], true);
+        let removed = diagnostic["dc_removed"]
+            .as_array()
+            .expect("dc_removed must be an array");
+        assert_eq!(removed.len(), 1);
+        assert!(
+            (removed[0].as_f64().expect("dc value") - 0.25).abs() < 0.01,
+            "dc_removed must report the subtracted mean"
+        );
+
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(after.len(), 4_800);
+        assert!(
+            mean(&after).abs() < 0.002,
+            "mean after DC removal must be ~0, got {}",
+            mean(&after)
+        );
+        assert!(
+            peak(&after) < 0.002,
+            "constant-offset removal must leave silence, got peak {}",
+            peak(&after)
+        );
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn remove_region_dc_is_noop_true_when_dc_is_negligible() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("dc-noop");
+        // Alternating ±0.25 has exactly zero mean.
+        let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
+            if frame % 2 == 0 { 8192 } else { -8192 }
+        });
+        let before = read_region_samples(&core, track, region, 4_800);
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.remove_region_dc_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["changed"], false);
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(before, after, "no-op DC removal must not touch samples");
+
+        // The boolean twin agrees (still a no-op success).
+        assert!(core.remove_region_dc(track, region));
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn normalize_region_peak_refuses_silence_with_region_silent_code() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("silent");
+        let (track, region) = seed_region(&core, &directory, 4_800, |_| 0);
+
+        assert!(!core.normalize_region_peak(track, region));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.normalize_region_peak_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], false);
+        assert_eq!(diagnostic["code"], "region_silent");
+
+        // Unknown ids refuse as no_region before any audio is read.
+        assert!(!core.normalize_region_peak(0, 0));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.normalize_region_peak_diagnostic_json(0, 0))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "no_region");
+
+        // DC removal on the same silent region is the documented
+        // no-op success, in contrast to the normalize refusal.
+        assert!(core.remove_region_dc(track, region));
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn normalize_and_remove_dc_refuse_locked_region_with_code() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("locked");
+        let (track, region) = seed_region(&core, &directory, 4_800, |_| 8192);
+        assert!(core.set_region_locked(track, region, true));
+        let before = read_region_samples(&core, track, region, 4_800);
+
+        assert!(!core.normalize_region_peak(track, region));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.normalize_region_peak_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "region_locked");
+
+        assert!(!core.remove_region_dc(track, region));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.remove_region_dc_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "region_locked");
+
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(before, after, "locked refusal must not touch samples");
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }
