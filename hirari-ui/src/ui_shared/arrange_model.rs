@@ -303,6 +303,16 @@ pub struct ArrangeTrack {
     /// Persisted plugin-parameter lanes; the AUTO lane cycler addresses
     /// them as lanes 2+ and `set_plugin_automation` writes them back.
     pub plugin_automation: Vec<PluginAutoLane>,
+    /// Custom track color from the Core visual mirror
+    /// (`track_visuals_json()`), packed unpacking of `0x00RRGGBB`. The
+    /// native layout JSON carries no color, so this is `None` from the
+    /// parser and filled by [`attach_track_visuals`] at refresh time;
+    /// `None` means the palette-by-index `color` applies.
+    pub visual_color: Option<[u8; 3]>,
+    /// Hidden-in-arrange flag from the same Core mirror. Hidden tracks
+    /// keep their mixer strip and list rows; only the arrange lanes
+    /// drop them (see [`visible_arrange_tracks`]).
+    pub hidden: bool,
 }
 
 impl ArrangeTrack {
@@ -317,13 +327,90 @@ impl ArrangeTrack {
     pub fn has_mixed_clips(&self) -> bool {
         self.clips.iter().any(|clip| clip.midi) && self.clips.iter().any(|clip| !clip.midi)
     }
+
+    /// The color lane/header/mixer paint uses: the custom visual color
+    /// when the Core mirror carries one, else the palette-by-index
+    /// `color` the parser assigned.
+    pub fn effective_color(&self) -> [u8; 3] {
+        self.visual_color.unwrap_or(self.color)
+    }
+}
+
+/// Unpacks a `0x00RRGGBB` Core visual color into RGB bytes.
+pub fn packed_track_color(packed: u32) -> [u8; 3] {
+    [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8]
+}
+
+/// Packs RGB bytes into the Core's `0x00RRGGBB` visual color form.
+pub fn packed_track_color_of(rgb: [u8; 3]) -> u32 {
+    (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
+}
+
+/// The fixed arrange context-menu palette: display label plus packed
+/// `0x00RRGGBB`. There is no "Default" entry: the Core setter always
+/// stores `Some(color)` (0 is valid black, not a sentinel) and no
+/// clear-color API exists, so a colored track cannot return to the
+/// palette-by-index fallback through the current bridge surface.
+pub const TRACK_COLOR_PALETTE: [(&str, u32); 8] = [
+    ("Red", 0xE5484D),
+    ("Orange", 0xF76B15),
+    ("Amber", 0xFFB224),
+    ("Green", 0x30A46C),
+    ("Teal", 0x12A594),
+    ("Blue", 0x0090FF),
+    ("Purple", 0x8E4EC6),
+    ("Pink", 0xE93D82),
+];
+
+/// Parses `track_visuals_json()` into mirror rows. Malformed input
+/// yields no rows (the parser's `unwrap_or_default` convention), so a
+/// bad payload simply leaves every track at its defaults.
+pub fn parse_track_visuals(
+    json: &str,
+) -> Vec<hirari_core_bridge::project_contracts::TrackVisualContract> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+/// Attaches Core-mirror track visuals (custom color + hidden) onto
+/// parsed tracks by track id, mirroring [`attach_region_hitpoints`]:
+/// the layout JSON carries neither attribute, so the refresh path
+/// reads `track_visuals_json()` once and merges it here. Every track
+/// resets to the defaults first (palette-by-index color, visible), so
+/// re-attaching a snapshot without a row clears stale state. A custom
+/// color also overwrites `color`, the field the lane/header/mixer
+/// painters already read, keeping one effective color source.
+pub fn attach_track_visuals(
+    tracks: &mut [ArrangeTrack],
+    visuals: &[hirari_core_bridge::project_contracts::TrackVisualContract],
+) {
+    for track in tracks.iter_mut() {
+        track.visual_color = None;
+        track.hidden = false;
+    }
+    for row in visuals {
+        if row.validate().is_err() {
+            continue;
+        }
+        let Some(track) = tracks.iter_mut().find(|track| track.id == row.track_id) else {
+            continue;
+        };
+        if let Some(packed) = row.color {
+            let rgb = packed_track_color(packed);
+            track.visual_color = Some(rgb);
+            track.color = rgb;
+        }
+        track.hidden = row.hidden;
+    }
 }
 
 /// Reduces an engine track snapshot to the arrangement lanes, preserving
 /// their draw order. The mixer keeps the full snapshot; every arrangement
 /// lookup and hit target must use this same list so lane indices agree.
+/// Bus/Aux tracks never lane, and neither do tracks the user hid in the
+/// arrange (Core visual mirror, attached at refresh); hidden tracks stay
+/// in the full snapshot the mixer and track lists read.
 pub fn visible_arrange_tracks(mut tracks: Vec<ArrangeTrack>) -> Vec<ArrangeTrack> {
-    tracks.retain(|track| !matches!(track.kind.trim(), "Bus" | "Aux"));
+    tracks.retain(|track| !track.hidden && !matches!(track.kind.trim(), "Bus" | "Aux"));
     tracks
 }
 
@@ -872,6 +959,9 @@ pub fn try_parse_arrange_tracks_with_hitpoints(
                             ),
                         })
                         .collect(),
+                    // Bridge-side mirror only; attached at refresh.
+                    visual_color: None,
+                    hidden: false,
                 }
             })
             .collect(),

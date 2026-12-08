@@ -1,8 +1,8 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
-    attach_region_hitpoints, group_midi_spans, try_parse_arrange_tracks,
-    try_parse_arranger_sections, try_parse_grooves, try_parse_markers,
+    attach_region_hitpoints, attach_track_visuals, group_midi_spans, parse_track_visuals,
+    try_parse_arrange_tracks, try_parse_arranger_sections, try_parse_grooves, try_parse_markers,
     try_parse_midi_notes_with_onsets, ArrangeClip,
 };
 
@@ -72,6 +72,17 @@ impl HirariAmeApp {
             }
             attach_region_hitpoints(&mut tracks, &by_region);
         }
+        // Track color/hide live only in the Core visual mirror (the
+        // layout JSON publishes neither), so attach them here, once
+        // per refresh, from a single `track_visuals_json()` snapshot —
+        // the same bridge-side overlay seam as the hitpoints above.
+        // This read feeds both the poll mirror and every
+        // `read_arrange_tracks` caller, so lane filtering and lane
+        // colors agree everywhere.
+        attach_track_visuals(
+            &mut tracks,
+            &parse_track_visuals(&core.track_visuals_json()),
+        );
         let notes = try_parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         })?;

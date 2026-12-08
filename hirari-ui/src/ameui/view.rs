@@ -139,6 +139,12 @@ enum CtxMenuAction {
     TrackMute(u32),
     TrackSolo(u32),
     TrackArm(u32),
+    TrackRename(u32),
+    TrackColor {
+        track_id: u32,
+        color: u32,
+    },
+    TrackHide(u32),
 }
 
 fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
@@ -157,8 +163,31 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
         ["ctx", "track", "mute", track] => Some(CtxMenuAction::TrackMute(track.parse().ok()?)),
         ["ctx", "track", "solo", track] => Some(CtxMenuAction::TrackSolo(track.parse().ok()?)),
         ["ctx", "track", "arm", track] => Some(CtxMenuAction::TrackArm(track.parse().ok()?)),
+        ["ctx", "track", "rename", track] => Some(CtxMenuAction::TrackRename(track.parse().ok()?)),
+        ["ctx", "track", "color", track, color] => {
+            let color = u32::from_str_radix(color, 16).ok()?;
+            // The Core mirror refuses anything above `0x00RRGGBB`.
+            if color > 0x00FF_FFFF {
+                return None;
+            }
+            Some(CtxMenuAction::TrackColor {
+                track_id: track.parse().ok()?,
+                color,
+            })
+        }
+        ["ctx", "track", "hide", track] => Some(CtxMenuAction::TrackHide(track.parse().ok()?)),
         _ => None,
     }
+}
+
+/// Whether a bridge diagnostic response (`{"ok":true,...}`) accepted
+/// the call. Mirrors the synth card's helper for the diagnostic twins
+/// used by the track-visual arms below.
+fn diagnostic_ok(response: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(response)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Whether a menu id is a toggle whose unchecked state still deserves a
@@ -489,6 +518,58 @@ impl HirariAmeApp {
             _ => return,
         }
         self.refresh_arrange_state(core);
+    }
+
+    /// Sets one track's custom color from the arrange header context
+    /// menu (fixed palette ids `ctx.track.color.{tid}.{rrggbb}`), via
+    /// the checked diagnostic twin; the arrangement mirror refreshes
+    /// only on success so a refusal leaves the palette color painted.
+    pub(in crate::ameui) fn set_ctx_track_color(&self, track_id: u32, color: u32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let report = self.transport_feedback.clone();
+        if engine_checked(
+            diagnostic_ok(&core.set_track_color_diagnostic_json(track_id, color)),
+            "Set track color",
+            move |msg| report.set(Some(msg)),
+        ) {
+            self.refresh_arrange_state(core);
+            self.status.set(format!("TRACK COLOR #{color:06X}"));
+        }
+    }
+
+    /// Toggles one track's hidden-in-arrange state from the header
+    /// context menu, via the checked diagnostic twin. The track stays
+    /// in the full mirror (mixer and lists keep it); only
+    /// `visible_arrange_tracks` drops its lane. Selection state is
+    /// left untouched: the inspector and piano guards already fall
+    /// back cleanly when the selected track leaves the lanes.
+    pub(in crate::ameui) fn toggle_ctx_track_hidden(&self, track_id: u32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let Some(track) = self
+            .tracks
+            .with(|tracks| tracks.iter().find(|track| track.id == track_id).cloned())
+        else {
+            return;
+        };
+        let next = !track.hidden;
+        let report = self.transport_feedback.clone();
+        if engine_checked(
+            diagnostic_ok(&core.set_track_hidden_diagnostic_json(track_id, next)),
+            if next { "Hide track" } else { "Show track" },
+            move |msg| report.set(Some(msg)),
+        ) {
+            self.refresh_arrange_state(core);
+            self.status
+                .set(if next { "TRACK HIDDEN" } else { "TRACK SHOWN" }.to_owned());
+        }
     }
 
     fn describe(&mut self) -> View {
@@ -3003,6 +3084,34 @@ impl App for HirariAmeApp {
                             CtxMenuAction::TrackDelete(track_id) => {
                                 self.delete_track_by_id(track_id)
                             }
+                            CtxMenuAction::TrackRename(track_id) => {
+                                // No per-field focus/grab API exists
+                                // in-tree (TextFieldView offers no
+                                // autofocus setter), so select the
+                                // track — clearing any clip selection
+                                // so the track inspector header shows —
+                                // and name that header field honestly
+                                // instead of faking a focus move.
+                                if self
+                                    .tracks
+                                    .with(|tracks| tracks.iter().any(|t| t.id == track_id))
+                                {
+                                    self.selected_clip.set(None);
+                                    self.piano_track.set(track_id);
+                                    self.status.set(
+                                        "Rename: type the name in the inspector header field, then press Enter"
+                                            .to_owned(),
+                                    );
+                                } else {
+                                    self.status.set("TRACK NOT FOUND".to_owned());
+                                }
+                            }
+                            CtxMenuAction::TrackColor { track_id, color } => {
+                                self.set_ctx_track_color(track_id, color)
+                            }
+                            CtxMenuAction::TrackHide(track_id) => {
+                                self.toggle_ctx_track_hidden(track_id)
+                            }
                             CtxMenuAction::TrackMute(track_id) => {
                                 self.toggle_ctx_track_flag("mute", track_id)
                             }
@@ -3977,6 +4086,37 @@ impl App for HirariAmeApp {
                         .checked(track.record_armed),
                 );
             }
+            items.push(
+                Item::new(format!("ctx.track.rename.{track_id}"), "Rename track").disabled(locked),
+            );
+            for (label, color) in crate::ui_shared::arrange_model::TRACK_COLOR_PALETTE {
+                items.push(
+                    Item::new(
+                        format!("ctx.track.color.{track_id}.{color:06x}"),
+                        format!("Color: {label}"),
+                    )
+                    .disabled(locked)
+                    .checked(
+                        track.visual_color
+                            == Some(crate::ui_shared::arrange_model::packed_track_color(color)),
+                    ),
+                );
+            }
+            // No "Default" color item: the Core setter has no clear
+            // operation (color 0 is valid black, not a sentinel), so
+            // palette-by-index cannot be restored via the bridge yet.
+            items.push(
+                Item::new(
+                    format!("ctx.track.hide.{track_id}"),
+                    if track.hidden {
+                        "Show track"
+                    } else {
+                        "Hide track"
+                    },
+                )
+                .disabled(locked)
+                .checked(track.hidden),
+            );
             items.push(Item::separator());
             items.push(
                 Item::new(format!("ctx.track.delete.{track_id}"), "Delete track").disabled(locked),
@@ -4934,6 +5074,25 @@ mod menu_table_tests {
             parse_ctx_menu_action("ctx.track.delete.4"),
             Some(CtxMenuAction::TrackDelete(4))
         );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.rename.4"),
+            Some(CtxMenuAction::TrackRename(4))
+        );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.color.4.3366cc"),
+            Some(CtxMenuAction::TrackColor {
+                track_id: 4,
+                color: 0x3366CC,
+            })
+        );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.hide.4"),
+            Some(CtxMenuAction::TrackHide(4))
+        );
+        // Above the Core's 0x00RRGGBB ceiling, non-hex, and bad ids refuse.
+        assert_eq!(parse_ctx_menu_action("ctx.track.color.4.1000000"), None);
+        assert_eq!(parse_ctx_menu_action("ctx.track.color.4.zzzzzz"), None);
+        assert_eq!(parse_ctx_menu_action("ctx.track.rename.x"), None);
         assert_eq!(parse_ctx_menu_action("ctx.clip.split.3"), None);
         assert_eq!(parse_ctx_menu_action("ctx.track.mute.x"), None);
         assert_eq!(parse_ctx_menu_action("project.open"), None);
@@ -4985,5 +5144,81 @@ mod menu_table_tests {
             .find(|item| item.id == track)
             .map(|item| item.muted);
         assert_eq!(muted, Some(true));
+    }
+
+    #[test]
+    fn ctx_track_rename_color_hide_arms_update_mirror() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+
+        // Rename arm: selects the track for the inspector header field
+        // and says where that field is (no focus grab exists in-tree).
+        invoke(&mut app, &format!("ctx.track.rename.{track}"));
+        assert_eq!(app.piano_track.get(), track);
+        assert_eq!(app.selected_clip.get(), None);
+        assert_eq!(
+            app.status.get(),
+            "Rename: type the name in the inspector header field, then press Enter"
+        );
+
+        // Color arm: checked diagnostic writes the mirror row and the
+        // arrange mirror picks the custom color up.
+        invoke(&mut app, &format!("ctx.track.color.{track}.3366cc"));
+        let visuals: Vec<hirari_core_bridge::project_contracts::TrackVisualContract> =
+            serde_json::from_str(&core.track_visuals_json()).unwrap();
+        let row = visuals.iter().find(|row| row.track_id == track).unwrap();
+        assert_eq!(row.color, Some(0x3366CC));
+        assert!(!row.hidden);
+        let mirrored = app
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .cloned()
+            .unwrap();
+        assert_eq!(mirrored.visual_color, Some([0x33, 0x66, 0xCC]));
+        assert_eq!(mirrored.color, [0x33, 0x66, 0xCC]);
+        assert_eq!(mirrored.effective_color(), [0x33, 0x66, 0xCC]);
+        assert!(!mirrored.hidden);
+        assert_eq!(app.status.get(), "TRACK COLOR #3366CC");
+
+        // Hide arm: lane filtering drops it, the full mirror (mixer
+        // and track lists) keeps it, and the color row survives.
+        invoke(&mut app, &format!("ctx.track.hide.{track}"));
+        assert!(core.track_hidden(track));
+        assert_eq!(app.status.get(), "TRACK HIDDEN");
+        let mirrored = app
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .cloned()
+            .unwrap();
+        assert!(mirrored.hidden);
+        assert_eq!(mirrored.visual_color, Some([0x33, 0x66, 0xCC]));
+        assert!(
+            !visible_arrange_tracks(app.tracks.get())
+                .iter()
+                .any(|item| item.id == track),
+            "hidden track must leave the arrange lanes"
+        );
+
+        // Toggling again shows it in the lanes (and the mixer mirror
+        // never lost it).
+        invoke(&mut app, &format!("ctx.track.hide.{track}"));
+        assert!(!core.track_hidden(track));
+        assert_eq!(app.status.get(), "TRACK SHOWN");
+        assert!(
+            visible_arrange_tracks(app.tracks.get())
+                .iter()
+                .any(|item| item.id == track),
+            "shown track must return to the arrange lanes"
+        );
     }
 }

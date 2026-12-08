@@ -45,6 +45,125 @@ pub(super) fn next_fade_shape(code: u8) -> u8 {
     }
 }
 
+/// Whether a bridge diagnostic response (`{"ok":true,...}`) accepted
+/// the call, mirroring the synth card's helper.
+fn diagnostic_ok(response: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(response)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+thread_local! {
+    /// In-progress inspector track-name text keyed by (track id,
+    /// committed name it was typed against). The header view rebuilds
+    /// on poll/state changes, so a buffer recreated per describe (the
+    /// lyric field's Rc pattern) loses typed text between the last
+    /// keystroke and Enter; this side table — the shell's scene-seen
+    /// precedent — survives rebuilds. Keying by the committed name
+    /// (not the app's address, which moves between rebuilds in the
+    /// test harness) discards the edit automatically whenever the
+    /// committed name moves; a successful commit clears the entry.
+    static TRACK_NAME_TEXT: std::cell::RefCell<
+        std::collections::HashMap<(u32, String), String>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The header name field's current text: the in-progress edit typed
+/// against `committed_name`, else the committed name itself.
+fn track_name_field_text(track_id: u32, committed_name: &str) -> String {
+    TRACK_NAME_TEXT.with(|cell| {
+        cell.borrow()
+            .get(&(track_id, committed_name.to_owned()))
+            .cloned()
+            .unwrap_or_else(|| committed_name.to_owned())
+    })
+}
+
+fn set_track_name_field_text(track_id: u32, committed_name: &str, text: String) {
+    TRACK_NAME_TEXT.with(|cell| {
+        cell.borrow_mut()
+            .insert((track_id, committed_name.to_owned()), text);
+    });
+}
+
+fn clear_track_name_field_text(track_id: u32, committed_name: &str) {
+    TRACK_NAME_TEXT.with(|cell| {
+        cell.borrow_mut()
+            .remove(&(track_id, committed_name.to_owned()));
+    });
+}
+
+/// Commits a track rename from the inspector header name field (the
+/// lyric field's shared change/submit pattern: Enter submits).
+/// Empty or whitespace-only names are rejected with feedback and the
+/// mirror is left untouched; a core refusal likewise never republishes.
+/// On success the tracks mirror refreshes through
+/// `read_arrange_tracks`, like the neighboring inspector edits.
+pub(super) fn commit_track_rename(
+    core: &Option<std::rc::Rc<HirariCore>>,
+    tracks: &State<Vec<crate::ui_shared::arrange_model::ArrangeTrack>>,
+    feedback: &State<Option<String>>,
+    track_id: u32,
+    raw_name: &str,
+) -> bool {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        feedback.set(Some("Track name rejected: name is empty".to_owned()));
+        return false;
+    }
+    let Some(core) = core.as_ref() else {
+        feedback.set(Some("Rename track FAILED".to_owned()));
+        return false;
+    };
+    let report = feedback.clone();
+    if !engine_checked(
+        diagnostic_ok(&core.set_track_name_diagnostic_json(track_id, name)),
+        "Rename track",
+        move |msg| report.set(Some(msg)),
+    ) {
+        return false;
+    }
+    tracks.set(HirariAmeApp::read_arrange_tracks(core));
+    feedback.set(Some(format!("TRACK RENAMED: {name}")));
+    true
+}
+
+/// Applies one track's hidden-in-arrange state from the inspector
+/// header toggle through the checked diagnostic twin, refreshing the
+/// tracks mirror only on success (the mirror keeps the track for the
+/// mixer; arrange lanes filter it via `visible_arrange_tracks`).
+pub(super) fn commit_track_hidden(
+    core: &Option<std::rc::Rc<HirariCore>>,
+    tracks: &State<Vec<crate::ui_shared::arrange_model::ArrangeTrack>>,
+    feedback: &State<Option<String>>,
+    track_id: u32,
+    hidden: bool,
+) -> bool {
+    let Some(core) = core.as_ref() else {
+        feedback.set(Some("Hide track FAILED".to_owned()));
+        return false;
+    };
+    let report = feedback.clone();
+    if !engine_checked(
+        diagnostic_ok(&core.set_track_hidden_diagnostic_json(track_id, hidden)),
+        if hidden { "Hide track" } else { "Show track" },
+        move |msg| report.set(Some(msg)),
+    ) {
+        return false;
+    }
+    tracks.set(HirariAmeApp::read_arrange_tracks(core));
+    feedback.set(Some(
+        if hidden {
+            "TRACK HIDDEN"
+        } else {
+            "TRACK SHOWN"
+        }
+        .to_owned(),
+    ));
+    true
+}
+
 fn recording_input_label(channels: &[u16], channel_names: &[String]) -> String {
     let name = |channel: u16| {
         channel_names
@@ -833,9 +952,83 @@ impl HirariAmeApp {
         } else {
             None
         };
+        // Track-name field in the header, prefilled with the selected
+        // track's name. Like the piano lyric field, change + submit
+        // share the text buffer so Enter commits the typed value —
+        // here the rebuild-surviving side table above instead of a
+        // per-describe Rc, since poll rebuilds land between
+        // keystrokes and Enter. The arrange header's Rename menu item
+        // selects this track (there is no per-field focus API
+        // in-tree to grab it with).
+        let rename_locked = self.arrange_locked.get();
+        let rename_core = self.core.clone();
+        let rename_tracks = self.tracks.clone();
+        let rename_feedback = self.transport_feedback.clone();
+        let rename_track = track.id;
+        let rename_committed = track.name.clone();
+        let rename_initial = track_name_field_text(rename_track, &rename_committed);
+        let change_track = rename_track;
+        let change_committed = rename_committed.clone();
+        let submit_track = rename_track;
+        let submit_committed = rename_committed.clone();
+        let name_field = TextFieldView::new(rename_initial, "track name (Enter to apply)")
+            .change_action_id(format!("inspector.track_name.{rename_track}"))
+            .submit_action_id(format!("inspector.track_name.{rename_track}"))
+            .disabled(self.core.is_none() || rename_locked)
+            .on_change(move |value| {
+                set_track_name_field_text(change_track, &change_committed, value);
+            })
+            .on_submit(move || {
+                let text = track_name_field_text(submit_track, &submit_committed);
+                if commit_track_rename(
+                    &rename_core,
+                    &rename_tracks,
+                    &rename_feedback,
+                    submit_track,
+                    &text,
+                ) {
+                    clear_track_name_field_text(submit_track, &submit_committed);
+                }
+            });
+        // Hide/show toggle beside the name: the reachable unhide path
+        // once the track's arrange lane is filtered out (the mixer
+        // keeps the strip, and this header follows the selection).
+        let hide_core = self.core.clone();
+        let hide_tracks = self.tracks.clone();
+        let hide_feedback = self.transport_feedback.clone();
+        let hide_track = track.id;
+        let hide_next = !track.hidden;
+        let hide_button = ButtonView::new(if track.hidden {
+            "Show track"
+        } else {
+            "Hide track"
+        })
+        .small()
+        .action_id(format!("inspector.track_hide.{hide_track}"))
+        .tooltip(if track.hidden {
+            "Show this track in the arrangement lanes"
+        } else {
+            "Hide this track from the arrangement lanes (it stays in the mixer)"
+        })
+        .disabled(self.core.is_none() || rename_locked)
+        .on_press(move |_| {
+            commit_track_hidden(
+                &hide_core,
+                &hide_tracks,
+                &hide_feedback,
+                hide_track,
+                hide_next,
+            );
+        });
+        let hide_button = if track.hidden {
+            hide_button.primary()
+        } else {
+            hide_button.ghost()
+        };
         let mut heading = vec![
             tinted_icon(track_glyph, track.color),
-            View::Text(track.name.clone()).font_size(14).grow(1),
+            View::from(name_field).grow(1),
+            View::from(hide_button),
         ];
         heading.extend(freeze_control);
         let content = View::Stack {
@@ -1188,6 +1381,114 @@ mod tests {
         assert_eq!(next_fade_shape(3), 0);
         assert_eq!(next_fade_shape(4), 0);
         assert_eq!(next_fade_shape(u8::MAX), 0);
+    }
+
+    #[test]
+    fn track_rename_helper_rejects_empty_and_commits_valid_names() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        let mirror_name = |app: &HirariAmeApp| {
+            app.tracks
+                .get()
+                .iter()
+                .find(|item| item.id == track)
+                .map(|item| item.name.clone())
+                .expect("seeded track in mirror")
+        };
+        let original = mirror_name(&app);
+
+        // Whitespace-only: rejected with feedback, name unchanged in
+        // both the mirror and the engine layout.
+        assert!(!commit_track_rename(
+            &app.core,
+            &app.tracks,
+            &app.transport_feedback,
+            track,
+            "   ",
+        ));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Track name rejected: name is empty")
+        );
+        assert_eq!(mirror_name(&app), original);
+        assert_eq!(
+            HirariAmeApp::read_arrange_tracks(&core)
+                .iter()
+                .find(|item| item.id == track)
+                .map(|item| item.name.as_str()),
+            Some(original.as_str())
+        );
+
+        // Valid name: commits through the diagnostic twin and the
+        // mirror refreshes to the new name.
+        assert!(commit_track_rename(
+            &app.core,
+            &app.tracks,
+            &app.transport_feedback,
+            track,
+            "Renamed Lead",
+        ));
+        assert_eq!(mirror_name(&app), "Renamed Lead");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("TRACK RENAMED: Renamed Lead")
+        );
+    }
+
+    #[test]
+    fn track_name_field_paints_in_header_and_enter_submits() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "Original"));
+        app.piano_track.set(track);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 984,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness
+                .find_text_field("track name (Enter to apply)")
+                .is_some(),
+            "track name field must paint in the inspector header"
+        );
+        assert!(harness
+            .type_text_in_field("track name (Enter to apply)", "X")
+            .unwrap());
+        harness.press_enter().unwrap();
+        let renamed = harness
+            .app()
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .map(|item| item.name.clone())
+            .expect("track still in mirror");
+        assert_ne!(renamed, "Original");
+        assert!(
+            renamed.contains('X'),
+            "typed text reached the field: {renamed}"
+        );
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some(format!("TRACK RENAMED: {renamed}").as_str())
+        );
     }
 
     #[test]

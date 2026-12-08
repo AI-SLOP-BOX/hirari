@@ -162,6 +162,69 @@ fn visible_arrange_lanes_match_clip_hit_tests() {
 }
 
 #[test]
+fn track_visuals_attach_color_and_hidden_with_palette_fallback() {
+    let json = r#"[
+        {"id":1,"name":"Lead","type":"MIDI","volume":1.0,"pan":0.0,"mute":false,"regions":[]},
+        {"id":2,"name":"Bass","type":"Audio","volume":1.0,"pan":0.0,"mute":false,"regions":[]},
+        {"id":3,"name":"Bus","type":"Bus","volume":1.0,"pan":0.0,"mute":false,"regions":[]}
+    ]"#;
+    let mut tracks = parse_arrange_tracks(json, |samples| samples as f64 / 48000.0);
+    // No mirror rows: palette-by-index fallback, nothing hidden.
+    assert_eq!(tracks[0].visual_color, None);
+    assert_eq!(tracks[0].color, track_color(0));
+    assert_eq!(tracks[0].effective_color(), track_color(0));
+    assert!(!tracks[0].hidden);
+
+    let visuals = parse_track_visuals(
+        r#"[{"track_id":1,"color":3368652,"hidden":true},{"track_id":2,"hidden":true}]"#,
+    );
+    attach_track_visuals(&mut tracks, &visuals);
+    // 3368652 = 0x3366CC.
+    assert_eq!(tracks[0].visual_color, Some([0x33, 0x66, 0xCC]));
+    assert_eq!(tracks[0].color, [0x33, 0x66, 0xCC]);
+    assert_eq!(tracks[0].effective_color(), [0x33, 0x66, 0xCC]);
+    assert!(tracks[0].hidden);
+    // A hidden-only row leaves the palette color in place.
+    assert_eq!(tracks[1].visual_color, None);
+    assert_eq!(tracks[1].effective_color(), track_color(1));
+    assert!(tracks[1].hidden);
+
+    // Malformed mirror JSON parses to no rows rather than panicking.
+    assert!(parse_track_visuals("nope").is_empty());
+}
+
+#[test]
+fn visible_arrange_tracks_excludes_hidden_but_mirror_keeps_them() {
+    let json = r#"[
+        {"id":1,"name":"Lead","type":"MIDI","volume":1.0,"pan":0.0,"mute":false,"regions":[]},
+        {"id":2,"name":"Bass","type":"Audio","volume":1.0,"pan":0.0,"mute":false,"regions":[]},
+        {"id":3,"name":"Bus","type":"Bus","volume":1.0,"pan":0.0,"mute":false,"regions":[]}
+    ]"#;
+    let mut tracks = parse_arrange_tracks(json, |samples| samples as f64 / 48000.0);
+    let visuals = parse_track_visuals(r#"[{"track_id":2,"hidden":true}]"#);
+    attach_track_visuals(&mut tracks, &visuals);
+    // The full snapshot (mixer/track lists) still carries the hidden
+    // track and the bus; only the arrange lanes drop them.
+    assert!(tracks.iter().any(|track| track.id == 2 && track.hidden));
+    assert_eq!(tracks.len(), 3);
+    let visible = visible_arrange_tracks(tracks);
+    assert_eq!(
+        visible.iter().map(|track| track.id).collect::<Vec<_>>(),
+        vec![1]
+    );
+}
+
+#[test]
+fn track_color_palette_packs_to_rgb() {
+    assert_eq!(TRACK_COLOR_PALETTE.len(), 8);
+    for (_label, packed) in TRACK_COLOR_PALETTE {
+        assert!(packed <= 0x00FF_FFFF);
+        assert_eq!(packed_track_color_of(packed_track_color(packed)), packed);
+    }
+    assert_eq!(packed_track_color(0x3366CC), [0x33, 0x66, 0xCC]);
+}
+
+#[test]
 fn markers_parse_sorted_and_drop_invalid() {
     let json = r##"[{"id":2,"label":"B","beat":8.0,"color":"#ff0000"},{"id":0,"label":"bad","beat":1.0},
             {"id":1,"label":"A","beat":4.0,"color":"not-a-color"}]"##;
@@ -296,6 +359,8 @@ fn clip_at_finds_clip_under_point() {
         volume_automation: Vec::new(),
         pan_automation: Vec::new(),
         plugin_automation: Vec::new(),
+        visual_color: None,
+        hidden: false,
         clips: vec![
             ArrangeClip {
                 id: 1,
@@ -694,6 +759,8 @@ fn last_clip_end_spans_all_lanes() {
             volume_automation: Vec::new(),
             pan_automation: Vec::new(),
             plugin_automation: Vec::new(),
+            visual_color: None,
+            hidden: false,
             clips: vec![ArrangeClip {
                 id: 1,
                 name: "a".into(),
@@ -743,6 +810,8 @@ fn last_clip_end_spans_all_lanes() {
             volume_automation: Vec::new(),
             pan_automation: Vec::new(),
             plugin_automation: Vec::new(),
+            visual_color: None,
+            hidden: false,
             clips: vec![ArrangeClip {
                 id: 2,
                 name: "b".into(),
