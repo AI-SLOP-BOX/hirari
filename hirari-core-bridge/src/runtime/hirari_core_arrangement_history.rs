@@ -666,6 +666,103 @@ impl HirariCore {
             .map_or(0, |engine| engine.get_redo_count())
     }
 
+    /// Name of the step `undo()` would revert (the undo-stack top), or
+    /// empty when nothing is undoable. Read-only.
+    pub fn undo_top_name(&self) -> String {
+        if self.undo_state == 0 {
+            return String::new();
+        }
+        unsafe {
+            crate::undo_transaction::hirari_undo_manager_top_entry_name(
+                self.undo_state as *const std::ffi::c_void,
+                false,
+            )
+        }
+    }
+
+    /// Name of the step `redo()` would replay (the redo-stack top), or
+    /// empty when nothing is redoable. Read-only.
+    pub fn redo_top_name(&self) -> String {
+        if self.undo_state == 0 {
+            return String::new();
+        }
+        unsafe {
+            crate::undo_transaction::hirari_undo_manager_top_entry_name(
+                self.undo_state as *const std::ffi::c_void,
+                true,
+            )
+        }
+    }
+
+    /// Read-only listing of the whole undo/redo history for the history
+    /// panel: every committed entry in chronological order (undo stack,
+    /// then the redoable future steps in replay order), the cursor
+    /// (`current_index = undo_depth - 1`, so `-1` before the first step),
+    /// and both depths. Each entry carries the name the transaction
+    /// system recorded; `timestamp_ms` is present only where the stack
+    /// stores one — standalone actions record the manager's monotonic
+    /// milliseconds (elapsed since its clock origin, not wall-clock),
+    /// while transaction entries store no timestamp and omit the field
+    /// rather than borrowing a member action's time. An open transaction
+    /// is flagged, never listed. Pure read: mutates, records, and
+    /// replays nothing.
+    pub fn undo_history_json(&self) -> String {
+        if self.undo_state == 0 {
+            return serde_json::json!({
+                "ok": false,
+                "code": "engine_unavailable",
+                "retryable": true,
+                "entries": [],
+                "current_index": -1,
+                "undo_depth": 0,
+                "redo_depth": 0,
+                "transaction_active": false,
+            })
+            .to_string();
+        }
+        let Some(listing) = (unsafe {
+            crate::undo_transaction::hirari_undo_manager_history_listing(
+                self.undo_state as *const std::ffi::c_void,
+            )
+        }) else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "engine_unavailable",
+                "retryable": true,
+                "entries": [],
+                "current_index": -1,
+                "undo_depth": 0,
+                "redo_depth": 0,
+                "transaction_active": false,
+            })
+            .to_string();
+        };
+        let entries: Vec<serde_json::Value> = listing
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut value = serde_json::json!({
+                    "index": index,
+                    "name": entry.name,
+                });
+                if let Some(timestamp_ms) = entry.timestamp_ms {
+                    value["timestamp_ms"] = serde_json::json!(timestamp_ms);
+                }
+                value
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "entries": entries,
+            "current_index": listing.undo_depth as i64 - 1,
+            "undo_depth": listing.undo_depth,
+            "redo_depth": listing.redo_depth,
+            "transaction_active": listing.transaction_active,
+        })
+        .to_string()
+    }
+
     pub fn start_render(&self) {
         let path = std::env::temp_dir().join("hirari_master.wav");
         let Some(path_str) = path.to_str() else {
@@ -921,5 +1018,135 @@ mod abort_poison_tests {
         core.begin_undo_transaction("Trim Selected Clips");
         assert!(core.engine_opt().unwrap().is_undo_transaction_active());
         assert!(core.end_undo_transaction());
+    }
+}
+
+#[cfg(test)]
+mod undo_history_tests {
+    /// One named transaction wrapping a tempo change: the transaction
+    /// name becomes the history entry's name and the tempo is the
+    /// observable marker a jump lands on.
+    fn seed_named_tempo(core: &crate::HirariCore, name: &str, bpm: f32) {
+        core.begin_undo_transaction(name);
+        assert!(core.set_tempo(bpm), "seed tempo change for {name} must apply");
+        assert!(
+            core.end_undo_transaction(),
+            "seed transaction {name} must commit one entry"
+        );
+    }
+
+    fn history_json(core: &crate::HirariCore) -> serde_json::Value {
+        serde_json::from_str(&core.undo_history_json()).expect("history JSON must parse")
+    }
+
+    fn entry_names(history: &serde_json::Value) -> Vec<String> {
+        history["entries"]
+            .as_array()
+            .expect("entries array")
+            .iter()
+            .map(|entry| {
+                entry["name"]
+                    .as_str()
+                    .expect("entry name")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn history_json_lists_named_transactions_in_order_and_tracks_the_cursor() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let baseline = history_json(&core);
+        assert_eq!(baseline["ok"], serde_json::json!(true));
+        let baseline_entries = entry_names(&baseline);
+        let baseline_undo = baseline["undo_depth"].as_u64().expect("baseline undo depth");
+
+        seed_named_tempo(&core, "History Step Alpha", 91.0);
+        seed_named_tempo(&core, "History Step Beta", 101.0);
+        seed_named_tempo(&core, "History Step Gamma", 111.0);
+        assert_eq!(core.get_tempo(), 111.0);
+
+        let history = history_json(&core);
+        let names = entry_names(&history);
+        // The three seeded transactions land in order after whatever the
+        // fresh core already held, with sequential indices.
+        assert_eq!(
+            &names[baseline_entries.len()..],
+            ["History Step Alpha", "History Step Beta", "History Step Gamma"]
+        );
+        for (position, entry) in history["entries"].as_array().expect("entries").iter().enumerate() {
+            assert_eq!(
+                entry["index"].as_u64().expect("entry index"),
+                position as u64,
+                "indices must be sequential in listing order"
+            );
+        }
+        assert_eq!(
+            history["undo_depth"].as_u64().expect("undo depth"),
+            baseline_undo + 3
+        );
+        assert_eq!(history["redo_depth"].as_u64().expect("redo depth"), 0);
+        assert_eq!(
+            history["current_index"].as_i64().expect("current index"),
+            history["undo_depth"].as_i64().expect("undo depth") - 1
+        );
+        assert_eq!(history["transaction_active"], serde_json::json!(false));
+        // Transaction entries store no timestamp of their own: the field
+        // is absent, never borrowed from a member action.
+        for entry in &history["entries"].as_array().expect("entries")[baseline_entries.len()..] {
+            assert!(entry.get("timestamp_ms").is_none(), "transaction entry {entry}");
+        }
+        assert_eq!(core.undo_top_name(), "History Step Gamma");
+        assert_eq!(core.redo_top_name(), "");
+
+        // The listing is a pure read: repeating it changes nothing.
+        assert_eq!(history_json(&core), history);
+        assert_eq!(core.undo_depth() as u64, history["undo_depth"].as_u64().unwrap());
+        assert_eq!(core.get_tempo(), 111.0);
+
+        // One undo moves the cursor back one step; Gamma becomes the
+        // redoable future entry listed right after the cursor.
+        core.undo();
+        assert_eq!(core.get_tempo(), 101.0);
+        assert_eq!(core.undo_top_name(), "History Step Beta");
+        assert_eq!(core.redo_top_name(), "History Step Gamma");
+        let history = history_json(&core);
+        assert_eq!(
+            history["current_index"].as_i64().expect("current index"),
+            history["undo_depth"].as_i64().expect("undo depth") - 1
+        );
+        assert_eq!(history["redo_depth"].as_u64().expect("redo depth"), 1);
+        let current = history["current_index"].as_u64().expect("current index") as usize;
+        let entries = history["entries"].as_array().expect("entries");
+        assert_eq!(entries[current + 1]["name"], "History Step Gamma");
+        assert_eq!(entry_names(&history), names, "undo must not rewrite the listing");
+
+        core.redo();
+        assert_eq!(core.get_tempo(), 111.0);
+        assert_eq!(core.undo_top_name(), "History Step Gamma");
+        assert_eq!(core.redo_top_name(), "");
+    }
+
+    #[test]
+    fn history_json_reports_timestamp_only_for_standalone_actions() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        // A bare tempo change is one standalone action ("Set Tempo")
+        // recorded outside any transaction, so its entry carries the
+        // timestamp the stack actually stored.
+        assert!(core.set_tempo(97.0));
+        let history = history_json(&core);
+        let last = history["entries"]
+            .as_array()
+            .expect("entries")
+            .last()
+            .expect("the standalone action must list");
+        assert_eq!(last["name"], "Set Tempo");
+        assert!(
+            last["timestamp_ms"].as_u64().is_some(),
+            "standalone action must carry its stored timestamp_ms, got {last}"
+        );
+        assert_eq!(core.undo_top_name(), "Set Tempo");
     }
 }

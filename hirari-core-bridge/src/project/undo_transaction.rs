@@ -70,6 +70,19 @@ impl HistoryEntry {
         }
     }
 
+    /// The stored record time of a standalone action, in the undo
+    /// manager's monotonic milliseconds (`hirari_undo_manager_timestamp_ms`:
+    /// elapsed since the clock's first use, *not* wall-clock epoch).
+    /// A transaction stores no timestamp of its own — only its member
+    /// actions do — so a transaction entry honestly reports `None`
+    /// rather than borrowing a member's time.
+    fn timestamp_ms(&self) -> Option<u64> {
+        match self {
+            Self::Action { action, .. } => Some(action.timestamp_ms),
+            Self::Transaction { .. } => None,
+        }
+    }
+
     fn callback_ids(&self, redo: bool, output: &mut Vec<u64>) {
         match self {
             Self::Action { action, .. } => {
@@ -112,6 +125,28 @@ struct UndoHistoryState {
     next_callback_id: u64,
     next_entry_id: u64,
     checked_replay_active: bool,
+}
+
+/// One committed history entry as the read-only listing reports it: the
+/// name the transaction system recorded, plus the standalone action's
+/// monotonic timestamp when the entry carries one (transactions do not).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UndoHistoryEntryInfo {
+    pub(crate) name: String,
+    pub(crate) timestamp_ms: Option<u64>,
+}
+
+/// A pure-read snapshot of both stacks in chronological order: the undo
+/// stack front-to-back, then the redo stack back-to-front (the next redo
+/// is the top of its stack, so reversing yields the order those future
+/// steps would replay in). `undo_depth` is the cursor: entries below it
+/// are applied, the rest are redoable future steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UndoHistoryListing {
+    pub(crate) entries: Vec<UndoHistoryEntryInfo>,
+    pub(crate) undo_depth: usize,
+    pub(crate) redo_depth: usize,
+    pub(crate) transaction_active: bool,
 }
 
 /// In-memory checkpoint used by project-load rollback. Callback contexts stay
@@ -329,6 +364,26 @@ impl UndoHistoryState {
         let mut retained = self.live_callback_ids().into_iter().collect::<HashSet<_>>();
         retained.extend(self.pending_callbacks.iter().copied());
         self.native_callbacks.retain(|id, _| retained.contains(id));
+    }
+
+    /// Pure read of both stacks; never mutates, records, or replays.
+    /// An open (uncommitted) transaction is reported via the flag only —
+    /// it is not yet a history entry and is never listed.
+    fn history_listing(&self) -> UndoHistoryListing {
+        UndoHistoryListing {
+            entries: self
+                .undo
+                .iter()
+                .chain(self.redo.iter().rev())
+                .map(|entry| UndoHistoryEntryInfo {
+                    name: entry.name().to_owned(),
+                    timestamp_ms: entry.timestamp_ms(),
+                })
+                .collect(),
+            undo_depth: self.undo.len(),
+            redo_depth: self.redo.len(),
+            transaction_active: self.transaction.is_some(),
+        }
     }
 }
 
@@ -864,6 +919,36 @@ pub unsafe extern "C" fn hirari_undo_manager_top_name(
     name.len()
 }
 
+/// Read-only chronological listing of both history stacks (names and, for
+/// standalone actions, monotonic timestamps), for the history panel and
+/// labeled Undo/Redo. Pure read: takes the same lock as the counts and
+/// mutates nothing.
+///
+/// # Safety
+/// `state` must be a live undo-manager handle.
+pub(crate) unsafe fn hirari_undo_manager_history_listing(
+    state: *const std::ffi::c_void,
+) -> Option<UndoHistoryListing> {
+    let Some(state) = (unsafe { undo_state(state) }) else {
+        return None;
+    };
+    let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(state.history_listing())
+}
+
+/// Name of the next undo/redo step (the stack top), or empty for an empty
+/// stack. The `String` twin of [`hirari_undo_manager_top_name`] for Rust
+/// callers that already hold the manager handle.
+///
+/// # Safety
+/// `state` must be a live undo-manager handle.
+pub(crate) unsafe fn hirari_undo_manager_top_entry_name(
+    state: *const std::ffi::c_void,
+    redo: bool,
+) -> String {
+    undo_top_name(state, redo)
+}
+
 /// Diagnostics line for a completed history operation, clipped to the ring's
 /// 95-byte text field exactly as the native facade clipped it.
 fn post_undo_log(level: u32, prefix: &str, name: &str) {
@@ -988,7 +1073,8 @@ mod tests {
         hirari_undo_manager_apply_history, hirari_undo_manager_begin_transaction,
         hirari_undo_manager_clear, hirari_undo_manager_commit, hirari_undo_manager_create,
         hirari_undo_manager_destroy, hirari_undo_manager_end_transaction,
-        hirari_undo_manager_end_transaction_with_entry_id, hirari_undo_manager_invoke_native_callback,
+        hirari_undo_manager_end_transaction_with_entry_id, hirari_undo_manager_history_listing,
+        hirari_undo_manager_invoke_native_callback,
         hirari_undo_manager_live_callback_count, hirari_undo_manager_live_entry_ids_copy, hirari_undo_manager_record,
         hirari_undo_manager_record_with_entry_id, hirari_undo_manager_register_native_callback,
         hirari_undo_manager_restore, hirari_undo_manager_snapshot, hirari_undo_manager_top_entry_id,
@@ -1101,6 +1187,58 @@ mod tests {
             let mut callbacks = [0u64; 2];
             assert_eq!(hirari_undo_manager_apply_history(state, false, callbacks.as_mut_ptr(), 2), 1);
             assert_eq!(callbacks[0], 1);
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn history_listing_is_chronological_across_both_stacks_and_pure() {
+        unsafe {
+            let state = hirari_undo_manager_create(128, 300);
+            record(state, "one", 1, 2, 1_000, false);
+            record(state, "two", 3, 4, 1_100, false);
+            // Undo once: "two" moves to the redo stack. The listing must
+            // still read chronologically — undo front-to-back, then redo
+            // back-to-front — with the cursor (`undo_depth`) on "one".
+            let mut callbacks = [0u64; 1];
+            assert_eq!(
+                hirari_undo_manager_apply_history(state, false, callbacks.as_mut_ptr(), 1),
+                1
+            );
+            let listing = hirari_undo_manager_history_listing(state).expect("live manager");
+            assert_eq!(
+                listing
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.name.as_str(), entry.timestamp_ms))
+                    .collect::<Vec<_>>(),
+                vec![("one", Some(1_000)), ("two", Some(1_100))]
+            );
+            assert_eq!(listing.undo_depth, 1);
+            assert_eq!(listing.redo_depth, 1);
+            assert!(!listing.transaction_active);
+            // Pure read: a second listing is identical and the depths hold.
+            assert_eq!(
+                hirari_undo_manager_history_listing(state).expect("live manager"),
+                listing
+            );
+            // An open transaction is flagged, never listed as an entry.
+            hirari_undo_manager_begin_transaction(state, b"batch".as_ptr(), 5);
+            record(state, "inside", 5, 6, 1_200, false);
+            let listing = hirari_undo_manager_history_listing(state).expect("live manager");
+            assert!(listing.transaction_active);
+            assert_eq!(listing.entries.len(), 2);
+            assert!(hirari_undo_manager_end_transaction(state));
+            let listing = hirari_undo_manager_history_listing(state).expect("live manager");
+            assert!(!listing.transaction_active);
+            // Committing the transaction is a new branch: it clears the
+            // redo stack ("two" is gone) and lands as one named entry.
+            assert_eq!(listing.undo_depth, 2);
+            assert_eq!(listing.redo_depth, 0);
+            assert_eq!(listing.entries.len(), 2);
+            assert_eq!(listing.entries[1].name, "batch");
+            // A transaction entry carries no timestamp of its own.
+            assert_eq!(listing.entries[1].timestamp_ms, None);
             hirari_undo_manager_destroy(state);
         }
     }

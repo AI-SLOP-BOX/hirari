@@ -106,10 +106,27 @@ fn elide_browser_label(label: &str, max_chars: usize) -> String {
 /// Snapshot of the UI state the menu bar's disabled/checked logic reads.
 /// Kept as a plain value so `build_menu_table` stays pure and testable
 /// without an engine or a window.
+/// Edit-menu label for one history direction: `Undo <top step name>`
+/// with the shortcut suffix kept, the name elided to a menu-sensible
+/// width, and the bare historical label when the top step is nameless
+/// or the stack is empty.
+fn menu_history_label(verb: &str, name: &str, shortcut: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        format!("{verb}  {shortcut}")
+    } else {
+        format!("{verb} {}  {shortcut}", elide_browser_label(name, 24))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct MenuSnapshot {
     pub(crate) undo_depth: u32,
     pub(crate) redo_depth: u32,
+    /// Recorded name of the step undo would revert (empty when none).
+    pub(crate) undo_name: String,
+    /// Recorded name of the step redo would replay (empty when none).
+    pub(crate) redo_name: String,
     pub(crate) focus_mode: bool,
     pub(crate) loop_enabled: bool,
     pub(crate) arrange_locked: bool,
@@ -264,11 +281,18 @@ impl HirariAmeApp {
 
     /// Reads the live state the menu table's disabled/checked items need.
     pub(in crate::ameui) fn menu_snapshot(&self) -> MenuSnapshot {
-        let (undo_depth, redo_depth) = self
+        let (undo_depth, redo_depth, undo_name, redo_name) = self
             .core
             .as_ref()
-            .map(|core| (core.undo_depth(), core.redo_depth()))
-            .unwrap_or((0, 0));
+            .map(|core| {
+                (
+                    core.undo_depth(),
+                    core.redo_depth(),
+                    core.undo_top_name(),
+                    core.redo_top_name(),
+                )
+            })
+            .unwrap_or((0, 0, String::new(), String::new()));
         let selected_track = self.piano_track.get();
         let selected = self.tracks.with(|tracks| {
             tracks
@@ -288,6 +312,8 @@ impl HirariAmeApp {
         MenuSnapshot {
             undo_depth,
             redo_depth,
+            undo_name,
+            redo_name,
             focus_mode: self.focus_mode.get(),
             loop_enabled: self.loop_enabled.get(),
             arrange_locked: self.arrange_locked.get(),
@@ -318,6 +344,8 @@ impl HirariAmeApp {
         let file = vec![
             item("project.new", "New"),
             item("project.open", "Open…"),
+            item("project.import_midi", "Import MIDI…"),
+            item("project.import_musicxml", "Import MusicXML…"),
             item("project.save", "Save"),
             item("project.save_as", "Save As…"),
             item("project.archive", "Archive Project…").disabled(!snapshot.has_project_path),
@@ -325,8 +353,16 @@ impl HirariAmeApp {
             item("export.render", "Export Mixdown…"),
         ];
         let edit = vec![
-            item("project.undo", "Undo  Ctrl+Z").disabled(snapshot.undo_depth == 0),
-            item("project.redo", "Redo  Ctrl+Shift+Z").disabled(snapshot.redo_depth == 0),
+            item(
+                "project.undo",
+                &menu_history_label("Undo", &snapshot.undo_name, "Ctrl+Z"),
+            )
+            .disabled(snapshot.undo_depth == 0),
+            item(
+                "project.redo",
+                &menu_history_label("Redo", &snapshot.redo_name, "Ctrl+Shift+Z"),
+            )
+            .disabled(snapshot.redo_depth == 0),
         ];
         let freeze_label = if snapshot.selected_track_frozen {
             "Unfreeze selected track"
@@ -436,6 +472,84 @@ impl HirariAmeApp {
             _ => return,
         };
         store_dialog_handle(&self.pending_archive, dialog.pick_folder_handle());
+    }
+
+    /// Pick-file behind `project.import_midi` (File menu / native menu).
+    /// Guarded like the archive launch, plus the arrange lock: a locked
+    /// arrange refuses with feedback instead of opening a dialog whose
+    /// import could only be refused at drain time.
+    pub(in crate::ameui) fn open_midi_import_dialog(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_midi_import) {
+            return;
+        }
+        let dialog =
+            ame_ui::platform::NativeFileDialog::new().add_filter("MIDI file", &["mid", "midi"]);
+        store_dialog_handle(&self.pending_midi_import, dialog.pick_file_handle());
+    }
+
+    /// Pick-file behind `project.import_musicxml`, with the same guards
+    /// as [`Self::open_midi_import_dialog`].
+    pub(in crate::ameui) fn open_musicxml_import_dialog(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_musicxml_import) {
+            return;
+        }
+        let dialog = ame_ui::platform::NativeFileDialog::new()
+            .add_filter("MusicXML", &["musicxml", "mxl", "xml"]);
+        store_dialog_handle(&self.pending_musicxml_import, dialog.pick_file_handle());
+    }
+
+    /// Reports one engine note-import diagnostic (dialog drain or file
+    /// drop) on the status + feedback lines. Success refreshes the
+    /// arrange track mirror first so the new tracks paint immediately;
+    /// the counts come straight from the core report.
+    pub(in crate::ameui) fn report_note_import_result(
+        &self,
+        core: &HirariCore,
+        diagnostic: &str,
+        label: &str,
+    ) {
+        let value: serde_json::Value = serde_json::from_str(diagnostic).unwrap_or_default();
+        if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            let tracks = value
+                .get("tracks")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let notes = value
+                .get("notes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let tempo_events = value
+                .get("tempo_events")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+            self.status.set(format!(
+                "{label} IMPORTED: {tracks} TRACK(S) · {notes} NOTE(S)"
+            ));
+            self.set_transport_feedback(if tempo_events > 0 {
+                format!(
+                    "Imported {tracks} track(s), {notes} note(s) from {label}; \
+                     the file's tempo map replaced the project tempo (one Undo restores it)."
+                )
+            } else {
+                format!("Imported {tracks} track(s), {notes} note(s) from {label}.")
+            });
+        } else {
+            let message = value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("the engine import was rejected");
+            self.status.set(format!("{label} IMPORT FAILED"));
+            self.set_transport_feedback(format!("{label} import failed: {message}"));
+        }
     }
 
     /// Focus-mode toggle behind `focus.toggle` (project-bar button, View
@@ -755,6 +869,8 @@ impl HirariAmeApp {
         let piano_selector = self.piano_selector_view();
         let arrange_timeline = self.timeline_view();
         let markers_card = self.markers_card_view();
+        let history_card = self.history_card_view();
+        let pool_card = self.media_pool_card_view();
         let spotlight_card = self.spotlight_card_view();
 
         // Each major DAW area gets its own page so secondary tools do not
@@ -1441,6 +1557,11 @@ impl HirariAmeApp {
                 if self.show_video.get() {
                     page_views.push(View::canvas("video").frame(None, Some(220)));
                 }
+                // Trailing on the page, after every pre-existing PROJECT
+                // sibling: appending here keeps the retained-layout
+                // slot paths of the cards above untouched.
+                page_views.push(history_card);
+                page_views.push(pool_card);
             }
             _ => {
                 // ARRANGE is composed into the full editing desk below,
@@ -3096,18 +3217,32 @@ impl App for HirariAmeApp {
                 }
                 "project.archive" => self.open_archive_project_dialog(),
                 "project.open" => self.open_project_dialog(),
+                "project.import_midi" => self.open_midi_import_dialog(),
+                "project.import_musicxml" => self.open_musicxml_import_dialog(),
                 "project.undo" => {
                     if let Some(core) = &self.core {
+                        let name = core.undo_top_name();
                         core.undo();
                         self.refresh_arrange_state(core);
-                        self.status.set("UNDO".to_owned());
+                        let name = name.trim();
+                        self.status.set(if name.is_empty() {
+                            "UNDO".to_owned()
+                        } else {
+                            format!("UNDO {}", elide_browser_label(name, 48))
+                        });
                     }
                 }
                 "project.redo" => {
                     if let Some(core) = &self.core {
+                        let name = core.redo_top_name();
                         core.redo();
                         self.refresh_arrange_state(core);
-                        self.status.set("REDO".to_owned());
+                        let name = name.trim();
+                        self.status.set(if name.is_empty() {
+                            "REDO".to_owned()
+                        } else {
+                            format!("REDO {}", elide_browser_label(name, 48))
+                        });
                     }
                 }
                 "focus.toggle" => self.toggle_focus_mode_action(),
@@ -5176,6 +5311,60 @@ mod menu_table_tests {
     }
 
     #[test]
+    fn undo_redo_labels_carry_the_top_step_names() {
+        let mut snapshot = MenuSnapshot::default();
+        // Nameless/empty stacks keep the bare historical labels.
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        assert_eq!(find(&table, "Edit", "project.undo").label, "Undo  Ctrl+Z");
+        assert_eq!(
+            find(&table, "Edit", "project.redo").label,
+            "Redo  Ctrl+Shift+Z"
+        );
+
+        snapshot.undo_depth = 2;
+        snapshot.redo_depth = 1;
+        snapshot.undo_name = "Set Tempo".to_owned();
+        snapshot.redo_name = "A Very Long Operation Name That Keeps Going".to_owned();
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        assert_eq!(
+            find(&table, "Edit", "project.undo").label,
+            "Undo Set Tempo  Ctrl+Z"
+        );
+        let redo_label = &find(&table, "Edit", "project.redo").label;
+        assert!(
+            redo_label.starts_with("Redo A Very Long"),
+            "long redo name must be elided into the label, got {redo_label}"
+        );
+        assert!(redo_label.contains('…'));
+        assert!(
+            redo_label.ends_with("Ctrl+Shift+Z"),
+            "shortcut suffix must survive elision, got {redo_label}"
+        );
+        assert!(!find(&table, "Edit", "project.undo").disabled);
+        assert!(!find(&table, "Edit", "project.redo").disabled);
+    }
+
+    #[test]
+    fn undo_action_status_names_the_step_it_undid() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        core.begin_undo_transaction("History Step Alpha");
+        assert!(core.set_tempo(91.0));
+        assert!(core.end_undo_transaction());
+        assert_eq!(app.menu_snapshot().undo_name, "History Step Alpha");
+
+        invoke(&mut app, "project.undo");
+        assert_eq!(app.status.get(), "UNDO History Step Alpha");
+        assert_eq!(app.menu_snapshot().redo_name, "History Step Alpha");
+
+        invoke(&mut app, "project.redo");
+        assert_eq!(app.status.get(), "REDO History Step Alpha");
+        assert_eq!(core.get_tempo(), 91.0);
+    }
+
+    #[test]
     fn archive_project_disabled_without_a_project_path() {
         let mut snapshot = MenuSnapshot::default();
         let table = HirariAmeApp::build_menu_table(&snapshot);
@@ -5247,6 +5436,157 @@ mod menu_table_tests {
             "archive must not launch behind the save dialog"
         );
         app.save_dialog_open.set(false);
+    }
+
+    #[test]
+    fn import_items_follow_open_in_file_menu() {
+        let table = HirariAmeApp::build_menu_table(&MenuSnapshot::default());
+        let file_items = &table
+            .iter()
+            .find(|(title, _)| title == "File")
+            .expect("File menu")
+            .1;
+        let open_at = file_items
+            .iter()
+            .position(|item| item.action_id == "project.open")
+            .expect("Open item");
+        assert_eq!(file_items[open_at + 1].action_id, "project.import_midi");
+        assert_eq!(file_items[open_at + 1].label, "Import MIDI…");
+        assert_eq!(file_items[open_at + 2].action_id, "project.import_musicxml");
+        assert_eq!(file_items[open_at + 2].label, "Import MusicXML…");
+        assert!(!file_items[open_at + 1].disabled);
+        assert!(!file_items[open_at + 2].disabled);
+    }
+
+    #[test]
+    fn import_arms_launch_once_and_refuse_when_locked_or_save_open() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        // Synthetic pick outcomes so launches spawn no real OS dialog.
+        ame_ui::platform::test_hooks::set_next_file_dialog(
+            std::env::temp_dir().join("hirari-import-arm.mid"),
+        );
+
+        invoke(&mut app, "project.import_midi");
+        assert_eq!(
+            app.pending_midi_import.borrow().len(),
+            1,
+            "MIDI import arm must occupy its slot"
+        );
+        // A second activation while pending must not stack.
+        invoke(&mut app, "project.import_midi");
+        assert_eq!(app.pending_midi_import.borrow().len(), 1);
+
+        invoke(&mut app, "project.import_musicxml");
+        assert_eq!(
+            app.pending_musicxml_import.borrow().len(),
+            1,
+            "MusicXML import arm must occupy its slot"
+        );
+
+        // Locked arrange: refused with feedback, nothing launches.
+        app.pending_midi_import.borrow_mut().clear();
+        app.pending_musicxml_import.borrow_mut().clear();
+        app.arrange_locked.set(true);
+        app.transport_feedback.set(None);
+        invoke(&mut app, "project.import_midi");
+        assert!(app.pending_midi_import.borrow().is_empty());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        invoke(&mut app, "project.import_musicxml");
+        assert!(app.pending_musicxml_import.borrow().is_empty());
+        app.arrange_locked.set(false);
+
+        // While the save dialog is open the launch is refused too.
+        app.save_dialog_open.set(true);
+        invoke(&mut app, "project.import_midi");
+        assert!(app.pending_midi_import.borrow().is_empty());
+        invoke(&mut app, "project.import_musicxml");
+        assert!(app.pending_musicxml_import.borrow().is_empty());
+        app.save_dialog_open.set(false);
+    }
+
+    /// Minimal format-0 SMF: explicit 120 BPM tempo, then pitch 60 for
+    /// one beat and pitch 64 for one beat (PPQ 480).
+    fn tiny_smf_bytes() -> Vec<u8> {
+        let mut track: Vec<u8> = Vec::new();
+        // Tempo meta: delta 0, FF 51 03, 500_000 us.
+        track.extend_from_slice(&[0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20]);
+        // Note on/off pitch 60 (delta 0, then 480 = 0x83 0x60).
+        track.extend_from_slice(&[0x00, 0x90, 60, 100]);
+        track.extend_from_slice(&[0x83, 0x60, 0x80, 60, 0]);
+        // Note pitch 64 for one beat.
+        track.extend_from_slice(&[0x00, 0x90, 64, 90]);
+        track.extend_from_slice(&[0x83, 0x60, 0x80, 64, 0]);
+        track.extend_from_slice(&[0x00, 0xff, 0x2f, 0x00]);
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"MThd");
+        out.extend_from_slice(&6u32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&480u16.to_be_bytes());
+        out.extend_from_slice(b"MTrk");
+        out.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        out.extend_from_slice(&track);
+        out
+    }
+
+    #[test]
+    fn dropped_note_files_route_to_note_importers_and_audio_stays_audio() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+
+        // Dropped .mid: note importer runs, tracks/notes land.
+        let mid_path = std::env::temp_dir().join(format!(
+            "hirari-drop-import-{}-{}.mid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&mid_path, tiny_smf_bytes()).expect("fixture must write");
+        app.on_file_dropped(&mid_path.to_string_lossy(), None, None);
+        assert!(
+            app.status.get().contains("MIDI IMPORTED: 1 TRACK(S)"),
+            "dropped .mid must report the note import: {}",
+            app.status.get()
+        );
+        assert!(
+            core.midi_notes_json().contains("\"pitch\":60"),
+            "dropped .mid notes must land on the timeline"
+        );
+
+        // Dropped .wav: the historical audio path (queued region import
+        // on the piano track) — the ticket is accepted asynchronously,
+        // so the status reads IMPORTING rather than a note-import line.
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        app.on_file_dropped("/nonexistent/hirari-drop-missing.wav", None, None);
+        assert!(
+            app.status.get().starts_with("IMPORTING:"),
+            "dropped .wav must keep the audio import path: {}",
+            app.status.get()
+        );
+
+        // Dropped .mxl while locked: refused with the lock feedback
+        // before the importer is touched.
+        app.arrange_locked.set(true);
+        app.transport_feedback.set(None);
+        app.on_file_dropped("/nonexistent/hirari-drop-score.mxl", None, None);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        app.arrange_locked.set(false);
+
+        let _ = std::fs::remove_file(&mid_path);
     }
 
     #[test]

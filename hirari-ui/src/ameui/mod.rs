@@ -457,6 +457,32 @@ struct AutoEdit {
     orig_value: f32,
     delta_beats: f32,
     delta_value: f32,
+    /// Additional selected points dragged along with the primary point
+    /// (point index, original beat, original value); empty for
+    /// single-point edits and for an added point. Mirrors
+    /// `PianoEdit.others`.
+    others: Vec<(usize, f32, f32)>,
+}
+
+/// The effective automation-point selection: the primary index
+/// (`auto_point`, kept for the existing single-index readers) unioned
+/// with the multi-selection extras (`auto_points`), sorted and deduped.
+/// The selection is scoped to one track/lane by the callers via
+/// `auto_track` / `auto_lane` (the same scoping the single-index
+/// readers always used).
+pub(in crate::ameui) fn effective_auto_points(
+    primary: Option<usize>,
+    extras: &[usize],
+) -> Vec<usize> {
+    let mut effective = extras.to_vec();
+    if let Some(primary) = primary {
+        if !effective.contains(&primary) {
+            effective.push(primary);
+        }
+    }
+    effective.sort_unstable();
+    effective.dedup();
+    effective
 }
 
 /// Checked engine result: on failure, warn and report `"{what} FAILED"`
@@ -974,8 +1000,19 @@ pub struct HirariAmeApp {
     /// Automation record mode wire value (0=Read .. 4=AutoPunch),
     /// mirrored after successful engine applies.
     auto_record_mode: State<u32>,
-    /// Selected automation point index in the active lane.
+    /// Selected automation point index (primary) in the active lane.
+    /// Kept as the single-index home so existing readers (toolbar curve
+    /// cycler, keyboard Delete in `view.rs`) keep compiling/behaving;
+    /// multi-selection mirrors are built beside it (piano/clip
+    /// precedent), not by replacing it.
     auto_point: State<Option<usize>>,
+    /// Additional selected automation points (Shift-marquee extras),
+    /// excluding the primary `auto_point`. The effective selection is
+    /// their union (see `effective_auto_points`). The keyboard Delete
+    /// path in `view.rs` reads/clears only the primary, so it deletes
+    /// just that point and leaves these extras stale — the toolbar
+    /// DEL PT is the group-aware path.
+    auto_points: State<Vec<usize>>,
     /// Track of the selected automation point (for DELETE).
     auto_track: State<u32>,
     /// Export format (engine native numbering: 0=PCM16, 1=Wave64,
@@ -1398,6 +1435,12 @@ pub struct HirariAmeApp {
     /// MIDI export path; a .mid save dialog drops its path here and the
     /// poll executes the engine export.
     pending_midi: DialogSlot,
+    /// MIDI import path; a .mid/.midi pick-file dialog drops its path
+    /// here and the poll runs the engine import.
+    pending_midi_import: DialogSlot,
+    /// MusicXML import path; a .musicxml/.xml/.mxl pick-file dialog
+    /// drops its path here and the poll runs the engine import.
+    pending_musicxml_import: DialogSlot,
     /// Archive destination folder; a folder-pick dialog drops its path
     /// here and the poll runs the engine project archive into it.
     pending_archive: DialogSlot,
@@ -1640,6 +1683,7 @@ pub fn create_app(
         auto_lane: context.state(0u32),
         auto_record_mode: context.state(0u32),
         auto_point: context.state(None),
+        auto_points: context.state(Vec::new()),
         auto_track: context.state(0u32),
         export_format: context.state(0u32),
         export_tail_index: context.state(2u32),
@@ -1863,6 +1907,8 @@ pub fn create_app(
         pending_preset: Rc::new(RefCell::new(VecDeque::new())),
         pending_library: new_dialog_slot(),
         pending_midi: new_dialog_slot(),
+        pending_midi_import: new_dialog_slot(),
+        pending_musicxml_import: new_dialog_slot(),
         pending_archive: new_dialog_slot(),
         audio_export_request: RefCell::new(None),
         render_in_place: RefCell::new(None),

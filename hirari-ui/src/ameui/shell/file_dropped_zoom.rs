@@ -1,14 +1,66 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 
+/// Which importer a dropped file routes to, by extension alone (the
+/// same filters the File-menu import dialogs offer). Everything not
+/// recognized as a note file keeps the historical audio-region path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ameui) enum DropImportKind {
+    Audio,
+    Midi,
+    MusicXml,
+}
+
+/// Pure extension dispatch for [`HirariAmeApp::on_file_dropped`].
+pub(in crate::ameui) fn drop_import_kind(path: &str) -> DropImportKind {
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    if extension.eq_ignore_ascii_case("mid") || extension.eq_ignore_ascii_case("midi") {
+        DropImportKind::Midi
+    } else if extension.eq_ignore_ascii_case("musicxml")
+        || extension.eq_ignore_ascii_case("mxl")
+        || extension.eq_ignore_ascii_case("xml")
+    {
+        DropImportKind::MusicXml
+    } else {
+        DropImportKind::Audio
+    }
+}
+
 impl HirariAmeApp {
     /// A dropped audio file becomes a clip on the lane under the drop
     /// point (falling back to the piano track and the playhead), via the
-    /// engine's queued import, like the audio import.
+    /// engine's queued import, like the audio import. Dropped note
+    /// files (.mid/.midi/.musicxml/.xml/.mxl) instead route to the
+    /// matching note importer, which creates its own tracks at face
+    /// beats — the drop lane/beat does not offset them.
     pub(in crate::ameui) fn on_file_dropped(&mut self, path: &str, x: Option<f64>, y: Option<f64>) {
         let Some(core) = self.core.clone() else {
             return;
         };
+        match drop_import_kind(path) {
+            DropImportKind::Midi => {
+                if self.arrange_locked.get() {
+                    self.set_transport_feedback("Arrange is locked".to_owned());
+                    return;
+                }
+                let diagnostic = core.import_midi_file_diagnostic_json(path);
+                self.report_note_import_result(&core, &diagnostic, "MIDI");
+                return;
+            }
+            DropImportKind::MusicXml => {
+                if self.arrange_locked.get() {
+                    self.set_transport_feedback("Arrange is locked".to_owned());
+                    return;
+                }
+                let diagnostic = core.import_musicxml_file_diagnostic_json(path);
+                self.report_note_import_result(&core, &diagnostic, "MusicXML");
+                return;
+            }
+            DropImportKind::Audio => {}
+        }
         let (bounds_x, bounds_y, _, _) = self.arrange_bounds;
         let geometry = self.arrange_geometry;
         let tracks = visible_arrange_tracks(self.tracks.get());

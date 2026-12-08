@@ -555,6 +555,74 @@ impl HirariAmeApp {
                 Err(error) => self.set_transport_feedback(format!("MIDI export failed: {error}")),
             }
         }
+        // MIDI import dialog result: run the engine import into the
+        // picked file's tracks. Skipped ENTIRELY while the save dialog
+        // is open, like the project-dialog drains; on a pick the WHOLE
+        // slot is consumed (round-10 R2 hygiene, as for open/save).
+        if !self.save_dialog_open.get() {
+            let mut imported = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_midi_import) {
+                if imported {
+                    break;
+                }
+                for outcome in outcomes {
+                    if imported {
+                        break;
+                    }
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_midi_import);
+                            imported = true;
+                            if self.arrange_locked.get() {
+                                self.set_transport_feedback("Arrange is locked".to_owned());
+                            } else {
+                                let diagnostic =
+                                    core.import_midi_file_diagnostic_json(&path.to_string_lossy());
+                                self.report_note_import_result(&core, &diagnostic, "MIDI");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.set_transport_feedback(format!("MIDI import failed: {error}"))
+                        }
+                    }
+                }
+            }
+        }
+        // MusicXML import dialog result: same shape as the MIDI import
+        // drain above, through the score importer.
+        if !self.save_dialog_open.get() {
+            let mut imported = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_musicxml_import) {
+                if imported {
+                    break;
+                }
+                for outcome in outcomes {
+                    if imported {
+                        break;
+                    }
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_musicxml_import);
+                            imported = true;
+                            if self.arrange_locked.get() {
+                                self.set_transport_feedback("Arrange is locked".to_owned());
+                            } else {
+                                let diagnostic = core
+                                    .import_musicxml_file_diagnostic_json(&path.to_string_lossy());
+                                self.report_note_import_result(&core, &diagnostic, "MusicXML");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.set_transport_feedback(format!("MusicXML import failed: {error}"))
+                        }
+                    }
+                }
+            }
+        }
         // Export-queue execution dialog result: arm an async queue run
         // into the picked folder. The drive below starts the front job
         // on the render worker and returns immediately; each later job
@@ -1477,6 +1545,100 @@ mod peak_hold_tests {
             "status must report the collected count: {}",
             app.status.get()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midi_import_pick_drains_into_tracks_once_unlocked_and_save_closed() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("test app must have a core");
+
+        // Minimal format-0 SMF (explicit 120 BPM, pitches 60 then 64).
+        let mut track: Vec<u8> = Vec::new();
+        track.extend_from_slice(&[0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20]);
+        track.extend_from_slice(&[0x00, 0x90, 60, 100]);
+        track.extend_from_slice(&[0x83, 0x60, 0x80, 60, 0]);
+        track.extend_from_slice(&[0x00, 0x90, 64, 90]);
+        track.extend_from_slice(&[0x83, 0x60, 0x80, 64, 0]);
+        track.extend_from_slice(&[0x00, 0xff, 0x2f, 0x00]);
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"MThd");
+        bytes.extend_from_slice(&6u32.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&480u16.to_be_bytes());
+        bytes.extend_from_slice(b"MTrk");
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-drain-midi-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mid_path = dir.join("dropped.mid");
+        std::fs::write(&mid_path, &bytes).unwrap();
+
+        crate::ameui::push_dialog_outcome(
+            &app.pending_midi_import,
+            ame_ui::platform::DialogOutcome::Picked(mid_path.clone()),
+        );
+
+        // While the save dialog is open the drain is skipped entirely:
+        // nothing imports and the outcome waits in its handle.
+        app.save_dialog_open.set(true);
+        app.poll_engine();
+        assert!(
+            core.midi_notes_json().contains("\"pitch\"") == false,
+            "import must be skipped while the save dialog is open"
+        );
+        assert_eq!(app.pending_midi_import.borrow().len(), 1);
+
+        // Locked arrange: the pick is consumed and refused with feedback.
+        app.save_dialog_open.set(false);
+        app.arrange_locked.set(true);
+        app.poll_engine();
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert!(
+            app.pending_midi_import.borrow().is_empty(),
+            "the whole slot is consumed on the refused pick"
+        );
+        assert!(
+            !core.midi_notes_json().contains("\"pitch\":60"),
+            "locked import must not land notes"
+        );
+        app.arrange_locked.set(false);
+
+        // Unlocked: the same pick drains into tracks and notes.
+        crate::ameui::push_dialog_outcome(
+            &app.pending_midi_import,
+            ame_ui::platform::DialogOutcome::Picked(mid_path.clone()),
+        );
+        app.poll_engine();
+        assert!(
+            app.status
+                .get()
+                .contains("MIDI IMPORTED: 1 TRACK(S) · 2 NOTE(S)"),
+            "status must report the import counts: {}",
+            app.status.get()
+        );
+        assert!(
+            core.midi_notes_json().contains("\"pitch\":60"),
+            "imported notes must land on the timeline"
+        );
+        assert!(
+            app.pending_midi_import.borrow().is_empty(),
+            "the whole slot is consumed on a pick"
+        );
+
+        let _ = std::fs::remove_file(&mid_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
