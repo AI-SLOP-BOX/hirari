@@ -21,6 +21,13 @@ impl HirariAmeApp {
             self.on_mixer_pointer(event)
         } else {
             if canvas_id == "piano" {
+                // The piano handler never inspects the button, so a
+                // secondary press would otherwise add/move notes. Reject
+                // it here (the framework then queries the canvas
+                // context menu, which is empty for the piano roll).
+                if event.button == Some(ame_ui::event::PointerButton::Secondary) {
+                    return false;
+                }
                 return self.on_piano_pointer(event);
             }
             if canvas_id != "arrange" {
@@ -1145,6 +1152,87 @@ impl HirariAmeApp {
         }
     }
 
+    /// Uploads `pixels` into the caller's one persistent texture and
+    /// registers it by borrow (#105): the texture is created once at
+    /// the given size, rewritten in place each frame, then either
+    /// `update_texture`d into the existing registered image or
+    /// `try_register_texture`d on first use. On error both the texture
+    /// and any registered handle stay in the caller's slots, so the
+    /// caller keeps its source frame for the next draw instead of
+    /// reallocating (and, for video, the poll will not re-stash a
+    /// frame whose revision it already advanced past).
+    ///
+    /// `update_texture` failures are already queued upstream for
+    /// `App::on_canvas_draw_error`; `try_register_texture` failures are
+    /// queued here via `report_error`. A success clears
+    /// `last_error` so a later recurrence surfaces again.
+    /// Returns whether the registered image now holds `pixels`.
+    fn upload_persistent_canvas_texture(
+        context: &mut CanvasContext<'_>,
+        persistent: &mut Option<wgpu::Texture>,
+        image_slot: &mut Option<CanvasTexture>,
+        last_error: &mut Option<String>,
+        width: u32,
+        height: u32,
+        label: &str,
+        pixels: &[u8],
+    ) -> bool {
+        // A size change (video) retires both the persistent texture
+        // and its registration: `update_texture` validates against the
+        // registered image size and would refuse the new dimensions.
+        if persistent
+            .as_ref()
+            .is_some_and(|texture| texture.width() != width || texture.height() != height)
+        {
+            if let Some(old_image) = image_slot.take() {
+                context.unregister_texture(old_image);
+            }
+            *persistent = None;
+        }
+        let texture = persistent.get_or_insert_with(|| {
+            context.create_render_target(width, height, Some(label), wgpu::TextureUsages::COPY_DST)
+        });
+        context.queue().write_texture(
+            texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        if image_slot.is_some() {
+            let handle = image_slot.as_mut().expect("image slot checked above");
+            match context.update_texture(handle, texture) {
+                Ok(()) => {
+                    *last_error = None;
+                    true
+                }
+                // Upstream already queued this error for
+                // `on_canvas_draw_error`; the handle and the
+                // persistent texture remain intact for a retry.
+                Err(_) => false,
+            }
+        } else {
+            match context.try_register_texture(texture) {
+                Ok(handle) => {
+                    *image_slot = Some(handle);
+                    *last_error = None;
+                    true
+                }
+                Err(error) => {
+                    context.report_error(error);
+                    false
+                }
+            }
+        }
+    }
+
     pub(in crate::ameui) fn draw_canvas_impl(
         &mut self,
         canvas_id: &str,
@@ -1187,99 +1275,53 @@ impl HirariAmeApp {
             return;
         }
         if canvas_id == "video" {
-            let Some(frame) = self.video_frame.take() else {
-                return;
-            };
             let Some((width, height)) = self.video_size else {
                 return;
             };
-            let texture = self.video_reusable.take().unwrap_or_else(|| {
-                context.create_render_target(
-                    width,
-                    height,
-                    Some("hirari-video"),
-                    wgpu::TextureUsages::COPY_DST,
-                )
-            });
-            context.queue().write_texture(
-                texture.as_image_copy(),
-                &frame,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if let Some(image) = &self.video_image {
-                match context.replace_texture(image, texture) {
-                    Ok(previous) => self.video_reusable = Some(previous),
-                    Err(error) => {
-                        eprintln!("could not refresh video canvas: {error}");
-                        return;
-                    }
-                }
-            } else {
-                match context.register_texture(texture) {
-                    Ok(image) => self.video_image = Some(image),
-                    Err(error) => {
-                        eprintln!("could not register video canvas: {error}");
-                        return;
-                    }
-                }
+            let Some(frame) = self.video_frame.as_ref() else {
+                return;
+            };
+            if !Self::upload_persistent_canvas_texture(
+                context,
+                &mut self.video_texture,
+                &mut self.video_image,
+                &mut self.canvas_draw_error_last,
+                width,
+                height,
+                "hirari-video",
+                frame,
+            ) {
+                // Keep `video_frame` for the next draw: `poll_video`
+                // already advanced `video_revision` past this frame,
+                // so the poll will not re-stash it — dropping it here
+                // would lose the frame until the next revision.
+                return;
             }
+            // Only a successful upload consumes the frame.
+            self.video_frame = None;
             if let Some(image) = &self.video_image {
                 context.draw_texture(scene, image, bounds);
             }
             return;
         }
         if canvas_id == "spectrum" {
+            // The plot store keeps the snapshot, so a failed upload is
+            // retried from the same pixels on the next draw.
             let frame = self.plots.snapshot();
             let pixels = plot_raster::spectrum_rgba(&frame);
             let width = plot_raster::WIDTH;
             let height = 96u32;
-            let texture = self.spectrum_reusable.take().unwrap_or_else(|| {
-                context.create_render_target(
-                    width,
-                    height,
-                    Some("hirari-spectrum"),
-                    wgpu::TextureUsages::COPY_DST,
-                )
-            });
-            context.queue().write_texture(
-                texture.as_image_copy(),
+            if !Self::upload_persistent_canvas_texture(
+                context,
+                &mut self.spectrum_texture,
+                &mut self.spectrum_image,
+                &mut self.canvas_draw_error_last,
+                width,
+                height,
+                "hirari-spectrum",
                 &pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if let Some(image) = &self.spectrum_image {
-                match context.replace_texture(image, texture) {
-                    Ok(previous) => self.spectrum_reusable = Some(previous),
-                    Err(error) => {
-                        eprintln!("could not refresh spectrum canvas: {error}");
-                        return;
-                    }
-                }
-            } else {
-                match context.register_texture(texture) {
-                    Ok(image) => self.spectrum_image = Some(image),
-                    Err(error) => {
-                        eprintln!("could not register spectrum canvas: {error}");
-                        return;
-                    }
-                }
+            ) {
+                return;
             }
             if let Some(image) = &self.spectrum_image {
                 context.draw_texture(scene, image, bounds);
@@ -1312,48 +1354,20 @@ impl HirariAmeApp {
         let width = plot_raster::WIDTH;
         let height = plot_raster::HEIGHT;
 
-        // Reuse the prior frame's texture so steady-state drawing allocates
-        // nothing: write into it, swap it into the registered image, and keep
-        // the texture the image released for the next frame.
-        let texture = self.waveform_reusable.take().unwrap_or_else(|| {
-            context.create_render_target(
-                width,
-                height,
-                Some("hirari-waveform"),
-                wgpu::TextureUsages::COPY_DST,
-            )
-        });
-        context.queue().write_texture(
-            texture.as_image_copy(),
+        // One persistent texture, rewritten in place each frame (#105);
+        // the plot store keeps the snapshot, so a failed upload retries
+        // from the same pixels on the next draw.
+        if !Self::upload_persistent_canvas_texture(
+            context,
+            &mut self.waveform_texture,
+            &mut self.waveform_image,
+            &mut self.canvas_draw_error_last,
+            width,
+            height,
+            "hirari-waveform",
             &pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        if let Some(image) = &self.waveform_image {
-            match context.replace_texture(image, texture) {
-                Ok(previous) => self.waveform_reusable = Some(previous),
-                Err(error) => {
-                    eprintln!("could not update waveform canvas: {error}");
-                    return;
-                }
-            }
-        } else {
-            match context.register_texture(texture) {
-                Ok(image) => self.waveform_image = Some(image),
-                Err(error) => {
-                    eprintln!("could not register waveform canvas: {error}");
-                    return;
-                }
-            }
+        ) {
+            return;
         }
 
         if let Some(image) = &self.waveform_image {

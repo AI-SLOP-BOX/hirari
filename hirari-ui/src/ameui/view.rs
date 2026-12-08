@@ -2186,6 +2186,16 @@ impl HirariAmeApp {
     }
 }
 
+/// Deduped status line for a canvas draw error (#105): `Some(message)`
+/// only when it differs from the last surfaced error, so a repeating
+/// texture failure is shown once per distinct error (the
+/// `note_poll_mirror_error` discipline). A successful upload clears
+/// the stored error, so a later recurrence surfaces again.
+fn canvas_draw_error_status(last: &Option<String>, canvas_id: &str, error: &str) -> Option<String> {
+    let message = format!("Canvas {canvas_id} error: {error}");
+    (last.as_deref() != Some(message.as_str())).then_some(message)
+}
+
 impl App for HirariAmeApp {
     fn window_config(&self) -> WindowConfig {
         WindowConfig {
@@ -2253,6 +2263,50 @@ impl App for HirariAmeApp {
 
     fn on_tick(&mut self) {
         self.poll_engine();
+    }
+
+    /// Canvas texture/draw failures (#105) surface in the status line
+    /// once per distinct error; repeats of the same error are deduped
+    /// (`canvas_draw_error_status`) until a successful upload clears
+    /// the stored error.
+    fn on_canvas_draw_error(&mut self, canvas_id: &str, error: &str) {
+        if let Some(message) =
+            canvas_draw_error_status(&self.canvas_draw_error_last, canvas_id, error)
+        {
+            self.canvas_draw_error_last = Some(message.clone());
+            self.status.set(message);
+        }
+    }
+
+    fn native_menus(&self) -> Vec<ame_ui::app::NativeMenu> {
+        // Non-empty native menus abort Linux startup upstream (the winit
+        // backend reports NativeMenu unsupported there), so the real
+        // table is macOS/Windows only and Linux keeps the in-app bar.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let snapshot = self.menu_snapshot();
+            return HirariAmeApp::build_menu_table(&snapshot)
+                .into_iter()
+                .map(|(title, items)| {
+                    ame_ui::app::NativeMenu::new(title, native_menu_items(&items))
+                })
+                .collect();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn on_native_menu_action(&mut self, id: &str) {
+        // The framework delivers native selections only here (never also
+        // as `AmeEvent::ActionInvoked`), so forward exactly once into
+        // the shared dispatch the in-app menus use.
+        self.on_event(&AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: id.to_owned(),
+            value: None,
+        });
     }
 
     fn on_window_manager_ready(&mut self, _manager: ame_ui::app::WindowManager) {
@@ -3304,6 +3358,48 @@ mod browser_label_tests {
     #[test]
     fn counts_chars_not_bytes() {
         assert_eq!(elide_browser_label("Luminé Core", 7), "Luminé…");
+    }
+}
+
+#[cfg(test)]
+mod canvas_draw_error_tests {
+    use super::canvas_draw_error_status;
+
+    #[test]
+    fn first_error_surfaces_formatted() {
+        assert_eq!(
+            canvas_draw_error_status(&None, "waveform", "boom").as_deref(),
+            Some("Canvas waveform error: boom")
+        );
+    }
+
+    #[test]
+    fn repeat_of_same_error_is_deduped() {
+        let last = Some("Canvas waveform error: boom".to_owned());
+        assert_eq!(canvas_draw_error_status(&last, "waveform", "boom"), None);
+    }
+
+    #[test]
+    fn distinct_error_or_canvas_surfaces_again() {
+        let last = Some("Canvas waveform error: boom".to_owned());
+        assert_eq!(
+            canvas_draw_error_status(&last, "waveform", "bang").as_deref(),
+            Some("Canvas waveform error: bang")
+        );
+        assert_eq!(
+            canvas_draw_error_status(&last, "spectrum", "boom").as_deref(),
+            Some("Canvas spectrum error: boom")
+        );
+    }
+
+    #[test]
+    fn cleared_last_error_surfaces_again() {
+        // A successful upload clears the stored error (`None` here):
+        // the same failure after recovery is a new surfacing.
+        assert_eq!(
+            canvas_draw_error_status(&None, "waveform", "boom").as_deref(),
+            Some("Canvas waveform error: boom")
+        );
     }
 }
 
