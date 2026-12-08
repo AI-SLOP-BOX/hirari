@@ -104,9 +104,11 @@ fn elide_browser_label(label: &str, max_chars: usize) -> String {
 }
 
 impl HirariAmeApp {
-    /// Claims the one background ticker thread: the first caller
-    /// wins and every later claim fails (never reset), so a repeated
-    /// `on_event_loop_ready` cannot spawn duplicate tickers.
+    /// Claims the one-shot ticker slot: the first caller wins and
+    /// every later claim fails (never reset). The periodic poll now
+    /// runs on the framework tick (`App::on_tick`, #104) instead of a
+    /// detached thread, so this guard survives only for its unit test.
+    #[allow(dead_code)]
     pub(in crate::ameui) fn claim_ticker(&self) -> bool {
         !self
             .ticker_started
@@ -615,6 +617,7 @@ impl HirariAmeApp {
                 scroll_to: None,
                 children: vec![canvas],
             }
+            .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
         } else {
             canvas
         };
@@ -1488,7 +1491,8 @@ impl HirariAmeApp {
                 follow_bottom: false,
                 scroll_to: None,
                 children: vec![browser_content],
-            };
+            }
+            .scrollbar(ame_ui::view::ScrollbarVisibility::Always);
             let browser_layout = View::Stack {
                 axis: ame_ui::view::StackAxis::Vertical,
                 spacing: 4,
@@ -1569,7 +1573,8 @@ impl HirariAmeApp {
             follow_bottom: false,
             scroll_to: None,
             children: vec![View::VStack(page_views)],
-        };
+        }
+        .scrollbar(ame_ui::view::ScrollbarVisibility::Always);
         // Keep the fixed shell shared; each workspace page owns its scroll state.
         let page_key = if active_screen == "MIXER" && self.show_native_mixer_controls.get() {
             "hirari.workspace.MIXER.controls".to_owned()
@@ -1835,6 +1840,280 @@ impl HirariAmeApp {
         }
     }
 
+    /// Snap step in beats for the current snap division (4 beats per
+    /// bar; the duplicate helpers derive their targets the same way).
+    fn clipboard_snap_step(&self) -> f32 {
+        4.0 / self.arrange_snap_division.get().max(1.0)
+    }
+
+    /// Playhead snapped to the current snap division, for clipboard
+    /// pastes (notes and clips alike).
+    fn clipboard_snapped_playhead(&self) -> f64 {
+        f64::from(snap_beats(
+            self.playhead_beats.get().max(0.0) as f32,
+            self.clipboard_snap_step(),
+        ))
+    }
+
+    /// Ctrl+C in the piano roll: copies the effective note selection
+    /// (extras plus primary, like DELETE) with beats relative to the
+    /// selection's earliest start. Read-only, so the edit lock does not
+    /// gate it.
+    fn copy_selected_notes_keyboard(&self) -> bool {
+        let notes = self.piano_notes.get();
+        let indexes: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < notes.len())
+            .collect();
+        if indexes.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return false;
+        }
+        let min_start = indexes
+            .iter()
+            .map(|index| notes[*index].start_beat)
+            .fold(f32::INFINITY, f32::min);
+        let count = indexes.len();
+        let copied = indexes
+            .iter()
+            .map(|index| {
+                let mut note = notes[*index].clone();
+                note.start_beat = (note.start_beat - min_start).max(0.0);
+                note
+            })
+            .collect();
+        self.piano_notes_clipboard.set(copied);
+        self.status.set(format!("{count} NOTES COPIED"));
+        true
+    }
+
+    /// Ctrl+X in the piano roll: copy, then delete the selection
+    /// through `keyboard_replace_notes` as one undo entry. The lock
+    /// blocks the cut as a whole (no clipboard overwrite).
+    fn cut_selected_notes_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        if !self.copy_selected_notes_keyboard() {
+            return;
+        }
+        let mut notes = self.piano_notes.get();
+        let mut removed = 0;
+        for index in self.keyboard_effective_selected_notes().iter().rev() {
+            if *index < notes.len() {
+                notes.remove(*index);
+                removed += 1;
+            }
+        }
+        if removed == 0 {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        if self.keyboard_replace_notes(notes) {
+            self.selected_note.set(None);
+            self.selected_notes.set(Vec::new());
+            self.status.set(format!("{removed} NOTES CUT"));
+        }
+    }
+
+    /// Ctrl+V in the piano roll: pastes the clipboard notes at the
+    /// snapped playhead through `keyboard_replace_notes`, then selects
+    /// the pasted notes (primary = first pasted index).
+    fn paste_notes_clipboard_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let clipboard = self.piano_notes_clipboard.get();
+        if clipboard.is_empty() {
+            self.set_transport_feedback("Clipboard empty".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let origin = self.clipboard_snapped_playhead() as f32;
+        let pasted: Vec<PianoNote> = clipboard
+            .iter()
+            .map(|note| {
+                let mut pasted = note.clone();
+                pasted.start_beat = origin + note.start_beat;
+                pasted
+            })
+            .collect();
+        let count = pasted.len();
+        let mut notes = self.piano_notes.get();
+        notes.extend(pasted.iter().cloned());
+        if self.keyboard_replace_notes(notes) {
+            // The replace republishes sorted by track/start/pitch, so
+            // locate each pasted note by value (claiming matches).
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut found: Vec<usize> = Vec::new();
+            for expected in &pasted {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == expected.track_id
+                        && note.pitch == expected.pitch
+                        && note.velocity == expected.velocity
+                        && note.articulation == expected.articulation
+                        && (note.start_beat - expected.start_beat).abs() < 0.01
+                        && (note.length_beats - expected.length_beats).abs() < 0.01
+                });
+                if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    found.push(index);
+                }
+            }
+            found.sort_unstable();
+            if !found.is_empty() {
+                self.selected_note.set(found.first().copied());
+                self.selected_notes.set(found);
+            }
+            self.status.set(format!("{count} NOTES PASTED"));
+        }
+    }
+
+    /// Ctrl+C in the arrangement: snapshots the primary selected clip
+    /// for a later paste. Read-only, so neither the edit lock nor a
+    /// per-clip lock gates the copy itself.
+    fn copy_selected_clip_keyboard(&self) {
+        let Some((track_id, clip_id)) = self.selected_clip.get() else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        let tracks = self.tracks.get();
+        let Some(clip) = tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+        else {
+            self.set_transport_feedback("No clip selected".to_owned());
+            return;
+        };
+        self.arrange_clip_clipboard.set(Some(ArrangeClipClipboard {
+            track_id,
+            clip_id,
+            is_midi: clip.midi,
+            midi_onsets: clip.midi_onsets,
+            start_beat: clip.start_beat,
+            len_beats: clip.length_beats,
+        }));
+        self.status.set("CLIP COPIED".to_owned());
+    }
+
+    /// Ctrl+V in the arrangement: duplicates the copied clip at the
+    /// snapped playhead and selects the result. The public core APIs
+    /// place copies directly at an explicit target — `duplicate_region`
+    /// for audio, and `reposition_midi_notes(..., copy = true)` (the
+    /// call behind `duplicate_midi_clip`, with the playhead instead of
+    /// the adjacent target) for MIDI groups — so there is no
+    /// duplicate-then-move chain (`move_region_to_sample` is
+    /// crate-private to the bridge) and no compensating undo: a
+    /// refusal leaves the arrangement untouched and reports FAILED.
+    fn paste_clip_clipboard_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(snapshot) = self.arrange_clip_clipboard.get() else {
+            self.set_transport_feedback("Clipboard empty".to_owned());
+            return;
+        };
+        let Some(core) = self.core.clone() else {
+            self.set_transport_feedback("Paste clip FAILED".to_owned());
+            return;
+        };
+        let tracks = self.tracks.get();
+        let clip = tracks
+            .iter()
+            .find(|track| track.id == snapshot.track_id)
+            .and_then(|track| {
+                if snapshot.is_midi {
+                    match snapshot.midi_onsets {
+                        Some(onsets) => track
+                            .clips
+                            .iter()
+                            .find(|clip| clip.midi_onsets == Some(onsets)),
+                        None => track.clips.iter().find(|clip| clip.id == snapshot.clip_id),
+                    }
+                } else {
+                    track
+                        .clips
+                        .iter()
+                        .find(|clip| clip.id == snapshot.clip_id && !clip.midi)
+                }
+            })
+            .cloned();
+        let Some(clip) = clip else {
+            let _ = engine_checked(false, "Paste clip", |msg| self.set_transport_feedback(msg));
+            return;
+        };
+        if clip.locked {
+            self.set_transport_feedback("Selected clip is locked".to_owned());
+            return;
+        }
+        let target = self.clipboard_snapped_playhead();
+        if snapshot.is_midi {
+            let Some(onsets) = snapshot.midi_onsets.or(clip.midi_onsets) else {
+                let _ = engine_checked(false, "Paste clip", |msg| self.set_transport_feedback(msg));
+                return;
+            };
+            let delta = target - core.samples_to_beats(onsets.0);
+            let copied =
+                core.reposition_midi_notes(snapshot.track_id, onsets.0..onsets.1, delta, true);
+            let Some(start) = copied else {
+                let _ = engine_checked(false, "Paste clip", |msg| self.set_transport_feedback(msg));
+                return;
+            };
+            self.refresh_arrange_state(&core);
+            let selected = self.tracks.with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == snapshot.track_id)
+                    .and_then(|track| {
+                        track
+                            .clips
+                            .iter()
+                            .find(|clip| {
+                                clip.midi_onsets
+                                    .is_some_and(|(first, after)| (first..after).contains(&start))
+                            })
+                            .map(|clip| (clip.id, clip.midi_onsets))
+                    })
+            });
+            self.selected_midi_onsets
+                .set(selected.and_then(|(_, onsets)| onsets));
+            self.selected_clip
+                .set(selected.map(|(id, _)| (snapshot.track_id, id)));
+            self.selected_clips.set(Vec::new());
+            self.piano_track.set(snapshot.track_id);
+            self.status.set("CLIP PASTED".to_owned());
+            return;
+        }
+        if clip.id <= 0 {
+            let _ = engine_checked(false, "Paste clip", |msg| self.set_transport_feedback(msg));
+            return;
+        }
+        let new_id = core.duplicate_region(snapshot.track_id, clip.id as u32, target);
+        if engine_checked(new_id != 0, "Paste clip", |msg| {
+            self.set_transport_feedback(msg)
+        }) {
+            self.refresh_arrange_state(&core);
+            self.selected_clip
+                .set(Some((snapshot.track_id, new_id as i32)));
+            self.selected_clips.set(Vec::new());
+            self.status.set("CLIP PASTED".to_owned());
+        }
+    }
+
     /// Escape outside the load/freeze overlays: cancels a live canvas
     /// drag. Only preview-only gestures are cleared here (they commit
     /// to the engine on release, so dropping the state cancels them);
@@ -1967,17 +2246,12 @@ impl App for HirariAmeApp {
         theme
     }
 
-    fn on_event_loop_ready(&mut self, sender: AppEventSender) {
-        if !self.claim_ticker() {
-            return;
-        }
-        // The ticker never touches the engine; it only nudges the UI thread.
-        // When the loop closes the proxy disconnects and `send` returns false.
-        std::thread::spawn(move || {
-            while sender.send("tick") {
-                std::thread::sleep(Duration::from_millis(33));
-            }
-        });
+    fn tick_interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(33))
+    }
+
+    fn on_tick(&mut self) {
+        self.poll_engine();
     }
 
     fn on_window_manager_ready(&mut self, _manager: ame_ui::app::WindowManager) {
@@ -2014,11 +2288,6 @@ impl App for HirariAmeApp {
             }
         }
         match event {
-            AmeEvent::AppMessage(message) => {
-                if message == "tick" {
-                    self.poll_engine();
-                }
-            }
             AmeEvent::ActionInvoked { action_id, .. } => match action_id.as_str() {
                 "close.cancel" => self.confirm_close_cancel(),
                 "close.save" => self.confirm_close_save(),
@@ -2189,6 +2458,43 @@ impl App for HirariAmeApp {
             {
                 self.duplicate_selected_clip_keyboard();
                 return true;
+            }
+        }
+        // Ctrl/Cmd+C/X/V: the note clipboard in the piano roll, the
+        // clip clipboard in the arrangement (copy/paste only there).
+        // The framework only calls this with no text editor focused;
+        // the helpers gate the mutating ops on the edit lock.
+        if (modifiers.control || modifiers.super_key)
+            && matches!(key, "c" | "C" | "x" | "X" | "v" | "V")
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if self.workspace_screen.get() == "MIDI" {
+                match key {
+                    "c" | "C" => self.copy_selected_notes_keyboard(),
+                    "x" | "X" => {
+                        self.cut_selected_notes_keyboard();
+                        true
+                    }
+                    _ => {
+                        self.paste_notes_clipboard_keyboard();
+                        true
+                    }
+                };
+                return true;
+            }
+            if self.workspace_screen.get() == "ARRANGE" && !self.auto_mode.get() {
+                match key {
+                    "c" | "C" => {
+                        self.copy_selected_clip_keyboard();
+                        return true;
+                    }
+                    "v" | "V" => {
+                        self.paste_clip_clipboard_keyboard();
+                        return true;
+                    }
+                    _ => {}
+                }
             }
         }
         if modifiers.control || modifiers.alt || modifiers.super_key {
@@ -2755,8 +3061,8 @@ impl App for HirariAmeApp {
                         action: None,
                         label: format!("EQ band {} {}", band + 1, describe(frequency, gain)),
                         role: CanvasItemRole::Button,
-                        x: *x as f32,
-                        y: *y as f32,
+                        x: *x as f32 - 9.0,
+                        y: *y as f32 - 9.0,
                         width: 18.0,
                         height: 18.0,
                         value: None,
@@ -2792,8 +3098,8 @@ impl App for HirariAmeApp {
                             if enabled { "" } else { " (inactive)" }
                         ),
                         role: CanvasItemRole::Button,
-                        x: x as f32,
-                        y: y as f32,
+                        x: x as f32 - 9.0,
+                        y: y as f32 - 9.0,
                         width: 18.0,
                         height: 18.0,
                         value: None,
@@ -3225,5 +3531,235 @@ mod keyboard_shortcut_tests {
             .unwrap_or(0);
         assert_eq!(after, 1);
         assert_eq!(app.auto_point.get(), None);
+    }
+
+    #[test]
+    fn piano_clipboard_copy_cut_then_paste_at_playhead() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 72]);
+        let primary = note_index(&app, 64);
+        let extra = note_index(&app, 72);
+        app.selected_note.set(Some(primary));
+        app.selected_notes.set(vec![extra]);
+
+        // Ctrl+C snapshots relative beats (64@1 -> 0, 72@2 -> 1) and
+        // leaves the engine untouched.
+        assert!(press(&mut app, "c", ctrl()));
+        assert_eq!(engine_pitches(&core), vec![60, 64, 72]);
+        let clipboard = app.piano_notes_clipboard.get();
+        assert_eq!(clipboard.len(), 2);
+        assert_eq!(clipboard[0].pitch, 64);
+        assert!((clipboard[0].start_beat - 0.0).abs() < 0.01);
+        assert_eq!(clipboard[1].pitch, 72);
+        assert!((clipboard[1].start_beat - 1.0).abs() < 0.01);
+
+        // Ctrl+X copies again and deletes the selection.
+        assert!(press(&mut app, "x", ctrl()));
+        assert_eq!(engine_pitches(&core), vec![60]);
+        assert_eq!(app.selected_note.get(), None);
+        assert!(app.selected_notes.get().is_empty());
+
+        // Ctrl+V pastes at the snapped playhead and selects the result.
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "v", ctrl()));
+        assert_eq!(engine_pitches(&core), vec![60, 64, 72]);
+        let notes = app.piano_notes.get();
+        let pasted: Vec<(u8, f32)> = app
+            .selected_notes
+            .get()
+            .iter()
+            .filter_map(|index| notes.get(*index))
+            .map(|note| (note.pitch, note.start_beat))
+            .collect();
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(pasted[0].0, 64);
+        assert!(
+            (pasted[0].1 - 8.0).abs() < 0.01,
+            "first pasted at {:?}",
+            pasted[0]
+        );
+        assert_eq!(pasted[1].0, 72);
+        assert!(
+            (pasted[1].1 - 9.0).abs() < 0.01,
+            "second pasted at {:?}",
+            pasted[1]
+        );
+        assert_eq!(
+            app.selected_note.get(),
+            app.selected_notes.get().first().copied()
+        );
+    }
+
+    #[test]
+    fn piano_clipboard_empty_and_lock_guards() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+
+        // Empty clipboard paste and copy with no selection refuse.
+        assert!(press(&mut app, "v", ctrl()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Clipboard empty")
+        );
+        assert!(press(&mut app, "c", ctrl()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No note selected")
+        );
+        assert!(app.piano_notes_clipboard.get().is_empty());
+
+        // Copy is read-only and works under the lock; cut and paste
+        // are mutating and refuse without touching notes/clipboard.
+        let index = note_index(&app, 60);
+        app.selected_note.set(Some(index));
+        app.arrange_locked.set(true);
+        assert!(press(&mut app, "c", ctrl()));
+        assert_eq!(app.piano_notes_clipboard.get().len(), 1);
+        assert!(press(&mut app, "x", ctrl()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(engine_pitches(&core), vec![60, 64]);
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "v", ctrl()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_eq!(engine_pitches(&core), vec![60, 64]);
+    }
+
+    #[test]
+    fn arrange_clipboard_copy_paste_audio_at_playhead() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 2.0));
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+        let audio = app
+            .tracks
+            .get()
+            .iter()
+            .flat_map(|item| item.clips.iter().map(|clip| (item.id, clip.id, clip.midi)))
+            .find(|(_, _, midi)| !*midi)
+            .expect("audio clip must be mirrored");
+        app.selected_clip.set(Some((audio.0, audio.1)));
+
+        // Empty clipboard refuses before any copy.
+        assert!(press(&mut app, "v", ctrl()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Clipboard empty")
+        );
+
+        // Copy works under the lock; paste refuses while locked.
+        app.arrange_locked.set(true);
+        assert!(press(&mut app, "c", ctrl()));
+        let snapshot = app.arrange_clip_clipboard.get().expect("clip copied");
+        assert!(!snapshot.is_midi);
+        assert_eq!(snapshot.track_id, audio.0);
+        assert_eq!(snapshot.clip_id, audio.1);
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "v", ctrl()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        app.arrange_locked.set(false);
+
+        assert!(press(&mut app, "v", ctrl()));
+        let clips: Vec<(i32, f32)> = HirariAmeApp::read_arrange_tracks(&core)
+            .iter()
+            .find(|item| item.id == track)
+            .map(|item| {
+                item.clips
+                    .iter()
+                    .filter(|clip| !clip.midi)
+                    .map(|clip| (clip.id, clip.start_beat))
+                    .collect()
+            })
+            .expect("track must be mirrored");
+        assert_eq!(clips.len(), 2, "paste must add one region: {clips:?}");
+        let selected = app.selected_clip.get().expect("pasted clip selected");
+        assert_eq!(selected.0, track);
+        assert_ne!(selected.1, audio.1);
+        let pasted_start = clips
+            .iter()
+            .find(|(id, _)| *id == selected.1)
+            .map(|(_, start)| *start)
+            .expect("selected clip must exist");
+        assert!(
+            (pasted_start - 8.0).abs() < 0.05,
+            "pasted at playhead, got {pasted_start}"
+        );
+    }
+
+    #[test]
+    fn arrange_clipboard_copy_paste_midi_at_playhead_and_refuses_in_place() {
+        let (mut app, core, track) = app_with_notes(&[60]);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+        let midi = app
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .and_then(|item| {
+                item.clips
+                    .iter()
+                    .find(|clip| clip.midi)
+                    .map(|clip| (clip.id, clip.midi_onsets))
+            })
+            .expect("midi clip must be mirrored");
+        assert!(midi.1.is_some(), "standalone note group carries onsets");
+        app.selected_clip.set(Some((track, midi.0)));
+        app.selected_midi_onsets.set(midi.1);
+
+        assert!(press(&mut app, "c", ctrl()));
+        let snapshot = app.arrange_clip_clipboard.get().expect("clip copied");
+        assert!(snapshot.is_midi);
+        assert_eq!(snapshot.midi_onsets, midi.1);
+
+        app.playhead_beats.set(8.0);
+        assert!(press(&mut app, "v", ctrl()));
+        assert_eq!(engine_pitches(&core), vec![60, 60]);
+        let notes = app.piano_notes.get();
+        let starts: Vec<f32> = notes.iter().map(|note| note.start_beat).collect();
+        assert!(
+            starts.iter().any(|start| (*start - 8.0).abs() < 0.01),
+            "{starts:?}"
+        );
+        let selected = app.selected_clip.get().expect("pasted clip selected");
+        assert_eq!(selected.0, track);
+        let selected_start = app
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .and_then(|item| {
+                item.clips
+                    .iter()
+                    .find(|clip| clip.id == selected.1)
+                    .map(|clip| clip.start_beat)
+            })
+            .expect("selected clip must exist");
+        assert!(
+            (selected_start - 8.0).abs() < 0.05,
+            "pasted at playhead, got {selected_start}"
+        );
+
+        // Pasting back onto the source fails atomically: no new notes,
+        // FAILED feedback (no compensating undo is needed).
+        app.playhead_beats.set(0.0);
+        assert!(press(&mut app, "v", ctrl()));
+        assert_eq!(engine_pitches(&core), vec![60, 60]);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Paste clip FAILED")
+        );
     }
 }

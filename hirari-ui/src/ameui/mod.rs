@@ -551,6 +551,24 @@ enum TransportCommand {
     ToggleRecord,
 }
 
+/// Minimal arrange-clip clipboard snapshot (Ctrl+C in the arrangement):
+/// just the source reference paste needs to duplicate from later — the
+/// track, the clip/region id (a native region id for audio, the
+/// synthesized negative id for MIDI), the MIDI flag and onset range,
+/// and the clip's span for reporting. Paste re-resolves the clip from
+/// the live arrangement by onset range (MIDI) or id (audio) before
+/// duplicating, so a moved/deleted source fails instead of pasting
+/// stale geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ArrangeClipClipboard {
+    pub(crate) track_id: u32,
+    pub(crate) clip_id: i32,
+    pub(crate) is_midi: bool,
+    pub(crate) midi_onsets: Option<(u64, u64)>,
+    pub(crate) start_beat: f32,
+    pub(crate) len_beats: f32,
+}
+
 pub struct HirariAmeApp {
     core: Option<Rc<HirariCore>>,
     show_genesis: State<bool>,
@@ -825,6 +843,8 @@ pub struct HirariAmeApp {
     /// marquee). `selected_clip` stays the primary clip; the effective
     /// selection is the union of the two.
     selected_clips: State<Vec<(u32, i32)>>,
+    /// Arrange-clip clipboard snapshot (Ctrl+C/Ctrl+V in the arrangement).
+    arrange_clip_clipboard: State<Option<ArrangeClipClipboard>>,
     selected_midi_onsets: Cell<Option<(u64, u64)>>,
     /// Decoded peak vectors per clip, keyed by `(track_id, clip_id)`.
     /// Filled asynchronously; see `poll_waveforms`.
@@ -836,6 +856,9 @@ pub struct HirariAmeApp {
     /// 0=Audio, 1=MIDI, 2=Instrument, 3=Vocal, 4=Bus, 5=Aux.
     add_track_kind: State<u32>,
     piano_notes: State<Vec<PianoNote>>,
+    /// Piano-note clipboard (Ctrl+C/X/V in the roll): clones with beats
+    /// relative to the copied selection's minimum start.
+    piano_notes_clipboard: State<Vec<PianoNote>>,
     /// Drum mode: the roll shows GM drum lanes instead of pitch rows.
     drum_mode: State<bool>,
     /// Chord-insert settings (piano roll chord controls).
@@ -1357,11 +1380,13 @@ pub fn create_app(
         true_peak_r: context.state(0.0f32),
         selected_clip: context.state(None),
         selected_clips: context.state(Vec::new()),
+        arrange_clip_clipboard: context.state(None),
         selected_midi_onsets: Cell::new(None),
         clip_peaks: context.state(HashMap::new()),
         piano_track: context.state(0u32),
         add_track_kind: context.state(0u32),
         piano_notes: context.state(Vec::<PianoNote>::new()),
+        piano_notes_clipboard: context.state(Vec::<PianoNote>::new()),
         drum_mode: context.state(false),
         chord_root: context.state(60u32),
         chord_quality: context.state(0u32),
