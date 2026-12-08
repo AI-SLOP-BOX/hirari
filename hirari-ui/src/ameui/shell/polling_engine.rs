@@ -403,22 +403,35 @@ impl HirariAmeApp {
         {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
-                    let accepted = if save {
-                        core.save_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
-                    } else {
-                        core.load_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
-                    };
-                    self.status.set(if accepted {
-                        format!(
-                            "PRESET {}",
-                            std::path::Path::new(&path)
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        )
-                    } else {
-                        "PRESET REJECTED".to_owned()
+                    // Round-10 R10: the launch-time intent may be
+                    // stale by completion — the track may have been
+                    // deleted (or its plugin chain shrunk) while the
+                    // dialog was up. Verify against the tracks
+                    // mirror before applying; a changed target
+                    // rejects without touching the engine.
+                    let track_changed = !self.tracks.get().iter().any(|track| {
+                        track.id == track_id && (plugin_index as usize) < track.plugin_types.len()
                     });
+                    if track_changed {
+                        self.status.set("PRESET REJECTED: TRACK CHANGED".to_owned());
+                    } else {
+                        let accepted = if save {
+                            core.save_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
+                        } else {
+                            core.load_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
+                        };
+                        self.status.set(if accepted {
+                            format!(
+                                "PRESET {}",
+                                std::path::Path::new(&path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            )
+                        } else {
+                            "PRESET REJECTED".to_owned()
+                        });
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => self.status.set(format!("PRESET REJECTED: {error}")),
@@ -1004,6 +1017,48 @@ mod peak_hold_tests {
             surfaced,
             "decode failure never reached the status line: {:?}",
             app.status.get()
+        );
+    }
+
+    #[test]
+    fn preset_outcome_for_a_deleted_track_is_rejected_as_track_changed() {
+        // The preset was launched against a track+plugin that is
+        // deleted while the dialog is up: the poll must reject with
+        // TRACK CHANGED (round-10 R10) instead of applying the
+        // engine preset call against a stale intent.
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("test app must have a core");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.add_plugin(track, 0), "preset target plugin");
+        app.tracks
+            .set(crate::ameui::HirariAmeApp::read_arrange_tracks(&core));
+        assert!(app
+            .tracks
+            .get()
+            .iter()
+            .any(|t| t.id == track && t.plugin_types.len() == 1));
+
+        // The target disappears before the dialog completes; the
+        // tracks mirror follows the engine deletion.
+        assert!(core.remove_track(track));
+        app.tracks
+            .set(crate::ameui::HirariAmeApp::read_arrange_tracks(&core));
+
+        let handle = ame_ui::platform::FileDialogHandle::new();
+        handle.push(ame_ui::platform::DialogOutcome::Picked(
+            std::path::PathBuf::from("gone.aupreset"),
+        ));
+        app.pending_preset
+            .borrow_mut()
+            .push_back((false, track, 0, handle));
+
+        app.poll_engine();
+        assert_eq!(app.status.get(), "PRESET REJECTED: TRACK CHANGED");
+        assert!(
+            app.pending_preset.borrow().is_empty(),
+            "the drained preset entry is consumed, not replayed"
         );
     }
 

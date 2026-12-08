@@ -1098,6 +1098,7 @@ impl HirariAmeApp {
                         // Preset save/load for this plugin
                         // on_save_preset/on_load_preset via native dialogs).
                         let preset_pending = self.pending_preset.clone();
+                        let preset_busy = pending_preset_pending(&preset_pending);
                         let preset_track = params_track_id;
                         let preset_plugin = plugin_index;
                         let mut preset_buttons = Vec::new();
@@ -1109,7 +1110,11 @@ impl HirariAmeApp {
                                     if is_save { "save" } else { "load" }
                                 ))
                                 .secondary()
+                                .disabled(preset_busy)
                                 .on_press(move |_| {
+                                    if pending_preset_pending(&pending) {
+                                        return;
+                                    }
                                     let dialog = ame_ui::platform::NativeFileDialog::new()
                                         .add_filter("Hirari Plugin Preset", &["aupreset"]);
                                     let handle = if is_save {
@@ -1188,10 +1193,15 @@ impl HirariAmeApp {
         let library_assets = self.library_assets.get();
         let library_filter = self.library_query.get().to_lowercase();
         let scan_pending = self.pending_library.clone();
+        let scan_busy = dialog_slot_pending(&scan_pending);
         let scan_button = ButtonView::new("SCAN")
             .action_id("library.scan")
             .secondary()
+            .disabled(scan_busy)
             .on_press(move |_| {
+                if dialog_slot_pending(&scan_pending) {
+                    return;
+                }
                 let dialog = ame_ui::platform::NativeFileDialog::new();
                 store_dialog_handle(&scan_pending, dialog.pick_folder_handle());
             });
