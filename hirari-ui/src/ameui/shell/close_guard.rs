@@ -125,15 +125,13 @@ impl HirariAmeApp {
 
     pub(in crate::ameui) fn poll_project_dialogs(&self) {
         // Open outcomes drain per launched handle in launch order.
-        // While the save dialog is up, open outcomes requeue onto
-        // their own handles (front of the slot, order restored)
-        // instead of being consumed under the transition guard.
-        let open_groups = drain_dialog_outcome_groups(&self.pending_open);
-        if self.save_dialog_open.get() {
-            for (handle, outcomes) in open_groups.into_iter().rev() {
-                requeue_dialog_group(&self.pending_open, &handle, outcomes);
-            }
-        } else {
+        // While the save dialog is up the open drain is skipped
+        // ENTIRELY (round-10 R8): outcomes wait untouched in their
+        // handles and consume in order once the save dialog closes.
+        // (The open launch guard already refuses a new open launch
+        // while the save dialog is open.)
+        if !self.save_dialog_open.get() {
+            let open_groups = drain_dialog_outcome_groups(&self.pending_open);
             let mut picked = false;
             for (handle, outcomes) in open_groups {
                 if picked {
@@ -149,8 +147,13 @@ impl HirariAmeApp {
                     match dialog_picked_path(outcome) {
                         Ok(Some(path)) => {
                             // Discard the rest of THIS handle's queue
-                            // before requesting the transition.
+                            // and clear the ENTIRE slot (round-10 R2):
+                            // a still-pending later handle must not
+                            // survive the load (polls early-return
+                            // during it) and replay afterwards. Its
+                            // dialog thread pushes into a dead handle.
                             discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_open);
                             self.request_project_transition(ProjectTransition::Open(path));
                             picked = true;
                         }
@@ -179,8 +182,10 @@ impl HirariAmeApp {
                 match dialog_picked_path(outcome) {
                     Ok(Some(mut path)) => {
                         // Discard the rest of THIS handle's queue
-                        // before proceeding with the save.
+                        // and clear the ENTIRE slot (round-10 R2, as
+                        // for open): no later pending handle replays.
                         discard_dialog_queue(&handle);
+                        clear_dialog_slot(&self.pending_save);
                         saved_pick = true;
                         if path.extension().is_none() {
                             path.set_extension("hirari");
@@ -896,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn open_outcome_requeues_while_the_save_dialog_is_open() {
+    fn open_outcome_waits_undrained_while_the_save_dialog_is_open() {
         let dir = fixture_dir();
         let target = dir.join("open.hirari");
         let mut app = test_app();
@@ -905,23 +910,118 @@ mod tests {
         app.mark_project_clean();
         push_dialog_outcome(&app.pending_open, DialogOutcome::Picked(target));
 
+        // Round-10 R8: the open drain is skipped entirely while the
+        // save dialog is up — the outcome waits untouched in its
+        // handle (no drain, so no requeue bookkeeping) and nothing
+        // is consumed under the transition guard.
         app.save_dialog_open.set(true);
         app.poll_project_dialogs();
         assert!(app.save_dialog_open.get());
         assert!(
             !app.close_confirm.get() && app.project_load_request.get().is_none(),
-            "the open outcome must requeue, not consume, while the save dialog is open"
+            "the open outcome must wait undrained while the save dialog is open"
         );
+        assert!(
+            dialog_slot_pending(&app.pending_open),
+            "the open handle must still be queued, untouched"
+        );
+        assert_eq!(app.pending_open.borrow().len(), 1);
 
-        // Once the save dialog closes, the requeued outcome drives
-        // the open on the next poll.
+        // Once the save dialog closes, the waiting outcome drives
+        // the open on the next poll — none lost.
         app.save_dialog_open.set(false);
         app.poll_project_dialogs();
         assert!(
             app.project_load_request.get().is_some(),
-            "the requeued open outcome must drive the load"
+            "the waited open outcome must drive the load once the save dialog closes"
         );
         finish_project_load(&app, &core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_second_open_handle_is_cleared_when_the_first_pick_consumes() {
+        let dir = fixture_dir();
+        let first = dir.join("first.hirari");
+        let second = dir.join("second.hirari");
+        let mut app = test_app();
+        let core = app.core.clone().unwrap();
+        assert!(core.save_project(first.to_str().unwrap()));
+        assert!(core.save_project(second.to_str().unwrap()));
+        app.mark_project_clean();
+
+        // Two launched open dialogs: the first completes now, the
+        // second is still pending when the pick consumes.
+        let first_handle = FileDialogHandle::new();
+        let second_handle = FileDialogHandle::new();
+        let second_completion = second_handle.clone();
+        store_dialog_handle(&app.pending_open, first_handle.clone());
+        store_dialog_handle(&app.pending_open, second_handle);
+        first_handle.push(DialogOutcome::Picked(first.clone()));
+
+        app.poll_project_dialogs();
+        assert!(
+            app.project_load_request.get().is_some(),
+            "the first pick must drive its load"
+        );
+        assert!(
+            !dialog_slot_pending(&app.pending_open),
+            "consuming a pick clears the ENTIRE slot, pending handles included"
+        );
+        finish_project_load(&app, &core);
+
+        // The still-pending second dialog completes only now, after
+        // the load (its thread pushes into the orphaned handle).
+        // It must replay no second transition.
+        second_completion.push(DialogOutcome::Picked(second));
+        app.poll_project_dialogs();
+        assert!(!app.close_confirm.get());
+        assert!(
+            app.project_load_request.get().is_none(),
+            "the orphaned second completion must not start another load"
+        );
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(first.to_str().unwrap()),
+            "the first project stays open"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_second_save_handle_is_cleared_when_the_first_pick_consumes() {
+        let dir = fixture_dir();
+        let first = dir.join("first copy");
+        let second = dir.join("second copy");
+        let mut app = test_app();
+        app.save_dialog_open.set(true);
+        let first_handle = FileDialogHandle::new();
+        let second_handle = FileDialogHandle::new();
+        let second_completion = second_handle.clone();
+        store_dialog_handle(&app.pending_save, first_handle.clone());
+        store_dialog_handle(&app.pending_save, second_handle);
+        first_handle.push(DialogOutcome::Picked(first.clone()));
+
+        app.poll_project_dialogs();
+        assert!(!app.save_dialog_open.get());
+        let first_saved = first.with_extension("hirari");
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(first_saved.to_str().unwrap())
+        );
+        assert!(
+            !dialog_slot_pending(&app.pending_save),
+            "consuming a save pick clears the ENTIRE slot"
+        );
+
+        second_completion.push(DialogOutcome::Picked(second.clone()));
+        app.poll_project_dialogs();
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(first_saved.to_str().unwrap()),
+            "the orphaned second completion must not save elsewhere"
+        );
+        assert!(!second.with_extension("hirari").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -973,6 +1073,34 @@ mod tests {
         assert!(
             harness.app().pending_open.borrow().is_empty(),
             "the open launch must early-return while the save dialog is open"
+        );
+    }
+
+    #[test]
+    fn video_load_launch_defers_to_a_pending_video_load() {
+        let mut app = test_app();
+        app.show_genesis.set(false);
+        app.workspace_screen.set("PROJECT".to_owned());
+        // A video-load dialog is already pending in the slot.
+        store_dialog_handle(&app.pending_video_load, FileDialogHandle::new());
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button_by_action("video.load")
+            .expect("video load button must paint");
+        // Disabled while pending; even if the harness fires the
+        // press, the launch guard must append no second handle.
+        let _ = harness.click_button(button);
+        assert_eq!(
+            harness.app().pending_video_load.borrow().len(),
+            1,
+            "a second video-load launch must not stack behind the pending one"
         );
     }
 
@@ -1731,11 +1859,26 @@ mod tests {
             DialogOutcome::Picked(dir.clone()),
         );
         harness.app_mut().poll_engine();
-        let feedback = harness.app().transport_feedback.get().unwrap_or_default();
-        assert!(
-            feedback.contains("Export queue finished: 1"),
-            "queue execution must report completion: {feedback}"
-        );
+        // Queue execution runs one job at a time on the render
+        // worker (the starting poll only arms it); drive the settle
+        // path until the run reports completion.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !harness
+            .app()
+            .transport_feedback
+            .get()
+            .unwrap_or_default()
+            .contains("Export queue finished: 1")
+        {
+            harness.app_mut().poll_render();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue execution must report completion: feedback={:?} caption={}",
+                harness.app().transport_feedback.get(),
+                harness.app().render_caption.get()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let written: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|entry| entry.ok())

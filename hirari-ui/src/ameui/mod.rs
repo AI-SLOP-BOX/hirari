@@ -156,17 +156,32 @@ pub(in crate::ameui) fn store_dialog_handle(
     slot.borrow_mut().push_back(handle);
 }
 
-/// Pushes an outcome into the slot's oldest handle, creating a handle
-/// when no dialog launch preceded it (recent-project buttons, tests).
+/// Pushes a synthetic outcome (recent-project buttons, tests) on its
+/// OWN handle, appended behind every earlier launch. Routing it into
+/// the front (real, still-pending) dialog's handle would misroute the
+/// synthetic pick onto that dialog's completion queue; as its own
+/// group it drains in launch order after the pending handle.
 pub(in crate::ameui) fn push_dialog_outcome(slot: &DialogSlot, outcome: DialogOutcome) {
-    let mut guard = slot.borrow_mut();
-    if let Some(handle) = guard.front() {
-        handle.push(outcome);
-    } else {
-        let handle = FileDialogHandle::new();
-        handle.push(outcome);
-        guard.push_back(handle);
-    }
+    let handle = FileDialogHandle::new();
+    handle.push(outcome);
+    slot.borrow_mut().push_back(handle);
+}
+
+/// True while any dialog handle is queued in the slot (a launch is
+/// still awaiting its outcome). Launch sites guard on this so a
+/// second launch cannot stack behind a pending dialog and replay
+/// later.
+pub(in crate::ameui) fn dialog_slot_pending(slot: &DialogSlot) -> bool {
+    !slot.borrow().is_empty()
+}
+
+/// Drops every handle queued in the slot, including still-pending
+/// ones (round-10 R2: a pending second handle must not survive a
+/// consumed pick and replay after the load/save it was queued
+/// behind). Orphaned dialog threads keep pushing into their dead
+/// handles, which nobody drains again — intended.
+pub(in crate::ameui) fn clear_dialog_slot(slot: &DialogSlot) {
+    slot.borrow_mut().clear();
 }
 
 /// Drains every ready outcome per launched handle, in launch order:
@@ -175,8 +190,9 @@ pub(in crate::ameui) fn push_dialog_outcome(slot: &DialogSlot, outcome: DialogOu
 /// still pending (or raced by a fresh push) keep their launch
 /// position. Each returned group pairs its outcomes with the handle
 /// they arrived on, so callers that must discard the rest of one
-/// handle's queue (project open/save) or requeue a group untouched
-/// (open while the save dialog is up) can act per handle.
+/// handle's queue (project open/save) can act per handle. Callers
+/// that must not consume yet (open while the save dialog is up) skip
+/// the drain entirely instead of requeueing a drained group.
 pub(in crate::ameui) fn drain_dialog_outcome_groups(
     slot: &DialogSlot,
 ) -> Vec<(FileDialogHandle<DialogOutcome>, Vec<DialogOutcome>)> {
@@ -209,22 +225,6 @@ pub(in crate::ameui) fn drain_dialog_outcomes(slot: &DialogSlot) -> Vec<DialogOu
         .into_iter()
         .flat_map(|(_, outcomes)| outcomes)
         .collect()
-}
-
-/// Pushes a drained group back onto its own handle and returns the
-/// handle to the FRONT of the slot, restoring its launch position
-/// ahead of anything drained after it. The handle's queue was just
-/// drained by the caller, so outcomes requeue in their original
-/// order (each `push` appends to the now-empty queue).
-pub(in crate::ameui) fn requeue_dialog_group(
-    slot: &DialogSlot,
-    handle: &FileDialogHandle<DialogOutcome>,
-    outcomes: Vec<DialogOutcome>,
-) {
-    for outcome in outcomes {
-        handle.push(outcome);
-    }
-    slot.borrow_mut().push_front(handle.clone());
 }
 
 /// Discards whatever remains queued on one dialog handle (used after
@@ -290,6 +290,13 @@ pub(in crate::ameui) fn drain_pending_preset_outcomes(
     }
     *guard = keep;
     drained
+}
+
+/// True while any preset dialog launch is still queued (the preset
+/// analogue of `dialog_slot_pending` for the paired-intent queue, so
+/// a second preset launch cannot stack behind a pending one).
+pub(in crate::ameui) fn pending_preset_pending(pending: &PendingPreset) -> bool {
+    !pending.borrow().is_empty()
 }
 
 /// Classifies a dialog outcome for drain sites: `Ok(Some(path))` is a
@@ -665,20 +672,64 @@ mod dialog_slot_tests {
     }
 
     #[test]
-    fn requeue_group_restores_its_outcome_on_the_same_handle_at_the_front() {
+    fn synthetic_push_gets_own_group_behind_a_pending_real_dialog() {
         let slot = new_dialog_slot();
-        push_dialog_outcome(&slot, picked("held.hirari"));
-        // A second, still-pending launch sits behind the first.
-        store_dialog_handle(&slot, FileDialogHandle::new());
+        // A real dialog launch is still pending at the front.
+        let real = FileDialogHandle::new();
+        let real_completion = real.clone();
+        store_dialog_handle(&slot, real);
+        assert!(dialog_slot_pending(&slot));
 
-        let mut groups = drain_dialog_outcome_groups(&slot);
-        assert_eq!(groups.len(), 1);
-        let (handle, outcomes) = groups.pop().expect("one ready group");
-        requeue_dialog_group(&slot, &handle, outcomes);
+        // The synthetic outcome must NOT land on the front handle:
+        // it becomes its own group appended behind the pending one.
+        push_dialog_outcome(&slot, picked("synthetic.hirari"));
+        assert_eq!(slot.borrow().len(), 2);
 
         let groups = drain_dialog_outcome_groups(&slot);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].1, vec![picked("held.hirari")]);
+        assert_eq!(groups[0].1, vec![picked("synthetic.hirari")]);
+        assert_eq!(
+            slot.borrow().len(),
+            1,
+            "the pending real handle keeps its launch position"
+        );
+
+        // The real completion still drains on its own handle.
+        real_completion.push(picked("real.hirari"));
+        assert_eq!(drain_dialog_outcomes(&slot), vec![picked("real.hirari")]);
+        assert!(!dialog_slot_pending(&slot));
+    }
+
+    #[test]
+    fn clear_dialog_slot_drops_pending_handles_for_good() {
+        let slot = new_dialog_slot();
+        assert!(!dialog_slot_pending(&slot));
+        let orphan = FileDialogHandle::new();
+        let completion = orphan.clone();
+        store_dialog_handle(&slot, orphan);
+        assert!(dialog_slot_pending(&slot));
+
+        clear_dialog_slot(&slot);
+        assert!(!dialog_slot_pending(&slot));
+
+        // The orphaned dialog thread pushes into the dead handle;
+        // nothing replays from it.
+        completion.push(picked("orphan.hirari"));
+        assert!(drain_dialog_outcomes(&slot).is_empty());
+    }
+
+    #[test]
+    fn launch_guard_appends_one_handle_for_a_double_launch() {
+        let slot = new_dialog_slot();
+        // Mirror of every guarded launch site: a second launch while
+        // a handle is queued is an early-return no-op.
+        for _ in 0..2 {
+            if dialog_slot_pending(&slot) {
+                continue;
+            }
+            store_dialog_handle(&slot, FileDialogHandle::new());
+        }
+        assert_eq!(slot.borrow().len(), 1);
     }
 
     #[test]
@@ -1184,9 +1235,13 @@ pub struct HirariAmeApp {
     variaudio_formant_target: State<f32>,
     status: State<String>,
     waveform_image: Option<CanvasTexture>,
-    waveform_reusable: Option<wgpu::Texture>,
+    /// Persistent waveform upload texture (#105): created once at the
+    /// plot size, rewritten in place each frame, and re-registered /
+    /// updated by borrow so a failed upload keeps both the texture and
+    /// the registered image for the next draw.
+    waveform_texture: Option<wgpu::Texture>,
     spectrum_image: Option<CanvasTexture>,
-    spectrum_reusable: Option<wgpu::Texture>,
+    spectrum_texture: Option<wgpu::Texture>,
     /// Spectrum analyser toggle (FFT-derived, drawn on its own canvas).
     show_spectrum: State<bool>,
     /// MusicXML export pending path; the poll writes it via the engine
@@ -1220,13 +1275,18 @@ pub struct HirariAmeApp {
     /// Sidechain tap point: 0=PreFX, 1=PostFX, 2=PostFader.
     sidechain_tap: State<u32>,
     /// Video monitor (Z_VideoMonitor parity): raw RGBA frames from
-    /// the engine, uploaded to a reusable canvas texture on the draw path
-    /// (not on the poll), revision-tracked like the waveform upload.
+    /// the engine, uploaded to a persistent canvas texture on the draw
+    /// path (not on the poll), revision-tracked like the waveform upload.
     video_image: Option<CanvasTexture>,
-    video_reusable: Option<wgpu::Texture>,
+    video_texture: Option<wgpu::Texture>,
     video_frame: Option<Vec<u8>>,
     video_size: Option<(u32, u32)>,
     video_revision: std::sync::Mutex<u64>,
+    /// Last canvas draw error surfaced in `status`
+    /// (`Canvas {id} error: …`), so a repeating texture failure is
+    /// surfaced once per distinct error until a successful upload
+    /// clears it (see `on_canvas_draw_error`).
+    canvas_draw_error_last: Option<String>,
     show_video: State<bool>,
     /// Last drawn arrange layout, used to map pointer x back to a beat.
     arrange_geometry: ArrangeCanvasGeometry,
@@ -1703,15 +1763,16 @@ pub fn create_app(
         variaudio_formant_target: context.state(0.0),
         status: context.state(status),
         waveform_image: None,
-        waveform_reusable: None,
+        waveform_texture: None,
         spectrum_image: None,
-        spectrum_reusable: None,
+        spectrum_texture: None,
         show_spectrum: context.state(true),
         video_image: None,
-        video_reusable: None,
+        video_texture: None,
         video_frame: None,
         video_size: None,
         video_revision: std::sync::Mutex::new(0),
+        canvas_draw_error_last: None,
         openutau_caption: context.state(String::new()),
         openutau_source: new_dialog_slot(),
         openutau_render: new_dialog_slot(),

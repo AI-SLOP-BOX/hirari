@@ -50,13 +50,15 @@ impl HirariAmeApp {
             .secondary()
             .disabled(busy);
         let musicxml_pending = self.pending_musicxml.clone();
+        let musicxml_busy = dialog_slot_pending(&musicxml_pending);
         let musicxml_save_dialog_open = self.save_dialog_open.clone();
         let musicxml_button = ButtonView::new("MUSICXML")
             .content(export_action("MusicXML", "note"))
             .action_id("export.musicxml")
             .secondary()
+            .disabled(musicxml_busy)
             .on_press(move |_| {
-                if musicxml_save_dialog_open.get() {
+                if musicxml_save_dialog_open.get() || dialog_slot_pending(&musicxml_pending) {
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -65,13 +67,15 @@ impl HirariAmeApp {
                 store_dialog_handle(&musicxml_pending, dialog.save_file_handle());
             });
         let midi_pending = self.pending_midi.clone();
+        let midi_busy = dialog_slot_pending(&midi_pending);
         let midi_save_dialog_open = self.save_dialog_open.clone();
         let midi_button = ButtonView::new("MIDI")
             .content(export_action("MIDI", "midi"))
             .action_id("export.midi")
             .secondary()
+            .disabled(midi_busy)
             .on_press(move |_| {
-                if midi_save_dialog_open.get() {
+                if midi_save_dialog_open.get() || dialog_slot_pending(&midi_pending) {
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new()
@@ -143,14 +147,15 @@ impl HirariAmeApp {
                 }
             });
         let queue_pending = self.pending_export_queue.clone();
+        let queue_busy = dialog_slot_pending(&queue_pending);
         let queue_save_dialog_open = self.save_dialog_open.clone();
         let queue_run_button = ButtonView::new("Run export queue")
             .content(export_action("Run queue…", "play"))
             .action_id("export.queue_run")
             .secondary()
-            .disabled(busy || self.export_queue_count.get() == 0)
+            .disabled(busy || self.export_queue_count.get() == 0 || queue_busy)
             .on_press(move |_| {
-                if queue_save_dialog_open.get() {
+                if queue_save_dialog_open.get() || dialog_slot_pending(&queue_pending) {
                     return;
                 }
                 let dialog = ame_ui::platform::NativeFileDialog::new();
