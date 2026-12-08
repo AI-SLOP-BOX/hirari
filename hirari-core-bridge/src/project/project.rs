@@ -222,6 +222,19 @@ pub struct ProjectTrack {
     /// at save time.
     #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
     pub follow_chord_track: bool,
+    /// Packed `0x00RRGGBB` track color (see
+    /// [`crate::project_contracts::MAX_TRACK_COLOR`]). Skip-if-none keeps
+    /// legacy documents byte-identical; the running core mirrors the
+    /// colored tracks in `TrackVisualContract` rows and overlays this
+    /// field at save time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    /// Hide this track in the arrangement. Purely a document/mirror
+    /// attribute in this wave (arrange filtering is the UI wave); the
+    /// native engine has no such field. Skip-if-false keeps legacy
+    /// documents byte-identical, like `follow_chord_track` above.
+    #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
+    pub hidden: bool,
     #[serde(default)]
     pub track_delay_samples: u32,
     #[serde(default)]
@@ -464,6 +477,10 @@ struct LayoutTrack {
     phase_invert: bool,
     #[serde(default)]
     follow_chord_track: bool,
+    #[serde(default)]
+    color: Option<u32>,
+    #[serde(default)]
+    hidden: bool,
     #[serde(default, alias = "trackDelaySamples")]
     track_delay_samples: u32,
     #[serde(default)]

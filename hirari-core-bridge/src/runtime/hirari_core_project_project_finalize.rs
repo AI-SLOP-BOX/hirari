@@ -220,6 +220,33 @@ impl HirariCore {
                 )));
             }
         }
+        {
+            let mut visuals: Vec<crate::project_contracts::TrackVisualContract> = Vec::new();
+            for track in &document.tracks {
+                if track.color.is_some() || track.hidden {
+                    let native_id = *native_track_ids.get(&track.id).ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!(
+                            "track visual track references an unknown track"
+                        ))
+                    })?;
+                    visuals.push(crate::project_contracts::TrackVisualContract {
+                        track_id: native_id,
+                        color: track.color,
+                        hidden: track.hidden,
+                    });
+                }
+            }
+            let visuals_json = serde_json::to_string(&visuals).map_err(|error| {
+                rollback_error(anyhow::anyhow!(
+                    "track visual snapshot serialization failed: {error}"
+                ))
+            })?;
+            if !self.restore_track_visuals_json(&visuals_json) {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded project contains invalid track visual state"
+                )));
+            }
+        }
         *self
             .midi_events
             .lock()

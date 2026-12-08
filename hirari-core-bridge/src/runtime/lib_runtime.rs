@@ -190,6 +190,11 @@ pub struct HirariCore {
     /// native-id remapping, like the groove/marker tables.
     chord_follow_tracks:
         RevisionedMutex<Vec<crate::project_contracts::TrackChordFollowContract>>,
+    /// Per-track visual attributes (packed color + hide flag). Sorted
+    /// rows mirroring `ProjectTrack::color`/`hidden`; save overlays them
+    /// onto document tracks, load restores them with native-id
+    /// remapping, like the chord-follow table. No row = defaults.
+    track_visuals: RevisionedMutex<Vec<crate::project_contracts::TrackVisualContract>>,
     /// Metadata snapshots keyed by native undo depth for lyric-only changes.
     midi_lyric_history: std::sync::Mutex<Vec<MidiLyricHistoryEntry>>,
     chord_history: std::sync::Mutex<Vec<ChordHistoryEntry>>,

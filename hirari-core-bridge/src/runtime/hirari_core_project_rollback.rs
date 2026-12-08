@@ -400,6 +400,27 @@ impl HirariCore {
                 anyhow::bail!("failed to restore chord-follow state during project rollback");
             }
         }
+        {
+            // Same verbatim restore as chord-follow above: the capture
+            // document was built through the save overlay, and rollback
+            // ids are the document ids (no remap).
+            let visuals: Vec<crate::project_contracts::TrackVisualContract> = state
+                .document
+                .tracks
+                .iter()
+                .filter(|track| track.color.is_some() || track.hidden)
+                .map(|track| crate::project_contracts::TrackVisualContract {
+                    track_id: track.id,
+                    color: track.color,
+                    hidden: track.hidden,
+                })
+                .collect();
+            let visuals_json = serde_json::to_string(&visuals)
+                .map_err(|_| anyhow::anyhow!("track visual rollback state is malformed"))?;
+            if !self.restore_track_visuals_json(&visuals_json) {
+                anyhow::bail!("failed to restore track visual state during project rollback");
+            }
+        }
         *self
             .chord_history
             .lock()

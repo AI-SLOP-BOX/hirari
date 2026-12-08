@@ -151,6 +151,8 @@ pub(in crate::dawproject) fn build_tracks(
             record_armed: false,
             phase_invert: false,
             follow_chord_track: false,
+            color: None,
+            hidden: false,
             track_delay_samples: 0,
             volume_automation: Vec::new(),
             pan_automation: Vec::new(),

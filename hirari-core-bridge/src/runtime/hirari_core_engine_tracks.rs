@@ -415,6 +415,9 @@ impl HirariCore {
         if let Ok(mut followers) = self.chord_follow_tracks.lock() {
             followers.retain(|row| row.track_id != id);
         }
+        if let Ok(mut visuals) = self.track_visuals.lock() {
+            visuals.retain(|row| row.track_id != id);
+        }
         let mut detached_cues = Vec::new();
         let mut restore_main_monitor = false;
         if let Ok(mut control_room) = self.control_room.lock() {
@@ -532,6 +535,205 @@ impl HirariCore {
         serde_json::to_string(&result)
             .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
     }
+
+    // --- Track visuals (packed color + hide) ---
+    //
+    // A track opts into a color with `set_track_color` (packed
+    // `0x00RRGGBB`; anything above `MAX_TRACK_COLOR` is refused) and into
+    // being hidden with `set_track_hidden`. Both attributes are carried
+    // on the document track (`ProjectTrack::color` skip-if-none,
+    // `hidden` skip-if-false, so legacy files are byte-identical) via
+    // the sorted mirror table below, overlaid at save and restored with
+    // native-id remapping at load — the `TrackChordFollowContract`
+    // precedent. The native engine owns no such fields (the layout JSON
+    // carries neither, exactly like `follow_chord_track`), so this is
+    // purely a control-plane mirror: hide has no engine behavior change
+    // in this wave, and arrange filtering is the later UI wave.
+
+    fn track_visual_track_exists(&self, track_id: u32) -> bool {
+        if track_id == 0 {
+            return false;
+        }
+        let Ok(layout) =
+            serde_json::from_str::<serde_json::Value>(&self.get_project_layout_json())
+        else {
+            return false;
+        };
+        layout.as_array().is_some_and(|tracks| {
+            tracks.iter().any(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(track_id))
+            })
+        })
+    }
+
+    pub fn track_visuals_json(&self) -> String {
+        self.track_visuals
+            .lock()
+            .ok()
+            .and_then(|rows| serde_json::to_string(&*rows).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    /// Restores the visual table from document tracks at load/rollback
+    /// time. Rows are canonicalized to sorted, unique, non-default rows
+    /// (a row carrying neither a color nor `hidden` is dropped).
+    pub fn restore_track_visuals_json(&self, snapshot: &str) -> bool {
+        let Ok(mut rows) =
+            serde_json::from_str::<Vec<crate::project_contracts::TrackVisualContract>>(
+                snapshot,
+            )
+        else {
+            return false;
+        };
+        if rows.len() > 4096 {
+            return false;
+        }
+        let mut ids = HashSet::new();
+        if rows
+            .iter()
+            .any(|row| row.validate().is_err() || !ids.insert(row.track_id))
+        {
+            return false;
+        }
+        rows.retain(|row| row.color.is_some() || row.hidden);
+        rows.sort_by_key(|row| row.track_id);
+        let Ok(mut current) = self.track_visuals.lock() else {
+            return false;
+        };
+        *current = rows;
+        true
+    }
+
+    pub fn track_color(&self, track_id: u32) -> Option<u32> {
+        self.track_visuals.lock().ok().and_then(|rows| {
+            rows.iter()
+                .find(|row| row.track_id == track_id)
+                .and_then(|row| row.color)
+        })
+    }
+
+    pub fn track_hidden(&self, track_id: u32) -> bool {
+        self.track_visuals.lock().is_ok_and(|rows| {
+            rows.iter()
+                .any(|row| row.track_id == track_id && row.hidden)
+        })
+    }
+
+    fn set_track_color_checked(
+        &self,
+        track_id: u32,
+        color: u32,
+    ) -> Result<(), &'static str> {
+        if track_id == 0 {
+            return Err("invalid_track_id");
+        }
+        if color > crate::project_contracts::MAX_TRACK_COLOR {
+            return Err("invalid_track_color");
+        }
+        if !self.track_visual_track_exists(track_id) {
+            return Err("track_not_found");
+        }
+        let Ok(mut rows) = self.track_visuals.lock() else {
+            return Err("track_visual_state_unavailable");
+        };
+        if let Some(row) = rows.iter_mut().find(|row| row.track_id == track_id) {
+            row.color = Some(color);
+        } else {
+            rows.push(crate::project_contracts::TrackVisualContract {
+                track_id,
+                color: Some(color),
+                hidden: false,
+            });
+            rows.sort_by_key(|row| row.track_id);
+        }
+        Ok(())
+    }
+
+    pub fn set_track_color(&self, track_id: u32, color: u32) -> bool {
+        self.set_track_color_checked(track_id, color).is_ok()
+    }
+
+    pub fn set_track_color_diagnostic_json(&self, track_id: u32, color: u32) -> String {
+        match self.set_track_color_checked(track_id, color) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "set_track_color",
+                "track_id": track_id,
+                "color": color,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string(),
+        }
+    }
+
+    fn set_track_hidden_checked(
+        &self,
+        track_id: u32,
+        hidden: bool,
+    ) -> Result<(), &'static str> {
+        if track_id == 0 {
+            return Err("invalid_track_id");
+        }
+        if !self.track_visual_track_exists(track_id) {
+            return Err("track_not_found");
+        }
+        let Ok(mut rows) = self.track_visuals.lock() else {
+            return Err("track_visual_state_unavailable");
+        };
+        if hidden {
+            if let Some(row) = rows.iter_mut().find(|row| row.track_id == track_id) {
+                row.hidden = true;
+            } else {
+                rows.push(crate::project_contracts::TrackVisualContract {
+                    track_id,
+                    color: None,
+                    hidden: true,
+                });
+                rows.sort_by_key(|row| row.track_id);
+            }
+        } else if let Some(position) =
+            rows.iter().position(|row| row.track_id == track_id)
+        {
+            rows[position].hidden = false;
+            // A row with neither attribute left is the default: drop it
+            // so the table (and the saved document) stay minimal.
+            if rows[position].color.is_none() {
+                rows.remove(position);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_track_hidden(&self, track_id: u32, hidden: bool) -> bool {
+        self.set_track_hidden_checked(track_id, hidden).is_ok()
+    }
+
+    pub fn set_track_hidden_diagnostic_json(&self, track_id: u32, hidden: bool) -> String {
+        match self.set_track_hidden_checked(track_id, hidden) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "set_track_hidden",
+                "track_id": track_id,
+                "hidden": hidden,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string(),
+        }
+    }
+
     pub fn new_project(&self) {
         let _project_transaction = self
             .project_transaction
@@ -713,6 +915,8 @@ impl HirariCore {
         sections.clear();
         let mut followers = self.chord_follow_tracks.lock_recover();
         followers.clear();
+        let mut visuals = self.track_visuals.lock_recover();
+        visuals.clear();
         self.reset_markers();
     }
     pub fn duplicate_track(&self, id: u32) -> u32 {

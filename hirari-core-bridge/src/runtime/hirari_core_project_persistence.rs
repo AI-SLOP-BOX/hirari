@@ -489,6 +489,30 @@ impl HirariCore {
                 });
             }
         }
+        // Track visuals ride on the document tracks the same way; the
+        // core mirror is authoritative at save time (the native layout
+        // JSON carries neither attribute). Only existing tracks are
+        // overlaid, and a track with no row resets to the defaults so
+        // a legacy-loaded document resaves without the fields.
+        {
+            let visuals = self
+                .track_visuals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("track visual lock poisoned"))?
+                .clone();
+            for track in &mut document.tracks {
+                match visuals.iter().find(|row| row.track_id == track.id) {
+                    Some(row) => {
+                        track.color = row.color;
+                        track.hidden = row.hidden;
+                    }
+                    None => {
+                        track.color = None;
+                        track.hidden = false;
+                    }
+                }
+            }
+        }
         document.midi_events = self
             .midi_events
             .lock()

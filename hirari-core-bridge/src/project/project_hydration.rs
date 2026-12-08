@@ -71,6 +71,8 @@ impl ProjectDocument {
                 record_armed: track.record_armed,
                 phase_invert: track.phase_invert,
                 follow_chord_track: track.follow_chord_track,
+                color: track.color,
+                hidden: track.hidden,
                 track_delay_samples: track.track_delay_samples,
                 volume_automation: track.volume_automation.clone(),
                 pan_automation: track.pan_automation.clone(),

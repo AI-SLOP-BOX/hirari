@@ -669,6 +669,16 @@ impl ProjectDocument {
             {
                 bail!("track {} contains an invalid spatial position", track.id);
             }
+            // Packed `0x00RRGGBB` colors only: the setter and the mirror
+            // restore refuse anything above the bound, so admission must
+            // too or the document would save and then fail to reload.
+            // (`hidden` is a plain bool; every value is representable.)
+            if track
+                .color
+                .is_some_and(|color| color > crate::project_contracts::MAX_TRACK_COLOR)
+            {
+                bail!("track {} contains an invalid color", track.id);
+            }
             Self::native_track_type_code(&track.track_type)?;
         }
 

@@ -688,6 +688,43 @@ impl TrackChordFollowContract {
     }
 }
 
+/// Largest packed track color: `0x00RRGGBB`. The top byte is reserved
+/// (alpha / future flags), so a color above this bound is not representable
+/// and every admission path (live setter, mirror restore, document
+/// validation) refuses it instead of silently masking it.
+pub const MAX_TRACK_COLOR: u32 = 0x00FF_FFFF;
+
+/// One track's visual attributes: an optional packed `0x00RRGGBB` color
+/// and a hide flag. This is the control-plane mirror element for
+/// [`crate::project::ProjectTrack::color`] / `hidden`, mirroring
+/// [`TrackChordFollowContract`]: the document carries the attributes on
+/// the track itself (skip-if-none/false, so legacy files are
+/// byte-identical), while the running core keeps them in one sorted
+/// table that save overlays onto the document tracks and load restores
+/// with native-id remapping. No row means the defaults (`color: None`,
+/// `hidden: false`); the UI's palette-by-index fallback is unchanged.
+/// Hide is purely a document/mirror attribute in this wave — arrange
+/// filtering is a later UI wave, and the native engine is untouched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackVisualContract {
+    pub track_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+}
+
+impl TrackVisualContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.track_id == 0
+            || self.color.is_some_and(|color| color > MAX_TRACK_COLOR)
+        {
+            bail!("invalid track visual");
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
