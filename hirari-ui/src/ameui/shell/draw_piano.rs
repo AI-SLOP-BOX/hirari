@@ -89,6 +89,298 @@ pub(in crate::ameui) fn velocity_note_at(
     best.map(|(index, _)| index)
 }
 
+/// Which controller lane occupies the strip below the roll
+/// (round-13 F5 UI). Exactly ONE lane is visible at a time in this
+/// wave — there are no stacked lanes: the strip (sized by
+/// [`PIANO_VELOCITY_LANE`]) becomes the selected lane, with velocity
+/// remaining the default (today's lane).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ameui) enum PianoControllerLane {
+    Velocity,
+    PitchBend,
+    Mod,
+    Expression,
+}
+
+impl PianoControllerLane {
+    pub(in crate::ameui) const ALL: [Self; 4] =
+        [Self::Velocity, Self::PitchBend, Self::Mod, Self::Expression];
+
+    pub(in crate::ameui) fn label(self) -> &'static str {
+        match self {
+            Self::Velocity => "VELOCITY",
+            Self::PitchBend => "PITCHBEND",
+            Self::Mod => "MOD",
+            Self::Expression => "EXPRESSION",
+        }
+    }
+
+    /// Name used in commit feedback; CC lanes name their controller.
+    pub(in crate::ameui) fn commit_label(self) -> &'static str {
+        match self {
+            Self::Velocity => "VELOCITY",
+            Self::PitchBend => "PITCHBEND",
+            Self::Mod => "MOD CC1",
+            Self::Expression => "EXPRESSION CC11",
+        }
+    }
+
+    pub(in crate::ameui) fn kind(
+        self,
+    ) -> Option<hirari_core_bridge::project_contracts::ClipControllerKind> {
+        use hirari_core_bridge::project_contracts::ClipControllerKind;
+        match self {
+            Self::Velocity => None,
+            Self::PitchBend => Some(ClipControllerKind::PitchBend),
+            Self::Mod => Some(ClipControllerKind::Cc { number: 1 }),
+            Self::Expression => Some(ClipControllerKind::Cc { number: 11 }),
+        }
+    }
+
+    pub(in crate::ameui) fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|lane| *lane == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub(in crate::ameui) fn selector_action(self) -> &'static str {
+        match self {
+            Self::Velocity => "piano.controller_lane.velocity",
+            Self::PitchBend => "piano.controller_lane.pitchbend",
+            Self::Mod => "piano.controller_lane.mod_cc1",
+            Self::Expression => "piano.controller_lane.expression_cc11",
+        }
+    }
+}
+
+// Selected controller lane. Thread-local like the ghost-notes toggle
+// above (editor-local display choice, single UI thread); switching it
+// repaints via the feedback-set idiom at the selector site. Default
+// VELOCITY, i.e. today's lane.
+thread_local! {
+    static PIANO_CONTROLLER_LANE: std::cell::Cell<PianoControllerLane> =
+        const { std::cell::Cell::new(PianoControllerLane::Velocity) };
+    /// In-flight controller-lane stroke (preview only until release).
+    static PIANO_CONTROLLER_DRAG: std::cell::RefCell<Option<PianoControllerDrag>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::ameui) fn piano_controller_lane() -> PianoControllerLane {
+    PIANO_CONTROLLER_LANE.with(|cell| cell.get())
+}
+
+pub(in crate::ameui) fn set_piano_controller_lane(
+    lane: PianoControllerLane,
+) -> PianoControllerLane {
+    PIANO_CONTROLLER_LANE.with(|cell| cell.set(lane));
+    lane
+}
+
+/// One drawn point of a controller-lane stroke. `column_x` is the
+/// canvas-local pixel column it was drawn at: thinning keeps at most
+/// one point per column, and the commit merge drops pre-existing
+/// events in a touched column (see `apply_controller_stroke`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::ameui) struct PianoControllerStrokePoint {
+    pub(in crate::ameui) column_x: i32,
+    pub(in crate::ameui) beat: f64,
+    pub(in crate::ameui) value: i32,
+}
+
+/// In-flight click-drag in a controller lane (pitch bend / CC), held
+/// until release commits it as one whole-lane core replace. The
+/// velocity lane keeps its own live-note drag; this state serves the
+/// non-velocity lanes only.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoControllerDrag {
+    pub(in crate::ameui) track_id: u32,
+    pub(in crate::ameui) region_id: u32,
+    pub(in crate::ameui) lane: PianoControllerLane,
+    pub(in crate::ameui) last_x: f64,
+    pub(in crate::ameui) last_y: f64,
+    pub(in crate::ameui) points: Vec<PianoControllerStrokePoint>,
+}
+
+impl PianoControllerDrag {
+    pub(in crate::ameui) fn new(
+        track_id: u32,
+        region_id: u32,
+        lane: PianoControllerLane,
+        x: f64,
+        y: f64,
+        point: PianoControllerStrokePoint,
+    ) -> Self {
+        Self {
+            track_id,
+            region_id,
+            lane,
+            last_x: x,
+            last_y: y,
+            points: vec![point],
+        }
+    }
+}
+
+pub(in crate::ameui) fn piano_controller_drag_snapshot() -> Option<PianoControllerDrag> {
+    PIANO_CONTROLLER_DRAG.with(|cell| cell.borrow().clone())
+}
+
+pub(in crate::ameui) fn begin_piano_controller_drag(drag: PianoControllerDrag) {
+    PIANO_CONTROLLER_DRAG.with(|cell| *cell.borrow_mut() = Some(drag));
+}
+
+pub(in crate::ameui) fn take_piano_controller_drag() -> Option<PianoControllerDrag> {
+    PIANO_CONTROLLER_DRAG.with(|cell| cell.borrow_mut().take())
+}
+
+pub(in crate::ameui) fn with_piano_controller_drag<R>(
+    f: impl FnOnce(&mut PianoControllerDrag) -> R,
+) -> Option<R> {
+    PIANO_CONTROLLER_DRAG.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
+/// Region scope for the controller lane painted under the roll.
+///
+/// Scoping decision (round-13 F5 UI): the roll itself is
+/// track-scoped, not clip-scoped — `draw_piano` and the pointer
+/// filters only ever match `track_id`, so notes from several
+/// `region_id`s (and legacy track-scoped notes with `region_id == 0`)
+/// coexist in one roll and are edited across regions. The lane
+/// follows the notes: it is the track lane, `region_id == 0`.
+/// Clip-bound lanes (`region_id > 0`) exist in core for a future
+/// clip-scoped roll; this roll does not narrow to one clip, so it
+/// must not paint or overwrite a single clip's lane either.
+pub(in crate::ameui) fn piano_controller_lane_region(notes: &[PianoNote], track_id: u32) -> u32 {
+    let _ = (notes, track_id);
+    0
+}
+
+/// Lane span shared by the velocity geometry: `(top_y, travel_px)`
+/// with the same 4px padding the velocity helpers use.
+fn controller_lane_span(canvas_height: f32) -> (f32, f32) {
+    const PAD: f32 = 4.0;
+    let top = canvas_height - PIANO_VELOCITY_LANE + PAD;
+    let travel = (PIANO_VELOCITY_LANE - 2.0 * PAD).max(1.0);
+    (top, travel)
+}
+
+/// Lane y for a CC value (0 at the lane bottom, 127 at the top) — the
+/// velocity-bar mapping, so a CC lane and the velocity lane share one
+/// geometry.
+pub(in crate::ameui) fn lane_y_for_cc(canvas_height: f32, value: i32) -> f32 {
+    let (top, travel) = controller_lane_span(canvas_height);
+    top + (1.0 - value.clamp(0, 127) as f32 / 127.0) * travel
+}
+
+/// CC value a lane y maps to (the velocity inverse).
+pub(in crate::ameui) fn cc_at_lane_y(canvas_height: f32, y: f32) -> i32 {
+    i32::from(velocity_at_lane_y(canvas_height, y))
+}
+
+/// Lane y for a signed pitch-bend value: center-zero, `-8192` at the
+/// lane bottom, `+8191` a hair below the top (one LSB short of the
+/// exact top, keeping 0 at the exact center).
+pub(in crate::ameui) fn lane_y_for_pitch_bend(canvas_height: f32, value: i32) -> f32 {
+    let (top, travel) = controller_lane_span(canvas_height);
+    let normalized = value.clamp(-8192, 8191) as f32 / 8192.0 * 0.5 + 0.5;
+    top + (1.0 - normalized) * travel
+}
+
+/// Pitch-bend value a lane y maps to (inverse of
+/// `lane_y_for_pitch_bend`).
+pub(in crate::ameui) fn pitch_bend_at_lane_y(canvas_height: f32, y: f32) -> i32 {
+    let (top, travel) = controller_lane_span(canvas_height);
+    let normalized = (1.0 - (y - top) / travel).clamp(0.0, 1.0);
+    ((normalized * 2.0 - 1.0) * 8192.0)
+        .round()
+        .clamp(-8192.0, 8191.0) as i32
+}
+
+/// Lane y for `value` on `lane` (velocity values ride the CC mapping).
+pub(in crate::ameui) fn controller_lane_y(
+    canvas_height: f32,
+    lane: PianoControllerLane,
+    value: i32,
+) -> f32 {
+    match lane {
+        PianoControllerLane::PitchBend => lane_y_for_pitch_bend(canvas_height, value),
+        PianoControllerLane::Velocity
+        | PianoControllerLane::Mod
+        | PianoControllerLane::Expression => lane_y_for_cc(canvas_height, value),
+    }
+}
+
+/// Lane value at a pointer y on `lane`.
+pub(in crate::ameui) fn controller_value_at_lane_y(
+    canvas_height: f32,
+    lane: PianoControllerLane,
+    y: f32,
+) -> i32 {
+    match lane {
+        PianoControllerLane::PitchBend => pitch_bend_at_lane_y(canvas_height, y),
+        PianoControllerLane::Velocity
+        | PianoControllerLane::Mod
+        | PianoControllerLane::Expression => cc_at_lane_y(canvas_height, y),
+    }
+}
+
+/// Value the flat baseline paints at for `lane`: pitch-bend center
+/// zero, CC/velocity zero. An empty lane draws this baseline across
+/// the roll width so the lane still reads as present.
+pub(in crate::ameui) fn controller_lane_baseline_value(_lane: PianoControllerLane) -> i32 {
+    0
+}
+
+/// Converts stroke points (beat domain) to lane contracts (sample
+/// domain) through `beats_to_samples`.
+pub(in crate::ameui) fn controller_stroke_events(
+    points: &[PianoControllerStrokePoint],
+    track_id: u32,
+    region_id: u32,
+    kind: hirari_core_bridge::project_contracts::ClipControllerKind,
+    beats_to_samples: impl Fn(f64) -> u64,
+) -> Vec<hirari_core_bridge::project_contracts::ClipControllerEventContract> {
+    points
+        .iter()
+        .map(
+            |point| hirari_core_bridge::project_contracts::ClipControllerEventContract {
+                track_id,
+                region_id,
+                kind,
+                sample: beats_to_samples(point.beat.max(0.0)),
+                value: point.value,
+            },
+        )
+        .collect()
+}
+
+/// Merges a drawn stroke into the lane's existing events for the
+/// whole-lane replace: existing events whose pixel column was
+/// touched by the stroke are overwritten (dropped), untouched
+/// events survive, and stroke events win on an exact sample too.
+/// Sorted by sample, at most one event per sample.
+pub(in crate::ameui) fn apply_controller_stroke(
+    existing: Vec<hirari_core_bridge::project_contracts::ClipControllerEventContract>,
+    stroke_events: Vec<hirari_core_bridge::project_contracts::ClipControllerEventContract>,
+    stroke_columns: &[i32],
+    column_for_existing: impl Fn(
+        &hirari_core_bridge::project_contracts::ClipControllerEventContract,
+    ) -> i32,
+) -> Vec<hirari_core_bridge::project_contracts::ClipControllerEventContract> {
+    let mut by_sample = std::collections::BTreeMap::<
+        u64,
+        hirari_core_bridge::project_contracts::ClipControllerEventContract,
+    >::new();
+    for event in existing {
+        if !stroke_columns.contains(&column_for_existing(&event)) {
+            by_sample.insert(event.sample, event);
+        }
+    }
+    for event in stroke_events {
+        by_sample.insert(event.sample, event);
+    }
+    by_sample.into_values().collect()
+}
+
 /// Font size for the pitch-row and bar-number overlay labels.
 pub(in crate::ameui) const PIANO_LABEL_FONT_SIZE: f32 = 9.0;
 /// Height of the dark backing pill behind an overlay label. The width is
@@ -538,9 +830,9 @@ impl HirariAmeApp {
                 None,
             );
         }
-        // Velocity controller lane: one bar per note start, height maps
-        // velocity. Dragging in the lane writes the notes live (the classic
-        // key-editor controller lane) and one replace-commits on release.
+        // Controller lane strip: velocity (one bar per note start,
+        // drag writes notes live and one replace-commits on release)
+        // or the selected pitch-bend/CC lane below — never both.
         let lane_top = y0 + f64::from(bounds.height) - lane_height;
         // Lane surface + divider.
         scene.fill(
@@ -557,57 +849,199 @@ impl HirariAmeApp {
             None,
             &Line::new((x0, lane_top), (x0 + width, lane_top)),
         );
-        let selected = self.selected_note.get();
-        for (global_index, note) in notes.iter().enumerate() {
-            if note.track_id != track_id || (drum && !(35..=81).contains(&note.pitch)) {
-                continue;
+        // Exactly one controller lane occupies this strip at a time
+        // (no stacked lanes this wave): velocity by default, or the
+        // pitch-bend / CC lane selected in the piano toolbar.
+        let selected_lane = piano_controller_lane();
+        if selected_lane == PianoControllerLane::Velocity {
+            let selected = self.selected_note.get();
+            for (global_index, note) in notes.iter().enumerate() {
+                if note.track_id != track_id || (drum && !(35..=81).contains(&note.pitch)) {
+                    continue;
+                }
+                if note.velocity == 0 {
+                    continue;
+                }
+                let x = x_for_beat(note.start_beat);
+                if x < x0 - 6.0 || x > x0 + width + 6.0 {
+                    continue;
+                }
+                let top_y = f64::from(lane_y_for_velocity(
+                    f64::from(bounds.height) as f32,
+                    note.velocity,
+                )) + y0;
+                let is_selected =
+                    selected == Some(global_index) || multi_notes.contains(&global_index);
+                let bar_alpha = if is_selected { 235_u8 } else { 150_u8 };
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    themed(context.theme().accent, bar_alpha),
+                    None,
+                    &RoundedRect::new(x - 1.5, top_y, x + 1.5, y0 + height - 2.0, 1.0),
+                );
+                // A cap dot marks the exact velocity value like a fader tip.
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    themed(context.theme().accent, 255),
+                    None,
+                    &Circle::new((x, top_y), if is_selected { 2.4 } else { 1.8 }),
+                );
             }
-            if note.velocity == 0 {
-                continue;
-            }
-            let x = x_for_beat(note.start_beat);
-            if x < x0 - 6.0 || x > x0 + width + 6.0 {
-                continue;
-            }
-            let top_y = f64::from(lane_y_for_velocity(
-                f64::from(bounds.height) as f32,
-                note.velocity,
-            )) + y0;
-            let is_selected = selected == Some(global_index) || multi_notes.contains(&global_index);
-            let bar_alpha = if is_selected { 235_u8 } else { 150_u8 };
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                themed(context.theme().accent, bar_alpha),
+            context.draw_text_in_rect(
+                scene,
+                &bounds,
+                if self.piano_velocity_drag.is_some() {
+                    "VEL · DRAG"
+                } else {
+                    "VELOCITY"
+                },
+                x0 + 4.0,
+                y0 + height - 12.0,
+                64.0,
+                11.0,
+                8.5,
+                context.theme().secondary_text,
                 None,
-                &RoundedRect::new(x - 1.5, top_y, x + 1.5, y0 + height - 2.0, 1.0),
+                CanvasTextVAlign::Top,
             );
-            // A cap dot marks the exact velocity value like a fader tip.
-            scene.fill(
-                Fill::NonZero,
+        } else if let Some(kind) = selected_lane.kind() {
+            // Pitch-bend / CC lane: the track-scoped core lane (see
+            // `piano_controller_lane_region`), merged with the
+            // in-flight stroke preview so the drag reads live before
+            // the release commit.
+            let region_id = piano_controller_lane_region(&notes, track_id);
+            let canvas_height = bounds.height;
+            let active_drag = piano_controller_drag_snapshot().filter(|drag| {
+                drag.track_id == track_id
+                    && drag.region_id == region_id
+                    && drag.lane == selected_lane
+            });
+            let mut events = self
+                .core
+                .as_ref()
+                .map(|core| core.clip_controller_events_lane(track_id, region_id, kind))
+                .unwrap_or_default();
+            if let (Some(drag), Some(core)) = (&active_drag, &self.core) {
+                let stroke_events =
+                    controller_stroke_events(&drag.points, track_id, region_id, kind, |beat| {
+                        core.beats_to_samples(beat)
+                    });
+                let stroke_columns: Vec<i32> =
+                    drag.points.iter().map(|point| point.column_x).collect();
+                events = apply_controller_stroke(events, stroke_events, &stroke_columns, |event| {
+                    geometry
+                        .x_for_beat(core.samples_to_beats(event.sample) as f32)
+                        .round() as i32
+                });
+            }
+            // Flat baseline across the roll width (bend center zero /
+            // CC zero): an empty lane still reads as a lane.
+            let baseline_y = y0
+                + f64::from(controller_lane_y(
+                    canvas_height,
+                    selected_lane,
+                    controller_lane_baseline_value(selected_lane),
+                ));
+            scene.stroke(
+                &Stroke::new(1.0),
                 Affine::IDENTITY,
-                themed(context.theme().accent, 255),
+                themed(context.theme().secondary_text, 150),
                 None,
-                &Circle::new((x, top_y), if is_selected { 2.4 } else { 1.8 }),
+                &Line::new((x0, baseline_y), (x0 + width, baseline_y)),
+            );
+            // Event points: CC lanes use the velocity-bar idiom (bar
+            // from the value down to the lane floor plus a cap dot);
+            // pitch bend draws a dot per point. A step line then joins
+            // the points (horizontal hold, vertical jump).
+            let mut points: Vec<(f64, f64)> = Vec::new();
+            if let Some(core) = &self.core {
+                for event in &events {
+                    let beat = core.samples_to_beats(event.sample) as f32;
+                    let x = x_for_beat(beat);
+                    if x < x0 - 6.0 || x > x0 + width + 6.0 {
+                        continue;
+                    }
+                    let y = y0
+                        + f64::from(controller_lane_y(canvas_height, selected_lane, event.value));
+                    points.push((x, y));
+                    if selected_lane == PianoControllerLane::PitchBend {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            themed(context.theme().accent, 255),
+                            None,
+                            &Circle::new((x, y), 2.0),
+                        );
+                    } else {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            themed(context.theme().accent, 150),
+                            None,
+                            &RoundedRect::new(x - 1.5, y, x + 1.5, y0 + height - 2.0, 1.0),
+                        );
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            themed(context.theme().accent, 255),
+                            None,
+                            &Circle::new((x, y), 1.8),
+                        );
+                    }
+                }
+            }
+            if !points.is_empty() {
+                let step_line = Stroke::new(1.5);
+                let mut previous = points[0];
+                for current in &points[1..] {
+                    // Horizontal hold at the previous value, then the
+                    // vertical jump to this event's value.
+                    scene.stroke(
+                        &step_line,
+                        Affine::IDENTITY,
+                        themed(context.theme().accent, 220),
+                        None,
+                        &Line::new((previous.0, previous.1), (current.0, previous.1)),
+                    );
+                    scene.stroke(
+                        &step_line,
+                        Affine::IDENTITY,
+                        themed(context.theme().accent, 220),
+                        None,
+                        &Line::new((current.0, previous.1), (current.0, current.1)),
+                    );
+                    previous = *current;
+                }
+                let last = points[points.len() - 1];
+                scene.stroke(
+                    &step_line,
+                    Affine::IDENTITY,
+                    themed(context.theme().accent, 220),
+                    None,
+                    &Line::new((last.0, last.1), (x0 + width, last.1)),
+                );
+            }
+            let lane_label = if active_drag.is_some() {
+                format!("{} · DRAG", selected_lane.commit_label())
+            } else {
+                selected_lane.commit_label().to_owned()
+            };
+            context.draw_text_in_rect(
+                scene,
+                &bounds,
+                &lane_label,
+                x0 + 4.0,
+                y0 + height - 12.0,
+                128.0,
+                11.0,
+                8.5,
+                context.theme().secondary_text,
+                None,
+                CanvasTextVAlign::Top,
             );
         }
-        context.draw_text_in_rect(
-            scene,
-            &bounds,
-            if self.piano_velocity_drag.is_some() {
-                "VEL · DRAG"
-            } else {
-                "VELOCITY"
-            },
-            x0 + 4.0,
-            y0 + height - 12.0,
-            64.0,
-            11.0,
-            8.5,
-            context.theme().secondary_text,
-            None,
-            CanvasTextVAlign::Top,
-        );
         // Live Shift-marquee rectangle over the roll.
         if let Some((x1, y1, x2, y2)) = self.piano_marquee {
             let marquee = Rect::new(
@@ -849,5 +1283,190 @@ mod tests {
         assert_eq!(piano_bar_labels(&bars, 16.0, 2.0), vec![(0.0, 1), (8.0, 3)]);
         // A degenerate scale keeps only the first bar.
         assert_eq!(piano_bar_labels(&bars, 16.0, 0.0), vec![(0.0, 1)]);
+    }
+
+    #[test]
+    fn pitch_bend_lane_mapping_is_center_zero_and_round_trips() {
+        // Canvas 200px: lane top span is y=164 (200 - 40 + 4 pad) with
+        // 32px of travel, so center zero sits at y=180.
+        assert_eq!(lane_y_for_pitch_bend(200.0, 0), 180.0);
+        assert_eq!(pitch_bend_at_lane_y(200.0, 180.0), 0);
+        assert_eq!(pitch_bend_at_lane_y(200.0, 164.0), 8191);
+        assert_eq!(pitch_bend_at_lane_y(200.0, 196.0), -8192);
+        for value in [-8192, -4096, -1, 0, 1, 4096, 8191] {
+            let y = lane_y_for_pitch_bend(200.0, value);
+            assert_eq!(
+                pitch_bend_at_lane_y(200.0, y),
+                value,
+                "bend {value} must round-trip through y={y}"
+            );
+        }
+        // Out-of-range values clamp to the bend extremes.
+        assert_eq!(
+            lane_y_for_pitch_bend(200.0, 99_999),
+            lane_y_for_pitch_bend(200.0, 8191)
+        );
+        assert_eq!(pitch_bend_at_lane_y(200.0, -50.0), 8191);
+        assert_eq!(pitch_bend_at_lane_y(200.0, 500.0), -8192);
+    }
+
+    #[test]
+    fn cc_lane_mapping_matches_velocity_lane_mapping() {
+        for value in [0u8, 1, 64, 126, 127] {
+            assert_eq!(
+                lane_y_for_cc(200.0, i32::from(value)),
+                lane_y_for_velocity(200.0, value),
+                "CC {value} must share the velocity geometry"
+            );
+        }
+        for y in [164.0f32, 180.0, 196.0, 170.5] {
+            assert_eq!(
+                cc_at_lane_y(200.0, y),
+                i32::from(velocity_at_lane_y(200.0, y))
+            );
+            assert_eq!(
+                controller_value_at_lane_y(200.0, PianoControllerLane::Mod, y),
+                cc_at_lane_y(200.0, y)
+            );
+            assert_eq!(
+                controller_value_at_lane_y(200.0, PianoControllerLane::PitchBend, y),
+                pitch_bend_at_lane_y(200.0, y)
+            );
+        }
+        // Baselines: bend center, CC zero at the lane floor.
+        assert_eq!(
+            controller_lane_y(200.0, PianoControllerLane::PitchBend, 0),
+            180.0
+        );
+        assert_eq!(controller_lane_y(200.0, PianoControllerLane::Mod, 0), 196.0);
+        assert_eq!(
+            controller_lane_baseline_value(PianoControllerLane::PitchBend),
+            0
+        );
+        assert_eq!(
+            controller_lane_baseline_value(PianoControllerLane::Expression),
+            0
+        );
+    }
+
+    #[test]
+    fn controller_lane_kinds_and_selector_cycle_cover_all_lanes() {
+        use hirari_core_bridge::project_contracts::ClipControllerKind;
+        assert_eq!(PianoControllerLane::Velocity.kind(), None);
+        assert_eq!(
+            PianoControllerLane::PitchBend.kind(),
+            Some(ClipControllerKind::PitchBend)
+        );
+        assert_eq!(
+            PianoControllerLane::Mod.kind(),
+            Some(ClipControllerKind::Cc { number: 1 })
+        );
+        assert_eq!(
+            PianoControllerLane::Expression.kind(),
+            Some(ClipControllerKind::Cc { number: 11 })
+        );
+        assert_eq!(PianoControllerLane::Velocity.label(), "VELOCITY");
+        assert_eq!(PianoControllerLane::PitchBend.label(), "PITCHBEND");
+        assert_eq!(PianoControllerLane::Mod.label(), "MOD");
+        assert_eq!(PianoControllerLane::Expression.label(), "EXPRESSION");
+        assert_eq!(PianoControllerLane::Mod.commit_label(), "MOD CC1");
+        assert_eq!(
+            PianoControllerLane::Expression.commit_label(),
+            "EXPRESSION CC11"
+        );
+        // The cycle walks every lane once and wraps to velocity.
+        let mut lane = PianoControllerLane::Velocity;
+        for expected in [
+            PianoControllerLane::PitchBend,
+            PianoControllerLane::Mod,
+            PianoControllerLane::Expression,
+            PianoControllerLane::Velocity,
+        ] {
+            lane = lane.next();
+            assert_eq!(lane, expected);
+        }
+    }
+
+    #[test]
+    fn controller_lane_selection_set_and_cycle_restore() {
+        let before = piano_controller_lane();
+        assert_eq!(
+            set_piano_controller_lane(PianoControllerLane::PitchBend),
+            PianoControllerLane::PitchBend
+        );
+        assert_eq!(piano_controller_lane(), PianoControllerLane::PitchBend);
+        assert_eq!(
+            set_piano_controller_lane(piano_controller_lane().next()),
+            PianoControllerLane::Mod,
+            "cycling advances to the next lane"
+        );
+        assert_eq!(piano_controller_lane(), PianoControllerLane::Mod);
+        set_piano_controller_lane(before);
+        assert_eq!(piano_controller_lane(), before);
+    }
+
+    #[test]
+    fn controller_lane_region_is_track_scoped_like_the_roll_notes() {
+        // One clip-looking region, several regions, legacy zero: the
+        // roll edits the track across all of them, so the lane is
+        // always the track lane (region 0).
+        let mut single = piano_note(4, 60);
+        single.region_id = 9;
+        assert_eq!(piano_controller_lane_region(&[single], 4), 0);
+        let mut other = piano_note(4, 62);
+        other.region_id = 12;
+        let mut scoped = piano_note(4, 64);
+        scoped.region_id = 9;
+        assert_eq!(piano_controller_lane_region(&[scoped, other], 4), 0);
+        assert_eq!(piano_controller_lane_region(&[piano_note(4, 60)], 4), 0);
+        assert_eq!(piano_controller_lane_region(&[], 4), 0);
+        // Other tracks' notes do not change the scoping either.
+        let mut foreign = piano_note(7, 60);
+        foreign.region_id = 9;
+        assert_eq!(piano_controller_lane_region(&[foreign], 4), 0);
+    }
+
+    #[test]
+    fn apply_controller_stroke_overwrites_touched_columns_only() {
+        use hirari_core_bridge::project_contracts::{
+            ClipControllerEventContract, ClipControllerKind,
+        };
+        let event = |sample: u64, value: i32| ClipControllerEventContract {
+            track_id: 1,
+            region_id: 0,
+            kind: ClipControllerKind::Cc { number: 1 },
+            sample,
+            value,
+        };
+        // Existing points at columns 0, 1, 2 (sample/1000). The stroke
+        // touches columns 1 and 3: column 1 is overwritten, 0 and 2
+        // survive, 3 is added.
+        let merged = apply_controller_stroke(
+            vec![event(0, 10), event(1_000, 20), event(2_000, 30)],
+            vec![event(1_000, 99), event(3_000, 40)],
+            &[1, 3],
+            |existing| (existing.sample / 1_000) as i32,
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|event| (event.sample, event.value))
+                .collect::<Vec<_>>(),
+            vec![(0, 10), (1_000, 99), (2_000, 30), (3_000, 40)]
+        );
+        // An empty stroke leaves the lane untouched (sorted deduped).
+        let untouched = apply_controller_stroke(
+            vec![event(2_000, 30), event(0, 10), event(0, 11)],
+            Vec::new(),
+            &[],
+            |_| 999,
+        );
+        assert_eq!(
+            untouched
+                .iter()
+                .map(|event| (event.sample, event.value))
+                .collect::<Vec<_>>(),
+            vec![(0, 11), (2_000, 30)]
+        );
     }
 }

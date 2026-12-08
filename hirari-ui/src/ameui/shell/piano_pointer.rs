@@ -1,10 +1,127 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use super::draw_piano::{
-    velocity_at_lane_y, velocity_bar_x, velocity_note_at, PIANO_VELOCITY_LANE,
+    apply_controller_stroke, begin_piano_controller_drag, controller_stroke_events,
+    controller_value_at_lane_y, piano_controller_lane, piano_controller_lane_region,
+    take_piano_controller_drag, velocity_at_lane_y, velocity_bar_x, velocity_note_at,
+    with_piano_controller_drag, PianoControllerDrag, PianoControllerLane,
+    PianoControllerStrokePoint, PIANO_VELOCITY_LANE,
 };
 use crate::ameui::*;
 
+/// Inserts (or replaces) one stroke point, keeping the stroke sorted
+/// by pixel column — at most one point per x-pixel column (the
+/// thinning rule: a later pass through a column overwrites it).
+fn push_controller_stroke_point(
+    points: &mut Vec<PianoControllerStrokePoint>,
+    point: PianoControllerStrokePoint,
+) {
+    if let Some(existing) = points
+        .iter_mut()
+        .find(|existing| existing.column_x == point.column_x)
+    {
+        *existing = point;
+        return;
+    }
+    let at = points.partition_point(|existing| existing.column_x < point.column_x);
+    points.insert(at, point);
+}
+
+/// Extends an in-flight controller stroke to a new pointer position:
+/// every pixel column between the last position and this one gets a
+/// point (y interpolated, like the velocity lane painting every note
+/// bar it passes), then the exact endpoint overwrites its column.
+fn extend_controller_drag(
+    drag: &mut PianoControllerDrag,
+    geometry: &PianoRollGeometry,
+    canvas_height: f32,
+    x: f64,
+    y: f64,
+) {
+    let start_x = drag.last_x;
+    let start_y = drag.last_y;
+    let start_column = start_x.round().max(0.0) as i32;
+    let end_column = x.round().max(0.0) as i32;
+    if end_column != start_column {
+        let direction = (end_column - start_column).signum();
+        // One point per column, but a huge jump steps coarser so a
+        // single Moved event cannot mint unbounded points.
+        let step = (((end_column - start_column).abs() + 4095) / 4096).max(1);
+        let mut column = start_column + direction * step;
+        while (direction > 0 && column < end_column) || (direction < 0 && column > end_column) {
+            let progress = if x == start_x {
+                1.0
+            } else {
+                ((f64::from(column) - start_x) / (x - start_x)).clamp(0.0, 1.0)
+            };
+            let interp_y = start_y + (y - start_y) * progress;
+            push_controller_stroke_point(
+                &mut drag.points,
+                PianoControllerStrokePoint {
+                    column_x: column,
+                    beat: f64::from(geometry.beat_at_x(column as f32)),
+                    value: controller_value_at_lane_y(canvas_height, drag.lane, interp_y as f32),
+                },
+            );
+            column += direction * step;
+        }
+    }
+    push_controller_stroke_point(
+        &mut drag.points,
+        PianoControllerStrokePoint {
+            column_x: end_column,
+            beat: f64::from(geometry.beat_at_x(end_column as f32)),
+            value: controller_value_at_lane_y(canvas_height, drag.lane, y as f32),
+        },
+    );
+    drag.last_x = x;
+    drag.last_y = y;
+}
+
 impl HirariAmeApp {
+    /// Commits one finished controller stroke: merges it over the
+    /// lane's existing events (touched columns overwritten, the rest
+    /// preserved) and replaces the whole lane in core. The core
+    /// setter is a hitpoint-style NON-undo mirror write (no engine
+    /// controller store anchors an undo entry), so this must never
+    /// claim undo — the status says "(not undoable)" outright.
+    fn commit_controller_drag(&mut self, drag: PianoControllerDrag) {
+        let Some(kind) = drag.lane.kind() else {
+            return;
+        };
+        let point_count = drag.points.len();
+        let label = drag.lane.commit_label();
+        let Some(core) = self.core.clone() else {
+            self.status.set(format!("{label} FAILED"));
+            return;
+        };
+        if drag.track_id == 0 || point_count == 0 {
+            self.status.set(format!("{label} FAILED"));
+            return;
+        }
+        let existing = core.clip_controller_events_lane(drag.track_id, drag.region_id, kind);
+        let stroke_events =
+            controller_stroke_events(&drag.points, drag.track_id, drag.region_id, kind, |beat| {
+                core.beats_to_samples(beat)
+            });
+        let stroke_columns: Vec<i32> = drag.points.iter().map(|point| point.column_x).collect();
+        let geometry = self.piano_geometry;
+        let events = apply_controller_stroke(existing, stroke_events, &stroke_columns, |event| {
+            geometry
+                .x_for_beat(core.samples_to_beats(event.sample) as f32)
+                .round() as i32
+        });
+        let report_status = self.status.clone();
+        if engine_checked(
+            core.set_clip_controller_events(drag.track_id, drag.region_id, kind, events),
+            label,
+            move |msg| report_status.set(msg),
+        ) {
+            self.status.set(format!(
+                "{label} APPLIED (not undoable): {point_count} POINTS"
+            ));
+        }
+    }
+
     /// Piano-roll gestures: press a note to move it (right edge resizes),
     /// press empty space to add one, drag to preview, release to commit.
     /// The arrange edit lock holds edits here too (selection only).
@@ -36,6 +153,36 @@ impl HirariAmeApp {
                 if in_lane {
                     let canvas_height = self.piano_canvas_height;
                     if self.arrange_locked.get() {
+                        return true;
+                    }
+                    // Pitch-bend/CC lane selected: press-and-drag draws
+                    // a stroke (previewed live, committed whole-lane on
+                    // release — see `commit_controller_drag`). No note
+                    // hit test: the lane draws anywhere in the strip.
+                    let lane = piano_controller_lane();
+                    if lane != PianoControllerLane::Velocity {
+                        if track_id == 0 {
+                            return false;
+                        }
+                        let notes = self.piano_notes.get();
+                        let region_id = piano_controller_lane_region(&notes, track_id);
+                        let column_x = event.x.round().max(0.0) as i32;
+                        begin_piano_controller_drag(PianoControllerDrag::new(
+                            track_id,
+                            region_id,
+                            lane,
+                            event.x,
+                            event.y,
+                            PianoControllerStrokePoint {
+                                column_x,
+                                beat: f64::from(geometry.beat_at_x(column_x as f32)),
+                                value: controller_value_at_lane_y(
+                                    canvas_height,
+                                    lane,
+                                    event.y as f32,
+                                ),
+                            },
+                        ));
                         return true;
                     }
                     let notes = self.piano_notes.get();
@@ -208,6 +355,19 @@ impl HirariAmeApp {
                     *last_x = event.x;
                     return true;
                 }
+                if with_piano_controller_drag(|drag| {
+                    extend_controller_drag(
+                        drag,
+                        &geometry,
+                        self.piano_canvas_height,
+                        event.x,
+                        event.y,
+                    );
+                })
+                .is_some()
+                {
+                    return true;
+                }
                 let Some(edit) = self.piano_edit.as_mut() else {
                     return false;
                 };
@@ -225,6 +385,10 @@ impl HirariAmeApp {
                 true
             }
             CanvasPointerPhase::Up => {
+                if let Some(drag) = take_piano_controller_drag() {
+                    self.commit_controller_drag(drag);
+                    return true;
+                }
                 if let Some((_, _)) = self.piano_velocity_drag.take() {
                     let notes = self.piano_notes.get();
                     self.replace_notes(notes);
@@ -277,6 +441,9 @@ impl HirariAmeApp {
                 true
             }
             CanvasPointerPhase::Cancelled => {
+                // A cancelled stroke discards its preview; nothing was
+                // committed yet, so the core lane stays untouched.
+                let _ = take_piano_controller_drag();
                 if self.piano_velocity_drag.take().is_some() {
                     if let Some(core) = self.core.clone() {
                         republish_notes_from_engine(&core, &self.piano_notes);
@@ -336,5 +503,91 @@ mod tests {
             revision_before.wrapping_add(1),
             "the piano scene revision must bump in lockstep"
         );
+    }
+
+    #[test]
+    fn controller_lane_drag_commits_on_release_and_cancel_discards() {
+        use hirari_core_bridge::project_contracts::ClipControllerKind;
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        app.piano_track.set(track);
+        // 10px per beat; the 200px canvas puts the lane at y>160 with
+        // its span at y=164..=196 (bend center 180).
+        app.piano_geometry = PianoRollGeometry {
+            px_per_beat: 10.0,
+            px_per_pitch: 10.0,
+            top_pitch: 72,
+            bottom_pitch: 60,
+        };
+        app.piano_canvas_height = 200.0;
+        let lane_before = piano_controller_lane();
+        crate::ameui::shell::draw_piano::set_piano_controller_lane(PianoControllerLane::PitchBend);
+
+        // Stroke: center (beat 0) -> lane top (beat 5) -> lane bottom
+        // (beat 10). Nothing reaches the core lane until release.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 0.0, 180.0)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 50.0, 164.0)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 100.0, 196.0)));
+        assert!(
+            core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+                .is_empty(),
+            "the stroke is preview-only until release commits it"
+        );
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 100.0, 196.0)));
+
+        let events = core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend);
+        assert!(!events.is_empty(), "release must commit the stroke points");
+        assert!(
+            core.clip_controller_events_json().contains("pitch_bend"),
+            "the committed lane must serialize into the core lane JSON"
+        );
+        let at_beat = |beat: f64| {
+            events
+                .iter()
+                .find(|event| (core.samples_to_beats(event.sample) - beat).abs() < 0.01)
+        };
+        assert_eq!(
+            at_beat(0.0).map(|event| event.value),
+            Some(0),
+            "beat 0 was drawn at bend center"
+        );
+        assert_eq!(
+            at_beat(5.0).map(|event| event.value),
+            Some(8191),
+            "beat 5 was drawn at the lane top"
+        );
+        assert_eq!(
+            at_beat(10.0).map(|event| event.value),
+            Some(-8192),
+            "beat 10 was drawn at the lane bottom"
+        );
+        // Honest feedback: kind + point count, explicitly not undoable.
+        let status = app.status.get();
+        assert!(
+            status.starts_with("PITCHBEND APPLIED (not undoable):"),
+            "commit feedback must name the lane and disclaim undo: {status:?}"
+        );
+        assert!(
+            crate::ameui::shell::draw_piano::piano_controller_drag_snapshot().is_none(),
+            "the drag state must clear on release"
+        );
+
+        // A second stroke that is cancelled must not touch the lane.
+        let committed = events.len();
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 0.0, 180.0)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 20.0, 164.0)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Cancelled, 20.0, 164.0)));
+        assert_eq!(
+            core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+                .len(),
+            committed,
+            "a cancelled stroke must discard its preview uncommitted"
+        );
+        assert!(crate::ameui::shell::draw_piano::piano_controller_drag_snapshot().is_none());
+
+        crate::ameui::shell::draw_piano::set_piano_controller_lane(lane_before);
     }
 }

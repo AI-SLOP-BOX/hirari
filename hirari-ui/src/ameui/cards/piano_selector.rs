@@ -127,6 +127,93 @@ impl HirariAmeApp {
             ghost_button.secondary()
         };
         piano_tool_buttons.push(ghost_button.into());
+        // Controller-lane selector (round-13 F5 UI): segmented, beside
+        // the GHOST/DRUM display toggles. Exactly one lane occupies the
+        // strip below the roll at a time (no stacked lanes this wave):
+        // VELOCITY is the default lane; PITCHBEND / MOD (CC1) /
+        // EXPRESSION (CC11) are core clip-controller lanes. Selection
+        // is thread-local in draw_piano; the feedback set drives the
+        // repaint that re-reads it (the GHOST idiom above).
+        let selected_lane = crate::ameui::shell::draw_piano::piano_controller_lane();
+        for lane in crate::ameui::shell::draw_piano::PianoControllerLane::ALL {
+            let lane_feedback = self.transport_feedback.clone();
+            let lane_button = ButtonView::new(lane.label())
+                .action_id(lane.selector_action())
+                .tooltip(match lane {
+                    crate::ameui::shell::draw_piano::PianoControllerLane::Velocity => {
+                        "Show the velocity lane below the roll"
+                    }
+                    crate::ameui::shell::draw_piano::PianoControllerLane::PitchBend => {
+                        "Show the pitch-bend lane below the roll"
+                    }
+                    crate::ameui::shell::draw_piano::PianoControllerLane::Mod => {
+                        "Show the modulation (CC1) lane below the roll"
+                    }
+                    crate::ameui::shell::draw_piano::PianoControllerLane::Expression => {
+                        "Show the expression (CC11) lane below the roll"
+                    }
+                })
+                .on_press(move |_| {
+                    let chosen = crate::ameui::shell::draw_piano::set_piano_controller_lane(lane);
+                    lane_feedback.set(Some(format!("Controller lane {}", chosen.label())));
+                });
+            let lane_button = if lane == selected_lane {
+                lane_button.primary()
+            } else {
+                lane_button.secondary()
+            };
+            piano_tool_buttons.push(lane_button.into());
+        }
+        // CLEAR empties the selected controller lane through the core
+        // whole-lane replace. There is no clear affordance in the
+        // velocity lane gestures, so the velocity lane has no clear
+        // (button disabled there). The core write is a non-undo mirror
+        // swap (see the host docs), so feedback says so outright.
+        let clear_lane_core = self.core.clone();
+        let clear_lane_notes = self.piano_notes.clone();
+        let clear_lane_track = self.piano_track.clone();
+        let clear_lane_locked = self.arrange_locked.clone();
+        let clear_lane_status = self.status.clone();
+        let clear_lane_button = ButtonView::new("CLEAR")
+            .action_id("piano.controller_lane_clear")
+            .secondary()
+            .disabled(
+                selected_lane == crate::ameui::shell::draw_piano::PianoControllerLane::Velocity
+                    || self.arrange_locked.get(),
+            )
+            .tooltip("Clear the selected controller lane (not undoable)")
+            .on_press(move |_| {
+                if clear_lane_locked.get() {
+                    return;
+                }
+                let lane = crate::ameui::shell::draw_piano::piano_controller_lane();
+                let Some(kind) = lane.kind() else {
+                    return;
+                };
+                let Some(core) = &clear_lane_core else {
+                    return;
+                };
+                let track_id = clear_lane_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                // Track-scoped lane, following the roll's track-wide
+                // note scoping — see draw_piano.
+                let region_id = crate::ameui::shell::draw_piano::piano_controller_lane_region(
+                    &clear_lane_notes.get(),
+                    track_id,
+                );
+                let label = lane.commit_label();
+                let report_status = clear_lane_status.clone();
+                if engine_checked(
+                    core.set_clip_controller_events(track_id, region_id, kind, Vec::new()),
+                    label,
+                    move |msg| report_status.set(msg),
+                ) {
+                    clear_lane_status.set(format!("{label} CLEARED (not undoable): 0 POINTS"));
+                }
+            });
+        piano_tool_buttons.push(clear_lane_button.into());
         // Engine-side MIDI transforms: quantize/humanize/swing run inside
         // the engine's native MIDI undo history (authoring metadata such as
         // lyrics and vibrato rates is preserved), scoped to the selected
@@ -1338,30 +1425,31 @@ mod tests {
 
     #[test]
     fn tool_row_chunks_balance_at_compact_and_wide_counts() {
-        // 900px compact: 29 tool buttons (31 minus the two text fields
-        // that move to their own row) over three rows, ceil-sized.
+        // 900px compact: 34 tool buttons (36 minus the two text fields
+        // that move to their own row; the lane selector + CLEAR from
+        // round-13 F5 are included) over three rows, ceil-sized.
         assert_eq!(piano_tool_row_count(900), 3);
-        let chunks = tool_row_chunks(text_buttons(29), piano_tool_row_count(900));
+        let chunks = tool_row_chunks(text_buttons(34), piano_tool_row_count(900));
         assert_eq!(
             chunks.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![10, 10, 9]
+            vec![12, 12, 10]
         );
         assert_eq!(
             chunk_labels(&chunks),
-            (0..29).map(|index| format!("B{index}")).collect::<Vec<_>>(),
+            (0..34).map(|index| format!("B{index}")).collect::<Vec<_>>(),
             "chunking must preserve button order"
         );
-        // 1600px wide: all 35 buttons (tools + groove + text fields)
+        // 1600px wide: all 40 buttons (tools + groove + text fields)
         // inline over two rows, as before.
         assert_eq!(piano_tool_row_count(1600), 2);
-        let chunks = tool_row_chunks(text_buttons(35), piano_tool_row_count(1600));
+        let chunks = tool_row_chunks(text_buttons(40), piano_tool_row_count(1600));
         assert_eq!(
             chunks.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![18, 17]
+            vec![20, 20]
         );
         assert_eq!(
             chunk_labels(&chunks),
-            (0..35).map(|index| format!("B{index}")).collect::<Vec<_>>()
+            (0..40).map(|index| format!("B{index}")).collect::<Vec<_>>()
         );
         // The compact/wide boundary is exactly 1315px.
         assert_eq!(piano_tool_row_count(1314), 3);
@@ -1593,6 +1681,162 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_lengths(harness.app(), &[0.25, 0.25, 0.25]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn controller_lane_selector_switches_repaints_and_clear_empties() {
+        use crate::ameui::shell::draw_piano::PianoControllerLane;
+        use hirari_core_bridge::project_contracts::{
+            ClipControllerEventContract, ClipControllerKind,
+        };
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+                let lane_before = crate::ameui::shell::draw_piano::piano_controller_lane();
+                crate::ameui::shell::draw_piano::set_piano_controller_lane(
+                    PianoControllerLane::Velocity,
+                );
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let bend_lane = |core: &hirari_core_bridge::HirariCore| {
+                    core.clip_controller_events_lane(track, 0, ClipControllerKind::PitchBend)
+                };
+                let seed_bend = |core: &hirari_core_bridge::HirariCore| {
+                    assert!(core.set_clip_controller_events(
+                        track,
+                        0,
+                        ClipControllerKind::PitchBend,
+                        vec![ClipControllerEventContract {
+                            track_id: track,
+                            region_id: 0,
+                            kind: ClipControllerKind::PitchBend,
+                            sample: 0,
+                            value: 123,
+                        }],
+                    ));
+                };
+
+                // Switching to PITCHBEND updates the lane selection and
+                // repaints through the feedback slot (GHOST idiom).
+                let bend_button = harness
+                    .find_button("PITCHBEND")
+                    .expect("pitchbend lane button must paint");
+                assert!(harness.click_button(bend_button).unwrap());
+                assert_eq!(
+                    crate::ameui::shell::draw_piano::piano_controller_lane(),
+                    PianoControllerLane::PitchBend
+                );
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Controller lane PITCHBEND")
+                );
+                harness.refresh().unwrap();
+
+                // CLEAR empties the bend lane through the checked core
+                // whole-lane replace and reports it honestly.
+                seed_bend(&core);
+                assert_eq!(bend_lane(&core).len(), 1);
+                let clear_button = harness
+                    .find_button_by_action("piano.controller_lane_clear")
+                    .expect("clear lane button must paint");
+                assert!(harness.click_button(clear_button).unwrap());
+                assert!(
+                    bend_lane(&core).is_empty(),
+                    "CLEAR must empty the selected controller lane"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    "PITCHBEND CLEARED (not undoable): 0 POINTS"
+                );
+                harness.refresh().unwrap();
+
+                // MOD (CC1) is a distinct lane from pitch bend.
+                let mod_button = harness
+                    .find_button("MOD")
+                    .expect("mod lane button must paint");
+                assert!(harness.click_button(mod_button).unwrap());
+                assert_eq!(
+                    crate::ameui::shell::draw_piano::piano_controller_lane(),
+                    PianoControllerLane::Mod
+                );
+                harness.refresh().unwrap();
+                assert!(core.set_clip_controller_events(
+                    track,
+                    0,
+                    ClipControllerKind::Cc { number: 1 },
+                    vec![ClipControllerEventContract {
+                        track_id: track,
+                        region_id: 0,
+                        kind: ClipControllerKind::Cc { number: 1 },
+                        sample: 0,
+                        value: 64,
+                    }],
+                ));
+                let clear_button = harness
+                    .find_button_by_action("piano.controller_lane_clear")
+                    .expect("clear lane button must paint");
+                assert!(harness.click_button(clear_button).unwrap());
+                assert!(
+                    core.clip_controller_events_lane(
+                        track,
+                        0,
+                        ClipControllerKind::Cc { number: 1 }
+                    )
+                    .is_empty(),
+                    "CLEAR on MOD must empty the CC1 lane"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    "MOD CC1 CLEARED (not undoable): 0 POINTS"
+                );
+                harness.refresh().unwrap();
+
+                // Back on VELOCITY, CLEAR is a no-op: the velocity lane
+                // has no clear affordance this wave.
+                seed_bend(&core);
+                let velocity_button = harness
+                    .find_button("VELOCITY")
+                    .expect("velocity lane button must paint");
+                assert!(harness.click_button(velocity_button).unwrap());
+                assert_eq!(
+                    crate::ameui::shell::draw_piano::piano_controller_lane(),
+                    PianoControllerLane::Velocity
+                );
+                harness.refresh().unwrap();
+                let clear_button = harness
+                    .find_button_by_action("piano.controller_lane_clear")
+                    .expect("clear lane button must paint");
+                // Disabled on the velocity lane: the click may be
+                // swallowed by the harness, and either way the bend
+                // lane must survive.
+                let _ = harness.click_button(clear_button).unwrap();
+                assert_eq!(
+                    bend_lane(&core).len(),
+                    1,
+                    "CLEAR with the velocity lane selected must not touch controller lanes"
+                );
+
+                crate::ameui::shell::draw_piano::set_piano_controller_lane(lane_before);
             })
             .unwrap()
             .join()
