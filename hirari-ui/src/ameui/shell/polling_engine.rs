@@ -582,6 +582,79 @@ impl HirariAmeApp {
                 Err(error) => self.set_transport_feedback(format!("Export queue failed: {error}")),
             }
         }
+        // Archive destination pick: collect the project file and every
+        // referenced media asset into the picked folder (sources are
+        // never modified; the engine reports the collected file
+        // count). Skipped ENTIRELY while the save dialog is open, like
+        // the project-dialog drains: outcomes wait untouched in their
+        // handles. On a pick the WHOLE slot is consumed (round-10 R2
+        // hygiene, as for open/save): the rest of this handle's queue
+        // is discarded and every later pending handle is cleared, so
+        // no second pick can replay after the archive.
+        if !self.save_dialog_open.get() {
+            let mut archived = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_archive) {
+                if archived {
+                    break;
+                }
+                for outcome in outcomes {
+                    if archived {
+                        break;
+                    }
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_archive);
+                            archived = true;
+                            let project_path = self
+                                .project_path
+                                .borrow()
+                                .clone()
+                                .filter(|path| !path.trim().is_empty());
+                            match project_path {
+                                Some(project_path) => {
+                                    match core
+                                        .archive_project(&project_path, &path.to_string_lossy())
+                                    {
+                                        Ok(count) => {
+                                            self.status.set(format!(
+                                                "PROJECT ARCHIVED: {count} file(s) in {}",
+                                                path.display()
+                                            ));
+                                            self.set_transport_feedback(format!(
+                                                "Archived {count} file(s) to {}",
+                                                path.display()
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            // Checked failure feedback;
+                                            // the project mirror (path,
+                                            // dirty state) is untouched.
+                                            self.status.set("ARCHIVE FAILED".to_owned());
+                                            self.set_transport_feedback(format!(
+                                                "Project archive failed for {}: {error}",
+                                                path.display()
+                                            ));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    self.status.set("ARCHIVE FAILED".to_owned());
+                                    self.set_transport_feedback(
+                                        "Project archive failed: save the project first".to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.status.set("ARCHIVE FAILED".to_owned());
+                            self.set_transport_feedback(format!("Project archive failed: {error}"));
+                        }
+                    }
+                }
+            }
+        }
         // Per-poll queue advance: starts the next job only when no
         // bounce is active (a settle in this poll's `poll_render`
         // already confirmed the finished job); otherwise a no-op.
@@ -1285,6 +1358,126 @@ mod peak_hold_tests {
             app.pending_preset.borrow().is_empty(),
             "the drained preset entry is consumed, not replayed"
         );
+    }
+
+    #[test]
+    fn archive_pick_collects_media_and_manifest_without_touching_sources() {
+        fn write_constant_wav(path: &std::path::Path, frames: u32, sample: i16) {
+            let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&96_000u32.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&(frames * 2).to_le_bytes());
+            for _ in 0..frames {
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
+            std::fs::write(path, &wav).expect("fixture wav must be writable");
+        }
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("test app must have a core");
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-archive-poll-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("tone.wav");
+        write_constant_wav(&media, 4_800, 1_000);
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(
+            core.add_region(track, media.to_string_lossy().as_ref(), 0.0),
+            "fixture region must be added"
+        );
+        let project = dir.join("session.hirari");
+        assert!(
+            core.save_project(project.to_str().unwrap()),
+            "fixture project must save"
+        );
+        let media_before = std::fs::read(&media).unwrap();
+        let project_before = std::fs::read(&project).unwrap();
+        let project_text = project.to_string_lossy().into_owned();
+        *app.project_path.borrow_mut() = Some(project_text.clone());
+
+        let archive_dir = dir.join("archive-out");
+        let second_dir = dir.join("archive-second");
+        crate::ameui::push_dialog_outcome(
+            &app.pending_archive,
+            ame_ui::platform::DialogOutcome::Picked(archive_dir.clone()),
+        );
+        crate::ameui::push_dialog_outcome(
+            &app.pending_archive,
+            ame_ui::platform::DialogOutcome::Picked(second_dir.clone()),
+        );
+
+        // While the save dialog is open the drain is skipped entirely:
+        // nothing archives and both outcomes wait in their handles.
+        app.save_dialog_open.set(true);
+        app.poll_engine();
+        assert!(
+            !archive_dir.exists(),
+            "archive must be skipped while the save dialog is open"
+        );
+        assert_eq!(app.pending_archive.borrow().len(), 2);
+
+        app.save_dialog_open.set(false);
+        app.poll_engine();
+        assert!(
+            archive_dir.join("Assets").join("tone.wav").is_file(),
+            "archive must collect the referenced media"
+        );
+        assert!(
+            archive_dir.join("session.hirari").is_file(),
+            "archive must copy the project file"
+        );
+        let manifest = std::fs::read_to_string(archive_dir.join("archive-manifest.tsv"))
+            .expect("archive manifest must be written");
+        assert!(
+            manifest.contains("tone.wav") && manifest.contains("collected"),
+            "manifest must record the collected asset: {manifest}"
+        );
+        assert_eq!(
+            std::fs::read(&media).unwrap(),
+            media_before,
+            "source media must be untouched"
+        );
+        assert_eq!(
+            std::fs::read(&project).unwrap(),
+            project_before,
+            "source project must be untouched"
+        );
+        assert!(
+            app.pending_archive.borrow().is_empty(),
+            "the whole archive slot is consumed on a pick"
+        );
+        assert!(
+            !second_dir.exists(),
+            "a second queued pick must not replay after the archive"
+        );
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(project_text.as_str()),
+            "the project mirror is untouched by archiving"
+        );
+        assert!(
+            app.status.get().contains("PROJECT ARCHIVED: 1 file(s)"),
+            "status must report the collected count: {}",
+            app.status.get()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

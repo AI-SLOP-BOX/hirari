@@ -117,6 +117,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_track: u32,
     pub(crate) selected_track_freezable: bool,
     pub(crate) selected_track_frozen: bool,
+    pub(crate) has_project_path: bool,
     pub(crate) workspace_screen: String,
 }
 
@@ -294,6 +295,11 @@ impl HirariAmeApp {
             selected_track,
             selected_track_freezable,
             selected_track_frozen,
+            has_project_path: self
+                .project_path
+                .borrow()
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty()),
             workspace_screen: self.workspace_screen.get(),
         }
     }
@@ -314,6 +320,7 @@ impl HirariAmeApp {
             item("project.open", "Open…"),
             item("project.save", "Save"),
             item("project.save_as", "Save As…"),
+            item("project.archive", "Archive Project…").disabled(!snapshot.has_project_path),
             Item::separator(),
             item("export.render", "Export Mixdown…"),
         ];
@@ -407,6 +414,28 @@ impl HirariAmeApp {
         }
         let dialog = ame_ui::platform::NativeFileDialog::new();
         store_dialog_handle(&self.pending_library, dialog.pick_folder_handle());
+    }
+
+    /// Folder-pick behind `project.archive` (File menu / native menu).
+    /// Guarded like `open_project_dialog`: never launches while the
+    /// save dialog is open or an archive dialog is already pending,
+    /// and never without a saved project path to archive from (the
+    /// menu item is disabled in that state, but the arm re-checks).
+    pub(in crate::ameui) fn open_archive_project_dialog(&self) {
+        if self.save_dialog_open.get() || dialog_slot_pending(&self.pending_archive) {
+            return;
+        }
+        let dialog = ame_ui::platform::NativeFileDialog::new();
+        let dialog = match self.project_path.borrow().as_deref() {
+            Some(path) if !path.trim().is_empty() => dialog.set_directory(
+                std::path::Path::new(path)
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_default(),
+            ),
+            _ => return,
+        };
+        store_dialog_handle(&self.pending_archive, dialog.pick_folder_handle());
     }
 
     /// Focus-mode toggle behind `focus.toggle` (project-bar button, View
@@ -1700,6 +1729,11 @@ impl HirariAmeApp {
         let library_filter = self.library_query.get().to_lowercase();
         let scan_pending = self.pending_library.clone();
         let scan_busy = dialog_slot_pending(&scan_pending);
+        // IMPORT queues the asset onto the piano track, so it is only
+        // enabled while a track is selected — the same `piano_track`
+        // state the import handler reads (its zero-track early return
+        // is unreachable behind this disabled state).
+        let import_target_selected = self.piano_track.get() != 0;
         let scan_button = ButtonView::new("SCAN")
             .action_id("library.scan")
             .secondary()
@@ -1747,6 +1781,7 @@ impl HirariAmeApp {
             let import_button = ButtonView::new("IMPORT")
                 .action_id(format!("library.import.{}", asset.id))
                 .secondary()
+                .disabled(!import_target_selected)
                 .on_press(move |_| {
                     if let Some(core) = &import_core {
                         let track_id = import_track.get();
@@ -3061,6 +3096,7 @@ impl App for HirariAmeApp {
                         self.request_project_save_as();
                     }
                 }
+                "project.archive" => self.open_archive_project_dialog(),
                 "project.open" => self.open_project_dialog(),
                 "project.undo" => {
                     if let Some(core) = &self.core {
@@ -5139,6 +5175,150 @@ mod menu_table_tests {
         let table = HirariAmeApp::build_menu_table(&snapshot);
         assert!(!find(&table, "Edit", "project.undo").disabled);
         assert!(!find(&table, "Edit", "project.redo").disabled);
+    }
+
+    #[test]
+    fn archive_project_disabled_without_a_project_path() {
+        let mut snapshot = MenuSnapshot::default();
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        let archive = find(&table, "File", "project.archive");
+        assert!(archive.disabled, "archive needs a saved project path");
+        assert_eq!(archive.label, "Archive Project…");
+        // Directly after Save As in the File menu.
+        let file_items = &table
+            .iter()
+            .find(|(title, _)| title == "File")
+            .expect("File menu")
+            .1;
+        let save_as_at = file_items
+            .iter()
+            .position(|item| item.action_id == "project.save_as")
+            .expect("Save As item");
+        assert_eq!(file_items[save_as_at + 1].action_id, "project.archive");
+
+        snapshot.has_project_path = true;
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        assert!(
+            !find(&table, "File", "project.archive").disabled,
+            "a saved project path enables Archive Project"
+        );
+    }
+
+    #[test]
+    fn archive_arm_launches_once_with_a_project_path_and_never_without() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        // Synthetic folder outcomes so the launch spawns no real OS
+        // dialog (same test-hook pattern as the library scan tests).
+        ame_ui::platform::test_hooks::set_next_folder_dialog(std::env::temp_dir());
+
+        // No project path: the arm must not launch (the menu item is
+        // disabled in this state, and the launch helper re-checks).
+        assert!(!app.menu_snapshot().has_project_path);
+        invoke(&mut app, "project.archive");
+        assert!(
+            app.pending_archive.borrow().is_empty(),
+            "archive must not launch without a project path"
+        );
+
+        *app.project_path.borrow_mut() = Some(
+            std::env::temp_dir()
+                .join("hirari-archive-arm.hirari")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert!(app.menu_snapshot().has_project_path);
+        invoke(&mut app, "project.archive");
+        assert_eq!(
+            app.pending_archive.borrow().len(),
+            1,
+            "archive arm must occupy the pending archive slot"
+        );
+        assert!(dialog_slot_pending(&app.pending_archive));
+        // A second activation while pending must not stack.
+        invoke(&mut app, "project.archive");
+        assert_eq!(app.pending_archive.borrow().len(), 1);
+
+        // While the save dialog is open the launch is refused too.
+        app.pending_archive.borrow_mut().clear();
+        app.save_dialog_open.set(true);
+        invoke(&mut app, "project.archive");
+        assert!(
+            app.pending_archive.borrow().is_empty(),
+            "archive must not launch behind the save dialog"
+        );
+        app.save_dialog_open.set(false);
+    }
+
+    #[test]
+    fn library_import_disabled_without_a_track_and_enabled_with_one() {
+        fn import_disabled(harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>) -> Option<bool> {
+            fn walk(node: &ame_ui::view::ViewNode, found: &mut Option<bool>) {
+                if let ame_ui::view::ViewKind::Button {
+                    action_id: Some(id),
+                    disabled,
+                    ..
+                } = &node.kind
+                {
+                    if id == "library.import.7" {
+                        *found = Some(*disabled);
+                    }
+                }
+                for child in &node.children {
+                    walk(child, found);
+                }
+            }
+            let mut found = None;
+            walk(&harness.tree().root, &mut found);
+            found
+        }
+
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("offline engine");
+        app.show_genesis.set(false);
+        app.workspace_screen.set("AUDIO".to_owned());
+        app.show_spectrum.set(false);
+        app.piano_track.set(0);
+        app.library_assets.set(vec![LibraryAsset {
+            id: 7,
+            name: "tone".to_owned(),
+            path: "/tmp/hirari-library-import-tone.wav".to_owned(),
+            sample_rate: 48_000.0,
+            size_bytes: 42,
+        }]);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .expect("harness must build");
+        assert_eq!(
+            import_disabled(&harness),
+            Some(true),
+            "IMPORT must be disabled while no track is selected"
+        );
+
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        harness.app_mut().piano_track.set(track);
+        let _ = harness.refresh();
+        assert_eq!(
+            import_disabled(&harness),
+            Some(false),
+            "IMPORT must enable once a track is selected"
+        );
+
+        harness.app_mut().piano_track.set(0);
+        let _ = harness.refresh();
+        assert_eq!(
+            import_disabled(&harness),
+            Some(true),
+            "IMPORT must disable again when the selection clears"
+        );
     }
 
     #[test]

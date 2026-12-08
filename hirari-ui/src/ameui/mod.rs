@@ -1398,6 +1398,9 @@ pub struct HirariAmeApp {
     /// MIDI export path; a .mid save dialog drops its path here and the
     /// poll executes the engine export.
     pending_midi: DialogSlot,
+    /// Archive destination folder; a folder-pick dialog drops its path
+    /// here and the poll runs the engine project archive into it.
+    pending_archive: DialogSlot,
     audio_export_request: RefCell<Option<AudioExportRequest>>,
     render_in_place: RefCell<Option<shell::render_in_place::RenderInPlaceJob>>,
     freeze_track_name: State<Option<String>>,
@@ -1860,6 +1863,7 @@ pub fn create_app(
         pending_preset: Rc::new(RefCell::new(VecDeque::new())),
         pending_library: new_dialog_slot(),
         pending_midi: new_dialog_slot(),
+        pending_archive: new_dialog_slot(),
         audio_export_request: RefCell::new(None),
         render_in_place: RefCell::new(None),
         freeze_track_name: context.state(None),

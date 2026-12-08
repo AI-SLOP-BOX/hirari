@@ -18,6 +18,7 @@ impl HirariAmeApp {
             let transport_commands = self.transport_commands.clone();
             let loop_toggle = self.loop_enabled.clone();
             let metro_toggle = self.metronome_enabled.clone();
+            let toggle_feedback = self.transport_feedback.clone();
             let filter = self.spotlight_query.get().to_lowercase();
             let commands: [(&str, SpotlightCommand); 13] = [
                 ("TOGGLE PLAY", SpotlightCommand::TogglePlay),
@@ -52,6 +53,8 @@ impl HirariAmeApp {
                 let transport_commands = transport_commands.clone();
                 let loop_on = loop_toggle.clone();
                 let metro = metro_toggle.clone();
+                let loop_feedback = toggle_feedback.clone();
+                let metro_feedback = toggle_feedback.clone();
                 let snap_state = self.arrange_snap_division.clone();
                 let zoom_state = self.arrange_zoom.clone();
                 let lock_state = self.arrange_locked.clone();
@@ -70,14 +73,39 @@ impl HirariAmeApp {
                                     .push(TransportCommand::TogglePlay);
                             }
                             SpotlightCommand::ToggleLoop => {
-                                let next = !loop_on.get();
-                                core.set_loop(next);
-                                loop_on.set(next);
+                                // Transport-bar pattern: `set_loop` is
+                                // void (and refuses during a recording
+                                // preview), so re-read the engine truth
+                                // after the set and only move the local
+                                // mirror on a match.
+                                let target = !loop_on.get();
+                                let accepted = {
+                                    core.set_loop(target);
+                                    core.is_loop_enabled() == target
+                                };
+                                let report = loop_feedback.clone();
+                                if engine_checked(accepted, "Toggle loop", move |msg| {
+                                    report.set(Some(msg));
+                                }) {
+                                    loop_on.set(target);
+                                }
                             }
                             SpotlightCommand::ToggleMetronome => {
-                                let next = !metro.get();
-                                core.set_metronome_enabled(next);
-                                metro.set(next);
+                                // Same re-read-verify as transport:
+                                // `set_metronome_enabled` is void, so
+                                // only move the mirror when the engine
+                                // readback matches the target.
+                                let target = !metro.get();
+                                let accepted = {
+                                    core.set_metronome_enabled(target);
+                                    core.is_metronome_enabled() == target
+                                };
+                                let report = metro_feedback.clone();
+                                if engine_checked(accepted, "Toggle metronome", move |msg| {
+                                    report.set(Some(msg));
+                                }) {
+                                    metro.set(target);
+                                }
                             }
                             // Intentionally empty here: these dispatch
                             // centrally via the "spotlight.save project"
@@ -206,5 +234,93 @@ mod tests {
             1,
             "a second launch must not stack behind the pending dialog"
         );
+    }
+
+    #[test]
+    fn loop_and_metronome_toggles_mirror_the_engine_readback() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        core.set_loop(false);
+        core.set_metronome_enabled(false);
+        app.loop_enabled.set(false);
+        app.metronome_enabled.set(false);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        app.show_spectrum.set(false);
+        app.transport_feedback.set(None);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        // Loop on, then off: the mirror equals the engine readback
+        // after each activation.
+        let button = harness
+            .find_button_by_action("spotlight.toggle loop")
+            .expect("TOGGLE LOOP button must paint while spotlight is shown");
+        let _ = harness.click_button(button);
+        assert!(core.is_loop_enabled());
+        assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
+        assert_eq!(
+            harness.app().transport_feedback.get(),
+            None,
+            "an accepted loop toggle reports no failure"
+        );
+
+        harness.refresh().unwrap();
+        let button = harness
+            .find_button_by_action("spotlight.toggle loop")
+            .expect("TOGGLE LOOP button must repaint");
+        let _ = harness.click_button(button);
+        assert!(!core.is_loop_enabled());
+        assert_eq!(harness.app().loop_enabled.get(), core.is_loop_enabled());
+
+        // Metronome on: mirror and readback agree.
+        harness.refresh().unwrap();
+        let button = harness
+            .find_button_by_action("spotlight.toggle metronome")
+            .expect("TOGGLE METRONOME button must paint while spotlight is shown");
+        let _ = harness.click_button(button);
+        assert!(core.is_metronome_enabled());
+        assert_eq!(
+            harness.app().metronome_enabled.get(),
+            core.is_metronome_enabled()
+        );
+        assert_eq!(harness.app().transport_feedback.get(), None);
+
+        // Forced refusal, when the recording preview can be started
+        // headless: `set_loop` refuses during a preview, so the
+        // mirror must stay at the engine truth (loop currently off)
+        // instead of following the requested toggle.
+        if core.start_recording_preview(48_000.0, 1, 4_800, 0).is_ok()
+            && core.recording_preview_active()
+        {
+            harness.app().transport_feedback.set(None);
+            harness.refresh().unwrap();
+            let button = harness
+                .find_button_by_action("spotlight.toggle loop")
+                .expect("TOGGLE LOOP button must repaint");
+            let _ = harness.click_button(button);
+            assert!(
+                !core.is_loop_enabled(),
+                "set_loop must refuse during a recording preview"
+            );
+            assert_eq!(
+                harness.app().loop_enabled.get(),
+                core.is_loop_enabled(),
+                "a refused toggle must not move the loop mirror"
+            );
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some("Toggle loop FAILED")
+            );
+            let _ = core.stop_recording_preview();
+        }
     }
 }
