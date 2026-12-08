@@ -67,9 +67,14 @@ impl HirariCore {
     }
 
     pub fn set_mute(&self, tid: u32, m: bool) {
-        if let Some(engine) = self.engine_opt() {
-            let _ = engine.set_track_mute(tid, m);
-        }
+        let _ = self.set_mute_checked(tid, m);
+    }
+    /// Bool-returning mute facade for UI callers that must surface a
+    /// refusal (missing engine or rejected track) instead of discarding
+    /// it like the legacy void `set_mute`.
+    pub fn set_mute_checked(&self, tid: u32, m: bool) -> bool {
+        self.engine_opt()
+            .is_some_and(|engine| engine.set_track_mute(tid, m))
     }
     pub fn set_mute_diagnostic_json(&self, tid: u32, m: bool) -> String {
         self.set_track_toggle_diagnostic_json("mute", tid, |engine, id| {
@@ -77,9 +82,14 @@ impl HirariCore {
         })
     }
     pub fn set_solo(&self, tid: u32, s: bool) {
-        if let Some(engine) = self.engine_opt() {
-            let _ = engine.set_track_solo(tid, s);
-        }
+        let _ = self.set_solo_checked(tid, s);
+    }
+    /// Bool-returning solo facade for UI callers that must surface a
+    /// refusal (missing engine or rejected track) instead of discarding
+    /// it like the legacy void `set_solo`.
+    pub fn set_solo_checked(&self, tid: u32, s: bool) -> bool {
+        self.engine_opt()
+            .is_some_and(|engine| engine.set_track_solo(tid, s))
     }
     pub fn set_solo_diagnostic_json(&self, tid: u32, s: bool) -> String {
         self.set_track_toggle_diagnostic_json("solo", tid, |engine, id| {

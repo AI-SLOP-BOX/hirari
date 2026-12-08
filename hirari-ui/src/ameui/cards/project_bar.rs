@@ -107,6 +107,7 @@ impl HirariAmeApp {
                 }
             });
         let focus_state = self.focus_mode.clone();
+        let focus_status = self.status.clone();
         let focus_button = ButtonView::new(if self.focus_mode.get() {
             "FOCUS ON"
         } else {
@@ -119,8 +120,14 @@ impl HirariAmeApp {
         .ghost()
         .on_press(move |_| {
             let next = !focus_state.get();
-            focus_state.set(next);
-            let _ = crate::ui_shared::preferences::store_focus_mode(next);
+            let report = focus_status.clone();
+            if engine_checked(
+                crate::ui_shared::preferences::store_focus_mode(next).is_ok(),
+                "Store focus mode",
+                move |msg| report.set(msg),
+            ) {
+                focus_state.set(next);
+            }
         });
         let mut action_buttons: Vec<View> = vec![open_button.into()];
         if self.recovery_notice.is_some() {

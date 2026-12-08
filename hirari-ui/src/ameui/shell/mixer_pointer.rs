@@ -2,8 +2,9 @@
 //! strip dimensions as `draw_mixer`, and gestures retain engine IDs rather
 //! than fragile positions in a changing track list.
 use crate::ameui::shell::draw_mixer::{
-    aux_send_dest_ids, fader_gain, is_mixer_return, mixer_columns, mixer_fader_extent,
-    mixer_full_layout,
+    aux_send_dest_ids, compute_strip_sends, fader_gain, is_mixer_return, mixer_columns,
+    mixer_fader_extent, mixer_full_layout, mixer_send_chip_local_x, MIXER_SEND_CHIP_BOTTOM,
+    MIXER_SEND_CHIP_TOP, MIXER_SEND_WELL_BOTTOM, MIXER_SEND_WELL_TOP,
 };
 use crate::ameui::*;
 use hirari_core_bridge::{MixerDragTarget, MixerSendDrag};
@@ -200,9 +201,65 @@ impl HirariAmeApp {
             (raw_column, logical_x - raw_column as f64 * 63.0)
         };
 
+        // PRE/POST chips under the send wells: click-only tap-point
+        // toggles, tested before the wells arm a level drag so a press
+        // on a chip never starts (or is mistaken for) a gain gesture.
+        // The arrange lock refuses the edit; an engine refusal (e.g. the
+        // slot has no live send to re-tap) surfaces the same FAILED
+        // feedback through `engine_checked`, never silently.
+        if full
+            && (MIXER_SEND_CHIP_TOP..=MIXER_SEND_CHIP_BOTTOM).contains(&event.y)
+            && column < master_column
+            && !is_mixer_return(columns[column].1)
+        {
+            let slot = (0..2).find(|slot| {
+                let (left, right) = mixer_send_chip_local_x(*slot);
+                (left..=right).contains(&local_x)
+            });
+            if let (Some(slot), Some(destination)) = (
+                slot,
+                slot.and_then(|slot| aux_send_dest_ids(&all_tracks).get(slot).copied()),
+            ) {
+                let source = columns[column].1.id;
+                let report = self.transport_feedback.clone();
+                if self.arrange_locked.get() {
+                    engine_checked(false, "Toggle send pre-fader", move |msg| {
+                        report.set(Some(msg));
+                    });
+                    return true;
+                }
+                match &self.core {
+                    Some(core) => {
+                        // Same read the paint labels from: gain and tap
+                        // of the live route, (0, POST) when there is none.
+                        // An enabled route always carries gain > 0 core-side.
+                        let (gain, pre_fader) = compute_strip_sends(&all_tracks, Some(core))
+                            .into_iter()
+                            .find(|summary| summary.track_id == source)
+                            .map(|summary| summary.gains[slot])
+                            .unwrap_or((0.0, false));
+                        let report = self.transport_feedback.clone();
+                        if engine_checked(
+                            core.set_send_route(source, destination, gain, !pre_fader, gain > 0.0),
+                            "Toggle send pre-fader",
+                            move |msg| report.set(Some(msg)),
+                        ) {
+                            self.refresh_arrange_state(core);
+                        }
+                    }
+                    None => {
+                        engine_checked(false, "Toggle send pre-fader", move |msg| {
+                            report.set(Some(msg));
+                        });
+                    }
+                }
+                return true;
+            }
+        }
+
         // The two compact send cells are only painted on the tall Mix page.
         if full
-            && (62.0..=71.0).contains(&event.y)
+            && (MIXER_SEND_WELL_TOP..=MIXER_SEND_WELL_BOTTOM).contains(&event.y)
             && column < master_column
             && !is_mixer_return(columns[column].1)
         {
@@ -242,7 +299,12 @@ impl HirariAmeApp {
                     0 => core.set_mute(track.id, !track.muted),
                     1 => core.set_solo(track.id, !track.solo),
                     _ => {
-                        let _ = core.set_track_armed(track.id, !track.record_armed);
+                        let report = self.transport_feedback.clone();
+                        engine_checked(
+                            core.set_track_armed(track.id, !track.record_armed),
+                            "Arm track",
+                            move |msg| report.set(Some(msg)),
+                        );
                     }
                 }
                 self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
@@ -543,6 +605,146 @@ mod tests {
         assert!(routes().is_empty());
         core.undo();
         assert_eq!(routes(), after);
+    }
+
+    #[test]
+    fn send_pre_post_chip_toggles_core_route_and_label_state() {
+        fn tap(
+            tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
+            core: &std::rc::Rc<HirariCore>,
+            source: u32,
+            slot: usize,
+        ) -> (f32, bool) {
+            // The exact state the paint reads to spell the chip label.
+            compute_strip_sends(tracks, Some(core))
+                .into_iter()
+                .find(|summary| summary.track_id == source)
+                .map(|summary| summary.gains[slot])
+                .expect("source strip summary")
+        }
+
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let source = core.add_audio_track();
+        let room = core.add_aux_track();
+        let delay = core.add_aux_track();
+        assert_ne!(source, 0);
+        assert_ne!(room, 0);
+        assert_ne!(delay, 0);
+        assert!(core.set_send_route(source, room, 0.25, true, true));
+        assert!(core.set_send_route(source, delay, 0.5, false, true));
+        app.refresh_arrange_state(&core);
+        let scale = 1.6;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let (a_left, a_right) = mixer_send_chip_local_x(0);
+        let (b_left, b_right) = mixer_send_chip_local_x(1);
+        let chip_a_x = 2.0 + (a_left + a_right) / 2.0 * scale;
+        let chip_b_x = 2.0 + (b_left + b_right) / 2.0 * scale;
+        let chip_y = (MIXER_SEND_CHIP_TOP + MIXER_SEND_CHIP_BOTTOM) / 2.0;
+        let routes = || {
+            let routes: Vec<serde_json::Value> =
+                serde_json::from_str(&core.audio_routes_json()).unwrap();
+            routes
+                .into_iter()
+                .filter(|route| route["send"] == true)
+                .collect::<Vec<_>>()
+        };
+        let send_to = |dest: u32| {
+            routes()
+                .into_iter()
+                .find(|route| route["destination_id"] == dest)
+                .expect("live send route")
+        };
+        let depth = core.undo_depth();
+        app.transport_feedback.set(None);
+        assert_eq!(tap(&app.tracks.get(), &core, source, 0), (0.25, true));
+        assert_eq!(tap(&app.tracks.get(), &core, source, 1), (0.5, false));
+
+        // PRE -> POST on slot A, label state flips with the core tap.
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, chip_a_x, chip_y)));
+        assert_eq!(send_to(room)["pre_fader"], false);
+        assert_eq!(send_to(room)["gain"], 0.25);
+        assert_eq!(core.undo_depth(), depth + 1);
+        assert_eq!(app.transport_feedback.get(), None);
+        assert_eq!(tap(&app.tracks.get(), &core, source, 0), (0.25, false));
+        // A chip press is click-only: it arms no level drag.
+        assert!(!app.on_mixer_pointer(pointer(CanvasPointerPhase::Moved, chip_a_x, chip_y + 10.0)));
+        assert_eq!(send_to(room)["gain"], 0.25);
+
+        // POST -> PRE on slot B.
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, chip_b_x, chip_y)));
+        assert_eq!(send_to(delay)["pre_fader"], true);
+        assert_eq!(send_to(delay)["gain"], 0.5);
+        assert_eq!(core.undo_depth(), depth + 2);
+        assert_eq!(tap(&app.tracks.get(), &core, source, 1), (0.5, true));
+
+        // And back on A, undoably.
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, chip_a_x, chip_y)));
+        assert_eq!(send_to(room)["pre_fader"], true);
+        assert_eq!(core.undo_depth(), depth + 3);
+        core.undo();
+        assert_eq!(send_to(room)["pre_fader"], false);
+    }
+
+    #[test]
+    fn send_pre_post_chip_refuses_when_locked_and_when_inactive() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let source = core.add_audio_track();
+        let room = core.add_aux_track();
+        let delay = core.add_aux_track();
+        assert_ne!(source, 0);
+        assert_ne!(room, 0);
+        assert_ne!(delay, 0);
+        assert!(core.set_send_route(source, room, 0.25, true, true));
+        app.refresh_arrange_state(&core);
+        let scale = 1.6;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let (a_left, a_right) = mixer_send_chip_local_x(0);
+        let (b_left, b_right) = mixer_send_chip_local_x(1);
+        let chip_a_x = 2.0 + (a_left + a_right) / 2.0 * scale;
+        let chip_b_x = 2.0 + (b_left + b_right) / 2.0 * scale;
+        let chip_y = (MIXER_SEND_CHIP_TOP + MIXER_SEND_CHIP_BOTTOM) / 2.0;
+        let room_route = || {
+            let routes: Vec<serde_json::Value> =
+                serde_json::from_str(&core.audio_routes_json()).unwrap();
+            routes
+                .into_iter()
+                .filter(|route| route["send"] == true)
+                .collect::<Vec<_>>()
+        };
+        let before = room_route();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0]["pre_fader"], true);
+        let depth = core.undo_depth();
+
+        // Arrange lock: consumed, reported, and the tap does not move.
+        app.arrange_locked.set(true);
+        app.transport_feedback.set(None);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, chip_a_x, chip_y)));
+        assert_eq!(room_route(), before);
+        assert_eq!(core.undo_depth(), depth);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Toggle send pre-fader FAILED")
+        );
+
+        // Inactive slot: there is no live send to re-tap, so the engine
+        // refuses and the refusal is reported instead of silently
+        // inventing a disabled route.
+        app.arrange_locked.set(false);
+        app.transport_feedback.set(None);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, chip_b_x, chip_y)));
+        assert_eq!(room_route(), before);
+        assert_eq!(core.undo_depth(), depth);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Toggle send pre-fader FAILED")
+        );
     }
 
     #[test]

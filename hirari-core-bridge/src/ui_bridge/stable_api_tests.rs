@@ -563,3 +563,79 @@ fn completed_export_paths_rejects_non_string_entries() {
         .expect_err("missing completed outputs must fail");
     assert_eq!(missing.code, "invalid_export_response");
 }
+
+#[test]
+fn require_nested_ok_hard_fails_on_outer_false() {
+    // 4-envelope table: outer ok x nested ok. Only both-true passes; an
+    // explicit outer false hard-fails even when the nested result is ok.
+    let cases = [
+        (
+            r#"{"ok":true,"result":{"ok":true,"value":1}}"#,
+            true,
+            "",
+        ),
+        (
+            r#"{"ok":true,"result":{"ok":false,"code":"inner_code"}}"#,
+            false,
+            "inner_code",
+        ),
+        (
+            r#"{"ok":false,"code":"outer_code","result":{"ok":true}}"#,
+            false,
+            "outer_code",
+        ),
+        (
+            r#"{"ok":false,"code":"outer_code","result":{"ok":false,"code":"inner_code"}}"#,
+            false,
+            "outer_code",
+        ),
+    ];
+    for (raw, accepted, expected_code) in cases {
+        let result = require_nested_ok(raw.to_owned(), "fallback_code");
+        if accepted {
+            let value = result.unwrap_or_else(|error| panic!("{raw} must pass: {error}"));
+            assert_eq!(value["result"]["value"], 1, "{raw}");
+        } else {
+            let error = match result {
+                Ok(_) => panic!("{raw} must fail"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, expected_code, "{raw}");
+        }
+    }
+    // No outer ok at all keeps the legacy nested-only reading.
+    assert!(require_nested_ok(
+        r#"{"result":{"ok":true}}"#.to_owned(),
+        "fallback_code"
+    )
+    .is_ok());
+}
+
+#[test]
+fn mute_solo_checked_facades_and_diagnostics_reject_missing_track() {
+    let api = CoreApiV1::new_headless().expect("offline core should initialize");
+    let core = api.core();
+    let missing = 999_999u32;
+
+    // Probe precondition: the diagnostic twins themselves refuse the
+    // unknown track, so the checked facades' false is the engine's.
+    for raw in [
+        core.set_mute_diagnostic_json(missing, true),
+        core.set_solo_diagnostic_json(missing, true),
+    ] {
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).expect("diagnostic must be valid JSON");
+        assert_ne!(value["ok"], true, "missing track must not report ok: {raw}");
+        assert_eq!(value["code"], "track_not_found_or_rejected", "{raw}");
+    }
+    assert!(!core.set_mute_checked(missing, true));
+    assert!(!core.set_solo_checked(missing, true));
+
+    // A real track accepts, and the legacy void facades still work.
+    let track = core.add_track(0);
+    assert_ne!(track, 0);
+    assert!(core.set_mute_checked(track, true));
+    assert!(core.set_solo_checked(track, true));
+    core.set_mute(track, false);
+    core.set_solo(track, false);
+}

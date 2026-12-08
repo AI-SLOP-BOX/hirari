@@ -486,8 +486,16 @@ impl HirariAmeApp {
                 let factor = (1.0 - event.delta_y / 220.0).clamp(0.5, 2.0) as f32;
                 let q = (current * factor).clamp(eq::Q_MIN, eq::Q_MAX);
                 if let Some(normalized) = eq::to_normalized_parameter(q_id, q) {
-                    core.set_plugin_parameter(track_id, plugin_index, q_id as u32, normalized);
-                    self.status.set(format!("EQ BAND {} Q {q:.2}", band + 1));
+                    let ok = core.set_plugin_parameter(
+                        track_id,
+                        plugin_index,
+                        q_id as u32,
+                        normalized,
+                    );
+                    self.note_eq_parameter_result(ok);
+                    if ok {
+                        self.status.set(format!("EQ BAND {} Q {q:.2}", band + 1));
+                    }
                 }
                 true
             }
@@ -502,9 +510,27 @@ impl HirariAmeApp {
                 let factor = (1.0 - event.delta_y / 220.0).clamp(0.5, 2.0) as f32;
                 let frequency = (current * factor).clamp(eq::FREQ_MIN, max);
                 if let Some(normalized) = eq::to_normalized_parameter(freq_id, frequency) {
-                    core.set_plugin_parameter(track_id, plugin_index, freq_id as u32, normalized);
+                    let ok = core.set_plugin_parameter(
+                        track_id,
+                        plugin_index,
+                        freq_id as u32,
+                        normalized,
+                    );
+                    self.note_eq_parameter_result(ok);
                 }
                 true
+            }
+        }
+    }
+
+    /// Continuous EQ gestures set parameters per event; surface a
+    /// refusal once (deduped against the current feedback line)
+    /// instead of spamming status on every Moved/scroll event.
+    pub(in crate::ameui) fn note_eq_parameter_result(&self, ok: bool) {
+        if !ok {
+            let msg = "Plugin parameter FAILED";
+            if self.transport_feedback.get().as_deref() != Some(msg) {
+                self.set_transport_feedback(msg.to_owned());
             }
         }
     }
@@ -521,25 +547,37 @@ impl HirariAmeApp {
             return;
         };
         let set = |core: &HirariCore, id: usize, raw: f32| {
-            if let Some(normalized) = eq::to_normalized_parameter(id, raw) {
-                core.set_plugin_parameter(track_id, plugin_index, id as u32, normalized);
+            match eq::to_normalized_parameter(id, raw) {
+                Some(normalized) => {
+                    core.set_plugin_parameter(track_id, plugin_index, id as u32, normalized)
+                }
+                None => true,
             }
         };
         match target {
             EqDockTarget::Band(band) => {
                 let base = 2 + band as usize * 4;
-                set(core, base + 1, eq::default_parameter(base + 1));
-                set(core, base + 2, 0.0);
-                set(core, base + 3, eq::default_parameter(base + 3));
-                self.status.set(format!("EQ BAND {} RESET", band + 1));
+                let ok = set(core, base + 1, eq::default_parameter(base + 1))
+                    && set(core, base + 2, 0.0)
+                    && set(core, base + 3, eq::default_parameter(base + 3));
+                self.note_eq_parameter_result(ok);
+                if ok {
+                    self.status.set(format!("EQ BAND {} RESET", band + 1));
+                }
             }
             EqDockTarget::HighPass => {
-                set(core, eq::ID_HPF_ENABLED, 0.0);
-                self.status.set("EQ HIGH CUT OFF".to_owned());
+                let ok = set(core, eq::ID_HPF_ENABLED, 0.0);
+                self.note_eq_parameter_result(ok);
+                if ok {
+                    self.status.set("EQ HIGH CUT OFF".to_owned());
+                }
             }
             EqDockTarget::LowPass => {
-                set(core, eq::ID_LPF_ENABLED, 0.0);
-                self.status.set("EQ LOW CUT OFF".to_owned());
+                let ok = set(core, eq::ID_LPF_ENABLED, 0.0);
+                self.note_eq_parameter_result(ok);
+                if ok {
+                    self.status.set("EQ LOW CUT OFF".to_owned());
+                }
             }
         }
         self.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
@@ -598,7 +636,13 @@ impl HirariAmeApp {
                         _ => (usize::MAX, false),
                     };
                     if enabled_id != usize::MAX {
-                        core.set_plugin_parameter(track_id, plugin_index, enabled_id as u32, 1.0);
+                        let ok = core.set_plugin_parameter(
+                            track_id,
+                            plugin_index,
+                            enabled_id as u32,
+                            1.0,
+                        );
+                        self.note_eq_parameter_result(ok);
                     }
                 }
                 self.eq_dock_drag = Some(EqDockDrag {
@@ -623,44 +667,48 @@ impl HirariAmeApp {
                         let base = 2 + band as usize * 4;
                         let gain = geometry.gain_at_y(local_y);
                         if let Some(normalized) = eq::to_normalized_parameter(base + 1, frequency) {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 (base + 1) as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                         if let Some(normalized) = eq::to_normalized_parameter(base + 2, gain) {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 (base + 2) as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                     }
                     EqDockTarget::HighPass => {
                         if let Some(normalized) =
                             eq::to_normalized_parameter(eq::ID_HPF_FREQ, frequency)
                         {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 eq::ID_HPF_FREQ as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                     }
                     EqDockTarget::LowPass => {
                         if let Some(normalized) =
                             eq::to_normalized_parameter(eq::ID_LPF_FREQ, frequency)
                         {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 eq::ID_LPF_FREQ as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                     }
                 }

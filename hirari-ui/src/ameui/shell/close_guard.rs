@@ -316,12 +316,17 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn cancel_project_load(&self) {
+        if self.project_load_request.get().is_none() {
+            return;
+        }
         if self
             .core
             .as_ref()
             .is_some_and(|core| core.cancel_project_load())
         {
             self.project_load_cancelling.set(true);
+        } else {
+            self.set_transport_feedback("Project load cancel FAILED".to_owned());
         }
     }
 
@@ -422,12 +427,17 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn cancel_backup_restore(&self) {
+        if self.backup_restore_request.get().is_none() {
+            return;
+        }
         if self
             .core
             .as_ref()
             .is_some_and(|core| core.cancel_backup_restore())
         {
             self.backup_restore_cancelling.set(true);
+        } else {
+            self.set_transport_feedback("Backup restore cancel FAILED".to_owned());
         }
     }
 

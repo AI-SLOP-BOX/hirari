@@ -117,12 +117,18 @@ impl HirariAmeApp {
                 }
             });
         let reconnect_core = self.core.clone();
+        let reconnect_status = self.status.clone();
         let reconnect_button = ButtonView::new("RECONNECT")
             .action_id("audio.reconnect")
             .secondary()
             .on_press(move |_| {
                 if let Some(core) = &reconnect_core {
                     core.try_reconnect_audio_device();
+                    reconnect_status.set(if core.is_audio_device_ready() {
+                        "DEVICE RECONNECTED".to_owned()
+                    } else {
+                        "DEVICE RECONNECT FAILED".to_owned()
+                    });
                 }
             });
         // Device cycle + select (on_select_device): the cycle picks

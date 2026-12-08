@@ -103,24 +103,36 @@ impl HirariAmeApp {
         // event cycler with add/remove and ramp/step mode.
         let tempo_current = self.tempo.clone();
         let tempo_core = self.core.clone();
+        let tempo_down_status = self.status.clone();
         let tempo_down = ButtonView::new("BPM-")
             .action_id("tempo.decrement")
             .secondary()
             .on_press(move |_| {
                 if let Some(core) = &tempo_core {
                     let current = tempo_current.get();
-                    let _ = core.set_tempo((current - 1.0).clamp(20.0, 300.0));
+                    let report = tempo_down_status.clone();
+                    engine_checked(
+                        core.set_tempo((current - 1.0).clamp(20.0, 300.0)),
+                        "Set tempo",
+                        move |msg| report.set(msg),
+                    );
                 }
             });
         let tempo_current = self.tempo.clone();
         let tempo_core = self.core.clone();
+        let tempo_up_status = self.status.clone();
         let tempo_up = ButtonView::new("BPM+")
             .action_id("tempo.increment")
             .secondary()
             .on_press(move |_| {
                 if let Some(core) = &tempo_core {
                     let current = tempo_current.get();
-                    let _ = core.set_tempo((current + 1.0).clamp(20.0, 300.0));
+                    let report = tempo_up_status.clone();
+                    engine_checked(
+                        core.set_tempo((current + 1.0).clamp(20.0, 300.0)),
+                        "Set tempo",
+                        move |msg| report.set(msg),
+                    );
                 }
             });
         let tap_core = self.core.clone();
@@ -151,8 +163,12 @@ impl HirariAmeApp {
                     let average = intervals.iter().sum::<f64>() / intervals.len() as f64;
                     let bpm = (60.0 / average).clamp(20.0, 300.0) as f32;
                     if let Some(core) = &tap_core {
-                        let _ = core.set_tempo(bpm);
-                        tap_status.set(format!("TAP TEMPO: {bpm:.2} BPM"));
+                        let report = tap_status.clone();
+                        if engine_checked(core.set_tempo(bpm), "Tap tempo", move |_| {
+                            report.set(format!("TAP TEMPO FAILED: {bpm:.2} BPM"));
+                        }) {
+                            tap_status.set(format!("TAP TEMPO: {bpm:.2} BPM"));
+                        }
                     }
                 } else {
                     tap_status.set("TAP TEMPO: TAP AGAIN".to_owned());
@@ -341,6 +357,7 @@ impl HirariAmeApp {
                 }
             });
         let event_del_core = self.core.clone();
+        let event_del_status = self.status.clone();
         let event_del_target = tempo_events.get(event_selected).map(|(beat, _, _)| *beat);
         let event_del_button = ButtonView::new("DEL EVT")
             .action_id("tempo.event_delete")
@@ -348,7 +365,12 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 let Some(core) = &event_del_core else { return };
                 if let Some(beat) = event_del_target {
-                    let _ = core.remove_tempo_event(beat);
+                    let report = event_del_status.clone();
+                    engine_checked(
+                        core.remove_tempo_event(beat),
+                        "Tempo event delete",
+                        move |msg| report.set(msg),
+                    );
                 }
             });
         // Project key: root/scale cyclers over the same tonal state the
@@ -561,6 +583,44 @@ mod tests {
         let applied: serde_json::Value =
             serde_json::from_str(&core.set_project_scale_diagnostic_json(1, 1)).unwrap();
         assert_eq!(applied["ok"], true);
+    }
+
+    #[test]
+    fn tap_tempo_two_taps_reports_tapped_bpm() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let _core = app.core.clone().expect("headless core must exist");
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let tap = harness
+            .find_button("TAP TEMPO")
+            .expect("tap tempo button must paint");
+        assert!(harness.click_button(tap).unwrap());
+        assert_eq!(harness.app().status.get(), "TAP TEMPO: TAP AGAIN");
+        // Tap-tempo rejects intervals outside 0.2..=3.0s, so space the
+        // second tap like a human beat (~0.3s => ~200 BPM).
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let tap = harness
+            .find_button("TAP TEMPO")
+            .expect("tap tempo button must repaint");
+        assert!(harness.click_button(tap).unwrap());
+        let status = harness.app().status.get();
+        assert!(
+            status.starts_with("TAP TEMPO: ") && status.ends_with(" BPM"),
+            "two taps must report the tapped tempo: {status}"
+        );
+        assert!(!status.contains("FAILED"), "tap must succeed: {status}");
     }
 
     #[test]

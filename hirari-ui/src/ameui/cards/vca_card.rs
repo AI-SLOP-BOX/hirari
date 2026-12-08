@@ -12,11 +12,31 @@ impl HirariAmeApp {
         for (id, gain, members) in &groups {
             let gain_slider_id = *id;
             let gain_core = self.core.clone();
+            let gain_groups = self.vca_groups.clone();
+            let gain_status = self.status.clone();
             let gain_slider = SliderView::new(*gain, 0.0, 2.0)
                 .action_id(format!("vca.gain.{gain_slider_id}"))
                 .on_change(move |value| {
                     if let Some(core) = &gain_core {
-                        core.set_vca_group_gain(gain_slider_id, value.clamp(0.0, 2.0));
+                        let report = gain_status.clone();
+                        // Continuous drag: dedupe the refusal line like
+                        // the fade sliders, and refresh the group
+                        // mirror only on an accepted gain.
+                        if engine_checked(
+                            core.set_vca_group_gain(gain_slider_id, value.clamp(0.0, 2.0)),
+                            "Set VCA gain",
+                            move |msg| {
+                                if report.get() != msg {
+                                    report.set(msg);
+                                }
+                            },
+                        ) {
+                            if let Ok(groups) = HirariAmeApp::try_parse_vca_groups(
+                                &core.get_vca_snapshot_json(),
+                            ) {
+                                gain_groups.set(groups);
+                            }
+                        }
                     }
                 });
             let member_names = members

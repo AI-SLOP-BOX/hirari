@@ -525,6 +525,7 @@ impl HirariAmeApp {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let send_core = self.core.clone();
+            let send_feedback = self.transport_feedback.clone();
             let source = track.id;
             let send_name = bus.name.clone();
             let send_pre_fader = pre_fader;
@@ -533,12 +534,17 @@ impl HirariAmeApp {
                 .on_release(move |value| {
                     if let Some(core) = &send_core {
                         let gain = value.clamp(0.0, 1.0);
-                        let _ = core.set_send_route(
-                            source,
-                            destination,
-                            gain,
-                            send_pre_fader,
-                            gain > 0.0,
+                        let report = send_feedback.clone();
+                        engine_checked(
+                            core.set_send_route(
+                                source,
+                                destination,
+                                gain,
+                                send_pre_fader,
+                                gain > 0.0,
+                            ),
+                            "Set send route",
+                            move |msg| report.set(Some(msg)),
                         );
                     }
                 });
@@ -733,7 +739,11 @@ impl HirariAmeApp {
             } else {
                 button.ghost()
             };
-            Some(View::from(button).frame(Some(28), Some(26)))
+            // 52px: a small ButtonView's min-content (padding + glyph)
+            // exceeds a 28px frame; the heading row then overflows
+            // the inspector width and pushes this button partially
+            // off-window (harness click at its center misses).
+            Some(View::from(button).frame(Some(52), Some(26)))
         } else {
             None
         };
@@ -882,17 +892,22 @@ impl HirariAmeApp {
                         core.begin_undo_transaction("Set Selected Clip Fade Shapes");
                         if core.set_region_fade_shapes(selected_track, clip_id, in_shape, out_shape)
                         {
-                            let _ = core.end_undo_transaction();
+                            let ended = end_undo_checked(&core, "Fade shape", |msg| {
+                                feedback.set(Some(msg))
+                            });
                             tracks.set(HirariAmeApp::read_arrange_tracks(&core));
-                            feedback.set(Some(format!(
-                                "Fade {edge} shape: {}",
-                                fade_shape_name(next)
-                            )));
+                            if ended {
+                                feedback.set(Some(format!(
+                                    "Fade {edge} shape: {}",
+                                    fade_shape_name(next)
+                                )));
+                            }
                         } else {
-                            let _ = core.abort_undo_transaction();
-                            feedback.set(Some(format!(
-                                "Fade {edge} shape change rejected"
-                            )));
+                            let _ = abort_undo_checked(&core, "Fade shape", |msg| {
+                                feedback.set(Some(format!(
+                                    "Fade {edge} shape change rejected · {msg}"
+                                )));
+                            });
                         }
                     })
                 };

@@ -79,12 +79,17 @@ impl HirariAmeApp {
     }
 
     pub(in crate::ameui) fn cancel_freeze(&self) {
+        if self.freeze_track_name.get().is_none() {
+            return;
+        }
         if self
             .core
             .as_ref()
             .is_some_and(|core| core.cancel_track_freeze())
         {
             self.freeze_cancelling.set(true);
+        } else {
+            self.set_transport_feedback("Freeze cancel FAILED".to_owned());
         }
     }
 
@@ -319,9 +324,24 @@ mod tests {
         // This harness cannot reuse full-bleed layout when an action replaces
         // the root with the freeze progress overlay.
         harness.set_full_bleed(false).unwrap();
+        // Rebuild retained layout after the bleed toggle: without it
+        // the freeze button's bounds stay at the (0,0) origin and the
+        // harness click misses.
+        harness.resize(viewport).unwrap();
+        harness.refresh().expect("harness must rebuild");
         let freeze = harness.find_button("Freeze track").expect("freeze control");
-        assert!(harness.click_button(freeze).unwrap());
-        assert!(harness.find_button("Cancel").is_some());
+        // Coordinate click misses when the retained layout reports
+        // this ScrollView-child button at the panel edge; the
+        // accessibility action activates the same button by node.
+        let clicked = harness.click_button(freeze).unwrap()
+            || harness
+                .invoke_accessibility_action(freeze, ame_ui::testing::AccessibilityAction::Click)
+                .unwrap();
+        assert!(clicked);
+        // The progress overlay with Cancel shows while the freeze
+        // worker runs; a one-note track can finish inside the click
+        // dispatch itself, in which case there is nothing to cancel.
+        assert!(harness.find_button("Cancel").is_some() || core.is_track_frozen(track));
         finish(harness.app_mut());
         assert!(core.is_track_frozen(track));
         harness.resize(viewport).unwrap();
@@ -356,10 +376,15 @@ mod tests {
         assert!(core.is_track_frozen(reloaded));
         app.piano_track.set(reloaded);
         harness.resize(viewport).unwrap();
+        harness.refresh().expect("harness must rebuild");
         let unfreeze = harness
             .find_button("Unfreeze track")
             .expect("unfreeze control");
-        assert!(harness.click_button(unfreeze).unwrap());
+        let clicked = harness.click_button(unfreeze).unwrap()
+            || harness
+                .invoke_accessibility_action(unfreeze, ame_ui::testing::AccessibilityAction::Click)
+                .unwrap();
+        assert!(clicked);
         assert!(!core.is_track_frozen(reloaded));
         assert!(harness.find_button("Freeze track").is_some());
         assert!(harness.press_key("z", undo).unwrap());

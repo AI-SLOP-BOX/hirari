@@ -132,8 +132,28 @@ pub(in crate::ameui) fn fader_gain(position: f64) -> f32 {
 
 pub(in crate::ameui) fn mixer_fader_extent(height: f64, full: bool) -> (f64, f64) {
     let bottom = height - 82.0;
-    let top: f64 = if full { 74.0 } else { 62.0 };
+    // Full layout: 86 leaves room for the send wells (62..=71) and the
+    // PRE/POST chip row below them (73..=84) above the fader travel.
+    let top: f64 = if full { 86.0 } else { 62.0 };
     (top.min(bottom - 20.0), bottom)
+}
+
+/// Send-slot geometry shared by the paint here and the hit-testing in
+/// `mixer_pointer`, so the drawn wells/chips and their targets cannot
+/// diverge. Wells are the drag surface; chips are click-only.
+pub(in crate::ameui) const MIXER_SEND_WELL_TOP: f64 = 62.0;
+pub(in crate::ameui) const MIXER_SEND_WELL_BOTTOM: f64 = 71.0;
+pub(in crate::ameui) const MIXER_SEND_CHIP_TOP: f64 = 73.0;
+pub(in crate::ameui) const MIXER_SEND_CHIP_BOTTOM: f64 = 84.0;
+
+/// Logical x range of a slot's PRE/POST chip, directly under its well
+/// and slightly wider than it (26 units: >= 18px physical even at the
+/// 0.78 desk fit floor, where a well-aligned 22-unit chip would be 17px).
+pub(in crate::ameui) fn mixer_send_chip_local_x(slot: usize) -> (f64, f64) {
+    match slot {
+        0 => (3.0, 29.0),
+        _ => (31.0, 57.0),
+    }
 }
 
 /// Full mixer layout (M/S/R buttons, send chips, insert chips) is
@@ -446,8 +466,10 @@ impl HirariAmeApp {
         let regular = 60.0 * scale_x;
         let stride = 63.0 * scale_x;
         let full_mixer = mixer_full_layout(scale_x, height);
-        // The send row occupies one 12px band below the pan rail; only the
-        // full Mix page is tall enough to give up that band.
+        // The send wells and their PRE/POST chips occupy the bands below
+        // the pan rail; only the full Mix page is tall enough to give up
+        // those bands (the fader top moves down to suit, see
+        // `mixer_fader_extent`).
         let (top, bottom) = mixer_fader_extent(height, full_mixer);
         let fader_top = y0 + top;
         let fader_bottom = y0 + bottom;
@@ -708,8 +730,8 @@ impl HirariAmeApp {
                     .iter()
                     .find(|summary| summary.track_id == track.id)
                     .copied();
-                let chip_top = y0 + 62.0;
-                let chip_bottom = y0 + 71.0;
+                let chip_top = y0 + MIXER_SEND_WELL_TOP;
+                let chip_bottom = y0 + MIXER_SEND_WELL_BOTTOM;
                 for (slot, (label, tint)) in [
                     (0, ("A", Color::from_rgb8(186, 127, 237))),
                     (1, ("B", Color::from_rgb8(69, 206, 222))),
@@ -717,7 +739,7 @@ impl HirariAmeApp {
                     if slot >= aux_tracks.len() {
                         continue;
                     }
-                    let (gain, _pre_fader) = summary
+                    let (gain, pre_fader) = summary
                         .map(|summary| summary.gains[slot])
                         .unwrap_or((0.0, false));
                     let active = gain > 0.002;
@@ -781,6 +803,67 @@ impl HirariAmeApp {
                         7.0,
                         if active {
                             text
+                        } else {
+                            Color::from_rgba8(103, 97, 128, 190)
+                        },
+                    );
+                    // PRE/POST chip under the well: the tap point of this
+                    // send, spelled like the sends card's cycler. PRE is
+                    // lit in the slot tint; POST stays neutral. An inactive
+                    // slot has no engine tap to show (a disabled send is
+                    // dropped core-side), so it reads POST, dimmed.
+                    let (pre_left_logical, pre_right_logical) = mixer_send_chip_local_x(slot);
+                    let pre_left = x + pre_left_logical * scale_x;
+                    let pre_right = x + pre_right_logical * scale_x;
+                    let pre_top = y0 + MIXER_SEND_CHIP_TOP;
+                    let pre_bottom = y0 + MIXER_SEND_CHIP_BOTTOM;
+                    let pre_chip = RoundedRect::new(pre_left, pre_top, pre_right, pre_bottom, 3.0);
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::from_rgba8(16, 15, 25, 190),
+                        None,
+                        &pre_chip,
+                    );
+                    if pre_fader && active {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(
+                                tint.to_rgba8().to_u8_array()[0],
+                                tint.to_rgba8().to_u8_array()[1],
+                                tint.to_rgba8().to_u8_array()[2],
+                                70,
+                            ),
+                            None,
+                            &pre_chip,
+                        );
+                    }
+                    scene.stroke(
+                        &Stroke::new(0.7),
+                        Affine::IDENTITY,
+                        if pre_fader {
+                            tint
+                        } else {
+                            Color::from_rgba8(96, 90, 119, 80)
+                        },
+                        None,
+                        &pre_chip,
+                    );
+                    draw_centered_text_in_rect(
+                        context,
+                        scene,
+                        &bounds,
+                        if pre_fader { "PRE" } else { "POST" },
+                        pre_left,
+                        pre_top,
+                        pre_right - pre_left,
+                        MIXER_SEND_CHIP_BOTTOM - MIXER_SEND_CHIP_TOP,
+                        6.5,
+                        if pre_fader {
+                            tint
+                        } else if active {
+                            secondary
                         } else {
                             Color::from_rgba8(103, 97, 128, 190)
                         },
@@ -1653,7 +1736,10 @@ pub(in crate::ameui) fn aux_send_dest_ids(
         .collect::<Vec<u32>>()
 }
 
-fn compute_strip_sends(
+/// Per-track send gains/taps for the A/B slots. Shared by the desk paint
+/// and the PRE/POST chip toggle in `mixer_pointer`, so the label drawn
+/// and the value flipped are the same read.
+pub(in crate::ameui) fn compute_strip_sends(
     tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
     core: Option<&std::rc::Rc<HirariCore>>,
 ) -> Vec<StripSendSummary> {
@@ -2001,7 +2087,13 @@ impl HirariAmeApp {
                     _ => (usize::MAX, false),
                 };
                 if enabled_id != usize::MAX {
-                    core.set_plugin_parameter(track.id, eq_slot as u32, enabled_id as u32, 1.0);
+                    let ok = core.set_plugin_parameter(
+                        track.id,
+                        eq_slot as u32,
+                        enabled_id as u32,
+                        1.0,
+                    );
+                    self.note_eq_parameter_result(ok);
                 }
                 self.strip_eq_drag = Some(EqDockDrag {
                     track_id: track.id,
@@ -2023,44 +2115,48 @@ impl HirariAmeApp {
                         let base = 2 + band as usize * 4;
                         let gain = gain_at(event.y);
                         if let Some(normalized) = eq::to_normalized_parameter(base + 1, frequency) {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 (base + 1) as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                         if let Some(normalized) = eq::to_normalized_parameter(base + 2, gain) {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 (base + 2) as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                     }
                     EqDockTarget::HighPass => {
                         if let Some(normalized) =
                             eq::to_normalized_parameter(eq::ID_HPF_FREQ, frequency)
                         {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 eq::ID_HPF_FREQ as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                     }
                     EqDockTarget::LowPass => {
                         if let Some(normalized) =
                             eq::to_normalized_parameter(eq::ID_LPF_FREQ, frequency)
                         {
-                            core.set_plugin_parameter(
+                            let ok = core.set_plugin_parameter(
                                 drag.track_id,
                                 drag.plugin_index,
                                 eq::ID_LPF_FREQ as u32,
                                 normalized,
                             );
+                            self.note_eq_parameter_result(ok);
                         }
                     }
                 }

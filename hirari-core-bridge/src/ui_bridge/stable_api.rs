@@ -733,6 +733,16 @@ fn require_nested_ok(raw: String, fallback_code: &str) -> Result<serde_json::Val
         )
     })?;
     let result = value.get("result").unwrap_or(&value);
+    // An explicit outer `ok:false` hard-fails even when the nested
+    // result claims success: the envelope as a whole rejected the call.
+    if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        let source = if value.get("code").and_then(serde_json::Value::as_str).is_some() {
+            &value
+        } else {
+            result
+        };
+        return Err(diagnostic_error(source, fallback_code));
+    }
     if result.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
         return Ok(value);
     }

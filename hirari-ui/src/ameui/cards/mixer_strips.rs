@@ -244,6 +244,7 @@ impl HirariAmeApp {
                         }
                     });
                 let arm_core = mixer_core.clone();
+                let arm_feedback = self.transport_feedback.clone();
                 let armed = track.record_armed;
                 let arm_button = ButtonView::new("R")
                     .content(icon("arm"))
@@ -255,7 +256,12 @@ impl HirariAmeApp {
                     })
                     .on_press(move |_| {
                         if let Some(core) = &arm_core {
-                            let _ = core.set_track_armed(track_id, !armed);
+                            let report = arm_feedback.clone();
+                            engine_checked(
+                                core.set_track_armed(track_id, !armed),
+                                "Arm track",
+                                move |msg| report.set(Some(msg)),
+                            );
                         }
                     });
 
@@ -275,6 +281,7 @@ impl HirariAmeApp {
                     arm_button.secondary()
                 };
                 let phase_core = mixer_core.clone();
+                let phase_feedback = self.transport_feedback.clone();
                 let phase_inverted = track.phase_inverted;
                 let phase_button = ButtonView::new("ø")
                     .content(
@@ -288,7 +295,12 @@ impl HirariAmeApp {
                     })
                     .on_press(move |_| {
                         if let Some(core) = &phase_core {
-                            let _ = core.set_phase_invert(track_id, !phase_inverted);
+                            let report = phase_feedback.clone();
+                            engine_checked(
+                                core.set_phase_invert(track_id, !phase_inverted),
+                                "Invert phase",
+                                move |msg| report.set(Some(msg)),
+                            );
                         }
                     });
                 let phase_button = if phase_inverted {
@@ -327,8 +339,10 @@ impl HirariAmeApp {
                 } else {
                     0.0
                 };
+                let delay_feedback = self.transport_feedback.clone();
                 let make_delay_button = |label: &'static str, down: bool| {
                     let delay_core = mixer_core.clone();
+                    let delay_feedback = delay_feedback.clone();
                     let current = track.delay_samples;
                     ButtonView::new(label)
                         .action_id(format!(
@@ -344,7 +358,12 @@ impl HirariAmeApp {
                                 } else {
                                     current.saturating_add(delay_step).min(8192)
                                 };
-                                let _ = core.set_track_delay_samples(track_id, next);
+                                let report = delay_feedback.clone();
+                                engine_checked(
+                                    core.set_track_delay_samples(track_id, next),
+                                    "Set track delay",
+                                    move |msg| report.set(Some(msg)),
+                                );
                             }
                         })
                 };

@@ -123,17 +123,28 @@ impl HirariAmeApp {
 
         let tempo_core = self.core.clone();
         let tempo_state = self.tempo.clone();
+        let tempo_feedback = self.transport_feedback.clone();
         let tempo_slider = SliderView::new(tempo, 20.0, 300.0)
             .action_id("transport.tempo")
             .on_change(move |value| {
                 if let Some(core) = &tempo_core {
-                    core.set_tempo(value);
+                    let report = tempo_feedback.clone();
+                    // Continuous drag: surface a refusal once, deduped
+                    // like the fade sliders, and only move the local
+                    // tempo mirror when the engine accepted the value.
+                    if engine_checked(core.set_tempo(value), "Set tempo", move |msg| {
+                        if report.get().as_deref() != Some(msg.as_str()) {
+                            report.set(Some(msg));
+                        }
+                    }) {
+                        tempo_state.set(value);
+                    }
                 }
-                tempo_state.set(value);
             });
 
         let loop_core = self.core.clone();
         let loop_state = self.loop_enabled.clone();
+        let loop_feedback = self.transport_feedback.clone();
         let loop_on = self.loop_enabled.get();
         let loop_button = {
             let button = ButtonView::new(if loop_on { "Loop On" } else { "Loop" })
@@ -146,10 +157,20 @@ impl HirariAmeApp {
                 .action_id("transport.loop")
                 .disabled(recording)
                 .on_press(move |_| {
-                    if let Some(core) = &loop_core {
-                        core.set_loop(!loop_on);
+                    let target = !loop_on;
+                    // `set_loop` is void (and refuses during a recording
+                    // preview), so re-read the engine truth after the
+                    // set and only move the local mirror on a match.
+                    let accepted = loop_core.as_ref().is_some_and(|core| {
+                        core.set_loop(target);
+                        core.is_loop_enabled() == target
+                    });
+                    let report = loop_feedback.clone();
+                    if engine_checked(accepted, "Toggle loop", move |msg| {
+                        report.set(Some(msg));
+                    }) {
+                        loop_state.set(target);
                     }
-                    loop_state.set(!loop_on);
                 });
             if loop_on {
                 button.primary()
@@ -159,6 +180,7 @@ impl HirariAmeApp {
         };
         let metro_core = self.core.clone();
         let metro_state = self.metronome_enabled.clone();
+        let metro_feedback = self.transport_feedback.clone();
         let metro_on = self.metronome_enabled.get();
         let metro_button = {
             let button = ButtonView::new(if metro_on { "Click On" } else { "Click" })
@@ -170,10 +192,20 @@ impl HirariAmeApp {
                 })
                 .action_id("transport.metronome")
                 .on_press(move |_| {
-                    if let Some(core) = &metro_core {
-                        core.set_metronome_enabled(!metro_on);
+                    let target = !metro_on;
+                    // `set_metronome_enabled` is void, so re-read the
+                    // engine truth after the set and only move the
+                    // local mirror on a match.
+                    let accepted = metro_core.as_ref().is_some_and(|core| {
+                        core.set_metronome_enabled(target);
+                        core.is_metronome_enabled() == target
+                    });
+                    let report = metro_feedback.clone();
+                    if engine_checked(accepted, "Toggle metronome", move |msg| {
+                        report.set(Some(msg));
+                    }) {
+                        metro_state.set(target);
                     }
-                    metro_state.set(!metro_on);
                 });
             if metro_on {
                 button.primary()
@@ -340,5 +372,85 @@ impl HirariAmeApp {
         }
         .frame(Some(70), Some(44));
         (transport, transport_accessories)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_slider_by_action(
+        tree: &ame_ui::view::ViewTree,
+        action: &str,
+    ) -> Option<ame_ui::view::ViewId> {
+        let mut nodes = vec![&tree.root];
+        while let Some(node) = nodes.pop() {
+            if let ame_ui::view::ViewKind::Slider { action_id, .. } = &node.kind {
+                if action_id.as_deref() == Some(action) {
+                    return Some(node.id);
+                }
+            }
+            nodes.extend(&node.children);
+        }
+        None
+    }
+
+    #[test]
+    fn tempo_slider_and_toggles_only_move_local_state_on_engine_accept() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        // Probe precondition: the engine refuses non-finite tempo (the
+        // slider range itself always yields finite in-range values, so
+        // the refusal surface is exercised by the checked gate, while
+        // this harness pass pins the accept path end to end).
+        assert!(!core.set_tempo(f32::NAN));
+        core.set_loop(false);
+        core.set_metronome_enabled(false);
+        app.loop_enabled.set(false);
+        app.metronome_enabled.set(false);
+        app.show_genesis.set(false);
+        app.transport_feedback.set(None);
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let slider = find_slider_by_action(harness.tree(), "transport.tempo")
+            .expect("tempo slider must paint");
+        // Fraction for 150 BPM in the 20..=300 slider range.
+        assert!(harness.drag_slider_to(slider, 130.0 / 280.0).unwrap());
+        let expected = core.get_tempo();
+        assert!(
+            (expected - 150.0).abs() < 3.0,
+            "engine tempo must follow the drag, got {expected}"
+        );
+        assert_eq!(
+            harness.app().tempo.get(),
+            expected,
+            "local tempo mirror must match the accepted engine value"
+        );
+        assert_eq!(harness.app().transport_feedback.get(), None);
+
+        let loop_button = harness
+            .find_button("Loop")
+            .expect("loop toggle must paint");
+        assert!(harness.click_button(loop_button).unwrap());
+        assert!(harness.app().loop_enabled.get());
+        assert!(core.is_loop_enabled());
+        assert_eq!(harness.app().transport_feedback.get(), None);
+
+        harness.refresh().unwrap();
+        let metro_button = harness
+            .find_button("Click")
+            .expect("metronome toggle must paint");
+        assert!(harness.click_button(metro_button).unwrap());
+        assert!(harness.app().metronome_enabled.get());
+        assert!(core.is_metronome_enabled());
+        assert_eq!(harness.app().transport_feedback.get(), None);
     }
 }
