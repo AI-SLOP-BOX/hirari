@@ -33,6 +33,16 @@ pub(crate) struct ProjectLoadRollbackState {
     midi_learn: crate::midi_learn::MidiLearnSnapshot,
     control_room_runtime: crate::control_room_runtime::ControlRoomRuntimeSnapshot,
     control_room: crate::control_room::ControlRoomState,
+    /// Mixer snapshot rack, captured directly: hydration resets the store
+    /// before repopulating it from the candidate document, so a failed load
+    /// would otherwise lose the outgoing project's snapshots entirely.
+    /// (`SnapshotOrchestrator` is not `Clone`; its snapshot vec is.)
+    mix_snapshots: Vec<crate::snapshots::MixSnapshot>,
+    /// Hitpoint mirror captured directly, bypassing the save-time filter
+    /// `build_project_document_v2` applies to `document.hitpoints`: rows
+    /// stranded by geometry edits are filtered out of the document but must
+    /// come back verbatim on rollback so undo can restore their validity.
+    hitpoints: Vec<crate::project_contracts::HitpointContract>,
 }
 
 impl HirariCore {
@@ -98,6 +108,17 @@ impl HirariCore {
                 .control_room
                 .lock()
                 .map_err(|_| anyhow::anyhow!("control room lock poisoned"))?
+                .clone();
+            let mix_snapshots = self
+                .mix_snapshots
+                .lock()
+                .map_err(|_| anyhow::anyhow!("mix snapshot lock poisoned"))?
+                .snapshots
+                .clone();
+            let hitpoints = self
+                .hitpoints
+                .lock()
+                .map_err(|_| anyhow::anyhow!("hitpoint lock poisoned"))?
                 .clone();
             let vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
                 .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
@@ -204,6 +225,8 @@ impl HirariCore {
                 midi_learn,
                 control_room_runtime,
                 control_room,
+                mix_snapshots,
+                hitpoints,
             })
         })();
         if capture.is_err() {
@@ -432,11 +455,14 @@ impl HirariCore {
         if !self.restore_grooves_json(&grooves_json) {
             anyhow::bail!("failed to restore groove templates during project rollback");
         }
-        let hitpoints_json = serde_json::to_string(&state.document.hitpoints)
-            .map_err(|_| anyhow::anyhow!("hitpoint rollback state is malformed"))?;
-        if !self.restore_hitpoints_json(&hitpoints_json) {
-            anyhow::bail!("failed to restore hitpoints during project rollback");
-        }
+        // Restore the hitpoint mirror captured directly at capture time,
+        // not the save-filtered document copy: stranded rows must return
+        // verbatim so undo can re-validate them.
+        *self
+            .hitpoints
+            .lock()
+            .map_err(|_| anyhow::anyhow!("hitpoint lock poisoned"))? =
+            state.hitpoints.clone();
         {
             let mut endpoint = self
                 .ara2_protocol
@@ -469,6 +495,13 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("control room lock poisoned"))? =
             state.control_room.clone();
+        *self
+            .mix_snapshots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mix snapshot lock poisoned"))? =
+            crate::snapshots::SnapshotOrchestrator {
+                snapshots: state.mix_snapshots.clone(),
+            };
 
         let core = engine.get_core();
         if !unsafe {

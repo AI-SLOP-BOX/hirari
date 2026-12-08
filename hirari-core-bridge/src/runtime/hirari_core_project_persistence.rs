@@ -289,11 +289,27 @@ impl HirariCore {
                 offline_generation,
             }))
             .collect();
+        // Save-time filters below prune mirror rows stranded by track or
+        // region removal (including undo of a removal whose Core-side
+        // purge is not replayed). They touch only this document clone;
+        // the mirrors stay intact so undo can restore validity.
+        let project_track_ids: std::collections::HashSet<u32> =
+            document.tracks.iter().map(|track| track.id).collect();
+        let region_owners: std::collections::HashMap<u32, u32> = document
+            .regions
+            .iter()
+            .map(|region| (region.id, region.track_id))
+            .collect();
         document.step_sequencer_patterns = self
             .step_sequencer_patterns
             .lock()
             .map_err(|_| anyhow::anyhow!("step-sequencer pattern lock poisoned"))?
             .clone();
+        document.step_sequencer_patterns.retain(|pattern| {
+            project_track_ids.contains(&pattern.track_id)
+                && (pattern.region_id == 0
+                    || region_owners.get(&pattern.region_id) == Some(&pattern.track_id))
+        });
         document.openutau_vocals = self
             .openutau_vocals
             .lock()
@@ -313,7 +329,17 @@ impl HirariCore {
                 .track_stack_base_volumes
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Track stack base-volume lock poisoned"))?;
-            let member_ids = stacks
+            // Prune stranded members first so baselines are derived from
+            // the surviving set only; a dead member's missing baseline
+            // must not reject the whole save.
+            let mut pruned_stacks = stacks.clone();
+            for stack in &mut pruned_stacks {
+                stack
+                    .member_track_ids
+                    .retain(|track_id| project_track_ids.contains(track_id));
+            }
+            pruned_stacks.retain(|stack| !stack.member_track_ids.is_empty());
+            let member_ids = pruned_stacks
                 .iter()
                 .flat_map(|stack| stack.member_track_ids.iter().copied())
                 .collect::<std::collections::BTreeSet<_>>();
@@ -330,7 +356,7 @@ impl HirariCore {
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            (stacks.clone(), persisted_bases)
+            (pruned_stacks, persisted_bases)
         };
         document.track_stacks = track_stacks;
         document.track_stack_base_volumes = track_stack_base_volumes;
@@ -389,14 +415,6 @@ impl HirariCore {
         }
         document.vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
             .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
-        let project_track_ids: std::collections::HashSet<u32> =
-            document.tracks.iter().map(|track| track.id).collect();
-        document.aux_track_ids = document
-            .aux_track_ids
-            .iter()
-            .copied()
-            .filter(|track_id| project_track_ids.contains(track_id))
-            .collect();
         for group in &mut document.vca_groups {
             group
                 .track_ids
@@ -405,8 +423,16 @@ impl HirariCore {
         document
             .vca_groups
             .retain(|group| !group.track_ids.is_empty());
-        document.aux_track_ids = serde_json::from_str(&aux_track_ids_snapshot)
+        // Aux IDs are the snapshot captured at save start. Parse it once
+        // and retain only live tracks; assigning the raw snapshot (or
+        // filtering a stale document list first) let a stranded dead ID
+        // reach the validator unchecked.
+        let snapshot_aux_ids: Vec<u32> = serde_json::from_str(&aux_track_ids_snapshot)
             .map_err(|_| anyhow::anyhow!("Aux track metadata is malformed"))?;
+        document.aux_track_ids = snapshot_aux_ids
+            .into_iter()
+            .filter(|track_id| project_track_ids.contains(track_id))
+            .collect();
         document.macro_mappings = self
             .macro_mappings
             .lock()
@@ -429,6 +455,20 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("MIDI note lock poisoned"))?
             .clone();
+        {
+            let before = document.midi_notes.len();
+            document.midi_notes.retain(|note| {
+                project_track_ids.contains(&note.track_id)
+                    && (note.region_id == 0
+                        || region_owners.get(&note.region_id) == Some(&note.track_id))
+            });
+            let dropped = before.saturating_sub(document.midi_notes.len());
+            if dropped > 0 {
+                log::warn!(
+                    "save-time filter dropped {dropped} scheduled MIDI note(s) referencing removed tracks or regions"
+                );
+            }
+        }
         document.chord_track = self
             .chord_track
             .lock()
@@ -464,27 +504,43 @@ impl HirariCore {
         if !comping_state.audit_comping() {
             return Err(anyhow::anyhow!("comping state failed validation"));
         }
-        document.comp_takes = comping_state
-            .takes
-            .iter()
-            .map(|take| crate::project_contracts::CompTakeContract {
+        // Document-only prune: take links to removed regions are dropped
+        // here, the comping mirror is untouched. A take left with no
+        // surviving region is dropped, and segments referencing a
+        // dropped take must go too — the validator bails on a segment
+        // that names an unknown take.
+        let mut comp_takes = Vec::new();
+        let mut retained_comp_take_ids = std::collections::HashSet::new();
+        for take in &comping_state.takes {
+            let had_regions = !take.regions.is_empty();
+            let regions: Vec<crate::project_contracts::CompTakeRegionContract> = take
+                .regions
+                .iter()
+                .filter(|region| {
+                    region_owners.get(&region.region_id) == Some(&region.track_id)
+                })
+                .map(|region| crate::project_contracts::CompTakeRegionContract {
+                    track_id: region.track_id,
+                    region_id: region.region_id,
+                })
+                .collect();
+            if had_regions && regions.is_empty() {
+                continue;
+            }
+            retained_comp_take_ids.insert(take.id);
+            comp_takes.push(crate::project_contracts::CompTakeContract {
                 id: take.id,
                 name: take.name.clone(),
                 start_sample: take.start_sample,
                 end_sample: take.end_sample,
-                regions: take
-                    .regions
-                    .iter()
-                    .map(|region| crate::project_contracts::CompTakeRegionContract {
-                        track_id: region.track_id,
-                        region_id: region.region_id,
-                    })
-                    .collect(),
-            })
-            .collect();
+                regions,
+            });
+        }
+        document.comp_takes = comp_takes;
         document.comp_segments = comping_state
             .current_comp
             .iter()
+            .filter(|segment| retained_comp_take_ids.contains(&segment.take_id))
             .map(|segment| crate::project_contracts::CompSegmentContract {
                 take_id: segment.take_id,
                 start_sample: segment.start,

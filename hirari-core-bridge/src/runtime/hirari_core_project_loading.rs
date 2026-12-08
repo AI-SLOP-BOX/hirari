@@ -61,9 +61,10 @@ impl HirariCore {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(anyhow::anyhow!("project load cancelled"));
         }
-        if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
-            pending.clear();
-        }
+        self.plugin_gui_state_stash_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         let document = ProjectDocument::load(path)?;
         // Three counted units per region (asset resolution, import,
         // restore), one per track, and one for finalize.
@@ -371,14 +372,27 @@ impl HirariCore {
         // Mixer snapshots are project state: the previous project's snapshot
         // rack must not survive into this document. The restore step below
         // repopulates the store from the loaded document.
-        if let Ok(mut snapshots) = self.mix_snapshots.lock() {
-            *snapshots = crate::snapshots::SnapshotOrchestrator::new();
-        }
+        *self
+            .mix_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            crate::snapshots::SnapshotOrchestrator::new();
         // Same for the ARA2 endpoint: finalize restores it from the
         // loaded document (or leaves it unbound when absent).
-        if let Ok(mut endpoint) = self.ara2_protocol.lock() {
-            endpoint.unbind_document();
-        }
+        self.ara2_protocol
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unbind_document();
+        // Editor windows and any parked stems batch belong to the outgoing
+        // project, exactly as in `new_project`.
+        self.native_editor_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         // new_project creates a starter track for an empty UI. Remove it so
         // the persisted track list is reproduced exactly. Track ID 1 is the
         // reserved bootstrap ID; zero is the invalid/stale-ID sentinel and
@@ -481,10 +495,16 @@ impl HirariCore {
         self.release_unsaved_recordings();
         // Load succeeded: the pending GUI-state stash becomes active
         // (replacing any previous project's) for later snapshots.
-        if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
-            if let Ok(mut stash) = self.plugin_gui_state_stash.lock() {
-                *stash = std::mem::take(&mut *pending);
-            }
+        {
+            let mut pending = self
+                .plugin_gui_state_stash_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut stash = self
+                .plugin_gui_state_stash
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *stash = std::mem::take(&mut *pending);
         }
         Ok(())
     }

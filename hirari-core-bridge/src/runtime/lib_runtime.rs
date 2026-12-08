@@ -34,6 +34,18 @@ impl<T> RevisionedMutex<T> {
         }
     }
 
+    /// Poison-recovering lock: a holder that panicked while mutating must
+    /// not strand every later writer (project resets routinely clear these
+    /// mirrors). Revision marking on drop behaves exactly as with `lock`.
+    pub(crate) fn lock_recover(&self) -> RevisionedGuard<'_, T> {
+        match self.inner.lock() {
+            Ok(guard) => RevisionedGuard { guard, revision: &self.revision, marked: false },
+            Err(poisoned) => RevisionedGuard {
+                guard: poisoned.into_inner(), revision: &self.revision, marked: false,
+            },
+        }
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -516,6 +528,28 @@ mod runtime_health_tests {
             assert!(!valid_pcm_or_float_wav(&bytes));
             assert!(!float_wav_samples_are_finite(&bytes));
         }
+    }
+
+    #[test]
+    fn lock_recover_recovers_a_poisoned_mutex_and_still_marks_revisions() {
+        use super::RevisionedMutex;
+        let mutex = RevisionedMutex::new(41_u32);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = mutex.lock().expect("lock before poisoning");
+            panic!("poison RevisionedMutex for lock_recover test");
+        }));
+        assert!(poisoned.is_err());
+        // std poison is sticky, so plain `lock()` keeps failing; the
+        // recovering lock hands back the inner value instead.
+        assert!(mutex.lock().is_err());
+        let revision_before = mutex.revision();
+        {
+            let mut guard = mutex.lock_recover();
+            assert_eq!(*guard, 41);
+            *guard = 42;
+        }
+        assert_eq!(*mutex.lock_recover(), 42);
+        assert!(mutex.revision() > revision_before);
     }
 
     #[test]

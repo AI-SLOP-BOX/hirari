@@ -221,11 +221,12 @@ impl HirariCore {
     }
 
     pub fn recording_capture_spool_path(&self) -> Option<String> {
-        self.recording_session.lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .and_then(|session| session.last_spool_path())
-                .map(|path| path.to_string_lossy().into_owned())
-        })
+        self.recording_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|session| session.last_spool_path())
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
     pub fn recording_recovery_candidates_json(&self) -> String {

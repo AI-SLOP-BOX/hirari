@@ -390,6 +390,15 @@ impl HirariCore {
         let before_len = notes.len();
         notes.retain(|note| note.track_id != tid || note.region_id != rid);
         let changed_notes = notes.len() != before_len;
+        // Region-bound step patterns die with their region; track-scoped
+        // rows (region_id == 0) survive because `rid` is never zero here.
+        let mut patterns = match self.step_sequencer_patterns.lock() {
+            Ok(patterns) => patterns.clone(),
+            Err(_) => return false,
+        };
+        let patterns_before_len = patterns.len();
+        patterns.retain(|pattern| pattern.region_id != rid);
+        let changed_patterns = patterns.len() != patterns_before_len;
         let owns_transaction = !engine.is_undo_transaction_active();
         if owns_transaction {
             self.begin_undo_transaction("Remove Region");
@@ -411,6 +420,17 @@ impl HirariCore {
                 let _ = self.abort_undo_transaction();
             }
             return false;
+        }
+        if changed_patterns {
+            match self.step_sequencer_patterns.lock() {
+                Ok(mut current) => *current = patterns,
+                Err(_) => {
+                    if owns_transaction {
+                        let _ = self.abort_undo_transaction();
+                    }
+                    return false;
+                }
+            }
         }
         !owns_transaction || self.end_undo_transaction()
     }

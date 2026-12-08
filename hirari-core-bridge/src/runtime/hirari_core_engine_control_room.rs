@@ -212,7 +212,7 @@ impl HirariCore {
             .unwrap_or(false)
     }
     pub fn selected_control_room_cue(&self) -> Option<u32> {
-        self.control_room.lock().ok().and_then(|state| state.active_cue)
+        self.control_room.lock_recover().active_cue
     }
     pub fn control_room_validate(&self) -> bool {
         unsafe { crate::control_room_runtime::hirari_control_room_validate(self.control_room_handle()) }

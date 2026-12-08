@@ -24,7 +24,7 @@ impl HirariCore {
             let restore = self
                 .backup_restore_worker
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Backup restore is unavailable"))?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             anyhow::ensure!(
                 restore.is_none(),
                 "A backup restore is already in progress"
@@ -33,7 +33,7 @@ impl HirariCore {
         let mut slot = self
             .project_load_worker
             .lock()
-            .map_err(|_| anyhow::anyhow!("Project load is unavailable"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(slot.is_none(), "A project load is already in progress");
         let core_ptr = self as *const HirariCore as usize;
         let path = path.to_owned();
@@ -57,9 +57,10 @@ impl HirariCore {
                         &path,
                         &worker_cancel,
                         &move |done, total| {
-                            if let Ok(mut slot) = report_progress.lock() {
-                                *slot = (done, total);
-                            }
+                            let mut slot = report_progress
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *slot = (done, total);
                         },
                     )
                 } else {
@@ -89,17 +90,24 @@ impl HirariCore {
     /// document is parsed, or a legacy ARUA load). `None` when no load
     /// is queued.
     pub fn project_load_progress(&self) -> Option<(u32, u32)> {
-        let slot = self.project_load_worker.lock().ok()?;
+        let slot = self
+            .project_load_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let worker = slot.as_ref()?;
-        worker.progress.lock().ok().map(|progress| *progress)
+        let progress = *worker
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(progress)
     }
 
     pub fn project_load_active(&self) -> bool {
         self.project_load_worker
             .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|worker| !worker.thread.is_finished()))
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| !worker.thread.is_finished())
     }
 
     /// Requests cancellation of the active load. Returns true only when
@@ -107,23 +115,24 @@ impl HirariCore {
     pub fn cancel_project_load(&self) -> bool {
         self.project_load_worker
             .lock()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref().map(|worker| {
-                    !worker.thread.is_finished()
-                        && !worker
-                            .cancel
-                            .swap(true, std::sync::atomic::Ordering::SeqCst)
-                })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| {
+                !worker.thread.is_finished()
+                    && !worker
+                        .cancel
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
             })
-            .unwrap_or(false)
     }
 
     /// Takes the finished worker's result, if any. Joining happens here
     /// (only once the thread has finished), mirroring track freeze.
     pub fn poll_project_load(&self) -> Option<anyhow::Result<()>> {
         let job = {
-            let mut slot = self.project_load_worker.lock().ok()?;
+            let mut slot = self
+                .project_load_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !slot.as_ref()?.thread.is_finished() {
                 return None;
             }
@@ -152,13 +161,13 @@ impl HirariCore {
         let mut slot = self
             .backup_restore_worker
             .lock()
-            .map_err(|_| anyhow::anyhow!("Backup restore is unavailable"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(slot.is_none(), "A backup restore is already in progress");
         {
             let load = self
                 .project_load_worker
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Project load is unavailable"))?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             anyhow::ensure!(load.is_none(), "A project load is already in progress");
         }
         let core_ptr = self as *const HirariCore as usize;
@@ -182,9 +191,10 @@ impl HirariCore {
                     generation,
                     &worker_cancel,
                     &move |done, total| {
-                        if let Ok(mut slot) = report_progress.lock() {
-                            *slot = (done, total);
-                        }
+                        let mut slot = report_progress
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *slot = (done, total);
                     },
                 )
                 .map_err(|failure| match failure {
@@ -208,17 +218,24 @@ impl HirariCore {
     /// worker. `total == 0` means indeterminate (before the first
     /// stage boundary). `None` when no restore is queued.
     pub fn backup_restore_progress(&self) -> Option<(u32, u32)> {
-        let slot = self.backup_restore_worker.lock().ok()?;
+        let slot = self
+            .backup_restore_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let worker = slot.as_ref()?;
-        worker.progress.lock().ok().map(|progress| *progress)
+        let progress = *worker
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(progress)
     }
 
     pub fn backup_restore_active(&self) -> bool {
         self.backup_restore_worker
             .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|worker| !worker.thread.is_finished()))
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| !worker.thread.is_finished())
     }
 
     /// Requests cancellation of the active backup restore. Returns
@@ -227,22 +244,23 @@ impl HirariCore {
     pub fn cancel_backup_restore(&self) -> bool {
         self.backup_restore_worker
             .lock()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref().map(|worker| {
-                    !worker.thread.is_finished()
-                        && !worker
-                            .cancel
-                            .swap(true, std::sync::atomic::Ordering::SeqCst)
-                })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|worker| {
+                !worker.thread.is_finished()
+                    && !worker
+                        .cancel
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
             })
-            .unwrap_or(false)
     }
 
     /// Takes the finished restore worker's result, if any.
     pub fn poll_backup_restore(&self) -> Option<anyhow::Result<()>> {
         let job = {
-            let mut slot = self.backup_restore_worker.lock().ok()?;
+            let mut slot = self
+                .backup_restore_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !slot.as_ref()?.thread.is_finished() {
                 return None;
             }
@@ -253,5 +271,40 @@ impl HirariCore {
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Backup restore worker stopped"))),
         )
+    }
+}
+
+#[cfg(test)]
+mod project_load_worker_poison_recovery_tests {
+    #[test]
+    fn poll_project_load_recovers_poisoned_slot_and_returns_result() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let thread = std::thread::spawn(|| Ok::<(), anyhow::Error>(()));
+        *core.project_load_worker.lock().unwrap() = Some(super::ProjectLoadWorker {
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: std::sync::Arc::new(std::sync::Mutex::new((0u32, 0u32))),
+            thread,
+        });
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = core.project_load_worker.lock().unwrap();
+            panic!("poison project load slot for recovery test");
+        }));
+        assert!(poisoned.is_err());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let result = loop {
+            if let Some(result) = core.poll_project_load() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "finished worker was never polled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(result.is_ok());
+        assert!(!core.project_load_active());
+        assert_eq!(core.project_load_progress(), None);
     }
 }

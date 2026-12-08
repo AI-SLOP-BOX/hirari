@@ -158,7 +158,15 @@ pub(crate) fn store() -> &'static Mutex<Vec<TrackRegions>> {
 }
 
 pub(crate) fn host_ops() -> Option<HirariRegionStorageHostOps> {
-    HOST_OPS.get()?.lock().ok().and_then(|ops| *ops)
+    let slot = HOST_OPS.get()?;
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("region storage host ops lock poisoned; recovering installed ops");
+            poisoned.into_inner()
+        }
+    };
+    *guard
 }
 
 pub(crate) fn release_audio(handle: *mut c_void) {

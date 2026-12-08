@@ -9834,3 +9834,386 @@ fn shift_region_audio_note_pitch_clamps_and_counts() {
     fixture.core.undo();
     assert_eq!(offsets(&fixture), vec![600.0, 4800.0, -4200.0]);
 }
+
+// Mirror-stranding lifecycle (round 11): deleting a track or region
+// strands rows in Core mirrors that the native snapshot no longer
+// references. Save must prune those rows from the document only, so
+// the file validates while undo can still restore the mirror rows.
+
+#[test]
+fn midi_notes_save_filter_remove_track_then_undo_restores() {
+    let fixture = CoreProjectLoadFixture::new("midi-note-strand");
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(midi, 0);
+    let note = midi_contract(midi, 60, 0, "stranded lyric");
+    assert!(fixture.core.replace_midi_note_contracts(vec![note], false));
+    assert!(fixture.core.midi_notes_json().contains("stranded lyric"));
+
+    assert!(fixture.core.remove_track(midi));
+    assert!(
+        fixture.core.midi_notes_json().contains("stranded lyric"),
+        "remove_track must not purge the scheduled-note mirror"
+    );
+    let document = fixture.document();
+    assert!(
+        document.midi_notes.is_empty(),
+        "stranded notes must be filtered out of the saved document: {:?}",
+        document.midi_notes
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after remove_track strands the note");
+    let saved = crate::project::ProjectDocument::load(&fixture.path)
+        .expect("the saved document must parse");
+    assert!(
+        saved.midi_notes.is_empty(),
+        "no dead notes may be written to the file: {:?}",
+        saved.midi_notes
+    );
+
+    fixture.core.undo();
+    assert!(
+        fixture.core.midi_notes_json().contains("stranded lyric"),
+        "undo must bring the note back in midi_notes_json: {}",
+        fixture.core.midi_notes_json()
+    );
+    let restored = fixture.document();
+    assert_eq!(
+        restored.midi_notes.len(),
+        1,
+        "undo must make the note saveable again: {:?}",
+        restored.midi_notes
+    );
+    assert_eq!(restored.midi_notes[0].lyric, "stranded lyric");
+    restored
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after undo restores track and note");
+}
+
+#[test]
+fn comping_save_filter_prunes_deleted_track_region() {
+    let fixture = CoreProjectLoadFixture::new("comp-strand-track");
+    let keeper = fixture.core.add_audio_track();
+    let gone = fixture.core.add_audio_track();
+    assert_ne!(keeper, 0);
+    assert_ne!(gone, 0);
+    let wav_keeper = fixture.directory.join("comp-keeper.wav");
+    write_test_tone_wav(&wav_keeper, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(keeper, wav_keeper.to_string_lossy().as_ref(), 0.0));
+    let region_keeper = fixture.region_id(keeper);
+    let wav_gone = fixture.directory.join("comp-gone.wav");
+    write_test_tone_wav(&wav_gone, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(gone, wav_gone.to_string_lossy().as_ref(), 0.0));
+    let region_gone = fixture.region_id(gone);
+    assert!(fixture.core.register_comp_take_with_regions(
+        741,
+        "Two Track Take",
+        0,
+        4_800,
+        vec![
+            crate::comping::TakeRegion {
+                track_id: keeper,
+                region_id: region_keeper,
+            },
+            crate::comping::TakeRegion {
+                track_id: gone,
+                region_id: region_gone,
+            },
+        ],
+    ));
+    assert!(fixture.core.set_comp_segments(&[(741, 0, 4_800, 0)]));
+
+    assert!(fixture.core.remove_track(gone));
+    let mirror_before_save = fixture.core.comping_snapshot_json();
+    let document = fixture.document();
+    assert_eq!(
+        fixture.core.comping_snapshot_json(),
+        mirror_before_save,
+        "the save-time prune must not touch the comping mirror"
+    );
+    assert_eq!(document.comp_takes.len(), 1);
+    assert_eq!(
+        document.comp_takes[0].regions,
+        vec![crate::project_contracts::CompTakeRegionContract {
+            track_id: keeper,
+            region_id: region_keeper,
+        }],
+        "the take must survive with only the keeper region: {:?}",
+        document.comp_takes[0].regions
+    );
+    assert_eq!(document.comp_segments.len(), 1);
+    assert_eq!(document.comp_segments[0].take_id, 741);
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after pruning the deleted track's comp region");
+    assert_eq!(
+        fixture.core.comping_snapshot_json(),
+        mirror_before_save,
+        "saving must not rewrite the comping mirror"
+    );
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("save plus reload must succeed");
+    let reloaded = fixture.document();
+    assert_eq!(reloaded.comp_takes.len(), 1);
+    assert_eq!(reloaded.comp_takes[0].regions.len(), 1);
+    let surviving = &reloaded.comp_takes[0].regions[0];
+    assert!(
+        reloaded
+            .regions
+            .iter()
+            .any(|region| region.id == surviving.region_id
+                && region.track_id == surviving.track_id),
+        "the surviving take region must exist in the reloaded document"
+    );
+    assert_eq!(reloaded.comp_segments.len(), 1);
+    assert_eq!(reloaded.comp_segments[0].take_id, 741);
+}
+
+#[test]
+fn comping_save_filter_drops_take_when_its_region_deleted() {
+    let fixture = CoreProjectLoadFixture::new("comp-strand-region");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("comp-region.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let region = fixture.region_id(audio);
+    assert!(fixture.core.register_comp_take_with_regions(
+        742,
+        "Region Take",
+        0,
+        4_800,
+        vec![crate::comping::TakeRegion {
+            track_id: audio,
+            region_id: region,
+        }],
+    ));
+    assert!(fixture.core.set_comp_segments(&[(742, 0, 4_800, 0)]));
+
+    assert!(fixture.core.remove_region(audio, region));
+    let mirror_before_save = fixture.core.comping_snapshot_json();
+    let document = fixture.document();
+    assert!(
+        document.comp_takes.is_empty(),
+        "a take left with no surviving region must be dropped: {:?}",
+        document.comp_takes
+    );
+    assert!(
+        document.comp_segments.is_empty(),
+        "segments referencing a dropped take must be dropped: {:?}",
+        document.comp_segments
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after pruning the deleted region's take");
+    assert_eq!(
+        fixture.core.comping_snapshot_json(),
+        mirror_before_save,
+        "saving must not rewrite the comping mirror"
+    );
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("save plus reload must succeed");
+    let reloaded = fixture.document();
+    assert!(reloaded.comp_takes.is_empty());
+    assert!(reloaded.comp_segments.is_empty());
+}
+
+#[test]
+fn step_patterns_purged_on_region_then_track_delete() {
+    let fixture = CoreProjectLoadFixture::new("step-pattern-strand");
+    let midi = fixture.core.add_midi_track();
+    assert_ne!(midi, 0);
+    let wav = fixture.directory.join("step-pattern.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture
+        .core
+        .add_region(midi, wav.to_string_lossy().as_ref(), 0.0));
+    let region = fixture.region_id(midi);
+    let patterns = vec![
+        crate::project::StepSequencerPatternContract {
+            track_id: midi,
+            region_id: 0,
+            lane_pitches: [36, 38, 42, 46, 40, 45],
+            resolution: 16,
+            feel: 0,
+        },
+        crate::project::StepSequencerPatternContract {
+            track_id: midi,
+            region_id: region,
+            lane_pitches: [36, 38, 42, 46, 40, 45],
+            resolution: 16,
+            feel: 0,
+        },
+    ];
+    assert!(fixture.core.set_step_sequencer_patterns_json(
+        &serde_json::to_string(&patterns).expect("patterns must serialize")
+    ));
+    assert_eq!(fixture.document().step_sequencer_patterns.len(), 2);
+
+    assert!(fixture.core.remove_region(midi, region));
+    let mirror: Vec<crate::project::StepSequencerPatternContract> =
+        serde_json::from_str(&fixture.core.step_sequencer_patterns_json()).unwrap();
+    assert_eq!(
+        mirror.len(),
+        1,
+        "only the region-bound pattern may be purged: {mirror:?}"
+    );
+    assert_eq!(mirror[0].track_id, midi);
+    assert_eq!(
+        mirror[0].region_id, 0,
+        "the track-scoped pattern must survive region deletion"
+    );
+    fixture
+        .document()
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after region deletion purges its pattern");
+
+    assert!(fixture.core.remove_track(midi));
+    assert_eq!(
+        fixture.core.step_sequencer_patterns_json(),
+        "[]",
+        "remove_track must purge the track-scoped pattern too"
+    );
+    let document = fixture.document();
+    assert!(document.step_sequencer_patterns.is_empty());
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after track deletion purges its patterns");
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("save plus reload must succeed cleanly");
+    assert!(fixture.document().step_sequencer_patterns.is_empty());
+}
+
+#[test]
+fn aux_ids_restore_rejects_dead_and_save_prunes_stranded() {
+    let fixture = CoreProjectLoadFixture::new("aux-strand");
+    let aux = fixture.core.add_aux_track();
+    assert_ne!(aux, 0);
+    let live: Vec<u32> = serde_json::from_str(&fixture.core.aux_track_ids_json()).unwrap();
+    assert_eq!(live, vec![aux]);
+
+    assert!(!fixture.core.restore_aux_track_ids_json(
+        &serde_json::to_string(&vec![aux, 999_999]).expect("ids must serialize")
+    ));
+    let live_after: Vec<u32> =
+        serde_json::from_str(&fixture.core.aux_track_ids_json()).unwrap();
+    assert_eq!(
+        live_after,
+        vec![aux],
+        "a rejected restore must not mutate the Aux mirror"
+    );
+
+    // Strand a dead ID directly in the mirror, as a bypassed purge or a
+    // pre-validation snapshot would; the save-time prune must drop it.
+    fixture
+        .core
+        .aux_track_ids
+        .lock()
+        .unwrap()
+        .insert(999_999);
+    let document = fixture.document();
+    assert_eq!(
+        document.aux_track_ids,
+        vec![aux],
+        "save must prune the dead Aux ID: {:?}",
+        document.aux_track_ids
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed with a stranded Aux ID pruned");
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("save plus reload must succeed");
+    let reloaded = fixture.document();
+    assert_eq!(reloaded.aux_track_ids.len(), 1);
+    assert!(
+        reloaded
+            .tracks
+            .iter()
+            .any(|track| track.id == reloaded.aux_track_ids[0]),
+        "the reloaded Aux ID must reference a live track"
+    );
+}
+
+#[test]
+fn track_stack_save_prunes_stranded_member() {
+    let fixture = CoreProjectLoadFixture::new("stack-strand");
+    let keeper = fixture.core.add_audio_track();
+    let gone = fixture.core.add_audio_track();
+    assert_ne!(keeper, 0);
+    assert_ne!(gone, 0);
+    assert!(fixture
+        .core
+        .upsert_track_stack(743, "Strand Stack", &[keeper, gone], 1.0, false));
+    let mut both = vec![keeper, gone];
+    both.sort_unstable();
+
+    // Delete through the engine directly so the Core stack mirror is
+    // stranded with a dead member (the purge bypass).
+    assert!(
+        fixture
+            .core
+            .engine_opt()
+            .expect("engine must exist")
+            .remove_track(gone),
+        "direct engine delete must succeed and strand the stack member"
+    );
+    let mirror: Vec<crate::project_contracts::TrackStackContract> =
+        serde_json::from_str(&fixture.core.track_stacks_json()).unwrap();
+    assert_eq!(
+        mirror[0].member_track_ids, both,
+        "precondition: the mirror still lists the dead member"
+    );
+
+    let document = fixture.document();
+    assert_eq!(document.track_stacks.len(), 1);
+    assert_eq!(
+        document.track_stacks[0].member_track_ids,
+        vec![keeper],
+        "save must prune the dead stack member: {:?}",
+        document.track_stacks[0].member_track_ids
+    );
+    assert_eq!(document.track_stack_base_volumes.len(), 1);
+    assert_eq!(document.track_stack_base_volumes[0].track_id, keeper);
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed with the stranded stack member pruned");
+    let mirror_after: Vec<crate::project_contracts::TrackStackContract> =
+        serde_json::from_str(&fixture.core.track_stacks_json()).unwrap();
+    assert_eq!(
+        mirror_after[0].member_track_ids, both,
+        "the save-time prune must not rewrite the stack mirror"
+    );
+
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("save plus reload must succeed");
+    let reloaded = fixture.document();
+    assert_eq!(reloaded.track_stacks.len(), 1);
+    assert_eq!(reloaded.track_stacks[0].member_track_ids.len(), 1);
+    assert!(
+        reloaded
+            .tracks
+            .iter()
+            .any(|track| track.id == reloaded.track_stacks[0].member_track_ids[0]),
+        "the reloaded stack member must reference a live track"
+    );
+}

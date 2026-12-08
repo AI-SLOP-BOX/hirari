@@ -130,13 +130,285 @@ impl HirariCore {
     }
 
     pub fn remove_plugin(&self, track_id: u32, plugin_index: u32) -> bool {
-        self.engine_opt()
-            .is_some_and(|engine| engine.remove_plugin(track_id, plugin_index))
+        let removed = self
+            .engine_opt()
+            .is_some_and(|engine| engine.remove_plugin(track_id, plugin_index));
+        if removed {
+            // Mappings are keyed by slot (`track:{id}:slot:{n}`), so a
+            // successful removal shifts every later plugin on the track
+            // down one slot. Rewrite the mapping tables in the same call:
+            // entries for the removed plugin are dropped, later entries
+            // decrement. Without this a save either bails on the dangling
+            // target or, worse, persists a mapping that now silently
+            // drives whichever plugin slid into the stale slot.
+            self.remap_mappings_after_plugin_remove(track_id, plugin_index);
+        }
+        removed
     }
 
     pub fn move_plugin(&self, track_id: u32, from_index: u32, to_index: u32) -> bool {
-        self.engine_opt()
-            .is_some_and(|engine| engine.move_plugin(track_id, from_index, to_index))
+        let moved = self
+            .engine_opt()
+            .is_some_and(|engine| engine.move_plugin(track_id, from_index, to_index));
+        if moved {
+            // Same slot-keying hazard as removal, for list moves: the
+            // moved plugin lands at `to_index` and the plugins between
+            // the two indexes shift by one toward `from_index`.
+            self.remap_mappings_after_plugin_move(track_id, from_index, to_index);
+        }
+        moved
+    }
+
+    /// Logs a mapping target that is neither a parseable plugin instance
+    /// nor (for MIDI Learn) a `macro:N` target. Such entries are left
+    /// untouched by every remap below; the save validator rejects them,
+    /// which is preferable to silently guessing a new target.
+    fn warn_unparseable_mapping_target(
+        kind: &str,
+        mapping_id: &str,
+        target: &str,
+        allow_macro_target: bool,
+        context: &str,
+    ) {
+        if allow_macro_target && target.starts_with("macro:") {
+            return;
+        }
+        log::warn!(
+            "leaving {kind} mapping {mapping_id:?} with unparseable target {target:?} \
+             untouched {context}; it will fail persistence validation"
+        );
+    }
+
+    /// New target for a mapping after plugin `removed_index` was removed
+    /// from `track_id`: `Some(Some(new))` rewrites, `Some(None)` drops the
+    /// mapping (it targeted the removed plugin), `None` leaves it alone
+    /// (other track, earlier slot, a `macro:N` MIDI target, or an
+    /// unparseable target that is logged and left for the validator).
+    fn mapping_target_after_plugin_remove(
+        target: &str,
+        kind: &str,
+        mapping_id: &str,
+        allow_macro_target: bool,
+        track_id: u32,
+        removed_index: u32,
+    ) -> Option<Option<String>> {
+        match parse_plugin_instance_id(target) {
+            Some((target_track, slot)) if target_track == track_id => {
+                if slot == removed_index {
+                    Some(None)
+                } else if slot > removed_index {
+                    Some(Some(format!("track:{track_id}:slot:{}", slot - 1)))
+                } else {
+                    None
+                }
+            }
+            Some(_) => None,
+            None => {
+                Self::warn_unparseable_mapping_target(
+                    kind,
+                    mapping_id,
+                    target,
+                    allow_macro_target,
+                    &format!(
+                        "after removing plugin {removed_index} from track {track_id}"
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// New target for a mapping after the plugin at `from_index` was moved
+    /// to `to_index` on `track_id` (the engine's remove-then-insert list
+    /// move). Returns `None` for mappings outside the shifted range,
+    /// `macro:N` MIDI targets, and unparseable targets (logged, untouched).
+    fn mapping_target_after_plugin_move(
+        target: &str,
+        kind: &str,
+        mapping_id: &str,
+        allow_macro_target: bool,
+        track_id: u32,
+        from_index: u32,
+        to_index: u32,
+    ) -> Option<String> {
+        match parse_plugin_instance_id(target) {
+            Some((target_track, slot)) if target_track == track_id => {
+                let new_slot = if slot == from_index {
+                    to_index
+                } else if from_index < to_index && slot > from_index && slot <= to_index {
+                    slot - 1
+                } else if to_index < from_index && slot >= to_index && slot < from_index {
+                    slot + 1
+                } else {
+                    return None;
+                };
+                Some(format!("track:{track_id}:slot:{new_slot}"))
+            }
+            Some(_) => None,
+            None => {
+                Self::warn_unparseable_mapping_target(
+                    kind,
+                    mapping_id,
+                    target,
+                    allow_macro_target,
+                    &format!(
+                        "after moving plugin {from_index} to {to_index} on track {track_id}"
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    fn remap_mappings_after_plugin_remove(&self, track_id: u32, removed_index: u32) {
+        {
+            let mut mappings = self
+                .macro_mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mappings.retain_mut(|mapping| {
+                match Self::mapping_target_after_plugin_remove(
+                    &mapping.target_instance_id,
+                    "macro",
+                    &mapping.mapping_id,
+                    false,
+                    track_id,
+                    removed_index,
+                ) {
+                    Some(Some(new_target)) => {
+                        mapping.target_instance_id = new_target;
+                        true
+                    }
+                    Some(None) => false,
+                    None => true,
+                }
+            });
+        }
+        {
+            let mut mappings = self
+                .midi_learn_mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mappings.retain_mut(|mapping| {
+                match Self::mapping_target_after_plugin_remove(
+                    &mapping.target_instance_id,
+                    "midi_learn",
+                    &mapping.mapping_id,
+                    true,
+                    track_id,
+                    removed_index,
+                ) {
+                    Some(Some(new_target)) => {
+                        mapping.target_instance_id = new_target;
+                        true
+                    }
+                    Some(None) => false,
+                    None => true,
+                }
+            });
+        }
+    }
+
+    fn remap_mappings_after_plugin_move(
+        &self,
+        track_id: u32,
+        from_index: u32,
+        to_index: u32,
+    ) {
+        if from_index == to_index {
+            return;
+        }
+        {
+            let mut mappings = self
+                .macro_mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for mapping in mappings.iter_mut() {
+                if let Some(new_target) = Self::mapping_target_after_plugin_move(
+                    &mapping.target_instance_id,
+                    "macro",
+                    &mapping.mapping_id,
+                    false,
+                    track_id,
+                    from_index,
+                    to_index,
+                ) {
+                    mapping.target_instance_id = new_target;
+                }
+            }
+        }
+        {
+            let mut mappings = self
+                .midi_learn_mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for mapping in mappings.iter_mut() {
+                if let Some(new_target) = Self::mapping_target_after_plugin_move(
+                    &mapping.target_instance_id,
+                    "midi_learn",
+                    &mapping.mapping_id,
+                    true,
+                    track_id,
+                    from_index,
+                    to_index,
+                ) {
+                    mapping.target_instance_id = new_target;
+                }
+            }
+        }
+    }
+
+    /// Drops every macro / MIDI Learn mapping whose plugin-instance
+    /// target sits on `track_id`. `macro:N` MIDI targets and mappings for
+    /// other tracks are kept; unparseable targets are logged and kept for
+    /// the save validator to reject.
+    ///
+    /// Called by `remove_track` (`hirari_core_engine_tracks.rs`) after a
+    /// successful engine removal, next to its other per-track mirror
+    /// purges (round-11 A4 wiring completed by main).
+    pub fn purge_mappings_for_removed_track(&self, track_id: u32) {
+        {
+            let mut mappings = self
+                .macro_mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mappings.retain(|mapping| {
+                match parse_plugin_instance_id(&mapping.target_instance_id) {
+                    Some((target_track, _)) => target_track != track_id,
+                    None => {
+                        Self::warn_unparseable_mapping_target(
+                            "macro",
+                            &mapping.mapping_id,
+                            &mapping.target_instance_id,
+                            false,
+                            &format!("while purging mappings for removed track {track_id}"),
+                        );
+                        true
+                    }
+                }
+            });
+        }
+        {
+            let mut mappings = self
+                .midi_learn_mappings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mappings.retain(|mapping| {
+                match parse_plugin_instance_id(&mapping.target_instance_id) {
+                    Some((target_track, _)) => target_track != track_id,
+                    None => {
+                        Self::warn_unparseable_mapping_target(
+                            "midi_learn",
+                            &mapping.mapping_id,
+                            &mapping.target_instance_id,
+                            true,
+                            &format!("while purging mappings for removed track {track_id}"),
+                        );
+                        true
+                    }
+                }
+            });
+        }
     }
     pub fn remove_plugin_diagnostic_json(&self, track_id: u32, plugin_index: u32) -> String {
         if self.engine_none() {

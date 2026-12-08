@@ -580,7 +580,10 @@ impl HirariCore {
         let (applied, base) = self.track_fader_values(track_id, value)?;
         let engine = self.engine_opt()?;
         if let Some(base) = base {
-            let mut bases = self.track_stack_base_volumes.lock().ok()?;
+            let mut bases = self
+                .track_stack_base_volumes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !engine.set_track_volume(track_id, applied) {
                 return None;
             }
@@ -595,7 +598,7 @@ impl HirariCore {
         if !value.is_finite() || !(0.0..=2.0).contains(&value) {
             return None;
         }
-        let stacks = self.track_stacks.lock().ok()?;
+        let stacks = self.track_stacks.lock_recover();
         let mut matching = stacks
             .iter()
             .filter(|stack| stack.member_track_ids.contains(&track_id));

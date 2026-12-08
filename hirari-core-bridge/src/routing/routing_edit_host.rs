@@ -183,7 +183,15 @@ unsafe impl Sync for HirariRoutingHostOps {}
 static HOST_OPS: OnceLock<Mutex<Option<HirariRoutingHostOps>>> = OnceLock::new();
 
 fn host_ops() -> Option<HirariRoutingHostOps> {
-    HOST_OPS.get()?.lock().ok().and_then(|guard| *guard)
+    let slot = HOST_OPS.get()?;
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("routing edit host ops lock poisoned; recovering installed ops");
+            poisoned.into_inner()
+        }
+    };
+    *guard
 }
 
 /// Installs the native host callbacks. Passing null clears them.
@@ -195,8 +203,12 @@ pub unsafe extern "C" fn hirari_routing_edit_host_install(ops: *const HirariRout
     } else {
         Some(unsafe { ptr::read(ops) })
     };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = value;
+    match slot.lock() {
+        Ok(mut guard) => *guard = value,
+        Err(poisoned) => {
+            log::warn!("routing edit host ops lock poisoned; recovering to install ops");
+            *poisoned.into_inner() = value;
+        }
     }
 }
 

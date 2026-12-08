@@ -414,7 +414,7 @@ impl HirariCore {
         let mut by_grid: std::collections::BTreeMap<u64, (i64, u64)> =
             std::collections::BTreeMap::new();
         {
-            let notes = self.scheduled_midi_notes.lock().ok()?;
+            let notes = self.scheduled_midi_notes.lock_recover();
             for note in notes.iter().filter(|note| {
                 note.track_id == track_id
                     && note.start_sample < end_sample

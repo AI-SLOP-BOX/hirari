@@ -80,7 +80,15 @@ struct Observed {
 static OBSERVED: OnceLock<Mutex<Option<HashMap<usize, HashMap<u64, Observed>>>>> = OnceLock::new();
 
 fn host_ops() -> Option<HirariPluginSandboxHostOps> {
-    HOST_OPS.get()?.lock().ok().and_then(|guard| *guard)
+    let slot = HOST_OPS.get()?;
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("plugin sandbox host ops lock poisoned; recovering installed ops");
+            poisoned.into_inner()
+        }
+    };
+    *guard
 }
 
 /// Reads one track's plug-in chain while the graph is locked, or `None` when
@@ -387,8 +395,12 @@ pub unsafe extern "C" fn hirari_plugin_sandbox_maintenance_host_install(    ops:
     } else {
         Some(unsafe { std::ptr::read(ops) })
     };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = value;
+    match slot.lock() {
+        Ok(mut guard) => *guard = value,
+        Err(poisoned) => {
+            log::warn!("plugin sandbox host ops lock poisoned; recovering to install ops");
+            *poisoned.into_inner() = value;
+        }
     }
 }
 

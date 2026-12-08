@@ -372,7 +372,15 @@ unsafe impl Sync for HirariRegionHostOps {}
 static HOST_OPS: OnceLock<Mutex<Option<HirariRegionHostOps>>> = OnceLock::new();
 
 pub(crate) fn host_ops() -> Option<HirariRegionHostOps> {
-    HOST_OPS.get()?.lock().ok().and_then(|guard| *guard)
+    let slot = HOST_OPS.get()?;
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("region edit host ops lock poisoned; recovering installed ops");
+            poisoned.into_inner()
+        }
+    };
+    *guard
 }
 
 /// The graph lock keeps the address used as the store key live through the
@@ -598,8 +606,12 @@ pub unsafe extern "C" fn hirari_region_host_install(ops: *const HirariRegionHost
         }
         Some(ops)
     };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = value;
+    match slot.lock() {
+        Ok(mut guard) => *guard = value,
+        Err(poisoned) => {
+            log::warn!("region edit host ops lock poisoned; recovering to install ops");
+            *poisoned.into_inner() = value;
+        }
     }
 }
 

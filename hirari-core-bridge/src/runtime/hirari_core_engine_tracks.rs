@@ -103,6 +103,27 @@ impl HirariCore {
         if ids.contains(&0) || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
             return false;
         }
+        // Existence is validated against the live layout, mirroring
+        // `restore_audio_input_assignments_json`: a stranded dead ID
+        // must never enter the mirror.
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let Ok(layout) =
+            serde_json::from_str::<serde_json::Value>(&engine.project_layout_json())
+        else {
+            return false;
+        };
+        let track_ids = layout
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|track| track.get("id").and_then(serde_json::Value::as_u64))
+            .filter_map(|id| u32::try_from(id).ok())
+            .collect::<std::collections::HashSet<_>>();
+        if ids.iter().any(|id| !track_ids.contains(id)) {
+            return false;
+        }
         let Ok(mut current) = self.aux_track_ids.lock() else {
             return false;
         };
@@ -436,6 +457,13 @@ impl HirariCore {
         if let Ok(mut assignments) = self.audio_input_assignments.lock() {
             assignments.retain(|assignment| assignment.track_id != id);
         }
+        if let Ok(mut patterns) = self.step_sequencer_patterns.lock() {
+            patterns.retain(|pattern| pattern.track_id != id);
+        }
+        // Round-11 A4 follow-up: drop macro/MIDI-learn mappings that target
+        // plugins on the removed track (helper lives with the plugin
+        // wrappers; `macro:N` MIDI-learn targets are preserved there).
+        self.purge_mappings_for_removed_track(id);
         if let Ok(mut stacks) = self.track_stacks.lock() {
             for stack in stacks.iter_mut() {
                 stack.member_track_ids.retain(|member| *member != id);
@@ -509,12 +537,16 @@ impl HirariCore {
             .project_transaction
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(mut stash) = self.plugin_gui_state_stash.lock() {
-            stash.clear();
-        }
-        if let Ok(mut pending) = self.plugin_gui_state_stash_pending.lock() {
-            pending.clear();
-        }
+        let mut stash = self
+            .plugin_gui_state_stash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stash.clear();
+        let mut pending = self
+            .plugin_gui_state_stash_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.clear();
         if let Some(e) = self.engine_opt() {
             // Authoring locks always precede the edit gate. Keep all four
             // mirrors locked until the complete native reset is finished so no
@@ -523,10 +555,7 @@ impl HirariCore {
                 .midi_note_transaction_before
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let mut notes = self
-                .scheduled_midi_notes
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut notes = self.scheduled_midi_notes.lock_recover();
             let mut rates = self
                 .midi_vibrato_rates
                 .lock()
@@ -548,29 +577,33 @@ impl HirariCore {
             });
         } else {
             self.reset_midi_authoring_transaction();
-            if let Ok(mut notes) = self.scheduled_midi_notes.lock() {
-                notes.clear();
-            }
-            if let Ok(mut rates) = self.midi_vibrato_rates.lock() {
-                rates.clear();
-            }
-            if let Ok(mut history) = self.midi_lyric_history.lock() {
-                history.clear();
-            }
+            self.scheduled_midi_notes.lock_recover().clear();
+            self.midi_vibrato_rates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.midi_lyric_history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
         }
         // The native `new_project()` used to reset its own `TonalSync` member
         // to (root 0, Major). Now that the tonality lives here, this Core
         // mirror has to make the same reset or a fresh project would inherit
         // the previous project's key and scale.
-        if let Ok(mut tonal) = self.tonal.lock() {
-            *tonal = crate::tonal_sync::TonalOrchestrator::new();
-        }
+        let mut tonal = self
+            .tonal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *tonal = crate::tonal_sync::TonalOrchestrator::new();
         // Editor windows belong to the project that opened them, so the session
         // table resets with the rest of the project-scoped mirrors here.
-        if let Ok(sessions) = self.native_editor_sessions.lock() {
-            sessions.clear();
-        }
-        if let Ok(mut ids) = self.aux_track_ids.lock() {
+        self.native_editor_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        {
+            let mut ids = self.aux_track_ids.lock_recover();
             if !ids.is_empty() {
                 ids.clear();
                 if let Some(engine) = self.engine_opt() {
@@ -578,86 +611,108 @@ impl HirariCore {
                 }
             }
         }
-        if let Ok(mut events) = self.midi_events.lock() {
-            events.clear();
-        }
+        let mut events = self.midi_events.lock_recover();
+        events.clear();
         self.release_unsaved_recordings();
-        if let Ok(mut session) = self.recording_session.lock() {
-            *session = None;
-        }
-        if let Ok(mut chords) = self.chord_track.lock() {
-            chords.clear();
-        }
-        if let Ok(mut history) = self.chord_history.lock() {
-            history.clear();
-        }
-        if let Ok(mut redo) = self.chord_redo_history.lock() {
-            redo.clear();
-        }
-        if let Ok(mut history) = self.comping_history.lock() {
-            history.clear();
-        }
-        if let Ok(mut redo) = self.comping_redo_history.lock() {
-            redo.clear();
-        }
-        if let Ok(mut comping) = self.comping.lock() {
-            *comping = crate::comping::CompingOrchestrator::new();
-        }
-        if let Ok(mut vocals) = self.openutau_vocals.lock() {
-            vocals.clear();
-        }
-        if let Ok(mut assignments) = self.audio_input_assignments.lock() {
-            assignments.clear();
-        }
-        if let Ok(mut patterns) = self.step_sequencer_patterns.lock() {
-            patterns.clear();
-        }
-        if let Ok(mut stacks) = self.track_stacks.lock() {
-            stacks.clear();
-        }
-        if let Ok(mut bases) = self.track_stack_base_volumes.lock() {
-            bases.clear();
-        }
-        if let Ok(mut mappings) = self.macro_mappings.lock() {
-            mappings.clear();
-        }
-        if let Ok(mut mappings) = self.midi_learn_mappings.lock() {
-            mappings.clear();
-        }
-        if let Ok(mut snapshots) = self.mix_snapshots.lock() {
-            *snapshots = crate::snapshots::SnapshotOrchestrator::new();
-        }
-        if let Ok(mut acquired) = self.midi_pickup_acquired.lock() {
-            acquired.clear();
-        }
-        if let Ok(mut control_room) = self.control_room.lock() {
-            *control_room = crate::control_room::ControlRoomState::default();
-        }
-        if let Ok(mut external_sync) = self.external_sync.lock() {
-            *external_sync = crate::sync_transport::ExternalSyncController::default();
-        }
-        if let Ok(mut queue) = self.export_queue.lock() {
+        let mut session = self
+            .recording_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *session = None;
+        let mut chords = self.chord_track.lock_recover();
+        chords.clear();
+        let mut history = self
+            .chord_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        history.clear();
+        let mut redo = self
+            .chord_redo_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        redo.clear();
+        let mut history = self
+            .comping_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        history.clear();
+        let mut redo = self
+            .comping_redo_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        redo.clear();
+        let mut comping = self.comping.lock_recover();
+        *comping = crate::comping::CompingOrchestrator::new();
+        let mut vocals = self.openutau_vocals.lock_recover();
+        vocals.clear();
+        let mut assignments = self.audio_input_assignments.lock_recover();
+        assignments.clear();
+        let mut patterns = self.step_sequencer_patterns.lock_recover();
+        patterns.clear();
+        let mut stacks = self.track_stacks.lock_recover();
+        stacks.clear();
+        let mut bases = self
+            .track_stack_base_volumes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        bases.clear();
+        let mut mappings = self.macro_mappings.lock_recover();
+        mappings.clear();
+        let mut mappings = self.midi_learn_mappings.lock_recover();
+        mappings.clear();
+        let mut snapshots = self
+            .mix_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *snapshots = crate::snapshots::SnapshotOrchestrator::new();
+        // The ARA2 endpoint and any in-flight stems queue belong to the
+        // outgoing project; a stale document binding or batch must not
+        // survive into the fresh one.
+        self.ara2_protocol
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unbind_document();
+        *self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let mut acquired = self
+            .midi_pickup_acquired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        acquired.clear();
+        let mut control_room = self.control_room.lock_recover();
+        *control_room = crate::control_room::ControlRoomState::default();
+        let mut external_sync = self
+            .external_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *external_sync = crate::sync_transport::ExternalSyncController::default();
+        {
+            let mut queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue.jobs.clear();
             queue.last_error = None;
         }
-        if let Ok(mut queue) = self.advanced_export.lock() {
-            queue.clear_project_jobs();
-        }
-        if let Ok(mut events) = self.plugin_parameter_events.lock() {
-            events.clear();
-        }
-        if let Ok(mut hitpoints) = self.hitpoints.lock() {
-            hitpoints.clear();
-        }
-        if let Ok(mut grooves) = self.groove_templates.lock() {
-            grooves.clear();
-        }
-        if let Ok(mut sections) = self.arranger_sections.lock() {
-            sections.clear();
-        }
-        if let Ok(mut followers) = self.chord_follow_tracks.lock() {
-            followers.clear();
-        }
+        self.advanced_export
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_project_jobs();
+        let mut events = self
+            .plugin_parameter_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        events.clear();
+        let mut hitpoints = self.hitpoints.lock_recover();
+        hitpoints.clear();
+        let mut grooves = self.groove_templates.lock_recover();
+        grooves.clear();
+        let mut sections = self.arranger_sections.lock_recover();
+        sections.clear();
+        let mut followers = self.chord_follow_tracks.lock_recover();
+        followers.clear();
         self.reset_markers();
     }
     pub fn duplicate_track(&self, id: u32) -> u32 {
@@ -790,5 +845,82 @@ impl HirariCore {
         };
         serde_json::to_string(&result)
             .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod new_project_poison_recovery_tests {
+    fn poison_plain<T>(mutex: &std::sync::Mutex<T>) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = mutex.lock().unwrap();
+            panic!("poison mutex for new_project recovery test");
+        }));
+        assert!(result.is_err());
+    }
+
+    fn seed_stem_batch(core: &crate::HirariCore) {
+        *core.stem_batch.lock().unwrap() = Some(crate::stem_export::StemBatchState::new(
+            vec![
+                (1, std::path::PathBuf::from("one.wav")),
+                (2, std::path::PathBuf::from("two.wav")),
+            ],
+            0,
+            0,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn stem_batch_progress_recovers_poisoned_lock() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        seed_stem_batch(&core);
+        poison_plain(&core.stem_batch);
+        assert_eq!(core.stem_batch_progress(), Some((0, 2)));
+    }
+
+    #[test]
+    fn new_project_clears_poisoned_mirrors_stem_batch_and_editor_sessions() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.restore_hitpoints_json(
+            "[{\"region_id\":5,\"source_sample\":1200,\"strength\":2.0,\"manual\":true}]"
+        ));
+        seed_stem_batch(&core);
+        core.native_editor_sessions
+            .lock()
+            .unwrap()
+            .adopt(3, 4, 11);
+        assert_eq!(
+            core.native_editor_sessions.lock().unwrap().session(3, 4),
+            11
+        );
+
+        poison_plain(&core.stem_batch);
+        poison_plain(&core.native_editor_sessions);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = core.hitpoints.lock().expect("hitpoints lock");
+            panic!("poison hitpoints for new_project recovery test");
+        }));
+        assert!(poisoned.is_err());
+
+        core.new_project();
+
+        assert!(core.hitpoints.lock_recover().is_empty());
+        assert!(
+            core.stem_batch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert_eq!(core.stem_batch_progress(), None);
+        assert_eq!(
+            core.native_editor_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .session(3, 4),
+            0
+        );
     }
 }

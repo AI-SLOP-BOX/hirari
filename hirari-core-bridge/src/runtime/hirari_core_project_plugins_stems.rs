@@ -120,33 +120,32 @@ impl HirariCore {
             .to_string();
         }
 
-        match self.stem_batch.lock() {
-            Ok(mut parked) => {
-                if parked.is_some() {
-                    return r#"{"code":"stem_batch_busy","retryable":true}"#.to_owned();
-                }
-                let batch = crate::stem_export::StemBatchState::new(
-                    planned,
-                    format,
-                    (Self::bounded_render_tail_seconds(tail_seconds) * 1000.0) as u32,
-                    pre_fader,
-                    include_inserts,
-                );
-                let total = batch.progress().1;
-                *parked = Some(batch);
-                serde_json::json!({"ok": true, "total": total, "format": format}).to_string()
-            }
-            Err(_) => stem_batch_unavailable(),
+        let mut parked = self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if parked.is_some() {
+            return r#"{"code":"stem_batch_busy","retryable":true}"#.to_owned();
         }
+        let batch = crate::stem_export::StemBatchState::new(
+            planned,
+            format,
+            (Self::bounded_render_tail_seconds(tail_seconds) * 1000.0) as u32,
+            pre_fader,
+            include_inserts,
+        );
+        let total = batch.progress().1;
+        *parked = Some(batch);
+        serde_json::json!({"ok": true, "total": total, "format": format}).to_string()
     }
 
     /// Phase 2: report the next stem. A finished batch returns its outputs
     /// and is cleared from the core.
     pub fn stem_batch_next(&self) -> String {
-        let mut parked = match self.stem_batch.lock() {
-            Ok(parked) => parked,
-            Err(_) => return stem_batch_unavailable(),
-        };
+        let mut parked = self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(batch) = parked.as_mut() else {
             return "{\"code\":\"stem_batch_not_started\",\"retryable\":false}".to_owned();
         };
@@ -187,9 +186,10 @@ impl HirariCore {
     }
 
     fn render_next_stem(&self, output: &str, format: u32, asynchronous: bool) -> bool {
-        let Ok(parked) = self.stem_batch.lock() else {
-            return false;
-        };
+        let parked = self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(batch) = parked.as_ref() else {
             return false;
         };
@@ -217,10 +217,10 @@ impl HirariCore {
     /// unusable file rolls the whole batch back, so a failure never leaves a
     /// partial set of stems behind.
     pub fn stem_batch_settle(&self, rendered: bool) -> String {
-        let mut parked = match self.stem_batch.lock() {
-            Ok(parked) => parked,
-            Err(_) => return stem_batch_unavailable(),
-        };
+        let mut parked = self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(batch) = parked.as_mut() else {
             return "{\"code\":\"stem_batch_not_started\",\"retryable\":false}".to_owned();
         };
@@ -283,16 +283,17 @@ impl HirariCore {
 
     /// Aborts a batch and removes the completed stems it published.
     pub fn stem_batch_abort(&self) -> String {
-        match self.stem_batch.lock() {
-            Ok(mut parked) => match parked.as_mut() {
-                Some(batch) => {
-                    batch.rollback();
-                    *parked = None;
-                    serde_json::json!({"ok": true, "state": "aborted"}).to_string()
-                }
-                None => "{\"code\":\"stem_batch_not_started\",\"retryable\":false}".to_owned(),
-            },
-            Err(_) => stem_batch_unavailable(),
+        let mut parked = self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match parked.as_mut() {
+            Some(batch) => {
+                batch.rollback();
+                *parked = None;
+                serde_json::json!({"ok": true, "state": "aborted"}).to_string()
+            }
+            None => "{\"code\":\"stem_batch_not_started\",\"retryable\":false}".to_owned(),
         }
     }
 
@@ -300,7 +301,10 @@ impl HirariCore {
     /// being exported. Stays a plain tuple so a polling surface can show
     /// progress without parsing a document every tick.
     pub fn stem_batch_progress(&self) -> Option<(u32, u32)> {
-        let parked = self.stem_batch.lock().ok()?;
+        let parked = self
+            .stem_batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         parked
             .as_ref()
             .map(|batch| batch.progress())

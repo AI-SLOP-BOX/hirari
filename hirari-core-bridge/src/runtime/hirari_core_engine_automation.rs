@@ -460,7 +460,11 @@ impl HirariCore {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let mut pickup_acquired = self.midi_pickup_acquired.lock().ok();
+        let mut pickup_acquired = Some(
+            self.midi_pickup_acquired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
         for mapping in mappings {
             if let Some(macro_index) = mapping
                 .target_instance_id

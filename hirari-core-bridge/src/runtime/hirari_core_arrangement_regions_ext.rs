@@ -272,7 +272,10 @@ impl HirariCore {
             return None;
         }
         let (root_note, scale_mask) = {
-            let tonal = self.tonal.lock().ok()?;
+            let tonal = self
+                .tonal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt()
@@ -302,7 +305,10 @@ impl HirariCore {
             return None;
         }
         let (root_note, scale_mask) = {
-            let tonal = self.tonal.lock().ok()?;
+            let tonal = self
+                .tonal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt()
@@ -352,7 +358,10 @@ impl HirariCore {
             return None;
         }
         let (root_note, scale_mask) = {
-            let tonal = self.tonal.lock().ok()?;
+            let tonal = self
+                .tonal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {
@@ -392,7 +401,10 @@ impl HirariCore {
             return None;
         }
         let (root_note, scale_mask) = {
-            let tonal = self.tonal.lock().ok()?;
+            let tonal = self
+                .tonal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {
@@ -440,7 +452,10 @@ impl HirariCore {
             return None;
         }
         let (root_note, scale_mask) = {
-            let tonal = self.tonal.lock().ok()?;
+            let tonal = self
+                .tonal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {
@@ -497,7 +512,10 @@ impl HirariCore {
             return None;
         }
         let (root_note, scale_mask) = {
-            let tonal = self.tonal.lock().ok()?;
+            let tonal = self
+                .tonal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (tonal.root_note, tonal.scale_type.scale_mask())
         };
         self.engine_opt().and_then(|engine| {

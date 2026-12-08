@@ -98,7 +98,15 @@ unsafe impl Sync for HirariTrackEditHostOps {}
 static HOST_OPS: OnceLock<Mutex<Option<HirariTrackEditHostOps>>> = OnceLock::new();
 
 fn host_ops() -> Option<HirariTrackEditHostOps> {
-    HOST_OPS.get()?.lock().ok().and_then(|guard| *guard)
+    let slot = HOST_OPS.get()?;
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("track edit host ops lock poisoned; recovering installed ops");
+            poisoned.into_inner()
+        }
+    };
+    *guard
 }
 
 /// Installs the native host callbacks. Passing null clears them.
@@ -110,8 +118,12 @@ pub unsafe extern "C" fn hirari_track_edit_host_install(ops: *const HirariTrackE
     } else {
         Some(unsafe { std::ptr::read(ops) })
     };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = value;
+    match slot.lock() {
+        Ok(mut guard) => *guard = value,
+        Err(poisoned) => {
+            log::warn!("track edit host ops lock poisoned; recovering to install ops");
+            *poisoned.into_inner() = value;
+        }
     }
 }
 
