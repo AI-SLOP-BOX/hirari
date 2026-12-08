@@ -518,6 +518,30 @@ pub(super) fn execute_action(
             CommandAction::ApplyGrooveAudio { track_id, region_id, groove_id, strength, grid_index } => {
                 native_result(core.quantize_region_sync_group_with_groove_diagnostic_json(*track_id, *region_id, *groove_id, *strength, *grid_index))
             }
+            CommandAction::DetectRegionHitpoints { track_id, region_id, threshold, min_distance_samples } => {
+                native_result(core.detect_region_hitpoints_diagnostic_json(*track_id, *region_id, *threshold, *min_distance_samples as usize))
+            }
+            CommandAction::SetRegionHitpoints { track_id, region_id, hitpoints } => {
+                native_result(core.set_region_hitpoints_diagnostic_json(*track_id, *region_id, hitpoints))
+            }
+            CommandAction::AddRegionHitpoint { track_id, region_id, source_sample, strength, manual } => {
+                let hitpoint = crate::project_contracts::HitpointContract {
+                    region_id: *region_id,
+                    source_sample: *source_sample,
+                    strength: *strength,
+                    manual: *manual,
+                };
+                native_result(core.add_region_hitpoint_diagnostic_json(*track_id, *region_id, &hitpoint))
+            }
+            CommandAction::RemoveRegionHitpoint { track_id, region_id, source_sample } => {
+                native_result(core.remove_region_hitpoint_diagnostic_json(*track_id, *region_id, *source_sample))
+            }
+            CommandAction::MoveRegionHitpoint { track_id, region_id, old_source_sample, new_source_sample } => {
+                native_result(core.move_region_hitpoint_diagnostic_json(*track_id, *region_id, *old_source_sample, *new_source_sample))
+            }
+            CommandAction::SliceRegionAtHitpoints { track_id, region_id, crossfade } => {
+                native_result(core.slice_region_at_hitpoints_diagnostic_json(*track_id, *region_id, *crossfade))
+            }
             CommandAction::SetTrackStackGain { stack_id, master_gain } => {
                 if core.set_track_stack_gain(*stack_id, *master_gain) {
                     Ok(json!({"ok":true,"operation":"set_track_stack_gain","stack_id":stack_id,"master_gain":master_gain}))

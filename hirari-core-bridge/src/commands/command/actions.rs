@@ -99,6 +99,53 @@ pub enum CommandAction {
         #[serde(default = "default_silence_min_length")]
         min_length: u32,
     },
+    /// Detect transient hitpoints in a region's source audio and replace
+    /// its stored hitpoint set.
+    DetectRegionHitpoints {
+        track_id: u32,
+        region_id: u32,
+        #[serde(default = "default_hitpoint_threshold")]
+        threshold: f32,
+        #[serde(default)]
+        min_distance_samples: u64,
+    },
+    /// Replace a region's hitpoints wholesale (sorted, deduped, capped).
+    SetRegionHitpoints {
+        track_id: u32,
+        region_id: u32,
+        #[serde(default)]
+        hitpoints: Vec<crate::project_contracts::HitpointContract>,
+    },
+    /// Add one hitpoint to a region; adding an existing sample is a no-op.
+    AddRegionHitpoint {
+        track_id: u32,
+        region_id: u32,
+        source_sample: u64,
+        #[serde(default)]
+        strength: f32,
+        #[serde(default = "default_true")]
+        manual: bool,
+    },
+    /// Remove one hitpoint from a region by source sample.
+    RemoveRegionHitpoint {
+        track_id: u32,
+        region_id: u32,
+        source_sample: u64,
+    },
+    /// Move one hitpoint to a new source sample in the same region.
+    MoveRegionHitpoint {
+        track_id: u32,
+        region_id: u32,
+        old_source_sample: u64,
+        new_source_sample: u64,
+    },
+    /// Slice a region at all of its stored hitpoints (one undo step).
+    SliceRegionAtHitpoints {
+        track_id: u32,
+        region_id: u32,
+        #[serde(default)]
+        crossfade: f32,
+    },
     /// Produce a bounded, non-destructive vocal pitch-correction preview.
     PreviewVocalPitchCorrection {
         samples: Vec<f32>,
@@ -777,6 +824,12 @@ fn default_one_f32() -> f32 {
 }
 fn default_groove_grid_beats() -> f32 {
     0.25
+}
+fn default_hitpoint_threshold() -> f32 {
+    0.5
+}
+fn default_true() -> bool {
+    true
 }
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0

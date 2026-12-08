@@ -96,3 +96,33 @@ impl SlicingOrchestrator {
         self.slice_ranges(16, &[4, 8, 12]).is_some() && config.validate()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_ranges_partitions_valid_cuts() {
+        let orchestrator = SlicingOrchestrator::new();
+        assert_eq!(
+            orchestrator.slice_ranges(16, &[4, 8, 12]),
+            Some(vec![(0, 4), (4, 4), (8, 4), (12, 4)])
+        );
+        assert_eq!(orchestrator.slice_ranges(16, &[]), Some(vec![(0, 16)]));
+    }
+
+    #[test]
+    fn slice_ranges_refuses_zero_edges_and_empty_length() {
+        let orchestrator = SlicingOrchestrator::new();
+        assert_eq!(orchestrator.slice_ranges(16, &[0, 8]), None);
+        assert_eq!(orchestrator.slice_ranges(16, &[16]), None);
+        assert_eq!(orchestrator.slice_ranges(0, &[]), None);
+    }
+
+    #[test]
+    fn slice_ranges_refuses_unsorted_or_duplicate_cuts() {
+        let orchestrator = SlicingOrchestrator::new();
+        assert_eq!(orchestrator.slice_ranges(16, &[8, 4]), None);
+        assert_eq!(orchestrator.slice_ranges(16, &[4, 4]), None);
+    }
+}

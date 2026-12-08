@@ -404,6 +404,80 @@ fn validate_regions_and_midi_action(action: &CommandAction) -> Result<(), String
                 {
                     return Err("audio region path/start is invalid".into());
                 }
+                CommandAction::DetectRegionHitpoints {
+                    track_id,
+                    region_id,
+                    threshold,
+                    min_distance_samples,
+                } => {
+                    if *track_id == 0
+                        || *region_id == 0
+                        || !threshold.is_finite()
+                        || !(0.0..=10.0).contains(threshold)
+                        || *min_distance_samples > 16_777_216
+                    {
+                        return Err(
+                            "hitpoint detection parameters are out of range".into()
+                        );
+                    }
+                }
+                CommandAction::SetRegionHitpoints {
+                    track_id,
+                    region_id,
+                    hitpoints,
+                } => {
+                    if *track_id == 0
+                        || *region_id == 0
+                        || hitpoints.len()
+                            > crate::project::MAX_PROJECT_HITPOINTS_PER_REGION
+                        || hitpoints.iter().any(|hitpoint| {
+                            (hitpoint.region_id != 0 && hitpoint.region_id != *region_id)
+                                || !hitpoint.strength.is_finite()
+                        })
+                        || hitpoints.windows(2).any(|pair| {
+                            pair[0].source_sample >= pair[1].source_sample
+                        })
+                    {
+                        return Err("hitpoint set is invalid".into());
+                    }
+                }
+                CommandAction::AddRegionHitpoint {
+                    track_id,
+                    region_id,
+                    strength,
+                    ..
+                } => {
+                    if *track_id == 0 || *region_id == 0 || !strength.is_finite() {
+                        return Err("hitpoint add parameters are invalid".into());
+                    }
+                }
+                CommandAction::RemoveRegionHitpoint {
+                    track_id,
+                    region_id,
+                    ..
+                } if *track_id == 0 || *region_id == 0 => {
+                    return Err("hitpoint removal requires non-zero ids".into());
+                }
+                CommandAction::MoveRegionHitpoint {
+                    track_id,
+                    region_id,
+                    ..
+                } if *track_id == 0 || *region_id == 0 => {
+                    return Err("hitpoint move requires non-zero ids".into());
+                }
+                CommandAction::SliceRegionAtHitpoints {
+                    track_id,
+                    region_id,
+                    crossfade,
+                } => {
+                    if *track_id == 0
+                        || *region_id == 0
+                        || !crossfade.is_finite()
+                        || !(0.0..=1.0).contains(crossfade)
+                    {
+                        return Err("hitpoint slice parameters are out of range".into());
+                    }
+                }
             _ => {}
     }
     Ok(())

@@ -3898,6 +3898,164 @@ fn invalid_groove_templates_are_refused_before_the_write() {
     assert!(!fixture.core.upsert_groove(bad));
 }
 
+fn hitpoint_contract(
+    region_id: u32,
+    source_sample: u64,
+) -> crate::project_contracts::HitpointContract {
+    crate::project_contracts::HitpointContract {
+        region_id,
+        source_sample,
+        strength: 2.0,
+        manual: true,
+    }
+}
+
+fn seed_hitpoint_region(fixture: &CoreProjectLoadFixture) -> (u32, u32) {
+    let track = fixture.core.add_audio_track();
+    assert_ne!(track, 0);
+    let wav = fixture.directory.join("hitpoint-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(fixture.core.add_region(
+        track,
+        wav.to_string_lossy().as_ref(),
+        0.0
+    ));
+    let region = fixture.region_id(track);
+    assert_ne!(region, 0);
+    (track, region)
+}
+
+#[test]
+fn hitpoints_survive_document_and_core_round_trip() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-roundtrip");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    assert!(fixture.core.set_region_hitpoints(
+        track,
+        region,
+        vec![
+            hitpoint_contract(region, 1_200),
+            hitpoint_contract(region, 2_400),
+        ],
+    ));
+
+    let document = fixture.document();
+    assert_eq!(document.hitpoints.len(), 2);
+    document.save_atomic(&fixture.path).unwrap();
+    let raw = String::from_utf8(std::fs::read(&fixture.path).unwrap()).unwrap();
+    assert!(raw.contains("hitpoints"), "hitpoints must serialize: {raw}");
+
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    assert_eq!(loaded.hitpoints, document.hitpoints);
+
+    // Hydration through the Core restores the mirror (ids re-resolved
+    // through the post-load layout, like every other region keyed row).
+    fixture.core.load_project_v2(&fixture.path).unwrap();
+    let new_track = fixture.layout()[0]["id"].as_u64().unwrap() as u32;
+    let new_region = fixture.region_id(new_track);
+    let restored: Vec<u64> = fixture
+        .core
+        .region_hitpoints(new_track, new_region)
+        .iter()
+        .map(|hitpoint| hitpoint.source_sample)
+        .collect();
+    assert_eq!(restored, vec![1_200, 2_400]);
+}
+
+#[test]
+fn hitpoints_legacy_document_is_byte_identical_without_key() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-legacy");
+    let document = fixture.document();
+    assert!(document.hitpoints.is_empty());
+    document.save_atomic(&fixture.path).unwrap();
+    let first = std::fs::read(&fixture.path).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&first).contains("hitpoints"),
+        "an empty hitpoint set must not serialize a key"
+    );
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    let second_path = fixture
+        .directory
+        .join("resaved-legacy.hirari")
+        .to_string_lossy()
+        .into_owned();
+    loaded.save_atomic(&second_path).unwrap();
+    assert_eq!(std::fs::read(&second_path).unwrap(), first);
+}
+
+#[test]
+fn invalid_hitpoints_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-invalid");
+    let (_track, region) = seed_hitpoint_region(&fixture);
+    let mut nan_strength = hitpoint_contract(region, 1_200);
+    nan_strength.strength = f32::NAN;
+    let cases: Vec<Vec<crate::project_contracts::HitpointContract>> = vec![
+        vec![
+            hitpoint_contract(region, 1_200),
+            hitpoint_contract(region, 1_200),
+        ],
+        vec![hitpoint_contract(999_999, 1_200)],
+        vec![hitpoint_contract(region, 0)],
+        vec![nan_strength],
+    ];
+    for hitpoints in cases {
+        let _ = std::fs::remove_file(&fixture.path);
+        let mut document = fixture.document();
+        document.hitpoints = hitpoints;
+        assert!(
+            document.save_atomic(&fixture.path).is_err(),
+            "an invalid hitpoint set must be refused"
+        );
+        assert!(!std::path::Path::new(&fixture.path).exists());
+    }
+}
+
+#[test]
+fn slice_at_hitpoints_splits_in_one_undo_step() {
+    let fixture = CoreProjectLoadFixture::new("hitpoint-slice");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    assert!(fixture.core.set_region_hitpoints(
+        track,
+        region,
+        vec![
+            hitpoint_contract(region, 1_200),
+            hitpoint_contract(region, 2_400),
+        ],
+    ));
+    let region_count = |fixture: &CoreProjectLoadFixture| {
+        let layout = fixture.layout();
+        layout
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|track_json| track_json["id"].as_u64() == Some(u64::from(track)))
+            .and_then(|track_json| track_json["regions"].as_array())
+            .map(|regions| regions.len())
+            .unwrap_or(0)
+    };
+    assert_eq!(region_count(&fixture), 1);
+    assert_eq!(
+        fixture.core.slice_region_at_hitpoints(track, region, 0.0),
+        Some(2),
+        "two interior hitpoints must cut twice"
+    );
+    assert_eq!(region_count(&fixture), 3);
+    // The mirror is untouched by slicing (absolute source frames);
+    // one undo restores the single region and its hitpoints stay valid.
+    fixture.core.undo();
+    assert_eq!(region_count(&fixture), 1);
+    assert_eq!(
+        fixture.core.region_hitpoints(track, region).len(),
+        2,
+        "undoing the slice must leave the hitpoint mirror valid"
+    );
+    // Detection on the seeded tone runs to completion (any count,
+    // including zero for steady material, is a successful analysis).
+    assert!(fixture
+        .core
+        .detect_region_hitpoints(track, region, 0.5, 0)
+        .is_some());
+}
+
 // The engine stores expression-map JSON as opaque bytes, so document
 // order inside ExpressionMapPro (articulations and sound slots) must
 // survive a full save/load cycle untouched. Lock that in: if the store

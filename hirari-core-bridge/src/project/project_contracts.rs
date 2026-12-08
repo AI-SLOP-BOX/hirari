@@ -528,6 +528,21 @@ pub struct WarpMarkerContract {
     pub cache_generation: u64,
 }
 
+/// One transient hitpoint inside a region's source window, in
+/// source-file samples (at the source file's native rate). Detected
+/// hitpoints are analysis results the user can slice at; manual ones
+/// were placed by hand. `strength` is the detector's energy-jump ratio
+/// for detected points and a free-form marker for manual ones.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HitpointContract {
+    pub region_id: u32,
+    pub source_sample: u64,
+    #[serde(default)]
+    pub strength: f32,
+    #[serde(default)]
+    pub manual: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RenderTargetKind {
     Track,

@@ -73,6 +73,7 @@
             markers: vec![],
             arranger_sections: Vec::new(),
             groove_templates: Vec::new(),
+            hitpoints: Vec::new(),
             vca_groups: vec![],
             hardware_inserts: vec![],
             control_room: None,

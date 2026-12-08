@@ -295,6 +295,7 @@ mod media_;
         markers,
         arranger_sections: Vec::new(),
         groove_templates: Vec::new(),
+        hitpoints: Vec::new(),
         vca_groups: Vec::new(),
         hardware_inserts: Vec::new(),
         control_room: None,

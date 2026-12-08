@@ -327,6 +327,34 @@ impl HirariCore {
             )));
         }
 
+        let loaded_hitpoints = document
+            .hitpoints
+            .iter()
+            .map(|hitpoint| {
+                let region_id = *native_region_ids
+                    .get(&hitpoint.region_id)
+                    .ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!(
+                            "hitpoint references an unknown region"
+                        ))
+                    })?;
+                Ok(crate::project_contracts::HitpointContract {
+                    region_id,
+                    ..hitpoint.clone()
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let hitpoints_json = serde_json::to_string(&loaded_hitpoints).map_err(|error| {
+            rollback_error(anyhow::anyhow!(
+                "hitpoint snapshot serialization failed: {error}"
+            ))
+        })?;
+        if !self.restore_hitpoints_json(&hitpoints_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid hitpoints"
+            )));
+        }
+
         {
             let mut endpoint = self
                 .ara2_protocol

@@ -531,6 +531,121 @@ impl HirariCore {
         applied
     }
 
+    /// Slices a region at every stored hitpoint, converting each source
+    /// sample to its timeline offset and applying the cuts right-to-left
+    /// inside one undo transaction. Looped, reversed, warped, locked,
+    /// or warp-marked regions refuse, as does a region whose converted
+    /// offsets do not form valid non-empty slices. The hitpoint mirror
+    /// is deliberately left untouched: the points still describe the
+    /// original region's source window after undo, and the new right
+    /// pieces simply carry no hitpoints of their own.
+    pub fn slice_region_at_hitpoints(
+        &self,
+        tid: u32,
+        rid: u32,
+        crossfade: f32,
+    ) -> Option<usize> {
+        if tid == 0
+            || rid == 0
+            || !crossfade.is_finite()
+            || !(0.0..=1.0).contains(&crossfade)
+        {
+            return None;
+        }
+        let window = self.hitpoint_region_window(tid, rid)?;
+        if window.locked || window.unsupported() || window.has_warp_markers || window.len == 0 {
+            return None;
+        }
+        let timeline_rate = self.get_sample_rate();
+        let source_rate = if window.source_sample_rate > 0.0 {
+            window.source_sample_rate
+        } else {
+            timeline_rate
+        };
+        let spf = crate::region_edit_host::source_frames_per_timeline_frame(
+            window.warp_ratio,
+            source_rate,
+            timeline_rate,
+        );
+        if !spf.is_finite() || spf <= 0.0 {
+            return None;
+        }
+        let mut offsets: Vec<u64> = self
+            .region_hitpoints(tid, rid)
+            .iter()
+            .filter_map(|hitpoint| {
+                let relative = hitpoint.source_sample.checked_sub(window.source_offset)?;
+                let offset = (relative as f64 / spf).round();
+                if !offset.is_finite() || offset <= 0.0 {
+                    return None;
+                }
+                let offset = offset as u64;
+                (offset < window.len).then_some(offset)
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        if offsets.is_empty() {
+            return None;
+        }
+        crate::slicing::SlicingOrchestrator::new().slice_ranges(window.len, &offsets)?;
+        self.begin_undo_transaction("Slice Region at Hitpoints");
+        let mut applied = 0usize;
+        for offset in offsets.iter().rev() {
+            let Some(absolute) = window.start.checked_add(*offset) else {
+                let _ = self.abort_undo_transaction();
+                return None;
+            };
+            let right_id = self.split_region_at_sample_with_right_id(tid, rid, absolute);
+            if right_id == 0 {
+                let _ = self.abort_undo_transaction();
+                return None;
+            }
+            applied += 1;
+            if crossfade > 0.0
+                && !(self.set_region_fades(tid, right_id, crossfade, 0.0)
+                    && self.set_region_fades(tid, rid, 0.0, crossfade))
+            {
+                let _ = self.abort_undo_transaction();
+                return None;
+            }
+        }
+        if applied > 0 {
+            self.end_undo_transaction();
+            Some(applied)
+        } else {
+            let _ = self.abort_undo_transaction();
+            None
+        }
+    }
+
+    pub fn slice_region_at_hitpoints_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        crossfade: f32,
+    ) -> String {
+        match self.slice_region_at_hitpoints(tid, rid, crossfade) {
+            Some(cuts) => serde_json::json!({
+                "ok": true,
+                "operation": "slice_region_at_hitpoints",
+                "track_id": tid,
+                "region_id": rid,
+                "cuts": cuts,
+                "hitpoint_count": self.region_hitpoints(tid, rid).len(),
+            })
+            .to_string(),
+            None => serde_json::json!({
+                "ok": false,
+                "code": "hitpoint_rejected",
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
     /// Splits a region and applies a symmetric non-destructive crossfade at
     /// the new boundary by resolving the native-created right region ID.
     pub fn split_region_with_auto_crossfade(

@@ -1117,6 +1117,65 @@ impl ProjectDocument {
                 bail!("region {region_id} contains too many warp markers");
             }
         }
+        if self.hitpoints.len() > MAX_PROJECT_HITPOINTS {
+            bail!("project contains too many region hitpoints");
+        }
+        let mut hitpoints_by_region = std::collections::HashMap::<u32, usize>::new();
+        let mut previous_hitpoint: Option<(u32, u64)> = None;
+        for hitpoint in &self.hitpoints {
+            let region = regions_by_id.get(&hitpoint.region_id).copied().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "hitpoint references unknown region {}",
+                    hitpoint.region_id
+                )
+            })?;
+            if !hitpoint.strength.is_finite() {
+                bail!(
+                    "hitpoint in region {} has a non-finite strength",
+                    hitpoint.region_id
+                );
+            }
+            let source_length = if region.source_length > 0 {
+                region.source_length
+            } else {
+                region.length
+            };
+            let source_end = region
+                .source_offset
+                .checked_add(source_length)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("region {} source range overflows", region.id)
+                })?;
+            // Hitpoints are interior slice points: a point on either edge
+            // would produce an empty slice on one side.
+            if hitpoint.source_sample <= region.source_offset
+                || hitpoint.source_sample >= source_end
+            {
+                bail!(
+                    "hitpoint at {} falls outside the interior of region {}",
+                    hitpoint.source_sample,
+                    hitpoint.region_id
+                );
+            }
+            if let Some(previous) = previous_hitpoint {
+                if (hitpoint.region_id, hitpoint.source_sample) <= previous {
+                    bail!(
+                        "hitpoints are not strictly increasing in (region, source sample) order"
+                    );
+                }
+            }
+            previous_hitpoint = Some((hitpoint.region_id, hitpoint.source_sample));
+            let count = hitpoints_by_region
+                .entry(hitpoint.region_id)
+                .or_default();
+            *count += 1;
+            if *count > MAX_PROJECT_HITPOINTS_PER_REGION {
+                bail!(
+                    "region {} contains too many hitpoints",
+                    hitpoint.region_id
+                );
+            }
+        }
         let mut pattern_regions = HashSet::with_capacity(self.step_sequencer_patterns.len()); // set of (track_id, region_id)
         for pattern in &self.step_sequencer_patterns {
             let Some(track) = self.tracks.iter().find(|track| track.id == pattern.track_id) else {

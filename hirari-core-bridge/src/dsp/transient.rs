@@ -44,6 +44,11 @@ impl TransientOrchestrator {
             0.0
         };
 
+        // Rising-edge only: the fast/slow ratio stays above threshold
+        // long after a burst ends (slow envelope decays slowly), so a
+        // level-triggered check would refire in the decay tail the
+        // moment the lockout expires. Fire on the false->true edge.
+        let mut above_threshold = false;
         for i in 0..len {
             let val = if buffer[i].is_finite() {
                 buffer[i].abs()
@@ -56,7 +61,10 @@ impl TransientOrchestrator {
             self.env_slow = self.alpha_slow * self.env_slow + (1.0 - self.alpha_slow) * val;
 
             // Transient detection (Energy jump)
-            if self.env_fast > self.env_slow * (1.0 + threshold) {
+            let above = self.env_fast > self.env_slow * (1.0 + threshold);
+            let rising_edge = above && !above_threshold;
+            above_threshold = above;
+            if rising_edge {
                 let should_trigger = match self.last_transient_idx {
                     Some(last_idx) => i - last_idx > min_interval,
                     None => true,
@@ -84,5 +92,49 @@ impl TransientOrchestrator {
             && (0.0..1.0).contains(&self.alpha_fast)
             && self.alpha_slow.is_finite()
             && (0.0..1.0).contains(&self.alpha_slow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn burst_buffer(bursts: &[(usize, usize)], len: usize) -> Vec<f32> {
+        let mut buffer = vec![0.0; len];
+        for &(start, length) in bursts {
+            for index in start..start + length {
+                buffer[index] = if index % 2 == 0 { 0.8 } else { -0.8 };
+            }
+        }
+        buffer
+    }
+
+    #[test]
+    fn fires_on_onset_burst_after_silence() {
+        let mut orchestrator = TransientOrchestrator::new(48_000.0);
+        let buffer = burst_buffer(&[(6_000, 240)], 48_000);
+        let transients = orchestrator.analyze_transients(&buffer, 0.5);
+        assert_eq!(transients.len(), 1, "one short burst must fire once");
+        assert_eq!(transients[0].sample_index, 6_000);
+        assert!(transients[0].strength.is_finite() && transients[0].strength > 1.5);
+    }
+
+    #[test]
+    fn lockout_suppresses_a_second_burst_inside_twenty_ms() {
+        let mut orchestrator = TransientOrchestrator::new(48_000.0);
+        // Two bursts 480 samples apart: inside the 20 ms (960-sample)
+        // lockout, so only the first onset may fire.
+        let buffer = burst_buffer(&[(6_000, 240), (6_480, 240)], 48_000);
+        let transients = orchestrator.analyze_transients(&buffer, 0.5);
+        assert_eq!(transients.len(), 1);
+        assert_eq!(transients[0].sample_index, 6_000);
+    }
+
+    #[test]
+    fn silence_produces_no_transients() {
+        let mut orchestrator = TransientOrchestrator::new(48_000.0);
+        assert!(orchestrator
+            .analyze_transients(&vec![0.0; 48_000], 0.5)
+            .is_empty());
     }
 }

@@ -41,6 +41,12 @@ pub fn diff(command: &ValidatedCommand) -> Vec<CommandDiff> {
                 CommandAction::AnalyzeMix { left, right, .. } => format!("analyze stereo mix ({} left / {} right samples)", left.len(), right.len()),
                 CommandAction::AnalyzeSilence { samples, threshold, min_length } => format!("analyze {} audio samples for silence at threshold {threshold} (minimum {min_length})", samples.len()),
                 CommandAction::SplitRegionAtSilence { track_id, region_id, samples, .. } => format!("split region {region_id} on track {track_id} at detected silence ({} samples)", samples.len()),
+                CommandAction::DetectRegionHitpoints { track_id, region_id, threshold, min_distance_samples } => format!("detect hitpoints on region {region_id} on track {track_id} at threshold {threshold} (min distance {min_distance_samples})"),
+                CommandAction::SetRegionHitpoints { track_id, region_id, hitpoints } => format!("set {} hitpoints on region {region_id} on track {track_id}", hitpoints.len()),
+                CommandAction::AddRegionHitpoint { track_id, region_id, source_sample, .. } => format!("add hitpoint at {source_sample} on region {region_id} on track {track_id}"),
+                CommandAction::RemoveRegionHitpoint { track_id, region_id, source_sample } => format!("remove hitpoint at {source_sample} from region {region_id} on track {track_id}"),
+                CommandAction::MoveRegionHitpoint { track_id, region_id, old_source_sample, new_source_sample } => format!("move hitpoint on region {region_id} on track {track_id} from {old_source_sample} to {new_source_sample}"),
+                CommandAction::SliceRegionAtHitpoints { track_id, region_id, crossfade } => format!("slice region {region_id} on track {track_id} at hitpoints (crossfade {crossfade})"),
                 CommandAction::PreviewVocalPitchCorrection { samples, sample_rate, speed, timing_ratio } => format!("preview vocal pitch/timing correction for {} samples at {sample_rate} Hz speed {speed} timing {timing_ratio}", samples.len()),
                 CommandAction::ApplyDynamicsSuggestion { track_id, plugin_index, samples } => format!("apply dynamics suggestion to plugin {plugin_index} on track {track_id} from {} samples", samples.len()),
                 CommandAction::ProjectSearch { query } => format!("search project for: {query}"),
@@ -335,6 +341,12 @@ pub fn mutation_class(action: &CommandAction) -> MutationClass {
         | CommandAction::SplitRegion { .. }
         | CommandAction::SplitRegionWithCrossfade { .. }
         | CommandAction::SplitRegionAtSilence { .. }
+        | CommandAction::DetectRegionHitpoints { .. }
+        | CommandAction::SetRegionHitpoints { .. }
+        | CommandAction::AddRegionHitpoint { .. }
+        | CommandAction::RemoveRegionHitpoint { .. }
+        | CommandAction::MoveRegionHitpoint { .. }
+        | CommandAction::SliceRegionAtHitpoints { .. }
         | CommandAction::DuplicateRegion { .. }
         | CommandAction::RemoveRegion { .. }
         | CommandAction::SetRegionFades { .. }

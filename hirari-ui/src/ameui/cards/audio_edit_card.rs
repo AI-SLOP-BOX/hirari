@@ -15,6 +15,7 @@ impl HirariAmeApp {
             let edit_core = self.core.clone();
             let edit_refresh = self.tracks.clone();
             let reverse_current = selected_clip.as_ref().map(|c| c.reverse).unwrap_or(false);
+            let reverse_feedback = self.transport_feedback.clone();
             let reverse_button = ButtonView::new(if reverse_current {
                 "UNREVERSE"
             } else {
@@ -24,8 +25,14 @@ impl HirariAmeApp {
             .secondary()
             .on_press(move |_| {
                 let Some(core) = &edit_core else { return };
-                let _ = core.set_region_reverse(track_id, clip_id as u32, !reverse_current);
-                edit_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                let report = reverse_feedback.clone();
+                if engine_checked(
+                    core.set_region_reverse(track_id, clip_id as u32, !reverse_current),
+                    "Reverse clip",
+                    move |msg| report.set(Some(msg)),
+                ) {
+                    edit_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                }
             });
             let pitch_label = format!(
                 "PITCH: {}",
@@ -40,17 +47,24 @@ impl HirariAmeApp {
                 .map(|c| c.pitch_semitones)
                 .unwrap_or(0.0);
             let pitch_down_refresh = self.tracks.clone();
+            let pitch_down_feedback = self.transport_feedback.clone();
             let pitch_down = ButtonView::new("PITCH-")
                 .action_id("audioedit.pitch_down")
                 .secondary()
                 .on_press(move |_| {
                     let Some(core) = &pitch_down_core else { return };
-                    let _ = core.set_region_pitch_semitones(
-                        track_id,
-                        clip_id as u32,
-                        pitch_down_current - 1.0,
-                    );
-                    pitch_down_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    let report = pitch_down_feedback.clone();
+                    if engine_checked(
+                        core.set_region_pitch_semitones(
+                            track_id,
+                            clip_id as u32,
+                            pitch_down_current - 1.0,
+                        ),
+                        "Pitch down",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        pitch_down_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
                 });
             let pitch_up_core = self.core.clone();
             let pitch_up_current = selected_clip
@@ -58,29 +72,43 @@ impl HirariAmeApp {
                 .map(|c| c.pitch_semitones)
                 .unwrap_or(0.0);
             let pitch_up_refresh = self.tracks.clone();
+            let pitch_up_feedback = self.transport_feedback.clone();
             let pitch_up = ButtonView::new("PITCH+")
                 .action_id("audioedit.pitch_up")
                 .secondary()
                 .on_press(move |_| {
                     let Some(core) = &pitch_up_core else { return };
-                    let _ = core.set_region_pitch_semitones(
-                        track_id,
-                        clip_id as u32,
-                        pitch_up_current + 1.0,
-                    );
-                    pitch_up_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    let report = pitch_up_feedback.clone();
+                    if engine_checked(
+                        core.set_region_pitch_semitones(
+                            track_id,
+                            clip_id as u32,
+                            pitch_up_current + 1.0,
+                        ),
+                        "Pitch up",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        pitch_up_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
                 });
             let split_core = self.core.clone();
             let split_refresh = self.tracks.clone();
             let split_playhead = self.playhead_beats.clone();
+            let split_feedback = self.transport_feedback.clone();
             let split_button = ButtonView::new("SPLIT")
                 .action_id("audioedit.split")
                 .primary()
                 .on_press(move |_| {
                     let Some(core) = &split_core else { return };
                     let beat = split_playhead.get();
-                    let _ = core.split_region(track_id, clip_id as u32, beat);
-                    split_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    let report = split_feedback.clone();
+                    if engine_checked(
+                        core.split_region(track_id, clip_id as u32, beat),
+                        "Split clip",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        split_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
                 });
             // Split at silence: engine-side decode + detect + split in one
             // undo transaction (threshold 0.02, min silence 50 ms).
@@ -111,6 +139,84 @@ impl HirariAmeApp {
                             "No silence split applied (no qualifying gaps or unsupported region)"
                                 .to_owned(),
                         ));
+                    }
+                });
+            // Hitpoints: detect transients in this clip's source, slice
+            // at them, or clear the stored set. Slice is one engine undo
+            // transaction in Core; detect/clear update the mirror only.
+            let hitpoint_count = if clip_id > 0 {
+                self.core
+                    .as_ref()
+                    .map(|core| core.region_hitpoints(track_id, clip_id as u32).len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let hitpoint_disabled = clip_id <= 0
+                || selected_clip
+                    .as_ref()
+                    .is_some_and(|clip| clip.midi || clip.locked)
+                || self.arrange_locked.get()
+                || self.core.is_none();
+            let hp_detect_core = self.core.clone();
+            let hp_feedback = self.transport_feedback.clone();
+            let hp_rate = self.sample_rate.clone();
+            let detect_hitpoints_button = ButtonView::new("DETECT HITPOINTS")
+                .action_id("audioedit.hitpoints_detect")
+                .secondary()
+                .disabled(hitpoint_disabled)
+                .tooltip("Detect transients in this clip and store them as hitpoints (20 ms minimum spacing)")
+                .on_press(move |_| {
+                    let Some(core) = &hp_detect_core else { return };
+                    let min_distance = ((hp_rate.get().round() as usize) / 50).max(1);
+                    match core.detect_region_hitpoints(track_id, clip_id as u32, 0.5, min_distance) {
+                        Some(count) => {
+                            hp_feedback.set(Some(format!("Hitpoints detected: {count}")));
+                        }
+                        None => {
+                            hp_feedback.set(Some("Hitpoint detection FAILED".to_owned()));
+                        }
+                    }
+                });
+            let hp_slice_core = self.core.clone();
+            let hp_slice_refresh = self.tracks.clone();
+            let hp_slice_feedback = self.transport_feedback.clone();
+            let slice_hitpoints_button = ButtonView::new("SLICE AT HITPOINTS")
+                .action_id("audioedit.hitpoints_slice")
+                .secondary()
+                .disabled(hitpoint_disabled || hitpoint_count == 0)
+                .tooltip("Split this clip at every stored hitpoint (one undo step)")
+                .on_press(move |_| {
+                    let Some(core) = &hp_slice_core else { return };
+                    match core.slice_region_at_hitpoints(track_id, clip_id as u32, 0.0) {
+                        Some(cuts) => {
+                            hp_slice_refresh
+                                .set(HirariAmeApp::read_arrange_tracks(&core));
+                            hp_slice_feedback
+                                .set(Some(format!("Sliced at {cuts} hitpoint(s)")));
+                        }
+                        None => {
+                            hp_slice_feedback
+                                .set(Some("Slice at hitpoints FAILED".to_owned()));
+                        }
+                    }
+                });
+            let hp_clear_core = self.core.clone();
+            let hp_clear_feedback = self.transport_feedback.clone();
+            let clear_hitpoints_button = ButtonView::new("CLEAR HITPOINTS")
+                .action_id("audioedit.hitpoints_clear")
+                .secondary()
+                .disabled(hitpoint_disabled || hitpoint_count == 0)
+                .tooltip("Remove all stored hitpoints from this clip")
+                .on_press(move |_| {
+                    let Some(core) = &hp_clear_core else { return };
+                    let report = hp_clear_feedback.clone();
+                    if engine_checked(
+                        core.clear_region_hitpoints(track_id, clip_id as u32),
+                        "Clear hitpoints",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        hp_clear_feedback.set(Some("Hitpoints cleared".to_owned()));
                     }
                 });
             // VariAudio: pitch-segment analysis of this clip plus whole-
@@ -1582,36 +1688,60 @@ impl HirariAmeApp {
                 .unwrap_or(0.0);
             let fade_in_core = self.core.clone();
             let fade_in_refresh = self.tracks.clone();
+            let fade_in_feedback = self.transport_feedback.clone();
             let fade_out_current = clip_fade_out;
             let fade_in_slider = SliderView::new(clip_fade_in, 0.0, 1.0)
                 .action_id("audioedit.fade_in")
                 .on_change(move |value| {
                     let clamped = value.clamp(0.0, 1.0);
                     if let Some(core) = &fade_in_core {
-                        let _ = core.set_region_fades(
-                            track_id,
-                            clip_id as u32,
-                            clamped,
-                            fade_out_current,
-                        );
-                        fade_in_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                        let report = fade_in_feedback.clone();
+                        // Continuous drag: only surface a changed refusal
+                        // (see `note_poll_mirror_error` dedupe precedent).
+                        if engine_checked(
+                            core.set_region_fades(
+                                track_id,
+                                clip_id as u32,
+                                clamped,
+                                fade_out_current,
+                            ),
+                            "Fade in",
+                            move |msg| {
+                                if report.get().as_deref() != Some(msg.as_str()) {
+                                    report.set(Some(msg));
+                                }
+                            },
+                        ) {
+                            fade_in_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                        }
                     }
                 });
             let fade_out_core = self.core.clone();
             let fade_out_refresh = self.tracks.clone();
+            let fade_out_feedback = self.transport_feedback.clone();
             let fade_in_current = clip_fade_in;
             let fade_out_slider = SliderView::new(clip_fade_out, 0.0, 1.0)
                 .action_id("audioedit.fade_out")
                 .on_change(move |value| {
                     let clamped = value.clamp(0.0, 1.0);
                     if let Some(core) = &fade_out_core {
-                        let _ = core.set_region_fades(
-                            track_id,
-                            clip_id as u32,
-                            fade_in_current,
-                            clamped,
-                        );
-                        fade_out_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                        let report = fade_out_feedback.clone();
+                        if engine_checked(
+                            core.set_region_fades(
+                                track_id,
+                                clip_id as u32,
+                                fade_in_current,
+                                clamped,
+                            ),
+                            "Fade out",
+                            move |msg| {
+                                if report.get().as_deref() != Some(msg.as_str()) {
+                                    report.set(Some(msg));
+                                }
+                            },
+                        ) {
+                            fade_out_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                        }
                     }
                 });
             // Fade-shape cyclers beside the duration sliders: one press
@@ -1669,15 +1799,22 @@ impl HirariAmeApp {
                     let (in_shape, out_shape) = if is_in { (next, other) } else { (other, next) };
                     core.begin_undo_transaction("Set Selected Clip Fade Shapes");
                     if core.set_region_fade_shapes(track_id, clip_id as u32, in_shape, out_shape) {
-                        let _ = core.end_undo_transaction();
+                        let ended = end_undo_checked(&core, "Fade shape", |msg| {
+                            feedback.set(Some(msg))
+                        });
                         refresh.set(HirariAmeApp::read_arrange_tracks(&core));
-                        feedback.set(Some(format!(
-                            "Fade {edge} shape: {}",
-                            fade_shape_name(next)
-                        )));
+                        if ended {
+                            feedback.set(Some(format!(
+                                "Fade {edge} shape: {}",
+                                fade_shape_name(next)
+                            )));
+                        }
                     } else {
-                        let _ = core.abort_undo_transaction();
-                        feedback.set(Some(format!("Fade {edge} shape change rejected")));
+                        let _ = abort_undo_checked(&core, "Fade shape", |msg| {
+                            feedback.set(Some(format!(
+                                "Fade {edge} shape change rejected · {msg}"
+                            )));
+                        });
                     }
                 })
             };
@@ -1689,6 +1826,7 @@ impl HirariAmeApp {
                 .as_ref()
                 .map(|clip| clip.loop_count)
                 .unwrap_or(1);
+            let loop_feedback = self.transport_feedback.clone();
             let loop_button = ButtonView::new(format!("LOOP {loop_current}×"))
                 .action_id("audioedit.loop")
                 .secondary()
@@ -1699,54 +1837,94 @@ impl HirariAmeApp {
                         2 => 4,
                         _ => 1,
                     };
-                    let _ = core.set_region_loop_count(track_id, clip_id as u32, next);
-                    loop_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    let report = loop_feedback.clone();
+                    if engine_checked(
+                        core.set_region_loop_count(track_id, clip_id as u32, next),
+                        "Set loop count",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        loop_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
                 });
             let duplicate_core = self.core.clone();
             let duplicate_refresh = self.tracks.clone();
             let duplicate_playhead = self.playhead_beats.clone();
+            let duplicate_feedback = self.transport_feedback.clone();
             let duplicate_button = ButtonView::new("DUPLICATE")
                 .action_id("audioedit.duplicate")
                 .secondary()
                 .on_press(move |_| {
                     let Some(core) = &duplicate_core else { return };
                     let beat = duplicate_playhead.get();
-                    let _ = core.duplicate_region(track_id, clip_id as u32, beat);
-                    duplicate_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    let report = duplicate_feedback.clone();
+                    if engine_checked(
+                        core.duplicate_region(track_id, clip_id as u32, beat) != 0,
+                        "Duplicate clip",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        duplicate_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
                 });
             let delete_core = self.core.clone();
             let delete_refresh = self.tracks.clone();
+            let delete_feedback = self.transport_feedback.clone();
             let delete_button = ButtonView::new("DELETE")
                 .action_id("audioedit.delete")
                 .secondary()
                 .on_press(move |_| {
                     let Some(core) = &delete_core else { return };
-                    let _ = core.remove_region(track_id, clip_id as u32);
-                    delete_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    let report = delete_feedback.clone();
+                    if engine_checked(
+                        core.remove_region(track_id, clip_id as u32),
+                        "Delete clip",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        delete_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
                 });
+            // Below ~1315px the single top row crushes the fade
+            // sliders to 0px (measured at 900x600); wrap the fade
+            // cluster onto its own row there, keep one row wide.
+            let compact_top = self.viewport_width.get() < 1315;
+            let fade_cluster = vec![
+                View::Caption("FADE IN".to_owned()),
+                fade_in_slider.into(),
+                View::Caption("FADE OUT".to_owned()),
+                fade_out_slider.into(),
+                fade_in_shape_button.into(),
+                fade_out_shape_button.into(),
+                loop_button.into(),
+                duplicate_button.into(),
+                delete_button.into(),
+            ];
+            let main_cluster = vec![
+                icon("audio"),
+                View::Text("AUDIO EDIT".to_owned()),
+                View::Caption(pitch_label),
+                reverse_button.into(),
+                pitch_down.into(),
+                pitch_up.into(),
+                split_button.into(),
+                silence_button.into(),
+                View::Caption(format!("VARIAUDIO · {va_status_label}")),
+                va_analyze.into(),
+                va_reset.into(),
+                va_clear.into(),
+            ];
+            let top_area = if compact_top {
+                View::VStack(vec![View::HStack(main_cluster), View::HStack(fade_cluster)])
+            } else {
+                let mut all = main_cluster;
+                all.extend(fade_cluster);
+                View::HStack(all)
+            };
             View::Card(vec![View::VStack(vec![
+                top_area,
                 View::HStack(vec![
-                    icon("audio"),
-                    View::Text("AUDIO EDIT".to_owned()),
-                    View::Caption(pitch_label),
-                    reverse_button.into(),
-                    pitch_down.into(),
-                    pitch_up.into(),
-                    split_button.into(),
-                    silence_button.into(),
-                    View::Caption(format!("VARIAUDIO · {va_status_label}")),
-                    va_analyze.into(),
-                    va_reset.into(),
-                    va_clear.into(),
-                    View::Caption("FADE IN".to_owned()),
-                    fade_in_slider.into(),
-                    View::Caption("FADE OUT".to_owned()),
-                    fade_out_slider.into(),
-                    fade_in_shape_button.into(),
-                    fade_out_shape_button.into(),
-                    loop_button.into(),
-                    duplicate_button.into(),
-                    delete_button.into(),
+                    View::Caption(format!("HITPOINTS · {hitpoint_count}")),
+                    detect_hitpoints_button.into(),
+                    slice_hitpoints_button.into(),
+                    clear_hitpoints_button.into(),
                 ]),
                 seg_row,
                 va_ops_row,
@@ -1766,5 +1944,168 @@ impl HirariAmeApp {
         };
 
         audio_edit_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_slider_by_action(
+        tree: &ame_ui::view::ViewTree,
+        action: &str,
+    ) -> Option<ame_ui::view::ViewId> {
+        let mut nodes = vec![&tree.root];
+        while let Some(node) = nodes.pop() {
+            if let ame_ui::view::ViewKind::Slider { action_id, .. } = &node.kind {
+                if action_id.as_deref() == Some(action) {
+                    return Some(node.id);
+                }
+            }
+            nodes.extend(&node.children);
+        }
+        None
+    }
+
+    #[test]
+    fn locked_clip_refusals_surface_in_transport_feedback() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        // 2 s of mono audio at 48 kHz so the clip spans the split beat.
+        let wav = std::env::temp_dir().join(format!(
+            "hirari-locked-clip-test-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames: u32 = 96_000;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            bytes.extend(((i % 64) as i16 * 256).to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+        assert!(core.add_region(track, &wav.to_string_lossy(), 0.0));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("AUDIO".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let clip_id = {
+            let tracks = app.tracks.get();
+            tracks
+                .iter()
+                .find(|item| item.id == track)
+                .and_then(|item| item.clips.first())
+                .map(|clip| clip.id)
+                .expect("audio clip must exist")
+        };
+        assert!(clip_id > 0);
+        app.selected_clip.set(Some((track, clip_id)));
+        app.playhead_beats.set(1.0);
+
+        // Lock the clip, then prove every engine edit refuses before any
+        // UI click (probe precondition: the refusal is the engine's, not
+        // a UI-side guess).
+        assert!(core.set_region_locked(track, clip_id as u32, true));
+        app.refresh_arrange_state(&core);
+        assert!(!core.set_region_reverse(track, clip_id as u32, true));
+        assert!(!core.set_region_pitch_semitones(track, clip_id as u32, 1.0));
+        assert!(!core.split_region(track, clip_id as u32, 1.0));
+        // NOTE: the engine does NOT refuse duplicating a locked clip (it
+        // returns the new clip id), so the duplicate refusal below is
+        // probed with an invalid (negative) target beat instead.
+        assert_eq!(core.duplicate_region(track, clip_id as u32, -1.0), 0);
+        assert!(!core.remove_region(track, clip_id as u32));
+        assert!(!core.set_region_fades(track, clip_id as u32, 0.5, 0.0));
+
+        let clips_of = |core: &HirariCore| {
+            HirariAmeApp::read_arrange_tracks(core)
+                .into_iter()
+                .find(|item| item.id == track)
+                .map(|item| item.clips)
+                .unwrap_or_default()
+        };
+        let assert_unchanged = |core: &HirariCore| {
+            let clips = clips_of(core);
+            assert_eq!(clips.len(), 1, "locked clip must survive every refusal");
+            assert!(!clips[0].reverse);
+            assert_eq!(clips[0].pitch_semitones, 0.0);
+            assert_eq!(clips[0].fade_in, 0.0);
+            assert_eq!(clips[0].fade_out, 0.0);
+        };
+        assert_unchanged(&core);
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        for (label, expected) in [
+            ("REVERSE", "Reverse clip FAILED"),
+            ("PITCH+", "Pitch up FAILED"),
+            ("SPLIT", "Split clip FAILED"),
+            ("DELETE", "Delete clip FAILED"),
+        ] {
+            harness.app().transport_feedback.set(None);
+            let button = harness
+                .find_button(label)
+                .unwrap_or_else(|| panic!("{label} button must paint"));
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                Some(expected),
+                "{label} refusal must surface in transport feedback"
+            );
+            assert_unchanged(&core);
+            harness.refresh().unwrap();
+        }
+
+        // Duplicate at an invalid (negative) playhead beat: the engine
+        // refuses (0) and the refusal surfaces like the locked edits.
+        harness.app().playhead_beats.set(-1.0);
+        harness.app().transport_feedback.set(None);
+        let duplicate = harness
+            .find_button("DUPLICATE")
+            .expect("duplicate button must paint");
+        assert!(harness.click_button(duplicate).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Duplicate clip FAILED")
+        );
+        assert_unchanged(&core);
+        harness.refresh().unwrap();
+
+        // Fade slider drag on the locked clip: same refusal, deduped.
+        harness.app().transport_feedback.set(None);
+        let slider = find_slider_by_action(harness.tree(), "audioedit.fade_in")
+            .expect("fade-in slider must paint");
+        assert!(harness.drag_slider_to(slider, 0.5).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Fade in FAILED")
+        );
+        assert_unchanged(&core);
+
+        let _ = std::fs::remove_file(&wav);
     }
 }

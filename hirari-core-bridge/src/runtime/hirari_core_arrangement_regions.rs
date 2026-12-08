@@ -400,6 +400,12 @@ impl HirariCore {
             }
             return false;
         }
+        if !self.purge_region_hitpoints(rid) {
+            if owns_transaction {
+                let _ = self.abort_undo_transaction();
+            }
+            return false;
+        }
         !owns_transaction || self.end_undo_transaction()
     }
     pub fn set_region_muted(&self, tid: u32, rid: u32, muted: bool) -> bool {

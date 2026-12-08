@@ -412,6 +412,11 @@ impl HirariCore {
         if !self.restore_grooves_json(&grooves_json) {
             anyhow::bail!("failed to restore groove templates during project rollback");
         }
+        let hitpoints_json = serde_json::to_string(&state.document.hitpoints)
+            .map_err(|_| anyhow::anyhow!("hitpoint rollback state is malformed"))?;
+        if !self.restore_hitpoints_json(&hitpoints_json) {
+            anyhow::bail!("failed to restore hitpoints during project rollback");
+        }
         {
             let mut endpoint = self
                 .ara2_protocol
