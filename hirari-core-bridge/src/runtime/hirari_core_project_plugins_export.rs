@@ -446,4 +446,297 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Media-pool snapshot for the PROJECT page pool card: every audio
+    /// clip's stored source path with its owning track/clip and an
+    /// existence flag, plus the recursive audio-file listing of the
+    /// project folder (the UI subtracts the used set to find orphans).
+    /// The layout JSON the arrange mirror parses carries each region's
+    /// `path`, but the UI mirror drops it, so the grouping identity
+    /// lives only here. Existence and the folder walk are filesystem
+    /// work done in this one diagnostic read (the UI caches the parsed
+    /// snapshot behind a TTL, like the plugin-favorite catalog); the
+    /// walk only lists names — it never probes or hashes bytes the way
+    /// the worker-thread library scan (`queue_library_scan`) does, and
+    /// it must not reuse that scan because applying it would replace
+    /// the preview library catalog. `project_dir` is the parent of the
+    /// saved project file; empty means relative clip paths resolve
+    /// against the process directory only. The extension set mirrors
+    /// the library scan's (`collect_audio_files`).
+    pub fn media_pool_diagnostic_json(&self, project_dir: &str) -> String {
+        if project_dir.contains('\0') {
+            return "{\"ok\":false,\"code\":\"invalid_project_dir\",\"retryable\":false}"
+                .to_owned();
+        }
+        let layout: serde_json::Value =
+            match serde_json::from_str(self.get_project_layout_json().as_str()) {
+                Ok(value) => value,
+                Err(_) => {
+                    return "{\"ok\":false,\"code\":\"invalid_project_snapshot\",\"retryable\":false}"
+                        .to_owned();
+                }
+            };
+        let Some(tracks) = layout.as_array() else {
+            return "{\"ok\":false,\"code\":\"invalid_project_snapshot\",\"retryable\":false}"
+                .to_owned();
+        };
+        let dir = if project_dir.is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(project_dir))
+        };
+        let mut clips = Vec::new();
+        for track in tracks {
+            let Some(track_id) = track
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                continue;
+            };
+            let track_name = track
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| format!("Track {track_id}"), str::to_owned);
+            let Some(regions) = track.get("regions").and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for region in regions {
+                let Some(path) = region
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|path| !path.is_empty())
+                else {
+                    continue;
+                };
+                if !media_pool_audio_extension(std::path::Path::new(path)) {
+                    continue;
+                }
+                let clip_id = region
+                    .get("id")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|id| i32::try_from(id).ok())
+                    .unwrap_or(0);
+                clips.push(serde_json::json!({
+                    "path": path,
+                    "track_id": track_id,
+                    "track_name": track_name,
+                    "clip_id": clip_id,
+                    "exists": media_pool_file_exists(path, dir),
+                }));
+            }
+        }
+        let mut project_files: Vec<String> = Vec::new();
+        let mut truncated = false;
+        if let Some(dir) = dir {
+            if dir.is_dir() {
+                let mut paths: Vec<std::path::PathBuf> = Vec::new();
+                collect_media_pool_files(dir, &mut paths, &mut truncated);
+                paths.sort();
+                project_files = paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect();
+            }
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "media_pool",
+            "project_dir": project_dir,
+            "clips": clips,
+            "project_files": project_files,
+            "truncated": truncated,
+        })
+        .to_string()
+    }
+
+}
+
+/// Upper bound on the project-folder listing one media-pool read
+/// returns, so a huge folder cannot make a paint-time diagnostic walk
+/// unbounded.
+const MEDIA_POOL_MAX_FILES: usize = 8192;
+
+/// The library scan's audio extension set (`collect_audio_files` in
+/// the preview runtime), shared by the clip filter and the orphan
+/// folder walk so both sides agree on what counts as media.
+fn media_pool_audio_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "wav" | "wave" | "aif" | "aiff" | "flac" | "mp3" | "ogg" | "oga" | "m4a" | "aac"
+            )
+        })
+}
+
+/// Whether a clip's stored path names an existing file. Relative
+/// paths resolve against the project folder first (the saved-project
+/// convention), then as-is.
+fn media_pool_file_exists(stored: &str, project_dir: Option<&std::path::Path>) -> bool {
+    let path = std::path::Path::new(stored);
+    if path.is_file() {
+        return true;
+    }
+    if path.is_absolute() {
+        return false;
+    }
+    project_dir.is_some_and(|dir| dir.join(path).is_file())
+}
+
+/// Recursive best-effort listing like the library scan's collector:
+/// symlinks are not followed, unreadable subdirectories are skipped,
+/// and the walk stops at [`MEDIA_POOL_MAX_FILES`].
+fn collect_media_pool_files(
+    dir: &std::path::Path,
+    out: &mut Vec<std::path::PathBuf>,
+    truncated: &mut bool,
+) {
+    if *truncated {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *truncated {
+            return;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_media_pool_files(&path, out, truncated);
+        } else if media_pool_audio_extension(&path) {
+            if out.len() >= MEDIA_POOL_MAX_FILES {
+                *truncated = true;
+                return;
+            }
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod media_pool_diagnostic_tests {
+    use super::*;
+
+    fn write_constant_wav(path: &std::path::Path, frames: u32) {
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            wav.extend_from_slice(&256i16.to_le_bytes());
+        }
+        std::fs::write(path, &wav).expect("fixture wav must be writable");
+    }
+
+    #[test]
+    fn media_pool_lists_shared_missing_and_project_files() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-media-pool-core-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("pool fixture dir");
+        let shared = dir.join("shared.wav");
+        let missing = dir.join("gone.wav");
+        let orphan = dir.join("orphan.wav");
+        write_constant_wav(&shared, 4800);
+        write_constant_wav(&missing, 4800);
+        std::fs::write(&orphan, b"not referenced").expect("orphan fixture");
+        std::fs::write(dir.join("notes.txt"), b"not media").expect("txt fixture");
+
+        let track_a = core.add_audio_track();
+        let track_b = core.add_audio_track();
+        assert_ne!(track_a, 0);
+        assert_ne!(track_b, 0);
+        assert!(core.add_region(track_a, &shared.to_string_lossy(), 0.0));
+        assert!(core.add_region(track_b, &shared.to_string_lossy(), 0.0));
+        assert!(core.add_region(track_a, &missing.to_string_lossy(), 4.0));
+        std::fs::remove_file(&missing).expect("missing fixture removal");
+
+        let document: serde_json::Value =
+            serde_json::from_str(&core.media_pool_diagnostic_json(&dir.to_string_lossy()))
+                .expect("media pool document must parse");
+        assert_eq!(document.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        let clips = document
+            .get("clips")
+            .and_then(serde_json::Value::as_array)
+            .expect("clips array");
+        let shared_text = shared.to_string_lossy().into_owned();
+        let shared_clips: Vec<_> = clips
+            .iter()
+            .filter(|clip| {
+                clip.get("path").and_then(serde_json::Value::as_str)
+                    == Some(shared_text.as_str())
+            })
+            .collect();
+        assert_eq!(shared_clips.len(), 2, "shared file must back two clips: {clips:?}");
+        assert!(
+            shared_clips
+                .iter()
+                .all(|clip| clip.get("exists").and_then(serde_json::Value::as_bool) == Some(true)),
+            "shared file exists: {shared_clips:?}"
+        );
+        let missing_clips: Vec<_> = clips
+            .iter()
+            .filter(|clip| {
+                clip.get("path")
+                    .and_then(|path| path.as_str())
+                    .is_some_and(|path| path.ends_with("gone.wav"))
+            })
+            .collect();
+        assert_eq!(missing_clips.len(), 1);
+        assert_eq!(
+            missing_clips[0].get("exists").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "deleted source must report exists=false"
+        );
+
+        let files: Vec<&str> = document
+            .get("project_files")
+            .and_then(serde_json::Value::as_array)
+            .expect("project_files array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(files.iter().any(|path| path.ends_with("orphan.wav")), "orphan listed: {files:?}");
+        assert!(files.iter().any(|path| path.ends_with("shared.wav")), "shared listed: {files:?}");
+        assert!(
+            !files.iter().any(|path| path.ends_with("notes.txt")),
+            "non-audio files stay out of the pool walk: {files:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_pool_rejects_nul_project_dir() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let document: serde_json::Value =
+            serde_json::from_str(&core.media_pool_diagnostic_json("bad\0dir"))
+                .expect("rejection document must parse");
+        assert_eq!(document.get("ok").and_then(serde_json::Value::as_bool), Some(false));
+    }
 }
