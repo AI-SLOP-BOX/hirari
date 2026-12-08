@@ -103,6 +103,115 @@ fn elide_browser_label(label: &str, max_chars: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
+/// Snapshot of the UI state the menu bar's disabled/checked logic reads.
+/// Kept as a plain value so `build_menu_table` stays pure and testable
+/// without an engine or a window.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct MenuSnapshot {
+    pub(crate) undo_depth: u32,
+    pub(crate) redo_depth: u32,
+    pub(crate) focus_mode: bool,
+    pub(crate) loop_enabled: bool,
+    pub(crate) arrange_locked: bool,
+    pub(crate) can_delete_clip: bool,
+    pub(crate) selected_track: u32,
+    pub(crate) selected_track_freezable: bool,
+    pub(crate) selected_track_frozen: bool,
+    pub(crate) workspace_screen: String,
+}
+
+/// A parsed arrange-canvas context-menu action id. The target track/clip
+/// ride in the id itself (`ctx.clip.split.{tid}.{clip}.{beat_milli}`),
+/// the same encoding precedent as `inspector.freeze.{tid}`, so no extra
+/// app state has to remember what was right-clicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CtxMenuAction {
+    ClipSplit {
+        track_id: u32,
+        clip_id: i32,
+        beat_milli: i64,
+    },
+    ClipDelete {
+        track_id: u32,
+        clip_id: i32,
+    },
+    TrackDelete(u32),
+    TrackMute(u32),
+    TrackSolo(u32),
+    TrackArm(u32),
+}
+
+fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
+    let parts: Vec<&str> = action_id.split('.').collect();
+    match parts.as_slice() {
+        ["ctx", "clip", "split", track, clip, beat_milli] => Some(CtxMenuAction::ClipSplit {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+            beat_milli: beat_milli.parse().ok()?,
+        }),
+        ["ctx", "clip", "delete", track, clip] => Some(CtxMenuAction::ClipDelete {
+            track_id: track.parse().ok()?,
+            clip_id: clip.parse().ok()?,
+        }),
+        ["ctx", "track", "delete", track] => Some(CtxMenuAction::TrackDelete(track.parse().ok()?)),
+        ["ctx", "track", "mute", track] => Some(CtxMenuAction::TrackMute(track.parse().ok()?)),
+        ["ctx", "track", "solo", track] => Some(CtxMenuAction::TrackSolo(track.parse().ok()?)),
+        ["ctx", "track", "arm", track] => Some(CtxMenuAction::TrackArm(track.parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// Whether a menu id is a toggle whose unchecked state still deserves a
+/// (visibly unchecked) native check item.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn menu_id_is_checkable(action_id: &str) -> bool {
+    action_id == "focus.toggle"
+        || action_id == "transport.loop_toggle"
+        || action_id.starts_with("inspector.freeze.")
+        || action_id.starts_with("workspace.")
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn native_shortcut_for(action_id: &str) -> Option<&'static str> {
+    // Mirrors the existing `on_shortcut` bindings only; no new keys.
+    match action_id {
+        "project.save" => Some("Primary+S"),
+        "project.save_as" => Some("Primary+Shift+S"),
+        "project.undo" => Some("Primary+Z"),
+        "project.redo" => Some("Primary+Shift+Z"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn native_menu_items(items: &[ame_ui::view::ContextMenuItem]) -> Vec<ame_ui::app::NativeMenuItem> {
+    items
+        .iter()
+        .map(|item| {
+            if item.separator {
+                return ame_ui::app::NativeMenuItem::separator();
+            }
+            if !item.submenu.is_empty() {
+                return ame_ui::app::NativeMenuItem::submenu(
+                    item.label.clone(),
+                    native_menu_items(&item.submenu),
+                );
+            }
+            let mut native =
+                ame_ui::app::NativeMenuItem::new(item.action_id.clone(), item.label.clone())
+                    .enabled(!item.disabled);
+            if item.checked || menu_id_is_checkable(&item.action_id) {
+                native = native.checked(item.checked);
+            }
+            if let Some(shortcut) = native_shortcut_for(&item.action_id) {
+                let fallback = native.clone();
+                native = native.shortcut(shortcut).unwrap_or(fallback);
+            }
+            native
+        })
+        .collect()
+}
+
 impl HirariAmeApp {
     /// Claims the one-shot ticker slot: the first caller wins and
     /// every later claim fails (never reset). The periodic poll now
@@ -121,6 +230,265 @@ impl HirariAmeApp {
         let inspector = (width * 16 / 100).clamp(174, 228);
         let center = width.saturating_sub(browser + inspector + 16);
         (browser, center, inspector)
+    }
+
+    /// Reads the live state the menu table's disabled/checked items need.
+    pub(in crate::ameui) fn menu_snapshot(&self) -> MenuSnapshot {
+        let (undo_depth, redo_depth) = self
+            .core
+            .as_ref()
+            .map(|core| (core.undo_depth(), core.redo_depth()))
+            .unwrap_or((0, 0));
+        let selected_track = self.piano_track.get();
+        let selected = self.tracks.with(|tracks| {
+            tracks
+                .iter()
+                .find(|track| track.id == selected_track)
+                .cloned()
+        });
+        let (selected_track_freezable, selected_track_frozen) = match &selected {
+            Some(track) => (
+                matches!(track.kind.trim(), "Audio" | "Vocal" | "Midi" | "Instrument"),
+                self.core
+                    .as_ref()
+                    .is_some_and(|core| core.is_track_frozen(track.id)),
+            ),
+            None => (false, false),
+        };
+        MenuSnapshot {
+            undo_depth,
+            redo_depth,
+            focus_mode: self.focus_mode.get(),
+            loop_enabled: self.loop_enabled.get(),
+            arrange_locked: self.arrange_locked.get(),
+            can_delete_clip: self.can_delete_arrange_clip(),
+            selected_track,
+            selected_track_freezable,
+            selected_track_frozen,
+            workspace_screen: self.workspace_screen.get(),
+        }
+    }
+
+    /// The one menu table behind the in-app menu bar, its `•••` overflow
+    /// (as submenus), and the macOS/Windows native menu bar. Pure: every
+    /// disabled/checked bit comes from `snapshot`. There is deliberately
+    /// no "Modulate" top level — no modulation-matrix action exists in
+    /// the UI to hang it on, and a dead label was the bug being fixed.
+    pub(in crate::ameui) fn build_menu_table(
+        snapshot: &MenuSnapshot,
+    ) -> Vec<(String, Vec<ame_ui::view::ContextMenuItem>)> {
+        type Item = ame_ui::view::ContextMenuItem;
+        let item = |id: &str, label: &str| Item::new(id.to_owned(), label.to_owned());
+        let locked = snapshot.arrange_locked;
+        let file = vec![
+            item("project.new", "New"),
+            item("project.open", "Open…"),
+            item("project.save", "Save"),
+            item("project.save_as", "Save As…"),
+            Item::separator(),
+            item("export.render", "Export Mixdown…"),
+        ];
+        let edit = vec![
+            item("project.undo", "Undo  Ctrl+Z").disabled(snapshot.undo_depth == 0),
+            item("project.redo", "Redo  Ctrl+Shift+Z").disabled(snapshot.redo_depth == 0),
+        ];
+        let freeze_label = if snapshot.selected_track_frozen {
+            "Unfreeze selected track"
+        } else {
+            "Freeze selected track"
+        };
+        let track = vec![
+            item("track.add.audio", "Add Audio Track").disabled(locked),
+            item("track.add.midi", "Add MIDI Track").disabled(locked),
+            item("track.add.instrument", "Add Instrument Track").disabled(locked),
+            item("track.add.bus", "Add Bus Track").disabled(locked),
+            item("track.add.aux", "Add Aux Track").disabled(locked),
+            Item::separator(),
+            Item::new(
+                format!("inspector.freeze.{}", snapshot.selected_track),
+                freeze_label,
+            )
+            .checked(snapshot.selected_track_frozen)
+            .disabled(snapshot.selected_track == 0 || !snapshot.selected_track_freezable),
+        ];
+        let arrange = vec![
+            item("arrange.delete_clip", "Delete Clip").disabled(!snapshot.can_delete_clip),
+            Item::separator(),
+            item("transport.loop_toggle", "Cycle").checked(snapshot.loop_enabled),
+        ];
+        let mix = vec![
+            item("workspace.mixer", "Show Mixer").checked(snapshot.workspace_screen == "MIXER")
+        ];
+        let workspace_item = |id: &str, label: &str, screen: &str| {
+            item(id, label).checked(snapshot.workspace_screen == screen)
+        };
+        let view = vec![
+            item("focus.toggle", "Focus Mode").checked(snapshot.focus_mode),
+            Item::separator(),
+            workspace_item("workspace.arrange", "Arrange", "ARRANGE"),
+            workspace_item("workspace.mixer", "Mix", "MIXER"),
+            workspace_item("workspace.midi", "Edit", "MIDI"),
+            workspace_item("workspace.audio", "Sound", "AUDIO"),
+            workspace_item("workspace.plugins", "Browse", "PLUGINS"),
+        ];
+        let help = vec![item("help.about", "About Hirari")];
+        vec![
+            ("File".to_owned(), file),
+            ("Edit".to_owned(), edit),
+            ("Track".to_owned(), track),
+            ("Arrange".to_owned(), arrange),
+            ("Mix".to_owned(), mix),
+            ("View".to_owned(), view),
+            ("Help".to_owned(), help),
+        ]
+    }
+
+    /// Launches the open-project dialog. The project-bar Open button used
+    /// to do this in an `on_press` closure; it now carries only its
+    /// `project.open` action id so the button, the File menu, and the
+    /// native menu all funnel through the one `on_event` arm (the
+    /// framework fires both paths for a button carrying both, which
+    /// would double-launch the dialog).
+    pub(in crate::ameui) fn open_project_dialog(&self) {
+        if self.save_dialog_open.get() {
+            return;
+        }
+        let dialog =
+            ame_ui::platform::NativeFileDialog::new().add_filter("Hirari project", &["hirari"]);
+        let dialog = match self.project_path.borrow().as_deref() {
+            Some(path) => dialog.set_directory(
+                std::path::Path::new(path)
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_default(),
+            ),
+            None => dialog,
+        };
+        store_dialog_handle(&self.pending_open, dialog.pick_file_handle());
+    }
+
+    /// Focus-mode toggle behind `focus.toggle` (project-bar button, View
+    /// menu, native menu): persists first and only moves the mirror on
+    /// success, exactly as the old button closure did.
+    pub(in crate::ameui) fn toggle_focus_mode_action(&self) {
+        let next = !self.focus_mode.get();
+        let report = self.status.clone();
+        if engine_checked(
+            crate::ui_shared::preferences::store_focus_mode(next).is_ok(),
+            "Store focus mode",
+            move |msg| report.set(msg),
+        ) {
+            self.focus_mode.set(next);
+        }
+    }
+
+    /// Adds one track of `kind` (0 Audio, 1 MIDI, 2 Instrument, 3 Vocal,
+    /// 4 Bus, 5 Aux, 6 Video — the footer cycler's numbering). The menu
+    /// ids are per-kind (`track.add.*`) because the footer buttons carry
+    /// the cycled-kind ids plus an `on_press`, so reusing those ids from
+    /// a menu would either add the wrong kind or double-add.
+    pub(in crate::ameui) fn add_track_of_kind(&self, kind: usize) {
+        const ADDED: [&str; 7] = [
+            "AUDIO TRACK ADDED",
+            "MIDI TRACK ADDED",
+            "INSTRUMENT TRACK ADDED",
+            "VOCAL TRACK ADDED",
+            "BUS TRACK ADDED",
+            "AUX TRACK ADDED",
+            "VIDEO TRACK ADDED",
+        ];
+        if self.arrange_locked.get() {
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let kind = kind.min(6);
+        let track_id = match kind {
+            1 => core.add_midi_track(),
+            2 => core.add_instrument_track(),
+            3 => core.add_vocal_track(),
+            4 => core.add_bus_track(),
+            5 => core.add_aux_track(),
+            6 => core.add_video_track(),
+            _ => core.add_audio_track(),
+        };
+        if track_id == 0 {
+            self.status.set("TRACK COULD NOT BE ADDED".to_owned());
+            return;
+        }
+        self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
+        self.piano_track.set(track_id);
+        self.selected_clip.set(None);
+        self.status.set(ADDED[kind].to_owned());
+    }
+
+    /// Deletes a track from the arrange header context menu. No
+    /// confirmation flow exists for track deletion anywhere in the UI
+    /// (clip deletion is likewise immediate), so this mirrors that: the
+    /// engine removal is one undoable step and the feedback line says so.
+    pub(in crate::ameui) fn delete_track_by_id(&self, track_id: u32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        let name = self
+            .tracks
+            .with(|tracks| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .map(|track| track.name.clone())
+            })
+            .unwrap_or_default();
+        if !core.remove_track(track_id) {
+            self.set_transport_feedback(format!("Could not delete track {name}"));
+            return;
+        }
+        self.refresh_arrange_state(core);
+        if self.piano_track.get() == track_id {
+            self.piano_track.set(
+                self.tracks
+                    .with(|tracks| tracks.first().map(|track| track.id))
+                    .unwrap_or(0),
+            );
+        }
+        if self
+            .selected_clip
+            .get()
+            .is_some_and(|(track, _)| track == track_id)
+        {
+            self.selected_clip.set(None);
+        }
+        self.selected_clips.set(
+            self.selected_clips
+                .get()
+                .into_iter()
+                .filter(|(track, _)| *track != track_id)
+                .collect(),
+        );
+        self.set_transport_feedback(format!("Deleted track {name}. Ctrl+Z to undo."));
+    }
+
+    /// Toggles mute/solo/arm for one track (arrange header context menu),
+    /// mirroring the header canvas controls: engine write, then the
+    /// arrangement mirror refresh.
+    pub(in crate::ameui) fn toggle_ctx_track_flag(&self, flag: &str, track_id: u32) {
+        let Some(track) = self
+            .tracks
+            .with(|tracks| tracks.iter().find(|track| track.id == track_id).cloned())
+        else {
+            return;
+        };
+        let Some(core) = &self.core else { return };
+        match flag {
+            "mute" => core.set_mute(track_id, !track.muted),
+            "solo" => core.set_solo(track_id, !track.solo),
+            "arm" => {
+                let _ = core.set_track_armed(track_id, !track.record_armed);
+            }
+            _ => return,
+        }
+        self.refresh_arrange_state(core);
     }
 
     fn describe(&mut self) -> View {
@@ -2401,6 +2769,44 @@ impl App for HirariAmeApp {
                 "export.stems" => self.choose_audio_export(AudioExportKind::Stems),
                 "export.cancel" => self.cancel_audio_export(),
                 "project.save" | "spotlight.save project" => self.request_project_save(),
+                "project.save_as" => {
+                    if !self.close_confirm.get() {
+                        self.request_project_save_as();
+                    }
+                }
+                "project.open" => self.open_project_dialog(),
+                "project.undo" => {
+                    if let Some(core) = &self.core {
+                        core.undo();
+                        self.refresh_arrange_state(core);
+                        self.status.set("UNDO".to_owned());
+                    }
+                }
+                "project.redo" => {
+                    if let Some(core) = &self.core {
+                        core.redo();
+                        self.refresh_arrange_state(core);
+                        self.status.set("REDO".to_owned());
+                    }
+                }
+                "focus.toggle" => self.toggle_focus_mode_action(),
+                // Distinct from the transport bar's `transport.loop`
+                // button (an `on_press` closure in a non-owned file):
+                // adding an arm for that id would double-toggle it.
+                "transport.loop_toggle" => {
+                    if let Some(core) = &self.core {
+                        let target = !self.loop_enabled.get();
+                        core.set_loop(target);
+                        if core.is_loop_enabled() == target {
+                            self.loop_enabled.set(target);
+                        } else {
+                            self.set_transport_feedback("Could not toggle loop".to_owned());
+                        }
+                    }
+                }
+                "help.about" => {
+                    self.set_transport_feedback("Hirari — Cubase-class DAW in progress".to_owned())
+                }
                 "arrange.delete_clip" => self.delete_arrange_clip(),
                 "project.recover" => {
                     if let Some(path) = self.recovery_notice.clone() {
@@ -2424,6 +2830,93 @@ impl App for HirariAmeApp {
                     {
                         if let Ok(generation) = generation.parse() {
                             self.start_backup_restore(generation);
+                        }
+                    } else if let Some(screen) = action.strip_prefix("workspace.") {
+                        // The workspace tabs carry these ids plus an
+                        // `on_press` that sets the same screen, so the
+                        // menu path and the tab path are idempotent
+                        // against each other (a set, not a toggle).
+                        let screen = match screen {
+                            "arrange" => "ARRANGE",
+                            "mixer" => "MIXER",
+                            "midi" => "MIDI",
+                            "audio" => "AUDIO",
+                            "plugins" => "PLUGINS",
+                            _ => "",
+                        };
+                        if !screen.is_empty() {
+                            self.workspace_screen.set(screen.to_owned());
+                        }
+                    } else if let Some(kind) = action.strip_prefix("track.add.") {
+                        let kind = match kind {
+                            "audio" => Some(0),
+                            "midi" => Some(1),
+                            "instrument" => Some(2),
+                            "vocal" => Some(3),
+                            "bus" => Some(4),
+                            "aux" => Some(5),
+                            "video" => Some(6),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            self.add_track_of_kind(kind);
+                        }
+                    } else if let Some(ctx) = parse_ctx_menu_action(action) {
+                        match ctx {
+                            CtxMenuAction::ClipSplit {
+                                track_id,
+                                clip_id,
+                                beat_milli,
+                            } => {
+                                if self.arrange_locked.get() {
+                                    self.set_transport_feedback("Arrange is locked".to_owned());
+                                } else if clip_id > 0 {
+                                    if let Some(core) = &self.core {
+                                        let beat = (beat_milli.max(0) as f64) / 1000.0;
+                                        if core.split_region(track_id, clip_id as u32, beat) {
+                                            self.selected_clip.set(Some((track_id, clip_id)));
+                                            self.status
+                                                .set(format!("CLIP SPLIT AT {beat:.2} BEATS"));
+                                            self.refresh_arrange_state(core);
+                                        } else {
+                                            self.status.set("CLIP SPLIT REJECTED".to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                            CtxMenuAction::ClipDelete { track_id, clip_id } => {
+                                // Aim the existing selection-based delete
+                                // at exactly the right-clicked clip, then
+                                // run it (it re-checks lock/workspace).
+                                let onsets = self.tracks.with(|tracks| {
+                                    tracks.iter().find(|track| track.id == track_id).and_then(
+                                        |track| {
+                                            track
+                                                .clips
+                                                .iter()
+                                                .find(|clip| clip.id == clip_id)
+                                                .and_then(|clip| clip.midi_onsets)
+                                        },
+                                    )
+                                });
+                                self.selected_clips.set(Vec::new());
+                                self.selected_clip.set(Some((track_id, clip_id)));
+                                self.selected_midi_onsets.set(onsets);
+                                self.piano_track.set(track_id);
+                                self.delete_arrange_clip();
+                            }
+                            CtxMenuAction::TrackDelete(track_id) => {
+                                self.delete_track_by_id(track_id)
+                            }
+                            CtxMenuAction::TrackMute(track_id) => {
+                                self.toggle_ctx_track_flag("mute", track_id)
+                            }
+                            CtxMenuAction::TrackSolo(track_id) => {
+                                self.toggle_ctx_track_flag("solo", track_id)
+                            }
+                            CtxMenuAction::TrackArm(track_id) => {
+                                self.toggle_ctx_track_flag("arm", track_id)
+                            }
                         }
                     }
                 }
@@ -3323,6 +3816,130 @@ impl App for HirariAmeApp {
         self.canvas_scene_revision(canvas_id).is_none()
     }
 
+    /// Right-click menu for the arrangement canvas. The framework
+    /// offers a Secondary press to `on_canvas_pointer_event` first;
+    /// the arrange entry rejects Secondary (see canvas_impl), so this
+    /// query is reached. Header hits build the track menu, clip hits
+    /// the clip menu, everything else (ruler, empty lanes) is empty.
+    /// Rename/color/hide items are omitted on purpose: the core has
+    /// `set_track_name` but no UI text-entry path for it exists to
+    /// reuse, and there is no track-color setter or hide field at all.
+    fn on_canvas_context_menu(
+        &mut self,
+        canvas_id: &str,
+        x: f64,
+        y: f64,
+    ) -> Vec<ame_ui::view::ContextMenuItem> {
+        type Item = ame_ui::view::ContextMenuItem;
+        if canvas_id != "arrange"
+            || self.project_transition_active()
+            || self.freeze_track_name.get().is_some()
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            return Vec::new();
+        }
+        let geometry = self.arrange_geometry;
+        if geometry.lane_height <= 0.0 || (y as f32) < geometry.ruler_height {
+            return Vec::new();
+        }
+        let (x, y) = (x as f32, y as f32);
+        let tracks = visible_arrange_tracks(self.tracks.get());
+        let locked = self.arrange_locked.get();
+        let frozen = |track_id: u32| {
+            self.core
+                .as_ref()
+                .is_some_and(|core| core.is_track_frozen(track_id))
+        };
+        let freezable =
+            |kind: &str| matches!(kind.trim(), "Audio" | "Vocal" | "Midi" | "Instrument");
+        // Track header lane: left of the clip area, below the ruler.
+        if x < geometry.header_width {
+            let lane = ((y - geometry.ruler_height) / geometry.lane_height).floor() as usize;
+            let Some(track) = tracks.get(lane) else {
+                return Vec::new();
+            };
+            self.piano_track.set(track.id);
+            let track_id = track.id;
+            let mut items = Vec::new();
+            if freezable(&track.kind) {
+                let is_frozen = frozen(track_id);
+                items.push(
+                    Item::new(
+                        format!("inspector.freeze.{track_id}"),
+                        if is_frozen {
+                            "Unfreeze track"
+                        } else {
+                            "Freeze track"
+                        },
+                    )
+                    .checked(is_frozen),
+                );
+            }
+            items
+                .push(Item::new(format!("ctx.track.mute.{track_id}"), "Mute").checked(track.muted));
+            items.push(Item::new(format!("ctx.track.solo.{track_id}"), "Solo").checked(track.solo));
+            if matches!(track.kind.trim(), "Audio" | "Vocal") {
+                items.push(
+                    Item::new(format!("ctx.track.arm.{track_id}"), "Arm recording")
+                        .checked(track.record_armed),
+                );
+            }
+            items.push(Item::separator());
+            items.push(
+                Item::new(format!("ctx.track.delete.{track_id}"), "Delete track").disabled(locked),
+            );
+            return items;
+        }
+        // Clip area: empty lane space gets no menu.
+        let Some((track_id, clip_id)) = clip_at(&tracks, &geometry, x, y) else {
+            return Vec::new();
+        };
+        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
+            return Vec::new();
+        };
+        let Some(clip) = track.clips.iter().find(|clip| clip.id == clip_id) else {
+            return Vec::new();
+        };
+        // Mirror a plain left-click selection so the inspector and the
+        // delete arm below agree on the target.
+        self.selected_clips.set(Vec::new());
+        self.selected_clip.set(Some((track_id, clip_id)));
+        self.selected_midi_onsets.set(clip.midi_onsets);
+        self.piano_track.set(track_id);
+        let beat_milli = (f64::from(geometry.beat_for_x(x).max(0.0)) * 1000.0).round() as i64;
+        let split_disabled = locked || clip.locked || clip.midi || clip_id <= 0;
+        let delete_disabled = locked || clip.locked || (clip_id <= 0 && clip.midi_onsets.is_none());
+        let mut items = vec![
+            Item::new(
+                format!("ctx.clip.split.{track_id}.{clip_id}.{beat_milli}"),
+                "Split at click beat",
+            )
+            .disabled(split_disabled),
+            Item::separator(),
+            Item::new(
+                format!("ctx.clip.delete.{track_id}.{clip_id}"),
+                "Delete clip",
+            )
+            .disabled(delete_disabled),
+        ];
+        if freezable(&track.kind) {
+            let is_frozen = frozen(track_id);
+            items.push(
+                Item::new(
+                    format!("inspector.freeze.{track_id}"),
+                    if is_frozen {
+                        "Unfreeze track"
+                    } else {
+                        "Freeze track"
+                    },
+                )
+                .checked(is_frozen),
+            );
+        }
+        items
+    }
+
     fn on_canvas_pointer_event(&mut self, canvas_id: &str, event: CanvasPointerEvent) -> bool {
         if self.project_transition_active() {
             return false;
@@ -4015,5 +4632,150 @@ mod keyboard_shortcut_tests {
             app.transport_feedback.get().as_deref(),
             Some("Paste clip FAILED")
         );
+    }
+}
+
+#[cfg(test)]
+mod menu_table_tests {
+    use super::*;
+
+    fn find<'a>(
+        table: &'a [(String, Vec<ame_ui::view::ContextMenuItem>)],
+        menu: &str,
+        action_id: &str,
+    ) -> &'a ame_ui::view::ContextMenuItem {
+        table
+            .iter()
+            .find(|(title, _)| title == menu)
+            .and_then(|(_, items)| items.iter().find(|item| item.action_id == action_id))
+            .unwrap_or_else(|| panic!("{action_id} must be in the {menu} menu"))
+    }
+
+    #[test]
+    fn titles_keep_order_and_drop_modulate() {
+        let table = HirariAmeApp::build_menu_table(&MenuSnapshot::default());
+        let titles: Vec<&str> = table.iter().map(|(title, _)| title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["File", "Edit", "Track", "Arrange", "Mix", "View", "Help"]
+        );
+    }
+
+    #[test]
+    fn undo_redo_disabled_only_at_zero_depth() {
+        let mut snapshot = MenuSnapshot::default();
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        assert!(find(&table, "Edit", "project.undo").disabled);
+        assert!(find(&table, "Edit", "project.redo").disabled);
+        assert!(find(&table, "Edit", "project.undo")
+            .label
+            .contains("Ctrl+Z"));
+
+        snapshot.undo_depth = 2;
+        snapshot.redo_depth = 1;
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        assert!(!find(&table, "Edit", "project.undo").disabled);
+        assert!(!find(&table, "Edit", "project.redo").disabled);
+    }
+
+    #[test]
+    fn checked_and_freeze_state_come_from_the_snapshot() {
+        let mut snapshot = MenuSnapshot {
+            focus_mode: true,
+            loop_enabled: true,
+            selected_track: 7,
+            selected_track_freezable: true,
+            selected_track_frozen: true,
+            workspace_screen: "MIXER".to_owned(),
+            ..Default::default()
+        };
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        assert!(find(&table, "View", "focus.toggle").checked);
+        assert!(find(&table, "Arrange", "transport.loop_toggle").checked);
+        assert!(find(&table, "View", "workspace.mixer").checked);
+        assert!(!find(&table, "View", "workspace.arrange").checked);
+        let freeze = find(&table, "Track", "inspector.freeze.7");
+        assert!(freeze.checked && !freeze.disabled);
+        assert_eq!(freeze.label, "Unfreeze selected track");
+
+        snapshot.selected_track = 0;
+        snapshot.loop_enabled = false;
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        assert!(find(&table, "Track", "inspector.freeze.0").disabled);
+        assert!(!find(&table, "Arrange", "transport.loop_toggle").checked);
+    }
+
+    #[test]
+    fn ctx_action_ids_round_trip() {
+        assert_eq!(
+            parse_ctx_menu_action("ctx.clip.split.3.9.12500"),
+            Some(CtxMenuAction::ClipSplit {
+                track_id: 3,
+                clip_id: 9,
+                beat_milli: 12500,
+            })
+        );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.clip.delete.3.-2"),
+            Some(CtxMenuAction::ClipDelete {
+                track_id: 3,
+                clip_id: -2,
+            })
+        );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.delete.4"),
+            Some(CtxMenuAction::TrackDelete(4))
+        );
+        assert_eq!(parse_ctx_menu_action("ctx.clip.split.3"), None);
+        assert_eq!(parse_ctx_menu_action("ctx.track.mute.x"), None);
+        assert_eq!(parse_ctx_menu_action("project.open"), None);
+    }
+
+    fn invoke(app: &mut HirariAmeApp, action_id: &str) {
+        app.on_event(&AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: action_id.to_owned(),
+            value: None,
+        });
+    }
+
+    #[test]
+    fn menu_only_actions_dispatch_through_on_event() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+
+        invoke(&mut app, "workspace.mixer");
+        assert_eq!(app.workspace_screen.get(), "MIXER");
+        invoke(&mut app, "workspace.arrange");
+        assert_eq!(app.workspace_screen.get(), "ARRANGE");
+
+        invoke(&mut app, "help.about");
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Hirari — Cubase-class DAW in progress")
+        );
+
+        // Per-kind add from the Track menu, then the header-menu mute
+        // toggle on the original track, both via ActionInvoked only.
+        invoke(&mut app, "track.add.midi");
+        let added = app.piano_track.get();
+        assert_ne!(added, 0);
+        assert_ne!(added, track);
+        assert_eq!(app.status.get(), "MIDI TRACK ADDED");
+
+        invoke(&mut app, &format!("ctx.track.mute.{track}"));
+        let muted = app
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .map(|item| item.muted);
+        assert_eq!(muted, Some(true));
     }
 }
