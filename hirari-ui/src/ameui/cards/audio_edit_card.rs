@@ -142,9 +142,11 @@ impl HirariAmeApp {
                     }
                 });
             // Process ops on this clip's source span: peak-normalize to
-            // 0 dBFS and remove the per-channel DC offset. Both swap the
-            // processed span in place inside one engine undo transaction
-            // and disable exactly like SPLIT SILENCE (no clip / MIDI).
+            // 0 dBFS and remove the per-channel DC offset (fixed-step
+            // gain / silence / normalize-to siblings follow below).
+            // Both swap the processed span in place inside one engine
+            // undo transaction and disable exactly like SPLIT SILENCE
+            // (no clip / MIDI).
             let normalize_core = self.core.clone();
             let normalize_refresh = self.tracks.clone();
             let normalize_feedback = self.transport_feedback.clone();
@@ -181,6 +183,92 @@ impl HirariAmeApp {
                         move |msg| report.set(Some(msg)),
                     ) {
                         remove_dc_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
+                });
+            // Fixed-step siblings of the process ops above: the card
+            // has no numeric-entry field idiom (pitch uses fixed
+            // PITCH-/PITCH+ steps, fades use sliders bound to existing
+            // clip state), so gain is a +/-3 dB pair, silence zeroes
+            // the clip, and normalize-to uses a -1 dBFS preset. Same
+            // disable rule and engine_checked feedback as NORMALIZE /
+            // REMOVE DC; Core refuses out-of-bounds params and locked
+            // clips, each as one in-place undo step.
+            let gain_up_core = self.core.clone();
+            let gain_up_refresh = self.tracks.clone();
+            let gain_up_feedback = self.transport_feedback.clone();
+            let gain_up_button = ButtonView::new("GAIN +3dB")
+                .action_id("audioedit.gain_plus_3db")
+                .secondary()
+                .disabled(clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi))
+                .tooltip("Apply +3 dB gain to this clip (one undo step)")
+                .on_press(move |_| {
+                    let Some(core) = &gain_up_core else { return };
+                    let report = gain_up_feedback.clone();
+                    if engine_checked(
+                        core.apply_region_gain_db(track_id, clip_id as u32, 3.0),
+                        "Gain +3 dB",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        gain_up_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
+                });
+            let gain_down_core = self.core.clone();
+            let gain_down_refresh = self.tracks.clone();
+            let gain_down_feedback = self.transport_feedback.clone();
+            let gain_down_button = ButtonView::new("GAIN -3dB")
+                .action_id("audioedit.gain_minus_3db")
+                .secondary()
+                .disabled(clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi))
+                .tooltip("Apply -3 dB gain to this clip (one undo step)")
+                .on_press(move |_| {
+                    let Some(core) = &gain_down_core else { return };
+                    let report = gain_down_feedback.clone();
+                    if engine_checked(
+                        core.apply_region_gain_db(track_id, clip_id as u32, -3.0),
+                        "Gain -3 dB",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        gain_down_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
+                });
+            let process_silence_core = self.core.clone();
+            let process_silence_refresh = self.tracks.clone();
+            let process_silence_feedback = self.transport_feedback.clone();
+            let process_silence_button = ButtonView::new("SILENCE")
+                .action_id("audioedit.silence_region")
+                .secondary()
+                .disabled(clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi))
+                .tooltip("Zero every sample in this clip (one undo step)")
+                .on_press(move |_| {
+                    let Some(core) = &process_silence_core else {
+                        return;
+                    };
+                    let report = process_silence_feedback.clone();
+                    if engine_checked(
+                        core.silence_region(track_id, clip_id as u32),
+                        "Silence clip",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        process_silence_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
+                    }
+                });
+            let norm_to_core = self.core.clone();
+            let norm_to_refresh = self.tracks.clone();
+            let norm_to_feedback = self.transport_feedback.clone();
+            let norm_to_button = ButtonView::new("NORM TO -1dB")
+                .action_id("audioedit.normalize_peak_to_minus_1db")
+                .secondary()
+                .disabled(clip_id <= 0 || selected_clip.as_ref().is_some_and(|clip| clip.midi))
+                .tooltip("Peak-normalize this clip to -1 dBFS (one undo step)")
+                .on_press(move |_| {
+                    let Some(core) = &norm_to_core else { return };
+                    let report = norm_to_feedback.clone();
+                    if engine_checked(
+                        core.normalize_region_peak_to(track_id, clip_id as u32, -1.0),
+                        "Normalize to -1 dBFS",
+                        move |msg| report.set(Some(msg)),
+                    ) {
+                        norm_to_refresh.set(HirariAmeApp::read_arrange_tracks(&core));
                     }
                 });
             // Hitpoints: detect transients in this clip's source, slice
@@ -1945,6 +2033,10 @@ impl HirariAmeApp {
                 silence_button.into(),
                 normalize_button.into(),
                 remove_dc_button.into(),
+                gain_up_button.into(),
+                gain_down_button.into(),
+                process_silence_button.into(),
+                norm_to_button.into(),
                 View::Caption(format!("VARIAUDIO · {va_status_label}")),
                 va_analyze.into(),
                 va_reset.into(),
@@ -2266,6 +2358,60 @@ mod tests {
             (peak_of(&read_samples(&core)) - 0.25).abs() < 0.01,
             "undo must restore the original peak"
         );
+        harness.refresh().unwrap();
+
+        // Fixed-step siblings, each one undo step from the seeded
+        // constant +0.25 clip: GAIN +/-3dB scales by 10^(+/-3/20),
+        // NORM TO -1dB peaks at 10^(-1/20), SILENCE zeroes the span.
+        for (label, expected_peak) in [
+            ("GAIN +3dB", 0.25 * 10f32.powf(3.0 / 20.0)),
+            ("GAIN -3dB", 0.25 * 10f32.powf(-3.0 / 20.0)),
+            ("NORM TO -1dB", 10f32.powf(-1.0 / 20.0)),
+        ] {
+            harness.app().transport_feedback.set(None);
+            let button = harness
+                .find_button(label)
+                .expect("process-op button must paint");
+            assert!(harness.click_button(button).unwrap());
+            assert_eq!(
+                harness.app().transport_feedback.get().as_deref(),
+                None,
+                "successful {label} must not report a failure"
+            );
+            assert!(
+                (peak_of(&read_samples(&core)) - expected_peak).abs() < 0.01,
+                "{label} must peak at ~{expected_peak}, got {}",
+                peak_of(&read_samples(&core))
+            );
+            core.undo();
+            assert!(
+                (peak_of(&read_samples(&core)) - 0.25).abs() < 0.01,
+                "undo after {label} must restore the original peak"
+            );
+            harness.refresh().unwrap();
+        }
+        harness.app().transport_feedback.set(None);
+        let silence_button = harness
+            .find_button("SILENCE")
+            .expect("silence button must paint");
+        assert!(harness.click_button(silence_button).unwrap());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            None,
+            "successful SILENCE must not report a failure"
+        );
+        assert!(
+            peak_of(&read_samples(&core)) < 0.01,
+            "SILENCE must zero the clip, got peak {}",
+            peak_of(&read_samples(&core))
+        );
+        core.undo();
+        assert!(
+            (peak_of(&read_samples(&core)) - 0.25).abs() < 0.01,
+            "undo after SILENCE must restore the original peak"
+        );
+        harness.refresh().unwrap();
+
         harness.app().transport_feedback.set(None);
         let remove_dc = harness
             .find_button("REMOVE DC")

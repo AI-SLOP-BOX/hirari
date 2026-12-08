@@ -4403,7 +4403,7 @@ impl HirariCore {
         copies.len()
     }
 
-    // ---- Sample-editor process ops (v1): peak-normalize + remove-DC ----
+    // ---- Sample-editor destructive process ops: normalize / remove-DC / gain / silence ----
     //
     // Both ops process the region's audible source span
     // (`source_offset`..`+source_length`, effective length falling back
@@ -4414,7 +4414,21 @@ impl HirariCore {
     // identity and properties (fades, gain, position) survive and one
     // undo restores the original audio. Semantics decisions (v1):
     // - Normalize targets exactly 0 dBFS (peak 1.0); there is no
-    //   headroom/limit parameter yet.
+    //   headroom/limit parameter yet. Normalize-to-target is the same
+    //   op with an explicit dBFS ceiling (finite and <= 0, else
+    //   `invalid_target_dbfs` refuses before anything is read).
+    // - Gain multiplies every sample by exactly 10^(dB/20) with no
+    //   limiting/clamping (the float span may exceed 0 dBFS). Params
+    //   must be finite with |dB| <= 48, else `invalid_gain_db` refuses
+    //   before anything is read or written. A 0 dB gain, and any gain
+    //   on an all-zero span, is a no-op success (`changed: false`, no
+    //   transaction), mirroring the remove-DC no-op below.
+    // - Silence zeroes the whole audible span; on an already-silent
+    //   span it is a no-op success (`changed: false`, no transaction),
+    //   again mirroring remove-DC rather than normalize.
+    // - All ops process the whole audible span: the siblings take no
+    //   selection range, so none of these do either (no range plumbing
+    //   invented here).
     // - Refusals mirror the precedents: locked regions refuse
     //   (`region_locked`); looped, reversed, warped-ratio, warp-marked
     //   (hitpoint-slice refusal), or pitch-processed (flatten refusal)
@@ -4429,13 +4443,18 @@ impl HirariCore {
     // - Hitpoint mirror positions are expressed in original source
     //   frames and are not remapped across the swap in v1.
 
-    /// Diagnostic twin shape shared by the two process ops below.
+    /// Diagnostic twin shape shared by the process ops below.
     pub fn normalize_region_peak(&self, tid: u32, rid: u32) -> bool {
-        self.process_region_audio_impl(tid, rid, true).is_ok()
+        self.process_region_audio_impl(tid, rid, RegionProcessOp::Normalize { target_dbfs: 0.0 })
+            .is_ok()
     }
 
     pub fn normalize_region_peak_diagnostic_json(&self, tid: u32, rid: u32) -> String {
-        match self.process_region_audio_impl(tid, rid, true) {
+        match self.process_region_audio_impl(
+            tid,
+            rid,
+            RegionProcessOp::Normalize { target_dbfs: 0.0 },
+        ) {
             Ok(outcome) => serde_json::json!({
                 "ok": true,
                 "operation": "normalize_region_peak",
@@ -4458,11 +4477,11 @@ impl HirariCore {
     }
 
     pub fn remove_region_dc(&self, tid: u32, rid: u32) -> bool {
-        self.process_region_audio_impl(tid, rid, false).is_ok()
+        self.process_region_audio_impl(tid, rid, RegionProcessOp::RemoveDc).is_ok()
     }
 
     pub fn remove_region_dc_diagnostic_json(&self, tid: u32, rid: u32) -> String {
-        match self.process_region_audio_impl(tid, rid, false) {
+        match self.process_region_audio_impl(tid, rid, RegionProcessOp::RemoveDc) {
             Ok(outcome) => serde_json::json!({
                 "ok": true,
                 "operation": "remove_region_dc",
@@ -4483,17 +4502,128 @@ impl HirariCore {
         }
     }
 
+    /// Applies a fixed gain of `gain_db` (exact linear factor
+    /// 10^(dB/20), no limiting) to the region's audible span. Refuses
+    /// non-finite or |dB| > 48 params with `invalid_gain_db`.
+    pub fn apply_region_gain_db(&self, tid: u32, rid: u32, gain_db: f64) -> bool {
+        self.process_region_audio_impl(tid, rid, RegionProcessOp::Gain { db: gain_db })
+            .is_ok()
+    }
+
+    pub fn apply_region_gain_db_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        gain_db: f64,
+    ) -> String {
+        match self.process_region_audio_impl(tid, rid, RegionProcessOp::Gain { db: gain_db }) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "apply_region_gain_db",
+                "track_id": tid,
+                "region_id": rid,
+                "gain_db": gain_db,
+                "peak_before": outcome.peak_before,
+                "gain_applied": outcome.gain_applied,
+                "changed": outcome.changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Zeroes the region's whole audible span in place (one undo step).
+    pub fn silence_region(&self, tid: u32, rid: u32) -> bool {
+        self.process_region_audio_impl(tid, rid, RegionProcessOp::Silence).is_ok()
+    }
+
+    pub fn silence_region_diagnostic_json(&self, tid: u32, rid: u32) -> String {
+        match self.process_region_audio_impl(tid, rid, RegionProcessOp::Silence) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "silence_region",
+                "track_id": tid,
+                "region_id": rid,
+                "peak_before": outcome.peak_before,
+                "changed": outcome.changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Peak-normalizes the region's audible span to `target_dbfs`
+    /// (must be finite and <= 0, else `invalid_target_dbfs` refuses).
+    pub fn normalize_region_peak_to(&self, tid: u32, rid: u32, target_dbfs: f64) -> bool {
+        self.process_region_audio_impl(
+            tid,
+            rid,
+            RegionProcessOp::Normalize { target_dbfs },
+        )
+        .is_ok()
+    }
+
+    pub fn normalize_region_peak_to_diagnostic_json(
+        &self,
+        tid: u32,
+        rid: u32,
+        target_dbfs: f64,
+    ) -> String {
+        match self.process_region_audio_impl(
+            tid,
+            rid,
+            RegionProcessOp::Normalize { target_dbfs },
+        ) {
+            Ok(outcome) => serde_json::json!({
+                "ok": true,
+                "operation": "normalize_region_peak_to",
+                "track_id": tid,
+                "region_id": rid,
+                "target_dbfs": target_dbfs,
+                "peak_before": outcome.peak_before,
+                "gain_applied": outcome.gain_applied,
+                "changed": outcome.changed,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+                "region_id": rid,
+            })
+            .to_string(),
+        }
+    }
+
     fn process_region_audio_impl(
         &self,
         tid: u32,
         rid: u32,
-        normalize: bool,
+        op: RegionProcessOp,
     ) -> Result<RegionProcessOutcome, &'static str> {
         use crate::region_jobs::PreparedRegionAudio;
 
         if tid == 0 || rid == 0 {
             return Err("no_region");
         }
+        // Param refusals come before any engine/project access: an
+        // invalid op must not touch (or even read) the region.
+        op.validate()?;
         let _project = self
             .project_transaction
             .lock()
@@ -4632,43 +4762,80 @@ impl HirariCore {
             dc_removed: Vec::new(),
             changed: false,
         };
-        if normalize {
-            let peak = interleaved
-                .iter()
-                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-            if peak == 0.0 || !peak.is_finite() {
-                return Err("region_silent");
-            }
-            let gain = 1.0 / peak;
-            for sample in &mut interleaved {
-                *sample = (*sample * gain).clamp(-1.0, 1.0);
-            }
-            outcome.peak_before = peak;
-            outcome.gain_applied = gain;
-            outcome.changed = true;
-        } else {
-            let mut means = vec![0.0f64; channels_usize];
-            for frame in 0..span_usize {
-                for channel in 0..channels_usize {
-                    means[channel] +=
-                        f64::from(interleaved[frame * channels_usize + channel]);
+        match op {
+            RegionProcessOp::Normalize { target_dbfs } => {
+                let peak = interleaved
+                    .iter()
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                if peak == 0.0 || !peak.is_finite() {
+                    return Err("region_silent");
                 }
-            }
-            for mean in &mut means {
-                *mean /= span_frames as f64;
-            }
-            outcome.dc_removed = means.clone();
-            if means.iter().all(|mean| mean.abs() < 1.0e-6) {
-                // No-op success (this also covers all-zero silence):
-                // no file, no transaction, nothing to undo.
-                return Ok(outcome);
-            }
-            for frame in 0..span_usize {
-                for channel in 0..channels_usize {
-                    interleaved[frame * channels_usize + channel] -= means[channel] as f32;
+                let target_linear = 10f64.powf(target_dbfs / 20.0) as f32;
+                let gain = target_linear / peak;
+                for sample in &mut interleaved {
+                    *sample = (*sample * gain).clamp(-1.0, 1.0);
                 }
+                outcome.peak_before = peak;
+                outcome.gain_applied = gain;
+                outcome.changed = true;
             }
-            outcome.changed = true;
+            RegionProcessOp::Gain { db } => {
+                // Exact linear factor, no clamping/limiting: samples
+                // above 0 dBFS stay above it in the float span.
+                let factor = 10f64.powf(db / 20.0) as f32;
+                let peak = interleaved
+                    .iter()
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                outcome.peak_before = peak;
+                outcome.gain_applied = factor;
+                if factor == 1.0 || peak == 0.0 {
+                    // No-op success (0 dB, or silence stays silence):
+                    // no file, no transaction, nothing to undo.
+                    return Ok(outcome);
+                }
+                for sample in &mut interleaved {
+                    *sample *= factor;
+                }
+                outcome.changed = true;
+            }
+            RegionProcessOp::Silence => {
+                let peak = interleaved
+                    .iter()
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                outcome.peak_before = peak;
+                if peak == 0.0 {
+                    // Already silent: no-op success, like remove-DC.
+                    return Ok(outcome);
+                }
+                for sample in &mut interleaved {
+                    *sample = 0.0;
+                }
+                outcome.changed = true;
+            }
+            RegionProcessOp::RemoveDc => {
+                let mut means = vec![0.0f64; channels_usize];
+                for frame in 0..span_usize {
+                    for channel in 0..channels_usize {
+                        means[channel] +=
+                            f64::from(interleaved[frame * channels_usize + channel]);
+                    }
+                }
+                for mean in &mut means {
+                    *mean /= span_frames as f64;
+                }
+                outcome.dc_removed = means.clone();
+                if means.iter().all(|mean| mean.abs() < 1.0e-6) {
+                    // No-op success (this also covers all-zero silence):
+                    // no file, no transaction, nothing to undo.
+                    return Ok(outcome);
+                }
+                for frame in 0..span_usize {
+                    for channel in 0..channels_usize {
+                        interleaved[frame * channels_usize + channel] -= means[channel] as f32;
+                    }
+                }
+                outcome.changed = true;
+            }
         }
 
         // Write the processed span where rendered audio lives, prove it
@@ -4685,7 +4852,7 @@ impl HirariCore {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "region_process_storage_failed")?
             .as_nanos();
-        let op_name = if normalize { "normalize" } else { "remove-dc" };
+        let op_name = op.file_name();
         let path = directory.join(format!(
             "region-process-{op_name}-{}-{stamp}.wav",
             std::process::id()
@@ -4724,11 +4891,7 @@ impl HirariCore {
             cleanup(&path, &directory);
             return Err("region_replace_failed");
         }
-        self.begin_undo_transaction(if normalize {
-            "Normalize Region Peak"
-        } else {
-            "Remove Region DC"
-        });
+        self.begin_undo_transaction(op.undo_label());
         if !engine.is_undo_transaction_active() {
             cleanup(&path, &directory);
             return Err("region_replace_failed");
@@ -4748,8 +4911,61 @@ impl HirariCore {
     }
 }
 
-/// Outcome of a successful peak-normalize / remove-DC process op; see
-/// `process_region_audio_impl`.
+/// One destructive sample-editor process op; see
+/// `process_region_audio_impl` for the shared span/swap/refusal
+/// semantics. `Normalize` covers both the legacy 0 dBFS op
+/// (`target_dbfs: 0.0`) and normalize-to-target.
+#[derive(Clone, Copy)]
+enum RegionProcessOp {
+    Normalize { target_dbfs: f64 },
+    RemoveDc,
+    Gain { db: f64 },
+    Silence,
+}
+
+impl RegionProcessOp {
+    /// Param bounds, refused before any region access: gain must be
+    /// finite with |dB| <= 48 (reject, not clamp — house style is to
+    /// refuse absurd values with feedback); normalize targets must be
+    /// finite and <= 0 dBFS.
+    fn validate(&self) -> Result<(), &'static str> {
+        match *self {
+            RegionProcessOp::Gain { db } if !db.is_finite() || db.abs() > 48.0 => {
+                Err("invalid_gain_db")
+            }
+            RegionProcessOp::Normalize { target_dbfs }
+                if !target_dbfs.is_finite() || target_dbfs > 0.0 =>
+            {
+                Err("invalid_target_dbfs")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn file_name(&self) -> &'static str {
+        match *self {
+            RegionProcessOp::Normalize { target_dbfs } if target_dbfs == 0.0 => "normalize",
+            RegionProcessOp::Normalize { .. } => "normalize-to",
+            RegionProcessOp::RemoveDc => "remove-dc",
+            RegionProcessOp::Gain { .. } => "gain",
+            RegionProcessOp::Silence => "silence",
+        }
+    }
+
+    fn undo_label(&self) -> &'static str {
+        match *self {
+            RegionProcessOp::Normalize { target_dbfs } if target_dbfs == 0.0 => {
+                "Normalize Region Peak"
+            }
+            RegionProcessOp::Normalize { .. } => "Normalize Region Peak To",
+            RegionProcessOp::RemoveDc => "Remove Region DC",
+            RegionProcessOp::Gain { .. } => "Apply Region Gain",
+            RegionProcessOp::Silence => "Silence Region",
+        }
+    }
+}
+
+/// Outcome of a successful process op; see `process_region_audio_impl`.
 struct RegionProcessOutcome {
     peak_before: f32,
     gain_applied: f32,
@@ -5021,6 +5237,285 @@ mod region_process_tests {
         let diagnostic: serde_json::Value =
             serde_json::from_str(&core.remove_region_dc_diagnostic_json(track, region))
                 .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "region_locked");
+
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(before, after, "locked refusal must not touch samples");
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn apply_region_gain_db_doubles_at_plus_6db_and_undoes_in_one_step() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("gain");
+        // Alternating +0.25 / -0.25 (8192/32768), peak 0.25.
+        let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
+            if frame % 2 == 0 { 8192 } else { -8192 }
+        });
+        assert!((peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01);
+
+        // +6.0206 dB is a linear factor of (just over) 2.
+        assert!(core.apply_region_gain_db(track, region, 6.0206));
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert!(
+            (peak(&after) - 0.5).abs() < 0.005,
+            "gain +6.0206 dB must roughly double the peak, got {}",
+            peak(&after)
+        );
+        // Each sample is the original times the exact factor (no
+        // clamping/limiting on the way).
+        let factor = 10f64.powf(6.0206 / 20.0) as f32;
+        assert!(
+            (after[0] - 0.25 * factor).abs() < 0.005,
+            "gained sample must be original * 10^(dB/20), got {}",
+            after[0]
+        );
+
+        // One undo restores the original samples in place.
+        core.undo();
+        assert!(
+            (peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01,
+            "undo must restore the original peak"
+        );
+
+        // 0 dB gain is the documented no-op success.
+        assert!(core.apply_region_gain_db(track, region, 0.0));
+        assert!(
+            (peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01,
+            "0 dB gain must not change samples"
+        );
+
+        // The diagnostic twin reports the parameter and linear factor
+        // on a fresh application of the same op.
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.apply_region_gain_db_diagnostic_json(track, region, 6.0206))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["operation"], "apply_region_gain_db");
+        assert_eq!(diagnostic["track_id"], track as u64);
+        assert_eq!(diagnostic["region_id"], region as u64);
+        assert!(
+            (diagnostic["gain_db"].as_f64().expect("gain_db") - 6.0206).abs() < 1.0e-9,
+            "gain_db must echo the parameter"
+        );
+        assert!(
+            (diagnostic["gain_applied"].as_f64().expect("gain_applied") - 2.0).abs() < 0.01,
+            "gain_applied must be the linear factor ~2"
+        );
+        assert!(
+            (diagnostic["peak_before"].as_f64().expect("peak_before") - 0.25).abs() < 0.01,
+            "peak_before must report the pre-gain peak"
+        );
+        assert_eq!(diagnostic["changed"], true);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn silence_region_zeroes_the_span_and_undoes_in_one_step() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("silence-op");
+        let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
+            if frame % 2 == 0 { 8192 } else { -8192 }
+        });
+        assert!((peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01);
+
+        assert!(core.silence_region(track, region));
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(after.len(), 4_800);
+        assert!(
+            peak(&after) < 0.001,
+            "silence must zero every sample, got peak {}",
+            peak(&after)
+        );
+
+        // One undo restores the original samples in place.
+        core.undo();
+        assert!(
+            (peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01,
+            "undo must restore the original peak"
+        );
+
+        // Diagnostic application reports the change; silencing the
+        // (again) silent span is then the documented no-op success.
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.silence_region_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["operation"], "silence_region");
+        assert_eq!(diagnostic["changed"], true);
+        assert!(
+            (diagnostic["peak_before"].as_f64().expect("peak_before") - 0.25).abs() < 0.01,
+            "peak_before must report the pre-silence peak"
+        );
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.silence_region_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["changed"], false);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn normalize_region_peak_to_target_dbfs_peaks_at_target_and_undoes() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("normalize-to");
+        let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
+            if frame % 2 == 0 { 8192 } else { -8192 }
+        });
+        assert!((peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01);
+
+        // -6.0206 dBFS is a peak of (just under) 0.5.
+        assert!(core.normalize_region_peak_to(track, region, -6.0206));
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert!(
+            (peak(&after) - 0.5).abs() < 0.005,
+            "normalize-to -6.0206 dBFS must peak at ~0.5, got {}",
+            peak(&after)
+        );
+
+        // One undo restores the original samples in place.
+        core.undo();
+        assert!(
+            (peak(&read_region_samples(&core, track, region, 4_800)) - 0.25).abs() < 0.01,
+            "undo must restore the original peak"
+        );
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.normalize_region_peak_to_diagnostic_json(
+                track,
+                region,
+                -6.0206,
+            ))
+            .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], true);
+        assert_eq!(diagnostic["operation"], "normalize_region_peak_to");
+        assert!(
+            (diagnostic["target_dbfs"].as_f64().expect("target_dbfs") + 6.0206).abs() < 1.0e-9,
+            "target_dbfs must echo the parameter"
+        );
+        assert!(
+            (diagnostic["peak_before"].as_f64().expect("peak_before") - 0.25).abs() < 0.01,
+            "peak_before must report the pre-normalize peak"
+        );
+        assert!(
+            (diagnostic["gain_applied"].as_f64().expect("gain_applied") - 2.0).abs() < 0.01,
+            "gain_applied must scale 0.25 to the 0.5 target"
+        );
+        assert_eq!(diagnostic["changed"], true);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn new_process_ops_refuse_invalid_params_without_mutation() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("invalid-params");
+        let (track, region) = seed_region(&core, &directory, 4_800, |frame| {
+            if frame % 2 == 0 { 8192 } else { -8192 }
+        });
+        let before = read_region_samples(&core, track, region, 4_800);
+
+        // Gain: NaN, infinity, and absurd magnitudes refuse.
+        for gain_db in [f64::NAN, f64::INFINITY, 999.0, -999.0] {
+            assert!(
+                !core.apply_region_gain_db(track, region, gain_db),
+                "gain {gain_db} must refuse"
+            );
+            let diagnostic: serde_json::Value = serde_json::from_str(
+                &core.apply_region_gain_db_diagnostic_json(track, region, gain_db),
+            )
+            .expect("diagnostic JSON");
+            assert_eq!(diagnostic["ok"], false);
+            assert_eq!(diagnostic["code"], "invalid_gain_db");
+        }
+
+        // Normalize-to: positive targets and non-finite params refuse.
+        for target_dbfs in [3.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                !core.normalize_region_peak_to(track, region, target_dbfs),
+                "target {target_dbfs} must refuse"
+            );
+            let diagnostic: serde_json::Value = serde_json::from_str(
+                &core.normalize_region_peak_to_diagnostic_json(track, region, target_dbfs),
+            )
+            .expect("diagnostic JSON");
+            assert_eq!(diagnostic["ok"], false);
+            assert_eq!(diagnostic["code"], "invalid_target_dbfs");
+        }
+
+        let after = read_region_samples(&core, track, region, 4_800);
+        assert_eq!(before, after, "invalid params must not touch samples");
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn normalize_region_peak_to_refuses_silence_like_normalize() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("normalize-to-silent");
+        let (track, region) = seed_region(&core, &directory, 4_800, |_| 0);
+
+        // Same refusal as 0 dBFS normalize: there is no peak to scale.
+        assert!(!core.normalize_region_peak_to(track, region, -1.0));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.normalize_region_peak_to_diagnostic_json(
+                track,
+                region,
+                -1.0,
+            ))
+            .expect("diagnostic JSON");
+        assert_eq!(diagnostic["ok"], false);
+        assert_eq!(diagnostic["code"], "region_silent");
+
+        // Gain and silence on the silent span are no-op successes
+        // (silence stays silence under any finite gain).
+        assert!(core.apply_region_gain_db(track, region, 6.0));
+        assert!(core.silence_region(track, region));
+        assert!(
+            peak(&read_region_samples(&core, track, region, 4_800)) < 0.001,
+            "silent span must stay silent"
+        );
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gain_silence_and_normalize_to_refuse_locked_region_with_code() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let directory = fixture_directory("locked-new-ops");
+        let (track, region) = seed_region(&core, &directory, 4_800, |_| 8192);
+        assert!(core.set_region_locked(track, region, true));
+        let before = read_region_samples(&core, track, region, 4_800);
+
+        assert!(!core.apply_region_gain_db(track, region, 3.0));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.apply_region_gain_db_diagnostic_json(track, region, 3.0))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "region_locked");
+
+        assert!(!core.silence_region(track, region));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.silence_region_diagnostic_json(track, region))
+                .expect("diagnostic JSON");
+        assert_eq!(diagnostic["code"], "region_locked");
+
+        assert!(!core.normalize_region_peak_to(track, region, -1.0));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.normalize_region_peak_to_diagnostic_json(
+                track,
+                region,
+                -1.0,
+            ))
+            .expect("diagnostic JSON");
         assert_eq!(diagnostic["code"], "region_locked");
 
         let after = read_region_samples(&core, track, region, 4_800);
