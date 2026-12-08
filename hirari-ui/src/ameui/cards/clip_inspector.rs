@@ -170,6 +170,7 @@ impl HirariAmeApp {
                     false
                 };
                 if !changed {
+                    feedback.set(Some("Audio input change FAILED".to_owned()));
                     return;
                 }
                 assignments.set(core.audio_input_assignments());
@@ -179,11 +180,15 @@ impl HirariAmeApp {
                     let right = route.map_or(u16::from(count > 1), |route| {
                         *route.get(1).unwrap_or(&route[0])
                     });
-                    core.set_track_input_monitor_channels(
-                        track_id,
-                        count > 0,
-                        u32::from(left),
-                        u32::from(right),
+                    engine_checked(
+                        core.set_track_input_monitor_channels(
+                            track_id,
+                            count > 0,
+                            u32::from(left),
+                            u32::from(right),
+                        ),
+                        "Audio input monitor",
+                        |msg| feedback.set(Some(msg)),
                     );
                 }
             });
@@ -379,7 +384,12 @@ impl HirariAmeApp {
                     .frame(Some(40), None),
                 View::HorizontalScrollView {
                     width: field_width,
-                    children: vec![direct_routing_row(&self.core, &tracks, track.id)],
+                    children: vec![direct_routing_row(
+                        &self.core,
+                        &tracks,
+                        track.id,
+                        &self.transport_feedback,
+                    )],
                 }
                 .frame(Some(field_width), Some(24)),
             ]),
@@ -433,6 +443,8 @@ impl HirariAmeApp {
                         u32::from(right),
                     ) {
                         state.set((monitor_track, next_mode));
+                    } else {
+                        feedback.set(Some("Monitor mode FAILED".to_owned()));
                     }
                 });
             if selected {
@@ -997,6 +1009,7 @@ fn direct_routing_row(
     core: &Option<std::rc::Rc<HirariCore>>,
     tracks: &[crate::ui_shared::arrange_model::ArrangeTrack],
     source_id: u32,
+    feedback: &State<Option<String>>,
 ) -> View {
     let enabled: Vec<u32> = core
         .as_ref()
@@ -1025,6 +1038,7 @@ fn direct_routing_row(
         let bus_id = bus.id;
         let bus_label = bus.name.clone();
         let toggle_core = core.clone();
+        let toggle_feedback = feedback.clone();
         let tracks_state_bus = std::rc::Rc::new(bus.name.clone());
         let _ = tracks_state_bus;
         let chip = ButtonView::new(bus_label.clone())
@@ -1037,7 +1051,12 @@ fn direct_routing_row(
             })
             .on_press(move |_| {
                 if let Some(core) = &toggle_core {
-                    core.set_route(source_id, bus_id, !active);
+                    let report = toggle_feedback.clone();
+                    engine_checked(
+                        core.set_route(source_id, bus_id, !active),
+                        "Output route",
+                        move |msg| report.set(Some(msg)),
+                    );
                 }
             });
         let chip = if active { chip.primary() } else { chip.ghost() };
