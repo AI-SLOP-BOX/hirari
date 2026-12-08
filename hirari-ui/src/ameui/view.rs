@@ -871,6 +871,7 @@ impl HirariAmeApp {
         let markers_card = self.markers_card_view();
         let history_card = self.history_card_view();
         let pool_card = self.media_pool_card_view();
+        let versions_card = self.versions_card_view();
         let spotlight_card = self.spotlight_card_view();
 
         // Each major DAW area gets its own page so secondary tools do not
@@ -1562,6 +1563,7 @@ impl HirariAmeApp {
                 // slot paths of the cards above untouched.
                 page_views.push(history_card);
                 page_views.push(pool_card);
+                page_views.push(versions_card);
             }
             _ => {
                 // ARRANGE is composed into the full editing desk below,

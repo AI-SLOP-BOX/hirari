@@ -551,6 +551,244 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Saved-version listing for the PROJECT page Versions card: the
+    /// project-history commits reachable from HEAD (newest first, via
+    /// `ProjectHistoryStore::log`), plus the current branch/head. Fields
+    /// are the stored commit fields as-is (`commit_id`, `parent`,
+    /// `branch`, `message`, `created_unix_seconds`, `snapshot_hash`) —
+    /// no time conversion happens here. A project that has no history
+    /// store yet lists empty (`ok: true`, no commits) and the probe
+    /// deliberately does not open the store, because opening one would
+    /// create the `.hirari/history` directories as a side effect of a
+    /// paint-time read.
+    pub fn project_versions_diagnostic_json(&self, project_path: &str) -> String {
+        if project_path.trim().is_empty() || project_path.contains('\0') {
+            return "{\"ok\":false,\"code\":\"invalid_project_path\",\"retryable\":false}"
+                .to_owned();
+        }
+        let Some(store) = open_existing_project_history(project_path) else {
+            return serde_json::json!({
+                "ok": true,
+                "operation": "project_versions",
+                "branch": "",
+                "head": serde_json::Value::Null,
+                "commits": [],
+            })
+            .to_string();
+        };
+        let listing = store.status().and_then(|status| {
+            let head = status.head.clone();
+            store.log(64).map(|commits| (status, head, commits))
+        });
+        match listing {
+            Ok((status, head, commits)) => {
+                let commits = commits
+                    .iter()
+                    .map(|commit| {
+                        serde_json::json!({
+                            "commit_id": commit.commit_id,
+                            "parent": commit.parent,
+                            "branch": commit.branch,
+                            "message": commit.message,
+                            "created_unix_seconds": commit.created_unix_seconds,
+                            "snapshot_hash": commit.snapshot_hash,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "project_versions",
+                    "branch": status.branch,
+                    "head": head,
+                    "commits": commits,
+                })
+                .to_string()
+            }
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "code": "project_history_unavailable",
+                "message": error.to_string(),
+                "retryable": true,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Diff summary of one saved version against HEAD, for the Versions
+    /// card's selected-commit readout: `ProjectHistoryStore::diff_commits`
+    /// from the selected commit to the current HEAD. The response carries
+    /// the changed section names as stored plus one lean entry per change
+    /// (section/operation/entity only — hashes and field values stay in
+    /// the store record, mirroring the diff struct's own bounded-fields
+    /// rule). Callers painting this per frame should cache by
+    /// (path, commit, head); each call loads two snapshots.
+    pub fn project_version_diff_diagnostic_json(
+        &self,
+        project_path: &str,
+        commit_id: &str,
+    ) -> String {
+        if project_path.trim().is_empty() || project_path.contains('\0') {
+            return "{\"ok\":false,\"code\":\"invalid_project_path\",\"retryable\":false}"
+                .to_owned();
+        }
+        if commit_id.trim().is_empty() || commit_id.contains('\0') {
+            return "{\"ok\":false,\"code\":\"invalid_commit_id\",\"retryable\":false}".to_owned();
+        }
+        let Some(store) = open_existing_project_history(project_path) else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "project_history_unavailable",
+                "message": "no project history for this project yet",
+                "retryable": false,
+            })
+            .to_string();
+        };
+        let head = match store.status().and_then(|status| {
+            status
+                .head
+                .ok_or_else(|| anyhow::anyhow!("project history has no HEAD commit yet"))
+        }) {
+            Ok(head) => head,
+            Err(error) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "code": "no_head_commit",
+                    "message": error.to_string(),
+                    "retryable": false,
+                })
+                .to_string();
+            }
+        };
+        match store.diff_commits(commit_id, &head) {
+            Ok(diff) => {
+                let changes = diff
+                    .changes
+                    .iter()
+                    .map(|change| {
+                        serde_json::json!({
+                            "section": change.section,
+                            "operation": change.operation,
+                            "entity_id": change.entity_id,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "project_version_diff",
+                    "from": diff.from,
+                    "to": diff.to,
+                    "changed_sections": diff.changed_sections,
+                    "change_count": changes.len(),
+                    "changes": changes,
+                })
+                .to_string()
+            }
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "code": "project_version_diff_failed",
+                "message": error.to_string(),
+                "retryable": false,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Restores one saved version into the live project: the store's
+    /// `revert_and_restore`, then an engine reload from the restored
+    /// file. Store semantics the caller must surface honestly: the
+    /// current on-disk file bytes are snapshotted in memory only for
+    /// rollback (they are NOT committed first), the file is replaced
+    /// with the target snapshot, and the target is published as a new
+    /// `revert {commit_id}` commit whose parent is the previous HEAD —
+    /// so the previous HEAD stays reachable in `log`, but unsaved
+    /// editor state that never reached the file is lost on reload.
+    /// Failures before the file swap (identity mismatch, unknown
+    /// commit, checksum) leave file and engine untouched, and a failed
+    /// revert commit rolls the file bytes back; the one partial state
+    /// is a successful revert whose engine reload fails, reported as
+    /// `version_reload_failed` with the new commit id named.
+    pub fn project_version_restore_diagnostic_json(
+        &self,
+        project_path: &str,
+        commit_id: &str,
+    ) -> String {
+        if project_path.trim().is_empty() || project_path.contains('\0') {
+            return "{\"ok\":false,\"code\":\"invalid_project_path\",\"retryable\":false}"
+                .to_owned();
+        }
+        if commit_id.trim().is_empty() || commit_id.contains('\0') {
+            return "{\"ok\":false,\"code\":\"invalid_commit_id\",\"retryable\":false}".to_owned();
+        }
+        let Some(store) = open_existing_project_history(project_path) else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "project_history_unavailable",
+                "message": "no project history for this project yet",
+                "retryable": false,
+            })
+            .to_string();
+        };
+        match store.revert_and_restore(project_path, commit_id) {
+            Ok(new_commit) => {
+                if self.load_project(project_path) {
+                    serde_json::json!({
+                        "ok": true,
+                        "operation": "project_version_restore",
+                        "restored_commit": commit_id,
+                        "new_commit": new_commit.commit_id,
+                        "message": new_commit.message,
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "version_reload_failed",
+                        "message": format!(
+                            "version {} was restored to disk and history as commit {} \
+                             but the engine could not reload it",
+                            commit_id, new_commit.commit_id
+                        ),
+                        "restored_commit": commit_id,
+                        "new_commit": new_commit.commit_id,
+                    })
+                    .to_string()
+                }
+            }
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "code": "project_version_restore_failed",
+                "message": error.to_string(),
+                "retryable": true,
+            })
+            .to_string(),
+        }
+    }
+
+}
+
+/// Opens the project-history store beside `project_path` only when one
+/// already exists. The existence probe is the `HEAD` file
+/// `open_at_root` writes on creation: without it there is no store to
+/// read, and opening one would create `.hirari/history` as a side
+/// effect of a list/diff read. Callers that publish history
+/// (`revert_and_restore` inside the restore diagnostic) only run after
+/// this probe passes, so they never create a store implicitly either.
+fn open_existing_project_history(
+    project_path: &str,
+) -> Option<crate::project_history::ProjectHistoryStore> {
+    let parent = std::path::Path::new(project_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if !parent
+        .join(".hirari")
+        .join("history")
+        .join("HEAD")
+        .is_file()
+    {
+        return None;
+    }
+    crate::project_history::ProjectHistoryStore::open_project_file(project_path).ok()
 }
 
 /// Upper bound on the project-folder listing one media-pool read
@@ -738,5 +976,204 @@ mod media_pool_diagnostic_tests {
             serde_json::from_str(&core.media_pool_diagnostic_json("bad\0dir"))
                 .expect("rejection document must parse");
         assert_eq!(document.get("ok").and_then(serde_json::Value::as_bool), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod versions_diagnostic_tests {
+    use crate::project::ProjectDocument;
+    use crate::project_history::ProjectHistoryStore;
+
+    fn versions_fixture_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-versions-core-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("versions fixture dir");
+        dir
+    }
+
+    /// Seeds two history commits over one project file: Alpha (bpm 91)
+    /// then Beta (bpm 111), using the store's own `commit_file` exactly
+    /// like the CLI does. Returns (dir, project_file, alpha_id, beta_id).
+    fn seed_two_commits() -> (std::path::PathBuf, std::path::PathBuf, String, String) {
+        let dir = versions_fixture_dir();
+        let project_file = dir.join("Song.hirari");
+        let alpha = ProjectDocument::from_layout_json("Alpha", 91.0, 48_000.0, "[]").unwrap();
+        alpha
+            .save_atomic(project_file.to_str().unwrap())
+            .unwrap();
+        let store = ProjectHistoryStore::open_project_file(&project_file).unwrap();
+        let alpha_commit = store.commit_file(&project_file, "alpha-state").unwrap();
+
+        let mut beta = alpha.clone();
+        beta.metadata.name = "Beta".to_owned();
+        beta.metadata.bpm = 111.0;
+        beta.save_atomic(project_file.to_str().unwrap()).unwrap();
+        let beta_commit = store.commit_file(&project_file, "beta-state").unwrap();
+        assert_ne!(alpha_commit.commit_id, beta_commit.commit_id);
+        (dir, project_file, alpha_commit.commit_id, beta_commit.commit_id)
+    }
+
+    fn parse_document(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap_or_else(|error| panic!("{json} must parse: {error}"))
+    }
+
+    #[test]
+    fn versions_list_reports_stored_commits_newest_first_and_diff_against_head() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let (dir, project_file, alpha_id, beta_id) = seed_two_commits();
+        let path = project_file.to_str().unwrap();
+
+        let document = parse_document(&core.project_versions_diagnostic_json(path));
+        assert_eq!(document["ok"], true, "listing must succeed: {document}");
+        assert_eq!(document["head"], beta_id, "HEAD is the newest commit");
+        let commits = document["commits"].as_array().expect("commits array");
+        assert_eq!(commits.len(), 2, "both seeded commits list: {commits:?}");
+        assert_eq!(commits[0]["commit_id"], beta_id, "newest first");
+        assert_eq!(commits[0]["message"], "beta-state");
+        assert_eq!(
+            commits[1]["commit_id"], alpha_id,
+            "stored fields pass through as-is"
+        );
+        assert_eq!(commits[1]["message"], "alpha-state");
+        assert_eq!(commits[1]["parent"], serde_json::Value::Null);
+        assert!(
+            commits[1]["created_unix_seconds"].as_u64().is_some_and(|secs| secs > 0),
+            "created_unix_seconds is the stored wall-clock field: {commits:?}"
+        );
+
+        let diff = parse_document(&core.project_version_diff_diagnostic_json(path, &alpha_id));
+        assert_eq!(diff["ok"], true, "diff must succeed: {diff}");
+        assert_eq!(diff["from"], alpha_id);
+        assert_eq!(diff["to"], beta_id, "diff target is the current HEAD");
+        let sections = diff["changed_sections"]
+            .as_array()
+            .expect("changed_sections array");
+        assert!(
+            sections.iter().any(|section| section == "metadata"),
+            "the bpm/name change must report the metadata section: {sections:?}"
+        );
+        assert!(
+            diff["change_count"].as_u64().is_some_and(|count| count > 0),
+            "changed sections carry store change entries: {diff}"
+        );
+
+        let self_diff = parse_document(&core.project_version_diff_diagnostic_json(path, &beta_id));
+        assert_eq!(self_diff["ok"], true);
+        assert_eq!(
+            self_diff["changed_sections"].as_array().map(Vec::len),
+            Some(0),
+            "HEAD diffed against itself changes nothing: {self_diff}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versions_restore_reverts_file_and_engine_and_keeps_previous_head_in_log() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let (dir, project_file, alpha_id, beta_id) = seed_two_commits();
+        let path = project_file.to_str().unwrap();
+        assert!(core.load_project(path), "Beta file must load into the engine");
+        assert_eq!(core.get_tempo(), 111.0);
+
+        let document =
+            parse_document(&core.project_version_restore_diagnostic_json(path, &alpha_id));
+        assert_eq!(document["ok"], true, "restore must succeed: {document}");
+        assert_eq!(document["restored_commit"], alpha_id);
+        let new_commit = document["new_commit"].as_str().expect("new commit id").to_owned();
+        assert_ne!(new_commit, alpha_id);
+        assert_ne!(new_commit, beta_id);
+
+        assert_eq!(
+            core.get_tempo(),
+            91.0,
+            "the engine reload must swap the tempo marker back to Alpha"
+        );
+        let restored = ProjectDocument::load(path).expect("restored file must load");
+        assert_eq!(restored.metadata.name, "Alpha");
+
+        // Store semantics: the restore is a NEW commit on top of Beta,
+        // so Beta stays reachable as its parent in the log.
+        let after = parse_document(&core.project_versions_diagnostic_json(path));
+        let commits = after["commits"].as_array().expect("commits after restore");
+        assert_eq!(commits.len(), 3, "revert adds one commit: {commits:?}");
+        assert_eq!(commits[0]["commit_id"], new_commit);
+        assert_eq!(commits[0]["message"], format!("revert {alpha_id}"));
+        assert_eq!(commits[0]["parent"], beta_id, "previous HEAD is the parent");
+        assert_eq!(commits[1]["commit_id"], beta_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versions_restore_failure_leaves_file_engine_and_head_untouched() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let (dir, project_file, _alpha_id, beta_id) = seed_two_commits();
+        let path = project_file.to_str().unwrap();
+        assert!(core.load_project(path));
+        assert_eq!(core.get_tempo(), 111.0);
+        let file_before = std::fs::read(&project_file).expect("seeded project file");
+
+        let bogus = "0".repeat(64);
+        let document =
+            parse_document(&core.project_version_restore_diagnostic_json(path, &bogus));
+        assert_eq!(document["ok"], false, "unknown commit must refuse: {document}");
+
+        assert_eq!(
+            std::fs::read(&project_file).expect("project file after failure"),
+            file_before,
+            "a refused restore must not touch the project file"
+        );
+        assert_eq!(core.get_tempo(), 111.0, "the engine must not move either");
+        let after = parse_document(&core.project_versions_diagnostic_json(path));
+        assert_eq!(after["head"], beta_id, "HEAD must not move on failure");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versions_on_a_project_without_history_list_empty_and_never_create_a_store() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = versions_fixture_dir();
+        let project_file = dir.join("Song.hirari");
+        ProjectDocument::from_layout_json("Solo", 120.0, 48_000.0, "[]")
+            .unwrap()
+            .save_atomic(project_file.to_str().unwrap())
+            .unwrap();
+        let path = project_file.to_str().unwrap();
+
+        let document = parse_document(&core.project_versions_diagnostic_json(path));
+        assert_eq!(document["ok"], true, "no history is an empty list, not an error: {document}");
+        assert_eq!(document["commits"].as_array().map(Vec::len), Some(0));
+        assert_eq!(document["head"], serde_json::Value::Null);
+        assert!(
+            !dir.join(".hirari/history").exists(),
+            "a paint-time list must not create a history store"
+        );
+
+        let diff =
+            parse_document(&core.project_version_diff_diagnostic_json(path, &"0".repeat(64)));
+        assert_eq!(diff["ok"], false, "no store means no diff: {diff}");
+        let restore =
+            parse_document(&core.project_version_restore_diagnostic_json(path, &"0".repeat(64)));
+        assert_eq!(restore["ok"], false, "no store means no restore: {restore}");
+        assert!(
+            !dir.join(".hirari/history").exists(),
+            "diff/restore probes must not create a history store either"
+        );
+
+        assert_eq!(
+            parse_document(&core.project_versions_diagnostic_json(""))["ok"],
+            false,
+            "an empty path is rejected, not listed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
