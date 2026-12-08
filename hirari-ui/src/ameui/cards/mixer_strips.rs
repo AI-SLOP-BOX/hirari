@@ -9,6 +9,22 @@ use crate::ameui::*;
 /// 58% so strips stay legible, capped at the old 78% — so every strip
 /// fits the dock panel instead of overflowing and clipping the last
 /// channels (BGV/FX) off the right edge at narrow widths.
+/// Persist-then-mirror focus-mode toggle for the EQ expand button,
+/// mirroring `toggle_focus_mode_action` in view.rs: the persisted
+/// preference is stored first and the `focus_mode` mirror moves only
+/// when the store reports success (same toggle semantics as before).
+pub(crate) fn toggle_focus_mode_persist_first(
+    focus_mode: &State<bool>,
+    status: &State<String>,
+    store: impl FnOnce(bool) -> bool,
+) {
+    let next = !focus_mode.get();
+    let report = status.clone();
+    if engine_checked(store(next), "Store focus mode", move |msg| report.set(msg)) {
+        focus_mode.set(next);
+    }
+}
+
 pub(crate) fn mixer_scale_percent(panel_width: u32, logical: u32, full: bool) -> u32 {
     let fit_percent = panel_width.saturating_sub(4).saturating_mul(100) / logical.max(1);
     if full {
@@ -136,12 +152,17 @@ impl HirariAmeApp {
         // power control sits beside its title instead of occupying a large
         // status pill at the far edge.
         let focus_mode = self.focus_mode.clone();
+        let focus_status = self.status.clone();
         let expand_eq = ButtonView::new("")
             .content(icon("focus").frame(Some(14), Some(14)))
             .small()
             .ghost()
             .tooltip("Expand EQ workspace")
-            .on_press(move |_| focus_mode.set(!focus_mode.get()));
+            .on_press(move |_| {
+                toggle_focus_mode_persist_first(&focus_mode, &focus_status, |next| {
+                    crate::ui_shared::preferences::store_focus_mode(next).is_ok()
+                })
+            });
         // Only real controls in the title row: chevron/headphone/
         // automation glyphs were bare Views styled like buttons but
         // wired to nothing, so they are gone rather than decorative.
@@ -659,5 +680,48 @@ mod mixer_scale_percent_tests {
         assert_eq!(mixer_scale_percent(963 + 4, LOGICAL_13, true), 100);
         // And the dock passes the same intermediate fit through too.
         assert_eq!(mixer_scale_percent(800, LOGICAL_13, false), 78);
+    }
+}
+
+#[cfg(test)]
+mod expand_focus_mode_tests {
+    use super::*;
+
+    #[test]
+    fn expand_focus_toggle_persists_before_mirroring() {
+        let context = StateContext::default();
+        let focus: State<bool> = context.state(false);
+        let status: State<String> = context.state("keep".to_owned());
+
+        // Refused store: the closure observes the mirror still at its old
+        // value (persist runs first), and the mirror must not move.
+        let attempted = std::rc::Rc::new(std::cell::Cell::new(None));
+        let attempted_seen = attempted.clone();
+        let focus_seen = focus.clone();
+        toggle_focus_mode_persist_first(&focus, &status, move |next| {
+            assert!(
+                !focus_seen.get(),
+                "mirror must not move before the store returns"
+            );
+            attempted_seen.set(Some(next));
+            false
+        });
+        assert_eq!(attempted.get(), Some(true), "store must be attempted");
+        assert!(!focus.get(), "refused store must not move the mirror");
+        assert_eq!(status.get(), "Store focus mode FAILED");
+
+        // Accepted store: mirror flips only after the store succeeds, and
+        // no failure is reported over the previous message.
+        let focus_seen = focus.clone();
+        toggle_focus_mode_persist_first(&focus, &status, move |next| {
+            assert!(next);
+            assert!(
+                !focus_seen.get(),
+                "mirror must not move before the store returns"
+            );
+            true
+        });
+        assert!(focus.get(), "accepted store must move the mirror");
+        assert_eq!(status.get(), "Store focus mode FAILED");
     }
 }

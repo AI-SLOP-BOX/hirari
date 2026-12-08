@@ -62,6 +62,7 @@ impl HirariAmeApp {
                 // Resolution cycler 4/8/16/32/64.
                 let res_state = self.step_seq_patterns.clone();
                 let res_core = self.core.clone();
+                let res_feedback = self.transport_feedback.clone();
                 let resolution_button = ButtonView::new(format!("1/{resolution}"))
                     .action_id("step_seq.resolution_cycle")
                     .primary()
@@ -95,15 +96,22 @@ impl HirariAmeApp {
                             ),
                         }
                         if let Some(core) = &res_core {
-                            let _ = core.set_step_sequencer_patterns_json(
-                                &serde_json::to_string(&patterns).unwrap_or_default(),
-                            );
+                            let report = res_feedback.clone();
+                            if engine_checked(
+                                core.set_step_sequencer_patterns_json(
+                                    &serde_json::to_string(&patterns).unwrap_or_default(),
+                                ),
+                                "Set step sequencer resolution",
+                                move |msg| report.set(Some(msg)),
+                            ) {
+                                res_state.set(patterns);
+                            }
                         }
-                        res_state.set(patterns);
                     });
                 // Feel cycler straight/triplet/dotted.
                 let feel_state = self.step_seq_patterns.clone();
                 let feel_core = self.core.clone();
+                let feel_feedback = self.transport_feedback.clone();
                 let feel_label = match feel {
                     1 => "FEEL TRIPLET",
                     2 => "FEEL DOTTED",
@@ -131,11 +139,17 @@ impl HirariAmeApp {
                             ),
                         }
                         if let Some(core) = &feel_core {
-                            let _ = core.set_step_sequencer_patterns_json(
-                                &serde_json::to_string(&patterns).unwrap_or_default(),
-                            );
+                            let report = feel_feedback.clone();
+                            if engine_checked(
+                                core.set_step_sequencer_patterns_json(
+                                    &serde_json::to_string(&patterns).unwrap_or_default(),
+                                ),
+                                "Set step sequencer feel",
+                                move |msg| report.set(Some(msg)),
+                            ) {
+                                feel_state.set(patterns);
+                            }
                         }
-                        feel_state.set(patterns);
                     });
                 // Page cycler.
                 let page_back_state = self.step_page.clone();
@@ -161,6 +175,7 @@ impl HirariAmeApp {
                     let pitch = lane_pitches[lane];
                     let lane_pitch_state = self.step_seq_patterns.clone();
                     let lane_pitch_core = self.core.clone();
+                    let lane_pitch_feedback = self.transport_feedback.clone();
                     let lane_minus = ButtonView::new("−")
                         .action_id(format!("step_seq.lane_minus.{lane}"))
                         .secondary()
@@ -199,14 +214,21 @@ impl HirariAmeApp {
                                 }
                             }
                             if let Some(core) = &lane_pitch_core {
-                                let _ = core.set_step_sequencer_patterns_json(
-                                    &serde_json::to_string(&patterns).unwrap_or_default(),
-                                );
+                                let report = lane_pitch_feedback.clone();
+                                if engine_checked(
+                                    core.set_step_sequencer_patterns_json(
+                                        &serde_json::to_string(&patterns).unwrap_or_default(),
+                                    ),
+                                    "Set step sequencer lane pitch",
+                                    move |msg| report.set(Some(msg)),
+                                ) {
+                                    lane_pitch_state.set(patterns);
+                                }
                             }
-                            lane_pitch_state.set(patterns);
                         });
                     let lane_pitch_state = self.step_seq_patterns.clone();
                     let lane_pitch_core = self.core.clone();
+                    let lane_pitch_feedback = self.transport_feedback.clone();
                     let lane_plus = ButtonView::new("+")
                         .action_id(format!("step_seq.lane_plus.{lane}"))
                         .secondary()
@@ -245,11 +267,17 @@ impl HirariAmeApp {
                                 }
                             }
                             if let Some(core) = &lane_pitch_core {
-                                let _ = core.set_step_sequencer_patterns_json(
-                                    &serde_json::to_string(&patterns).unwrap_or_default(),
-                                );
+                                let report = lane_pitch_feedback.clone();
+                                if engine_checked(
+                                    core.set_step_sequencer_patterns_json(
+                                        &serde_json::to_string(&patterns).unwrap_or_default(),
+                                    ),
+                                    "Set step sequencer lane pitch",
+                                    move |msg| report.set(Some(msg)),
+                                ) {
+                                    lane_pitch_state.set(patterns);
+                                }
                             }
-                            lane_pitch_state.set(patterns);
                         });
                     let mut cells: Vec<View> = Vec::with_capacity(16);
                     for step in 0..16usize {
@@ -367,5 +395,100 @@ impl HirariAmeApp {
         };
 
         step_seq_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_pattern_commit_leaves_mirror_unchanged() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track_id = core.add_midi_track();
+                assert_ne!(track_id, 0);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_step_seq.set(true);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                app.piano_track.set(track_id);
+                // Duplicate lane pitches: the core's uniqueness validation
+                // refuses any payload carrying them, which forces the
+                // checked commit down its failure path.
+                let rejected = hirari_core_bridge::project::StepSequencerPatternContract {
+                    track_id,
+                    region_id: 0,
+                    lane_pitches: [36, 36, 42, 46, 40, 45],
+                    resolution: 16,
+                    feel: 0,
+                };
+                app.step_seq_patterns.set(vec![rejected.clone()]);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+                let mut probe = rejected.clone();
+                probe.resolution = 32;
+                assert!(
+                    !core.set_step_sequencer_patterns_json(&serde_json::to_string(&probe).unwrap()),
+                    "probe: duplicate lane pitches must refuse"
+                );
+                harness.app().transport_feedback.set(None);
+                let cycle = harness
+                    .find_button("1/16")
+                    .expect("resolution cycler must paint");
+                assert!(harness.click_button(cycle).unwrap());
+                let patterns = harness.app().step_seq_patterns.get();
+                assert_eq!(patterns.len(), 1);
+                assert_eq!(
+                    patterns[0].resolution, 16,
+                    "refused commit must not move the mirror"
+                );
+                assert_eq!(patterns[0].lane_pitches, rejected.lane_pitches);
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Set step sequencer resolution FAILED")
+                );
+
+                // Success path: a valid pattern commits and only then
+                // moves the mirror (and reports nothing).
+                harness.app().step_seq_patterns.set(vec![
+                    hirari_core_bridge::project::StepSequencerPatternContract {
+                        track_id,
+                        region_id: 0,
+                        lane_pitches: [36, 38, 42, 46, 40, 45],
+                        resolution: 16,
+                        feel: 0,
+                    },
+                ]);
+                harness.refresh().unwrap();
+                harness.app().transport_feedback.set(None);
+                let cycle = harness
+                    .find_button("1/16")
+                    .expect("resolution cycler must repaint");
+                assert!(harness.click_button(cycle).unwrap());
+                let patterns = harness.app().step_seq_patterns.get();
+                assert_eq!(patterns.len(), 1);
+                assert_eq!(patterns[0].resolution, 32);
+                assert_eq!(harness.app().transport_feedback.get(), None);
+                let stored: Vec<hirari_core_bridge::project::StepSequencerPatternContract> =
+                    serde_json::from_str(&core.step_sequencer_patterns_json()).unwrap();
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0].resolution, 32);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
