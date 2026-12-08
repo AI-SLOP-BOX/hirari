@@ -15,10 +15,13 @@ impl HirariCore {
         let engine = self
             .engine_opt()
             .ok_or_else(|| anyhow::anyhow!("Audio engine is unavailable"))?;
+        // Poison-safe, like progress/cancel/poll below: a poisoned lock
+        // still yields the real slot guard, so freeze stays available
+        // instead of hard-refusing forever after one poison event.
         let mut slot = self
             .freeze_worker
             .lock()
-            .map_err(|_| anyhow::anyhow!("Freeze is unavailable"))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         anyhow::ensure!(slot.is_none(), "A track freeze is already in progress");
         let host = engine.get_core().host() as usize;
         let layout = engine.get_project_layout_revision();
@@ -38,7 +41,7 @@ impl HirariCore {
                 // shutting down its boxed engine. The format lock and freeze pin
                 // exclude format changes, recording, bounce and device callbacks.
                 let engine = unsafe { &*(host as *const crate::HirariUnifiedEngine) };
-                let _format = engine.freeze_format.lock();
+                let _format = crate::track_freeze_host::lock_freeze_format(&engine.freeze_format);
                 anyhow::ensure!(!worker_progress.cancelled(), "Track freeze cancelled");
                 anyhow::ensure!(
                     !crate::engine_transport::is_playing(engine),

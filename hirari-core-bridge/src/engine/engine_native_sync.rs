@@ -186,7 +186,7 @@ impl HirariUnifiedEngine {
         if !crate::audio_config_rules::hirari_audio_format_valid(sample_rate, block_size) {
             return false;
         }
-        let _format = self.freeze_format.lock();
+        let _format = crate::track_freeze_host::lock_freeze_format(&self.freeze_format);
         // Close callback admission before waiting for in-flight callbacks.
         let block = self.block();
         unsafe {

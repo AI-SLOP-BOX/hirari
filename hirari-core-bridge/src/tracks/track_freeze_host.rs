@@ -111,10 +111,33 @@ pub struct HirariTrackFreezeHostOps {
 unsafe impl Send for HirariTrackFreezeHostOps {}
 unsafe impl Sync for HirariTrackFreezeHostOps {}
 
+/// Acquires the engine's freeze/format exclusion lock. `freeze_format` is a
+/// `parking_lot::Mutex` (see `engine_native_core.rs`), which never poisons:
+/// `lock` always returns the real guard, so a holder that panics (unwinding
+/// and releasing the guard) cannot strand later acquirers or let a critical
+/// section run unexcluded — the guarantee std-mutex callers get from
+/// `unwrap_or_else(|e| e.into_inner())` recovery (cf. `MidiEditGateGuard`)
+/// and `lock_tracks()`. Every blocking freeze-format acquisition goes
+/// through here; the non-blocking `try_lock` history-replay sites below are
+/// intentionally unchanged.
+pub(crate) fn lock_freeze_format(
+    mutex: &parking_lot::Mutex<()>,
+) -> parking_lot::MutexGuard<'_, ()> {
+    mutex.lock()
+}
+
 static HOST_OPS: OnceLock<Mutex<Option<HirariTrackFreezeHostOps>>> = OnceLock::new();
 
 fn host_ops() -> Option<HirariTrackFreezeHostOps> {
-    HOST_OPS.get()?.lock().ok().and_then(|guard| *guard)
+    let slot = HOST_OPS.get()?;
+    let guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("track freeze host ops lock poisoned; recovering installed ops");
+            poisoned.into_inner()
+        }
+    };
+    *guard
 }
 
 /// Installs the native host callbacks. Passing null clears them.
@@ -126,8 +149,12 @@ pub unsafe extern "C" fn hirari_track_freeze_host_install(ops: *const HirariTrac
     } else {
         Some(unsafe { std::ptr::read(ops) })
     };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = value;
+    match slot.lock() {
+        Ok(mut guard) => *guard = value,
+        Err(poisoned) => {
+            log::warn!("track freeze host ops lock poisoned; recovering to install ops");
+            *poisoned.into_inner() = value;
+        }
     }
 }
 
@@ -748,7 +775,13 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
     ) {
         return true;
     }
-    let _ = apply_freeze_history(engine, track_id, before.as_ref());
+    if !apply_freeze_history(engine, track_id, before.as_ref()) {
+        engine.freeze_history_rejected.store(true, Ordering::Release);
+        log::warn!(
+            "Could not roll back track freeze after history record failed; \
+             freeze state may differ from history"
+        );
+    }
     false
 }
 
@@ -914,5 +947,29 @@ pub unsafe extern "C" fn hirari_track_is_frozen(host: *mut c_void, track_id: u32
     match host_ops() {
         Some(ops) => is_frozen_impl(&ops, host, track_id),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod freeze_format_lock_tests {
+    use super::lock_freeze_format;
+
+    #[test]
+    fn lock_freeze_format_still_excludes_after_holder_panics() {
+        let mutex = std::sync::Arc::new(parking_lot::Mutex::new(()));
+        let holder = std::sync::Arc::clone(&mutex);
+        let thread = std::thread::spawn(move || {
+            let _guard = holder.lock();
+            panic!("holder panics while holding the freeze format lock");
+        });
+        assert!(thread.join().is_err(), "the poisoning thread must have panicked");
+
+        let guard = lock_freeze_format(&mutex);
+        assert!(
+            mutex.try_lock().is_none(),
+            "the recovered guard must still exclude other acquirers"
+        );
+        drop(guard);
+        assert!(mutex.try_lock().is_some(), "the lock is free once the guard drops");
     }
 }
