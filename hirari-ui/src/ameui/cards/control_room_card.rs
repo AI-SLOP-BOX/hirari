@@ -175,6 +175,51 @@ fn cue_cycle_bus(
     true
 }
 
+type ReferenceFeedback = State<Option<String>>;
+
+/// Current reference-audition readback from the engine state. There is
+/// no dedicated getter and no app mirror cell for the reference fields,
+/// so the toggle and picker markers re-read `control_room_json()` on
+/// every build — the same source the poll parses for speakers/cues.
+fn reference_state(core: &HirariCore) -> (Option<String>, bool) {
+    match serde_json::from_str::<hirari_core_bridge::control_room::ControlRoomState>(
+        &core.control_room_json(),
+    ) {
+        Ok(state) => (state.reference_track, state.reference_enabled),
+        Err(_) => (None, false),
+    }
+}
+
+/// Audio/Vocal lanes offered as reference tracks — the same kinds the
+/// recording-recovery target picker offers.
+fn reference_audio_tracks(tracks: &[ArrangeTrack]) -> Vec<(u32, String)> {
+    tracks
+        .iter()
+        .filter(|track| matches!(track.kind.trim(), "Audio" | "Vocal"))
+        .map(|track| (track.id, track.name.clone()))
+        .collect()
+}
+
+fn reference_set_enabled(core: &CueCore, feedback: &ReferenceFeedback, next: bool) -> bool {
+    let Some(core) = core else { return false };
+    let report = feedback.clone();
+    engine_checked(
+        core.set_control_room_reference_enabled(next),
+        "Set reference audition",
+        move |msg| report.set(Some(msg)),
+    )
+}
+
+fn reference_set_track(core: &CueCore, feedback: &ReferenceFeedback, path: Option<String>) -> bool {
+    let Some(core) = core else { return false };
+    let report = feedback.clone();
+    engine_checked(
+        core.set_control_room_reference_track(path),
+        "Set reference track",
+        move |msg| report.set(Some(msg)),
+    )
+}
+
 /// Cycles the cue's hardware output channel through `None` (main
 /// monitor pair) and the even stereo pairs 0, 2, …, 30 — the only
 /// assignments `set_control_room_cue_output_channel` accepts.
@@ -415,6 +460,58 @@ impl HirariAmeApp {
                 tb_button.into(),
                 test_tone_button.into(),
             ]));
+            // Reference audition: pick an audio track as the monitor
+            // reference and toggle its audition. The core stores the
+            // selected track's name, auto-enables the audition when a
+            // track is chosen, and refuses to enable with no track —
+            // so the toggle stays disabled until a track is selected,
+            // while the picker itself stays enabled whenever audio
+            // tracks exist (disabling it while the reference is off
+            // would make the first selection unreachable). Checked
+            // state and the picker marker re-read the engine state on
+            // every build, so a refused call leaves the UI unchanged.
+            let (reference_track, reference_enabled) = match &self.core {
+                Some(core) => reference_state(core),
+                None => (None, false),
+            };
+            let audio_tracks = reference_audio_tracks(&self.tracks.get());
+            let ref_enabled_core = self.core.clone();
+            let ref_enabled_feedback = self.transport_feedback.clone();
+            let ref_checkbox = CheckboxView::new("AUDITION REFERENCE", reference_enabled)
+                .action_id("control_room.reference_enabled")
+                .disabled(reference_track.is_none())
+                .on_toggle(move |next| {
+                    reference_set_enabled(&ref_enabled_core, &ref_enabled_feedback, next);
+                });
+            speaker_views.push(View::HStack(vec![
+                View::Caption("REFERENCE".to_owned()),
+                ref_checkbox.into(),
+                View::Caption(reference_track.clone().unwrap_or_else(|| "--".to_owned())),
+            ]));
+            if audio_tracks.is_empty() {
+                speaker_views.push(View::Caption(
+                    "No audio tracks — add an audio track to use as the reference.".to_owned(),
+                ));
+            } else {
+                for (track_id, track_name) in &audio_tracks {
+                    let is_current = reference_track.as_deref() == Some(track_name.as_str());
+                    let label = format!("{}{}", if is_current { "● " } else { "" }, track_name);
+                    let pick_core = self.core.clone();
+                    let pick_feedback = self.transport_feedback.clone();
+                    let pick_name = track_name.clone();
+                    let pick_button = text_button(label, 180)
+                        .action_id(format!("control_room.reference_track.{track_id}"))
+                        .secondary()
+                        .on_press(move |_| {
+                            reference_set_track(
+                                &pick_core,
+                                &pick_feedback,
+                                Some(pick_name.clone()),
+                            );
+                        });
+                    speaker_views.push(View::HStack(vec![pick_button.into()]));
+                }
+            }
             speaker_views.push(View::HStack(vec![
                 View::Caption("MONITORS".to_owned()),
                 add_button.into(),
@@ -673,6 +770,182 @@ mod tests {
                 assert!(harness.click_button(tone).unwrap());
                 assert!(core.is_test_tone_enabled());
                 assert!(harness.app().test_tone_enabled.get());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn reference_helpers_round_trip_and_refuse_against_engine() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_reference)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_reference() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let feedback = app.transport_feedback.clone();
+
+        // Refused: audition cannot be enabled with no reference track,
+        // and a blank track path is rejected. Both leave the engine
+        // state untouched and report through the feedback slot.
+        assert!(!reference_set_enabled(&app.core, &feedback, true));
+        assert_eq!(
+            feedback.get().as_deref(),
+            Some("Set reference audition FAILED")
+        );
+        assert_eq!(reference_state(&core), (None, false));
+        assert!(!reference_set_track(
+            &app.core,
+            &feedback,
+            Some("  ".to_owned())
+        ));
+        assert_eq!(
+            feedback.get().as_deref(),
+            Some("Set reference track FAILED")
+        );
+        assert_eq!(reference_state(&core), (None, false));
+
+        // Choosing a track stores it and auto-enables the audition.
+        assert!(reference_set_track(
+            &app.core,
+            &feedback,
+            Some("Reference Mix".to_owned())
+        ));
+        assert_eq!(
+            reference_state(&core),
+            (Some("Reference Mix".to_owned()), true)
+        );
+        assert!(
+            core.control_room_json()
+                .contains("\"reference_track\":\"Reference Mix\""),
+            "engine state must carry the reference track"
+        );
+
+        // The toggle round-trips off and back on, keeping the track.
+        assert!(reference_set_enabled(&app.core, &feedback, false));
+        assert_eq!(
+            reference_state(&core),
+            (Some("Reference Mix".to_owned()), false)
+        );
+        assert!(reference_set_enabled(&app.core, &feedback, true));
+        assert_eq!(
+            reference_state(&core),
+            (Some("Reference Mix".to_owned()), true)
+        );
+
+        // Picker options come from the mirrored track list and offer
+        // audio lanes only (the aux return is excluded).
+        let audio_id = core.add_audio_track();
+        assert_ne!(audio_id, 0);
+        let aux_id = core.add_aux_track();
+        assert_ne!(aux_id, 0);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_control_room.set(true);
+        app.show_spectrum.set(false);
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let options = reference_audio_tracks(&app.tracks.get());
+        assert!(
+            options.iter().any(|(id, _)| *id == audio_id),
+            "seeded audio track must be listed as a reference option"
+        );
+        assert!(
+            !options.iter().any(|(id, _)| *id == aux_id),
+            "aux return must not be offered as a reference track"
+        );
+    }
+
+    #[test]
+    fn reference_picker_and_toggle_wire_to_engine() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let first_id = core.add_audio_track();
+                let second_id = core.add_audio_track();
+                assert_ne!(first_id, 0);
+                assert_ne!(second_id, 0);
+                app.workspace_screen.set("MASTER".to_owned());
+                app.show_control_room.set(true);
+                app.show_spectrum.set(false);
+                app.show_genesis.set(false);
+                for _ in 0..12 {
+                    app.poll_engine();
+                }
+                let names: Vec<String> = reference_audio_tracks(&app.tracks.get())
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect();
+                assert_eq!(names.len(), 2, "both seeded audio tracks must mirror");
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1240,
+                        height: 1400,
+                    },
+                )
+                .unwrap();
+
+                // The picker lists both seeded audio tracks.
+                for name in &names {
+                    assert!(
+                        harness.find_button(name).is_some(),
+                        "reference picker must list {name}"
+                    );
+                }
+
+                // The audition toggle paints (disabled until a track
+                // is selected — readback asserted below). The harness
+                // cannot press checkboxes (its pointer path only hits
+                // button bounds), so toggle activation is covered
+                // through the same `reference_set_enabled` helper the
+                // checkbox calls, in
+                // `reference_helpers_round_trip_and_refuse_against_engine`.
+                assert!(
+                    harness.find_interactive("AUDITION REFERENCE").is_some(),
+                    "audition reference toggle must paint"
+                );
+                assert_eq!(reference_state(&core), (None, false));
+
+                // Picking the first track selects it and enables the
+                // audition; the rebuilt picker marks it current.
+                let first = harness
+                    .find_button(&names[0])
+                    .expect("first reference track must paint");
+                assert!(harness.click_button(first).unwrap());
+                assert_eq!(reference_state(&core), (Some(names[0].clone()), true));
+                assert!(
+                    harness.find_button(&format!("● {}", names[0])).is_some(),
+                    "current reference track must carry the selection marker"
+                );
+
+                // The toggle's handler turns the audition off and
+                // back on through the engine, keeping the track.
+                let core_opt = harness.app().core.clone();
+                let feedback = harness.app().transport_feedback.clone();
+                assert!(reference_set_enabled(&core_opt, &feedback, false));
+                assert_eq!(reference_state(&core), (Some(names[0].clone()), false));
+                assert!(reference_set_enabled(&core_opt, &feedback, true));
+                assert_eq!(reference_state(&core), (Some(names[0].clone()), true));
+
+                // Picking the other track moves the reference.
+                let second = harness
+                    .find_button(&names[1])
+                    .expect("second reference track must paint");
+                assert!(harness.click_button(second).unwrap());
+                assert_eq!(reference_state(&core), (Some(names[1].clone()), true));
             })
             .unwrap()
             .join()
