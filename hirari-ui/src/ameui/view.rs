@@ -2370,13 +2370,92 @@ impl HirariAmeApp {
         }
     }
 
+    /// Ctrl+D in the piano roll: duplicates the effective selection
+    /// right after itself as one undo entry. The selection is
+    /// snapshotted exactly as copy does (beats relative to the
+    /// earliest selected start), then reinserted at the snapped
+    /// selection end — the same span logic as
+    /// `duplicate_selected_clip_keyboard` (the clip end snapped up
+    /// to the current division) — and the copies become the
+    /// selection, located by value like a paste.
+    fn duplicate_selected_notes_keyboard(&self) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let notes = self.piano_notes.get();
+        let indexes: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < notes.len())
+            .collect();
+        if indexes.is_empty() {
+            self.set_transport_feedback("No note selected".to_owned());
+            return;
+        }
+        let min_start = indexes
+            .iter()
+            .map(|index| notes[*index].start_beat)
+            .fold(f32::INFINITY, f32::min);
+        let max_end = indexes
+            .iter()
+            .map(|index| notes[*index].start_beat + notes[*index].length_beats)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let step = self.clipboard_snap_step();
+        let target = (f64::from(max_end) / f64::from(step)).ceil() * f64::from(step);
+        let copies: Vec<PianoNote> = indexes
+            .iter()
+            .map(|index| {
+                let mut copy = notes[*index].clone();
+                copy.start_beat = target as f32 + (copy.start_beat - min_start).max(0.0);
+                copy
+            })
+            .collect();
+        let count = copies.len();
+        let mut all = notes;
+        all.extend(copies.iter().cloned());
+        if self.keyboard_replace_notes(all) {
+            // The replace republishes sorted by track/start/pitch, so
+            // locate each copy by value (claiming matches), as paste
+            // does for its pasted notes.
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut found: Vec<usize> = Vec::new();
+            for expected in &copies {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == expected.track_id
+                        && note.pitch == expected.pitch
+                        && note.velocity == expected.velocity
+                        && note.articulation == expected.articulation
+                        && (note.start_beat - expected.start_beat).abs() < 0.01
+                        && (note.length_beats - expected.length_beats).abs() < 0.01
+                });
+                if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    found.push(index);
+                }
+            }
+            found.sort_unstable();
+            if !found.is_empty() {
+                self.selected_note.set(found.first().copied());
+                self.selected_notes.set(found);
+            }
+            self.status.set(format!("{count} NOTES DUPLICATED"));
+        }
+    }
+
     /// Ctrl+C in the arrangement: snapshots the primary selected clip
     /// for a later paste. Read-only, so neither the edit lock nor a
     /// per-clip lock gates the copy itself.
-    fn copy_selected_clip_keyboard(&self) {
+    fn copy_selected_clip_keyboard(&self) -> bool {
         let Some((track_id, clip_id)) = self.selected_clip.get() else {
             self.set_transport_feedback("No clip selected".to_owned());
-            return;
+            return false;
         };
         let tracks = self.tracks.get();
         let Some(clip) = tracks
@@ -2385,7 +2464,7 @@ impl HirariAmeApp {
             .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
         else {
             self.set_transport_feedback("No clip selected".to_owned());
-            return;
+            return false;
         };
         self.arrange_clip_clipboard.set(Some(ArrangeClipClipboard {
             track_id,
@@ -2396,6 +2475,22 @@ impl HirariAmeApp {
             len_beats: clip.length_beats,
         }));
         self.status.set("CLIP COPIED".to_owned());
+        true
+    }
+
+    /// Ctrl+X in the arrangement: copy, then delete through
+    /// `delete_arrange_clip`. The copy is read-only (no undo entry),
+    /// so the cut composes to exactly the delete's undo entry — the
+    /// same granularity as separate Ctrl+C then Delete, whose batch
+    /// path wraps its own transaction. When the copy fails (nothing
+    /// selected) the delete never runs; when the delete refuses
+    /// (edit lock / locked clip) the clipboard snapshot stays, just
+    /// as a successful Ctrl+C would leave it.
+    fn cut_selected_clip_keyboard(&self) {
+        if !self.copy_selected_clip_keyboard() {
+            return;
+        }
+        self.delete_arrange_clip();
     }
 
     /// Ctrl+V in the arrangement: duplicates the copied clip at the
@@ -3024,22 +3119,15 @@ impl App for HirariAmeApp {
                 return true;
             }
         }
-        // Ctrl/Cmd+D duplicates the selected clip in the arrangement.
-        // Piano-note duplication has no direct core path (range copies
-        // would over-copy interleaved notes), so it refuses on the
-        // feedback line instead of silently doing nothing.
+        // Ctrl/Cmd+D duplicates the selected notes in the piano
+        // roll (right after the selection, one undo entry) and the
+        // selected clip in the arrangement.
         if (modifiers.control || modifiers.super_key) && matches!(key, "d" | "D") {
             if self.workspace_screen.get() == "MIDI"
                 && !self.show_spotlight.get()
                 && !self.close_confirm.get()
             {
-                if self.arrange_locked.get() {
-                    self.set_transport_feedback("Arrange is locked".to_owned());
-                } else {
-                    self.set_transport_feedback(
-                        "Duplicating notes is not available yet".to_owned(),
-                    );
-                }
+                self.duplicate_selected_notes_keyboard();
                 return true;
             }
             if self.workspace_screen.get() == "ARRANGE"
@@ -3052,7 +3140,7 @@ impl App for HirariAmeApp {
             }
         }
         // Ctrl/Cmd+C/X/V: the note clipboard in the piano roll, the
-        // clip clipboard in the arrangement (copy/paste only there).
+        // clip clipboard in the arrangement.
         // The framework only calls this with no text editor focused;
         // the helpers gate the mutating ops on the edit lock.
         if (modifiers.control || modifiers.super_key)
@@ -3082,6 +3170,10 @@ impl App for HirariAmeApp {
                     }
                     "v" | "V" => {
                         self.paste_clip_clipboard_keyboard();
+                        return true;
+                    }
+                    "x" | "X" => {
+                        self.cut_selected_clip_keyboard();
                         return true;
                     }
                     _ => {}
@@ -4632,6 +4724,122 @@ mod keyboard_shortcut_tests {
             app.transport_feedback.get().as_deref(),
             Some("Paste clip FAILED")
         );
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_selected_notes_after_selection_in_one_undo() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 72]);
+        app.arrange_snap_division.set(16.0);
+        let primary = note_index(&app, 60);
+        let extra = note_index(&app, 64);
+        app.selected_note.set(Some(primary));
+        app.selected_notes.set(vec![extra]);
+
+        assert!(press(&mut app, "d", ctrl()));
+        // Count doubles for the selection; the unselected note stays.
+        assert_eq!(engine_pitches(&core), vec![60, 60, 64, 64, 72]);
+        let notes = app.piano_notes.get();
+        assert_eq!(notes.len(), 5);
+        // Originals unchanged at their beats (0.5-long notes at 0, 1).
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.pitch == 60 && (note.start_beat - 0.0).abs() < 0.01),
+            "original 60 must stay at beat 0: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.pitch == 64 && (note.start_beat - 1.0).abs() < 0.01),
+            "original 64 must stay at beat 1: {notes:?}"
+        );
+        // Copies land right after the selection span (end 1.5 snapped
+        // at step 0.25) and become the selection.
+        let selected: Vec<(u8, f32)> = app
+            .selected_notes
+            .get()
+            .iter()
+            .filter_map(|index| notes.get(*index))
+            .map(|note| (note.pitch, note.start_beat))
+            .collect();
+        assert_eq!(selected.len(), 2, "copies must be selected: {selected:?}");
+        assert_eq!(selected[0].0, 60);
+        assert!(
+            (selected[0].1 - 1.5).abs() < 0.01,
+            "first copy: {:?}",
+            selected[0]
+        );
+        assert_eq!(selected[1].0, 64);
+        assert!(
+            (selected[1].1 - 2.5).abs() < 0.01,
+            "second copy: {:?}",
+            selected[1]
+        );
+        assert_eq!(
+            app.selected_note.get(),
+            app.selected_notes.get().first().copied()
+        );
+        assert_eq!(app.status.get(), "2 NOTES DUPLICATED");
+
+        // One undo restores the pre-duplicate notes.
+        core.undo();
+        assert_eq!(engine_pitches(&core), vec![60, 64, 72]);
+    }
+
+    #[test]
+    fn arrange_ctrl_x_copies_then_deletes_clip_in_one_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(core.add_region_at_beat(track, media.to_str().unwrap(), 2.0));
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+        let audio = app
+            .tracks
+            .get()
+            .iter()
+            .flat_map(|item| item.clips.iter().map(|clip| (item.id, clip.id, clip.midi)))
+            .find(|(_, _, midi)| !*midi)
+            .expect("audio clip must be mirrored");
+        let audio_clips = |core: &HirariCore| {
+            HirariAmeApp::read_arrange_tracks(core)
+                .iter()
+                .find(|item| item.id == track)
+                .map(|item| item.clips.iter().filter(|clip| !clip.midi).count())
+                .unwrap_or(0)
+        };
+
+        // Nothing selected: the copy's feedback idiom, no deletion.
+        app.selected_clip.set(None);
+        app.selected_clips.set(Vec::new());
+        assert!(press(&mut app, "x", ctrl()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No clip selected")
+        );
+        assert!(app.arrange_clip_clipboard.get().is_none());
+        assert_eq!(audio_clips(&core), 1);
+
+        app.selected_clip.set(Some((audio.0, audio.1)));
+        assert!(press(&mut app, "x", ctrl()));
+        let snapshot = app
+            .arrange_clip_clipboard
+            .get()
+            .expect("clip copied by cut");
+        assert!(!snapshot.is_midi);
+        assert_eq!(snapshot.track_id, audio.0);
+        assert_eq!(snapshot.clip_id, audio.1);
+        assert_eq!(audio_clips(&core), 0, "cut must delete the clip");
+
+        // One undo restores the clip (the delete's single entry; the
+        // copy added none).
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(audio_clips(&core), 1, "one undo must restore the cut clip");
     }
 }
 

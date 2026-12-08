@@ -13,6 +13,8 @@ impl HirariAmeApp {
             .on_change(move |value| query_state.set(value))
             .on_submit(|| {});
             let spotlight_core = self.core.clone();
+            let spotlight_midi_pending = self.pending_midi.clone();
+            let spotlight_midi_save_open = self.save_dialog_open.clone();
             let transport_commands = self.transport_commands.clone();
             let loop_toggle = self.loop_enabled.clone();
             let metro_toggle = self.metronome_enabled.clone();
@@ -54,6 +56,8 @@ impl HirariAmeApp {
                 let zoom_state = self.arrange_zoom.clone();
                 let lock_state = self.arrange_locked.clone();
                 let lock_layout = self.dirty_layout.clone();
+                let midi_pending = spotlight_midi_pending.clone();
+                let midi_save_dialog_open = spotlight_midi_save_open.clone();
                 let button = ButtonView::new(label.to_owned())
                     .action_id(format!("spotlight.{}", label.to_lowercase()))
                     .secondary()
@@ -75,6 +79,11 @@ impl HirariAmeApp {
                                 core.set_metronome_enabled(next);
                                 metro.set(next);
                             }
+                            // Intentionally empty here: these dispatch
+                            // centrally via the "spotlight.save project"
+                            // / "spotlight.new project" action aliases in
+                            // `view.rs`, which the framework fires
+                            // alongside this press.
                             SpotlightCommand::Save | SpotlightCommand::New => {}
                             SpotlightCommand::SnapCycle => {
                                 const DIVISIONS: [u32; 5] = [1, 2, 4, 8, 16];
@@ -95,9 +104,25 @@ impl HirariAmeApp {
                             SpotlightCommand::Fit => {
                                 zoom_state.set(1.0);
                             }
+                            // Intentionally empty here: this dispatches
+                            // centrally via the "spotlight.render master"
+                            // action alias in `view.rs`, which the
+                            // framework fires alongside this press.
                             SpotlightCommand::RenderMaster => {}
                             SpotlightCommand::ExportMidi => {
-                                let _ = core;
+                                // Same wired flow as the export card's
+                                // MIDI button: defer while a save dialog
+                                // is already open or a MIDI dialog is
+                                // pending, otherwise launch into the
+                                // shared pending slot the poll drains.
+                                if midi_save_dialog_open.get() || dialog_slot_pending(&midi_pending)
+                                {
+                                    return;
+                                }
+                                let dialog = ame_ui::platform::NativeFileDialog::new()
+                                    .set_file_name("project.mid")
+                                    .add_filter("MIDI file", &["mid", "midi"]);
+                                store_dialog_handle(&midi_pending, dialog.save_file_handle());
                             }
                             SpotlightCommand::LockToggle => {
                                 lock_state.set(!lock_state.get());
@@ -122,5 +147,64 @@ impl HirariAmeApp {
         };
 
         spotlight_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_midi_launches_once_and_defers_while_save_dialog_open() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MASTER".to_owned());
+        app.show_spotlight.set(true);
+        // The spectrum panel defaults on and would push the spotlight
+        // card below the test viewport fold.
+        app.show_spectrum.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 2200,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        let button = harness
+            .find_button_by_action("spotlight.export midi")
+            .expect("EXPORT MIDI button must paint while spotlight is shown");
+        // Synthetic save-dialog outcome so the launch spawns no real
+        // OS dialog (same test-hook pattern as the render tests).
+        ame_ui::platform::test_hooks::set_next_save_dialog(std::env::temp_dir().join(format!(
+                "hirari-spotlight-midi-{}-{}.mid",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            )));
+        let _ = harness.click_button(button);
+        assert_eq!(
+            harness.app().pending_midi.borrow().len(),
+            1,
+            "EXPORT MIDI must occupy the pending MIDI slot"
+        );
+        assert!(dialog_slot_pending(&harness.app().pending_midi));
+
+        // A second activation while the save dialog is already open
+        // must not double-launch behind the pending one.
+        harness.app().save_dialog_open.set(true);
+        let _ = harness.refresh();
+        let button = harness
+            .find_button_by_action("spotlight.export midi")
+            .expect("EXPORT MIDI button must still paint");
+        let _ = harness.click_button(button);
+        assert_eq!(
+            harness.app().pending_midi.borrow().len(),
+            1,
+            "a second launch must not stack behind the pending dialog"
+        );
     }
 }
