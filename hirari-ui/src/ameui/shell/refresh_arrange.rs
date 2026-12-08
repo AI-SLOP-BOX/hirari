@@ -1,8 +1,9 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
-    attach_region_hitpoints, attach_track_visuals, group_midi_spans, parse_track_visuals,
-    try_parse_arrange_tracks, try_parse_arranger_sections, try_parse_grooves, try_parse_markers,
+    attach_comp_takes, attach_region_hitpoints, attach_track_visuals, group_midi_spans,
+    parse_comping_takes, parse_track_visuals, try_parse_arrange_tracks,
+    try_parse_arranger_sections, try_parse_grooves, try_parse_markers,
     try_parse_midi_notes_with_onsets, ArrangeClip,
 };
 
@@ -83,6 +84,19 @@ impl HirariAmeApp {
             &mut tracks,
             &parse_track_visuals(&core.track_visuals_json()),
         );
+        // Comp lanes ride the same seam: the layout JSON publishes no
+        // takes or segments, so read `comping_snapshot_json()` once per
+        // refresh (segments distributed onto takes by the parser) and
+        // merge them onto the clips a take's regions reference. The
+        // tracks mirror is then the single source the arrange canvas
+        // paints and hit-tests comp sub-lanes from — no per-frame core
+        // queries, and no second comp mirror to keep in step. This read
+        // feeds both the poll mirror and every `read_arrange_tracks`
+        // caller, like the visuals above.
+        attach_comp_takes(
+            &mut tracks,
+            &parse_comping_takes(&core.comping_snapshot_json()),
+        );
         let notes = try_parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         })?;
@@ -148,6 +162,7 @@ impl HirariAmeApp {
                     hitpoints: Vec::new(),
                     source_offset: 0,
                     source_sample_rate: 0.0,
+                    comp_takes: Vec::new(),
                 });
             }
         }

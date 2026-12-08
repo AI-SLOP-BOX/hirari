@@ -1,6 +1,183 @@
 //! Canvas interaction + drawing helpers for the AmeUI shell.
 use crate::ameui::*;
+use crate::ui_shared::arrange_model::{
+    comp_click_range, comp_crossfade_for_range, comp_drag_range, comp_range_fully_owned,
+    CompSegment,
+};
 use hirari_core_bridge::midi_note_edit::MidiNoteUpsertResult;
+
+/// In-flight comp-lane swipe gesture on the arrange canvas: a press on a
+/// take sub-lane anchors at `anchor_beat`, moves extend `current_beat`
+/// (the painter highlights the snapped range live), and release commits
+/// exactly one `swipe_comp_take_region` — the same core range API and
+/// checked-commit idiom as the comp card's SWIPE buttons, so the two
+/// surfaces share one undo step per swipe. `segments` is the clip's comp
+/// union snapshotted at press (click-to-assign boundaries + crossfade
+/// source); `row_top`/`row_height` is the pressed take row's canvas band
+/// at press time (a release outside it cancels).
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ameui) struct CompLaneDrag {
+    pub track_id: u32,
+    pub clip_id: i32,
+    pub take_id: u32,
+    pub take_index: usize,
+    pub take_start_sample: u64,
+    pub take_end_sample: u64,
+    pub anchor_beat: f32,
+    pub current_beat: f32,
+    pub row_top: f32,
+    pub row_height: f32,
+    pub segments: Vec<CompSegment>,
+}
+
+/// The one live comp-lane drag. This round freezes `ameui/mod.rs`
+/// (which owns the app struct), so the gesture state cannot be a field;
+/// the app is driven from the single UI thread, and the slot is cleared
+/// on every release/cancel, so a thread-local is equivalent here and
+/// cannot leak across app instances any further than an abandoned drag.
+thread_local! {
+    static COMP_LANE_DRAG: std::cell::RefCell<Option<CompLaneDrag>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A comp-take row under a canvas point (hit-test result for a press).
+struct CompLaneHit {
+    track_id: u32,
+    clip_id: i32,
+    take_id: u32,
+    take_index: usize,
+    take_start_sample: u64,
+    take_end_sample: u64,
+    row_top: f32,
+    row_height: f32,
+}
+
+impl HirariAmeApp {
+    pub(in crate::ameui) fn comp_lane_drag(&self) -> Option<CompLaneDrag> {
+        COMP_LANE_DRAG.with(|cell| cell.borrow().clone())
+    }
+
+    fn set_comp_lane_drag(&mut self, drag: CompLaneDrag) {
+        COMP_LANE_DRAG.with(|cell| *cell.borrow_mut() = Some(drag));
+    }
+
+    fn clear_comp_lane_drag(&mut self) {
+        COMP_LANE_DRAG.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    fn take_comp_lane_drag(&mut self) -> Option<CompLaneDrag> {
+        COMP_LANE_DRAG.with(|cell| cell.borrow_mut().take())
+    }
+
+    fn update_comp_lane_drag(&mut self, current_beat: f32) {
+        COMP_LANE_DRAG.with(|cell| {
+            if let Some(drag) = cell.borrow_mut().as_mut() {
+                drag.current_beat = current_beat;
+            }
+        });
+    }
+
+    /// The comp-take row under a canvas point, if the clip there carries
+    /// comp takes and its rows are tall enough to hit-test. Keyed purely
+    /// off the attached `clip.comp_takes` (empty when no comp exists for
+    /// the clip, so the gesture cannot engage without one), and off
+    /// [`arrange_canvas_model`]'s row partition so paint and hit-test
+    /// share one geometry.
+    fn comp_lane_hit(&self, tracks: &[ArrangeTrack], x: f32, y: f32) -> Option<CompLaneHit> {
+        let (track_id, clip_id) = clip_at(tracks, &self.arrange_geometry, x, y)?;
+        let lane = tracks.iter().position(|track| track.id == track_id)?;
+        let track = &tracks[lane];
+        let clip = track.clips.iter().find(|clip| clip.id == clip_id)?;
+        if clip.midi || clip.comp_takes.is_empty() {
+            return None;
+        }
+        let (lane_top, lane_height) =
+            self.arrange_geometry
+                .clip_lane(lane, track.has_mixed_clips(), clip.midi);
+        let take_index =
+            self.arrange_geometry
+                .comp_take_at(lane_top, lane_height, clip.comp_takes.len(), y)?;
+        let take = &clip.comp_takes[take_index];
+        let rows =
+            self.arrange_geometry
+                .comp_take_rows(lane_top, lane_height, clip.comp_takes.len());
+        let (row_top, row_height) = rows[take_index];
+        Some(CompLaneHit {
+            track_id,
+            clip_id,
+            take_id: take.id,
+            take_index,
+            take_start_sample: take.start_sample,
+            take_end_sample: take.end_sample,
+            row_top,
+            row_height,
+        })
+    }
+
+    /// Release commit for a comp-lane drag: a drag commits its
+    /// sample-accurate range, a click (within the siblings' 4px click
+    /// distance) assigns from the pressed beat to the next segment
+    /// boundary — the card's per-segment SWIPE semantics narrowed to the
+    /// click point. Checked exactly like the card: one
+    /// `swipe_comp_take_region` on success with `COMP SWIPE: TAKE #n
+    /// a..b` feedback, engine-checked failure text otherwise. A release
+    /// outside the pressed row, an arrange lock (re-checked here, the
+    /// press already refuses loudly), or a range the take already owns
+    /// commits nothing.
+    pub(in crate::ameui) fn commit_comp_lane_drag(
+        &mut self,
+        drag: CompLaneDrag,
+        event: &CanvasPointerEvent,
+    ) {
+        let release_y = event.y as f32;
+        if !(drag.row_top..drag.row_top + drag.row_height).contains(&release_y) {
+            return;
+        }
+        if self.arrange_locked.get() {
+            self.status.set("COMP SWIPE: ARRANGE LOCKED".to_owned());
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let range = if self.click_distance(event) <= 4.0 {
+            comp_click_range(
+                drag.anchor_beat,
+                &drag.segments,
+                drag.take_start_sample,
+                drag.take_end_sample,
+                |beat| core.beats_to_samples(beat),
+            )
+        } else {
+            let current = self.arrange_geometry.beat_for_x(event.x as f32);
+            comp_drag_range(
+                drag.anchor_beat,
+                current,
+                drag.take_start_sample,
+                drag.take_end_sample,
+                |beat| core.beats_to_samples(beat),
+            )
+        };
+        let Some((start, end)) = range else {
+            return;
+        };
+        if comp_range_fully_owned(&drag.segments, drag.take_id, start, end) {
+            return;
+        }
+        let crossfade = comp_crossfade_for_range(&drag.segments, start, end);
+        if engine_checked(
+            core.swipe_comp_take_region(drag.take_id, start, end, crossfade),
+            "Comp swipe",
+            |msg| self.status.set(msg),
+        ) {
+            self.status.set(format!(
+                "COMP SWIPE: TAKE #{} {}..{}",
+                drag.take_id, start, end
+            ));
+            self.refresh_arrange_state(&core);
+        }
+    }
+}
 
 impl HirariAmeApp {
     pub(in crate::ameui) fn canvas_pointer_event_impl(
@@ -717,6 +894,16 @@ impl HirariAmeApp {
                                 self.selected_clip.set(Some(grabbed_key));
                                 self.selected_midi_onsets
                                     .set(clip.and_then(|clip| clip.midi_onsets));
+                                // A locked press on a comp row says so
+                                // (the `Hold` arm below still owns the
+                                // locked arrangement, so no drag arms).
+                                if self.arrange_locked.get()
+                                    && self
+                                        .comp_lane_hit(&tracks, event.x as f32, event.y as f32)
+                                        .is_some()
+                                {
+                                    self.status.set("COMP SWIPE: ARRANGE LOCKED".to_owned());
+                                }
                                 match clip {
                                     Some(_) if self.arrange_locked.get() => {
                                         self.down_mode = LaneDrag::Hold
@@ -828,6 +1015,77 @@ impl HirariAmeApp {
                                                 self.trim_delta_beats = 0.0;
                                             }
                                             None => {
+                                                // Comp-lane swipe (Cubase lane
+                                                // gesture): a body press on a
+                                                // take sub-row arms a swipe drag
+                                                // instead of a move/slip. It is
+                                                // checked only here — after the
+                                                // fade/gain handles above and in
+                                                // the no-trim-edge branch — so it
+                                                // never steals a trim, a fade or
+                                                // a gain grab; Alt keeps its slip
+                                                // meaning. The press must land
+                                                // inside the take's own span (the
+                                                // core refuses ranges outside
+                                                // it), and a locked clip never
+                                                // reaches this arm (Hold above).
+                                                let comp_hit = if event.modifiers.alt {
+                                                    None
+                                                } else {
+                                                    self.comp_lane_hit(
+                                                        &tracks,
+                                                        event.x as f32,
+                                                        event.y as f32,
+                                                    )
+                                                    .filter(|hit| {
+                                                        hit.track_id == track_id
+                                                            && hit.clip_id == clip_id
+                                                    })
+                                                };
+                                                let comp_armed = match &comp_hit {
+                                                    Some(hit) => match self.core.clone() {
+                                                        Some(core) => {
+                                                            let press =
+                                                                core.beats_to_samples(f64::from(
+                                                                    self.arrange_geometry
+                                                                        .beat_for_x(event.x as f32),
+                                                                ));
+                                                            hit.take_end_sample
+                                                                > hit.take_start_sample
+                                                                && press >= hit.take_start_sample
+                                                                && press < hit.take_end_sample
+                                                        }
+                                                        None => false,
+                                                    },
+                                                    None => false,
+                                                };
+                                                if let (Some(hit), true) = (comp_hit, comp_armed) {
+                                                    let beat = self
+                                                        .arrange_geometry
+                                                        .beat_for_x(event.x as f32);
+                                                    let segments = clip
+                                                        .comp_takes
+                                                        .iter()
+                                                        .flat_map(|take| {
+                                                            take.segments.iter().copied()
+                                                        })
+                                                        .collect();
+                                                    self.down_mode = LaneDrag::Hold;
+                                                    self.set_comp_lane_drag(CompLaneDrag {
+                                                        track_id,
+                                                        clip_id,
+                                                        take_id: hit.take_id,
+                                                        take_index: hit.take_index,
+                                                        take_start_sample: hit.take_start_sample,
+                                                        take_end_sample: hit.take_end_sample,
+                                                        anchor_beat: beat,
+                                                        current_beat: beat,
+                                                        row_top: hit.row_top,
+                                                        row_height: hit.row_height,
+                                                        segments,
+                                                    });
+                                                    return true;
+                                                }
                                                 // Alt holds the body: slip the inside
                                                 // source media while the layout stays
                                                 // fixed (Cubase convention). Only 1:1
@@ -923,6 +1181,19 @@ impl HirariAmeApp {
                         marquee.3 = event.y;
                         return true;
                     }
+                    if self.comp_lane_drag().is_some() {
+                        // Escape cancels through the sibling path in the
+                        // view layer, which clears `seeking` (the comp drag
+                        // rides `LaneDrag::Hold` under it); a cleared flag
+                        // discards the gesture here with no core write.
+                        if !self.seeking {
+                            self.clear_comp_lane_drag();
+                            return true;
+                        }
+                        let beat = self.arrange_geometry.beat_for_x(event.x as f32);
+                        self.update_comp_lane_drag(beat);
+                        return true;
+                    }
                     if self.panning {
                         let px_per_beat = self.arrange_geometry.px_per_beat;
                         if px_per_beat > 0.0 {
@@ -1008,6 +1279,16 @@ impl HirariAmeApp {
                     }
                 }
                 CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
+                    // Comp-lane swipe commit: exactly one core swipe on a
+                    // live release; a Cancelled press (or an Escape that
+                    // cleared `seeking`) discards with no core write. The
+                    // shared cleanup below still runs (the drag rides
+                    // `LaneDrag::Hold`, so its match arm stays a no-op).
+                    if let Some(drag) = self.take_comp_lane_drag() {
+                        if event.phase == CanvasPointerPhase::Up && self.seeking {
+                            self.commit_comp_lane_drag(drag, &event);
+                        }
+                    }
                     if let Some((x1, y1, x2, y2)) = self.arrange_marquee.take() {
                         if event.phase == CanvasPointerPhase::Up {
                             let (min_x, max_x) = (x1.min(x2), x1.max(x2));

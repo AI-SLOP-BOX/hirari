@@ -19,9 +19,39 @@ pub struct MeasureStart {
     pub number: i32,
 }
 
-/// A single recorded take from the engine's comping snapshot. Region carries
-/// are hidden inside the comping structures; the UI only needs the take id
-/// and span to drive layout.
+/// One segment of the active comp (`current_comp` rows of the engine's
+/// comping snapshot): absolute timeline samples, one owning take, and the
+/// crossfade the boundary keeps. Mirrors the card's segment shape so the
+/// canvas lanes and the card buttons agree on boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct CompSegment {
+    pub take_id: u32,
+    pub start: u64,
+    pub len: u64,
+    #[serde(default)]
+    pub crossfade_samples: u32,
+}
+
+impl CompSegment {
+    pub fn end(&self) -> u64 {
+        self.start.saturating_add(self.len)
+    }
+}
+
+/// One native region carrying a take's audio (`track_id` + `region_id` as
+/// published inside each take row of the snapshot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct CompTakeRegion {
+    pub track_id: u32,
+    pub region_id: u32,
+}
+
+/// A single recorded take from the engine's comping snapshot. `regions`
+/// links the take to the arrangement clips that carry it (the attach seam
+/// for the canvas lanes); `segments` is *not* published per take — the
+/// snapshot carries segments once in `current_comp`, and
+/// [`try_parse_comping_takes`] distributes each segment onto its owning
+/// take so a lane row can highlight exactly its own ranges.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct CompTake {
     pub id: u32,
@@ -30,18 +60,146 @@ pub struct CompTake {
     pub start_sample: u64,
     #[serde(default)]
     pub end_sample: u64,
+    #[serde(default)]
+    pub regions: Vec<CompTakeRegion>,
+    #[serde(default)]
+    pub segments: Vec<CompSegment>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct CompingSnapshot {
     #[serde(default)]
     takes: Vec<CompTake>,
+    #[serde(default)]
+    current_comp: Vec<CompSegment>,
 }
 
 /// Parses `comping_snapshot_json()` once per poll tick, tolerating the
-/// empty-state default (`{"takes":[],"current_comp":[]}`).
+/// empty-state default (`{"takes":[],"current_comp":[]}`). Each
+/// `current_comp` segment is distributed onto the take it names (sorted
+/// by start); segments naming an unknown take drop, matching the core's
+/// audit invariant that every segment's take exists.
 pub fn try_parse_comping_takes(json: &str) -> Result<Vec<CompTake>, serde_json::Error> {
-    serde_json::from_str::<CompingSnapshot>(json).map(|snapshot| snapshot.takes)
+    let mut snapshot = serde_json::from_str::<CompingSnapshot>(json)?;
+    for take in snapshot.takes.iter_mut() {
+        take.segments = snapshot
+            .current_comp
+            .iter()
+            .filter(|segment| segment.take_id == take.id && segment.len > 0)
+            .copied()
+            .collect();
+        take.segments.sort_by_key(|segment| segment.start);
+    }
+    Ok(snapshot.takes)
+}
+
+/// The raw `current_comp` segments of a snapshot (empty on malformed
+/// input), for callers that need every boundary, not per-take rows.
+pub fn parse_comping_segments(json: &str) -> Vec<CompSegment> {
+    serde_json::from_str::<CompingSnapshot>(json)
+        .map(|snapshot| snapshot.current_comp)
+        .unwrap_or_default()
+}
+
+/// Sample range a comp-lane drag commits: the sorted anchor/current beats
+/// converted through the same beat→sample mapping the clip uses, clamped
+/// into the take's span (the core refuses anything outside it). `None`
+/// for a zero-length drag (a click is resolved separately by
+/// [`comp_click_range`]) or an empty take span.
+pub fn comp_drag_range(
+    anchor_beat: f32,
+    current_beat: f32,
+    take_start: u64,
+    take_end: u64,
+    beats_to_samples: impl Fn(f64) -> u64,
+) -> Option<(u64, u64)> {
+    if take_end <= take_start || !anchor_beat.is_finite() || !current_beat.is_finite() {
+        return None;
+    }
+    let a = beats_to_samples(f64::from(anchor_beat.max(0.0)));
+    let b = beats_to_samples(f64::from(current_beat.max(0.0)));
+    let start = a.min(b).max(take_start);
+    let end = a.max(b).min(take_end);
+    (end > start).then_some((start, end))
+}
+
+/// Sample range a lane *click* (press-release without drag) commits —
+/// Cubase lane-click parity, and the card's per-segment SWIPE semantics
+/// narrowed to the click point: from the pressed sample to the next
+/// segment boundary (the smallest segment end past the press, capped by
+/// the take end). `None` when the press sits at/after the last boundary
+/// or outside the take span.
+pub fn comp_click_range(
+    press_beat: f32,
+    segments: &[CompSegment],
+    take_start: u64,
+    take_end: u64,
+    beats_to_samples: impl Fn(f64) -> u64,
+) -> Option<(u64, u64)> {
+    if take_end <= take_start || !press_beat.is_finite() {
+        return None;
+    }
+    let press = beats_to_samples(f64::from(press_beat.max(0.0)));
+    if press < take_start || press >= take_end {
+        return None;
+    }
+    let end = segments
+        .iter()
+        .map(CompSegment::end)
+        .filter(|end| *end > press)
+        .min()
+        .map(|end| end.min(take_end))?;
+    (end > press).then_some((press, end))
+}
+
+/// Crossfade a swipe should carry: the segment containing `start` owns the
+/// boundary character (the card passes its clicked segment's crossfade);
+/// failing that, the first overlapping segment; failing that, none. The
+/// core refuses a crossfade longer than the range, so cap it here.
+pub fn comp_crossfade_for_range(segments: &[CompSegment], start: u64, end: u64) -> u32 {
+    if end <= start {
+        return 0;
+    }
+    let covering = segments
+        .iter()
+        .find(|segment| start >= segment.start && start < segment.end())
+        .or_else(|| {
+            segments
+                .iter()
+                .find(|segment| segment.start < end && segment.end() > start)
+        });
+    let cap = (end - start).min(u64::from(u32::MAX)) as u32;
+    covering.map_or(0, |segment| segment.crossfade_samples.min(cap))
+}
+
+/// Whether `[start, end)` already belongs entirely to `take_id` (the
+/// card disables those SWIPE buttons; the canvas gesture no-ops instead
+/// of recording a history entry that changes nothing).
+pub fn comp_range_fully_owned(
+    segments: &[CompSegment],
+    take_id: u32,
+    start: u64,
+    end: u64,
+) -> bool {
+    if end <= start {
+        return true;
+    }
+    let mut cursor = start;
+    let mut owned: Vec<&CompSegment> = segments
+        .iter()
+        .filter(|segment| segment.take_id == take_id && segment.len > 0)
+        .collect();
+    owned.sort_by_key(|segment| segment.start);
+    for segment in owned {
+        if segment.start > cursor {
+            break;
+        }
+        cursor = cursor.max(segment.end());
+        if cursor >= end {
+            return true;
+        }
+    }
+    cursor >= end
 }
 
 pub fn parse_comping_takes(json: &str) -> Vec<CompTake> {
@@ -164,6 +322,15 @@ pub struct ArrangeClip {
     /// project rate to get source frames per timeline frame.
     #[serde(default)]
     pub source_sample_rate: f64,
+    /// Comp takes whose regions include this clip, with their comp
+    /// segments attached. The layout JSON carries no comping, so the
+    /// parser leaves this empty and the refresh path attaches the
+    /// snapshot takes via [`attach_comp_takes`]; the arrange canvas
+    /// draws one sub-lane per take inside the clip and hit-tests the
+    /// drag-to-swipe gesture against them. Empty means no comp exists
+    /// for this clip and no lane gesture can engage.
+    #[serde(default)]
+    pub comp_takes: Vec<CompTake>,
 }
 
 /// Source frames per timeline frame for hitpoint conversion:
@@ -400,6 +567,61 @@ pub fn attach_track_visuals(
             track.color = rgb;
         }
         track.hidden = row.hidden;
+    }
+}
+
+/// Attaches the comping snapshot's takes (each already carrying its
+/// `current_comp` segments, see [`try_parse_comping_takes`]) onto the
+/// clips they comp, mirroring [`attach_track_visuals`]: the layout JSON
+/// carries no comping, so the refresh path reads
+/// `comping_snapshot_json()` once and merges it here. Every clip resets
+/// first, so a take removed in the engine clears its stale sub-lanes.
+/// Takes are sorted by id for stable lane order.
+///
+/// A take attaches to a clip when one of its regions sits on the same
+/// track and that region's own clip overlaps this clip in beats: the
+/// takes of one comp are sibling regions over the same span (each take
+/// carries its own region), so the sub-lanes belong to the whole
+/// overlapped span, not to the single region a take happens to name.
+/// A region id with no parsed clip on the track attaches nowhere.
+pub fn attach_comp_takes(tracks: &mut [ArrangeTrack], takes: &[CompTake]) {
+    for track in tracks.iter_mut() {
+        // Region spans on this track, keyed by region id, for overlap.
+        let spans: Vec<(u32, f32, f32)> = track
+            .clips
+            .iter()
+            .filter(|clip| clip.id > 0)
+            .map(|clip| {
+                (
+                    clip.id as u32,
+                    clip.start_beat,
+                    clip.start_beat + clip.length_beats.max(0.0),
+                )
+            })
+            .collect();
+        for clip in track.clips.iter_mut() {
+            if clip.midi || clip.id <= 0 {
+                clip.comp_takes.clear();
+                continue;
+            }
+            let clip_end = clip.start_beat + clip.length_beats.max(0.0);
+            let mut attached: Vec<CompTake> = takes
+                .iter()
+                .filter(|take| {
+                    take.regions.iter().any(|region| {
+                        region.track_id == track.id
+                            && spans.iter().any(|(region_id, start, end)| {
+                                *region_id == region.region_id
+                                    && *start < clip_end
+                                    && clip.start_beat < *end
+                            })
+                    })
+                })
+                .cloned()
+                .collect();
+            attached.sort_by_key(|take| take.id);
+            clip.comp_takes = attached;
+        }
     }
 }
 
@@ -924,6 +1146,8 @@ pub fn try_parse_arrange_tracks_with_hitpoints(
                                 .unwrap_or_default(),
                             source_offset: region.source_offset,
                             source_sample_rate: region.source_sample_rate,
+                            // Bridge-side snapshot only; attached at refresh.
+                            comp_takes: Vec::new(),
                         }
                     })
                     .collect();
@@ -1123,3 +1347,198 @@ pub const ARRANGE_ZOOM_MAX: f32 = 8.0;
 #[path = "arrange_canvas_model.rs"]
 mod canvas_model;
 pub use canvas_model::*;
+
+#[cfg(test)]
+mod comp_lane_tests {
+    use super::*;
+
+    fn fixture_snapshot() -> &'static str {
+        r#"{"takes":[
+            {"id":1,"name":"A","start_sample":0,"end_sample":4800,"regions":[{"track_id":7,"region_id":11}]},
+            {"id":2,"name":"B","start_sample":0,"end_sample":4800,"regions":[{"track_id":7,"region_id":12}]}
+        ],"current_comp":[
+            {"take_id":1,"start":0,"len":2400,"crossfade_samples":120},
+            {"take_id":1,"start":2400,"len":2400,"crossfade_samples":240}
+        ]}"#
+    }
+
+    #[test]
+    fn comping_snapshot_distributes_segments_and_regions_onto_takes() {
+        let takes = try_parse_comping_takes(fixture_snapshot()).expect("fixture parses");
+        assert_eq!(takes.len(), 2);
+        assert_eq!(
+            takes[0].regions,
+            vec![CompTakeRegion {
+                track_id: 7,
+                region_id: 11
+            }]
+        );
+        assert_eq!(
+            takes[0].segments,
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 2400,
+                    crossfade_samples: 120
+                },
+                CompSegment {
+                    take_id: 1,
+                    start: 2400,
+                    len: 2400,
+                    crossfade_samples: 240
+                },
+            ]
+        );
+        assert!(takes[1].segments.is_empty());
+        // The raw segment list keeps every boundary for click ranges.
+        assert_eq!(parse_comping_segments(fixture_snapshot()).len(), 2);
+        assert!(parse_comping_segments("not json").is_empty());
+    }
+
+    #[test]
+    fn attach_comp_takes_links_by_region_and_resets_stale_rows() {
+        let takes = try_parse_comping_takes(fixture_snapshot()).expect("fixture parses");
+        let clip = |id: i32, start_beat: f32| ArrangeClip {
+            id,
+            name: String::new(),
+            start_beat,
+            length_beats: 4.0,
+            midi: false,
+            midi_onsets: None,
+            sync_group: 0,
+            trim_start: 0.0,
+            trim_end: 1.0,
+            reverse: false,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            gain: 1.0,
+            pitch_semitones: 0.0,
+            loop_count: 1,
+            muted: false,
+            locked: false,
+            warp_markers: Vec::new(),
+            source_length: 0,
+            hitpoints: Vec::new(),
+            source_offset: 0,
+            source_sample_rate: 0.0,
+            comp_takes: vec![takes[0].clone()],
+        };
+        let mut tracks = vec![ArrangeTrack {
+            id: 7,
+            name: "Vox".into(),
+            kind: "Audio".into(),
+            color: track_color(0),
+            clips: vec![clip(11, 0.0), clip(99, 8.0)],
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            record_armed: false,
+            phase_inverted: false,
+            delay_samples: 0,
+            expression_map: Vec::new(),
+            plugin_types: Vec::new(),
+            plugin_bypass: Vec::new(),
+            volume_automation: Vec::new(),
+            pan_automation: Vec::new(),
+            plugin_automation: Vec::new(),
+            visual_color: None,
+            hidden: false,
+        }];
+        attach_comp_takes(&mut tracks, &takes);
+        let first = &tracks[0].clips[0];
+        // Take 1's region 11 is this clip; take 2's region 12 has no
+        // parsed clip here, so only take 1 (with its segments) attaches.
+        assert_eq!(first.comp_takes.len(), 1);
+        assert_eq!(first.comp_takes[0].id, 1);
+        assert_eq!(first.comp_takes[0].segments.len(), 2);
+        // The far clip overlaps no take region: stale preset row cleared.
+        assert!(tracks[0].clips[1].comp_takes.is_empty());
+        // Re-attaching an empty snapshot clears everything.
+        attach_comp_takes(&mut tracks, &[]);
+        assert!(tracks[0].clips[0].comp_takes.is_empty());
+    }
+
+    #[test]
+    fn comp_lane_drag_and_click_ranges_clamp_and_expand() {
+        let to_samples = |beat: f64| (beat * 2400.0) as u64;
+        let segments = vec![
+            CompSegment {
+                take_id: 1,
+                start: 0,
+                len: 2400,
+                crossfade_samples: 120,
+            },
+            CompSegment {
+                take_id: 1,
+                start: 2400,
+                len: 2400,
+                crossfade_samples: 240,
+            },
+        ];
+        // Right-to-left drag sorts the ends (1 beat..2 beats).
+        assert_eq!(
+            comp_drag_range(2.0, 1.0, 0, 4800, to_samples),
+            Some((2400, 4800))
+        );
+        // Drag ends clamp into the take span.
+        assert_eq!(
+            comp_drag_range(0.5, 9.0, 1200, 3600, to_samples),
+            Some((1200, 3600))
+        );
+        // Zero-length drag has no range (the canvas treats it as a click).
+        assert_eq!(comp_drag_range(1.0, 1.0, 0, 4800, to_samples), None);
+        // Click mid-segment assigns press..next boundary, card parity.
+        assert_eq!(
+            comp_click_range(0.25, &segments, 0, 4800, to_samples),
+            Some((600, 2400))
+        );
+        assert_eq!(
+            comp_click_range(1.5, &segments, 0, 4800, to_samples),
+            Some((3600, 4800))
+        );
+        // Click at the comp end has no following boundary.
+        assert_eq!(comp_click_range(2.0, &segments, 0, 4800, to_samples), None);
+        // Crossfade comes from the segment containing the range start,
+        // capped to the range length the core will accept.
+        assert_eq!(comp_crossfade_for_range(&segments, 2500, 4800), 240);
+        assert_eq!(comp_crossfade_for_range(&segments, 100, 200), 100);
+        assert_eq!(comp_crossfade_for_range(&segments, 4800, 4800), 0);
+        // Already-owned ranges are no-ops, partial ranges are not.
+        assert!(comp_range_fully_owned(&segments, 1, 0, 4800));
+        assert!(comp_range_fully_owned(&segments, 1, 100, 200));
+        assert!(!comp_range_fully_owned(&segments, 2, 0, 4800));
+        assert!(comp_range_fully_owned(&segments, 1, 2000, 2600));
+    }
+
+    #[test]
+    fn comp_take_rows_partition_the_clip_body_and_gate_short_rows() {
+        // One 376px lane: the clip body caps at 42px, so two takes get
+        // 21px rows and a press lands on exactly one of them.
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 128.0, 1, 1.0, 0.0);
+        let (lane_top, lane_height) = geometry.clip_lane(0, false, false);
+        let rows = geometry.comp_take_rows(lane_top, lane_height, 2);
+        assert_eq!(rows.len(), 2);
+        assert!((rows[0].1 - 21.0).abs() < 0.01);
+        assert!((rows[1].0 - (rows[0].0 + rows[0].1)).abs() < 0.01);
+        let y0 = rows[0].0 + rows[0].1 / 2.0;
+        let y1 = rows[1].0 + rows[1].1 / 2.0;
+        assert_eq!(geometry.comp_take_at(lane_top, lane_height, 2, y0), Some(0));
+        assert_eq!(geometry.comp_take_at(lane_top, lane_height, 2, y1), Some(1));
+        assert_eq!(
+            geometry.comp_take_at(lane_top, lane_height, 2, lane_top),
+            None
+        );
+        // A 16px body split three ways drops below the 8px hit-test floor.
+        assert_eq!(
+            geometry.comp_take_at(lane_top, 20.0, 3, lane_top + 8.0),
+            None
+        );
+        assert_eq!(geometry.comp_take_at(lane_top, lane_height, 0, y0), None);
+    }
+}

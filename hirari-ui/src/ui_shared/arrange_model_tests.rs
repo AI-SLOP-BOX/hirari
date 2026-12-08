@@ -389,6 +389,7 @@ fn clip_at_finds_clip_under_point() {
                 hitpoints: Vec::new(),
                 source_offset: 0,
                 source_sample_rate: 0.0,
+                comp_takes: Vec::new(),
 
                 gain: 1.0,
             },
@@ -419,6 +420,7 @@ fn clip_at_finds_clip_under_point() {
                 hitpoints: Vec::new(),
                 source_offset: 0,
                 source_sample_rate: 0.0,
+                comp_takes: Vec::new(),
 
                 gain: 1.0,
             },
@@ -549,6 +551,7 @@ fn trim_edge_only_on_wide_clip_edges() {
         hitpoints: Vec::new(),
         source_offset: 0,
         source_sample_rate: 0.0,
+        comp_takes: Vec::new(),
         gain: 1.0,
     };
     assert_eq!(trim_edge_at(&geometry, &clip, 137.0), Some(TrimEdge::Left));
@@ -788,6 +791,7 @@ fn last_clip_end_spans_all_lanes() {
                 hitpoints: Vec::new(),
                 source_offset: 0,
                 source_sample_rate: 0.0,
+                comp_takes: Vec::new(),
 
                 gain: 1.0,
             }],
@@ -839,6 +843,7 @@ fn last_clip_end_spans_all_lanes() {
                 hitpoints: Vec::new(),
                 source_offset: 0,
                 source_sample_rate: 0.0,
+                comp_takes: Vec::new(),
 
                 gain: 1.0,
             }],
@@ -897,6 +902,7 @@ fn clip_fade_handles_hit_only_at_the_boundary() {
         hitpoints: Vec::new(),
         source_offset: 0,
         source_sample_rate: 0.0,
+        comp_takes: Vec::new(),
         pitch_semitones: 0.0,
     };
     let (clip_x, clip_y, clip_width, _) =

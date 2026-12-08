@@ -1435,6 +1435,114 @@ impl HirariAmeApp {
                         scene.fill(Fill::NonZero, Affine::IDENTITY, handle_color, None, &handle);
                     }
                 }
+                // Comp take sub-lanes: one row per take inside the clip
+                // body (the same partition `comp_take_at` hit-tests, so
+                // paint and gesture cannot drift). Rows always paint at
+                // the partitioned height; the drag gesture engages only
+                // when rows clear the 8px floor. Each row's base is the
+                // track color darkened (alternating by row), the ranges
+                // the active comp already assigns to that take are filled
+                // lightened on their own row, and a live swipe drag paints
+                // its working range steel-blue on the grabbed take's row.
+                if !clip.midi && !clip.comp_takes.is_empty() {
+                    let rows = geometry.comp_take_rows(
+                        clip_lane_top,
+                        clip_lane_height,
+                        clip.comp_takes.len(),
+                    );
+                    let comp_drag = self
+                        .comp_lane_drag()
+                        .filter(|drag| drag.track_id == track.id && drag.clip_id == clip.id);
+                    for (row_index, ((row_top, row_height), take)) in
+                        rows.iter().zip(clip.comp_takes.iter()).enumerate()
+                    {
+                        let row_y = y0 + f64::from(*row_top);
+                        let row_h = f64::from(*row_height);
+                        let shade = if row_index % 2 == 0 { 0.45 } else { 0.62 };
+                        let base = Rect::new(
+                            clip_x,
+                            row_y,
+                            clip_x + clip_width,
+                            row_y + (row_h - 1.0).max(1.0),
+                        );
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            Color::from_rgba8(
+                                (f32::from(track.color[0]) * shade) as u8,
+                                (f32::from(track.color[1]) * shade) as u8,
+                                (f32::from(track.color[2]) * shade) as u8,
+                                if clip.muted { 90 } else { 165 },
+                            ),
+                            None,
+                            &base,
+                        );
+                        // The take's own comp ranges, lightened on its row.
+                        if let Some(core) = self.core.as_ref() {
+                            for segment in &take.segments {
+                                let seg_x1 =
+                                    x_for_beat(core.samples_to_beats(segment.start) as f32)
+                                        .clamp(clip_x, clip_x + clip_width);
+                                let seg_x2 =
+                                    x_for_beat(core.samples_to_beats(segment.end()) as f32)
+                                        .clamp(clip_x, clip_x + clip_width);
+                                if seg_x2 - seg_x1 < 1.0 {
+                                    continue;
+                                }
+                                let seg_rect = Rect::new(
+                                    seg_x1,
+                                    row_y,
+                                    seg_x2,
+                                    row_y + (row_h - 1.0).max(1.0),
+                                );
+                                scene.fill(
+                                    Fill::NonZero,
+                                    Affine::IDENTITY,
+                                    Color::from_rgba8(
+                                        (f32::from(track.color[0]) * 0.82 + 48.0).min(255.0) as u8,
+                                        (f32::from(track.color[1]) * 0.82 + 48.0).min(255.0) as u8,
+                                        (f32::from(track.color[2]) * 0.82 + 48.0).min(255.0) as u8,
+                                        if clip.muted { 105 } else { 205 },
+                                    ),
+                                    None,
+                                    &seg_rect,
+                                );
+                            }
+                        }
+                        // Live swipe range on the grabbed take's row.
+                        if let Some(drag) = &comp_drag {
+                            if drag.take_index == row_index {
+                                let drag_x1 = x_for_beat(drag.anchor_beat.min(drag.current_beat))
+                                    .clamp(clip_x, clip_x + clip_width);
+                                let drag_x2 = x_for_beat(drag.anchor_beat.max(drag.current_beat))
+                                    .clamp(clip_x, clip_x + clip_width);
+                                if drag_x2 > drag_x1 {
+                                    let steel_blue = Color::from_rgba8(76, 138, 190, 215);
+                                    let drag_rect = Rect::new(
+                                        drag_x1,
+                                        row_y,
+                                        drag_x2,
+                                        row_y + (row_h - 1.0).max(1.0),
+                                    );
+                                    scene.fill(
+                                        Fill::NonZero,
+                                        Affine::IDENTITY,
+                                        steel_blue,
+                                        None,
+                                        &drag_rect,
+                                    );
+                                    scene.stroke(
+                                        &Stroke::new(1.2),
+                                        Affine::IDENTITY,
+                                        Color::from_rgba8(140, 190, 235, 240),
+                                        None,
+                                        &drag_rect,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 // Warp markers: diamonds pinned at each marker's timeline
                 // position (source anchors from the engine map). Shown
                 // whenever the clip carries markers; the warp tool makes
@@ -3680,5 +3788,391 @@ mod navigation_tests {
         // Fade-out mirrors the curve: gain at zone progress t is shape(1-t).
         assert!((fade_curve_shape(1.0 - 0.25, 3) - 0.923_879_5).abs() <= 1.0e-6);
         assert!((fade_curve_shape(1.0 - 0.75, 2) - 0.0625).abs() <= 1.0e-6);
+    }
+
+    // --- Comp-lane drag-to-swipe (canvas path) ---------------------------
+    //
+    // The card's SWIPE buttons shipped the core range API; these tests
+    // drive the same commit through the arrange canvas gesture
+    // (press a take row, drag, release) on a two-take fixture.
+
+    fn comp_lane_write_wav(path: &std::path::Path, frames: u32, sample: i16) {
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, &wav).expect("fixture wav must be writable");
+    }
+
+    fn comp_lane_fixture_dir(label: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "hirari-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("fixture directory must be writable");
+        directory
+    }
+
+    fn comp_lane_region_ids(core: &HirariCore, track_id: u32) -> Vec<u32> {
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        layout
+            .as_array()
+            .expect("layout is an array")
+            .iter()
+            .find(|track| track["id"].as_u64() == Some(u64::from(track_id)))
+            .and_then(|track| track["regions"].as_array())
+            .map(|regions| {
+                regions
+                    .iter()
+                    .filter_map(|region| region["id"].as_u64().map(|id| id as u32))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn comp_lane_audio_sample(core: &HirariCore, track_id: u32, region_id: u32, frame: u64) -> f32 {
+        let response = core.ara2_read_region_audio_json(track_id, region_id, frame, 1, 1);
+        let value: serde_json::Value = serde_json::from_str(&response).expect("ara2 read response");
+        value["samples"][0].as_f64().unwrap_or(f64::NAN) as f32
+    }
+
+    /// Seeds two 96000-sample takes (constant +0.25 / -0.25) over one
+    /// track with the comp entirely on take 1, so a canvas swipe's range
+    /// is observable in segments and flattened audio. Returns the track.
+    fn comp_lane_seed(core: &HirariCore, directory: &std::path::Path) -> u32 {
+        assert!(core.apply_audio_config(48_000, 512));
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let mut region_ids = Vec::new();
+        for (index, sample) in [(1u32, 8192i16), (2u32, -8192i16)] {
+            let wav = directory.join(format!("comp-lane-take-{index}.wav"));
+            comp_lane_write_wav(&wav, 96_000, sample);
+            assert!(core.add_region(track, wav.to_str().expect("wav path"), 0.0));
+            let known: std::collections::HashSet<u64> =
+                region_ids.iter().map(|id| u64::from(*id)).collect();
+            let layout: serde_json::Value =
+                serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+            let region_id = layout
+                .as_array()
+                .expect("layout is an array")
+                .iter()
+                .find(|entry| entry["id"].as_u64() == Some(u64::from(track)))
+                .and_then(|entry| entry["regions"].as_array())
+                .expect("track regions")
+                .iter()
+                .filter_map(|region| region["id"].as_u64())
+                .find(|id| !known.contains(id))
+                .expect("imported region must appear in layout");
+            region_ids.push(region_id as u32);
+        }
+        assert!(core.register_comp_take_with_regions(
+            1,
+            "Lane Take 1",
+            0,
+            96_000,
+            vec![hirari_core_bridge::comping::TakeRegion {
+                track_id: track,
+                region_id: region_ids[0],
+            }],
+        ));
+        assert!(core.register_comp_take_with_regions(
+            2,
+            "Lane Take 2",
+            0,
+            96_000,
+            vec![hirari_core_bridge::comping::TakeRegion {
+                track_id: track,
+                region_id: region_ids[1],
+            }],
+        ));
+        assert!(core.set_comp_segments(&[(1, 0, 48_000, 0), (1, 48_000, 48_000, 0)]));
+        // Separate the swipe's comping-history entry from the seeding
+        // entries (same grouping caveat as the card test).
+        assert!(core.set_track_name(track, "Comp Lane Fixture"));
+        track
+    }
+
+    fn comp_lane_segments(core: &HirariCore) -> Vec<crate::ui_shared::arrange_model::CompSegment> {
+        crate::ui_shared::arrange_model::parse_comping_segments(&core.comping_snapshot_json())
+    }
+
+    /// Canvas point for a beat on take row 2 of the fixture clip.
+    fn comp_lane_point(app: &HirariAmeApp, track_id: u32, beat: f64) -> (f64, f64) {
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane = tracks
+            .iter()
+            .position(|track| track.id == track_id)
+            .unwrap();
+        let clip = tracks[lane]
+            .clips
+            .iter()
+            .find(|clip| !clip.comp_takes.is_empty())
+            .expect("fixture clip must carry comp takes after refresh");
+        assert_eq!(clip.comp_takes.len(), 2);
+        let geometry = arrange_canvas_geometry(
+            1100.0,
+            900.0,
+            app.timeline_end_beats.get(),
+            tracks.len(),
+            1.0,
+            0.0,
+        );
+        let (lane_top, lane_height) =
+            geometry.clip_lane(lane, tracks[lane].has_mixed_clips(), clip.midi);
+        let rows = geometry.comp_take_rows(lane_top, lane_height, clip.comp_takes.len());
+        assert!(
+            rows[1].1 >= 8.0,
+            "fixture rows must be hit-testable: {rows:?}"
+        );
+        (
+            f64::from(geometry.x_for_beat(beat as f32)),
+            f64::from(rows[1].0 + rows[1].1 / 2.0),
+        )
+    }
+
+    fn comp_lane_app() -> (
+        HirariAmeApp,
+        std::rc::Rc<HirariCore>,
+        std::path::PathBuf,
+        u32,
+    ) {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let directory = comp_lane_fixture_dir("comp-lane");
+        let track = comp_lane_seed(&core, &directory);
+        app.refresh_arrange_state(&core);
+        app.arrange_geometry = arrange_canvas_geometry(
+            1100.0,
+            900.0,
+            app.timeline_end_beats.get(),
+            visible_arrange_tracks(app.tracks.get()).len(),
+            1.0,
+            0.0,
+        );
+        (app, core, directory, track)
+    }
+
+    #[test]
+    fn comp_lane_drag_swipe_commits_one_range_through_the_canvas() {
+        let (mut app, core, directory, track) = comp_lane_app();
+        let seed_region_ids = comp_lane_region_ids(&core, track);
+
+        // Press take 2's row at beat 1 (sample 24000), drag to beat 3
+        // (sample 72000), release: one swipe of 24000..72000 to take 2.
+        let (x1, y) = comp_lane_point(&app, track, 1.0);
+        let (x2, _) = comp_lane_point(&app, track, 3.0);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x1, y)));
+        let drag = app
+            .comp_lane_drag()
+            .expect("comp row press must arm the swipe drag");
+        assert_eq!(drag.take_id, 2);
+        assert_eq!(drag.take_index, 1);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Moved, x2, y)));
+        let drag = app.comp_lane_drag().expect("drag must stay live on move");
+        assert!(
+            (drag.current_beat - 3.0).abs() < 0.01,
+            "drag beat: {}",
+            drag.current_beat
+        );
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Up, x2, y)));
+        assert!(app.comp_lane_drag().is_none());
+        assert_eq!(
+            app.status.get().as_str(),
+            "COMP SWIPE: TAKE #2 24000..72000"
+        );
+        use crate::ui_shared::arrange_model::CompSegment;
+        assert_eq!(
+            comp_lane_segments(&core),
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 24_000,
+                    crossfade_samples: 0
+                },
+                CompSegment {
+                    take_id: 2,
+                    start: 24_000,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+                CompSegment {
+                    take_id: 1,
+                    start: 72_000,
+                    len: 24_000,
+                    crossfade_samples: 0
+                },
+            ],
+            "only the swiped range retakes; the rest stays on take 1"
+        );
+
+        // Flattened audio follows the swipe: take 1 outside, take 2 inside.
+        assert_eq!(core.flatten_comp_to_region(0, None), Some(96_000));
+        let flattened_id = comp_lane_region_ids(&core, track)
+            .into_iter()
+            .find(|id| !seed_region_ids.contains(id))
+            .expect("flattened region must be present");
+        for (frame, expected) in [(0u64, 0.25f32), (30_000, -0.25), (90_000, 0.25)] {
+            let sample = comp_lane_audio_sample(&core, track, flattened_id, frame);
+            assert!(
+                (sample - expected).abs() < 0.01,
+                "frame {frame} must render {expected}, got {sample}"
+            );
+        }
+
+        // One undo removes the flatten, the next restores pre-swipe segments.
+        core.undo();
+        assert_eq!(comp_lane_region_ids(&core, track).len(), 2);
+        core.undo();
+        assert_eq!(
+            comp_lane_segments(&core),
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+                CompSegment {
+                    take_id: 1,
+                    start: 48_000,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn comp_lane_click_assigns_from_press_to_next_boundary() {
+        let (mut app, core, directory, track) = comp_lane_app();
+
+        // Press-release (no drag) on take 2's row at beat 2.5 (sample
+        // 60000): assigns 60000..96000, from the press to the next
+        // segment boundary. (Beat 3.5 would sit inside the right trim
+        // edge zone, which deliberately outranks the lane gesture.)
+        let (x, y) = comp_lane_point(&app, track, 2.5);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x, y)));
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Up, x, y)));
+        assert_eq!(
+            app.status.get().as_str(),
+            "COMP SWIPE: TAKE #2 60000..96000"
+        );
+        use crate::ui_shared::arrange_model::CompSegment;
+        assert_eq!(
+            comp_lane_segments(&core),
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+                CompSegment {
+                    take_id: 1,
+                    start: 48_000,
+                    len: 12_000,
+                    crossfade_samples: 0
+                },
+                CompSegment {
+                    take_id: 2,
+                    start: 60_000,
+                    len: 36_000,
+                    crossfade_samples: 0
+                },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn comp_lane_gesture_while_locked_never_commits() {
+        let (mut app, core, directory, track) = comp_lane_app();
+        app.arrange_locked.set(true);
+
+        let (x1, y) = comp_lane_point(&app, track, 1.0);
+        let (x2, _) = comp_lane_point(&app, track, 3.0);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x1, y)));
+        assert_eq!(app.status.get().as_str(), "COMP SWIPE: ARRANGE LOCKED");
+        assert!(
+            app.comp_lane_drag().is_none(),
+            "locked press must not arm a drag"
+        );
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Moved, x2, y)));
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Up, x2, y)));
+        use crate::ui_shared::arrange_model::CompSegment;
+        assert_eq!(
+            comp_lane_segments(&core),
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+                CompSegment {
+                    take_id: 1,
+                    start: 48_000,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+            ],
+            "locked lane gesture must not rewrite any segment"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn comp_lane_cancelled_drag_commits_nothing() {
+        let (mut app, core, directory, track) = comp_lane_app();
+
+        let (x1, y) = comp_lane_point(&app, track, 1.0);
+        let (x2, _) = comp_lane_point(&app, track, 3.0);
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Down, x1, y)));
+        assert!(app.comp_lane_drag().is_some());
+        assert!(app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Moved, x2, y)));
+        assert!(
+            app.on_canvas_pointer_event("arrange", pointer(CanvasPointerPhase::Cancelled, x2, y))
+        );
+        assert!(app.comp_lane_drag().is_none());
+        use crate::ui_shared::arrange_model::CompSegment;
+        assert_eq!(
+            comp_lane_segments(&core),
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+                CompSegment {
+                    take_id: 1,
+                    start: 48_000,
+                    len: 48_000,
+                    crossfade_samples: 0
+                },
+            ],
+            "a cancelled swipe must not rewrite any segment"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

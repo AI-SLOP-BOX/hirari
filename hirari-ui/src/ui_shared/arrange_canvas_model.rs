@@ -2,6 +2,12 @@
 //! geometry and note lookup tables; split out of arrange_model.rs.
 use super::*;
 
+/// Minimum comp-take row height (px) for the drag-to-swipe gesture to
+/// engage. Rows are always *drawn* (see
+/// [`ArrangeCanvasGeometry::comp_take_rows`]); below this height they
+/// are paint-only and presses keep their clip meaning.
+pub const COMP_TAKE_MIN_ROW_PX: f32 = 8.0;
+
 /// timeline into the slot (the FIT zoom); higher zoom shows a
 /// window of it scrolled by `scroll_beats`. The draw step stays a pure
 /// function of this struct.
@@ -64,6 +70,61 @@ impl ArrangeCanvasGeometry {
         } else {
             (top, self.lane_height)
         }
+    }
+
+    /// Sub-lane rows for a clip's comp takes inside its clip body:
+    /// `(top, height)` in canvas-local pixels, one row per take in take
+    /// order, partitioning the same centered body rect the painter and
+    /// [`clip_body_rect`] use (`(lane_height - 4).clamp(2, 42)`).
+    /// Rows are drawn at whatever height the partition yields — a lane
+    /// too short for the take count still paints hairline rows — but
+    /// the drag gesture hit-tests only rows at least
+    /// [`COMP_TAKE_MIN_ROW_PX`] tall (see [`Self::comp_take_at`]), so a
+    /// squashed lane stays a plain clip instead of a minefield.
+    pub fn comp_take_rows(
+        &self,
+        lane_top: f32,
+        lane_height: f32,
+        take_count: usize,
+    ) -> Vec<(f32, f32)> {
+        if take_count == 0
+            || !lane_top.is_finite()
+            || !lane_height.is_finite()
+            || lane_height <= 0.0
+        {
+            return Vec::new();
+        }
+        let body_height = (lane_height - 4.0).clamp(2.0, 42.0);
+        let body_top = lane_top + (lane_height - body_height) / 2.0;
+        let row_height = body_height / take_count as f32;
+        (0..take_count)
+            .map(|index| (body_top + index as f32 * row_height, row_height))
+            .collect()
+    }
+
+    /// Index of the comp-take row under canvas-local `y`, or `None` when
+    /// no take row is there — or when the rows are shorter than
+    /// [`COMP_TAKE_MIN_ROW_PX`], in which case the press must fall
+    /// through to the ordinary clip gestures (move/trim/select).
+    pub fn comp_take_at(
+        &self,
+        lane_top: f32,
+        lane_height: f32,
+        take_count: usize,
+        y: f32,
+    ) -> Option<usize> {
+        if !y.is_finite() {
+            return None;
+        }
+        let rows = self.comp_take_rows(lane_top, lane_height, take_count);
+        if rows
+            .first()
+            .is_some_and(|(_, height)| *height < COMP_TAKE_MIN_ROW_PX)
+        {
+            return None;
+        }
+        rows.iter()
+            .position(|(top, height)| y >= *top && y < top + height)
     }
 
     pub fn midi_pencil_pitch(&self, lane: usize, track: &ArrangeTrack, y: f32) -> Option<u8> {
