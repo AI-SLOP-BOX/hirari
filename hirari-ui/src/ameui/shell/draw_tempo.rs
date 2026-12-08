@@ -5,6 +5,14 @@ use crate::ameui::*;
 
 pub(in crate::ameui) const TEMPO_GRAPH_HEIGHT: f32 = 128.0;
 
+/// Transport status text for a tempo-event position at `bpm`/`beat`.
+/// One format shared by the live drag readout (pointer Moved) and the
+/// pointer-up confirmation, so dragging shows the values it will
+/// commit to.
+fn tempo_drag_readout(bpm: f64, beat: f64) -> String {
+    format!("TEMPO {bpm:.1} BPM @ {beat:.2} BEATS")
+}
+
 pub(in crate::ameui) struct TempoGraphGeometry {
     left: f64,
     top: f64,
@@ -333,6 +341,12 @@ impl HirariAmeApp {
                 }
                 self.tempo_drag = Some((snapped, new_bpm));
                 self.tempo.set(new_bpm.clamp(20.0, 300.0) as f32);
+                // Live readout: same transport status the pointer-up
+                // confirmation uses, updated on every applied move.
+                self.status.set(tempo_drag_readout(
+                    new_bpm.clamp(20.0, 300.0),
+                    snapped.max(0.0),
+                ));
                 true
             }
             CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
@@ -350,10 +364,8 @@ impl HirariAmeApp {
                     .position(|(beat, _, _)| (*beat - orig_beat).abs() < 1.0e-6)
                 {
                     self.tempo_event_selected.set(index as u32);
-                    self.status.set(format!(
-                        "TEMPO {:.1} BPM @ {:.2} BEATS",
-                        events[index].1, events[index].0
-                    ));
+                    self.status
+                        .set(tempo_drag_readout(events[index].1, events[index].0));
                 }
                 true
             }
@@ -401,5 +413,78 @@ mod tests {
             ramp,
             vec![(geometry.x_at_beat(4.0), geometry.y_at_bpm(120.0))]
         );
+    }
+
+    fn pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn tempo_drag_readout_matches_pointer_up_status_format() {
+        assert_eq!(tempo_drag_readout(90.0, 6.0), "TEMPO 90.0 BPM @ 6.00 BEATS");
+    }
+
+    #[test]
+    fn tempo_drag_moved_shows_live_readout() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.set_tempo_event(4.0, 120.0, true));
+        app.timeline_end_beats.set(16.0);
+        app.tempo_graph_bounds = Some((0.0, 0.0, 416.0, 128.0));
+        let geometry = TempoGraphGeometry::local(416.0, 128.0, 16.0);
+
+        // Grab the 4-beat/120 BPM node, then drag it to 6 beats/90 BPM.
+        assert!(app.on_tempo_graph_pointer(pointer(
+            CanvasPointerPhase::Down,
+            geometry.x_at_beat(4.0),
+            geometry.y_at_bpm(120.0)
+        )));
+        assert!(app.on_tempo_graph_pointer(pointer(
+            CanvasPointerPhase::Moved,
+            geometry.x_at_beat(6.0),
+            geometry.y_at_bpm(90.0)
+        )));
+        // The status shows the values being dragged to, live — the
+        // same text pointer-up will confirm.
+        assert_eq!(app.status.get(), "TEMPO 90.0 BPM @ 6.00 BEATS");
+        // The engine keys events by sample position and converts
+        // beat<->samples through the live map, so the stored event's
+        // getter beat can drift a fraction from the dragged-to beat;
+        // the bpm/ramp and the approximate position are the contract.
+        let events: Vec<(f64, f64, bool)> = core
+            .get_tempo_events()
+            .chunks_exact(3)
+            .map(|chunk| (chunk[0], chunk[1], chunk[2] != 0.0))
+            .collect();
+        assert!(
+            events.iter().any(|(beat, bpm, ramp)| *ramp
+                && (*bpm - 90.0).abs() < 1.0e-6
+                && (*beat - 6.0).abs() < 0.5),
+            "dragged event must land near 6 beats at 90 BPM ramp: {events:?}"
+        );
+
+        assert!(app.on_tempo_graph_pointer(pointer(
+            CanvasPointerPhase::Up,
+            geometry.x_at_beat(6.0),
+            geometry.y_at_bpm(90.0)
+        )));
+        assert_eq!(app.status.get(), "TEMPO 90.0 BPM @ 6.00 BEATS");
     }
 }

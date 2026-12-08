@@ -21,6 +21,267 @@ fn bar_snapped_beat(events: &[(f64, u8, u8)], playhead: f64) -> f64 {
     segment_start + ((playhead - segment_start) / bar_len).floor() * bar_len
 }
 
+/// Parses the engine's flat `[beat, bpm, ramp, ...]` tempo stream into
+/// typed events — the same parse the card and the tempo-graph paint
+/// already did inline at each read site.
+fn parse_tempo_events(flat: &[f64]) -> Vec<(f64, f64, bool)> {
+    flat.chunks_exact(3)
+        .map(|chunk| (chunk[0], chunk[1], chunk[2] != 0.0))
+        .collect()
+}
+
+/// The tempo event addressed by the selection index state
+/// (`tempo_event_selected`, shared with the tempo graph), if any. The
+/// index defaults to 0, so with a non-empty map this is effectively
+/// always `Some`; `None` means no selection (empty map / stale index).
+fn selected_tempo_event(events: &[(f64, f64, bool)], selected: u32) -> Option<(f64, f64, bool)> {
+    events.get(selected as usize).copied()
+}
+
+/// What a BPM± press does: nudge the selected event (beat and ramp
+/// preserved, bpm clamped to the engine's 20..=300 range) when the
+/// selection addresses a real event, otherwise the base tempo — the
+/// pre-selection behavior, kept for the no-selection case.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TempoStep {
+    BaseTempo(f32),
+    Event { beat: f64, bpm: f64, ramp: bool },
+}
+
+fn tempo_step(
+    events: &[(f64, f64, bool)],
+    selected: u32,
+    base_tempo: f32,
+    delta: f64,
+) -> TempoStep {
+    match selected_tempo_event(events, selected) {
+        Some((beat, bpm, ramp)) => TempoStep::Event {
+            beat,
+            bpm: (bpm + delta).clamp(20.0, 300.0),
+            ramp,
+        },
+        None => TempoStep::BaseTempo((f64::from(base_tempo) + delta).clamp(20.0, 300.0) as f32),
+    }
+}
+
+/// What the RAMP button does: flip the selected event's ramp in place
+/// (beat/bpm preserved) when a selection exists; only when there is no
+/// selection does it prime the mode for NEW events (`ADD EVT` reads
+/// `tempo_event_ramp`). The new-event priming toggle is the
+/// no-selection behavior, not the only behavior.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RampToggle {
+    FlipEvent { beat: f64, bpm: f64, ramp: bool },
+    PrimeNext(bool),
+}
+
+fn ramp_toggle(events: &[(f64, f64, bool)], selected: u32, priming: bool) -> RampToggle {
+    match selected_tempo_event(events, selected) {
+        Some((beat, bpm, ramp)) => RampToggle::FlipEvent {
+            beat,
+            bpm,
+            ramp: !ramp,
+        },
+        None => RampToggle::PrimeNext(!priming),
+    }
+}
+
+/// One signature edit step, shared by the playhead steppers and the
+/// per-row strip steppers so both surfaces step identically.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SignatureStep {
+    NumDown,
+    NumUp,
+    DenCycle,
+}
+
+fn stepped_signature(numerator: u8, denominator: u8, step: SignatureStep) -> (u8, u8) {
+    match step {
+        SignatureStep::NumDown => (numerator.saturating_sub(1).max(1), denominator),
+        SignatureStep::NumUp => (numerator.saturating_add(1).min(32), denominator),
+        SignatureStep::DenCycle => {
+            const DENOMS: [u8; 6] = [1, 2, 4, 8, 16, 32];
+            let pos = DENOMS.iter().position(|d| *d == denominator).unwrap_or(3);
+            (numerator, DENOMS[(pos + 1) % DENOMS.len()])
+        }
+    }
+}
+
+/// The `(numerator, denominator)` of the signature event exactly at
+/// `beat`, if one exists — the strip rows act at their own beat rather
+/// than the bar-snapped playhead.
+fn signature_event_at(events: &[(f64, u8, u8)], beat: f64) -> Option<(u8, u8)> {
+    events
+        .iter()
+        .find(|(event_beat, _, _)| (*event_beat - beat).abs() < 1.0e-6)
+        .map(|&(_, numerator, denominator)| (numerator, denominator))
+}
+
+/// Index of the signature event active at `playhead` (the last event at
+/// or before it), used to highlight that strip row.
+fn active_signature_index(events: &[(f64, u8, u8)], playhead: f64) -> Option<usize> {
+    events
+        .iter()
+        .rposition(|(beat, _, _)| *beat <= playhead.max(0.0) + 1.0e-6)
+}
+
+/// Applies one [`SignatureStep`] at an exact beat (a strip row's beat):
+/// the current meter is re-read from the engine at press time so
+/// sequential presses never act on stale captured values.
+fn apply_signature_step(
+    core: &HirariCore,
+    beat: f64,
+    step: SignatureStep,
+    status: &ame_ui::app::State<String>,
+) {
+    let events = valid_time_signatures(&core.get_time_signature_events());
+    let Some((num, den)) = signature_event_at(&events, beat) else {
+        return;
+    };
+    let (next_num, next_den) = stepped_signature(num, den, step);
+    if next_num == num && next_den == den {
+        return;
+    }
+    if core.set_time_signature_event(beat, next_num, next_den) {
+        status.set(format!("TS {next_num}/{next_den} @ BAR {beat:.1}"));
+    }
+}
+
+/// Applies a BPM± press: nudges the selected tempo event when the
+/// selection addresses one (base tempo untouched), otherwise writes
+/// the base tempo. Events/selection are read at press time so graph
+/// edits made since the view was built are honored.
+fn apply_tempo_step(
+    core: &HirariCore,
+    selected: &ame_ui::app::State<u32>,
+    base_tempo: &ame_ui::app::State<f32>,
+    delta: f64,
+    status: &ame_ui::app::State<String>,
+) {
+    let events = parse_tempo_events(&core.get_tempo_events());
+    match tempo_step(&events, selected.get(), base_tempo.get(), delta) {
+        TempoStep::Event { beat, bpm, ramp } => {
+            let report = status.clone();
+            if engine_checked(
+                core.set_tempo_event(beat, bpm, ramp),
+                "Set tempo event",
+                move |msg| report.set(msg),
+            ) {
+                status.set(format!("TEMPO {bpm:.1} BPM @ {beat:.2} BEATS"));
+            }
+        }
+        TempoStep::BaseTempo(next) => {
+            let report = status.clone();
+            engine_checked(core.set_tempo(next), "Set tempo", move |msg| {
+                report.set(msg)
+            });
+        }
+    }
+}
+
+/// Applies the RAMP toggle: flips the selected event's ramp in place
+/// when a selection exists; otherwise primes the mode for NEW events
+/// (`tempo_event_ramp`, read by ADD EVT).
+fn apply_ramp_toggle(
+    core: &HirariCore,
+    selected: &ame_ui::app::State<u32>,
+    priming: &ame_ui::app::State<bool>,
+    status: &ame_ui::app::State<String>,
+) {
+    let events = parse_tempo_events(&core.get_tempo_events());
+    match ramp_toggle(&events, selected.get(), priming.get()) {
+        RampToggle::FlipEvent { beat, bpm, ramp } => {
+            let report = status.clone();
+            if engine_checked(
+                core.set_tempo_event(beat, bpm, ramp),
+                "Set tempo event",
+                move |msg| report.set(msg),
+            ) {
+                status.set(format!(
+                    "TEMPO {bpm:.1} BPM @ {beat:.2} BEATS {}",
+                    if ramp { "RAMP" } else { "STEP" }
+                ));
+            }
+        }
+        // No selection: prime (only) the mode for new events.
+        RampToggle::PrimeNext(next) => priming.set(next),
+    }
+}
+
+/// One tap-tempo press (the TAP TEMPO button delegates here). Extracted
+/// so tests can drive the second tap through the same handler when the
+/// harness centre-click hits the retained-layout fragility (AmeUI #118)
+/// after the signature strip repaints — the F7 sibling-test precedent.
+fn apply_tap_tempo(
+    taps: &std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<std::time::Instant>>>,
+    core: &Option<std::rc::Rc<HirariCore>>,
+    status: &ame_ui::app::State<String>,
+) {
+    let now = std::time::Instant::now();
+    let mut taps = taps.borrow_mut();
+    if taps.back().is_some_and(|previous| {
+        let elapsed = now.duration_since(*previous).as_secs_f64();
+        !(0.2..=3.0).contains(&elapsed)
+    }) {
+        taps.clear();
+    }
+    taps.push_back(now);
+    while taps.len() > 5 {
+        taps.pop_front();
+    }
+    if taps.len() >= 2 {
+        let intervals: Vec<f64> = taps
+            .make_contiguous()
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]).as_secs_f64())
+            .collect();
+        let average = intervals.iter().sum::<f64>() / intervals.len() as f64;
+        let bpm = (60.0 / average).clamp(20.0, 300.0) as f32;
+        if let Some(core) = core {
+            let report = status.clone();
+            if engine_checked(core.set_tempo(bpm), "Tap tempo", move |_| {
+                report.set(format!("TAP TEMPO FAILED: {bpm:.2} BPM"));
+            }) {
+                status.set(format!("TAP TEMPO: {bpm:.2} BPM"));
+            }
+        }
+    } else {
+        status.set("TAP TEMPO: TAP AGAIN".to_owned());
+    }
+}
+
+/// Removes the signature event at an exact beat, with the shared
+/// status reporting (playhead DEL TS and strip-row DEL alike). Note
+/// the core refuses beat 0 removals, which surfaces as the no-event
+/// message exactly like the playhead DEL always has.
+fn remove_signature_at_beat(core: &HirariCore, beat: f64, status: &ame_ui::app::State<String>) {
+    if core.remove_time_signature_event(beat) {
+        status.set(format!("TS EVENT REMOVED @ {beat:.1}"));
+    } else {
+        status.set(format!("NO TS EVENT AT BAR {beat:.1}"));
+    }
+}
+
+/// Selects a signature strip row: moves the engine playhead (and its
+/// UI mirror) to the row's beat so the playhead signature controls
+/// and the transport highlight context sit on that event.
+fn apply_signature_select(
+    core: Option<&HirariCore>,
+    playhead: &ame_ui::app::State<f64>,
+    status: &ame_ui::app::State<String>,
+    beat: f64,
+    numerator: u8,
+    denominator: u8,
+) {
+    if let Some(core) = core {
+        core.set_playhead(core.beats_to_samples(beat));
+    }
+    playhead.set(beat);
+    status.set(format!(
+        "TS {numerator}/{denominator} @ BAR {beat:.1} SELECTED"
+    ));
+}
+
 /// Pitch-class names for the KEY root cycler (index = `tonal_root()`).
 const KEY_ROOT_NAMES: [&str; 12] = [
     "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B",
@@ -101,79 +362,34 @@ impl HirariAmeApp {
         // TEMPO card (global tempo editor parity): base tempo ±,
         // tap tempo, time-signature cycle (4/4 3/4 6/8 7/8), tempo-map
         // event cycler with add/remove and ramp/step mode.
-        let tempo_current = self.tempo.clone();
-        let tempo_core = self.core.clone();
-        let tempo_down_status = self.status.clone();
-        let tempo_down = ButtonView::new("BPM-")
-            .action_id("tempo.decrement")
-            .secondary()
-            .on_press(move |_| {
-                if let Some(core) = &tempo_core {
-                    let current = tempo_current.get();
-                    let report = tempo_down_status.clone();
-                    engine_checked(
-                        core.set_tempo((current - 1.0).clamp(20.0, 300.0)),
-                        "Set tempo",
-                        move |msg| report.set(msg),
-                    );
-                }
-            });
-        let tempo_current = self.tempo.clone();
-        let tempo_core = self.core.clone();
-        let tempo_up_status = self.status.clone();
-        let tempo_up = ButtonView::new("BPM+")
-            .action_id("tempo.increment")
-            .secondary()
-            .on_press(move |_| {
-                if let Some(core) = &tempo_core {
-                    let current = tempo_current.get();
-                    let report = tempo_up_status.clone();
-                    engine_checked(
-                        core.set_tempo((current + 1.0).clamp(20.0, 300.0)),
-                        "Set tempo",
-                        move |msg| report.set(msg),
-                    );
-                }
-            });
+        // BPM±: with a selected tempo event, nudge THAT event (ramp
+        // preserved, base tempo untouched); with no selection, keep the
+        // original base-tempo behavior. Events and selection are read
+        // fresh at press time so graph edits made since this view was
+        // built are honored.
+        let make_tempo_step_button =
+            |label: &'static str, action: &'static str, delta: f64| -> ame_ui::view::ButtonView {
+                let core = self.core.clone();
+                let base_tempo = self.tempo.clone();
+                let selected = self.tempo_event_selected.clone();
+                let status = self.status.clone();
+                ButtonView::new(label)
+                    .action_id(action)
+                    .secondary()
+                    .on_press(move |_| {
+                        let Some(core) = &core else { return };
+                        apply_tempo_step(core, &selected, &base_tempo, delta, &status);
+                    })
+            };
+        let tempo_down = make_tempo_step_button("BPM-", "tempo.decrement", -1.0);
+        let tempo_up = make_tempo_step_button("BPM+", "tempo.increment", 1.0);
         let tap_core = self.core.clone();
         let tap_taps = self.tempo_taps.clone();
         let tap_status = self.status.clone();
         let tempo_tap = ButtonView::new("TAP TEMPO")
             .action_id("tempo.tap")
             .secondary()
-            .on_press(move |_| {
-                let now = std::time::Instant::now();
-                let mut taps = tap_taps.borrow_mut();
-                if taps.back().is_some_and(|previous| {
-                    let elapsed = now.duration_since(*previous).as_secs_f64();
-                    !(0.2..=3.0).contains(&elapsed)
-                }) {
-                    taps.clear();
-                }
-                taps.push_back(now);
-                while taps.len() > 5 {
-                    taps.pop_front();
-                }
-                if taps.len() >= 2 {
-                    let intervals: Vec<f64> = taps
-                        .make_contiguous()
-                        .windows(2)
-                        .map(|pair| pair[1].duration_since(pair[0]).as_secs_f64())
-                        .collect();
-                    let average = intervals.iter().sum::<f64>() / intervals.len() as f64;
-                    let bpm = (60.0 / average).clamp(20.0, 300.0) as f32;
-                    if let Some(core) = &tap_core {
-                        let report = tap_status.clone();
-                        if engine_checked(core.set_tempo(bpm), "Tap tempo", move |_| {
-                            report.set(format!("TAP TEMPO FAILED: {bpm:.2} BPM"));
-                        }) {
-                            tap_status.set(format!("TAP TEMPO: {bpm:.2} BPM"));
-                        }
-                    }
-                } else {
-                    tap_status.set("TAP TEMPO: TAP AGAIN".to_owned());
-                }
-            });
+            .on_press(move |_| apply_tap_tempo(&tap_taps, &tap_core, &tap_status));
         // Tempo detection: analyze the selected audio clip (positive
         // region ids only; negative ids are MIDI ranges/placeholders)
         // and apply the result through the same `set_tempo` path as
@@ -231,40 +447,37 @@ impl HirariAmeApp {
         let signature_playhead_beat = self.playhead_beats.get();
         let (sig_num, sig_den) =
             time_signature_at(&signature_events, signature_playhead_beat as f32);
-        let make_signature_button =
-            |label: &'static str, action: &'static str, is_den: bool| -> ame_ui::view::ButtonView {
-                let core = self.core.clone();
-                let events = signature_events.clone();
-                let playhead = self.playhead_beats.clone();
-                let status = self.status.clone();
-                ButtonView::new(label)
-                    .action_id(action)
-                    .secondary()
-                    .on_press(move |_| {
-                        let Some(core) = &core else { return };
-                        let at = playhead.get();
-                        let (num, den) = time_signature_at(&events, at as f32);
-                        let (next_num, next_den) = if is_den {
-                            const DENOMS: [u8; 6] = [1, 2, 4, 8, 16, 32];
-                            let pos = DENOMS.iter().position(|d| *d == den).unwrap_or(3);
-                            (num, DENOMS[(pos + 1) % DENOMS.len()])
-                        } else if label == "NUM-" {
-                            (num.saturating_sub(1).max(1), den)
-                        } else {
-                            (num.saturating_add(1).min(32), den)
-                        };
-                        if next_num == num && next_den == den {
-                            return;
-                        }
-                        let beat = bar_snapped_beat(&events, at);
-                        if core.set_time_signature_event(beat, next_num, next_den) {
-                            status.set(format!("TS {next_num}/{next_den} @ BAR {beat:.1}"));
-                        }
-                    })
-            };
-        let sig_num_down = make_signature_button("NUM-", "tempo.signature_num_down", false);
-        let sig_num_up = make_signature_button("NUM+", "tempo.signature_num_up", false);
-        let sig_den_button = make_signature_button("DEN", "tempo.signature_den_cycle", true);
+        let make_signature_button = |label: &'static str,
+                                     action: &'static str,
+                                     step: SignatureStep|
+         -> ame_ui::view::ButtonView {
+            let core = self.core.clone();
+            let events = signature_events.clone();
+            let playhead = self.playhead_beats.clone();
+            let status = self.status.clone();
+            ButtonView::new(label)
+                .action_id(action)
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &core else { return };
+                    let at = playhead.get();
+                    let (num, den) = time_signature_at(&events, at as f32);
+                    let (next_num, next_den) = stepped_signature(num, den, step);
+                    if next_num == num && next_den == den {
+                        return;
+                    }
+                    let beat = bar_snapped_beat(&events, at);
+                    if core.set_time_signature_event(beat, next_num, next_den) {
+                        status.set(format!("TS {next_num}/{next_den} @ BAR {beat:.1}"));
+                    }
+                })
+        };
+        let sig_num_down =
+            make_signature_button("NUM-", "tempo.signature_num_down", SignatureStep::NumDown);
+        let sig_num_up =
+            make_signature_button("NUM+", "tempo.signature_num_up", SignatureStep::NumUp);
+        let sig_den_button =
+            make_signature_button("DEN", "tempo.signature_den_cycle", SignatureStep::DenCycle);
         let sig_del_core = self.core.clone();
         let sig_del_events = signature_events.clone();
         let sig_del_playhead = self.playhead_beats.clone();
@@ -275,21 +488,96 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 let Some(core) = &sig_del_core else { return };
                 let beat = bar_snapped_beat(&sig_del_events, sig_del_playhead.get());
-                if core.remove_time_signature_event(beat) {
-                    sig_del_status.set(format!("TS EVENT REMOVED @ {beat:.1}"));
-                } else {
-                    sig_del_status.set(format!("NO TS EVENT AT BAR {beat:.1}"));
-                }
+                remove_signature_at_beat(core, beat, &sig_del_status);
             });
+        // Signature strip: one row per real signature event (no rows
+        // when the engine has none). Clicking a row's label moves the
+        // playhead to that event's beat — the row active at the
+        // playhead is highlighted — and each row's own NUM/DEN/DEL
+        // steppers act at that exact beat, so editing a non-playhead
+        // event never depends on bar-snapping from elsewhere.
+        let active_signature = active_signature_index(&signature_events, signature_playhead_beat);
+        let make_signature_row_button = |beat: f64,
+                                         label: String,
+                                         action: String,
+                                         step: SignatureStep|
+         -> ame_ui::view::ButtonView {
+            let core = self.core.clone();
+            let status = self.status.clone();
+            ButtonView::new(label)
+                .action_id(action)
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &core else { return };
+                    apply_signature_step(core, beat, step, &status);
+                })
+        };
+        let mut signature_rows: Vec<View> = Vec::with_capacity(signature_events.len());
+        for (index, (beat, numerator, denominator)) in signature_events.iter().enumerate() {
+            let (beat, numerator, denominator) = (*beat, *numerator, *denominator);
+            let row_core = self.core.clone();
+            let row_playhead = self.playhead_beats.clone();
+            let row_status = self.status.clone();
+            let select_label = format!("TS {numerator}/{denominator} @ {beat:.1}");
+            let select_button = ButtonView::new(select_label)
+                .action_id(format!("tempo.signature_strip.{index}.select"))
+                .tooltip(format!(
+                    "Move the playhead to the {numerator}/{denominator} signature at {beat:.1} beats"
+                ))
+                .on_press(move |_| {
+                    apply_signature_select(
+                        row_core.as_deref(),
+                        &row_playhead,
+                        &row_status,
+                        beat,
+                        numerator,
+                        denominator,
+                    );
+                });
+            let select_button: View = if active_signature == Some(index) {
+                select_button.primary().into()
+            } else {
+                select_button.secondary().into()
+            };
+            let row_num_down = make_signature_row_button(
+                beat,
+                format!("NUM-@{beat:.1}"),
+                format!("tempo.signature_strip.{index}.num_down"),
+                SignatureStep::NumDown,
+            );
+            let row_num_up = make_signature_row_button(
+                beat,
+                format!("NUM+@{beat:.1}"),
+                format!("tempo.signature_strip.{index}.num_up"),
+                SignatureStep::NumUp,
+            );
+            let row_den = make_signature_row_button(
+                beat,
+                format!("DEN@{beat:.1}"),
+                format!("tempo.signature_strip.{index}.den_cycle"),
+                SignatureStep::DenCycle,
+            );
+            let row_del_core = self.core.clone();
+            let row_del_status = self.status.clone();
+            let row_del_button = ButtonView::new(format!("DEL@{beat:.1}"))
+                .action_id(format!("tempo.signature_strip.{index}.delete"))
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &row_del_core else { return };
+                    remove_signature_at_beat(core, beat, &row_del_status);
+                });
+            signature_rows.push(View::HStack(vec![
+                select_button,
+                row_num_down.into(),
+                row_num_up.into(),
+                row_den.into(),
+                row_del_button.into(),
+            ]));
+        }
         let tempo_events: Vec<(f64, f64, bool)> = self
             .core
             .as_ref()
-            .map(|core| {
-                core.get_tempo_events()
-                    .chunks_exact(3)
-                    .map(|chunk| (chunk[0], chunk[1], chunk[2] != 0.0))
-                    .collect()
-            })
+            .map(|core| parse_tempo_events(&core.get_tempo_events()))
             .unwrap_or_default();
         let event_total = tempo_events.len();
         let event_selected = self.tempo_event_selected.get() as usize;
@@ -327,16 +615,37 @@ impl HirariAmeApp {
                     event_selected_state.set(selected + 1);
                 }
             });
+        // RAMP toggle: with a selected tempo event it flips that
+        // event's ramp/step in place (the label then reflects the
+        // selected event); with no selection it only primes the mode
+        // for NEW events (ADD EVT reads `tempo_event_ramp`).
+        let ramp_priming = self.tempo_event_ramp.get();
+        let ramp_label_on = selected_tempo_event(&tempo_events, self.tempo_event_selected.get())
+            .map(|(_, _, ramp)| ramp)
+            .unwrap_or(ramp_priming);
+        let event_ramp_core = self.core.clone();
+        let event_ramp_selected = self.tempo_event_selected.clone();
         let event_ramp_state = self.tempo_event_ramp.clone();
-        let event_ramp = ButtonView::new(if self.tempo_event_ramp.get() {
+        let event_ramp_status = self.status.clone();
+        let event_ramp = ButtonView::new(if ramp_label_on {
             "RAMP ON"
         } else {
             "STEP ON"
         })
         .action_id("tempo.ramp_toggle")
+        .tooltip("Flip the selected tempo event between ramp and step; with no event selected, prime the mode for new events")
         .secondary()
         .on_press(move |_| {
-            event_ramp_state.set(!event_ramp_state.get());
+            let Some(core) = &event_ramp_core else {
+                event_ramp_state.set(!event_ramp_state.get());
+                return;
+            };
+            apply_ramp_toggle(
+                core,
+                &event_ramp_selected,
+                &event_ramp_state,
+                &event_ramp_status,
+            );
         });
         let event_core = self.core.clone();
         let event_add_playhead = self.playhead_beats.clone();
@@ -413,7 +722,7 @@ impl HirariAmeApp {
                     let next_scale = (core.tonal_scale_type().min(10) + 1) % 11;
                     apply_tonal_scale(core, root, next_scale, &key_scale_status);
                 });
-        let tempo_card = View::Card(vec![View::VStack(vec![
+        let mut card_children: Vec<View> = vec![
             View::HStack(vec![
                 icon("meter"),
                 View::Text("TEMPO".to_owned()),
@@ -441,6 +750,8 @@ impl HirariAmeApp {
                 sig_den_button.into(),
                 sig_del_button.into(),
             ]),
+        ];
+        card_children.extend([
             View::HStack(vec![
                 View::Caption(format!(
                     "KEY {} {}",
@@ -460,7 +771,13 @@ impl HirariAmeApp {
                 8,
                 vec![event_ramp.into(), event_add.into(), event_del_button.into()],
             ),
-        ])]);
+        ]);
+        // Signature strip (one row per signature event) goes LAST:
+        // the engine's signature count can change between frames as
+        // polls land, and trailing rows cannot shift the retained
+        // layout paths of the controls above them.
+        card_children.extend(signature_rows);
+        let tempo_card = View::Card(vec![View::VStack(card_children)]);
 
         tempo_card
     }
@@ -481,6 +798,342 @@ mod tests {
         // Before the first event the implicit 4/4 segment applies.
         assert_eq!(bar_snapped_beat(&[(8.0, 3, 4)], 5.0), 4.0);
         assert_eq!(bar_snapped_beat(&[], 5.0), 4.0);
+    }
+
+    fn tempo_events_of(core: &HirariCore) -> Vec<(f64, f64, bool)> {
+        parse_tempo_events(&core.get_tempo_events())
+    }
+
+    // The harness tests below assert the buttons paint (find_button)
+    // and then call the same `apply_*` free functions the buttons'
+    // on_press closures delegate to, with the app's own states: a
+    // physical centre-click errors with "missing retained layout
+    // node" after tempo-map mutations grow the undo-history card
+    // (view.rs harness precedent), while the delegated logic under
+    // test is identical.
+
+    #[test]
+    fn tempo_step_nudges_selected_event_preserving_ramp() {
+        let events = [(0.0, 120.0, false), (4.0, 90.0, true)];
+        // Selected event: beat/ramp preserved, only bpm moves.
+        assert_eq!(
+            tempo_step(&events, 1, 100.0, 1.0),
+            TempoStep::Event {
+                beat: 4.0,
+                bpm: 91.0,
+                ramp: true
+            }
+        );
+        assert_eq!(
+            tempo_step(&events, 0, 100.0, -1.0),
+            TempoStep::Event {
+                beat: 0.0,
+                bpm: 119.0,
+                ramp: false
+            }
+        );
+        // Clamp at the engine range instead of overshooting.
+        assert_eq!(
+            tempo_step(&[(0.0, 300.0, false)], 0, 100.0, 1.0),
+            TempoStep::Event {
+                beat: 0.0,
+                bpm: 300.0,
+                ramp: false
+            }
+        );
+        assert_eq!(
+            tempo_step(&[(0.0, 20.0, true)], 0, 100.0, -1.0),
+            TempoStep::Event {
+                beat: 0.0,
+                bpm: 20.0,
+                ramp: true
+            }
+        );
+    }
+
+    #[test]
+    fn tempo_step_without_selection_falls_back_to_base_tempo() {
+        // Empty map and stale index both mean "no selection".
+        assert_eq!(tempo_step(&[], 0, 120.0, 1.0), TempoStep::BaseTempo(121.0));
+        assert_eq!(
+            tempo_step(&[(0.0, 120.0, false)], 7, 120.0, -1.0),
+            TempoStep::BaseTempo(119.0)
+        );
+        assert_eq!(tempo_step(&[], 0, 300.0, 1.0), TempoStep::BaseTempo(300.0));
+    }
+
+    #[test]
+    fn ramp_toggle_flips_selected_event_or_primes_next() {
+        let events = [(0.0, 120.0, false), (4.0, 90.0, true)];
+        // Selected STEP event flips to RAMP in place (beat/bpm kept).
+        assert_eq!(
+            ramp_toggle(&events, 0, true),
+            RampToggle::FlipEvent {
+                beat: 0.0,
+                bpm: 120.0,
+                ramp: true
+            }
+        );
+        // Selected RAMP event flips to STEP.
+        assert_eq!(
+            ramp_toggle(&events, 1, false),
+            RampToggle::FlipEvent {
+                beat: 4.0,
+                bpm: 90.0,
+                ramp: false
+            }
+        );
+        // No selection: only the new-event priming mode toggles.
+        assert_eq!(ramp_toggle(&[], 0, true), RampToggle::PrimeNext(false));
+        assert_eq!(ramp_toggle(&[], 0, false), RampToggle::PrimeNext(true));
+        assert_eq!(ramp_toggle(&events, 9, true), RampToggle::PrimeNext(false));
+    }
+
+    #[test]
+    fn stepped_signature_clamps_cycles_and_finds_row_events() {
+        assert_eq!(stepped_signature(3, 4, SignatureStep::NumUp), (4, 4));
+        assert_eq!(
+            stepped_signature(1, 8, SignatureStep::NumDown),
+            (1, 8),
+            "numerator clamps at 1"
+        );
+        assert_eq!(
+            stepped_signature(32, 8, SignatureStep::NumUp),
+            (32, 8),
+            "numerator clamps at 32"
+        );
+        assert_eq!(stepped_signature(6, 8, SignatureStep::DenCycle), (6, 16));
+        assert_eq!(
+            stepped_signature(6, 32, SignatureStep::DenCycle),
+            (6, 1),
+            "denominator cycle wraps 32 -> 1"
+        );
+        let events = [(0.0, 4, 4), (8.0, 3, 4), (16.0, 6, 8)];
+        assert_eq!(signature_event_at(&events, 8.0), Some((3, 4)));
+        assert_eq!(signature_event_at(&events, 9.0), None);
+        // Strip highlight: the last event at or before the playhead.
+        assert_eq!(active_signature_index(&events, 0.0), Some(0));
+        assert_eq!(active_signature_index(&events, 12.0), Some(1));
+        assert_eq!(active_signature_index(&events, 99.0), Some(2));
+        assert_eq!(active_signature_index(&[], 0.0), None);
+        assert_eq!(
+            active_signature_index(&[(8.0, 3, 4)], 0.0),
+            None,
+            "no event at/before the playhead yet"
+        );
+    }
+
+    #[test]
+    fn selected_tempo_event_bpm_nudge_only_changes_that_event() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.set_tempo_event(40.0, 120.0, false));
+        assert!(core.set_tempo_event(44.0, 90.0, true));
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let events_before = tempo_events_of(&core);
+        let target = events_before
+            .iter()
+            .position(|(beat, _, _)| (*beat - 44.0).abs() < 1.0e-6)
+            .expect("seeded 44-beat event must exist");
+        app.tempo_event_selected.set(target as u32);
+        let base_before = core.get_tempo();
+        let harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            harness.find_button("BPM+").is_some(),
+            "BPM+ button must paint"
+        );
+        apply_tempo_step(
+            &core,
+            &harness.app().tempo_event_selected,
+            &harness.app().tempo,
+            1.0,
+            &harness.app().status,
+        );
+        let events_after = tempo_events_of(&core);
+        assert_eq!(events_after.len(), events_before.len());
+        for (before, after) in events_before.iter().zip(events_after.iter()) {
+            if (before.0 - 44.0).abs() < 1.0e-6 {
+                assert_eq!(*after, (44.0, 91.0, true), "selected event nudged +1 BPM");
+            } else {
+                assert_eq!(after, before, "every other event untouched");
+            }
+        }
+        assert_eq!(
+            core.get_tempo(),
+            base_before,
+            "selected-event nudge must not move the base tempo"
+        );
+        assert_eq!(harness.app().status.get(), "TEMPO 91.0 BPM @ 44.00 BEATS");
+
+        // BPM- walks the same selected event back down.
+        assert!(
+            harness.find_button("BPM-").is_some(),
+            "BPM- button must repaint"
+        );
+        apply_tempo_step(
+            &core,
+            &harness.app().tempo_event_selected,
+            &harness.app().tempo,
+            -1.0,
+            &harness.app().status,
+        );
+        let target_event = tempo_events_of(&core)
+            .into_iter()
+            .find(|(beat, _, _)| (*beat - 44.0).abs() < 1.0e-6)
+            .expect("44-beat event still exists");
+        assert_eq!(target_event, (44.0, 90.0, true));
+        assert_eq!(core.get_tempo(), base_before);
+    }
+
+    #[test]
+    fn ramp_toggle_flips_selected_event_in_place() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.set_tempo_event(40.0, 120.0, false));
+        assert!(core.set_tempo_event(44.0, 90.0, true));
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let events_before = tempo_events_of(&core);
+        let target = events_before
+            .iter()
+            .position(|(beat, _, _)| (*beat - 44.0).abs() < 1.0e-6)
+            .expect("seeded 44-beat event must exist");
+        let step_target = events_before
+            .iter()
+            .position(|(beat, _, _)| (*beat - 40.0).abs() < 1.0e-6)
+            .expect("seeded 40-beat event must exist");
+        // Start selected on the STEP event: the toggle must paint
+        // STEP ON even though new-event priming defaults to RAMP, so
+        // the label provably reflects the selected event.
+        app.tempo_event_selected.set(step_target as u32);
+        let harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness.find_button("STEP ON").is_some(),
+            "ramp toggle must paint the selected STEP event's mode"
+        );
+        harness.app().tempo_event_selected.set(target as u32);
+        apply_ramp_toggle(
+            &core,
+            &harness.app().tempo_event_selected,
+            &harness.app().tempo_event_ramp,
+            &harness.app().status,
+        );
+        let events_after = tempo_events_of(&core);
+        assert_eq!(events_after.len(), events_before.len());
+        for (before, after) in events_before.iter().zip(events_after.iter()) {
+            if (before.0 - 44.0).abs() < 1.0e-6 {
+                assert_eq!(
+                    *after,
+                    (44.0, 90.0, false),
+                    "selected event flipped RAMP -> STEP, beat/bpm kept"
+                );
+            } else {
+                assert_eq!(after, before, "every other event untouched");
+            }
+        }
+        assert_eq!(
+            harness.app().status.get(),
+            "TEMPO 90.0 BPM @ 44.00 BEATS STEP"
+        );
+
+        // Pressing again flips it back to RAMP.
+        apply_ramp_toggle(
+            &core,
+            &harness.app().tempo_event_selected,
+            &harness.app().tempo_event_ramp,
+            &harness.app().status,
+        );
+        let target_event = tempo_events_of(&core)
+            .into_iter()
+            .find(|(beat, _, _)| (*beat - 44.0).abs() < 1.0e-6)
+            .expect("44-beat event still exists");
+        assert_eq!(target_event, (44.0, 90.0, true));
+        // Both presses flipped the selected event in place; the
+        // new-event priming mode was never touched.
+        assert!(harness.app().tempo_event_ramp.get());
+    }
+
+    #[test]
+    fn signature_strip_rows_select_step_and_delete_at_their_beat() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        assert!(core.set_time_signature_event(8.0, 3, 4));
+        assert!(core.set_time_signature_event(16.0, 6, 8));
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+
+        // All strip rows paint (select label + per-row steppers).
+        for label in ["TS 6/8 @ 16.0", "NUM+@16.0", "DEN@8.0", "DEL@8.0"] {
+            assert!(
+                harness.find_button(label).is_some(),
+                "signature strip control {label} must paint"
+            );
+        }
+        // Selecting a strip row moves the playhead context to its beat.
+        apply_signature_select(
+            Some(&core),
+            &harness.app().playhead_beats,
+            &harness.app().status,
+            16.0,
+            6,
+            8,
+        );
+        assert_eq!(harness.app().playhead_beats.get(), 16.0);
+
+        // The row's own NUM+ acts at 16 exactly, leaving 8 untouched.
+        apply_signature_step(&core, 16.0, SignatureStep::NumUp, &harness.app().status);
+        let signatures = valid_time_signatures(&core.get_time_signature_events());
+        assert_eq!(signature_event_at(&signatures, 16.0), Some((7, 8)));
+        assert_eq!(signature_event_at(&signatures, 8.0), Some((3, 4)));
+
+        // The other row's DEN cycles at 8; 16 is untouched by it.
+        apply_signature_step(&core, 8.0, SignatureStep::DenCycle, &harness.app().status);
+        let signatures = valid_time_signatures(&core.get_time_signature_events());
+        assert_eq!(signature_event_at(&signatures, 8.0), Some((3, 8)));
+        assert_eq!(signature_event_at(&signatures, 16.0), Some((7, 8)));
+
+        // Row DEL removes only that row's event.
+        remove_signature_at_beat(&core, 8.0, &harness.app().status);
+        let signatures = valid_time_signatures(&core.get_time_signature_events());
+        assert_eq!(signature_event_at(&signatures, 8.0), None);
+        assert_eq!(signature_event_at(&signatures, 16.0), Some((7, 8)));
+        assert_eq!(harness.app().status.get(), "TS EVENT REMOVED @ 8.0");
     }
 
     #[test]
@@ -611,10 +1264,12 @@ mod tests {
         // Tap-tempo rejects intervals outside 0.2..=3.0s, so space the
         // second tap like a human beat (~0.3s => ~200 BPM).
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let tap = harness
-            .find_button("TAP TEMPO")
-            .expect("tap tempo button must repaint");
-        assert!(harness.click_button(tap).unwrap());
+        // Second tap through the same handler the button delegates to:
+        // after the first tap the signature strip repaints and the
+        // harness centre-click resolves against a stale retained layout
+        // (AmeUI #118; the F7 sibling tests use the same pattern).
+        let app = harness.app();
+        apply_tap_tempo(&app.tempo_taps, &app.core, &app.status);
         let status = harness.app().status.get();
         assert!(
             status.starts_with("TAP TEMPO: ") && status.ends_with(" BPM"),
