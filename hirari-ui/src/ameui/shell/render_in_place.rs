@@ -10,6 +10,103 @@ pub(in crate::ameui) struct RenderInPlaceJob {
     pub(in crate::ameui) decoding: Option<mpsc::Receiver<anyhow::Result<PreparedRenderedTrack>>>,
 }
 
+/// Render-in-Place variant: `WET` keeps today's behaviour (post-fader);
+/// `DRY` renders pre-fader. Polarity evidence (not a guess):
+/// `stem_batch_prepare(..., tail_seconds, pre_fader, include_inserts)`
+/// parks `pre_fader` in the core `StemBatchState`, which becomes the
+/// bounce session's render options; the engine's offline-target tap
+/// (engine_block_midi) selects `runtime.pre_fader(frames)` — the
+/// post-insert, pre-fader-gain tap — when pre-fader is set, and the
+/// post-fader work buffer when it is clear (with
+/// `include_inserts=true`, exactly as the pre-existing call passed).
+/// So DRY := `pre_fader=true`, WET := `pre_fader=false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ameui) struct RenderInPlaceOptions {
+    pre_fader: bool,
+    tail_index: u32,
+}
+
+/// Tail choices in the same order with the same labels as the export
+/// card's tail select (`cards/export_card.rs`); the seconds come from
+/// the shared `render_tail_seconds` mapping (`[0, 1, 2, 5, 10, 30]`).
+const RIP_TAIL_LABELS: [&'static str; 6] = ["None", "1 s", "2 s", "5 s", "10 s", "30 s"];
+/// Closest listed tail to the historical hard-coded 0.5 s: `None` (0 s)
+/// and `1 s` are equidistant, so the tie breaks upward to 1 s — the
+/// tail exists to capture effect decay, and choosing 0 s would truncate
+/// audio the old 0.5 s included, while 1 s preserves all of it.
+const RIP_DEFAULT_TAIL_INDEX: u32 = 1;
+const RIP_DEFAULT_OPTIONS: RenderInPlaceOptions = RenderInPlaceOptions {
+    pre_fader: false,
+    tail_index: RIP_DEFAULT_TAIL_INDEX,
+};
+
+thread_local! {
+    /// Chosen RIP options keyed by the core's pointee address. The app
+    /// struct lives in `ameui/mod.rs` (outside this change's ownership)
+    /// and has no field for them; the app is `Rc`-bound to its creating
+    /// UI thread, so a thread-local is equivalent here — the
+    /// export-queue-run precedent in `shell/polling_render.rs`.
+    /// Session-only: nothing is persisted to the project or to
+    /// preferences, and an entry keyed by a different (or no) core
+    /// reads back as [`RIP_DEFAULT_OPTIONS`].
+    static RIP_OPTIONS: std::cell::RefCell<Option<(usize, RenderInPlaceOptions)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn rip_options_for(core_key: usize) -> RenderInPlaceOptions {
+    RIP_OPTIONS.with(|slot| match slot.borrow().as_ref() {
+        Some((key, options)) if *key == core_key => *options,
+        _ => RIP_DEFAULT_OPTIONS,
+    })
+}
+
+fn store_rip_options(core_key: usize, options: RenderInPlaceOptions) {
+    let options = RenderInPlaceOptions {
+        pre_fader: options.pre_fader,
+        tail_index: options.tail_index.min(5),
+    };
+    RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((core_key, options)));
+}
+
+fn cycle_rip_dry_wet_for(core_key: usize) -> RenderInPlaceOptions {
+    let mut options = rip_options_for(core_key);
+    options.pre_fader = !options.pre_fader;
+    store_rip_options(core_key, options);
+    options
+}
+
+fn cycle_rip_tail_for(core_key: usize) -> RenderInPlaceOptions {
+    let mut options = rip_options_for(core_key);
+    options.tail_index = (options.tail_index + 1) % RIP_TAIL_LABELS.len() as u32;
+    store_rip_options(core_key, options);
+    options
+}
+
+#[cfg(test)]
+fn clear_rip_options() {
+    RIP_OPTIONS.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn rip_tail_label(tail_index: u32) -> &'static str {
+    RIP_TAIL_LABELS[tail_index.min(5) as usize]
+}
+
+fn rip_mode_label(options: RenderInPlaceOptions) -> &'static str {
+    if options.pre_fader {
+        "DRY"
+    } else {
+        "WET"
+    }
+}
+
+fn rip_variant_text(options: RenderInPlaceOptions) -> String {
+    format!(
+        "{}, tail {}",
+        rip_mode_label(options),
+        rip_tail_label(options.tail_index)
+    )
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn toggle_track_freeze(&self, track_id: u32) {
         if self.project_transition_active() {
@@ -119,6 +216,66 @@ impl HirariAmeApp {
         .frame(Some(400), None)
     }
 
+    fn render_in_place_core_key(&self) -> usize {
+        self.core
+            .as_ref()
+            .map_or(0, |core| std::rc::Rc::as_ptr(core) as usize)
+    }
+
+    pub(in crate::ameui) fn render_in_place_options(&self) -> RenderInPlaceOptions {
+        rip_options_for(self.render_in_place_core_key())
+    }
+
+    /// WET/DRY and tail cyclers for the track inspector's Render in Place
+    /// row. The row itself is built in `cards/clip_inspector.rs` (outside
+    /// this change's ownership): place this view beside the RENDER IN
+    /// PLACE button there. Each press cycles the same thread-local
+    /// selection the start handler reads and sets transport feedback —
+    /// a `State` set, which also forces the rebuild that repaints the
+    /// new labels. Disabled while a render/export/recording owns the
+    /// engine, mirroring the RENDER IN PLACE button.
+    pub(in crate::ameui) fn render_in_place_options_view(&self) -> View {
+        let options = self.render_in_place_options();
+        let core_key = self.render_in_place_core_key();
+        let disabled = self.core.is_none()
+            || self.audio_export_busy()
+            || self.recording_active.get()
+            || self.recording_processing.get();
+        let mode_feedback = self.transport_feedback.clone();
+        let dry_wet = ButtonView::new(format!("RIP {}", rip_mode_label(options)))
+            .small()
+            .secondary()
+            .tooltip(
+                "Render in Place source: WET post-fader (track fader applies) or DRY pre-fader (inserts kept, fader gain ignored) — click to cycle",
+            )
+            .action_id("inspector.render_mode")
+            .disabled(disabled)
+            .on_press(move |_| {
+                let next = cycle_rip_dry_wet_for(core_key);
+                mode_feedback.set(Some(format!(
+                    "Render in Place: {}",
+                    rip_variant_text(next)
+                )));
+            });
+        let tail_feedback = self.transport_feedback.clone();
+        let tail = ButtonView::new(format!("Tail {}", rip_tail_label(options.tail_index)))
+            .small()
+            .secondary()
+            .tooltip(
+                "Render in Place tail after the track ends (None, 1 s, 2 s, 5 s, 10 s, 30 s) — click to cycle",
+            )
+            .action_id("inspector.render_tail")
+            .disabled(disabled)
+            .on_press(move |_| {
+                let next = cycle_rip_tail_for(core_key);
+                tail_feedback.set(Some(format!(
+                    "Render in Place: {}",
+                    rip_variant_text(next)
+                )));
+            });
+        View::HStack(vec![View::from(dry_wet), View::from(tail)])
+    }
+
     pub(in crate::ameui) fn start_render_in_place(&self, track_id: u32) {
         if self.project_transition_active()
             || self.audio_export_busy()
@@ -149,12 +306,13 @@ impl HirariAmeApp {
                 return;
             }
         };
+        let options = self.render_in_place_options();
         let prepared = core.stem_batch_prepare(
             &directory.to_string_lossy(),
             2,
             &[track_id],
-            0.5,
-            false,
+            render_tail_seconds(options.tail_index as i32),
+            options.pre_fader,
             true,
         );
         if let Some(reason) = prepare_rejected(&prepared) {
@@ -162,14 +320,18 @@ impl HirariAmeApp {
             self.set_transport_feedback(reason);
             return;
         }
+        let caption = format!(
+            "Rendering {source_name} in place ({})…",
+            rip_variant_text(options)
+        );
         self.audio_export_cancelling.set(false);
-        self.queue_next_stem(core, format!("Rendering {source_name} in place…"));
+        self.queue_next_stem(core, caption.clone());
         if !self.stem_export_active.get() {
             let _ = std::fs::remove_dir(&directory);
             self.set_transport_feedback(self.render_caption.get());
             return;
         }
-        self.set_transport_feedback(format!("Rendering {source_name} in place…"));
+        self.set_transport_feedback(caption);
         self.render_in_place.replace(Some(RenderInPlaceJob {
             source_name,
             directory,
@@ -477,6 +639,254 @@ mod tests {
         assert!(tracks
             .iter()
             .any(|track| track.name == "Render Source RIP" && track.clips.len() == 1));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn rip_wav_files(directory: &std::path::Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if let Ok(roots) = std::fs::read_dir(directory.join("Rendered Audio")) {
+            for root in roots.flatten() {
+                if let Ok(entries) = std::fs::read_dir(root.path()) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().is_some_and(|ext| ext == "wav") {
+                            files.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// `(peak absolute sample, frame count, sample rate)` of a rendered
+    /// WAV, parsed the way the export tests parse their chunk headers.
+    fn wav_peak_frames_rate(path: &std::path::Path) -> (f32, u64, u32) {
+        let wav = std::fs::read(path).expect("rendered wav must exist");
+        let chunk = |name: &[u8; 4]| {
+            wav.windows(4)
+                .position(|window| window == name)
+                .unwrap_or_else(|| panic!("{name:?} chunk missing"))
+        };
+        let fmt = chunk(b"fmt ");
+        let format = u16::from_le_bytes(wav[fmt + 8..fmt + 10].try_into().unwrap());
+        let channels = u16::from_le_bytes(wav[fmt + 10..fmt + 12].try_into().unwrap()) as u64;
+        let rate = u32::from_le_bytes(wav[fmt + 12..fmt + 16].try_into().unwrap());
+        let bits = u16::from_le_bytes(wav[fmt + 22..fmt + 24].try_into().unwrap());
+        let data = chunk(b"data");
+        let len = u32::from_le_bytes(wav[data + 4..data + 8].try_into().unwrap()) as usize;
+        let bytes = &wav[data + 8..data + 8 + len];
+        let mut peak = 0.0f32;
+        if format == 3 && bits == 32 {
+            for sample in bytes.chunks_exact(4) {
+                peak = peak.max(f32::from_le_bytes(sample.try_into().unwrap()).abs());
+            }
+        } else if format == 1 && bits == 16 {
+            for sample in bytes.chunks_exact(2) {
+                let value = i16::from_le_bytes(sample.try_into().unwrap());
+                peak = peak.max(value.unsigned_abs() as f32 / 32768.0);
+            }
+        } else {
+            panic!("unexpected rendered wav format {format} with {bits} bits");
+        }
+        let bytes_per_frame = channels * u64::from(bits / 8);
+        (peak, len as u64 / bytes_per_frame, rate)
+    }
+
+    #[test]
+    fn render_in_place_options_default_to_wet_and_retain_cycler_selection() {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        clear_rip_options();
+        let key = app.render_in_place_core_key();
+
+        // Default (no interaction): WET plus the tail choice closest to
+        // the historical hard-coded 0.5 s (1 s; see the tie-break on
+        // RIP_DEFAULT_TAIL_INDEX), mapped exactly like the export card.
+        let options = app.render_in_place_options();
+        assert_eq!(options, RIP_DEFAULT_OPTIONS);
+        assert!(!options.pre_fader);
+        assert_eq!(rip_tail_label(options.tail_index), "1 s");
+        // Labels replicate the export card's select verbatim, in order;
+        // seconds are the shared mapping the start handler threads in.
+        assert_eq!(
+            RIP_TAIL_LABELS,
+            ["None", "1 s", "2 s", "5 s", "10 s", "30 s"]
+        );
+        for (index, seconds) in [0.0, 1.0, 2.0, 5.0, 10.0, 30.0].into_iter().enumerate() {
+            assert_eq!(
+                render_tail_seconds(index as i32),
+                seconds,
+                "tail index {index}"
+            );
+        }
+
+        // The dry/wet cycler toggles; the tail cycler advances and wraps.
+        let dry = cycle_rip_dry_wet_for(key);
+        assert!(dry.pre_fader);
+        assert_eq!(rip_variant_text(dry), "DRY, tail 1 s");
+        assert_eq!(app.render_in_place_options(), dry);
+        assert!(!cycle_rip_dry_wet_for(key).pre_fader);
+        let tailed = cycle_rip_tail_for(key);
+        assert_eq!(rip_variant_text(tailed), "WET, tail 2 s");
+        let labels: Vec<&str> = (0..6)
+            .map(|_| rip_tail_label(cycle_rip_tail_for(key).tail_index))
+            .collect();
+        assert_eq!(labels, ["5 s", "10 s", "30 s", "None", "1 s", "2 s"]);
+
+        // A second paint (options-view rebuild) reads the same selection
+        // back from the thread-local: the getter is unchanged across
+        // rebuilds, and each rebuild yields the two-cycler row shape.
+        // (Label-level paint assertions need the harness describe tree,
+        // which gains this row when clip_inspector.rs wires it in.)
+        let selected = app.render_in_place_options();
+        for _ in 0..2 {
+            match app.render_in_place_options_view() {
+                View::HStack(children) => {
+                    assert_eq!(children.len(), 2);
+                    assert!(children
+                        .iter()
+                        .all(|child| matches!(child, View::Button(_))));
+                }
+                _ => panic!("options view must be the cycler row"),
+            }
+        }
+        assert_eq!(app.render_in_place_options(), selected);
+
+        // A different core key falls back to defaults rather than
+        // inheriting this app's selection.
+        assert_eq!(rip_options_for(key.wrapping_add(1)), RIP_DEFAULT_OPTIONS);
+        clear_rip_options();
+        assert_eq!(app.render_in_place_options(), RIP_DEFAULT_OPTIONS);
+    }
+
+    #[test]
+    fn render_in_place_dry_ignores_fader_gain_and_tail_reaches_the_render() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert!(core.set_track_name(track, "Render Source"));
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(core.add_region_at_beat(track, source.to_str().unwrap(), 0.0));
+        // Fader at 0.25: a wet (post-fader) render is quarter amplitude,
+        // while a dry (pre-fader) render ignores the fader gain.
+        assert!(core.set_volume(track, 0.25));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let layout: serde_json::Value =
+                serde_json::from_str(&core.get_project_layout_json()).unwrap_or_default();
+            let volume = layout
+                .as_array()
+                .and_then(|tracks| {
+                    tracks.iter().find(|candidate| {
+                        candidate.get("id").and_then(serde_json::Value::as_u64)
+                            == Some(u64::from(track))
+                    })
+                })
+                .and_then(|candidate| candidate.get("volume"))
+                .and_then(serde_json::Value::as_f64);
+            if volume.is_some_and(|value| (value - 0.25).abs() < 0.0001) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fader gain never reached the engine"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.refresh_arrange_state(&core);
+        let before = app.tracks.get().len();
+        let directory =
+            std::env::temp_dir().join(format!("hirari-rip-options-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        app.project_path.replace(Some(
+            directory
+                .join("session.hirari")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ));
+
+        clear_rip_options();
+        let key = app.render_in_place_core_key();
+        assert_eq!(app.render_in_place_options(), RIP_DEFAULT_OPTIONS);
+        let start = |app: &mut HirariAmeApp| {
+            app.on_event(&AmeEvent::ActionInvoked {
+                target: ame_ui::view::ViewId(0),
+                action_id: format!("inspector.render.{track}"),
+                value: None,
+            });
+            assert!(
+                app.render_in_place.borrow().is_some(),
+                "could not queue render: {}",
+                app.render_caption.get()
+            );
+        };
+        let new_wav = |known: &[PathBuf]| {
+            let fresh: Vec<PathBuf> = rip_wav_files(&directory)
+                .into_iter()
+                .filter(|path| !known.contains(path))
+                .collect();
+            assert_eq!(fresh.len(), 1, "expected one new rendered wav: {fresh:?}");
+            fresh.into_iter().next().unwrap()
+        };
+
+        // Default render: WET with the 1 s tail closest to the old 0.5 s.
+        let known = rip_wav_files(&directory);
+        start(&mut app);
+        let started = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            started.contains("WET") && started.contains("tail 1 s"),
+            "{started}"
+        );
+        finish(&mut app);
+        let (wet_peak, wet_frames, rate) = wav_peak_frames_rate(&new_wav(&known));
+        assert!(wet_peak > 0.0, "wet render must contain the source audio");
+        // Undo the wet RIP so both renders share identical project
+        // content (its clip would otherwise extend the second render).
+        core.undo();
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.tracks.get().len(), before);
+
+        // DRY + 5 s tail through the same helpers the cycler presses call.
+        assert!(cycle_rip_dry_wet_for(key).pre_fader);
+        cycle_rip_tail_for(key);
+        assert_eq!(rip_variant_text(cycle_rip_tail_for(key)), "DRY, tail 5 s");
+        let known = rip_wav_files(&directory);
+        start(&mut app);
+        let started = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            started.contains("DRY") && started.contains("tail 5 s"),
+            "{started}"
+        );
+        finish(&mut app);
+        let (dry_peak, dry_frames, dry_rate) = wav_peak_frames_rate(&new_wav(&known));
+        assert_eq!(dry_rate, rate);
+
+        // Polarity, behaviourally: dry excludes the 0.25 fader gain.
+        // The wet path additionally applies its constant-power pan stage
+        // (~0.707 per channel), so the ratio lands at 4 / 0.707 ≈ 5.66
+        // rather than exactly 4.
+        let ratio = dry_peak / wet_peak;
+        assert!(
+            (5.0..=6.3).contains(&ratio),
+            "dry/wet peak ratio {ratio} (wet {wet_peak}, dry {dry_peak})"
+        );
+        // The 5 s tail adds four seconds over the default 1 s tail.
+        let extra = i64::try_from(dry_frames).unwrap() - i64::try_from(wet_frames).unwrap();
+        let expected = 4 * i64::from(rate);
+        assert!(
+            (extra - expected).abs() <= 8192,
+            "tail frame diff {extra}, expected ~{expected} (wet {wet_frames}, dry {dry_frames} frames @ {rate} Hz)"
+        );
+        // Only the dry RIP remains committed (the wet one was undone).
+        assert_eq!(app.tracks.get().len(), before + 1);
+        clear_rip_options();
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

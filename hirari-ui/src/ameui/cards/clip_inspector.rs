@@ -979,7 +979,12 @@ impl HirariAmeApp {
         }
         .small()
         .secondary();
-        let render_row = section(vec![View::from(render_button).frame(None, Some(30))]);
+        // Round-13 F12 integrator wiring: RIP dry/wet + tail cyclers beside
+        // the render button (options view lives in render_in_place.rs).
+        let render_row = section(vec![
+            View::from(render_button).frame(None, Some(30)),
+            self.render_in_place_options_view(),
+        ]);
         let freeze_control = if matches!(
             track.kind.as_str(),
             "Audio" | "Vocal" | "Midi" | "Instrument"
