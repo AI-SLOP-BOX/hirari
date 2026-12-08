@@ -5,9 +5,18 @@
 //! records undo), and the release wraps the gesture as one undo entry the
 //! same way the fade/gain drags do.
 use crate::ameui::*;
-use crate::ui_shared::arrange_model::ArrangeClip;
+use crate::ui_shared::arrange_model::{
+    clamp_hitpoint_source, hitpoint_source_sample, hitpoint_spf, hitpoint_timeline_offset,
+    ArrangeClip,
+};
+use hirari_core_bridge::project_contracts::HitpointContract;
 
 /// The drag's working marker list, plus which index the pointer owns.
+///
+/// One state shape serves both warp-tool modes because the modes are
+/// mutually exclusive per clip (see `warp_down`): warp markers when
+/// the clip carries any, transient hitpoints otherwise. The
+/// hitpoint fields are inert in warp mode.
 pub(in crate::ameui) struct WarpDrag {
     pub track_id: u32,
     pub clip_id: i32,
@@ -20,6 +29,17 @@ pub(in crate::ameui) struct WarpDrag {
     pub source_window: u64,
     pub drag_index: usize,
     pub markers: Vec<(u64, u64)>,
+    /// True when this drag edits hitpoints (warp-tool fallback on a
+    /// clip with no warp markers) instead of warp markers.
+    pub hitpoint_mode: bool,
+    /// Working hitpoint contracts aligned with `markers` by index
+    /// (hitpoint mode only), so untouched points keep their
+    /// strength/manual flags through the bulk commit.
+    pub hitpoint_contracts: Vec<HitpointContract>,
+    /// Trim-window source start (hitpoint mode).
+    pub hitpoint_source_offset: u64,
+    /// Source frames per timeline frame (hitpoint mode).
+    pub hitpoint_spf: f64,
 }
 
 impl HirariAmeApp {
@@ -139,6 +159,16 @@ impl HirariAmeApp {
         else {
             return false;
         };
+        // Precedence (warp-tool fallback, no new tool slot): a clip
+        // WITH warp markers keeps the warp-marker drag below; a
+        // clip WITHOUT any warp markers edits transient hitpoints
+        // instead — hitpoints are the transient markers, so the
+        // warp tool is their natural home when no manual warps
+        // exist to disambiguate. Locked clips refuse in
+        // `hitpoint_down` with feedback.
+        if !clip.midi && clip.warp_markers.is_empty() {
+            return self.hitpoint_down(&clip, track_id, clip_id, x);
+        }
         if clip.midi || clip.locked || (f64::from(clip.warp_ratio) - 1.0).abs() > 1.0e-9 {
             return false;
         }
@@ -255,8 +285,348 @@ impl HirariAmeApp {
             source_window,
             drag_index,
             markers: deduped.clone(),
+            hitpoint_mode: false,
+            hitpoint_contracts: Vec::new(),
+            hitpoint_source_offset: 0,
+            hitpoint_spf: 1.0,
         });
         true
+    }
+
+    /// Hitpoint conversion inputs for a clip: (single-pass timeline
+    /// samples, effective source window, source frames per timeline
+    /// frame).
+    /// `spf` prefers the clip's native source rate over the project
+    /// rate, then the source-length/span ratio, then 1.0 (the
+    /// same-rate assumption the warp map falls back to).
+    pub(in crate::ameui) fn hitpoint_conversion(
+        &self,
+        clip: &ArrangeClip,
+    ) -> Option<(u64, u64, f64)> {
+        let core = self.core.as_ref()?;
+        let span = self.warp_span_samples(clip);
+        if span == 0 {
+            return None;
+        }
+        let spf =
+            hitpoint_spf(clip.source_sample_rate, core.get_sample_rate()).unwrap_or_else(|| {
+                if clip.source_length > 0 {
+                    clip.source_length as f64 / span as f64
+                } else {
+                    1.0
+                }
+            });
+        if !spf.is_finite() || spf <= 0.0 {
+            return None;
+        }
+        let source_window = if clip.source_length > 0 {
+            clip.source_length
+        } else {
+            (span as f64 * spf).round() as u64
+        };
+        if source_window < 2 {
+            return None;
+        }
+        Some((span, source_window, spf))
+    }
+
+    /// Press on a no-warp-markers audio clip under the warp tool:
+    /// grab the nearest hitpoint (within 7px, like warp markers) or
+    /// add one at the press point, then start the drag. Nothing is
+    /// written to the core here — the working set lives in
+    /// `warp_working` and release commits it once (see
+    /// `hitpoint_up`), unlike the warp drag's live writes.
+    pub(in crate::ameui) fn hitpoint_down(
+        &mut self,
+        clip: &ArrangeClip,
+        track_id: u32,
+        clip_id: i32,
+        x: f64,
+    ) -> bool {
+        if clip.locked || self.arrange_locked.get() {
+            self.set_transport_feedback("HITPOINTS: CLIP LOCKED".to_owned());
+            return true;
+        }
+        // Mirror the core window's unsupported shapes: a looped,
+        // reversed, or rate-warped clip has no single-pass
+        // timeline↔source map to place hitpoints on.
+        if clip.reverse || clip.loop_count != 1 || (f64::from(clip.warp_ratio) - 1.0).abs() > 1.0e-9
+        {
+            return false;
+        }
+        let Some((span, source_window, spf)) = self.hitpoint_conversion(clip) else {
+            return false;
+        };
+        let Some(core) = self.core.as_ref() else {
+            return false;
+        };
+        // Working set: interior mirror rows only (a stale row
+        // outside the trim window would make the bulk commit
+        // refuse wholesale), sorted by source sample.
+        let mut paired: Vec<(HitpointContract, u64)> = Vec::new();
+        for contract in core.region_hitpoints(track_id, clip_id as u32) {
+            if let Some(rel) = hitpoint_timeline_offset(
+                contract.source_sample,
+                clip.source_offset,
+                source_window,
+                spf,
+            ) {
+                if rel > 0 && rel < span {
+                    paired.push((contract, rel));
+                }
+            }
+        }
+        paired.sort_by_key(|(contract, _)| contract.source_sample);
+        let (mut contracts, timelines): (Vec<HitpointContract>, Vec<u64>) =
+            paired.into_iter().unzip();
+        let mut markers: Vec<(u64, u64)> = contracts
+            .iter()
+            .zip(timelines.iter())
+            .map(|(c, rel)| (c.source_sample, *rel))
+            .collect();
+        let beat_for_sample = |sample: u64| -> f64 {
+            let start = core.beats_to_samples(f64::from(clip.start_beat.max(0.0)));
+            core.samples_to_beats(start + sample)
+        };
+        let x_of = |sample: u64| -> f64 {
+            f64::from(
+                self.arrange_geometry
+                    .x_for_beat(beat_for_sample(sample) as f32),
+            )
+        };
+        let pressed = self.warp_rel_sample(clip, x);
+        // Grab an existing hitpoint within 7px, otherwise add here.
+        let nearest = markers
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, timeline))| ((x_of(*timeline) - x).abs() * 1000.0) as u64)
+            .filter(|(_, (_, timeline))| (x_of(*timeline) - x).abs() <= 7.0)
+            .map(|(index, _)| index);
+        let drag_index = match nearest {
+            Some(index) => {
+                let desired =
+                    hitpoint_source_sample(pressed, clip.source_offset, spf).unwrap_or(u64::MAX);
+                let previous = index
+                    .checked_sub(1)
+                    .and_then(|i| contracts.get(i))
+                    .map(|c| c.source_sample);
+                let next = contracts.get(index + 1).map(|c| c.source_sample);
+                let Some(source) = clamp_hitpoint_source(
+                    desired,
+                    clip.source_offset,
+                    source_window,
+                    previous,
+                    next,
+                ) else {
+                    return false;
+                };
+                if let Some(rel) =
+                    hitpoint_timeline_offset(source, clip.source_offset, source_window, spf)
+                {
+                    contracts[index].source_sample = source;
+                    contracts[index].manual = true;
+                    markers[index] = (source, rel);
+                }
+                index
+            }
+            None => {
+                let Some(desired) = hitpoint_source_sample(pressed, clip.source_offset, spf) else {
+                    return false;
+                };
+                let insert = contracts.partition_point(|c| c.source_sample < desired);
+                let previous = insert
+                    .checked_sub(1)
+                    .and_then(|i| contracts.get(i))
+                    .map(|c| c.source_sample);
+                let next = contracts.get(insert).map(|c| c.source_sample);
+                let Some(source) = clamp_hitpoint_source(
+                    desired,
+                    clip.source_offset,
+                    source_window,
+                    previous,
+                    next,
+                ) else {
+                    return false;
+                };
+                if contracts.iter().any(|c| c.source_sample == source) {
+                    return false;
+                }
+                let Some(rel) =
+                    hitpoint_timeline_offset(source, clip.source_offset, source_window, spf)
+                else {
+                    return false;
+                };
+                contracts.insert(
+                    insert,
+                    HitpointContract {
+                        region_id: clip_id as u32,
+                        source_sample: source,
+                        strength: 1.0,
+                        manual: true,
+                    },
+                );
+                markers.insert(insert, (source, rel));
+                insert
+            }
+        };
+        self.selected_clip.set(Some((track_id, clip_id)));
+        self.warp_working = Some(WarpDrag {
+            track_id,
+            clip_id,
+            span_samples: span,
+            source_window,
+            drag_index,
+            markers,
+            hitpoint_mode: true,
+            hitpoint_contracts: contracts,
+            hitpoint_source_offset: clip.source_offset,
+            hitpoint_spf: spf,
+        });
+        true
+    }
+
+    /// Drag: the owned hitpoint follows the pointer, clamped
+    /// strictly between its neighbours and inside the trim
+    /// interior. Sample-accurate like the warp drag (no grid
+    /// snap: a transient's value is its audio position, and the
+    /// warp commit likewise writes the pointer's exact sample).
+    /// Local only — release commits once.
+    pub(in crate::ameui) fn hitpoint_move(&mut self, x: f64) {
+        let Some(meta) = self.warp_working.as_ref().map(|drag| {
+            (
+                drag.track_id,
+                drag.clip_id,
+                drag.drag_index,
+                drag.hitpoint_mode,
+            )
+        }) else {
+            return;
+        };
+        let (track_id, clip_id, drag_index, hitpoint_mode) = meta;
+        if !hitpoint_mode {
+            return;
+        }
+        let clip = self
+            .tracks
+            .get()
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+            .cloned();
+        let Some(clip) = clip else {
+            return;
+        };
+        let pressed = self.warp_rel_sample(&clip, x);
+        let drag = self.warp_working.as_mut().expect("drag checked above");
+        let Some(desired) =
+            hitpoint_source_sample(pressed, drag.hitpoint_source_offset, drag.hitpoint_spf)
+        else {
+            return;
+        };
+        if drag.hitpoint_contracts.len() <= drag_index || drag.markers.len() <= drag_index {
+            return;
+        }
+        let previous = drag_index
+            .checked_sub(1)
+            .and_then(|i| drag.hitpoint_contracts.get(i))
+            .map(|c| c.source_sample);
+        let next = drag
+            .hitpoint_contracts
+            .get(drag_index + 1)
+            .map(|c| c.source_sample);
+        let Some(source) = clamp_hitpoint_source(
+            desired,
+            drag.hitpoint_source_offset,
+            drag.source_window,
+            previous,
+            next,
+        ) else {
+            return;
+        };
+        if source == drag.markers[drag_index].0 {
+            return;
+        }
+        drag.markers[drag_index].0 = source;
+        if let Some(rel) = hitpoint_timeline_offset(
+            source,
+            drag.hitpoint_source_offset,
+            drag.source_window,
+            drag.hitpoint_spf,
+        ) {
+            drag.markers[drag_index].1 = rel;
+        }
+        drag.hitpoint_contracts[drag_index].source_sample = source;
+        drag.hitpoint_contracts[drag_index].manual = true;
+    }
+
+    /// Release: commit the whole working set with one bulk
+    /// `set_region_hitpoints` call, then republish. Deliberately
+    /// no undo transaction: the hitpoint mirror is not
+    /// engine-undoable by design (see `hirari_core_hitpoints`),
+    /// matching detect/clear in the audio-edit card — the bulk
+    /// set is the atomic commit.
+    pub(in crate::ameui) fn hitpoint_up(&mut self) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let Some(drag) = self.warp_working.take() else {
+            return;
+        };
+        if !drag.hitpoint_mode {
+            self.warp_working = Some(drag);
+            return;
+        }
+        let mut contracts = drag.hitpoint_contracts.clone();
+        contracts.sort_by_key(|c| c.source_sample);
+        contracts.dedup_by_key(|c| c.source_sample);
+        for contract in &mut contracts {
+            contract.region_id = drag.clip_id as u32;
+        }
+        let count = contracts.len();
+        let accepted = core.set_region_hitpoints(drag.track_id, drag.clip_id as u32, contracts);
+        self.refresh_arrange_state(&core);
+        self.status.set(if accepted {
+            format!("HITPOINTS {count} ON CLIP {}", drag.clip_id)
+        } else {
+            "HITPOINTS FAILED".to_owned()
+        });
+    }
+
+    /// Cancelled press: discard the hitpoint working set without a
+    /// core write (the mirror still holds the pre-drag set).
+    pub(in crate::ameui) fn hitpoint_cancel(&mut self) {
+        if self
+            .warp_working
+            .as_ref()
+            .is_some_and(|drag| drag.hitpoint_mode)
+        {
+            self.warp_working = None;
+        }
+    }
+
+    /// True when a canvas x is within the 7px grab radius of one
+    /// of the clip's hitpoint ticks (cursor affordance; the paint
+    /// and the press use the same conversion).
+    pub(in crate::ameui) fn hitpoint_tick_at(&self, clip: &ArrangeClip, x: f64) -> bool {
+        if clip.midi || !clip.warp_markers.is_empty() || clip.hitpoints.is_empty() {
+            return false;
+        }
+        let Some((_, source_window, spf)) = self.hitpoint_conversion(clip) else {
+            return false;
+        };
+        let Some(core) = self.core.as_ref() else {
+            return false;
+        };
+        let region_start = core.beats_to_samples(f64::from(clip.start_beat.max(0.0)));
+        clip.hitpoints.iter().any(|source| {
+            hitpoint_timeline_offset(*source, clip.source_offset, source_window, spf).is_some_and(
+                |rel| {
+                    let beat = core.samples_to_beats(region_start + rel);
+                    let tick_x = f64::from(self.arrange_geometry.x_for_beat(beat as f32));
+                    (tick_x - x).abs() <= 7.0
+                },
+            )
+        })
     }
 
     /// Drag: the owned marker follows the pointer's timeline position.
@@ -384,9 +754,60 @@ mod warp_up_tests {
             source_window: 48_000,
             drag_index: 0,
             markers: vec![(100, 100)],
+            hitpoint_mode: false,
+            hitpoint_contracts: Vec::new(),
+            hitpoint_source_offset: 0,
+            hitpoint_spf: 1.0,
         });
         app.warp_up();
         assert_eq!(app.status.get(), "WARP MARKERS FAILED");
         assert!(app.warp_working.is_none());
+    }
+
+    #[test]
+    fn hitpoint_up_with_bogus_clip_reports_failure() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.warp_working = Some(WarpDrag {
+            track_id: 999_999,
+            clip_id: 999_999,
+            span_samples: 48_000,
+            source_window: 48_000,
+            drag_index: 0,
+            markers: vec![(100, 100)],
+            hitpoint_mode: true,
+            hitpoint_contracts: vec![HitpointContract {
+                region_id: 999_999,
+                source_sample: 100,
+                strength: 1.0,
+                manual: true,
+            }],
+            hitpoint_source_offset: 0,
+            hitpoint_spf: 1.0,
+        });
+        app.hitpoint_up();
+        assert_eq!(app.status.get(), "HITPOINTS FAILED");
+        assert!(app.warp_working.is_none());
+    }
+
+    #[test]
+    fn hitpoint_cancel_discards_working_set_without_commit() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.warp_working = Some(WarpDrag {
+            track_id: 1,
+            clip_id: 1,
+            span_samples: 48_000,
+            source_window: 48_000,
+            drag_index: 0,
+            markers: vec![(100, 100)],
+            hitpoint_mode: true,
+            hitpoint_contracts: Vec::new(),
+            hitpoint_source_offset: 0,
+            hitpoint_spf: 1.0,
+        });
+        app.hitpoint_cancel();
+        assert!(app.warp_working.is_none());
+        assert_ne!(app.status.get(), "HITPOINTS FAILED");
     }
 }

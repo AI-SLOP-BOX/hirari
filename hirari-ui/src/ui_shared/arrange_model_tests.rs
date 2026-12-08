@@ -321,6 +321,9 @@ fn clip_at_finds_clip_under_point() {
                 locked: false,
                 warp_markers: Vec::new(),
                 source_length: 0,
+                hitpoints: Vec::new(),
+                source_offset: 0,
+                source_sample_rate: 0.0,
 
                 gain: 1.0,
             },
@@ -348,6 +351,9 @@ fn clip_at_finds_clip_under_point() {
                 locked: false,
                 warp_markers: Vec::new(),
                 source_length: 0,
+                hitpoints: Vec::new(),
+                source_offset: 0,
+                source_sample_rate: 0.0,
 
                 gain: 1.0,
             },
@@ -384,6 +390,70 @@ fn parses_trim_window_from_layout() {
 }
 
 #[test]
+fn hitpoint_fields_flow_through_layout_attach_and_conversion() {
+    // The layout publishes source_offset / source_length /
+    // source_sample_rate but no hitpoints; the mirror map fills
+    // the hitpoint set, sorted and deduplicated.
+    let json = r#"[{"id":7,"name":"T","type":"Audio","volume":1.0,"pan":0.0,"mute":false,"regions":[
+            {"id":1,"name":"R","start":0,"len":48000,"source_offset":24000,
+             "source_length":48000,"source_sample_rate":96000}]}]"#;
+    let mut tracks = parse_arrange_tracks(json, |samples| samples as f64 / 48000.0);
+    let clip = &tracks[0].clips[0];
+    assert_eq!(clip.source_offset, 24000);
+    assert_eq!(clip.source_length, 48000);
+    assert_eq!(clip.source_sample_rate, 96000.0);
+    assert!(
+        clip.hitpoints.is_empty(),
+        "layout JSON carries no hitpoints"
+    );
+
+    let mut by_region = std::collections::HashMap::new();
+    by_region.insert(1u32, vec![48000u64, 36000, 48000]);
+    attach_region_hitpoints(&mut tracks, &by_region);
+    assert_eq!(tracks[0].clips[0].hitpoints, vec![36000, 48000]);
+
+    // The with-hitpoints parser reaches the same state in one pass.
+    let parsed = try_parse_arrange_tracks_with_hitpoints(
+        json,
+        |samples| samples as f64 / 48000.0,
+        &by_region,
+    )
+    .expect("fixture parses");
+    assert_eq!(parsed[0].clips[0].hitpoints, vec![36000, 48000]);
+    assert_eq!(parsed[0].clips[0].source_offset, 24000);
+
+    // Conversion: spf 2.0 (96k source over a 48k timeline), window
+    // 24000..72000. Interior points convert and round-trip; points
+    // on or outside the trim edges refuse.
+    let spf = hitpoint_spf(96000.0, 48000.0).expect("positive rates");
+    assert_eq!(spf, 2.0);
+    assert_eq!(hitpoint_spf(0.0, 48000.0), None);
+    assert_eq!(
+        hitpoint_timeline_offset(48000, 24000, 48000, spf),
+        Some(12000)
+    );
+    assert_eq!(hitpoint_source_sample(12000, 24000, spf), Some(48000));
+    assert_eq!(hitpoint_timeline_offset(24000, 24000, 48000, spf), None);
+    assert_eq!(hitpoint_timeline_offset(72000, 24000, 48000, spf), None);
+    assert_eq!(hitpoint_timeline_offset(48000, 24000, 48000, 0.0), None);
+
+    // Neighbour clamping keeps the set strictly increasing inside
+    // the interior; a saturated gap refuses the move.
+    assert_eq!(
+        clamp_hitpoint_source(10, 24000, 48000, None, None),
+        Some(24001)
+    );
+    assert_eq!(
+        clamp_hitpoint_source(u64::MAX, 24000, 48000, Some(36000), Some(48000)),
+        Some(47999)
+    );
+    assert_eq!(
+        clamp_hitpoint_source(37000, 24000, 48000, Some(36001), Some(36002)),
+        None
+    );
+}
+
+#[test]
 fn trim_edge_only_on_wide_clip_edges() {
     // 3.953125 px/beat: clip 0..4 beats spans the header edge x=134
     // to x=149.8125, with 6px handles on either side.
@@ -411,6 +481,9 @@ fn trim_edge_only_on_wide_clip_edges() {
         locked: false,
         warp_markers: Vec::new(),
         source_length: 0,
+        hitpoints: Vec::new(),
+        source_offset: 0,
+        source_sample_rate: 0.0,
         gain: 1.0,
     };
     assert_eq!(trim_edge_at(&geometry, &clip, 137.0), Some(TrimEdge::Left));
@@ -645,6 +718,9 @@ fn last_clip_end_spans_all_lanes() {
                 locked: false,
                 warp_markers: Vec::new(),
                 source_length: 0,
+                hitpoints: Vec::new(),
+                source_offset: 0,
+                source_sample_rate: 0.0,
 
                 gain: 1.0,
             }],
@@ -691,6 +767,9 @@ fn last_clip_end_spans_all_lanes() {
                 locked: false,
                 warp_markers: Vec::new(),
                 source_length: 0,
+                hitpoints: Vec::new(),
+                source_offset: 0,
+                source_sample_rate: 0.0,
 
                 gain: 1.0,
             }],
@@ -746,6 +825,9 @@ fn clip_fade_handles_hit_only_at_the_boundary() {
         locked: false,
         warp_markers: Vec::new(),
         source_length: 0,
+        hitpoints: Vec::new(),
+        source_offset: 0,
+        source_sample_rate: 0.0,
         pitch_semitones: 0.0,
     };
     let (clip_x, clip_y, clip_width, _) =

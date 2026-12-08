@@ -1,8 +1,9 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
 use crate::ui_shared::arrange_model::{
-    group_midi_spans, try_parse_arrange_tracks, try_parse_arranger_sections, try_parse_grooves,
-    try_parse_markers, try_parse_midi_notes_with_onsets, ArrangeClip,
+    attach_region_hitpoints, group_midi_spans, try_parse_arrange_tracks,
+    try_parse_arranger_sections, try_parse_grooves, try_parse_markers,
+    try_parse_midi_notes_with_onsets, ArrangeClip,
 };
 
 /// Whether a freshly read arrangement may replace the mirrored one.
@@ -52,6 +53,25 @@ impl HirariAmeApp {
         let mut tracks = try_parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
             core.samples_to_beats(samples)
         })?;
+        // Hitpoints live only in the Core mirror (the layout JSON
+        // publishes none), so attach them here, once per refresh,
+        // from a single `hitpoints_json()` snapshot — the paint and
+        // pointer layers then read the model instead of querying
+        // the core per clip per frame.
+        if let Ok(rows) = serde_json::from_str::<
+            Vec<hirari_core_bridge::project_contracts::HitpointContract>,
+        >(&core.hitpoints_json())
+        {
+            let mut by_region: std::collections::HashMap<u32, Vec<u64>> =
+                std::collections::HashMap::new();
+            for row in rows {
+                by_region
+                    .entry(row.region_id)
+                    .or_default()
+                    .push(row.source_sample);
+            }
+            attach_region_hitpoints(&mut tracks, &by_region);
+        }
         let notes = try_parse_midi_notes_with_onsets(&core.midi_notes_json(), |samples| {
             core.samples_to_beats(samples)
         })?;
@@ -114,6 +134,9 @@ impl HirariAmeApp {
                     locked: false,
                     warp_markers: Vec::new(),
                     source_length: 0,
+                    hitpoints: Vec::new(),
+                    source_offset: 0,
+                    source_sample_rate: 0.0,
                 });
             }
         }

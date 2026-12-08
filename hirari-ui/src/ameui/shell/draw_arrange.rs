@@ -1,5 +1,6 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
+use crate::ui_shared::arrange_model::hitpoint_timeline_offset;
 
 pub(super) fn draw_arrange_track_icon(
     scene: &mut vello::Scene,
@@ -1471,6 +1472,94 @@ impl HirariAmeApp {
                                 None,
                                 &diamond,
                             );
+                        }
+                    }
+                }
+                // Hitpoint ticks: small accent diamonds pinned at
+                // each hitpoint's timeline position along the clip's
+                // top edge (distinct from the mid-height warp
+                // diamonds above). Source samples convert through
+                // the clip's source_offset and spf; a looped clip
+                // repeats the set per pass. Ticks closer than 6px
+                // to the previous painted tick are skipped so dense
+                // sets stay legible at overview zoom. During a
+                // hitpoint drag the working set paints instead of
+                // the mirrored set (the drag commits on release).
+                if !clip.midi && (!clip.hitpoints.is_empty() || self.warp_working.is_some()) {
+                    let working_hitpoints: Option<Vec<u64>> = self
+                        .warp_working
+                        .as_ref()
+                        .filter(|drag| {
+                            drag.hitpoint_mode
+                                && drag.track_id == track.id
+                                && drag.clip_id == clip.id
+                        })
+                        .map(|drag| drag.markers.iter().map(|(source, _)| *source).collect());
+                    let sources = working_hitpoints.unwrap_or_else(|| clip.hitpoints.clone());
+                    if !sources.is_empty() {
+                        if let Some(core) = self.core.as_ref() {
+                            if let Some((span, source_window, spf)) = self.hitpoint_conversion(clip)
+                            {
+                                let region_start =
+                                    core.beats_to_samples(f64::from(clip.start_beat.max(0.0)));
+                                let tick_y = clip_y + (clip_height.min(8.0) / 2.0).max(2.0);
+                                let half = 3.0;
+                                let tick_color = Color::from_rgba8(77, 141, 217, 235);
+                                let mut last_x = f64::NEG_INFINITY;
+                                for pass in 0..clip.loop_count.max(1).min(4096) {
+                                    let pass_start = region_start
+                                        .saturating_add(span.saturating_mul(pass as u64));
+                                    // Stop once this pass starts past
+                                    // the clip's right edge.
+                                    let pass_start_x =
+                                        x_for_beat(core.samples_to_beats(pass_start) as f32);
+                                    if pass_start_x > clip_x + clip_width {
+                                        break;
+                                    }
+                                    for source in &sources {
+                                        let Some(rel) = hitpoint_timeline_offset(
+                                            *source,
+                                            clip.source_offset,
+                                            source_window,
+                                            spf,
+                                        ) else {
+                                            continue;
+                                        };
+                                        if rel >= span {
+                                            continue;
+                                        }
+                                        let beat = core.samples_to_beats(pass_start + rel);
+                                        let x = x_for_beat(beat as f32);
+                                        if x < clip_x || x > clip_x + clip_width {
+                                            continue;
+                                        }
+                                        if x - last_x < 6.0 {
+                                            continue;
+                                        }
+                                        last_x = x;
+                                        let mut diamond = vello::kurbo::BezPath::new();
+                                        diamond.move_to((x, tick_y - half));
+                                        diamond.line_to((x + half, tick_y));
+                                        diamond.line_to((x, tick_y + half));
+                                        diamond.line_to((x - half, tick_y));
+                                        diamond.close_path();
+                                        scene.fill(
+                                            Fill::NonZero,
+                                            Affine::IDENTITY,
+                                            tick_color,
+                                            None,
+                                            &diamond,
+                                        );
+                                        scene.stroke(
+                                            &Stroke::new(0.8),
+                                            Affine::IDENTITY,
+                                            Color::from_rgba8(40, 38, 55, 235),
+                                            None,
+                                            &diamond,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }

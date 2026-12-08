@@ -34,6 +34,9 @@ impl HirariAmeApp {
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
                         && (event.x as f32) >= self.arrange_geometry.header_width
                     {
+                        // Warp tool: clips with warp markers edit
+                        // those; clips without any fall back to
+                        // hitpoint editing inside `warp_down`.
                         if self.warp_down(event.x, event.y) {
                             return true;
                         }
@@ -916,7 +919,18 @@ impl HirariAmeApp {
                         self.pan_last_x = event.x;
                         true
                     } else if self.warp_working.is_some() {
-                        self.warp_move(event.x);
+                        // Same drag slot, two modes: warp markers
+                        // (clip carries any) vs hitpoints (warp-tool
+                        // fallback, see `warp_down` precedence).
+                        if self
+                            .warp_working
+                            .as_ref()
+                            .is_some_and(|drag| drag.hitpoint_mode)
+                        {
+                            self.hitpoint_move(event.x);
+                        } else {
+                            self.warp_move(event.x);
+                        }
                         true
                     } else if self.seeking {
                         match self.down_mode {
@@ -1081,7 +1095,20 @@ impl HirariAmeApp {
                         }
                     }
                     self.clear_clip_level_preview();
-                    if self.warp_working.take().is_some() {
+                    if self
+                        .warp_working
+                        .as_ref()
+                        .is_some_and(|drag| drag.hitpoint_mode)
+                    {
+                        // Hitpoint drags commit once on release
+                        // (bulk set); a cancelled press discards
+                        // the working set with no core write.
+                        if event.phase == CanvasPointerPhase::Up {
+                            self.hitpoint_up();
+                        } else {
+                            self.hitpoint_cancel();
+                        }
+                    } else if self.warp_working.take().is_some() {
                         self.warp_up();
                     }
                     if let Some(drag) = self.arranger_lane_drag.take() {

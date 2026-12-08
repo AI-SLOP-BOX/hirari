@@ -145,6 +145,133 @@ pub struct ArrangeClip {
     /// The trim window's length in source (media) samples, the domain
     /// of the warp markers' source coordinates. Zero means unknown.
     pub source_length: u64,
+    /// Transient hitpoints in this clip's source window, as source
+    /// (media-domain) samples sorted ascending. The layout JSON does
+    /// not publish them (the hitpoint mirror is Core-side only), so
+    /// the parser leaves this empty and the refresh path attaches
+    /// the core mirror via [`attach_region_hitpoints`]; the draw and
+    /// pointer layers read the attached set.
+    #[serde(default)]
+    pub hitpoints: Vec<u64>,
+    /// Source (media-domain) sample where this clip's trim window
+    /// starts, as published by the layout. Hitpoint source samples
+    /// are absolute in the media domain, so timeline conversion
+    /// subtracts this offset.
+    #[serde(default)]
+    pub source_offset: u64,
+    /// The source media's native sample rate (0 = unknown / same as
+    /// the project rate). Hitpoint conversion divides it by the
+    /// project rate to get source frames per timeline frame.
+    #[serde(default)]
+    pub source_sample_rate: f64,
+}
+
+/// Source frames per timeline frame for hitpoint conversion:
+/// `source_rate / timeline_rate`. `None` when either rate is not a
+/// positive finite value (callers fall back to the
+/// source-length/timeline-span ratio, then to 1.0).
+pub fn hitpoint_spf(source_sample_rate: f64, timeline_sample_rate: f64) -> Option<f64> {
+    if source_sample_rate.is_finite()
+        && timeline_sample_rate.is_finite()
+        && source_sample_rate > 0.0
+        && timeline_sample_rate > 0.0
+    {
+        let spf = source_sample_rate / timeline_sample_rate;
+        if spf.is_finite() && spf > 0.0 {
+            return Some(spf);
+        }
+    }
+    None
+}
+
+/// Timeline-relative offset (project samples from the clip's single
+/// pass start) for a hitpoint source sample. `None` when the source
+/// sample is not strictly inside the trim window's start (the
+/// interior rule the core mirror enforces) or `spf` is unusable.
+pub fn hitpoint_timeline_offset(
+    source_sample: u64,
+    source_offset: u64,
+    source_window: u64,
+    spf: f64,
+) -> Option<u64> {
+    if !spf.is_finite() || spf <= 0.0 || source_window == 0 {
+        return None;
+    }
+    let end = source_offset.checked_add(source_window)?;
+    if source_sample <= source_offset || source_sample >= end {
+        return None;
+    }
+    let offset = ((source_sample - source_offset) as f64 / spf).round();
+    if !offset.is_finite() || offset < 0.0 {
+        return None;
+    }
+    Some(offset as u64)
+}
+
+/// Inverse of [`hitpoint_timeline_offset`]: the source sample living
+/// at a timeline-relative offset (project samples). `None` when
+/// `spf` is unusable.
+pub fn hitpoint_source_sample(timeline_offset: u64, source_offset: u64, spf: f64) -> Option<u64> {
+    if !spf.is_finite() || spf <= 0.0 {
+        return None;
+    }
+    let rel = (timeline_offset as f64 * spf).round();
+    if !rel.is_finite() || rel < 0.0 {
+        return None;
+    }
+    source_offset.checked_add(rel as u64)
+}
+
+/// Clamps a desired hitpoint source sample into the interior of the
+/// trim window (`source_offset + 1 .. source_offset +
+/// source_window - 1`) and strictly between its neighbours. `None`
+/// when the window or the neighbour gap admits no interior sample
+/// (a dense clip simply refuses the move).
+pub fn clamp_hitpoint_source(
+    desired: u64,
+    source_offset: u64,
+    source_window: u64,
+    previous: Option<u64>,
+    next: Option<u64>,
+) -> Option<u64> {
+    let lower = source_offset
+        .checked_add(1)?
+        .max(previous.and_then(|p| p.checked_add(1)).unwrap_or(0));
+    let upper = source_offset
+        .checked_add(source_window)?
+        .checked_sub(1)?
+        .min(next.and_then(|n| n.checked_sub(1)).unwrap_or(u64::MAX));
+    if lower > upper {
+        return None;
+    }
+    Some(desired.clamp(lower, upper))
+}
+
+/// Attaches Core-mirror hitpoints (source samples keyed by region
+/// id) onto parsed clips, sorting and deduplicating each set. The
+/// layout JSON carries no hitpoints, so the refresh path builds
+/// this map once from `core.hitpoints_json()` and attaches it here
+/// instead of querying the core per clip per frame at paint time.
+pub fn attach_region_hitpoints(
+    tracks: &mut [ArrangeTrack],
+    hitpoints_by_region: &std::collections::HashMap<u32, Vec<u64>>,
+) {
+    for track in tracks.iter_mut() {
+        for clip in track.clips.iter_mut() {
+            if clip.midi || clip.id <= 0 {
+                continue;
+            }
+            match hitpoints_by_region.get(&(clip.id as u32)) {
+                Some(sources) => {
+                    let mut sources = sources.clone();
+                    sources.sort_unstable();
+                    sources.dedup();
+                    clip.hitpoints = sources;
+                }
+                None => clip.hitpoints.clear(),
+            }
+        }
+    }
 }
 
 /// One arrangement lane reduced to what the timeline draws, plus the
@@ -450,6 +577,8 @@ struct RegionLayout {
     #[serde(default)]
     source_length: u64,
     #[serde(default)]
+    source_sample_rate: f64,
+    #[serde(default)]
     reverse: bool,
     #[serde(default)]
     muted: bool,
@@ -597,6 +726,25 @@ pub fn try_parse_arrange_tracks(
     layout_json: &str,
     samples_to_beats: impl Fn(u64) -> f64,
 ) -> Option<Vec<ArrangeTrack>> {
+    try_parse_arrange_tracks_with_hitpoints(
+        layout_json,
+        samples_to_beats,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// Like [`try_parse_arrange_tracks`], but also fills each clip's
+/// `hitpoints` from a caller-supplied region-id → source-samples
+/// map. The layout JSON itself carries no hitpoints (the mirror is
+/// Core-side only), so callers with a core build the map from
+/// `hitpoints_json()` once per refresh; callers without one use
+/// [`try_parse_arrange_tracks`] (empty sets) and may attach later
+/// via [`attach_region_hitpoints`].
+pub fn try_parse_arrange_tracks_with_hitpoints(
+    layout_json: &str,
+    samples_to_beats: impl Fn(u64) -> f64,
+    hitpoints_by_region: &std::collections::HashMap<u32, Vec<u64>>,
+) -> Option<Vec<ArrangeTrack>> {
     let layouts = serde_json::from_str::<Vec<TrackLayout>>(layout_json).ok()?;
     Some(
         layouts
@@ -675,6 +823,20 @@ pub fn try_parse_arrange_tracks(
                                 .map(|marker| (marker.source_sample, marker.timeline_sample))
                                 .collect(),
                             source_length: region.source_length,
+                            // The layout publishes no hitpoints; the
+                            // caller-supplied mirror map (empty for
+                            // the plain parser) fills them here.
+                            hitpoints: hitpoints_by_region
+                                .get(&region.id)
+                                .map(|sources| {
+                                    let mut sources = sources.clone();
+                                    sources.sort_unstable();
+                                    sources.dedup();
+                                    sources
+                                })
+                                .unwrap_or_default(),
+                            source_offset: region.source_offset,
+                            source_sample_rate: region.source_sample_rate,
                         }
                     })
                     .collect();
