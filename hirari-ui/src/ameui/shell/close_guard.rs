@@ -120,41 +120,45 @@ impl HirariAmeApp {
             Some(parent) => dialog.set_directory(parent),
             None => dialog,
         };
-        dialog.save_file_async(move |path| {
-            if let Ok(mut slot) = pending.lock() {
-                *slot = Some(path);
-            }
-        });
+        store_dialog_handle(&pending, dialog.save_file_handle());
     }
 
     pub(in crate::ameui) fn poll_project_dialogs(&self) {
-        let opened = self
-            .pending_open
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        if let Some(path) = opened {
-            self.request_project_transition(ProjectTransition::Open(path));
-        }
-        let saved = self
-            .pending_save
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        if let Some(result) = saved {
-            self.save_dialog_open.set(false);
-            if let Some(mut path) = result {
-                if path.extension().is_none() {
-                    path.set_extension("hirari");
-                    if !matches!(path.try_exists(), Ok(false)) {
-                        self.set_transport_feedback(
-                            "Choose the full file name, including .hirari, to replace an existing project.".to_owned(),
-                        );
-                        self.confirm_close_cancel();
-                        return;
-                    }
+        if let Some(outcome) = take_dialog_outcome(&self.pending_open) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    self.request_project_transition(ProjectTransition::Open(path));
                 }
-                self.save_to_path(path.to_string_lossy().into_owned());
+                Ok(None) => {}
+                Err(error) => {
+                    self.status.set(format!("LOAD FAILED: {error}"));
+                    self.set_transport_feedback(format!("Could not open project: {error}"));
+                }
+            }
+        }
+        if let Some(outcome) = take_dialog_outcome(&self.pending_save) {
+            // Every outcome (pick, cancel, error) closes the dialog
+            // session, as the old `Some(None)` cancel did.
+            self.save_dialog_open.set(false);
+            match dialog_picked_path(outcome) {
+                Ok(Some(mut path)) => {
+                    if path.extension().is_none() {
+                        path.set_extension("hirari");
+                        if !matches!(path.try_exists(), Ok(false)) {
+                            self.set_transport_feedback(
+                                "Choose the full file name, including .hirari, to replace an existing project.".to_owned(),
+                            );
+                            self.confirm_close_cancel();
+                            return;
+                        }
+                    }
+                    self.save_to_path(path.to_string_lossy().into_owned());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.status.set(format!("SAVE FAILED: {error}"));
+                    self.set_transport_feedback(format!("Could not save the project: {error}"));
+                }
             }
         }
     }
@@ -797,20 +801,20 @@ mod tests {
         let core = app.core.clone().unwrap();
         assert!(core.save_project(target.to_str().unwrap()));
         assert_ne!(core.add_audio_track(), 0);
-        *app.pending_open.lock().unwrap() = Some(target);
+        push_dialog_outcome(&app.pending_open, DialogOutcome::Picked(target));
         app.poll_project_dialogs();
         assert!(app.close_confirm.get());
 
         // Exercise both native file-picker results without opening an OS dialog.
         app.save_dialog_open.set(true);
-        *app.pending_save.lock().unwrap() = Some(None);
+        push_dialog_outcome(&app.pending_save, DialogOutcome::Cancelled);
         app.poll_project_dialogs();
         assert!(!app.save_dialog_open.get());
         assert!(app.close_confirm.get());
         assert!(app.project_dirty());
 
         app.save_dialog_open.set(true);
-        *app.pending_save.lock().unwrap() = Some(Some(save_as.clone()));
+        push_dialog_outcome(&app.pending_save, DialogOutcome::Picked(save_as.clone()));
         app.poll_project_dialogs();
         finish_project_load(&app, &core);
         assert!(!app.close_confirm.get());
@@ -889,7 +893,7 @@ mod tests {
         app.refresh_arrange_state(&core);
         assert_eq!(app.tracks.get().len(), 1);
 
-        *app.pending_open.lock().unwrap() = Some(missing);
+        push_dialog_outcome(&app.pending_open, DialogOutcome::Picked(missing));
         app.poll_project_dialogs();
         finish_project_load(&app, &core);
 
@@ -975,7 +979,7 @@ mod tests {
 
     #[test]
     fn project_load_guards_canvas_queries() {
-        let app = test_app();
+        let mut app = test_app();
         let core = app.core.as_ref().expect("headless core must initialize");
         assert_ne!(core.add_audio_track(), 0);
         app.refresh_arrange_state(core);
@@ -985,23 +989,31 @@ mod tests {
         // unconditional and the arrange a11y list carries the track.
         assert!(app.canvas_cursor("arrange_overview", 0.0, 0.0).is_some());
         assert!(!app.canvas_accessibility_items("arrange").is_empty());
-        // Consume the seen-state snapshots once so later comparisons
-        // are stable.
-        let _ = app.canvas_scene_dirty("arrange");
+        // Consume the seen-state snapshots once (poll-time now) so
+        // later comparisons are stable.
+        app.refresh_canvas_scene_revisions();
+        let settled_revision = app.canvas_scene_revision("arrange");
+        assert!(settled_revision.is_some());
 
         app.project_load_request
             .set(Some((std::path::PathBuf::from("fixture.hirari"), false)));
         assert_eq!(app.canvas_cursor("arrange_overview", 0.0, 0.0), None);
         assert!(app.canvas_accessibility_items("arrange").is_empty());
+        assert_eq!(app.canvas_scene_revision("arrange"), None);
         assert!(app.canvas_scene_dirty("arrange"));
 
-        // The dirty guard must not consume seen-state: flip the layout
-        // counter while loading; the first post-load query must still
-        // report dirty.
+        // The transition guard must not consume seen-state: flip the
+        // layout counter while loading and run the poll-time refresh;
+        // the revision must stay settled until the first post-load
+        // refresh bumps it.
         app.dirty_layout
             .set(app.dirty_layout_seen.get().wrapping_add(1));
+        app.refresh_canvas_scene_revisions();
         app.project_load_request.set(None);
-        assert!(app.canvas_scene_dirty("arrange"));
+        assert_eq!(app.canvas_scene_revision("arrange"), settled_revision);
+        app.refresh_canvas_scene_revisions();
+        assert_ne!(app.canvas_scene_revision("arrange"), settled_revision);
+        assert!(!app.canvas_scene_dirty("arrange"));
         assert!(app.canvas_cursor("arrange_overview", 0.0, 0.0).is_some());
         assert!(!app.canvas_accessibility_items("arrange").is_empty());
 
@@ -1197,7 +1209,7 @@ mod tests {
         // instead of leaving the status stuck on SCANNING.
         let file = dir.join("not-a-directory.bin");
         std::fs::write(&file, b"x").unwrap();
-        *app.pending_library.lock().unwrap() = Some(file.clone());
+        push_dialog_outcome(&app.pending_library, DialogOutcome::Picked(file.clone()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             app.poll_engine();
@@ -1565,7 +1577,10 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        *harness.app_mut().pending_export_queue.lock().unwrap() = Some(dir.clone());
+        push_dialog_outcome(
+            &harness.app_mut().pending_export_queue,
+            DialogOutcome::Picked(dir.clone()),
+        );
         harness.app_mut().poll_engine();
         let feedback = harness.app().transport_feedback.get().unwrap_or_default();
         assert!(

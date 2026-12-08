@@ -58,14 +58,7 @@ impl HirariAmeApp {
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .set_file_name("project.musicxml")
                     .add_filter("MusicXML", &["musicxml", "xml"]);
-                let pending = musicxml_pending.clone();
-                dialog.save_file_async(move |path| {
-                    if let Some(path) = path {
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                    }
-                });
+                store_dialog_handle(&musicxml_pending, dialog.save_file_handle());
             });
         let midi_pending = self.pending_midi.clone();
         let midi_button = ButtonView::new("MIDI")
@@ -76,14 +69,7 @@ impl HirariAmeApp {
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .set_file_name("project.mid")
                     .add_filter("MIDI file", &["mid", "midi"]);
-                let pending = midi_pending.clone();
-                dialog.save_file_async(move |path| {
-                    if let Some(path) = path {
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                    }
-                });
+                store_dialog_handle(&midi_pending, dialog.save_file_handle());
             });
         // Export queue: QUEUE MIX enqueues one WAV mixdown job (format
         // bit depth + project rate, -23 LUFS target); RUN QUEUE picks a
@@ -156,14 +142,7 @@ impl HirariAmeApp {
             .disabled(busy || self.export_queue_count.get() == 0)
             .on_press(move |_| {
                 let dialog = ame_ui::platform::NativeFileDialog::new();
-                let pending = queue_pending.clone();
-                dialog.pick_folder_async(move |path| {
-                    if let Some(path) = path {
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                    }
-                });
+                store_dialog_handle(&queue_pending, dialog.pick_folder_handle());
             });
         // Pause/resume the in-flight bounce: the poll already renders
         // state 6 as "Export paused"; these buttons drive the engine

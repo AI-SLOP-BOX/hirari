@@ -35,14 +35,7 @@ impl HirariAmeApp {
                     ),
                     None => dialog,
                 };
-                let pending = open_pending.clone();
-                dialog.pick_file_async(move |path| {
-                    if let Some(path) = path {
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                    }
-                });
+                store_dialog_handle(&open_pending, dialog.pick_file_handle());
             });
         let save_button = ButtonView::new("Save")
             .content(icons::centered_button_icon("save", 32, 28))

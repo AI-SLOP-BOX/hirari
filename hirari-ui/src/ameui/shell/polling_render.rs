@@ -55,12 +55,7 @@ impl HirariAmeApp {
         }));
         self.render_caption
             .set("Choosing an export destination…".to_owned());
-        let result = self.audio_export_dialog_result.clone();
-        let respond = move |path| {
-            if let Ok(mut slot) = result.lock() {
-                *slot = Some(path);
-            }
-        };
+        let slot = self.audio_export_dialog_result.clone();
         let project_path = self.project_path.borrow();
         let project = project_path.as_deref().map(std::path::Path::new);
         let mut dialog = ame_ui::platform::NativeFileDialog::new();
@@ -68,7 +63,9 @@ impl HirariAmeApp {
             dialog = dialog.set_directory(folder);
         }
         match kind {
-            AudioExportKind::Stems => dialog.pick_folder_async(respond),
+            AudioExportKind::Stems => {
+                store_dialog_handle(&slot, dialog.pick_folder_handle());
+            }
             AudioExportKind::Mix | AudioExportKind::Cycle => {
                 let name = project
                     .and_then(std::path::Path::file_stem)
@@ -79,28 +76,35 @@ impl HirariAmeApp {
                 } else {
                     "mix"
                 };
-                dialog
+                let handle = dialog
                     .set_file_name(format!("{name}-{suffix}.wav"))
                     .add_filter("WAV audio", &["wav"])
-                    .save_file_async(respond);
+                    .save_file_handle();
+                store_dialog_handle(&slot, handle);
             }
         }
     }
 
     pub(in crate::ameui) fn poll_audio_export_dialog(&self, core: &HirariCore) {
-        let result = self
-            .audio_export_dialog_result
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        let Some(destination) = result else { return };
+        let Some(outcome) = take_dialog_outcome(&self.audio_export_dialog_result) else {
+            return;
+        };
         let Some(request) = self.audio_export_request.take() else {
             return;
         };
-        let Some(mut destination) = destination else {
-            self.render_caption.set("Export cancelled".to_owned());
-            return;
+        let destination = match dialog_picked_path(outcome) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                self.render_caption.set("Export cancelled".to_owned());
+                return;
+            }
+            Err(error) => {
+                self.render_caption
+                    .set(format!("Could not start export: {error}"));
+                return;
+            }
         };
+        let mut destination = destination;
         if !matches!(request.kind, AudioExportKind::Stems) && destination.extension().is_none() {
             destination.set_extension("wav");
         }

@@ -5,7 +5,6 @@ impl HirariAmeApp {
         // OpenUtau vocal card (OpenUtau editor parity): score pick
         // + launch + render pick + import into a new Vocal track.
         let open_score_source = self.openutau_source.clone();
-        let open_score_caption = self.openutau_caption.clone();
         let open_score_button = ButtonView::new("OPEN USTX")
             .content(icons::centered_button_icon("open", 40, 36))
             .tooltip("Open vocal score")
@@ -14,22 +13,9 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .add_filter("OpenUtau score", &["ustx", "ust"]);
-                let pending = open_score_source.clone();
-                let caption = open_score_caption.clone();
-                dialog.pick_file_async(move |path| {
-                    if let Some(path) = path {
-                        let name = path
-                            .file_name()
-                            .map(|v| v.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                        caption.set(format!("SCORE: {name}"));
-                    }
-                });
+                store_dialog_handle(&open_score_source, dialog.pick_file_handle());
             });
-        let open_score_source = self.openutau_source.clone();
+        let open_score_source = self.openutau_source_path.clone();
         let open_score_caption = self.openutau_caption.clone();
         let launch_openutau = ButtonView::new("LAUNCH OPENUTAU")
             .content(icons::centered_button_icon("vocal", 40, 36))
@@ -37,10 +23,10 @@ impl HirariAmeApp {
             .action_id("openutau.launch")
             .secondary()
             .on_press(move |_| {
-                let source = open_score_source
-                    .lock()
-                    .map(|mut slot| slot.take())
-                    .unwrap_or_default();
+                // Take semantics preserved from the old slot: launching
+                // consumes the picked score path.
+                let source = open_score_source.get();
+                open_score_source.set(None);
                 let Some(source) = source else {
                     open_score_caption.set("PICK A SCORE FIRST".to_owned());
                     return;
@@ -81,7 +67,6 @@ impl HirariAmeApp {
                 }
             });
         let open_render_source = self.openutau_render.clone();
-        let open_render_caption = self.openutau_caption.clone();
         let pick_render_button = ButtonView::new("PICK RENDER")
             .content(icons::centered_button_icon("folder", 40, 36))
             .tooltip("Choose vocal render")
@@ -90,23 +75,10 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .add_filter("Rendered vocal", &["wav", "aif", "aiff"]);
-                let pending = open_render_source.clone();
-                let caption = open_render_caption.clone();
-                dialog.pick_file_async(move |path| {
-                    if let Some(path) = path {
-                        let name = path
-                            .file_name()
-                            .map(|v| v.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                        caption.set(format!("RENDER: {name}"));
-                    }
-                });
+                store_dialog_handle(&open_render_source, dialog.pick_file_handle());
             });
-        let import_source = self.openutau_source.clone();
-        let import_render = self.openutau_render.clone();
+        let import_source = self.openutau_source_path.clone();
+        let import_render = self.openutau_render_path.clone();
         let import_pending = self.pending_openutau.clone();
         let import_caption = self.openutau_caption.clone();
         let import_button = ButtonView::new("IMPORT VOCAL")
@@ -115,21 +87,12 @@ impl HirariAmeApp {
             .action_id("openutau.import")
             .primary()
             .on_press(move |_| {
-                let source = import_source
-                    .lock()
-                    .map(|slot| slot.clone())
-                    .unwrap_or_default();
-                let render = import_render
-                    .lock()
-                    .map(|slot| slot.clone())
-                    .unwrap_or_default();
-                let (Some(source), Some(render)) = (source, render) else {
+                let (Some(source), Some(render)) = (import_source.get(), import_render.get())
+                else {
                     import_caption.set("PICK BOTH A SCORE AND A RENDER FIRST".to_owned());
                     return;
                 };
-                if let Ok(mut slot) = import_pending.lock() {
-                    *slot = Some((source, render));
-                }
+                *import_pending.borrow_mut() = Some((source, render));
                 import_caption.set("VOCAL IMPORT QUEUED".to_owned());
             });
         // Tuning sliders — normalized 0..=1 matching the engine contract.
@@ -158,8 +121,8 @@ impl HirariAmeApp {
                 consonants_state.set(value.clamp(0.0, 1.0));
             });
         let apply_core = self.core.clone();
-        let apply_source = self.openutau_source.clone();
-        let apply_render = self.openutau_render.clone();
+        let apply_source = self.openutau_source_path.clone();
+        let apply_render = self.openutau_render_path.clone();
         let apply_scoop = self.openutau_scoop.clone();
         let apply_vibrato = self.openutau_vibrato.clone();
         let apply_dynamics = self.openutau_dynamics.clone();
@@ -172,15 +135,7 @@ impl HirariAmeApp {
             .primary()
             .on_press(move |_| {
                 let Some(core) = &apply_core else { return };
-                let source = apply_source
-                    .lock()
-                    .map(|slot| slot.clone())
-                    .unwrap_or_default();
-                let render = apply_render
-                    .lock()
-                    .map(|slot| slot.clone())
-                    .unwrap_or_default();
-                let (Some(source), Some(render)) = (source, render) else {
+                let (Some(source), Some(render)) = (apply_source.get(), apply_render.get()) else {
                     apply_caption.set("PICK BOTH A SCORE AND A RENDER FIRST".to_owned());
                     return;
                 };

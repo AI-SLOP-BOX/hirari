@@ -22,14 +22,7 @@ impl HirariAmeApp {
             .on_press(move |_| {
                 let dialog = ame_ui::platform::NativeFileDialog::new()
                     .add_filter("Video file", &["mov", "mp4", "mkv", "webm", "avi"]);
-                let pending = video_pending.clone();
-                dialog.pick_file_async(move |path| {
-                    if let Some(path) = path {
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                    }
-                });
+                store_dialog_handle(&video_pending, dialog.pick_file_handle());
             });
 
         let video_card = View::Card(vec![View::HStack(vec![

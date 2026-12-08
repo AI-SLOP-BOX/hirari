@@ -160,9 +160,10 @@ impl HirariAmeApp {
                     .action_id("genesis.recent")
                     .secondary()
                     .on_press(move |_| {
-                        if let Ok(mut slot) = open_pending.lock() {
-                            *slot = Some(std::path::PathBuf::from(path.clone()));
-                        }
+                        push_dialog_outcome(
+                            &open_pending,
+                            DialogOutcome::Picked(std::path::PathBuf::from(path.clone())),
+                        );
                     });
                 recent_buttons.push(button.into());
             }
@@ -1090,34 +1091,13 @@ impl HirariAmeApp {
                                 .on_press(move |_| {
                                     let dialog = ame_ui::platform::NativeFileDialog::new()
                                         .add_filter("Hirari Plugin Preset", &["aupreset"]);
-                                    let pending = pending.clone();
-                                    if is_save {
-                                        dialog.save_file_async(move |path| {
-                                            if let Some(path) = path {
-                                                if let Ok(mut slot) = pending.lock() {
-                                                    *slot = Some((
-                                                        path,
-                                                        true,
-                                                        preset_track,
-                                                        preset_plugin,
-                                                    ));
-                                                }
-                                            }
-                                        });
+                                    let handle = if is_save {
+                                        dialog.save_file_handle()
                                     } else {
-                                        dialog.pick_file_async(move |path| {
-                                            if let Some(path) = path {
-                                                if let Ok(mut slot) = pending.lock() {
-                                                    *slot = Some((
-                                                        path,
-                                                        false,
-                                                        preset_track,
-                                                        preset_plugin,
-                                                    ));
-                                                }
-                                            }
-                                        });
-                                    }
+                                        dialog.pick_file_handle()
+                                    };
+                                    *pending.borrow_mut() =
+                                        Some((is_save, preset_track, preset_plugin, handle));
                                 });
                             preset_buttons.push(preset_button.into());
                         }
@@ -1188,14 +1168,7 @@ impl HirariAmeApp {
             .secondary()
             .on_press(move |_| {
                 let dialog = ame_ui::platform::NativeFileDialog::new();
-                let pending = scan_pending.clone();
-                dialog.pick_folder_async(move |path| {
-                    if let Some(path) = path {
-                        if let Ok(mut slot) = pending.lock() {
-                            *slot = Some(path);
-                        }
-                    }
-                });
+                store_dialog_handle(&scan_pending, dialog.pick_folder_handle());
             });
         let search_state = self.library_query.clone();
         let library_search = TextFieldView::new(library_filter.clone(), "Search sounds")
@@ -1247,9 +1220,10 @@ impl HirariAmeApp {
                         if ticket == 0 {
                             import_status.set("IMPORT FAILED".to_owned());
                         } else {
-                            if let Ok(mut slot) = import_ticket_slot.lock() {
-                                *slot = Some((ticket, import_path.clone(), track_id));
-                            }
+                            *import_ticket_slot
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner()) =
+                                Some((ticket, import_path.clone(), track_id));
                             import_status.set("IMPORTING: Audio".to_owned());
                         }
                     }
@@ -3179,36 +3153,37 @@ impl App for HirariAmeApp {
         }
     }
 
+    /// Non-destructive scene revision (#111): the renderer compares the
+    /// returned value against the last drawn revision, so this `&self`
+    /// query must never consume snapshot state. The seen-snapshot
+    /// comparison that used to live here now runs at poll time
+    /// (`refresh_canvas_scene_revisions`) and bumps the arrange/piano
+    /// revision cells. Waveform/spectrum ride the shared plot-frame
+    /// revision; notation draws the piano track's notes and playhead,
+    /// so it shares the piano revision. During a project transition
+    /// there is no settled revision (`None` → the dirty fallback).
+    fn canvas_scene_revision(&self, canvas_id: &str) -> Option<u64> {
+        if self.project_transition_active() {
+            return None;
+        }
+        match canvas_id {
+            "waveform" | "spectrum" => Some(self.plots.snapshot().revision),
+            "arrange" => Some(self.arrange_scene_revision.get()),
+            "piano" | "notation" => Some(self.piano_scene_revision.get()),
+            _ => None,
+        }
+    }
+
+    /// Fallback dirty query for canvases without a scene revision. The
+    /// renderer only consults this when `canvas_scene_revision` returns
+    /// `None` (its `Some` arm compares revisions instead), so canvases
+    /// with a revision report clean here and revision-less canvases
+    /// stay always-dirty, as before.
     fn canvas_scene_dirty(&self, canvas_id: &str) -> bool {
-        // Report dirty without consuming the seen-state snapshots, so
-        // the first post-load draw re-records from settled state.
         if self.project_transition_active() {
             return true;
         }
-        match canvas_id {
-            "waveform" | "notation" | "spectrum" => true,
-            "arrange" | "piano" => {
-                let playhead = self.playhead_beats.get();
-                let zoom = self.arrange_zoom.get();
-                let scroll = self.arrange_scroll_beats.get();
-                let selected = self.selected_clip.get();
-                let piano = (self.piano_track.get(), self.dirty_piano.get().1);
-                let dirty = playhead != self.dirty_playhead.get()
-                    || zoom != self.dirty_zoom.get()
-                    || scroll != self.dirty_scroll.get()
-                    || selected != self.dirty_selected.get()
-                    || piano != self.dirty_piano.get()
-                    || self.dirty_layout.get() != self.dirty_layout_seen.get();
-                self.dirty_playhead.set(playhead);
-                self.dirty_zoom.set(zoom);
-                self.dirty_scroll.set(scroll);
-                self.dirty_selected.set(selected);
-                self.dirty_piano.set(piano);
-                self.dirty_layout_seen.set(self.dirty_layout.get());
-                dirty
-            }
-            _ => true,
-        }
+        self.canvas_scene_revision(canvas_id).is_none()
     }
 
     fn on_canvas_pointer_event(&mut self, canvas_id: &str, event: CanvasPointerEvent) -> bool {

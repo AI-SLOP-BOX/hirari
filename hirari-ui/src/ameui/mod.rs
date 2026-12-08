@@ -54,6 +54,7 @@ use ame_ui::app::{
     CanvasTextVAlign, State, StateContext, Viewport, WindowConfig,
 };
 use ame_ui::event::{AmeEvent, KeyModifiers};
+use ame_ui::platform::{DialogOutcome, FileDialogHandle};
 use ame_ui::theme::Theme;
 use ame_ui::view::{
     ButtonView as NativeButtonView, CheckboxView, SelectOption, SelectView, SliderView,
@@ -130,6 +131,58 @@ enum SpotlightCommand {
     ExportMidi,
     LockToggle,
     Undo,
+}
+
+/// Shared slot holding the handle of the most recently launched async
+/// file dialog (#110). Producers replace the handle with the one returned
+/// by `NativeFileDialog::*_handle`; the poll drains completions with
+/// `take_dialog_outcome`. `Rc<RefCell<…>>` because view closures capture
+/// a clone and launch dialogs from `&self` methods.
+pub(in crate::ameui) type DialogSlot = Rc<RefCell<Option<FileDialogHandle<DialogOutcome>>>>;
+
+pub(in crate::ameui) fn new_dialog_slot() -> DialogSlot {
+    Rc::new(RefCell::new(None))
+}
+
+/// Stores a freshly launched dialog's completion handle in `slot`.
+pub(in crate::ameui) fn store_dialog_handle(
+    slot: &DialogSlot,
+    handle: FileDialogHandle<DialogOutcome>,
+) {
+    *slot.borrow_mut() = Some(handle);
+}
+
+/// Pushes an outcome into the slot's handle, creating the handle when no
+/// dialog launch preceded it (recent-project buttons, tests).
+pub(in crate::ameui) fn push_dialog_outcome(slot: &DialogSlot, outcome: DialogOutcome) {
+    let mut guard = slot.borrow_mut();
+    let handle = guard.get_or_insert_with(FileDialogHandle::new);
+    handle.push(outcome);
+}
+
+/// Takes the oldest pending dialog outcome, if the dialog has completed.
+pub(in crate::ameui) fn take_dialog_outcome(slot: &DialogSlot) -> Option<DialogOutcome> {
+    slot.borrow().as_ref().and_then(|handle| handle.try_take())
+}
+
+/// Classifies a dialog outcome for drain sites: `Ok(Some(path))` is a
+/// pick (`PickedMultiple` yields its first path), `Ok(None)` is a
+/// cancellation, and `Err(msg)` is a dialog failure.
+pub(in crate::ameui) fn dialog_picked_path(
+    outcome: DialogOutcome,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match outcome {
+        DialogOutcome::Picked(path) => Ok(Some(path)),
+        DialogOutcome::PickedMultiple(mut paths) => {
+            if paths.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(paths.remove(0)))
+            }
+        }
+        DialogOutcome::Cancelled => Ok(None),
+        DialogOutcome::Error(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -674,7 +727,7 @@ pub struct HirariAmeApp {
     /// Export-queue readout line mirrored each refresh.
     export_queue_readout: State<String>,
     /// Folder picked for executing the export queue; the poll runs it.
-    pending_export_queue: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    pending_export_queue: DialogSlot,
     /// Currently selected track-stack id for the STACKS card (0 = none).
     stack_selected_id: State<u32>,
     /// Gain in the persisted stack, mirrored from `track_stacks_json()`.
@@ -808,7 +861,7 @@ pub struct HirariAmeApp {
     /// Outbound link gating the cadenced snapshot publication.
     /// Pending video load; set by the LOAD VIDEO dialog, drained by the
     /// poll via `core.load_video`.
-    pending_video_load: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    pending_video_load: DialogSlot,
     moufu_has_outbound: std::sync::atomic::AtomicBool,
     ticker_started: std::sync::atomic::AtomicBool,
     /// Moufu card toggle.
@@ -921,15 +974,18 @@ pub struct HirariAmeApp {
     show_spectrum: State<bool>,
     /// MusicXML export pending path; the poll writes it via the engine
     /// and refreshes the status.
-    pending_musicxml: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    pending_musicxml: DialogSlot,
     /// OpenUtau vocal score orchestration (P13). Source and render are
     /// picked independently because the engine's import flow requires both
     /// the score and the rendered stem; importing runs through the poll.
     openutau_caption: State<String>,
-    openutau_source: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-    openutau_render: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-    pending_openutau:
-        std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>,
+    openutau_source: DialogSlot,
+    openutau_render: DialogSlot,
+    pending_openutau: Rc<RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>>>,
+    /// Resolved score/render picks drained from the dialog handles by
+    /// the poll; launch/import/tuning read these.
+    openutau_source_path: State<Option<std::path::PathBuf>>,
+    openutau_render_path: State<Option<std::path::PathBuf>>,
     /// Send matrix panel (aux sends / audio routing parity):
     /// source/bus selectors, gain, pre/post, enable.
     show_sends: State<bool>,
@@ -1041,8 +1097,8 @@ pub struct HirariAmeApp {
     untitled_project_name: State<&'static str>,
     /// Paths chosen in async native dialogs, delivered to the UI thread
     /// by the poll (the engine is not `Send`, so dialogs never touch it).
-    pending_open: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
-    pending_save: std::sync::Arc<std::sync::Mutex<Option<Option<std::path::PathBuf>>>>,
+    pending_open: DialogSlot,
+    pending_save: DialogSlot,
     save_dialog_open: State<bool>,
     recovery_results: std::sync::mpsc::Receiver<RecordingRecoveryResult>,
     recovery_sender: std::sync::mpsc::Sender<RecordingRecoveryResult>,
@@ -1053,13 +1109,14 @@ pub struct HirariAmeApp {
     recovery_busy: State<bool>,
     recovery_initial_scan: Cell<bool>,
     recovery_caption: State<String>,
-    /// Chosen preset file plus its target track/plugin for load/save.
-    pending_preset: std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, bool, u32, u32)>>>,
+    /// In-flight preset dialog: `(save, track_id, plugin_index, handle)`;
+    /// the poll pairs the outcome with the launch-time intent.
+    pending_preset: Rc<RefCell<Option<(bool, u32, u32, FileDialogHandle<DialogOutcome>)>>>,
     /// Chosen library folder; the poll queues a worker-thread scan.
-    pending_library: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    pending_library: DialogSlot,
     /// MIDI export path; a .mid save dialog drops its path here and the
     /// poll executes the engine export.
-    pending_midi: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    pending_midi: DialogSlot,
     audio_export_request: RefCell<Option<AudioExportRequest>>,
     render_in_place: RefCell<Option<shell::render_in_place::RenderInPlaceJob>>,
     freeze_track_name: State<Option<String>>,
@@ -1074,8 +1131,7 @@ pub struct HirariAmeApp {
     backup_restore_request: State<Option<(std::path::PathBuf, u32)>>,
     backup_restore_cancelling: State<bool>,
     backup_restore_progress: State<(u32, u32)>,
-    audio_export_dialog_result:
-        std::sync::Arc<std::sync::Mutex<Option<Option<std::path::PathBuf>>>>,
+    audio_export_dialog_result: DialogSlot,
     audio_export_destination: State<Option<std::path::PathBuf>>,
     audio_export_active: State<bool>,
     audio_export_cancelling: State<bool>,
@@ -1095,6 +1151,10 @@ pub struct HirariAmeApp {
     dirty_piano: Cell<(u32, u64)>,
     dirty_layout: Cell<u64>,
     dirty_layout_seen: Cell<u64>,
+    /// Scene revisions for `canvas_scene_revision` (#111), bumped by the
+    /// poll-time snapshot comparison (see `refresh_canvas_scene_revisions`).
+    arrange_scene_revision: Cell<u64>,
+    piano_scene_revision: Cell<u64>,
     /// Layout revision of the last published arrange state; an empty
     /// parse at this same revision keeps the last good tracks.
     arrange_layout_revision: Cell<u64>,
@@ -1288,7 +1348,7 @@ pub fn create_app(
         render_caption: context.state(String::new()),
         export_queue_count: context.state(0),
         export_queue_readout: context.state("QUEUE · 0 JOBS".to_owned()),
-        pending_export_queue: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        pending_export_queue: new_dialog_slot(),
         stack_selected_id: context.state(0u32),
         stack_gain: context.state(1.0f32),
         stack_collapsed: context.state(false),
@@ -1362,7 +1422,7 @@ pub fn create_app(
         moufu_outbound_link_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
         moufu_last_revision: std::sync::Mutex::new(None),
         moufu_remote_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
-        pending_video_load: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        pending_video_load: new_dialog_slot(),
         moufu_has_outbound: std::sync::atomic::AtomicBool::new(false),
         ticker_started: std::sync::atomic::AtomicBool::new(false),
         show_moufu: context.state(false),
@@ -1424,10 +1484,12 @@ pub fn create_app(
         video_size: None,
         video_revision: std::sync::Mutex::new(0),
         openutau_caption: context.state(String::new()),
-        openutau_source: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        openutau_render: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        pending_openutau: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        pending_musicxml: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        openutau_source: new_dialog_slot(),
+        openutau_render: new_dialog_slot(),
+        pending_openutau: Rc::new(RefCell::new(None)),
+        openutau_source_path: context.state(None),
+        openutau_render_path: context.state(None),
+        pending_musicxml: new_dialog_slot(),
         show_sends: context.state(false),
         send_source: context.state(0u32),
         send_dest: context.state(0u32),
@@ -1486,8 +1548,8 @@ pub fn create_app(
         waveform_sources: HashMap::new(),
         project_path: Rc::new(RefCell::new(None)),
         untitled_project_name: context.state("UNTITLED SESSION"),
-        pending_open: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        pending_save: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        pending_open: new_dialog_slot(),
+        pending_save: new_dialog_slot(),
         save_dialog_open: context.state(false),
         recovery_results,
         recovery_sender,
@@ -1498,9 +1560,9 @@ pub fn create_app(
         recovery_busy: context.state(false),
         recovery_initial_scan: Cell::new(false),
         recovery_caption: context.state("Looking for recordings to recover…".to_owned()),
-        pending_preset: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        pending_library: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        pending_midi: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        pending_preset: Rc::new(RefCell::new(None)),
+        pending_library: new_dialog_slot(),
+        pending_midi: new_dialog_slot(),
         audio_export_request: RefCell::new(None),
         render_in_place: RefCell::new(None),
         freeze_track_name: context.state(None),
@@ -1513,7 +1575,7 @@ pub fn create_app(
         backup_restore_request: context.state(None),
         backup_restore_cancelling: context.state(false),
         backup_restore_progress: context.state((0, 0)),
-        audio_export_dialog_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        audio_export_dialog_result: new_dialog_slot(),
         audio_export_destination: context.state(None),
         audio_export_active: context.state(false),
         audio_export_cancelling: context.state(false),
@@ -1531,6 +1593,8 @@ pub fn create_app(
         dirty_piano: Cell::new((0, 424_242)),
         dirty_layout: Cell::new(424_242),
         dirty_layout_seen: Cell::new(424_243),
+        arrange_scene_revision: Cell::new(0),
+        piano_scene_revision: Cell::new(0),
         arrange_layout_revision: Cell::new(0),
         pending_import: None,
         midi_input_started: false,

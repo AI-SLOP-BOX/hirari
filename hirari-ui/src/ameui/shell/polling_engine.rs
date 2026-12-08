@@ -50,22 +50,23 @@ impl HirariAmeApp {
                 self.note_poll_mirror_error("comping takes", err.to_string());
             }
         }
-        if let Some(path) = self
-            .pending_video_load
-            .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
-        {
-            if core.load_video(&path.to_string_lossy()) {
-                self.status.set(format!(
-                    "VIDEO LOADED: {}",
-                    std::path::Path::new(&path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned())
-                ));
-            } else {
-                self.status.set("VIDEO LOAD FAILED".to_owned());
+        if let Some(outcome) = take_dialog_outcome(&self.pending_video_load) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    if core.load_video(&path.to_string_lossy()) {
+                        self.status.set(format!(
+                            "VIDEO LOADED: {}",
+                            std::path::Path::new(&path)
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+                        ));
+                    } else {
+                        self.status.set("VIDEO LOAD FAILED".to_owned());
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.status.set(format!("VIDEO LOAD FAILED: {error}")),
             }
         }
         // Library preview: poll_preview_audio_decode triggers the
@@ -299,8 +300,8 @@ impl HirariAmeApp {
         if let Some(ticket) = self
             .library_ticket
             .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
         {
             if self.pending_import.is_none() {
                 self.pending_import = Some(ticket);
@@ -311,9 +312,10 @@ impl HirariAmeApp {
                 // the completion is not lost.
                 match core.complete_region_import(ticket.0) {
                     0 => {
-                        if let Ok(mut slot) = self.library_ticket.lock() {
-                            *slot = Some(ticket);
-                        }
+                        *self
+                            .library_ticket
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner()) = Some(ticket);
                     }
                     1 => {
                         self.status.set(format!(
@@ -366,16 +368,20 @@ impl HirariAmeApp {
         // hashes every audio file, which would freeze the UI for a large
         // library. The poll only queues the request and applies the newest
         // completed index (a fast, lock-held-only-microseconds phase).
-        if let Some(path) = self
-            .pending_library
-            .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
-        {
-            self.status.set("LIBRARY SCANNING…".to_owned());
-            match core.queue_library_scan(&path.to_string_lossy()) {
-                Ok(_generation) => {}
-                Err(_) => self.status.set("LIBRARY SCAN FAILED".to_owned()),
+        if let Some(outcome) = take_dialog_outcome(&self.pending_library) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    self.status.set("LIBRARY SCANNING…".to_owned());
+                    match core.queue_library_scan(&path.to_string_lossy()) {
+                        Ok(_generation) => {}
+                        Err(_) => self.status.set("LIBRARY SCAN FAILED".to_owned()),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.status.set(format!("LIBRARY SCAN FAILED: {error}"));
+                    self.set_transport_feedback(format!("Library scan failed: {error}"));
+                }
             }
         }
         match core.apply_completed_library_scan() {
@@ -391,38 +397,82 @@ impl HirariAmeApp {
             }
         }
         // Preset dialog results (path + save flag + target) execute here.
-        if let Some((path, save, track_id, plugin_index)) = self
-            .pending_preset
-            .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
-        {
-            let accepted = if save {
-                core.save_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
-            } else {
-                core.load_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
-            };
-            self.status.set(if accepted {
-                format!(
-                    "PRESET {}",
-                    std::path::Path::new(&path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                )
-            } else {
-                "PRESET REJECTED".to_owned()
-            });
+        let preset_outcome = {
+            let mut guard = self.pending_preset.borrow_mut();
+            let taken = guard
+                .as_ref()
+                .and_then(|(save, track_id, plugin_index, handle)| {
+                    handle
+                        .try_take()
+                        .map(|outcome| (*save, *track_id, *plugin_index, outcome))
+                });
+            if taken.is_some() {
+                guard.take();
+            }
+            taken
+        };
+        if let Some((save, track_id, plugin_index, outcome)) = preset_outcome {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    let accepted = if save {
+                        core.save_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
+                    } else {
+                        core.load_plugin_preset(track_id, plugin_index, &path.to_string_lossy())
+                    };
+                    self.status.set(if accepted {
+                        format!(
+                            "PRESET {}",
+                            std::path::Path::new(&path)
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        "PRESET REJECTED".to_owned()
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => self.status.set(format!("PRESET REJECTED: {error}")),
+            }
         }
         self.poll_project_dialogs();
+        // OpenUtau dialog picks resolve into the path states the card's
+        // launch/import/tuning buttons read (captions as before).
+        if let Some(outcome) = take_dialog_outcome(&self.openutau_source) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    let name = path
+                        .file_name()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.openutau_source_path.set(Some(path));
+                    self.openutau_caption.set(format!("SCORE: {name}"));
+                }
+                Ok(None) => {}
+                Err(error) => self
+                    .openutau_caption
+                    .set(format!("SCORE PICK FAILED: {error}")),
+            }
+        }
+        if let Some(outcome) = take_dialog_outcome(&self.openutau_render) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    let name = path
+                        .file_name()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.openutau_render_path.set(Some(path));
+                    self.openutau_caption.set(format!("RENDER: {name}"));
+                }
+                Ok(None) => {}
+                Err(error) => self
+                    .openutau_caption
+                    .set(format!("RENDER PICK FAILED: {error}")),
+            }
+        }
         // OpenUtau import: source is the UST/USTX path, render is the
         // rendered stem; both are required by the engine's import path.
-        if let Some((source, render)) = self
-            .pending_openutau
-            .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
-        {
+        if let Some((source, render)) = self.pending_openutau.borrow_mut().take() {
             let diagnostic = core.openutau_import_diagnostic_json(
                 &source.to_string_lossy(),
                 &render.to_string_lossy(),
@@ -468,64 +518,66 @@ impl HirariAmeApp {
             }
         }
         // MusicXML export: engine takes care of layout + instrument names.
-        if let Some(path) = self
-            .pending_musicxml
-            .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
-        {
-            match core.export_musicxml(&path.to_string_lossy()) {
-                Ok(count) => self.set_transport_feedback(format!(
-                    "Exported {count} notes to {}",
-                    path.display()
-                )),
-                Err(error) => self.set_transport_feedback(format!(
-                    "MusicXML export failed for {}: {error}",
-                    path.display()
-                )),
+        if let Some(outcome) = take_dialog_outcome(&self.pending_musicxml) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => match core.export_musicxml(&path.to_string_lossy()) {
+                    Ok(count) => self.set_transport_feedback(format!(
+                        "Exported {count} notes to {}",
+                        path.display()
+                    )),
+                    Err(error) => self.set_transport_feedback(format!(
+                        "MusicXML export failed for {}: {error}",
+                        path.display()
+                    )),
+                },
+                Ok(None) => {}
+                Err(error) => {
+                    self.set_transport_feedback(format!("MusicXML export failed: {error}"))
+                }
             }
         }
         // MIDI export dialog result: write the .mid through the engine.
-        if let Some(path) = self
-            .pending_midi
-            .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
-        {
-            match core.export_midi_file(&path.to_string_lossy()) {
-                Ok(count) => self.set_transport_feedback(format!(
-                    "Exported {count} notes to {}",
-                    path.display()
-                )),
-                Err(error) => self.set_transport_feedback(format!(
-                    "MIDI export failed for {}: {error}",
-                    path.display()
-                )),
+        if let Some(outcome) = take_dialog_outcome(&self.pending_midi) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => match core.export_midi_file(&path.to_string_lossy()) {
+                    Ok(count) => self.set_transport_feedback(format!(
+                        "Exported {count} notes to {}",
+                        path.display()
+                    )),
+                    Err(error) => self.set_transport_feedback(format!(
+                        "MIDI export failed for {}: {error}",
+                        path.display()
+                    )),
+                },
+                Ok(None) => {}
+                Err(error) => self.set_transport_feedback(format!("MIDI export failed: {error}")),
             }
         }
         // Export-queue execution dialog result: run the queued WAV jobs
         // into the picked folder (transactional in the engine).
-        if let Some(path) = self
-            .pending_export_queue
-            .lock()
-            .map(|mut slot| slot.take())
-            .unwrap_or_default()
-        {
-            let response: serde_json::Value =
-                serde_json::from_str(&core.execute_export_queue_json(&path.to_string_lossy()))
+        if let Some(outcome) = take_dialog_outcome(&self.pending_export_queue) {
+            match dialog_picked_path(outcome) {
+                Ok(Some(path)) => {
+                    let response: serde_json::Value = serde_json::from_str(
+                        &core.execute_export_queue_json(&path.to_string_lossy()),
+                    )
                     .unwrap_or_default();
-            if response["ok"].as_bool().unwrap_or(false) {
-                let completed = response["completed"]
-                    .as_array()
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                self.set_transport_feedback(format!(
-                    "Export queue finished: {completed} file(s) in {}",
-                    path.display()
-                ));
-            } else {
-                let code = response["code"].as_str().unwrap_or("rejected");
-                self.set_transport_feedback(format!("Export queue failed: {code}"));
+                    if response["ok"].as_bool().unwrap_or(false) {
+                        let completed = response["completed"]
+                            .as_array()
+                            .map(|items| items.len())
+                            .unwrap_or(0);
+                        self.set_transport_feedback(format!(
+                            "Export queue finished: {completed} file(s) in {}",
+                            path.display()
+                        ));
+                    } else {
+                        let code = response["code"].as_str().unwrap_or("rejected");
+                        self.set_transport_feedback(format!("Export queue failed: {code}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.set_transport_feedback(format!("Export queue failed: {error}")),
             }
         }
         // Export-queue snapshot mirror (count + last error readout).
@@ -539,6 +591,50 @@ impl HirariAmeApp {
         }
         self.poll_audio_export_dialog(&core);
         self.poll_recording_recovery(&core);
+        self.refresh_canvas_scene_revisions();
+    }
+
+    /// Poll-time seen-snapshot consumption for `canvas_scene_revision`
+    /// (#111): compares the live snapshot against the cells the old
+    /// `&self` dirty query consumed, bumps the arrange/piano scene
+    /// revisions on change, and only then records the seen state.
+    /// Skipped (without consuming) while a project transition owns the
+    /// engine, so the first post-load poll still bumps.
+    pub(in crate::ameui) fn refresh_canvas_scene_revisions(&mut self) {
+        if self.project_transition_active() {
+            return;
+        }
+        let current = SceneSnapshot {
+            playhead: self.playhead_beats.get(),
+            zoom: self.arrange_zoom.get(),
+            scroll: self.arrange_scroll_beats.get(),
+            selected: self.selected_clip.get(),
+            piano: (self.piano_track.get(), self.dirty_piano.get().1),
+            layout: self.dirty_layout.get(),
+        };
+        let seen = SceneSnapshot {
+            playhead: self.dirty_playhead.get(),
+            zoom: self.dirty_zoom.get(),
+            scroll: self.dirty_scroll.get(),
+            selected: self.dirty_selected.get(),
+            piano: self.dirty_piano.get(),
+            layout: self.dirty_layout_seen.get(),
+        };
+        let (arrange_changed, piano_changed) = scene_revision_bumps(&seen, &current);
+        if arrange_changed {
+            self.arrange_scene_revision
+                .set(self.arrange_scene_revision.get().wrapping_add(1));
+        }
+        if piano_changed {
+            self.piano_scene_revision
+                .set(self.piano_scene_revision.get().wrapping_add(1));
+        }
+        self.dirty_playhead.set(current.playhead);
+        self.dirty_zoom.set(current.zoom);
+        self.dirty_scroll.set(current.scroll);
+        self.dirty_selected.set(current.selected);
+        self.dirty_piano.set(current.piano);
+        self.dirty_layout_seen.set(current.layout);
     }
 }
 
@@ -609,6 +705,34 @@ impl HirariAmeApp {
             self.write_autosave(core, &crate::diagnostics::autosave_path());
         }
     }
+}
+
+/// Live inputs the arrange/piano canvas scenes are drawn from, as
+/// compared against the last seen snapshot (the old dirty-query cells).
+struct SceneSnapshot {
+    playhead: f64,
+    zoom: f32,
+    scroll: f32,
+    selected: Option<(u32, i32)>,
+    piano: (u32, u64),
+    layout: u64,
+}
+
+/// Which scene revisions must bump moving from `seen` to `current`. The
+/// arrange scene depends on playhead/zoom/scroll/selection/layout; the
+/// piano scene (and notation, which shares it) on
+/// playhead/track/note-counter/layout — layout included because notes
+/// are republished with arrangement refreshes.
+fn scene_revision_bumps(seen: &SceneSnapshot, current: &SceneSnapshot) -> (bool, bool) {
+    let layout_changed = seen.layout != current.layout;
+    let arrange_changed = seen.playhead != current.playhead
+        || seen.zoom != current.zoom
+        || seen.scroll != current.scroll
+        || seen.selected != current.selected
+        || layout_changed;
+    let piano_changed =
+        seen.playhead != current.playhead || seen.piano != current.piano || layout_changed;
+    (arrange_changed, piano_changed)
 }
 
 /// One step of the Cubase-style peak-hold envelope: a new peak snaps the
@@ -855,3 +979,56 @@ mod peak_hold_tests {
 const HOLD_TEST_FRAMES: u32 = 54;
 #[cfg(test)]
 const HOLD_TEST_FALL: f32 = 0.30 * 0.033;
+
+#[cfg(test)]
+mod scene_revision_tests {
+    use super::{scene_revision_bumps, SceneSnapshot};
+
+    fn snapshot() -> SceneSnapshot {
+        SceneSnapshot {
+            playhead: 1.0,
+            zoom: 2.0,
+            scroll: 0.5,
+            selected: Some((1, 2)),
+            piano: (3, 7),
+            layout: 9,
+        }
+    }
+
+    #[test]
+    fn unchanged_snapshot_bumps_neither_revision() {
+        assert_eq!(
+            scene_revision_bumps(&snapshot(), &snapshot()),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn playhead_and_layout_changes_bump_both_revisions() {
+        let mut moved = snapshot();
+        moved.playhead = 2.0;
+        assert_eq!(scene_revision_bumps(&snapshot(), &moved), (true, true));
+
+        let mut relaid = snapshot();
+        relaid.layout = 10;
+        assert_eq!(scene_revision_bumps(&snapshot(), &relaid), (true, true));
+    }
+
+    #[test]
+    fn arrange_only_inputs_do_not_bump_piano() {
+        let mut zoomed = snapshot();
+        zoomed.zoom = 3.0;
+        assert_eq!(scene_revision_bumps(&snapshot(), &zoomed), (true, false));
+
+        let mut selected = snapshot();
+        selected.selected = None;
+        assert_eq!(scene_revision_bumps(&snapshot(), &selected), (true, false));
+    }
+
+    #[test]
+    fn piano_inputs_do_not_bump_arrange() {
+        let mut edited = snapshot();
+        edited.piano = (3, 8);
+        assert_eq!(scene_revision_bumps(&snapshot(), &edited), (false, true));
+    }
+}
