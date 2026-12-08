@@ -52,6 +52,103 @@ pub(in crate::ameui) fn velocity_note_at(
     best.map(|(index, _)| index)
 }
 
+/// Font size for the pitch-row and bar-number overlay labels.
+pub(in crate::ameui) const PIANO_LABEL_FONT_SIZE: f32 = 9.0;
+/// Height of the dark backing pill behind an overlay label. The width is
+/// measured from the actual text (`measure_text`) plus padding; the height
+/// is capped at the spacing to the next label so a pill never reaches the
+/// following labelled row.
+pub(in crate::ameui) const PIANO_LABEL_BACKING_HEIGHT: f64 = 12.0;
+/// Minimum horizontal spacing between drawn bar numbers. Below this the
+/// numbers (plus their backing pills) would merge into each other, so the
+/// helper keeps every Nth bar instead; the bar gridlines still draw for
+/// every bar.
+pub(in crate::ameui) const PIANO_BAR_LABEL_MIN_SPACING_PX: f32 = 16.0;
+
+/// Bar numbers to draw inside the roll for a window of `timeline_end_beats`,
+/// thinned so successive numbers stay at least
+/// [`PIANO_BAR_LABEL_MIN_SPACING_PX`] apart at `px_per_beat`. Bars come from
+/// `arrangement_measure_starts`, so meter changes already honour the active
+/// numerator/denominator (via `time_signature_at` semantics upstream) and
+/// numbering continues across them. Degenerate scales keep only the first
+/// bar instead of painting an unreadable row of numbers.
+pub(in crate::ameui) fn piano_bar_labels(
+    bars: &[MeasureStart],
+    timeline_end_beats: f32,
+    px_per_beat: f32,
+) -> Vec<(f32, i32)> {
+    let end = if timeline_end_beats.is_finite() {
+        timeline_end_beats.max(0.0)
+    } else {
+        0.0
+    };
+    let mut labels = Vec::new();
+    let mut last_beat: Option<f32> = None;
+    for bar in bars {
+        if !bar.beat.is_finite() || bar.beat < 0.0 || bar.beat >= end || bar.number <= 0 {
+            continue;
+        }
+        if let Some(previous) = last_beat {
+            if bar.beat <= previous {
+                continue;
+            }
+            let spacing_px = (bar.beat - previous) * px_per_beat.max(0.0);
+            if spacing_px < PIANO_BAR_LABEL_MIN_SPACING_PX {
+                continue;
+            }
+        }
+        labels.push((bar.beat, bar.number));
+        last_beat = Some(bar.beat);
+    }
+    labels
+}
+
+/// Pitch distance between successive row labels. MIDI labels only the C
+/// rows (12 semitones apart) in every mode. Drum mode labels every row
+/// while rows are at least 12px tall, and only every 4th row below that:
+/// at ~7.5px rows a 9px label per row overlaps its neighbours into mush,
+/// while every 4th row spaces the labels ~30px apart.
+pub(in crate::ameui) fn piano_pitch_label_spacing_pitches(
+    geometry: &PianoRollGeometry,
+    drum: bool,
+) -> u32 {
+    if drum && geometry.px_per_pitch < 12.0 {
+        4
+    } else if drum {
+        1
+    } else {
+        12
+    }
+}
+
+/// `(pitch, label)` for every labelled row in the visible pitch window.
+/// MIDI mode labels every C (`pitch % 12 == 0`, octave included) in the
+/// window; drum mode follows
+/// [`piano_pitch_label_spacing_pitches`], anchoring the every-4th-row
+/// thinning at the bottom row of the window so labels stay evenly spaced
+/// for the whole window.
+pub(in crate::ameui) fn piano_pitch_labels(
+    geometry: &PianoRollGeometry,
+    drum: bool,
+) -> Vec<(u8, String)> {
+    let spacing = piano_pitch_label_spacing_pitches(geometry, drum);
+    let mut labels = Vec::new();
+    for pitch in geometry.bottom_pitch..=geometry.top_pitch {
+        if drum {
+            let row_index = u32::from(pitch - geometry.bottom_pitch);
+            if row_index % spacing == 0 {
+                labels.push((
+                    pitch,
+                    hirari_core_bridge::piano_roll_editor::drum_lane_label(pitch).to_owned(),
+                ));
+            }
+        } else if pitch % 12 == 0 {
+            labels.push((pitch, midi_pitch_label(pitch)));
+        }
+    }
+    labels
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn draw_piano(
         &mut self,
@@ -98,6 +195,24 @@ impl HirariAmeApp {
             None,
             &Rect::new(x0, y0, x0 + width, y0 + height),
         );
+        // Bar starts for the in-roll bar ruler below. The refresh cadence
+        // already publishes meter-aware measure starts (numerator/
+        // denominator honoured, numbering continuous); recompute from the
+        // engine's raw signature events only on the first frames before
+        // that state lands, falling back to the arrangement default 4/4.
+        let bar_starts: Vec<MeasureStart> = {
+            let stored = self.measure_starts.get();
+            if stored.is_empty() {
+                let events = self
+                    .core
+                    .as_ref()
+                    .map(|core| core.get_time_signature_events())
+                    .unwrap_or_default();
+                arrangement_measure_starts(&events, timeline_end)
+            } else {
+                stored
+            }
+        };
         let step = arrange_canvas_geometry(bounds.width, bounds.height, timeline_end, 1, 1.0, 0.0)
             .beat_step;
         let steps = (f64::from(timeline_end) / f64::from(step)).ceil() as u32;
@@ -111,6 +226,29 @@ impl HirariAmeApp {
                 &Line::new((x, y0), (x, y0 + height)),
             );
         }
+        // Bar lines sit above the faint per-beat grid (alpha 45) so the
+        // measure structure reads without zooming; the numbers themselves
+        // are overlay text drawn after the notes at the end of the roll fit.
+        for bar in &bar_starts {
+            if !bar.beat.is_finite() || bar.beat < 0.0 || bar.beat > timeline_end {
+                continue;
+            }
+            let x = x_for_beat(bar.beat);
+            if x < x0 || x > x0 + width {
+                continue;
+            }
+            scene.stroke(
+                &grid,
+                Affine::IDENTITY,
+                themed(context.theme().surface_border, 150),
+                None,
+                &Line::new((x, y0), (x, y0 + height)),
+            );
+        }
+        // Horizontal pitch gridlines only here: the C lines read stronger
+        // than the rest. The row labels themselves are drawn after the
+        // notes (see the overlay pass below) so a note starting at beat 0
+        // can no longer paint over them.
         for pitch in geometry.bottom_pitch..=geometry.top_pitch {
             let y = y0 + f64::from(geometry.y_for_pitch(pitch));
             let stronger = pitch % 12 == 0;
@@ -124,30 +262,6 @@ impl HirariAmeApp {
                 None,
                 &Line::new((x0, y), (x0 + width, y)),
             );
-            if drum {
-                context.draw_text(
-                    scene,
-                    &bounds,
-                    hirari_core_bridge::piano_roll_editor::drum_lane_label(pitch),
-                    x0 + 2.0,
-                    y + 1.0,
-                    9.0,
-                    context.theme().secondary_text,
-                    None,
-                );
-            } else if stronger {
-                let label = midi_pitch_label(pitch);
-                context.draw_text(
-                    scene,
-                    &bounds,
-                    &label,
-                    x0 + 2.0,
-                    y + 1.0,
-                    9.0,
-                    context.theme().secondary_text,
-                    None,
-                );
-            }
         }
         // Notes are drawn from the full list so the edit preview can
         // find its note by global index; the preview (move/resize/add)
@@ -269,6 +383,86 @@ impl HirariAmeApp {
                 themed(context.theme().text, 255),
                 None,
                 &RoundedRect::new(x - 1.0, y, x + note_width + 1.0, y + row_height, 2.0),
+            );
+        }
+        // Overlay labels, drawn after the notes and grid so they stay
+        // legible over a beat-0 note: pitch row names at the left edge and
+        // bar numbers along the top, each on a subtle dark surface pill
+        // sized from the measured text. The pill height is capped at the
+        // spacing to the next pitch label so short drum rows never let one
+        // label's backing swallow the next labelled row.
+        let label_spacing_px = f64::from(piano_pitch_label_spacing_pitches(&geometry, drum))
+            * f64::from(geometry.px_per_pitch);
+        let label_backing_height = PIANO_LABEL_BACKING_HEIGHT.min(label_spacing_px).max(1.0);
+        let mut pitch_label_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for (pitch, label) in piano_pitch_labels(&geometry, drum) {
+            let y = y0 + f64::from(geometry.y_for_pitch(pitch));
+            let (text_width, _) =
+                context.measure_text(&label, PIANO_LABEL_FONT_SIZE, &bounds, None);
+            let backing_x = x0 + 1.0;
+            let backing_right = (backing_x + f64::from(text_width) + 6.0).min(x0 + width);
+            if backing_right <= backing_x {
+                continue;
+            }
+            let backing_bottom = y + label_backing_height;
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().surface, 230),
+                None,
+                &RoundedRect::new(backing_x, y, backing_right, backing_bottom, 3.0),
+            );
+            pitch_label_rects.push((backing_x, y, backing_right, backing_bottom));
+            context.draw_text(
+                scene,
+                &bounds,
+                &label,
+                x0 + 2.0,
+                y + 1.0,
+                PIANO_LABEL_FONT_SIZE,
+                context.theme().text,
+                None,
+            );
+        }
+        // Bar numbers along the top of the roll. A number that would land
+        // on a pitch-label pill at the top-left corner (the top row is a
+        // labelled C, or a drum lane name) is skipped rather than covering
+        // either label; the bar gridline still marks the boundary.
+        let mut last_bar_right: Option<f64> = None;
+        for (beat, number) in piano_bar_labels(&bar_starts, timeline_end, geometry.px_per_beat) {
+            let text = number.to_string();
+            let x = x_for_beat(beat) + 2.0;
+            let (text_width, _) = context.measure_text(&text, PIANO_LABEL_FONT_SIZE, &bounds, None);
+            let backing_x = x - 1.0;
+            let backing_y = y0 + 1.0;
+            let backing_right = (backing_x + f64::from(text_width) + 6.0).min(x0 + width);
+            let backing_bottom = backing_y + PIANO_LABEL_BACKING_HEIGHT;
+            if backing_right <= backing_x {
+                continue;
+            }
+            let overlaps_pitch = pitch_label_rects.iter().any(|&(x1, y1, x2, y2)| {
+                backing_x < x2 && backing_right > x1 && backing_y < y2 && backing_bottom > y1
+            });
+            if overlaps_pitch || last_bar_right.is_some_and(|right| backing_x < right) {
+                continue;
+            }
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                themed(context.theme().surface, 210),
+                None,
+                &RoundedRect::new(backing_x, backing_y, backing_right, backing_bottom, 3.0),
+            );
+            last_bar_right = Some(backing_right);
+            context.draw_text(
+                scene,
+                &bounds,
+                &text,
+                x,
+                y0 + 2.0,
+                PIANO_LABEL_FONT_SIZE,
+                context.theme().secondary_text,
+                None,
             );
         }
         // Velocity controller lane: one bar per note start, height maps
@@ -443,5 +637,99 @@ impl HirariAmeApp {
                 &Line::new((x, y0), (x, y0 + height)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geometry(top_pitch: u8, bottom_pitch: u8, px_per_pitch: f32) -> PianoRollGeometry {
+        PianoRollGeometry {
+            px_per_beat: 5.0,
+            px_per_pitch,
+            top_pitch,
+            bottom_pitch,
+        }
+    }
+
+    #[test]
+    fn midi_pitch_labels_cover_every_c_in_the_window() {
+        // Every C row in the window is labelled with its octave, and no
+        // other pitch is.
+        let labels = piano_pitch_labels(&geometry(72, 48, 15.0), false);
+        assert_eq!(
+            labels,
+            vec![
+                (48, "C3".to_owned()),
+                (60, "C4".to_owned()),
+                (72, "C5".to_owned()),
+            ]
+        );
+        // A window with no C row labels nothing.
+        assert!(piano_pitch_labels(&geometry(70, 62, 15.0), false).is_empty());
+        assert_eq!(
+            piano_pitch_label_spacing_pitches(&geometry(72, 48, 15.0), false),
+            12
+        );
+    }
+
+    #[test]
+    fn drum_pitch_labels_thin_to_every_fourth_row_when_rows_are_short() {
+        // Tall rows (>= 12px) label every drum lane.
+        let tall = geometry(38, 36, 15.0);
+        assert_eq!(piano_pitch_label_spacing_pitches(&tall, true), 1);
+        assert_eq!(
+            piano_pitch_labels(&tall, true),
+            vec![
+                (36, "Bass Drum 1".to_owned()),
+                (37, "Side Stick".to_owned()),
+                (38, "Acoustic Snare".to_owned()),
+            ]
+        );
+        // Short rows label only every 4th row from the window bottom, so
+        // 9px labels at 7.5px rows cannot overlap.
+        let short = geometry(45, 36, 7.5);
+        assert_eq!(piano_pitch_label_spacing_pitches(&short, true), 4);
+        assert_eq!(
+            piano_pitch_labels(&short, true),
+            vec![
+                (36, "Bass Drum 1".to_owned()),
+                (40, "Electric Snare".to_owned()),
+                (44, "Pedal Hi-Hat".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bar_labels_follow_signature_and_window() {
+        // 4/4 through beat 16: bars at 0, 4, 8, 12 numbered from 1; a bar
+        // starting exactly at the window end is past the timeline.
+        let bars = arrangement_measure_starts(&[], 16.0);
+        assert_eq!(
+            piano_bar_labels(&bars, 16.0, 10.0),
+            vec![(0.0, 1), (4.0, 2), (8.0, 3), (12.0, 4)]
+        );
+        assert_eq!(
+            piano_bar_labels(&bars, 12.0, 10.0),
+            vec![(0.0, 1), (4.0, 2), (8.0, 3)]
+        );
+        // A meter change to 3/4 at beat 8 moves the later bar lines and
+        // numbering continues across the change.
+        let bars = arrangement_measure_starts(&[0.0, 4.0, 4.0, 8.0, 3.0, 4.0], 16.0);
+        assert_eq!(
+            piano_bar_labels(&bars, 16.0, 10.0),
+            vec![(0.0, 1), (4.0, 2), (8.0, 3), (11.0, 4), (14.0, 5)]
+        );
+    }
+
+    #[test]
+    fn bar_labels_thin_when_bars_would_touch() {
+        let bars = arrangement_measure_starts(&[], 16.0);
+        // 2px/beat puts 4-beat bars 8px apart (< the 16px minimum), so
+        // every second bar is kept: 8 beats of spacing is exactly 16px.
+        assert_eq!(piano_bar_labels(&bars, 16.0, 2.0), vec![(0.0, 1), (8.0, 3)]);
+        // A degenerate scale keeps only the first bar.
+        assert_eq!(piano_bar_labels(&bars, 16.0, 0.0), vec![(0.0, 1)]);
     }
 }
