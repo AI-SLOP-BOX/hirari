@@ -713,24 +713,36 @@ mod tests {
                 height: 806,
             })
             .unwrap();
-        harness.app().poll_recording_recovery(&core);
-        let wait = |app: &HirariAmeApp| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while app.recovery_busy.get() && Instant::now() < deadline {
-                app.poll_recording_recovery(&core);
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            assert!(!app.recovery_busy.get(), "worker did not report its result");
-        };
-        wait(harness.app());
-        assert!(harness.app().recovery_candidates.get().contains(&source));
-        // Keep the fixture deterministic even if a developer has other
-        // unfinished takes in their system temporary directory.
-        harness.app().recovery_candidates.set(vec![source.clone()]);
+        // The recovery scan walks machine-global directories (the system
+        // temp dir and the shared Capture Spools storage root), so its
+        // cost and result depend on every spool previous runs left
+        // behind, not on this fixture. Measured on the shared Linux
+        // builder: 55k accumulated files / 18.6k candidates, scan worker
+        // 0.3s idle but 1-5s under full-suite load, which intermittently
+        // exceeded the old fixed 5s wait ("worker did not report its
+        // result", hirari#13) — even though this test immediately
+        // replaced the scanned candidates with its own fixture anyway.
+        // Cover the real filesystem scan synchronously (no deadline to
+        // blow, like the core recording-workflow tests), then drive the
+        // UI poll through its channel — the same injection idiom as
+        // `check_recovery_scan_diagnostics_and_disconnect` — so the rest
+        // of the flow (pickers, copy worker, import, undo/redo) stays
+        // end-to-end without inheriting machine state.
+        assert!(
+            HirariCore::find_recording_recovery_candidates().contains(&source),
+            "finalized take must be visible to the recovery scan"
+        );
+        harness.app().recovery_initial_scan.set(true);
         harness
             .app()
-            .recovery_caption
-            .set("1 recording to recover".to_owned());
+            .recovery_sender
+            .send(RecordingRecoveryResult::Candidates {
+                paths: vec![source.clone()],
+                dropped_count: 0,
+            })
+            .unwrap();
+        harness.app().poll_recording_recovery(&core);
+        assert!(harness.app().recovery_candidates.get().contains(&source));
         harness.refresh().unwrap();
         if let Some(path) = std::env::var_os("HIRARI_RECOVERY_STARTUP_SHOT") {
             harness
