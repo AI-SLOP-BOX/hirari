@@ -449,6 +449,280 @@
         }
     }
 
+    fn ara_auto_bind_track(
+        id: u32,
+        plugin_types: Vec<u32>,
+        sandbox_plugin_paths: Vec<String>,
+    ) -> crate::project::ProjectTrack {
+        crate::project::ProjectTrack {
+            id,
+            name: format!("Track {id}"),
+            track_type: "Audio".into(),
+            volume: 1.0,
+            pan: 0.0,
+            spatial_x: 0.0,
+            spatial_y: 0.0,
+            spatial_z: 0.0,
+            muted: false,
+            solo: false,
+            record_armed: false,
+            phase_invert: false,
+            follow_chord_track: false,
+            color: None,
+            hidden: false,
+            track_delay_samples: 0,
+            volume_automation: Vec::new(),
+            pan_automation: Vec::new(),
+            track_delay_automation: Vec::new(),
+            plugin_automation: Vec::new(),
+            plugin_types,
+            plugin_bypasses: Vec::new(),
+            plugin_parameter_values: Vec::new(),
+            plugin_states: Vec::new(),
+            plugin_gui_states: Vec::new(),
+            plugin_state_versions: Vec::new(),
+            sandbox_plugin_paths,
+            sandbox_plugin_states: Vec::new(),
+            sandbox_plugin_state_versions: Vec::new(),
+            expression_map: Vec::new(),
+            expression_map_pro: None,
+        }
+    }
+
+    fn ara_auto_bind_region(id: u32, track_id: u32) -> crate::project::ProjectRegion {
+        crate::project::ProjectRegion {
+            id,
+            track_id,
+            name: "clip".into(),
+            path: "tone.wav".into(),
+            start: 0,
+            length: 4_800,
+            source_length: 4_800,
+            source_sample_rate: 48_000,
+            source_offset: 0,
+            base_source_offset: 0,
+            base_length: 4_800,
+            base_start: Some(0),
+            muted: false,
+            locked: false,
+            clip_gain: 1.0,
+            fade_in_samples: 0,
+            fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            pitch_semitones: 0.0,
+            reverse: false,
+            loop_count: 1,
+            sync_group: 0,
+            processing_history: Vec::new(),
+            range_edits: Vec::new(),
+            audio_note_segments: Vec::new(),
+        }
+    }
+
+    fn ara_auto_bind_document(
+        tracks: Vec<crate::project::ProjectTrack>,
+        regions: Vec<crate::project::ProjectRegion>,
+    ) -> crate::project::ProjectDocument {
+        crate::project::ProjectDocument {
+            schema_version: 2,
+            contract_version: 1,
+            project_id: "ara-auto-bind".into(),
+            metadata: crate::persistence::ProjectMetadata::default(),
+            sample_rate: 48_000.0,
+            master_gain: 1.0,
+            cycle_start_sample: 0,
+            cycle_end_sample: 0,
+            cycle_enabled: false,
+            metronome_enabled: false,
+            tracks,
+            aux_track_ids: Vec::new(),
+            regions,
+            plugin_instances: Vec::new(),
+            midi_learn_mappings: Vec::new(),
+            midi_notes: Vec::new(),
+            chord_track: Vec::new(),
+            midi_events: Vec::new(),
+            tempo_events: Vec::new(),
+            time_signature_events: Vec::new(),
+            macro_mappings: Vec::new(),
+            macro_values: Vec::new(),
+            warp_markers: Vec::new(),
+            render_targets: Vec::new(),
+            freeze_artifacts: Vec::new(),
+            sidechain_routes: Vec::new(),
+            feedback_routes: Vec::new(),
+            audio_routes: Vec::new(),
+            audio_input_assignments: Vec::new(),
+            step_sequencer_patterns: Vec::new(),
+            openutau_vocals: Vec::new(),
+            comp_takes: Vec::new(),
+            comp_segments: Vec::new(),
+            track_stacks: Vec::new(),
+            track_stack_base_volumes: Vec::new(),
+            markers: Vec::new(),
+            arranger_sections: Vec::new(),
+            groove_templates: Vec::new(),
+            hitpoints: Vec::new(),
+            clip_controller_events: Vec::new(),
+            vca_groups: Vec::new(),
+            hardware_inserts: Vec::new(),
+            control_room: None,
+            mix_snapshots: Vec::new(),
+            ara2_document: None,
+        }
+    }
+
+    // Automatic bind selection: only ARA-capable sandbox slots on
+    // tracks with audio regions are selected (exactly once per slot,
+    // regions in document order); capable-but-regionless tracks and
+    // plain sandboxed plug-ins are excluded, and built-in inserts are
+    // never candidates. Capability is injected here — the real probe
+    // is worker-side and covered by the parse test below.
+    #[test]
+    fn ara2_auto_bind_candidates_select_capable_slots_on_region_tracks_only() {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        let document = ara_auto_bind_document(
+            vec![
+                ara_auto_bind_track(
+                    11,
+                    vec![u32::MAX, 7, u32::MAX],
+                    vec!["ara.vst3".into(), "plain.vst3".into()],
+                ),
+                ara_auto_bind_track(22, vec![u32::MAX], vec!["ara.vst3".into()]),
+                ara_auto_bind_track(33, vec![u32::MAX], vec!["plain.vst3".into()]),
+            ],
+            vec![
+                ara_auto_bind_region(501, 11),
+                ara_auto_bind_region(502, 11),
+                ara_auto_bind_region(503, 33),
+            ],
+        );
+        let native_track_ids: std::collections::HashMap<u32, u32> =
+            [(11, 101), (22, 102), (33, 103)].into_iter().collect();
+        let native_region_ids: std::collections::HashMap<u32, u32> =
+            [(501, 901), (502, 902), (503, 903)].into_iter().collect();
+        let candidates = core.ara2_auto_bind_candidates(
+            &document,
+            &native_track_ids,
+            &native_region_ids,
+            &mut |path: &str| path == "ara.vst3",
+        );
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].track_id, 101);
+        assert_eq!(candidates[0].plugin_index, 0);
+        assert_eq!(candidates[0].region_ids, vec![901, 902]);
+        assert_eq!(candidates[0].path, "ara.vst3");
+    }
+
+    // The capability probe parse: a factory id in the worker probe
+    // document is the ARA-capable signal; absence, an empty id, and
+    // malformed output all read as not capable. Built-in protocol
+    // paths short-circuit to not capable without probing.
+    #[test]
+    fn ara2_probe_json_reports_ara_factory_from_worker_probe_shape() {
+        assert!(crate::ara2_probe_json_reports_ara_factory(
+            r#"{"parameters":[],"ara_factory_id":"org.example.factory","ara_api_lowest":3,"ara_api_highest":6,"ara_session":"bound"}"#
+        ));
+        assert!(!crate::ara2_probe_json_reports_ara_factory(
+            r#"{"parameters":[]}"#
+        ));
+        assert!(!crate::ara2_probe_json_reports_ara_factory(
+            r#"{"ara_factory_id":""}"#
+        ));
+        assert!(!crate::ara2_probe_json_reports_ara_factory("not json"));
+        assert!(!crate::ara2_plugin_path_is_ara_capable(
+            "builtin://passthrough"
+        ));
+        assert!(!crate::ara2_plugin_path_is_ara_capable(""));
+    }
+
+    // Post-load integration at the layers reachable without a real ARA
+    // binary: a loaded-equivalent project (audio region + sandboxed
+    // plug-in) auto-binds nothing under the real probe because the
+    // built-in passthrough plug-in reports no ARA factory, while the
+    // existing bind path lands on the slot idempotently. The cache to
+    // mailbox seeding at spawn is asserted in the sandbox lifecycle
+    // tests; the worker-side factory bind itself needs a real
+    // ARA-capable plug-in and stays builder-verified.
+    #[test]
+    fn ara2_auto_bind_after_load_skips_plain_slot_and_binds_when_capable() {
+        let fixture = CoreProjectLoadFixture::new("ara2-auto-bind");
+        let audio = fixture.core.add_audio_track();
+        assert_ne!(audio, 0);
+        let wav = fixture.directory.join("ara2-auto-bind-tone.wav");
+        write_test_tone_wav(&wav, 48_000, 4_800);
+        assert!(fixture
+            .core
+            .add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+        let region_id = fixture.region_id(audio);
+        let inserted: serde_json::Value = serde_json::from_str(
+            &fixture
+                .core
+                .add_sandboxed_plugin_diagnostic_json(audio, "builtin://passthrough"),
+        )
+        .expect("sandbox insert diagnostic JSON");
+        assert_eq!(inserted["ok"], true, "{inserted}");
+
+        let document = fixture.document();
+        let layout = fixture.layout();
+        let mut native_track_ids: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        let mut native_region_ids: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        let layout_tracks = layout
+            .as_array()
+            .expect("native layout must be an array")
+            .clone();
+        assert_eq!(layout_tracks.len(), document.tracks.len());
+        for (document_track, layout_track) in
+            document.tracks.iter().zip(layout_tracks.iter())
+        {
+            let native_track_id = layout_track["id"]
+                .as_u64()
+                .expect("native track id in layout") as u32;
+            native_track_ids.insert(document_track.id, native_track_id);
+            if let Some(layout_regions) = layout_track["regions"].as_array() {
+                let document_regions: Vec<_> = document
+                    .regions
+                    .iter()
+                    .filter(|region| region.track_id == document_track.id)
+                    .collect();
+                assert_eq!(document_regions.len(), layout_regions.len());
+                for (document_region, layout_region) in
+                    document_regions.iter().zip(layout_regions.iter())
+                {
+                    native_region_ids.insert(
+                        document_region.id,
+                        layout_region["id"]
+                            .as_u64()
+                            .expect("native region id in layout") as u32,
+                    );
+                }
+            }
+        }
+
+        let outcomes = fixture.core.ara2_auto_bind_loaded_project(
+            &document,
+            &native_track_ids,
+            &native_region_ids,
+        );
+        assert!(
+            outcomes.is_empty(),
+            "plain (non-ARA) slot must be untouched: {outcomes:?}"
+        );
+
+        for _ in 0..2 {
+            let bound: serde_json::Value =
+                serde_json::from_str(&fixture.core.ara2_bind_session_json(audio, 0, region_id))
+                    .unwrap();
+            assert_eq!(bound["ok"], true, "bind must land on the slot: {bound}");
+            assert_eq!(bound["binds_on"], "worker_restart");
+        }
+    }
+
     #[test]
     fn external_sync_ui_boundary_updates_real_transport_state() {
         let core = crate::HirariCore::new().expect("core must initialize");

@@ -241,6 +241,16 @@ pub struct HirariCore {
     arranger_sections: RevisionedMutex<Vec<crate::project_contracts::ArrangerSectionContract>>,
     groove_templates: RevisionedMutex<Vec<crate::project_contracts::GrooveMapContract>>,
     hitpoints: RevisionedMutex<Vec<crate::project_contracts::HitpointContract>>,
+    /// Clip controller events (pitch bend + continuous controllers):
+    /// the bridge-side mirror of `ProjectDocument::clip_controller_events`,
+    /// canonically sorted by (track, region, kind, sample). Like
+    /// hitpoints this is deliberately not engine-undoable (the native
+    /// engine has no controller store to anchor an undo entry in);
+    /// edits only dirty the project revision through the
+    /// `RevisionedMutex`. Save overlays it with a document-only
+    /// validity filter; load restores it with native-id remapping.
+    clip_controller_events:
+        RevisionedMutex<Vec<crate::project_contracts::ClipControllerEventContract>>,
     /// Persisted macro fan-out edges.  The native engine owns DSP execution;
     /// this control-plane copy makes mappings survive save/load and history.
     macro_mappings: RevisionedMutex<Vec<MacroMappingContract>>,
@@ -713,6 +723,7 @@ include!("hirari_core_arrangement_methods.rs");
 include!("hirari_core_project_methods.rs");
 include!("hirari_core_ara2_methods.rs");
 include!("hirari_core_import.rs");
+include!("hirari_core_legato.rs");
 include!("ui_core_compat.rs");
 
 

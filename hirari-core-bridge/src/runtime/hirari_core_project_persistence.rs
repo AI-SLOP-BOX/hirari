@@ -413,6 +413,42 @@ impl HirariCore {
                 })
             });
         }
+        document.clip_controller_events = self
+            .clip_controller_events
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Clip controller event lock poisoned"))?
+            .clone();
+        // Same document-only filter contract as hitpoints/notes: rows
+        // stranded by track/region removal (including undo of a
+        // removal whose Core-side purge is not replayed) are dropped
+        // from this document clone only; the mirror stays intact so
+        // undo can restore validity. Survivors are re-sorted into the
+        // canonical (track, region, kind, sample) order `validate()`
+        // requires.
+        {
+            let before = document.clip_controller_events.len();
+            document.clip_controller_events.retain(|event| {
+                project_track_ids.contains(&event.track_id)
+                    && (event.region_id == 0
+                        || region_owners.get(&event.region_id) == Some(&event.track_id))
+            });
+            let dropped = before.saturating_sub(document.clip_controller_events.len());
+            if dropped > 0 {
+                log::warn!(
+                    "save-time filter dropped {dropped} clip controller event(s) referencing removed tracks or regions"
+                );
+            }
+            document
+                .clip_controller_events
+                .sort_by_key(|event| {
+                    (
+                        event.track_id,
+                        event.region_id,
+                        event.kind,
+                        event.sample,
+                    )
+                });
+        }
         document.vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
             .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
         for group in &mut document.vca_groups {

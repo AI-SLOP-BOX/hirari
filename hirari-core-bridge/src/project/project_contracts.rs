@@ -543,6 +543,59 @@ pub struct HitpointContract {
     pub manual: bool,
 }
 
+/// Which continuous MIDI controller lane a clip controller event
+/// belongs to. Tagged `kind` with snake_case variants, following the
+/// [`ExpressionMapOutput`] precedent in this file. The derived `Ord`
+/// (pitch bend before CCs, CCs by number) is the canonical lane order
+/// documents are validated and sorted in.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipControllerKind {
+    PitchBend,
+    Cc { number: u8 },
+}
+
+/// One continuous-controller event (pitch bend or a CC point) on a
+/// track. `region_id == 0` keeps the lane track-scoped on the timeline,
+/// like legacy track-scoped notes; a non-zero `region_id` binds the
+/// event to that clip on the same track. `sample` is an absolute
+/// timeline sample. `value` is signed pitch bend in `-8192..=8191` for
+/// [`ClipControllerKind::PitchBend`] and a 7-bit `0..=127` value for
+/// [`ClipControllerKind::Cc`]; validation is fail-closed per kind.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipControllerEventContract {
+    pub track_id: u32,
+    #[serde(default)]
+    pub region_id: u32,
+    pub kind: ClipControllerKind,
+    pub sample: u64,
+    pub value: i32,
+}
+
+impl ClipControllerEventContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.track_id == 0 {
+            bail!("clip controller event references track 0");
+        }
+        match self.kind {
+            ClipControllerKind::PitchBend => {
+                if !(-8192..=8191).contains(&self.value) {
+                    bail!("pitch-bend value {} is outside -8192..=8191", self.value);
+                }
+            }
+            ClipControllerKind::Cc { number } => {
+                if number > 127 {
+                    bail!("controller number {number} is outside 0..=127");
+                }
+                if !(0..=127).contains(&self.value) {
+                    bail!("controller {} value {} is outside 0..=127", number, self.value);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RenderTargetKind {
     Track,

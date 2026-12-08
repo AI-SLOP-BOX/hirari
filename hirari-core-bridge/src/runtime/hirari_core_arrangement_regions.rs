@@ -337,6 +337,12 @@ impl HirariCore {
             }
             return 0;
         }
+        if !self.clone_region_clip_controller_events(tid, rid, duplicate_id) {
+            if owns_transaction {
+                let _ = self.abort_undo_transaction();
+            }
+            return 0;
+        }
         let mut notes = match self.scheduled_midi_notes.lock() {
             Ok(notes) => notes.clone(),
             Err(_) => {
@@ -416,6 +422,12 @@ impl HirariCore {
             return false;
         }
         if !self.purge_region_hitpoints(rid) {
+            if owns_transaction {
+                let _ = self.abort_undo_transaction();
+            }
+            return false;
+        }
+        if !self.purge_region_clip_controller_events(tid, rid) {
             if owns_transaction {
                 let _ = self.abort_undo_transaction();
             }

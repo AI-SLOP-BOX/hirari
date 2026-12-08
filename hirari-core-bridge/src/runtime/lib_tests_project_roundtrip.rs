@@ -4241,6 +4241,476 @@ fn hitpoint_duplicate_clones_and_undo_filters() {
         .expect("save must succeed after undoing the duplicate");
 }
 
+fn clip_bend_event(
+    track_id: u32,
+    region_id: u32,
+    sample: u64,
+    value: i32,
+) -> crate::project_contracts::ClipControllerEventContract {
+    crate::project_contracts::ClipControllerEventContract {
+        track_id,
+        region_id,
+        kind: crate::project_contracts::ClipControllerKind::PitchBend,
+        sample,
+        value,
+    }
+}
+
+fn clip_cc_event(
+    track_id: u32,
+    region_id: u32,
+    number: u8,
+    sample: u64,
+    value: i32,
+) -> crate::project_contracts::ClipControllerEventContract {
+    crate::project_contracts::ClipControllerEventContract {
+        track_id,
+        region_id,
+        kind: crate::project_contracts::ClipControllerKind::Cc { number },
+        sample,
+        value,
+    }
+}
+
+#[test]
+fn clip_controller_lanes_set_get_replace_and_dedup() {
+    use crate::project_contracts::ClipControllerKind;
+    let fixture = CoreProjectLoadFixture::new("clip-controller-lanes");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    // Whole-lane replace sorts by sample and leaves other lanes alone.
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::PitchBend,
+        vec![
+            clip_bend_event(track, region, 2_400, -1_000),
+            clip_bend_event(track, region, 1_200, 500),
+        ],
+    ));
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::Cc { number: 7 },
+        vec![clip_cc_event(track, region, 7, 1_200, 100)],
+    ));
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::Cc { number: 11 },
+        vec![clip_cc_event(track, 0, 11, 0, 64)],
+    ));
+    let bend = fixture
+        .core
+        .clip_controller_events_lane(track, region, ClipControllerKind::PitchBend);
+    assert_eq!(
+        bend.iter().map(|event| event.sample).collect::<Vec<_>>(),
+        vec![1_200, 2_400]
+    );
+    // Duplicate samples collapse last-wins within the lane replace.
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::PitchBend,
+        vec![
+            clip_bend_event(track, region, 1_200, 1),
+            clip_bend_event(track, region, 1_200, 2),
+        ],
+    ));
+    let bend = fixture
+        .core
+        .clip_controller_events_lane(track, region, ClipControllerKind::PitchBend);
+    assert_eq!(bend.len(), 1);
+    assert_eq!(bend[0].value, 2);
+    // Replacing one lane with an empty batch clears only that lane.
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::Cc { number: 7 },
+        Vec::new(),
+    ));
+    assert!(
+        fixture
+            .core
+            .clip_controller_events_lane(track, region, ClipControllerKind::Cc { number: 7 })
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .core
+            .clip_controller_events_lane(track, 0, ClipControllerKind::Cc { number: 11 })
+            .len(),
+        1,
+        "the track-scoped lane must survive the region lane clear"
+    );
+    let whole: Vec<crate::project_contracts::ClipControllerEventContract> =
+        serde_json::from_str(&fixture.core.clip_controller_events_json()).unwrap();
+    assert_eq!(whole.len(), 2);
+}
+
+#[test]
+fn clip_controller_invalid_values_are_refused() {
+    use crate::project_contracts::ClipControllerKind;
+    let fixture = CoreProjectLoadFixture::new("clip-controller-invalid");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::PitchBend,
+        vec![clip_bend_event(track, region, 1_200, 0)],
+    ));
+    let refused = [
+        // Bend out of range in both directions.
+        vec![clip_bend_event(track, region, 1_200, 8_192)],
+        vec![clip_bend_event(track, region, 1_200, -8_193)],
+        // Row belonging to a different lane than the replace target.
+        vec![clip_bend_event(track, 0, 1_200, 0)],
+        vec![clip_cc_event(track, region, 7, 1_200, 100)],
+    ];
+    for events in refused {
+        assert!(!fixture.core.set_clip_controller_events(
+            track,
+            region,
+            ClipControllerKind::PitchBend,
+            events,
+        ));
+    }
+    assert!(!fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::Cc { number: 7 },
+        vec![clip_cc_event(track, region, 7, 1_200, 128)],
+    ));
+    assert!(!fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::Cc { number: 7 },
+        vec![clip_cc_event(track, region, 7, 1_200, -1)],
+    ));
+    let mut bad_number = clip_cc_event(track, region, 7, 1_200, 100);
+    bad_number.kind = ClipControllerKind::Cc { number: 128 };
+    assert!(!fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::Cc { number: 128 },
+        vec![bad_number],
+    ));
+    // Unknown track / region lanes are refused fail-closed.
+    assert!(!fixture.core.set_clip_controller_events(
+        999_999,
+        0,
+        ClipControllerKind::PitchBend,
+        vec![clip_bend_event(999_999, 0, 0, 0)],
+    ));
+    assert!(!fixture.core.set_clip_controller_events(
+        track,
+        999_999,
+        ClipControllerKind::PitchBend,
+        vec![clip_bend_event(track, 999_999, 0, 0)],
+    ));
+    // The diagnostic envelope names the refusal; the mirror is untouched.
+    let diagnostic: serde_json::Value = serde_json::from_str(
+        &fixture.core.set_clip_controller_events_diagnostic_json(
+            track,
+            region,
+            ClipControllerKind::PitchBend,
+            &[clip_bend_event(track, region, 1_200, 8_192)],
+        ),
+    )
+    .unwrap();
+    assert_eq!(diagnostic["ok"], false);
+    assert_eq!(diagnostic["code"], "clip_controller_rejected");
+    let bend = fixture
+        .core
+        .clip_controller_events_lane(track, region, ClipControllerKind::PitchBend);
+    assert_eq!(bend.len(), 1, "refused replaces must not mutate the lane");
+    assert_eq!(bend[0].value, 0);
+}
+
+#[test]
+fn clip_controller_events_survive_document_and_core_round_trip() {
+    use crate::project_contracts::ClipControllerKind;
+    let fixture = CoreProjectLoadFixture::new("clip-controller-roundtrip");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::PitchBend,
+        vec![
+            clip_bend_event(track, region, 1_200, -2_000),
+            clip_bend_event(track, region, 2_400, 2_000),
+        ],
+    ));
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::Cc { number: 1 },
+        vec![clip_cc_event(track, 0, 1, 0, 127)],
+    ));
+
+    let document = fixture.document();
+    assert_eq!(document.clip_controller_events.len(), 3);
+    document.save_atomic(&fixture.path).unwrap();
+    let raw = String::from_utf8(std::fs::read(&fixture.path).unwrap()).unwrap();
+    assert!(
+        raw.contains("clip_controller_events") && raw.contains("pitch_bend"),
+        "controller events must serialize: {raw}"
+    );
+
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    assert_eq!(loaded.clip_controller_events, document.clip_controller_events);
+
+    // Hydration through the Core restores the mirror with ids remapped
+    // to the fresh native graph; the track-scoped lane keeps region 0.
+    fixture.core.load_project_v2(&fixture.path).unwrap();
+    let new_track = fixture.layout()[0]["id"].as_u64().unwrap() as u32;
+    let new_region = fixture.region_id(new_track);
+    let bend = fixture
+        .core
+        .clip_controller_events_lane(new_track, new_region, ClipControllerKind::PitchBend);
+    assert_eq!(
+        bend,
+        vec![
+            clip_bend_event(new_track, new_region, 1_200, -2_000),
+            clip_bend_event(new_track, new_region, 2_400, 2_000),
+        ]
+    );
+    let cc = fixture
+        .core
+        .clip_controller_events_lane(new_track, 0, ClipControllerKind::Cc { number: 1 });
+    assert_eq!(cc, vec![clip_cc_event(new_track, 0, 1, 0, 127)]);
+}
+
+#[test]
+fn clip_controller_legacy_document_is_byte_identical_without_key() {
+    let fixture = CoreProjectLoadFixture::new("clip-controller-legacy");
+    let document = fixture.document();
+    assert!(document.clip_controller_events.is_empty());
+    document.save_atomic(&fixture.path).unwrap();
+    let first = std::fs::read(&fixture.path).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&first).contains("clip_controller_events"),
+        "an empty controller set must not serialize a key"
+    );
+    let loaded = crate::project::ProjectDocument::load(&fixture.path).unwrap();
+    let second_path = fixture
+        .directory
+        .join("resaved-legacy.hirari")
+        .to_string_lossy()
+        .into_owned();
+    loaded.save_atomic(&second_path).unwrap();
+    assert_eq!(std::fs::read(&second_path).unwrap(), first);
+}
+
+#[test]
+fn invalid_clip_controller_documents_are_refused_before_the_write() {
+    let fixture = CoreProjectLoadFixture::new("clip-controller-doc-invalid");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    let other_track = fixture.core.add_audio_track();
+    assert_ne!(other_track, 0);
+    let cases: Vec<Vec<crate::project_contracts::ClipControllerEventContract>> = vec![
+        vec![clip_bend_event(track, region, 1_200, 8_192)],
+        vec![clip_bend_event(track, region, 1_200, -8_193)],
+        vec![clip_cc_event(track, region, 7, 1_200, 128)],
+        vec![{
+            let mut event = clip_cc_event(track, region, 7, 1_200, 100);
+            event.kind = crate::project_contracts::ClipControllerKind::Cc { number: 128 };
+            event
+        }],
+        vec![clip_bend_event(999_999, 0, 0, 0)],
+        vec![clip_bend_event(track, 999_999, 0, 0)],
+        // Region bound to a different track than the row claims.
+        vec![clip_bend_event(other_track, region, 1_200, 0)],
+        // Not in canonical (track, region, kind, sample) order.
+        vec![
+            clip_bend_event(track, region, 2_400, 0),
+            clip_bend_event(track, region, 1_200, 0),
+        ],
+        // Duplicate (track, region, kind, sample) key.
+        vec![
+            clip_bend_event(track, region, 1_200, 0),
+            clip_bend_event(track, region, 1_200, 1),
+        ],
+    ];
+    for events in cases {
+        let _ = std::fs::remove_file(&fixture.path);
+        let mut document = fixture.document();
+        document.clip_controller_events = events;
+        assert!(
+            document.save_atomic(&fixture.path).is_err(),
+            "an invalid controller set must be refused"
+        );
+        assert!(!std::path::Path::new(&fixture.path).exists());
+    }
+}
+
+#[test]
+fn clip_controller_remove_region_purges_and_save_stays_valid() {
+    use crate::project_contracts::ClipControllerKind;
+    let fixture = CoreProjectLoadFixture::new("clip-controller-remove-region");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::PitchBend,
+        vec![clip_bend_event(track, region, 1_200, 100)],
+    ));
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::Cc { number: 7 },
+        vec![clip_cc_event(track, 0, 7, 0, 90)],
+    ));
+    assert!(fixture.core.remove_region(track, region));
+    assert!(
+        fixture
+            .core
+            .clip_controller_events_lane(track, region, ClipControllerKind::PitchBend)
+            .is_empty(),
+        "remove_region must purge region-bound rows"
+    );
+    assert_eq!(
+        fixture
+            .core
+            .clip_controller_events_lane(track, 0, ClipControllerKind::Cc { number: 7 })
+            .len(),
+        1,
+        "track-scoped rows must survive region removal"
+    );
+    let document = fixture.document();
+    assert_eq!(document.clip_controller_events.len(), 1);
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after remove_region");
+}
+
+#[test]
+fn clip_controller_remove_track_purges_and_save_stays_valid() {
+    use crate::project_contracts::ClipControllerKind;
+    let fixture = CoreProjectLoadFixture::new("clip-controller-remove-track");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    let other_track = fixture.core.add_audio_track();
+    assert_ne!(other_track, 0);
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::PitchBend,
+        vec![clip_bend_event(track, region, 1_200, 100)],
+    ));
+    assert!(fixture.core.set_clip_controller_events(
+        other_track,
+        0,
+        ClipControllerKind::Cc { number: 7 },
+        vec![clip_cc_event(other_track, 0, 7, 0, 90)],
+    ));
+    assert!(fixture.core.remove_track(track));
+    assert!(
+        fixture
+            .core
+            .clip_controller_events_lane(track, region, ClipControllerKind::PitchBend)
+            .is_empty(),
+        "remove_track must purge the track's controller rows"
+    );
+    assert_eq!(
+        fixture
+            .core
+            .clip_controller_events_lane(other_track, 0, ClipControllerKind::Cc { number: 7 })
+            .len(),
+        1,
+        "other tracks' rows must survive"
+    );
+    let document = fixture.document();
+    assert_eq!(document.clip_controller_events.len(), 1);
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after remove_track");
+}
+
+#[test]
+fn clip_controller_duplicate_region_clones_and_undo_filters() {
+    use crate::project_contracts::ClipControllerKind;
+    let fixture = CoreProjectLoadFixture::new("clip-controller-duplicate");
+    let (track, region) = seed_hitpoint_region(&fixture);
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::PitchBend,
+        vec![
+            clip_bend_event(track, region, 1_200, -500),
+            clip_bend_event(track, region, 2_400, 500),
+        ],
+    ));
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        region,
+        ClipControllerKind::Cc { number: 7 },
+        vec![clip_cc_event(track, region, 7, 1_200, 100)],
+    ));
+    let duplicate_id = fixture.core.duplicate_region(track, region, 4.0);
+    assert_ne!(duplicate_id, 0, "duplicate_region must succeed");
+    assert_ne!(duplicate_id, region);
+    assert_eq!(
+        fixture
+            .core
+            .clip_controller_events_lane(track, duplicate_id, ClipControllerKind::PitchBend),
+        vec![
+            clip_bend_event(track, duplicate_id, 1_200, -500),
+            clip_bend_event(track, duplicate_id, 2_400, 500),
+        ],
+        "the duplicate must carry the bend lane verbatim under its new id"
+    );
+    assert_eq!(
+        fixture
+            .core
+            .clip_controller_events_lane(
+                track,
+                duplicate_id,
+                ClipControllerKind::Cc { number: 7 }
+            ),
+        vec![clip_cc_event(track, duplicate_id, 7, 1_200, 100)]
+    );
+    let document = fixture.document();
+    assert_eq!(document.clip_controller_events.len(), 6);
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed with the duplicated controller lanes");
+    fixture.core.undo();
+    // The duplicate region is gone; its cloned rows are stranded in the
+    // mirror and must be filtered out of the document at save.
+    let document = fixture.document();
+    assert_eq!(
+        document.clip_controller_events.len(),
+        3,
+        "only the original region's events may be saved after undo: {:?}",
+        document.clip_controller_events
+    );
+    document
+        .save_atomic(&fixture.path)
+        .expect("save must succeed after undoing the duplicate");
+    assert_eq!(
+        fixture
+            .core
+            .clip_controller_events_lane(track, region, ClipControllerKind::PitchBend)
+            .len(),
+        2,
+        "the mirror stays intact so a redo can re-validate the clones"
+    );
+}
+
+#[test]
+fn clip_controller_new_project_clears_mirror() {
+    use crate::project_contracts::ClipControllerKind;
+    let fixture = CoreProjectLoadFixture::new("clip-controller-new-project");
+    let (track, _region) = seed_hitpoint_region(&fixture);
+    assert!(fixture.core.set_clip_controller_events(
+        track,
+        0,
+        ClipControllerKind::Cc { number: 7 },
+        vec![clip_cc_event(track, 0, 7, 0, 90)],
+    ));
+    fixture.core.new_project();
+    assert_eq!(fixture.core.clip_controller_events_json(), "[]");
+}
+
 // The engine stores expression-map JSON as opaque bytes, so document
 // order inside ExpressionMapPro (articulations and sound slots) must
 // survive a full save/load cycle untouched. Lock that in: if the store

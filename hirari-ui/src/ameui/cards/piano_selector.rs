@@ -494,6 +494,66 @@ impl HirariAmeApp {
                 replace_notes(core, &qsel_notes, notes, None);
             });
         piano_tool_buttons.push(qsel_button.into());
+        // LEGATO is the selection-scoped sibling of Q-SEL: it runs the
+        // engine's sample-accurate editor transform on the effective
+        // selection (primary plus Shift extras, as indexes into the
+        // canonical note mirror) inside one native undo entry, then
+        // republishes the canonical notes — no UI-side replace. The
+        // engine extends each selected note to the next same-pitch
+        // note on the piano track; the last same-pitch note and
+        // already-legato notes are unchanged there.
+        let legato_core = self.core.clone();
+        let legato_notes = self.piano_notes.clone();
+        let legato_selected = self.selected_note.clone();
+        let legato_multi = self.selected_notes.clone();
+        let legato_track = self.piano_track.clone();
+        let legato_locked = self.arrange_locked.clone();
+        let legato_status = self.status.clone();
+        let legato_feedback = self.transport_feedback.clone();
+        let legato_button = ButtonView::new("LEGATO")
+            .action_id("piano.legato_selection")
+            .secondary()
+            .tooltip(
+                "Extend selected notes to the next same-pitch note on this track (one undo entry)",
+            )
+            .on_press(move |_| {
+                if legato_locked.get() {
+                    let report_status = legato_status.clone();
+                    let _ = engine_checked(false, "Legato", move |msg| {
+                        report_status.set(msg);
+                    });
+                    return;
+                }
+                let Some(core) = &legato_core else { return };
+                let track_id = legato_track.get();
+                if track_id == 0 {
+                    return;
+                }
+                let mut indexes = legato_multi.get();
+                if let Some(primary) = legato_selected.get() {
+                    if !indexes.contains(&primary) {
+                        indexes.push(primary);
+                    }
+                }
+                indexes.sort_unstable();
+                indexes.dedup();
+                if indexes.is_empty() {
+                    legato_feedback.set(Some("No note selected".to_owned()));
+                    return;
+                }
+                let report_status = legato_status.clone();
+                if engine_checked(
+                    core.legato_selected_notes(track_id, &indexes),
+                    "Legato",
+                    move |msg| {
+                        report_status.set(msg);
+                    },
+                ) {
+                    republish_notes_from_engine(core, &legato_notes);
+                    legato_status.set("LEGATO APPLIED".to_owned());
+                }
+            });
+        piano_tool_buttons.push(legato_button.into());
         for (label, delta) in [("TR-", -1), ("TR+", 1)] {
             let transpose_core = self.core.clone();
             let transpose_notes = self.piano_notes.clone();
@@ -1426,6 +1486,113 @@ mod tests {
                 core.undo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(starts_of(harness.app()), before);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn legato_button_extends_selected_note_to_next_same_pitch_and_undoes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_midi_track();
+                assert_ne!(track, 0);
+                // Three same-pitch notes a beat apart, each a quarter
+                // beat long, so legato on the first fills exactly the
+                // gap to the second note's start.
+                for beat in [0.0f64, 1.0, 2.0] {
+                    let start = core.beats_to_samples(beat);
+                    let end = core.beats_to_samples(beat + 0.25);
+                    core.set_midi_note(track, 60, 100, start, end - start);
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                app.piano_track.set(track);
+                app.refresh_arrange_state(&core);
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let lengths_of = |app: &HirariAmeApp| {
+                    let mut notes: Vec<(f32, f32)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| (note.start_beat, note.length_beats))
+                        .collect();
+                    notes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    notes
+                        .into_iter()
+                        .map(|(_, length)| length)
+                        .collect::<Vec<_>>()
+                };
+                let assert_lengths = |app: &HirariAmeApp, expected: &[f32]| {
+                    let lengths = lengths_of(app);
+                    assert_eq!(lengths.len(), expected.len(), "lengths: {lengths:?}");
+                    for (actual, want) in lengths.iter().zip(expected) {
+                        assert!(
+                            (actual - want).abs() < 0.01,
+                            "length {actual} must be within 0.01 of {want}: {lengths:?}"
+                        );
+                    }
+                };
+                assert_lengths(harness.app(), &[0.25, 0.25, 0.25]);
+
+                // No selection yet: feedback, and the notes are untouched.
+                let legato = harness
+                    .find_button("LEGATO")
+                    .expect("legato button must paint");
+                assert!(harness.click_button(legato).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("No note selected")
+                );
+                assert_lengths(harness.app(), &[0.25, 0.25, 0.25]);
+                harness.refresh().unwrap();
+
+                // Locked: refused through the checked-engine report.
+                let first = harness
+                    .app()
+                    .piano_notes
+                    .get()
+                    .iter()
+                    .position(|note| note.track_id == track && note.start_beat.abs() < 0.01)
+                    .expect("first seeded note must mirror into the roll");
+                harness.app().selected_note.set(Some(first));
+                harness.app().arrange_locked.set(true);
+                let legato = harness
+                    .find_button_by_action("piano.legato_selection")
+                    .expect("legato button must paint");
+                assert!(harness.click_button(legato).unwrap());
+                assert_eq!(harness.app().status.get(), "Legato FAILED");
+                assert_lengths(harness.app(), &[0.25, 0.25, 0.25]);
+                harness.refresh().unwrap();
+
+                // Unlocked: the selected first note extends to the
+                // second note's start; the rest keep their lengths.
+                harness.app().arrange_locked.set(false);
+                let legato = harness
+                    .find_button_by_action("piano.legato_selection")
+                    .expect("legato button must paint");
+                assert!(harness.click_button(legato).unwrap());
+                assert_eq!(harness.app().status.get(), "LEGATO APPLIED");
+                assert_lengths(harness.app(), &[1.0, 0.25, 0.25]);
+
+                // One engine undo restores the seeded lengths.
+                core.undo();
+                harness.app().refresh_arrange_state(&core);
+                assert_lengths(harness.app(), &[0.25, 0.25, 0.25]);
             })
             .unwrap()
             .join()

@@ -1186,6 +1186,50 @@ impl ProjectDocument {
                 );
             }
         }
+        if self.clip_controller_events.len() > MAX_PROJECT_CLIP_CONTROLLER_EVENTS {
+            bail!("project contains too many clip controller events");
+        }
+        let mut controllers_by_lane =
+            std::collections::HashMap::<(u32, u32, crate::project_contracts::ClipControllerKind), usize>::new();
+        let mut previous_controller: Option<(u32, u32, crate::project_contracts::ClipControllerKind, u64)> = None;
+        for event in &self.clip_controller_events {
+            event.validate()?;
+            if !track_ids.contains(&event.track_id) {
+                bail!(
+                    "clip controller event references unknown track {}",
+                    event.track_id
+                );
+            }
+            if event.region_id != 0
+                && region_track_ids.get(&event.region_id) != Some(&event.track_id)
+            {
+                bail!(
+                    "clip controller event on track {} references unknown or mismatched region {}",
+                    event.track_id,
+                    event.region_id
+                );
+            }
+            let key = (event.track_id, event.region_id, event.kind, event.sample);
+            if let Some(previous) = previous_controller {
+                if key <= previous {
+                    bail!(
+                        "clip controller events are not strictly increasing in (track, region, kind, sample) order"
+                    );
+                }
+            }
+            previous_controller = Some(key);
+            let count = controllers_by_lane
+                .entry((event.track_id, event.region_id, event.kind))
+                .or_default();
+            *count += 1;
+            if *count > MAX_PROJECT_CLIP_CONTROLLER_EVENTS_PER_LANE {
+                bail!(
+                    "track {} region {} controller lane contains too many events",
+                    event.track_id,
+                    event.region_id
+                );
+            }
+        }
         let mut pattern_regions = HashSet::with_capacity(self.step_sequencer_patterns.len()); // set of (track_id, region_id)
         for pattern in &self.step_sequencer_patterns {
             let Some(track) = self.tracks.iter().find(|track| track.id == pattern.track_id) else {

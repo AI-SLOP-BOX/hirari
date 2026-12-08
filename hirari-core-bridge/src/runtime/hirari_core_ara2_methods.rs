@@ -82,6 +82,63 @@ struct AraDocumentControllerHostInstanceMirror {
 /// The host ABI generation Hirari requests: ARA 2.0 Final.
 const ARA_DESIRED_API_GENERATION: u32 = 4;
 
+/// One sandbox slot selected for automatic ARA session binding after a
+/// project load: an ARA-capable plug-in on a track that has audio
+/// regions. `region_ids` holds native engine ids in document order;
+/// the auto-bind applies the first region whose source metadata the
+/// bind accepts, so the slot is bound exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AraAutoBindCandidate {
+    pub track_id: u32,
+    pub plugin_index: u32,
+    pub region_ids: Vec<u32>,
+    pub path: String,
+}
+
+/// Outcome of one automatic bind attempt after load. `code` carries
+/// the bind failure code when `bound` is false (empty on success).
+/// `restarted` is true when the worker was restarted so the bind
+/// takes effect immediately instead of on the next natural restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AraAutoBindOutcome {
+    pub track_id: u32,
+    pub plugin_index: u32,
+    pub region_id: Option<u32>,
+    pub bound: bool,
+    pub restarted: bool,
+    pub code: String,
+}
+
+/// Whether a worker `--params` probe document proves ARA capability.
+/// The probe reports `ara_factory_id` only when the VST3 component
+/// exposes an ARA factory — the same factory discovery the live
+/// adapter performs at bind time (`araEntryPoint()->getFactory()`)
+/// before it attempts a document session.
+fn ara2_probe_json_reports_ara_factory(probe_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(probe_json)
+        .ok()
+        .and_then(|document| {
+            document
+                .get("ara_factory_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|factory_id| !factory_id.trim().is_empty())
+}
+
+/// Host-side ARA capability probe used by automatic binding. Built-in
+/// protocol plug-ins have no sandboxed VST3 ARA adapter and never
+/// probe; every other path runs the packaged worker's one-shot
+/// `--params` probe and checks its factory report. A missing worker
+/// or probe failure reads as not capable (no bind, no churn).
+fn ara2_plugin_path_is_ara_capable(path: &str) -> bool {
+    if path.trim().is_empty() || path.starts_with("builtin://") {
+        return false;
+    }
+    crate::plugin_catalog::probe_worker_parameters(path)
+        .is_some_and(|json| ara2_probe_json_reports_ara_factory(&json))
+}
+
 #[cfg(hirari_ara_sdk)]
 fn ara_host_layout_ok() -> bool {
     use std::mem::offset_of;
@@ -467,6 +524,176 @@ impl HirariCore {
         region_id: u32,
     ) -> String {
         self.ara2_set_session_json(track_id, plugin_index, region_id, false)
+    }
+
+    /// Selects the sandbox slots automatic binding should bind after a
+    /// project load: sandbox plug-ins (plugin type `u32::MAX`, the
+    /// marker the loader uses for worker-backed inserts) on tracks
+    /// that have at least one audio region, restricted to plug-ins
+    /// the capability probe marks ARA-capable. Built-in inserts have
+    /// no worker mailbox and are never selected. Pure over the loaded
+    /// document plus the persisted-to-native id maps, so load ordering
+    /// (tracks and regions restored before finalize) is the only
+    /// engine state it relies on.
+    pub(crate) fn ara2_auto_bind_candidates(
+        &self,
+        document: &crate::project::ProjectDocument,
+        native_track_ids: &std::collections::HashMap<u32, u32>,
+        native_region_ids: &std::collections::HashMap<u32, u32>,
+        capable: &mut dyn FnMut(&str) -> bool,
+    ) -> Vec<AraAutoBindCandidate> {
+        let mut regions_by_track: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        for region in &document.regions {
+            if let Some(native_region_id) = native_region_ids.get(&region.id) {
+                regions_by_track
+                    .entry(region.track_id)
+                    .or_default()
+                    .push(*native_region_id);
+            }
+        }
+        let mut candidates = Vec::new();
+        for track in &document.tracks {
+            let Some(&native_track_id) = native_track_ids.get(&track.id) else {
+                continue;
+            };
+            let Some(region_ids) = regions_by_track.get(&track.id) else {
+                continue;
+            };
+            if region_ids.is_empty() {
+                continue;
+            }
+            let mut sandbox_index = 0usize;
+            for (plugin_index, plugin_type) in track.plugin_types.iter().copied().enumerate() {
+                if plugin_type != u32::MAX {
+                    continue;
+                }
+                let Some(path) = track.sandbox_plugin_paths.get(sandbox_index) else {
+                    continue;
+                };
+                sandbox_index += 1;
+                if !capable(path) {
+                    continue;
+                }
+                candidates.push(AraAutoBindCandidate {
+                    track_id: native_track_id,
+                    plugin_index: plugin_index as u32,
+                    region_ids: region_ids.clone(),
+                    path: path.clone(),
+                });
+            }
+        }
+        candidates
+    }
+
+    /// Restarts one slot's worker after an automatic bind so the
+    /// session request seeded into the host cache takes effect on the
+    /// fresh spawn. The worker was already spawned (without the
+    /// session) when the loader inserted the plug-in — before regions
+    /// existed to bind against — so this restart-once is the load-time
+    /// cost of binding through the existing bind-at-load machinery.
+    /// A worker that is not alive needs no restart: the cache seeds
+    /// its mailbox at the eventual spawn. Returns whether a restart
+    /// ran successfully. Plugin state survives via the sandbox
+    /// restart path's save/restore, exactly as for an editor-parent
+    /// rebind.
+    fn ara2_restart_worker_for_session(&self, track_id: u32, plugin_index: u32) -> bool {
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return false;
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_restart, hirari_effect_chain_sandbox_slot_count,
+            hirari_effect_chain_sandbox_slot_index, hirari_effect_chain_sandbox_status,
+            SandboxStatusOut,
+        };
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } != plugin_index {
+                continue;
+            }
+            let mut status = SandboxStatusOut::default();
+            let alive = unsafe { hirari_effect_chain_sandbox_status(chain, slot, &mut status) }
+                && status.alive != 0;
+            if !alive {
+                return false;
+            }
+            return unsafe { hirari_effect_chain_sandbox_restart(chain, slot, true, false) };
+        }
+        false
+    }
+
+    /// Binds every ARA-capable sandbox slot on a track with audio
+    /// regions after a project load, through the same
+    /// `ara2_set_session_json` path manual binding uses (host cache +
+    /// live mailbox + archive seeding). Capability is probed once per
+    /// distinct plug-in path; non-ARA plug-ins are left completely
+    /// untouched. Each selected slot is bound exactly once — the
+    /// first region (document order) whose source metadata the bind
+    /// accepts — and its already-running worker is restarted once so
+    /// the bind applies now rather than at the next natural restart.
+    /// Best-effort by design: a failed slot is reported in its
+    /// outcome and never fails the load that already restored it.
+    pub(crate) fn ara2_auto_bind_loaded_project(
+        &self,
+        document: &crate::project::ProjectDocument,
+        native_track_ids: &std::collections::HashMap<u32, u32>,
+        native_region_ids: &std::collections::HashMap<u32, u32>,
+    ) -> Vec<AraAutoBindOutcome> {
+        let mut capability_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let candidates = self.ara2_auto_bind_candidates(
+            document,
+            native_track_ids,
+            native_region_ids,
+            &mut |path: &str| {
+                *capability_cache
+                    .entry(path.to_owned())
+                    .or_insert_with(|| ara2_plugin_path_is_ara_capable(path))
+            },
+        );
+        let mut outcomes = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            let mut bound_region = None;
+            let mut last_code = String::from("ara2_source_unavailable");
+            for &region_id in &candidate.region_ids {
+                let value: serde_json::Value = serde_json::from_str(
+                    &self.ara2_set_session_json(
+                        candidate.track_id,
+                        candidate.plugin_index,
+                        region_id,
+                        true,
+                    ),
+                )
+                .unwrap_or_default();
+                if value.get("ok") == Some(&serde_json::Value::Bool(true)) {
+                    bound_region = Some(region_id);
+                    break;
+                }
+                last_code = value
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("ara2_bind_failed")
+                    .to_owned();
+            }
+            let bound = bound_region.is_some();
+            let restarted = bound
+                && self.ara2_restart_worker_for_session(candidate.track_id, candidate.plugin_index);
+            outcomes.push(AraAutoBindOutcome {
+                track_id: candidate.track_id,
+                plugin_index: candidate.plugin_index,
+                region_id: bound_region,
+                bound,
+                restarted,
+                code: if bound { String::new() } else { last_code },
+            });
+        }
+        outcomes
     }
 
     /// Requests a harvest of the plug-in's analyzed notes, converts

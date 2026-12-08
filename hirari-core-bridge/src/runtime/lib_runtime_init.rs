@@ -110,6 +110,7 @@ impl HirariCore {
             arranger_sections: RevisionedMutex::new(Vec::new()),
             groove_templates: RevisionedMutex::new(Vec::new()),
             hitpoints: RevisionedMutex::new(Vec::new()),
+            clip_controller_events: RevisionedMutex::new(Vec::new()),
             macro_mappings: RevisionedMutex::new(Vec::new()),
             midi_learn_mappings: RevisionedMutex::new(Vec::new()),
             mix_snapshots: std::sync::Mutex::new(crate::snapshots::SnapshotOrchestrator::new()),

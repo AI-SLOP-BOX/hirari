@@ -3,14 +3,13 @@ use crate::harmonic::ChordEvent;
 use crate::midi::{MIDIEvent, MIDIEventKind};
 use crate::persistence::{ProjectMetadata, SovereignPersistence};
 use crate::project_contracts::{
-    validate_contracts, AudioRouteContract, AutomationPointContract, CompSegmentContract,
-    CompTakeContract, FeedbackRouteContract, FreezeArtifactContract, GrooveMapContract,
-    HitpointContract, MacroMappingContract, MarkerContract, MidiLearnMappingContract,
-    MidiNoteContract,
-    OpenUtauVocalContract, PluginFormat, PluginInstanceContract, RenderTargetContract,
-    SidechainRouteContract, TempoEventContract, TimeSignatureEventContract,
-    TrackStackBaseVolumeContract, TrackStackContract, VcaGroupContract, WarpMarkerContract,
-    PROJECT_CONTRACT_VERSION,
+    validate_contracts, AudioRouteContract, AutomationPointContract, ClipControllerEventContract,
+    CompSegmentContract, CompTakeContract, FeedbackRouteContract, FreezeArtifactContract,
+    GrooveMapContract, HitpointContract, MacroMappingContract, MarkerContract,
+    MidiLearnMappingContract, MidiNoteContract, OpenUtauVocalContract, PluginFormat,
+    PluginInstanceContract, RenderTargetContract, SidechainRouteContract, TempoEventContract,
+    TimeSignatureEventContract, TrackStackBaseVolumeContract, TrackStackContract,
+    VcaGroupContract, WarpMarkerContract, PROJECT_CONTRACT_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -66,6 +65,8 @@ pub const MAX_PROJECT_REGIONS: usize = 262_144;
 pub const MAX_PROJECT_WARP_MARKERS: usize = 1_000_000;
 pub const MAX_PROJECT_HITPOINTS: usize = 1_000_000;
 pub const MAX_PROJECT_HITPOINTS_PER_REGION: usize = 100_000;
+pub const MAX_PROJECT_CLIP_CONTROLLER_EVENTS: usize = 1_000_000;
+pub const MAX_PROJECT_CLIP_CONTROLLER_EVENTS_PER_LANE: usize = 100_000;
 pub const MAX_PROJECT_PLUGIN_INSTANCES: usize = 16_384;
 pub const MAX_PROJECT_STATE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_PLUGIN_PARAMETERS: usize = 65_536;
@@ -173,6 +174,12 @@ pub struct ProjectDocument {
     /// byte-identical and old builds simply ignore the key when present.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hitpoints: Vec<HitpointContract>,
+    /// Clip controller events (pitch bend and continuous controllers)
+    /// per track lane. Empty in legacy documents; the skip-if-empty
+    /// keeps those files byte-identical and old builds simply ignore
+    /// the key when present, mirroring `hitpoints` above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_controller_events: Vec<ClipControllerEventContract>,
     #[serde(default)]
     pub vca_groups: Vec<VcaGroupContract>,
     /// External hardware inserts are project-scoped routing contracts. The

@@ -296,6 +296,7 @@ mod media_;
         arranger_sections: Vec::new(),
         groove_templates: Vec::new(),
         hitpoints: Vec::new(),
+        clip_controller_events: Vec::new(),
         vca_groups: Vec::new(),
         hardware_inserts: Vec::new(),
         control_room: None,

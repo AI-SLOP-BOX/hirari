@@ -412,6 +412,7 @@ impl HirariCore {
         for region_id in &removed_region_ids {
             let _ = self.purge_region_hitpoints(*region_id);
         }
+        let _ = self.purge_track_clip_controller_events(id);
         if let Ok(mut followers) = self.chord_follow_tracks.lock() {
             followers.retain(|row| row.track_id != id);
         }
@@ -909,6 +910,8 @@ impl HirariCore {
         events.clear();
         let mut hitpoints = self.hitpoints.lock_recover();
         hitpoints.clear();
+        let mut clip_controllers = self.clip_controller_events.lock_recover();
+        clip_controllers.clear();
         let mut grooves = self.groove_templates.lock_recover();
         grooves.clear();
         let mut sections = self.arranger_sections.lock_recover();

@@ -1042,4 +1042,39 @@ mod tests {
             start + RESTART_BUDGET_STABLE_FOR + Duration::from_millis(1)
         ));
     }
+
+    // The load-time auto-bind writes the host cache (via
+    // `set_ara_session`); the worker only ever sees the mailbox, so
+    // the cache must seed a fresh mapping before spawn. This pins
+    // that seam: an enabled cache publishes session metadata +
+    // enabled=1 into the new mapping, a default cache leaves it 0.
+    #[cfg(unix)]
+    #[test]
+    fn ara_session_cache_seeds_the_mailbox_at_shared_memory_creation() {
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        assert!(host.set_ara_session(true, 240_000, 48_000.0, 2));
+        {
+            let mut control = lock_control(&host.control);
+            assert!(host.create_shared_memory(&mut control));
+            assert!(!control.mapped.is_null());
+            // SAFETY: create_shared_memory just mapped the block and
+            // exclusively owns it before spawn.
+            let block = unsafe { &*control.mapped };
+            assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 1);
+            assert_eq!(
+                block.ara_source_sample_count.load(Ordering::Acquire),
+                240_000
+            );
+            assert_eq!(block.ara_source_channels.load(Ordering::Acquire), 2);
+            host.release_shared(&mut control);
+        }
+
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        let mut control = lock_control(&host.control);
+        assert!(host.create_shared_memory(&mut control));
+        // SAFETY: see above.
+        let block = unsafe { &*control.mapped };
+        assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 0);
+        host.release_shared(&mut control);
+    }
 }

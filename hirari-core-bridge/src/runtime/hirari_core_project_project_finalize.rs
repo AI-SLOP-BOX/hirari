@@ -409,6 +409,47 @@ impl HirariCore {
             )));
         }
 
+        // Clip controller events follow the hitpoint precedent exactly:
+        // every persisted track/region id is remapped to the fresh
+        // native graph and an unknown id is a load error (with
+        // rollback), never a silent skip. Region 0 stays track-scoped.
+        let loaded_clip_controller_events = document
+            .clip_controller_events
+            .iter()
+            .map(|event| {
+                let track_id = *native_track_ids.get(&event.track_id).ok_or_else(|| {
+                    rollback_error(anyhow::anyhow!(
+                        "clip controller event references an unknown track"
+                    ))
+                })?;
+                let region_id = if event.region_id == 0 {
+                    0
+                } else {
+                    *native_region_ids.get(&event.region_id).ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!(
+                            "clip controller event references an unknown region"
+                        ))
+                    })?
+                };
+                Ok(crate::project_contracts::ClipControllerEventContract {
+                    track_id,
+                    region_id,
+                    ..*event
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let clip_controller_events_json =
+            serde_json::to_string(&loaded_clip_controller_events).map_err(|error| {
+                rollback_error(anyhow::anyhow!(
+                    "clip controller event snapshot serialization failed: {error}"
+                ))
+            })?;
+        if !self.restore_clip_controller_events_json(&clip_controller_events_json) {
+            return Err(rollback_error(anyhow::anyhow!(
+                "loaded project contains invalid clip controller events"
+            )));
+        }
+
         {
             let mut endpoint = self
                 .ara2_protocol
@@ -583,6 +624,30 @@ impl HirariCore {
             .lock()
             .map_err(|_| rollback_error(anyhow::anyhow!("control room lock poisoned")))? =
             control_room_mirror;
+
+        // ARA activation is last and best-effort: tracks, plug-ins and
+        // regions are fully restored (and the ARA2 endpoint above),
+        // so binding only seeds each capable worker's session cache
+        // and restarts it once. A slot that fails to bind is logged
+        // and skipped — the load has already succeeded atomically and
+        // must not roll back over an optional editor bridge. Nothing
+        // in the UI binds on load, so without this hook no project
+        // load would ever enable a worker ARA session.
+        for outcome in
+            self.ara2_auto_bind_loaded_project(document, native_track_ids, native_region_ids)
+        {
+            if outcome.bound {
+                eprintln!(
+                    "[hirari-ara] auto-bind track {} slot {} region {:?} restarted={}",
+                    outcome.track_id, outcome.plugin_index, outcome.region_id, outcome.restarted
+                );
+            } else {
+                eprintln!(
+                    "[hirari-ara] auto-bind failed track {} slot {} code={}",
+                    outcome.track_id, outcome.plugin_index, outcome.code
+                );
+            }
+        }
 
         let _ = std::fs::remove_file(&rollback_path);
         Ok(())

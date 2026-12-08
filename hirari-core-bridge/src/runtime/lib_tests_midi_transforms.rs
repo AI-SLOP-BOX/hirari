@@ -177,3 +177,116 @@ fn track_scoped_humanize_is_deterministic_per_seed() {
         assert!(true);
     }
 }
+
+fn seeded_legato_core() -> (crate::HirariCore, u32, u32) {
+    let core = crate::HirariCore::new().expect("core");
+    assert!(core.apply_audio_config(48_000, 1_024));
+    let track_a = core.add_midi_track();
+    assert_ne!(track_a, 0);
+    let track_b = core.add_midi_track();
+    assert_ne!(track_b, 0);
+    let note = |track_id, pitch, start_sample, length_samples| {
+        crate::project_contracts::MidiNoteContract {
+            length_samples,
+            ..midi_contract(track_id, pitch, start_sample, "")
+        }
+    };
+    // Canonical editor order (track, start, pitch) is therefore:
+    // 0:A60@0  1:A60@24000  2:A64@24000  3:A60@48000  4:B60@0  5:B60@18000
+    let notes = vec![
+        note(track_a, 60, 0, 12_000),
+        note(track_a, 60, 24_000, 12_000),
+        note(track_a, 64, 24_000, 12_000),
+        note(track_a, 60, 48_000, 12_000),
+        note(track_b, 60, 0, 12_000),
+        note(track_b, 60, 18_000, 12_000),
+    ];
+    assert!(core.replace_midi_note_contracts(notes, true));
+    (core, track_a, track_b)
+}
+
+fn legato_lengths(core: &crate::HirariCore) -> Vec<(u32, u64, u8, u64)> {
+    let mut lengths: Vec<(u32, u64, u8, u64)> = core
+        .scheduled_midi_notes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|note| {
+            (
+                note.track_id,
+                note.start_sample,
+                note.pitch,
+                note.length_samples,
+            )
+        })
+        .collect();
+    lengths.sort();
+    lengths
+}
+
+#[test]
+fn legato_selected_notes_extends_selected_to_next_same_pitch_one_undo() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, track_b) = seeded_legato_core();
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth_before = core.undo_depth();
+
+    // Empty selection is refused with no undo entry.
+    assert!(!core.legato_selected_notes(track_a, &[]));
+    let diagnostic: serde_json::Value =
+        serde_json::from_str(&core.legato_selected_notes_diagnostic_json(track_a, &[]))
+            .expect("diagnostic json");
+    assert_eq!(diagnostic["ok"], false);
+    assert_eq!(diagnostic["code"], "empty_selection");
+    assert_eq!(core.undo_depth(), depth_before);
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+
+    // Select the first two track-A pitch-60 notes (indexes 0 and 1).
+    // Each extends to the next same-pitch start (24000, then 48000);
+    // the unselected chord note, the last pitch-60 note (no anchor),
+    // and both track-B notes stay put — the track-B note at 18000 must
+    // not act as a cross-track anchor for the first note.
+    assert!(core.legato_selected_notes(track_a, &[0, 1]));
+    assert_eq!(core.undo_depth(), depth_before + 1);
+    assert_eq!(
+        legato_lengths(&core),
+        vec![
+            (track_a, 0, 60, 24_000),
+            (track_a, 24_000, 60, 24_000),
+            (track_a, 24_000, 64, 12_000),
+            (track_a, 48_000, 60, 12_000),
+            (track_b, 0, 60, 12_000),
+            (track_b, 18_000, 60, 12_000),
+        ]
+    );
+
+    // One undo restores the seeded lengths exactly.
+    core.undo();
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+}
+
+#[test]
+fn legato_selected_notes_last_note_and_already_legato_are_no_change() {
+    let _guard = native_engine_test_guard();
+    let (core, track_a, _track_b) = seeded_legato_core();
+    let before = core.scheduled_midi_notes.lock().unwrap().clone();
+    let depth_before = core.undo_depth();
+
+    // The last same-pitch note (index 3) has no anchor: refused as a
+    // no-change rather than recording an empty undo step.
+    assert!(!core.legato_selected_notes(track_a, &[3]));
+    let diagnostic: serde_json::Value =
+        serde_json::from_str(&core.legato_selected_notes_diagnostic_json(track_a, &[3]))
+            .expect("diagnostic json");
+    assert_eq!(diagnostic["ok"], false);
+    assert_eq!(diagnostic["code"], "legato_no_change");
+    assert_eq!(core.undo_depth(), depth_before);
+    assert_eq!(*core.scheduled_midi_notes.lock().unwrap(), before);
+
+    // Extending index 0 once works; the identical second press is a
+    // no-change (already legato) and adds no further undo entry.
+    assert!(core.legato_selected_notes(track_a, &[0]));
+    assert_eq!(core.undo_depth(), depth_before + 1);
+    assert!(!core.legato_selected_notes(track_a, &[0]));
+    assert_eq!(core.undo_depth(), depth_before + 1);
+}

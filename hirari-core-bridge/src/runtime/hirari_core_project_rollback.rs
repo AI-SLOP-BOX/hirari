@@ -43,6 +43,11 @@ pub(crate) struct ProjectLoadRollbackState {
     /// stranded by geometry edits are filtered out of the document but must
     /// come back verbatim on rollback so undo can restore their validity.
     hitpoints: Vec<crate::project_contracts::HitpointContract>,
+    /// Clip controller mirror captured the same direct way, bypassing
+    /// the save-time validity filter applied to
+    /// `document.clip_controller_events`: stranded rows come back
+    /// verbatim on rollback like hitpoints.
+    clip_controller_events: Vec<crate::project_contracts::ClipControllerEventContract>,
 }
 
 impl HirariCore {
@@ -119,6 +124,11 @@ impl HirariCore {
                 .hitpoints
                 .lock()
                 .map_err(|_| anyhow::anyhow!("hitpoint lock poisoned"))?
+                .clone();
+            let clip_controller_events = self
+                .clip_controller_events
+                .lock()
+                .map_err(|_| anyhow::anyhow!("clip controller event lock poisoned"))?
                 .clone();
             let vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
                 .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
@@ -227,6 +237,7 @@ impl HirariCore {
                 control_room,
                 mix_snapshots,
                 hitpoints,
+                clip_controller_events,
             })
         })();
         if capture.is_err() {
@@ -484,6 +495,13 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("hitpoint lock poisoned"))? =
             state.hitpoints.clone();
+        // Clip controller mirror restores verbatim from the direct
+        // capture, for the same reason as hitpoints above.
+        *self
+            .clip_controller_events
+            .lock()
+            .map_err(|_| anyhow::anyhow!("clip controller event lock poisoned"))? =
+            state.clip_controller_events.clone();
         {
             let mut endpoint = self
                 .ara2_protocol
