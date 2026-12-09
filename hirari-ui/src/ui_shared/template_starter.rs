@@ -3,11 +3,117 @@
 
 use hirari_core_bridge::HirariCore;
 
+/// One user template saved under the user templates directory: the
+/// file stem the start page shows as the button label, and the file
+/// itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UserTemplate {
+    pub label: String,
+    pub path: std::path::PathBuf,
+}
+
+/// User templates directory: `<config>/hirari-ui/templates`, rooted the
+/// same way the other Hirari user dirs are (`HIRARI_CONFIG_DIR`, then
+/// `XDG_CONFIG_HOME`, `APPDATA`, finally `$HOME/.config` — the exact
+/// resolution `ui_shared::preferences::settings_path` and
+/// `ui_shared::recent_projects` use). There is no templates-dir
+/// preference; this convention is the root.
+pub(crate) fn user_templates_dir() -> Option<std::path::PathBuf> {
+    let config = std::env::var_os("HIRARI_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|home| std::path::PathBuf::from(home).join(".config"))
+                })
+        })?;
+    Some(config.join("hirari-ui").join("templates"))
+}
+
+/// Creates the user templates directory (the Save-as-Template dialog
+/// seeds there, and a picker needs an existing directory) and returns
+/// it; `None` when no config root is available or creation fails.
+pub(crate) fn ensure_user_templates_dir() -> Option<std::path::PathBuf> {
+    let dir = user_templates_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Lists the user templates in `dir`: regular `.hirari` files
+/// (extension matched case-insensitively), labelled by file stem and
+/// sorted by label then path. A missing or unreadable directory lists
+/// nothing, so the start page shows exactly the built-in templates.
+pub(crate) fn list_user_templates_in(dir: &std::path::Path) -> Vec<UserTemplate> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut templates: Vec<UserTemplate> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            if !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("hirari"))
+            {
+                return None;
+            }
+            let label = path.file_stem()?.to_str()?.trim();
+            if label.is_empty() {
+                return None;
+            }
+            Some(UserTemplate {
+                label: label.to_owned(),
+                path,
+            })
+        })
+        .collect();
+    templates.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    templates
+}
+
+/// The user templates from [`user_templates_dir`]; empty when the
+/// directory is unavailable or holds no `.hirari` files.
+pub(crate) fn list_user_templates() -> Vec<UserTemplate> {
+    user_templates_dir()
+        .map(|dir| list_user_templates_in(&dir))
+        .unwrap_or_default()
+}
+
 /// Creates a fresh project seeded with the named template's tracks. Shared by
 /// the INIT_* flow and the AmeUI home page. The previous unsaved
 /// project is abandoned (a new one is created) but any persisted MIDI
 /// sidecar on disk is left alone.
 pub(crate) fn create_template_project(core: &HirariCore, template: &str) -> Result<(), String> {
+    // User templates reach this same entry point carrying their
+    // `.hirari` file path instead of a built-in name: the start page's
+    // `genesis.template.{path}` buttons hand the path through as the
+    // template string. Built-in names never carry a `.hirari`
+    // extension, so this branch cannot hijack them; a missing or
+    // corrupt file is a load failure here (surfaced as TEMPLATE FAILED
+    // at the dispatch site), never the default track set below. The
+    // document loads ahead of any mutation in the core loaders, so a
+    // rejected template leaves the previous project untouched.
+    if std::path::Path::new(template)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("hirari"))
+    {
+        return if core.load_project(template) {
+            Ok(())
+        } else {
+            Err(format!("could not load template {template}"))
+        };
+    }
     if template == "ELECTRONIC" {
         return create_electronic_arrangement(core);
     }
@@ -484,6 +590,90 @@ fn create_native_template(
 mod tests {
     use super::*;
     use crate::ui_shared::arrange_model::{parse_arrange_tracks, parse_midi_notes};
+
+    fn template_test_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-user-templates-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn user_template_listing_scans_hirari_files_sorted_by_label() {
+        let dir = template_test_dir("listing");
+        for name in ["Beta.hirari", "alpha.HIRARI", "Gamma.Hirari"] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
+        }
+        // Non-projects and directories named like projects never list.
+        std::fs::write(dir.join("notes.txt"), b"notes").unwrap();
+        std::fs::create_dir(dir.join("Folder.hirari")).unwrap();
+
+        let templates = list_user_templates_in(&dir);
+        assert_eq!(
+            templates
+                .iter()
+                .map(|template| template.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "Beta", "Gamma"]
+        );
+        assert_eq!(
+            templates[1].path,
+            dir.join("Beta.hirari"),
+            "each listing carries its file path for the template load"
+        );
+
+        // A missing directory lists nothing (the start page then
+        // shows only the built-in templates).
+        assert!(list_user_templates_in(&dir.join("missing")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hirari_path_template_loads_and_bad_templates_fail() {
+        let dir = template_test_dir("load");
+        let seeded = dir.join("Seeded Template.hirari");
+        let seed_core = HirariCore::new().expect("engine");
+        let track = seed_core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(seed_core.set_track_name(track, "Seeded Track"));
+        assert!(
+            seed_core.save_project_autosave(seeded.to_str().unwrap()),
+            "seed template must save"
+        );
+
+        // The path-carrying template the start page dispatches loads
+        // through this same entry point as the built-in names.
+        let core = HirariCore::new().expect("engine");
+        create_template_project(&core, seeded.to_str().unwrap())
+            .expect("user template path must load");
+        let tracks = parse_arrange_tracks(&core.get_project_layout_json(), |samples| {
+            core.samples_to_beats(samples)
+        });
+        assert!(
+            tracks.iter().any(|track| track.name == "Seeded Track"),
+            "loaded template must carry its tracks: {tracks:?}"
+        );
+
+        // Corrupt and missing template files are load failures, never
+        // the silent default track set the unknown-name arm creates.
+        let corrupt = dir.join("Broken.hirari");
+        std::fs::write(&corrupt, b"not a project").unwrap();
+        let error = create_template_project(&core, corrupt.to_str().unwrap())
+            .expect_err("corrupt template must fail");
+        assert!(error.contains("could not load template"), "{error}");
+        let missing = dir.join("Gone.hirari");
+        let error = create_template_project(&core, missing.to_str().unwrap())
+            .expect_err("missing template must fail");
+        assert!(error.contains("could not load template"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn electronic_instruments_render_their_editable_midi() {

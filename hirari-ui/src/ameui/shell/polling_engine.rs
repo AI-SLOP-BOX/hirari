@@ -723,6 +723,67 @@ impl HirariAmeApp {
                 }
             }
         }
+        // Save-as-Template dialog result: write a snapshot of the live
+        // project to the picked path WITHOUT adopting it. Isolation
+        // mechanism: the core autosave writer builds and publishes the
+        // same project document as `save_project` but skips the
+        // recording acknowledgement (a template snapshot is not the
+        // project's durable save), and — unlike the UI `save_to_path`
+        // wrapper behind Save/Save As — nothing here touches
+        // `project_path`, the dirty baseline, or any pending project
+        // transition. The template file is an independent snapshot;
+        // the current project stays exactly as it was, dirty or
+        // clean, and a failed write leaves it untouched. Skipped
+        // ENTIRELY while the save dialog is open (outcomes wait
+        // untouched in their handles), and a pick consumes the WHOLE
+        // slot (round-10 R2 hygiene, as for open/save/archive):
+        // the rest of this handle's queue is discarded and every
+        // later pending handle is cleared, so no second pick can
+        // replay. Overwrite confirmation is the OS dialog's; the
+        // only fix-up is the `.hirari` extension the Save As drain
+        // also applies to extensionless picks.
+        if !self.save_dialog_open.get() {
+            let mut saved_template = false;
+            for (handle, outcomes) in drain_dialog_outcome_groups(&self.pending_template) {
+                if saved_template {
+                    break;
+                }
+                for outcome in outcomes {
+                    if saved_template {
+                        break;
+                    }
+                    match dialog_picked_path(outcome) {
+                        Ok(Some(mut path)) => {
+                            discard_dialog_queue(&handle);
+                            clear_dialog_slot(&self.pending_template);
+                            saved_template = true;
+                            if path.extension().is_none() {
+                                path.set_extension("hirari");
+                            }
+                            if core.save_project_autosave(&path.to_string_lossy()) {
+                                self.status
+                                    .set(format!("TEMPLATE SAVED: {}", path.display()));
+                                self.set_transport_feedback(format!(
+                                    "Template saved to {}",
+                                    path.display()
+                                ));
+                            } else {
+                                self.status.set("TEMPLATE SAVE FAILED".to_owned());
+                                self.set_transport_feedback(format!(
+                                    "Could not save template to {}",
+                                    path.display()
+                                ));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.status.set("TEMPLATE SAVE FAILED".to_owned());
+                            self.set_transport_feedback(format!("Template save failed: {error}"));
+                        }
+                    }
+                }
+            }
+        }
         // Per-poll queue advance: starts the next job only when no
         // bounce is active (a settle in this poll's `poll_render`
         // already confirmed the finished job); otherwise a no-op.
@@ -1545,6 +1606,126 @@ mod peak_hold_tests {
             "status must report the collected count: {}",
             app.status.get()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_template_pick_writes_snapshot_without_changing_project_path() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("test app must have a core");
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-save-template-poll-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The current project lives at its own path and is dirty: a
+        // template save must leave both facts exactly as they are.
+        let current = dir.join("current.hirari");
+        assert!(core.save_project(current.to_str().unwrap()));
+        let current_text = current.to_string_lossy().into_owned();
+        *app.project_path.borrow_mut() = Some(current_text.clone());
+        app.mark_project_clean();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "Template Source"));
+        assert!(
+            app.project_dirty(),
+            "the mutation must diverge the dirty baseline"
+        );
+
+        let template_pick = dir.join("My Template");
+        let second_pick = dir.join("Second Template.hirari");
+        crate::ameui::push_dialog_outcome(
+            &app.pending_template,
+            ame_ui::platform::DialogOutcome::Picked(template_pick.clone()),
+        );
+        crate::ameui::push_dialog_outcome(
+            &app.pending_template,
+            ame_ui::platform::DialogOutcome::Picked(second_pick.clone()),
+        );
+
+        // While the save dialog is open the drain is skipped entirely:
+        // nothing writes and both outcomes wait in their handles.
+        app.save_dialog_open.set(true);
+        app.poll_engine();
+        assert!(
+            !template_pick.with_extension("hirari").exists(),
+            "template save must be skipped while the save dialog is open"
+        );
+        assert_eq!(app.pending_template.borrow().len(), 2);
+
+        // Open: the first pick writes the snapshot (extensionless
+        // picks gain .hirari like Save As), the whole slot is
+        // consumed, and the project mirror is untouched.
+        app.save_dialog_open.set(false);
+        app.poll_engine();
+        let template_file = template_pick.with_extension("hirari");
+        assert!(
+            template_file.is_file(),
+            "the template snapshot must be written under the picked name"
+        );
+        assert!(
+            app.pending_template.borrow().is_empty(),
+            "the whole template slot is consumed on a pick"
+        );
+        assert!(
+            !second_pick.exists(),
+            "a second queued pick must not replay after the template save"
+        );
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(current_text.as_str()),
+            "the current project path must not change"
+        );
+        assert!(
+            app.project_dirty(),
+            "a template save must not mark the project clean"
+        );
+        assert!(
+            app.status.get().contains("TEMPLATE SAVED")
+                && app.status.get().contains("My Template.hirari"),
+            "status must name the template path: {}",
+            app.status.get()
+        );
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some(format!("Template saved to {}", template_file.display()).as_str())
+        );
+
+        // The snapshot is a real project file: a fresh engine loads it
+        // and sees the track that was live at save time.
+        let fresh = hirari_core_bridge::HirariCore::new_offline().expect("fresh engine must init");
+        assert!(
+            fresh.load_project(template_file.to_str().unwrap()),
+            "the saved template must load as a project"
+        );
+        assert!(
+            fresh.get_project_layout_json().contains("Template Source"),
+            "the template snapshot must carry the live tracks"
+        );
+
+        // A failed write (the pick names an existing directory)
+        // reports failure and still leaves the project untouched.
+        let blocked = dir.join("Blocked.hirari");
+        std::fs::create_dir(&blocked).unwrap();
+        crate::ameui::push_dialog_outcome(
+            &app.pending_template,
+            ame_ui::platform::DialogOutcome::Picked(blocked.clone()),
+        );
+        app.poll_engine();
+        assert_eq!(app.status.get(), "TEMPLATE SAVE FAILED");
+        assert_eq!(
+            app.project_path.borrow().as_deref(),
+            Some(current_text.as_str()),
+            "a failed template save must not move the project path"
+        );
+        assert!(app.pending_template.borrow().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

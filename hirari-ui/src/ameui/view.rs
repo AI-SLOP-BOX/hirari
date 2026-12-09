@@ -40,6 +40,28 @@ fn frosted_frame(
     )
 }
 
+/// Suggested file name for the Save-as-Template dialog: the current
+/// project's stem (or the untitled session name when the project has
+/// no path yet) plus " Template", e.g. `Mesa Bloom Template.hirari`.
+/// Mirrors the name Save As seeds its dialog with.
+fn suggested_template_file_name(project_path: Option<&str>, untitled_name: &str) -> String {
+    let stem = project_path
+        .and_then(|path| std::path::Path::new(path).file_stem())
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let untitled = untitled_name.trim();
+            if untitled.is_empty() {
+                "Untitled".to_owned()
+            } else {
+                untitled.to_owned()
+            }
+        });
+    format!("{stem} Template.hirari")
+}
+
 fn stereo_output_meter(width: u32, left: f32, right: f32) -> View {
     ame_kit::segmented_stereo_meter(
         [width, 25],
@@ -404,6 +426,7 @@ impl HirariAmeApp {
             item("project.import_musicxml", "Import MusicXML…"),
             item("project.save", "Save"),
             item("project.save_as", "Save As…"),
+            item("project.save_as_template", "Save as Template…"),
             item("project.archive", "Archive Project…").disabled(!snapshot.has_project_path),
             Item::separator(),
             item("export.render", "Export Mixdown…"),
@@ -528,6 +551,41 @@ impl HirariAmeApp {
             _ => return,
         };
         store_dialog_handle(&self.pending_archive, dialog.pick_folder_handle());
+    }
+
+    /// Save-file dialog behind `project.save_as_template` (File menu).
+    /// Seeded at the user templates directory with a suggested name
+    /// from the current project stem; the poll drain writes an
+    /// independent snapshot there without touching the current
+    /// project. Guards mirror Save As: never during a project
+    /// transition or export, never behind the save dialog, and never
+    /// twice while one template dialog is already pending. The
+    /// templates directory is created on demand so the picker's
+    /// seeded directory exists.
+    pub(in crate::ameui) fn open_save_template_dialog(&self) {
+        if self.project_transition_active()
+            || self.core.is_none()
+            || self.save_dialog_open.get()
+            || dialog_slot_pending(&self.pending_template)
+            || self.audio_export_busy()
+        {
+            return;
+        }
+        let Some(dir) = crate::ui_shared::template_starter::ensure_user_templates_dir() else {
+            self.set_transport_feedback(
+                "Could not save template: user templates directory is unavailable".to_owned(),
+            );
+            return;
+        };
+        let suggested = suggested_template_file_name(
+            self.project_path.borrow().as_deref(),
+            self.untitled_project_name.get(),
+        );
+        let dialog = ame_ui::platform::NativeFileDialog::new()
+            .set_file_name(suggested)
+            .add_filter("Hirari project", &["hirari"])
+            .set_directory(dir);
+        store_dialog_handle(&self.pending_template, dialog.save_file_handle());
     }
 
     /// Pick-file behind `project.import_midi` (File menu / native menu).
@@ -858,6 +916,32 @@ impl HirariAmeApp {
                         .into(),
                 );
             }
+            // User templates saved under the user templates directory
+            // ride the same genesis.template dispatch as the built-ins,
+            // carrying their file path as the template string (the
+            // loader resolves `.hirari` paths). Labelled by file stem,
+            // chunked like the built-in row. An empty or missing
+            // directory adds no rows at all — the start page keeps
+            // today's exact built-ins-only UI.
+            let mut user_template_rows: Vec<View> = Vec::new();
+            let user_templates = crate::ui_shared::template_starter::list_user_templates();
+            if !user_templates.is_empty() {
+                let mut user_buttons: Vec<View> = user_templates
+                    .iter()
+                    .map(|template| {
+                        ButtonView::new(template.label.clone())
+                            .action_id(format!("genesis.template.{}", template.path.display()))
+                            .secondary()
+                            .into()
+                    })
+                    .collect();
+                user_template_rows.push(View::Caption("YOUR TEMPLATES".to_owned()));
+                while !user_buttons.is_empty() {
+                    let take = user_buttons.len().min(5);
+                    let chunk: Vec<View> = user_buttons.drain(..take).collect();
+                    user_template_rows.push(View::HStack(chunk));
+                }
+            }
             let mut recent_buttons: Vec<View> = Vec::new();
             for project in crate::ui_shared::recent_projects::load_recent_projects() {
                 let open_pending = self.pending_open.clone();
@@ -878,7 +962,7 @@ impl HirariAmeApp {
                     });
                 recent_buttons.push(button.into());
             }
-            let genesis = View::Card(vec![
+            let mut genesis_rows = vec![
                 View::HStack(vec![
                     brand_mark(),
                     View::VStack(vec![
@@ -888,13 +972,15 @@ impl HirariAmeApp {
                 ]),
                 View::Caption("Pick a starting point or open a recent project".to_owned()),
                 View::HStack(template_buttons),
-                View::Caption("RECENT PROJECTS".to_owned()),
-                View::HStack(recent_buttons),
-            ])
-            // Exact frame (not just a cap) so both cards share one
-            // width and flush-align instead of intrinsic 604/500px.
-            .frame(Some(genesis_card_width), None)
-            .align(ame_ui::view::CrossAlignment::Center);
+            ];
+            genesis_rows.extend(user_template_rows);
+            genesis_rows.push(View::Caption("RECENT PROJECTS".to_owned()));
+            genesis_rows.push(View::HStack(recent_buttons));
+            let genesis = View::Card(genesis_rows)
+                // Exact frame (not just a cap) so both cards share one
+                // width and flush-align instead of intrinsic 604/500px.
+                .frame(Some(genesis_card_width), None)
+                .align(ame_ui::view::CrossAlignment::Center);
             let recovery = self
                 .recording_recovery_card()
                 .frame(Some(genesis_card_width), None)
@@ -3302,6 +3388,11 @@ impl App for HirariAmeApp {
                         self.request_project_save_as();
                     }
                 }
+                "project.save_as_template" => {
+                    if !self.close_confirm.get() {
+                        self.open_save_template_dialog();
+                    }
+                }
                 "project.archive" => self.open_archive_project_dialog(),
                 "project.open" => self.open_project_dialog(),
                 "project.import_midi" => self.open_midi_import_dialog(),
@@ -5523,7 +5614,7 @@ mod menu_table_tests {
         let archive = find(&table, "File", "project.archive");
         assert!(archive.disabled, "archive needs a saved project path");
         assert_eq!(archive.label, "Archive Project…");
-        // Directly after Save As in the File menu.
+        // Save as Template follows Save As; Archive follows it.
         let file_items = &table
             .iter()
             .find(|(title, _)| title == "File")
@@ -5533,7 +5624,14 @@ mod menu_table_tests {
             .iter()
             .position(|item| item.action_id == "project.save_as")
             .expect("Save As item");
-        assert_eq!(file_items[save_as_at + 1].action_id, "project.archive");
+        assert_eq!(
+            file_items[save_as_at + 1].action_id,
+            "project.save_as_template",
+            "Save as Template sits directly after Save As"
+        );
+        assert_eq!(file_items[save_as_at + 1].label, "Save as Template…");
+        assert!(!file_items[save_as_at + 1].disabled);
+        assert_eq!(file_items[save_as_at + 2].action_id, "project.archive");
 
         snapshot.has_project_path = true;
         let table = HirariAmeApp::build_menu_table(&snapshot);
@@ -5588,6 +5686,200 @@ mod menu_table_tests {
             "archive must not launch behind the save dialog"
         );
         app.save_dialog_open.set(false);
+    }
+
+    #[test]
+    fn suggested_template_name_uses_project_stem_then_untitled_name() {
+        assert_eq!(
+            suggested_template_file_name(Some("/tmp/My Song.hirari"), "UNTITLED SESSION"),
+            "My Song Template.hirari"
+        );
+        assert_eq!(
+            suggested_template_file_name(None, "Mesa Bloom"),
+            "Mesa Bloom Template.hirari"
+        );
+        assert_eq!(
+            suggested_template_file_name(Some(""), "UNTITLED SESSION"),
+            "UNTITLED SESSION Template.hirari"
+        );
+        assert_eq!(
+            suggested_template_file_name(None, ""),
+            "Untitled Template.hirari"
+        );
+    }
+
+    /// Serializes the tests that root the user templates directory in
+    /// a temp config dir via `HIRARI_CONFIG_DIR` (process-global env:
+    /// the set/restore window must not overlap another such test).
+    static TEMPLATE_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_temp_config_dir<F: FnOnce(&std::path::Path)>(body: F) {
+        let _guard = TEMPLATE_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os("HIRARI_CONFIG_DIR");
+        let root = std::env::temp_dir().join(format!(
+            "hirari-template-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::env::set_var("HIRARI_CONFIG_DIR", &config);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&config)));
+        match previous {
+            Some(value) => std::env::set_var("HIRARI_CONFIG_DIR", value),
+            None => std::env::remove_var("HIRARI_CONFIG_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn save_as_template_arm_launches_once_under_guards() {
+        with_temp_config_dir(|config| {
+            let context = StateContext::default();
+            let mut app = create_app(&context, None, None);
+            app.show_genesis.set(false);
+
+            // Close-confirm overlay up: the arm refuses (Save As parity).
+            app.close_confirm.set(true);
+            invoke(&mut app, "project.save_as_template");
+            assert!(
+                app.pending_template.borrow().is_empty(),
+                "close-confirm must refuse the template launch"
+            );
+            app.close_confirm.set(false);
+
+            // Save dialog already open: refused too.
+            app.save_dialog_open.set(true);
+            invoke(&mut app, "project.save_as_template");
+            assert!(
+                app.pending_template.borrow().is_empty(),
+                "must not launch behind the save dialog"
+            );
+            app.save_dialog_open.set(false);
+
+            // Unguarded: launches once, creating the user templates
+            // directory, and a second activation while pending does
+            // not stack a second dialog behind the first.
+            ame_ui::platform::test_hooks::set_next_save_dialog(
+                config
+                    .join("hirari-ui")
+                    .join("templates")
+                    .join("Seeded Template.hirari"),
+            );
+            invoke(&mut app, "project.save_as_template");
+            assert_eq!(app.pending_template.borrow().len(), 1);
+            assert!(dialog_slot_pending(&app.pending_template));
+            assert!(
+                config.join("hirari-ui").join("templates").is_dir(),
+                "the launch must create the user templates directory"
+            );
+            invoke(&mut app, "project.save_as_template");
+            assert_eq!(
+                app.pending_template.borrow().len(),
+                1,
+                "a second activation must not stack behind the pending dialog"
+            );
+        });
+    }
+
+    #[test]
+    fn genesis_lists_user_templates_and_loads_them() {
+        with_temp_config_dir(|config| {
+            let templates_dir = config.join("hirari-ui").join("templates");
+            std::fs::create_dir_all(&templates_dir).unwrap();
+            // Seed a valid template project and a corrupt one.
+            let seeded = templates_dir.join("Seeded.hirari");
+            let seed_core = hirari_core_bridge::HirariCore::new_offline().expect("seed engine");
+            let track = seed_core.add_audio_track();
+            assert_ne!(track, 0);
+            assert!(seed_core.set_track_name(track, "Seeded Track"));
+            assert!(seed_core.save_project(seeded.to_str().unwrap()));
+            let broken = templates_dir.join("Broken.hirari");
+            std::fs::write(&broken, b"not a project").unwrap();
+
+            let context = StateContext::default();
+            let app = create_app(&context, None, None);
+            assert!(app.show_genesis.get(), "the start page shows first");
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1240,
+                    height: 806,
+                },
+            )
+            .unwrap();
+
+            // Both seeded files list as template buttons alongside the
+            // built-ins, carrying their paths on the shared dispatch.
+            let seeded_action = format!("genesis.template.{}", seeded.display());
+            assert!(
+                harness.find_button_by_action(&seeded_action).is_some(),
+                "the seeded user template must list on the start page"
+            );
+            assert!(
+                harness
+                    .find_button_by_action(&format!("genesis.template.{}", broken.display()))
+                    .is_some(),
+                "the corrupt template lists too (failure comes at load)"
+            );
+            assert!(
+                harness
+                    .find_button_by_action("genesis.template.BLANK")
+                    .is_some(),
+                "built-in templates stay"
+            );
+
+            // Loading the seeded template leaves the start page,
+            // carries its tracks, and binds no project path: like a
+            // built-in template it is an untitled seeded copy, and a
+            // later Save prompts for a fresh location instead of
+            // overwriting the template file.
+            invoke(harness.app_mut(), &seeded_action);
+            assert!(!harness.app().show_genesis.get());
+            assert!(harness.app().project_path.borrow().is_none());
+            assert!(
+                harness
+                    .app()
+                    .tracks
+                    .get()
+                    .iter()
+                    .any(|track| track.name == "Seeded Track"),
+                "the template's tracks must carry over"
+            );
+        });
+    }
+
+    #[test]
+    fn corrupt_user_template_fails_like_a_builtin_failure() {
+        with_temp_config_dir(|config| {
+            let templates_dir = config.join("hirari-ui").join("templates");
+            std::fs::create_dir_all(&templates_dir).unwrap();
+            let broken = templates_dir.join("Broken.hirari");
+            std::fs::write(&broken, b"not a project").unwrap();
+
+            let context = StateContext::default();
+            let mut app = create_app(&context, None, None);
+            assert!(app.show_genesis.get());
+            invoke(&mut app, &format!("genesis.template.{}", broken.display()));
+            assert!(
+                app.status.get().starts_with("TEMPLATE FAILED"),
+                "status must report the load failure: {}",
+                app.status.get()
+            );
+            assert!(
+                app.show_genesis.get(),
+                "a failed template load stays on the start page"
+            );
+            assert!(app.project_path.borrow().is_none());
+        });
     }
 
     #[test]

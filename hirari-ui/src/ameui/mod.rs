@@ -1446,6 +1446,10 @@ pub struct HirariAmeApp {
     pending_preset: PendingPreset,
     /// Chosen library folder; the poll queues a worker-thread scan.
     pending_library: DialogSlot,
+    /// Template snapshot destination; the Save-as-Template save dialog
+    /// drops its path here and the poll writes an independent snapshot
+    /// of the live project without changing the current project path.
+    pending_template: DialogSlot,
     /// MIDI export path; a .mid save dialog drops its path here and the
     /// poll executes the engine export.
     pending_midi: DialogSlot,
@@ -1922,6 +1926,7 @@ pub fn create_app(
         recovery_caption: context.state("Looking for recordings to recover…".to_owned()),
         pending_preset: Rc::new(RefCell::new(VecDeque::new())),
         pending_library: new_dialog_slot(),
+        pending_template: new_dialog_slot(),
         pending_midi: new_dialog_slot(),
         pending_midi_import: new_dialog_slot(),
         pending_musicxml_import: new_dialog_slot(),
