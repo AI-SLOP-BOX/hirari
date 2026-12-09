@@ -25,6 +25,19 @@
 //! gate: both captures run with `freeze_capture`, bypassing the live mute
 //! gate exactly as dry capture always has; live playback of either kind
 //! still honours mute, and a deactivated track captures silence in both.
+//!
+//! Range freeze semantics (padded, the only mapping the frozen store can
+//! express): the store carries no start-offset field and frozen playback
+//! indexes the snapshot by playhead directly (`hirari_audio_buffer_render_frozen`
+//! copies from `playhead`), so a range freeze of `[start, end)` publishes a
+//! snapshot of length `end + tail` whose samples before `start` are silence.
+//! The offline render still walks the graph from playhead 0 (processors and
+//! automation warm up exactly as in a full freeze), but `render_block` gates
+//! every sample with playhead `< start` to zero, so regions there contribute
+//! no audio to the snapshot; samples at/after `start` are the normal capture,
+//! and the tail after `end` flushes processor decay. Playback past the
+//! snapshot is silence, so outside `[start, end + tail)` a range-frozen track
+//! is silent — the honest v1 for cycle-range freeze without a store offset.
 
 use std::ffi::{c_void, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -263,6 +276,30 @@ struct OfflineRender<'a, 'engine> {
     total_samples: u64,
     progress: Option<&'a FreezeProgress>,
     wet: bool,
+    /// Padded range freeze: samples before this playhead are gated to
+    /// silence in the snapshot (0 for full freezes). See the module doc.
+    silent_before: u64,
+}
+
+/// Zeroes the samples of one rendered block whose timeline position is
+/// before `silent_before`. A block straddling the boundary keeps its
+/// samples at/after it; a block entirely before it becomes silence.
+/// Pure so the padded-range gating is unit-testable without a graph.
+fn apply_silent_before(samples: &mut [f32], playhead: u64, silent_before: u64) {
+    if silent_before == 0 || playhead >= silent_before {
+        return;
+    }
+    let gated = (silent_before - playhead).min(samples.len() as u64) as usize;
+    samples[..gated].fill(0.0);
+}
+
+/// Snapshot length of a padded range freeze: `end + tail`, or `None` for
+/// an empty/inverted range or an overflowing end.
+fn range_freeze_total(start: u64, end: u64, tail_samples: u64) -> Option<u64> {
+    if start >= end {
+        return None;
+    }
+    end.checked_add(tail_samples)
 }
 
 /// Applies the live finalise (strip) stage to one captured block for a
@@ -402,6 +439,21 @@ unsafe extern "C" fn render_block(
         }
         std::ptr::copy_nonoverlapping(source_left, left, frames as usize);
         std::ptr::copy_nonoverlapping(source_right, right, frames as usize);
+        // Padded range freeze: the graph ran (above) so its state warms up,
+        // but audio before the range start is gated out of the snapshot.
+        if context.silent_before > 0 {
+            let frame_count = frames as usize;
+            apply_silent_before(
+                std::slice::from_raw_parts_mut(left, frame_count),
+                playhead,
+                context.silent_before,
+            );
+            apply_silent_before(
+                std::slice::from_raw_parts_mut(right, frame_count),
+                playhead,
+                context.silent_before,
+            );
+        }
     }
     true
 }
@@ -415,6 +467,7 @@ fn render_offline(
     playback: &FreezePlayback<'_>,
     progress: Option<&FreezeProgress>,
     wet: bool,
+    silent_before: u64,
 ) -> Option<RenderStorage> {
     if runtime.is_null()
         || total_samples == 0
@@ -432,6 +485,7 @@ fn render_offline(
         total_samples,
         progress,
         wet,
+        silent_before,
     };
     let complete = unsafe {
         hirari_track_freeze_render(
@@ -564,6 +618,13 @@ fn freeze_impl(
 enum FreezeLength {
     Samples(u64),
     ProjectEnd { block_size: u32, tail_seconds: u64 },
+    /// Padded range freeze of `[start, end)` plus a processor tail after
+    /// `end`; see the module doc for the silence-before-start semantics.
+    Range {
+        start: u64,
+        end: u64,
+        tail_seconds: u64,
+    },
 }
 
 fn render_and_publish(
@@ -587,8 +648,8 @@ fn render_and_publish(
     else {
         return false;
     };
-    let total_samples = match length {
-        FreezeLength::Samples(samples) => samples,
+    let (total_samples, silent_before) = match length {
+        FreezeLength::Samples(samples) => (samples, 0),
         FreezeLength::ProjectEnd {
             block_size,
             tail_seconds,
@@ -599,15 +660,30 @@ fn render_and_publish(
             }
             let end = region_end.max(playback.track_end());
             let fallback = u64::from(block_size.max(1)) * 2;
-            if end == 0 {
-                fallback
-            } else {
-                end.max(fallback)
-                    .saturating_add(u64::from(sample_rate).saturating_mul(tail_seconds))
-            }
+            (
+                if end == 0 {
+                    fallback
+                } else {
+                    end.max(fallback)
+                        .saturating_add(u64::from(sample_rate).saturating_mul(tail_seconds))
+                },
+                0,
+            )
+        }
+        FreezeLength::Range {
+            start,
+            end,
+            tail_seconds,
+        } => {
+            let tail_samples = u64::from(sample_rate).saturating_mul(tail_seconds);
+            let Some(total) = range_freeze_total(start, end, tail_samples) else {
+                return false;
+            };
+            (total, start)
         }
     };
-    let Some(rendered) = render_offline(runtime, total_samples, &playback, progress, wet)
+    let Some(rendered) =
+        render_offline(runtime, total_samples, &playback, progress, wet, silent_before)
     else {
         return false;
     };
@@ -832,6 +908,73 @@ pub(crate) unsafe fn freeze_project_end_to_file(
             host,
             track_id,
             sample_rate,
+            tail_seconds,
+            Some(artifact),
+            wet,
+            progress,
+        )
+    })
+}
+
+fn freeze_range_impl(
+    ops: &HirariTrackFreezeHostOps,
+    host: *mut c_void,
+    track_id: u32,
+    sample_rate: u32,
+    start: u64,
+    end: u64,
+    tail_seconds: u64,
+    artifact: Option<Vec<u8>>,
+    wet: bool,
+    progress: Option<&FreezeProgress>,
+) -> bool {
+    if sample_rate == 0 || range_freeze_total(start, end, 0).is_none() {
+        return false;
+    }
+    let Some(_pin) = acquire(ops, host, track_id, true) else {
+        return false;
+    };
+    render_and_publish(
+        host,
+        track_id,
+        FreezeLength::Range {
+            start,
+            end,
+            tail_seconds,
+        },
+        sample_rate,
+        artifact,
+        wet,
+        progress,
+    )
+}
+
+/// Padded freeze of `[start, end)` plus `tail_seconds` of processor tail
+/// after `end`, streamed to `path` and published under it (see the module
+/// doc for the silence-before-start semantics). `host` is a live engine on
+/// the control thread.
+pub(crate) unsafe fn freeze_range_to_file(
+    host: *mut c_void,
+    track_id: u32,
+    sample_rate: u32,
+    start: u64,
+    end: u64,
+    tail_seconds: u64,
+    path: &str,
+    wet: bool,
+    progress: Option<&FreezeProgress>,
+) -> bool {
+    let Some(artifact) = absolute_path(path.as_bytes()).filter(|_| !path.is_empty()) else {
+        return false;
+    };
+    host_ops().is_some_and(|ops| {
+        freeze_range_impl(
+            &ops,
+            host,
+            track_id,
+            sample_rate,
+            start,
+            end,
             tail_seconds,
             Some(artifact),
             wet,
@@ -1304,5 +1447,40 @@ mod freeze_format_lock_tests {
             mutex.try_lock().is_some(),
             "the lock is free once the guard drops"
         );
+    }
+}
+
+#[cfg(test)]
+mod range_freeze_tests {
+    use super::{apply_silent_before, range_freeze_total};
+
+    #[test]
+    fn range_total_is_end_plus_tail_and_rejects_empty_ranges() {
+        assert_eq!(range_freeze_total(1_000, 3_000, 0), Some(3_000));
+        assert_eq!(range_freeze_total(1_000, 3_000, 48_000), Some(51_000));
+        assert_eq!(range_freeze_total(3_000, 3_000, 0), None);
+        assert_eq!(range_freeze_total(3_001, 3_000, 0), None);
+        assert_eq!(range_freeze_total(0, u64::MAX, 1), None);
+        // A zero start is a full freeze: length is just end + tail.
+        assert_eq!(range_freeze_total(0, 44_100, 0), Some(44_100));
+    }
+
+    #[test]
+    fn silent_before_gates_whole_and_straddling_blocks() {
+        // Entirely before the range: everything is gated.
+        let mut block = [1.0f32; 8];
+        apply_silent_before(&mut block, 0, 16);
+        assert_eq!(block, [0.0; 8]);
+        // Straddling: only samples before the start are gated, the rest
+        // (inside the range) keep their captured audio.
+        let mut block = [1.0f32; 8];
+        apply_silent_before(&mut block, 12, 16);
+        assert_eq!(block, [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        // At/after the start and for full freezes: untouched.
+        let mut block = [1.0f32; 8];
+        apply_silent_before(&mut block, 16, 16);
+        assert_eq!(block, [1.0; 8]);
+        apply_silent_before(&mut block, 0, 0);
+        assert_eq!(block, [1.0; 8]);
     }
 }

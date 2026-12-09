@@ -494,6 +494,93 @@ fn stem_batch_keeps_each_tail_and_leaves_normal_bounces_alone() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+/// A ranged stem batch renders exactly the requested window per stem:
+/// the file is the full-arrangement bounce scaled to the window's frame
+/// count (the 0.25 s tail passed at prepare is not appended in range
+/// mode — `gather_plan` suppresses it, as cycle export already did).
+#[test]
+fn stem_batch_range_renders_exactly_the_window_and_rejects_empty_ranges() {
+    let _guard = native_engine_test_guard();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("hirari-stem-range-{unique}"));
+    let stems = directory.join("stems");
+    std::fs::create_dir_all(&stems).unwrap();
+    let source = directory.join("source.wav");
+    write_test_tone_wav(&source, 44_100, 44_100);
+    let core = crate::HirariCore::new_offline().unwrap();
+    let track = core.add_audio_track();
+    assert_ne!(track, 0);
+    assert!(core.add_region(track, source.to_str().unwrap(), 0.0));
+
+    // Full-arrangement PCM16 bounce as the length oracle (44100 frames).
+    let before = directory.join("before.wav");
+    assert!(core.bounce_project(before.to_str().unwrap(), 0));
+    let before_len = std::fs::metadata(&before).unwrap().len();
+
+    // Empty ranges are rejected at prepare, before anything is parked.
+    let rejected: serde_json::Value = serde_json::from_str(&core.stem_batch_prepare_range(
+        stems.to_str().unwrap(),
+        0,
+        &[track],
+        0.25,
+        true,
+        false,
+        Some(11_025..11_025),
+    ))
+    .unwrap();
+    assert_eq!(rejected["code"], "invalid_stem_range", "{rejected}");
+
+    let prepared: serde_json::Value = serde_json::from_str(&core.stem_batch_prepare_range(
+        stems.to_str().unwrap(),
+        0,
+        &[track],
+        0.25,
+        true,
+        false,
+        Some(11_025..22_050),
+    ))
+    .unwrap();
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let ready: serde_json::Value = serde_json::from_str(&core.stem_batch_next()).unwrap();
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let output = ready["output"].as_str().unwrap();
+    assert!(core.start_stem_render_async_to(output, 0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let state = loop {
+        let state = core.get_bounce_status().unwrap().0;
+        if matches!(state, 3..=5) || std::time::Instant::now() >= deadline {
+            break state;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(state, 3);
+    let settled: serde_json::Value =
+        serde_json::from_str(&core.stem_batch_settle(true)).unwrap();
+    assert_eq!(settled["ok"], true, "{settled}");
+    // The stem file's data chunk must hold exactly the window's frames
+    // (stereo PCM16: 4 bytes/frame), whatever tail the full bounce added.
+    let wav_frames = |path: &str| {
+        let bytes = std::fs::read(path).unwrap();
+        let data = bytes
+            .windows(4)
+            .position(|window| window == b"data")
+            .expect("data chunk");
+        let size = u32::from_le_bytes(bytes[data + 4..data + 8].try_into().unwrap());
+        u64::from(size) / 4
+    };
+    assert!(wav_frames(before.to_str().unwrap()) > 11_025);
+    assert_eq!(
+        wav_frames(output),
+        11_025,
+        "ranged stem must cover exactly the 11025-frame window"
+    );
+    assert!(before_len > std::fs::metadata(output).unwrap().len());
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 /// The CLI and the GUI used to carry separate stem filename sanitizers, and
 /// only the GUI prefixed Windows device names or matched collisions the way a
 /// destination volume resolves them.  Measured on the published names rather

@@ -13,6 +13,44 @@ impl HirariCore {
         tail_seconds: u64,
         wet: bool,
     ) -> anyhow::Result<()> {
+        // Full-range delegation: `None` keeps the dynamic project-end
+        // sizing in the freeze host (the end is only known at render time).
+        self.start_track_freeze_inner(track_id, project_path, None, tail_seconds, wet)
+    }
+
+    /// Freeze only `[start, end)` (in samples, e.g. the cycle range):
+    /// the published snapshot is padded to `end + tail` with silence
+    /// before `start` (see `track_freeze_host` module doc).
+    pub fn start_track_freeze_range(
+        &self,
+        track_id: u32,
+        project_path: Option<String>,
+        start: u64,
+        end: u64,
+        tail_seconds: u64,
+        wet: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            start < end,
+            "Freeze range is empty: set a cycle range with a start before its end"
+        );
+        self.start_track_freeze_inner(
+            track_id,
+            project_path,
+            Some((start, end)),
+            tail_seconds,
+            wet,
+        )
+    }
+
+    fn start_track_freeze_inner(
+        &self,
+        track_id: u32,
+        project_path: Option<String>,
+        range: Option<(u64, u64)>,
+        tail_seconds: u64,
+        wet: bool,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.is_playing(), "Stop playback before freezing a track");
         anyhow::ensure!(
             tail_seconds <= 300,
@@ -66,15 +104,32 @@ impl HirariCore {
                         track_id,
                         true,
                         || unsafe {
-                            crate::track_freeze_host::freeze_project_end_to_file(
-                                host as *mut std::ffi::c_void,
-                                track_id,
-                                engine.get_sample_rate().round() as u32,
-                                tail_seconds,
-                                path,
-                                wet,
-                                Some(&worker_progress),
-                            )
+                            let host = host as *mut std::ffi::c_void;
+                            let rate = engine.get_sample_rate().round() as u32;
+                            match range {
+                                Some((start, end)) => {
+                                    crate::track_freeze_host::freeze_range_to_file(
+                                        host,
+                                        track_id,
+                                        rate,
+                                        start,
+                                        end,
+                                        tail_seconds,
+                                        path,
+                                        wet,
+                                        Some(&worker_progress),
+                                    )
+                                }
+                                None => crate::track_freeze_host::freeze_project_end_to_file(
+                                    host,
+                                    track_id,
+                                    rate,
+                                    tail_seconds,
+                                    path,
+                                    wet,
+                                    Some(&worker_progress),
+                                ),
+                            }
                         },
                     )
                 });

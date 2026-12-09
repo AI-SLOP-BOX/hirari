@@ -27,8 +27,36 @@ impl HirariCore {
         pre_fader: bool,
         include_inserts: bool,
     ) -> String {
+        self.stem_batch_prepare_range(
+            output_dir,
+            format,
+            requested_track_ids,
+            tail_seconds,
+            pre_fader,
+            include_inserts,
+            None,
+        )
+    }
+
+    /// [`Self::stem_batch_prepare`] with an optional offline render window
+    /// `[start, end)` in samples applied to every stem: each stem file then
+    /// covers exactly the window (no tail appended), starting its offline
+    /// playhead at `start`. Used by Render in Place's cycle-range mode.
+    pub fn stem_batch_prepare_range(
+        &self,
+        output_dir: &str,
+        format: u32,
+        requested_track_ids: &[u32],
+        tail_seconds: f32,
+        pre_fader: bool,
+        include_inserts: bool,
+        range: Option<std::ops::Range<u64>>,
+    ) -> String {
         if format > 3 || !tail_seconds.is_finite() || !(0.0..=60.0).contains(&tail_seconds) {
             return "{\"code\":\"unsupported_render_format\",\"retryable\":false}".to_owned();
+        }
+        if range.as_ref().is_some_and(|span| span.is_empty()) {
+            return "{\"code\":\"invalid_stem_range\",\"retryable\":false}".to_owned();
         }
         let output_dir_path = std::path::Path::new(output_dir);
         if !output_dir_path.is_dir() {
@@ -127,13 +155,18 @@ impl HirariCore {
         if parked.is_some() {
             return r#"{"code":"stem_batch_busy","retryable":true}"#.to_owned();
         }
-        let batch = crate::stem_export::StemBatchState::new(
+        let mut batch = crate::stem_export::StemBatchState::new(
             planned,
             format,
             (Self::bounded_render_tail_seconds(tail_seconds) * 1000.0) as u32,
             pre_fader,
             include_inserts,
         );
+        // Validated above, so this cannot refuse; keep the refusal honest
+        // instead of parking a batch parked with a silently dropped range.
+        if !batch.set_range(range) {
+            return "{\"code\":\"invalid_stem_range\",\"retryable\":false}".to_owned();
+        }
         let total = batch.progress().1;
         *parked = Some(batch);
         serde_json::json!({"ok": true, "total": total, "format": format}).to_string()

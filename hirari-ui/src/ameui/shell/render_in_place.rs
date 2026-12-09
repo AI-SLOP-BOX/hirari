@@ -20,10 +20,57 @@ pub(in crate::ameui) struct RenderInPlaceJob {
 /// post-fader work buffer when it is clear (with
 /// `include_inserts=true`, exactly as the pre-existing call passed).
 /// So DRY := `pre_fader=true`, WET := `pre_fader=false`.
+/// Render-in-Place range variant: `FULL` renders the whole track (the
+/// historical behaviour); `CYCLE` renders only the current cycle window
+/// `[cycle_start, cycle_end)` into the new track (the stem render then
+/// covers exactly that window, with no tail — see the core bounce plan's
+/// range semantics). The rendered clip is placed at the timeline origin
+/// like every RIP clip; it is not offset by the cycle start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ameui) enum RipRangeMode {
+    Full,
+    Cycle,
+}
+
+impl Default for RipRangeMode {
+    fn default() -> Self {
+        Self::Full
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ameui) struct RenderInPlaceOptions {
     pre_fader: bool,
     tail_index: u32,
+    range_mode: RipRangeMode,
+}
+
+fn rip_range_label(mode: RipRangeMode) -> &'static str {
+    match mode {
+        RipRangeMode::Full => "FULL",
+        RipRangeMode::Cycle => "CYCLE",
+    }
+}
+
+/// Resolves the range mode against the live cycle samples. Pure so the
+/// FULL/CYCLE decision is testable without an engine: `FULL` never reads
+/// the cycle, `CYCLE` requires a non-empty cycle window.
+fn resolve_rip_range(
+    mode: RipRangeMode,
+    cycle_start: u64,
+    cycle_end: u64,
+) -> Result<Option<std::ops::Range<u64>>, &'static str> {
+    match mode {
+        RipRangeMode::Full => Ok(None),
+        RipRangeMode::Cycle => cycle_sample_range(cycle_start, cycle_end)
+            .map(Some)
+            .ok_or("Set a cycle range before rendering in place"),
+    }
+}
+
+/// The cycle window as a sample range, or `None` when it is empty/inverted.
+fn cycle_sample_range(start: u64, end: u64) -> Option<std::ops::Range<u64>> {
+    (start < end).then_some(start..end)
 }
 
 /// Tail choices in the same order with the same labels as the export
@@ -38,6 +85,7 @@ const RIP_DEFAULT_TAIL_INDEX: u32 = 1;
 const RIP_DEFAULT_OPTIONS: RenderInPlaceOptions = RenderInPlaceOptions {
     pre_fader: false,
     tail_index: RIP_DEFAULT_TAIL_INDEX,
+    range_mode: RipRangeMode::Full,
 };
 
 thread_local! {
@@ -139,6 +187,7 @@ fn store_rip_options(core_key: usize, options: RenderInPlaceOptions) {
     let options = RenderInPlaceOptions {
         pre_fader: options.pre_fader,
         tail_index: options.tail_index.min(5),
+        range_mode: options.range_mode,
     };
     RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((core_key, options)));
     // Persist the tail best-effort: a failed store keeps the session
@@ -161,6 +210,16 @@ fn cycle_rip_tail_for(core_key: usize) -> RenderInPlaceOptions {
     options
 }
 
+fn cycle_rip_range_for(core_key: usize) -> RenderInPlaceOptions {
+    let mut options = rip_options_for(core_key);
+    options.range_mode = match options.range_mode {
+        RipRangeMode::Full => RipRangeMode::Cycle,
+        RipRangeMode::Cycle => RipRangeMode::Full,
+    };
+    store_rip_options(core_key, options);
+    options
+}
+
 #[cfg(test)]
 fn clear_rip_options() {
     RIP_OPTIONS.with(|slot| *slot.borrow_mut() = None);
@@ -179,11 +238,17 @@ fn rip_mode_label(options: RenderInPlaceOptions) -> &'static str {
 }
 
 fn rip_variant_text(options: RenderInPlaceOptions) -> String {
-    format!(
-        "{}, tail {}",
-        rip_mode_label(options),
-        rip_tail_label(options.tail_index)
-    )
+    // A cycle-range render covers exactly the cycle window and appends no
+    // tail (core bounce-plan range semantics), so naming a tail there
+    // would misdescribe the render; FULL keeps the historical text.
+    match options.range_mode {
+        RipRangeMode::Full => format!(
+            "{}, tail {}",
+            rip_mode_label(options),
+            rip_tail_label(options.tail_index)
+        ),
+        RipRangeMode::Cycle => format!("{}, cycle range", rip_mode_label(options)),
+    }
 }
 
 impl HirariAmeApp {
@@ -220,7 +285,91 @@ impl HirariAmeApp {
                     rip_tail_label(next)
                 )));
             });
-        View::HStack(vec![View::from(tail), self.freeze_wet_view()])
+        View::HStack(vec![
+            View::from(tail),
+            self.freeze_wet_view(),
+            self.freeze_cycle_range_view(),
+        ])
+    }
+
+    /// Freeze Range button: freezes the current cycle range (padded —
+    /// the snapshot is silent before the cycle start and ends at the
+    /// cycle end plus the freeze tail; see `track_freeze_host`). With no
+    /// cycle set it reports that instead of freezing the whole track.
+    /// This view only mounts in the inspector row for `piano_track`
+    /// (see `freeze_tail_view`), so the press reads that track live.
+    pub(in crate::ameui) fn freeze_cycle_range_view(&self) -> View {
+        let core_key = self.render_in_place_core_key();
+        let disabled = self.core.is_none()
+            || self.playing.get()
+            || self.audio_export_busy()
+            || self.recording_active.get()
+            || self.recording_processing.get();
+        let core = self.core.clone();
+        let piano_track = self.piano_track.clone();
+        let tracks = self.tracks.clone();
+        let project_path = self.project_path.clone();
+        let freeze_progress = self.freeze_progress.clone();
+        let freeze_cancelling = self.freeze_cancelling.clone();
+        let freeze_track_name = self.freeze_track_name.clone();
+        let feedback = self.transport_feedback.clone();
+        ButtonView::new("Freeze Range")
+            .small()
+            .secondary()
+            .tooltip(
+                "Freeze the cycle range only (silent before the cycle start, tail after its end) — set a cycle range first",
+            )
+            .action_id("inspector.freeze_range")
+            .disabled(disabled)
+            .on_press(move |_| {
+                let Some(core) = &core else { return };
+                let track_id = piano_track.get();
+                if track_id == 0 {
+                    feedback.set(Some(
+                        "Select a track before freezing a range".to_owned()
+                    ));
+                    return;
+                }
+                if core.is_track_frozen(track_id) {
+                    feedback.set(Some("Track is already frozen".to_owned()));
+                    return;
+                }
+                let Some(range) = cycle_sample_range(
+                    core.cycle_start_sample(),
+                    core.cycle_end_sample(),
+                ) else {
+                    feedback.set(Some(
+                        "Set a cycle range before freezing it".to_owned()
+                    ));
+                    return;
+                };
+                let name = tracks.with(|tracks| {
+                    tracks
+                        .iter()
+                        .find(|track| track.id == track_id)
+                        .map(|track| track.name.clone())
+                });
+                let Some(name) = name else {
+                    feedback.set(Some("Selected track is unavailable".to_owned()));
+                    return;
+                };
+                match core.start_track_freeze_range(
+                    track_id,
+                    project_path.borrow().clone(),
+                    range.start,
+                    range.end,
+                    freeze_tail_seconds_for(core_key),
+                    freeze_wet_for(core_key),
+                ) {
+                    Ok(()) => {
+                        freeze_progress.set(0);
+                        freeze_cancelling.set(false);
+                        freeze_track_name.set(Some(name));
+                    }
+                    Err(error) => feedback.set(Some(error.to_string())),
+                }
+            })
+            .into()
     }
 
     /// Freeze capture cycler: DRY captures pre-fader (live strip applies
@@ -408,6 +557,24 @@ impl HirariAmeApp {
                     rip_variant_text(next)
                 )));
             });
+        let range_feedback = self.transport_feedback.clone();
+        let range_mode = options.range_mode;
+        let range_button =
+            ButtonView::new(format!("RIP {}", rip_range_label(range_mode)))
+                .small()
+                .secondary()
+                .tooltip(
+                    "Render in Place range: FULL renders the whole track or CYCLE renders only the cycle range (no tail appended) — click to cycle",
+                )
+                .action_id("inspector.render_range")
+                .disabled(disabled)
+                .on_press(move |_| {
+                    let next = cycle_rip_range_for(core_key);
+                    range_feedback.set(Some(format!(
+                        "Render in Place: {}",
+                        rip_variant_text(next)
+                    )));
+                });
         let tail_feedback = self.transport_feedback.clone();
         let tail = ButtonView::new(format!("Tail {}", rip_tail_label(options.tail_index)))
             .small()
@@ -424,7 +591,11 @@ impl HirariAmeApp {
                     rip_variant_text(next)
                 )));
             });
-        View::HStack(vec![View::from(dry_wet), View::from(tail)])
+        View::HStack(vec![
+            View::from(dry_wet),
+            View::from(tail),
+            View::from(range_button),
+        ])
     }
 
     pub(in crate::ameui) fn start_render_in_place(&self, track_id: u32) {
@@ -446,6 +617,18 @@ impl HirariAmeApp {
         }) else {
             return;
         };
+        let options = self.render_in_place_options();
+        let range = match resolve_rip_range(
+            options.range_mode,
+            core.cycle_start_sample(),
+            core.cycle_end_sample(),
+        ) {
+            Ok(range) => range,
+            Err(reason) => {
+                self.set_transport_feedback(reason.to_owned());
+                return;
+            }
+        };
         let directory = match HirariCore::create_render_in_place_directory(
             self.project_path.borrow().as_deref(),
         ) {
@@ -457,14 +640,14 @@ impl HirariAmeApp {
                 return;
             }
         };
-        let options = self.render_in_place_options();
-        let prepared = core.stem_batch_prepare(
+        let prepared = core.stem_batch_prepare_range(
             &directory.to_string_lossy(),
             2,
             &[track_id],
             render_tail_seconds(options.tail_index as i32),
             options.pre_fader,
             true,
+            range,
         );
         if let Some(reason) = prepare_rejected(&prepared) {
             let _ = std::fs::remove_dir(&directory);
@@ -898,7 +1081,7 @@ mod tests {
         for _ in 0..2 {
             match app.render_in_place_options_view() {
                 View::HStack(children) => {
-                    assert_eq!(children.len(), 2);
+                    assert_eq!(children.len(), 3);
                     assert!(children
                         .iter()
                         .all(|child| matches!(child, View::Button(_))));
@@ -915,6 +1098,7 @@ mod tests {
             RenderInPlaceOptions {
                 pre_fader: false,
                 tail_index: crate::ui_shared::preferences::load_rip_tail_index(),
+                range_mode: RipRangeMode::Full,
             }
         );
         clear_rip_options();
@@ -923,8 +1107,50 @@ mod tests {
             RenderInPlaceOptions {
                 pre_fader: false,
                 tail_index: crate::ui_shared::preferences::load_rip_tail_index(),
+                range_mode: RipRangeMode::Full,
             }
         );
+    }
+
+    #[test]
+    fn rip_range_resolution_full_ignores_cycle_and_cycle_requires_a_window() {
+        // FULL is the historical whole-track render: the cycle is never
+        // consulted, empty or not.
+        assert_eq!(resolve_rip_range(RipRangeMode::Full, 0, 0), Ok(None));
+        assert_eq!(resolve_rip_range(RipRangeMode::Full, 100, 200), Ok(None));
+        // CYCLE passes the window through, and refuses an empty/inverted
+        // cycle instead of silently rendering the whole track.
+        assert_eq!(
+            resolve_rip_range(RipRangeMode::Cycle, 100, 200),
+            Ok(Some(100..200))
+        );
+        assert!(resolve_rip_range(RipRangeMode::Cycle, 200, 200).is_err());
+        assert!(resolve_rip_range(RipRangeMode::Cycle, 300, 200).is_err());
+        assert_eq!(cycle_sample_range(0, 1), Some(0..1));
+        assert_eq!(cycle_sample_range(1, 1), None);
+        assert_eq!(rip_range_label(RipRangeMode::Full), "FULL");
+        assert_eq!(rip_range_label(RipRangeMode::Cycle), "CYCLE");
+    }
+
+    #[test]
+    fn rip_range_cycler_toggles_between_full_and_cycle() {
+        let key = 977_003usize;
+        RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((key, RIP_DEFAULT_OPTIONS)));
+        assert_eq!(rip_options_for(key).range_mode, RipRangeMode::Full);
+        let cycle = cycle_rip_range_for(key);
+        assert_eq!(cycle.range_mode, RipRangeMode::Cycle);
+        // Cycle text names the range, not a tail the render will not append.
+        assert_eq!(rip_variant_text(cycle), "WET, cycle range");
+        assert_eq!(rip_options_for(key), cycle);
+        let full = cycle_rip_range_for(key);
+        assert_eq!(full.range_mode, RipRangeMode::Full);
+        assert_eq!(rip_variant_text(full), "WET, tail 1 s");
+        // A different core key does not inherit this selection.
+        assert_eq!(
+            rip_options_for(key.wrapping_add(1)).range_mode,
+            RipRangeMode::Full
+        );
+        clear_rip_options();
     }
 
     #[test]
@@ -1091,6 +1317,75 @@ mod tests {
             "tail frame diff {extra}, expected ~{expected} (wet {wet_frames}, dry {dry_frames} frames @ {rate} Hz)"
         );
         // Only the dry RIP remains committed (the wet one was undone).
+        assert_eq!(app.tracks.get().len(), before + 1);
+        clear_rip_options();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn render_in_place_cycle_range_renders_exactly_the_cycle_window() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert!(core.set_track_name(track, "Cycle Source"));
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(core.add_region_at_beat(track, source.to_str().unwrap(), 0.0));
+        app.refresh_arrange_state(&core);
+        let before = app.tracks.get().len();
+        let directory =
+            std::env::temp_dir().join(format!("hirari-rip-cycle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        app.project_path.replace(Some(
+            directory
+                .join("session.hirari")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ));
+
+        clear_rip_options();
+        let key = app.render_in_place_core_key();
+        RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((key, RIP_DEFAULT_OPTIONS)));
+        // One-beat cycle from the origin. The FULL render would cover the
+        // whole region plus the 1 s tail; CYCLE must cover exactly this
+        // window (no tail appended).
+        let cycle_start = core.beats_to_samples(0.0);
+        let cycle_end = core.beats_to_samples(1.0);
+        assert!(cycle_start < cycle_end);
+        assert!(core.set_cycle_range(cycle_start, cycle_end, true));
+        assert_eq!(cycle_rip_range_for(key).range_mode, RipRangeMode::Cycle);
+
+        let known = rip_wav_files(&directory);
+        app.on_event(&AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: format!("inspector.render.{track}"),
+            value: None,
+        });
+        assert!(
+            app.render_in_place.borrow().is_some(),
+            "could not queue render: {}",
+            app.render_caption.get()
+        );
+        let started = app.transport_feedback.get().unwrap_or_default();
+        assert!(started.contains("cycle range"), "{started}");
+        finish(&mut app);
+
+        let fresh: Vec<PathBuf> = rip_wav_files(&directory)
+            .into_iter()
+            .filter(|path| !known.contains(path))
+            .collect();
+        assert_eq!(fresh.len(), 1, "expected one new rendered wav: {fresh:?}");
+        let (peak, frames, _rate) = wav_peak_frames_rate(&fresh[0]);
+        assert!(peak > 0.0, "cycle render must contain the source audio");
+        assert_eq!(
+            frames,
+            cycle_end - cycle_start,
+            "cycle RIP must cover exactly the cycle window"
+        );
         assert_eq!(app.tracks.get().len(), before + 1);
         clear_rip_options();
         std::fs::remove_dir_all(directory).unwrap();

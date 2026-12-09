@@ -17,7 +17,11 @@ pub unsafe extern "C" fn hirari_bounce_render_driver(
     path_len: usize,
     format: u32,
 ) -> bool {
-    unsafe { render_bounce_request(host, session, ops, path, path_len, format, None, None, false) }
+    unsafe {
+        render_bounce_request(
+            host, session, ops, path, path_len, format, None, None, false,
+        )
+    }
 }
 
 /// Runs a single request. A queued request already owns the session through
@@ -245,8 +249,11 @@ pub extern "C" fn hirari_bounce_offline_blocks(handle: *mut c_void, token: u64) 
 
 #[no_mangle]
 pub extern "C" fn hirari_bounce_target_active(handle: *mut c_void) -> u8 {
-    u8::from(active_stem(handle).is_some()
-        || bounce_session(handle).is_some_and(|session| session.target_active.load(Ordering::Acquire)))
+    u8::from(
+        active_stem(handle).is_some()
+            || bounce_session(handle)
+                .is_some_and(|session| session.target_active.load(Ordering::Acquire)),
+    )
 }
 
 #[no_mangle]
@@ -270,10 +277,7 @@ pub extern "C" fn hirari_bounce_include_inserts(handle: *mut c_void) -> u8 {
     if let Some(stem) = active_stem(handle) {
         return u8::from(stem.include_inserts);
     }
-    u8::from(
-        bounce_session(handle)
-            .map_or(true, |s| s.include_inserts.load(Ordering::Acquire)),
-    )
+    u8::from(bounce_session(handle).map_or(true, |s| s.include_inserts.load(Ordering::Acquire)))
 }
 
 #[no_mangle]
@@ -320,9 +324,7 @@ pub extern "C" fn hirari_bounce_set_render_options(
     include_inserts: u8,
 ) {
     if let Some(session) = bounce_session(handle) {
-        session
-            .pre_fader
-            .store(pre_fader != 0, Ordering::Release);
+        session.pre_fader.store(pre_fader != 0, Ordering::Release);
         session
             .include_inserts
             .store(include_inserts != 0, Ordering::Release);
@@ -405,13 +407,21 @@ pub(crate) fn queue_project_export(
     tail_millis: u32,
 ) -> bool {
     bounce_session(session).is_some_and(|session| {
-        session.start_async(host, ops, path.as_bytes(), format, QueuedBounce::Export { range, tail_millis })
+        session.start_async(
+            host,
+            ops,
+            path.as_bytes(),
+            format,
+            QueuedBounce::Export { range, tail_millis },
+        )
     })
 }
 
 pub(crate) fn bounce_failure(handle: *mut c_void) -> Option<&'static str> {
     let session = bounce_session(handle)?;
-    (session.state_value() == BOUNCE_STATE_FAILED).then(|| session.failure()).flatten()
+    (session.state_value() == BOUNCE_STATE_FAILED)
+        .then(|| session.failure())
+        .flatten()
 }
 
 pub(crate) fn render_stem(
@@ -429,7 +439,19 @@ pub(crate) fn render_stem(
         });
     }
     let _stem = StemRenderScope::enter(session, stem);
-    unsafe { render_bounce_request(host, session, ops, path.as_ptr(), path.len(), format, None, None, false) }
+    unsafe {
+        render_bounce_request(
+            host,
+            session,
+            ops,
+            path.as_ptr(),
+            path.len(),
+            format,
+            stem.range.map(|(start, end)| start..end),
+            None,
+            false,
+        )
+    }
 }
 
 #[no_mangle]

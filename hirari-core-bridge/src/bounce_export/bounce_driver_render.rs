@@ -94,7 +94,9 @@ pub(crate) fn gather_plan(
         tail_millis: if range.is_some() {
             0
         } else {
-            tail_millis.unwrap_or_else(|| hirari_bounce_tail_millis(std::ptr::from_ref(session).cast_mut().cast()))
+            tail_millis.unwrap_or_else(|| {
+                hirari_bounce_tail_millis(std::ptr::from_ref(session).cast_mut().cast())
+            })
         },
         // A mid-stream range is not the project end: appending the
         // limiter's project-end decay would stretch the file past the
@@ -150,10 +152,37 @@ impl RenderJob {
             match self.request {
                 QueuedBounce::Export { range, tail_millis } => unsafe {
                     render_bounce_request(
-                        self.host, session_handle, self.ops, self.path.as_ptr(),
-                        self.path.len(), self.format, range, Some(tail_millis), true,
+                        self.host,
+                        session_handle,
+                        self.ops,
+                        self.path.as_ptr(),
+                        self.path.len(),
+                        self.format,
+                        range,
+                        Some(tail_millis),
+                        true,
                     )
                 },
+                QueuedBounce::Stem(stem) if stem.range.is_some() => {
+                    // The host `run` callback renders the whole arrangement;
+                    // a ranged stem goes through the request directly (like
+                    // `Export` above) with the stem scope entered so the
+                    // offline tap still reads this stem's options.
+                    let _stem = StemRenderScope::enter(session_handle, stem);
+                    unsafe {
+                        render_bounce_request(
+                            self.host,
+                            session_handle,
+                            self.ops,
+                            self.path.as_ptr(),
+                            self.path.len(),
+                            self.format,
+                            stem.range.map(|(start, end)| start..end),
+                            None,
+                            true,
+                        )
+                    }
+                }
                 request => {
                     let _stem = match request {
                         QueuedBounce::Stem(stem) => {
@@ -226,7 +255,12 @@ impl Dither {
     }
 
     pub(crate) fn next(&mut self) -> (f32, f32) {
-        unsafe { (hirari_tpdf_dither_next(self.left), hirari_tpdf_dither_next(self.right)) }
+        unsafe {
+            (
+                hirari_tpdf_dither_next(self.left),
+                hirari_tpdf_dither_next(self.right),
+            )
+        }
     }
 }
 

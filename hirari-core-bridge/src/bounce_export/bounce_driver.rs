@@ -8,9 +8,9 @@
 //! operations that genuinely need the native track list.
 
 use crate::bounce_plan::{
-    hirari_bounce_output_path_supported, plan_extent, BOUNCE_PLAN_INVALID_RANGE,
-    BOUNCE_STATE_CANCELLED, BOUNCE_STATE_COMPLETED, BOUNCE_STATE_FAILED, BOUNCE_STATE_PAUSED,
-    BOUNCE_STATE_QUEUED, BOUNCE_STATE_RENDERING, BouncePlanInput, HirariBouncePlan, RegionSpan,
+    hirari_bounce_output_path_supported, plan_extent, BouncePlanInput, HirariBouncePlan,
+    RegionSpan, BOUNCE_PLAN_INVALID_RANGE, BOUNCE_STATE_CANCELLED, BOUNCE_STATE_COMPLETED,
+    BOUNCE_STATE_FAILED, BOUNCE_STATE_PAUSED, BOUNCE_STATE_QUEUED, BOUNCE_STATE_RENDERING,
 };
 use crate::bounce_plan::{
     hirari_bounce_state_cancellable, hirari_bounce_state_pausable, hirari_bounce_state_resumable,
@@ -29,10 +29,10 @@ use crate::midi_note_edit::{
     hirari_midi_scheduled_note_end, ScheduledMidiNoteFfi,
 };
 use crate::region_store::{hirari_region_store_count, hirari_region_store_span_at};
-use crate::track_session;
 use crate::tpdf_dither::{
     hirari_tpdf_dither_create_with_seed, hirari_tpdf_dither_destroy, hirari_tpdf_dither_next,
 };
+use crate::track_session;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::slice;
@@ -93,6 +93,13 @@ pub(crate) struct StemRenderOptions {
     pub tail_millis: u32,
     pub pre_fader: bool,
     pub include_inserts: bool,
+    /// Optional offline render window `(start, end)` in samples. When set,
+    /// the bounce plan renders exactly that window (playhead starts at
+    /// `start`, length `end - start`, no tail/limiter append — the same
+    /// semantics cycle export already uses in `gather_plan`); `None` keeps
+    /// the whole-arrangement render plus tail. Stored as a tuple because
+    /// this struct must stay `Copy` for the thread-local stem scope.
+    pub range: Option<(u64, u64)>,
 }
 
 struct StemRenderScope(Option<(*mut c_void, StemRenderOptions)>);
@@ -110,7 +117,10 @@ impl Drop for StemRenderScope {
 }
 
 fn active_stem(handle: *mut c_void) -> Option<StemRenderOptions> {
-    STEM_RENDER.get().filter(|(session, _)| *session == handle).map(|(_, stem)| stem)
+    STEM_RENDER
+        .get()
+        .filter(|(session, _)| *session == handle)
+        .map(|(_, stem)| stem)
 }
 
 fn offline_thread() -> bool {
@@ -290,7 +300,8 @@ impl BounceSession {
     }
 
     fn publish(&self, progress: f32, state: u32) {
-        self.progress.store(progress.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+        self.progress
+            .store(progress.clamp(0.0, 1.0).to_bits(), Ordering::Release);
         self.state.store(state, Ordering::Release);
     }
 
@@ -519,7 +530,8 @@ impl BounceSession {
     /// Called under the lifecycle lock. A terminal result can precede the
     /// worker's final cleanup, so wait for it before reassigning the engine.
     fn retire_finished_worker(&self) -> bool {
-        if self.running.load(Ordering::Acquire) && !hirari_bounce_state_terminal(self.state_value()) {
+        if self.running.load(Ordering::Acquire) && !hirari_bounce_state_terminal(self.state_value())
+        {
             return false;
         }
         if let Some(worker) = self.worker_slot().take() {
@@ -530,9 +542,7 @@ impl BounceSession {
             // `running` by the time a finished worker is observed here.
             let finished = worker.is_finished();
             let joined = worker.join();
-            if (finished || joined.is_err())
-                && !hirari_bounce_state_terminal(self.state_value())
-            {
+            if (finished || joined.is_err()) && !hirari_bounce_state_terminal(self.state_value()) {
                 self.fail("The audio render worker stopped");
             }
         }
@@ -570,7 +580,9 @@ mod retire_finished_worker_tests {
     /// Stores a worker that has already finished in the slot, with the
     /// session left mid-render and `running` cleared the way
     /// `RetireGuard` clears it as the worker unwinds or exits.
-    fn retired_session(worker: std::thread::JoinHandle<()>) -> (*mut c_void, &'static BounceSession) {
+    fn retired_session(
+        worker: std::thread::JoinHandle<()>,
+    ) -> (*mut c_void, &'static BounceSession) {
         let handle = hirari_bounce_session_create();
         assert!(!handle.is_null());
         let session = unsafe { &*(handle.cast::<BounceSession>()) };
@@ -606,10 +618,7 @@ mod retire_finished_worker_tests {
         session.running.store(false, Ordering::Release);
         assert!(session.retire_finished_worker());
         assert_eq!(hirari_bounce_state(handle), BOUNCE_STATE_FAILED);
-        assert_eq!(
-            session.failure(),
-            Some("The audio render worker stopped")
-        );
+        assert_eq!(session.failure(), Some("The audio render worker stopped"));
         unsafe { hirari_bounce_session_destroy(handle) };
     }
 
@@ -619,11 +628,7 @@ mod retire_finished_worker_tests {
         wait_finished(session);
         assert!(session.retire_finished_worker());
         assert_eq!(hirari_bounce_state(handle), BOUNCE_STATE_FAILED);
-        assert_eq!(
-            session.failure(),
-            Some("The audio render worker stopped")
-        );
+        assert_eq!(session.failure(), Some("The audio render worker stopped"));
         unsafe { hirari_bounce_session_destroy(handle) };
     }
 }
-

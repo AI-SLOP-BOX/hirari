@@ -976,6 +976,90 @@ fn freeze_tail_parameter_controls_snapshot_length() {
 }
 
 #[test]
+fn range_freeze_pads_silence_before_start_and_ends_at_end_plus_tail() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    // The note covers [0, 44100): a full freeze would carry its audio
+    // through the first half, so silence there proves the range gate.
+    core.set_midi_note(track, 69, 100, 0, 44_100);
+    let parent =
+        std::env::temp_dir().join(format!("hirari-freeze-range-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    let engine = core.engine_opt().unwrap().get_core();
+    let snapshot_left = || {
+        let session = crate::track_session::TrackSession::open(engine.host(), track).unwrap();
+        unsafe {
+            let store = session.frozen();
+            let audio = crate::track_frozen_store::hirari_track_frozen_store_current(store);
+            assert!(!audio.is_null());
+            let frames =
+                crate::track_frozen_store::hirari_track_frozen_store_total_samples(store)
+                    as usize;
+            let left =
+                crate::audio_buffer_ops::hirari_audio_buffer_storage_read_pointer(audio, 0, 0);
+            std::slice::from_raw_parts(left, frames).to_vec()
+        }
+    };
+    let freeze_range_and_poll = |start: u64, end: u64, tail_seconds: u64| {
+        core.start_track_freeze_range(
+            track,
+            Some(project.clone()),
+            start,
+            end,
+            tail_seconds,
+            false,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(result) = core.poll_track_freeze() {
+                result.unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "freeze worker did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        snapshot_left()
+    };
+
+    // Empty/inverted ranges are refused before any worker is parked.
+    assert!(core
+        .start_track_freeze_range(track, Some(project.clone()), 44_100, 44_100, 0, false)
+        .is_err());
+    assert!(core
+        .start_track_freeze_range(track, Some(project.clone()), 44_100, 1, 0, false)
+        .is_err());
+    assert_eq!(core.track_freeze_progress(), None);
+
+    // Zero tail: snapshot length is exactly the range end; the first half
+    // (inside the note, but before the range) is gated silence, the range
+    // itself carries the note.
+    let frozen = freeze_range_and_poll(22_050, 44_100, 0);
+    assert_eq!(frozen.len(), 44_100);
+    assert!(
+        frozen[..22_050].iter().all(|sample| *sample == 0.0),
+        "samples before the range start must be silent"
+    );
+    assert!(
+        frozen[22_050..].iter().any(|sample| sample.abs() > 0.001),
+        "the range must contain the note audio"
+    );
+    assert!(core.unfreeze_track(track));
+
+    // A 1 s tail extends the padded snapshot past the range end only.
+    let rate = core.get_sample_rate() as u64;
+    assert!(rate > 0);
+    let tailed = freeze_range_and_poll(22_050, 44_100, 1);
+    assert_eq!(tailed.len() as u64, 44_100 + rate);
+    assert!(tailed[..22_050].iter().all(|sample| *sample == 0.0));
+    assert!(core.unfreeze_track(track));
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn wet_freeze_bakes_the_strip_and_playback_does_not_reapply_it() {
     // Freeze DRY is the historical pre-strip capture (live strip applies
     // on playback); freeze WET captures post-strip and playback skips
