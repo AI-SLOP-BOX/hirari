@@ -60,6 +60,67 @@ fn should_auto_enable_metronome(precount_bars: u32, metronome_enabled: bool) -> 
     precount_bars > 0 && !metronome_enabled
 }
 
+/// Combined record leader for one capture anchor (the punch-in when
+/// punching, otherwise the record position): how far before the anchor
+/// the transport must start rolling so the player hears context, and
+/// how much of that span is count-in click bars.
+///
+/// Order is count-in first, then pre-roll, then capture: the pre-roll
+/// span covers `preroll_bars` measure segments ending at the anchor
+/// (the same meter-true walk as `precount_span`), and the count-in
+/// span then covers `precount_bars` segments ending at the pre-roll
+/// start. The count-in segment only exists when the click is
+/// available; the pre-roll segment needs no click. Either span clamps
+/// at sample zero with its `*_truncated` flag set instead of silently
+/// shortening. With `preroll_bars == 0` the pre-roll start is the
+/// anchor and the count-in span is exactly the historical one ending
+/// at the playhead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RecordLeader {
+    /// Transport start sample: anchor − pre-roll − count-in.
+    playback_start: u64,
+    preroll_frames: u64,
+    precount_frames: u64,
+    preroll_truncated: bool,
+    precount_truncated: bool,
+}
+
+fn record_leader(
+    measure_start_beats: &[f32],
+    anchor_sample: u64,
+    preroll_bars: u32,
+    precount_bars: u32,
+    click_available: bool,
+    samples_to_beats: impl Fn(u64) -> f64,
+    beats_to_samples: impl Fn(f64) -> u64,
+) -> RecordLeader {
+    let preroll = precount_span(
+        measure_start_beats,
+        samples_to_beats(anchor_sample),
+        preroll_bars,
+    );
+    let preroll_requested = beats_to_samples(preroll.beats);
+    let preroll_frames = preroll_requested.min(anchor_sample);
+    let preroll_start = anchor_sample - preroll_frames;
+    let effective_precount_bars = if click_available { precount_bars } else { 0 };
+    let count_in = precount_span(
+        measure_start_beats,
+        samples_to_beats(preroll_start),
+        effective_precount_bars,
+    );
+    let precount_requested = beats_to_samples(count_in.beats);
+    let precount_frames = precount_requested.min(preroll_start);
+    RecordLeader {
+        playback_start: preroll_start - precount_frames,
+        preroll_frames,
+        precount_frames,
+        preroll_truncated: preroll_bars > 0
+            && (preroll.truncated || preroll_requested > anchor_sample),
+        precount_truncated: effective_precount_bars > 0
+            && (count_in.truncated || precount_requested > preroll_start),
+    }
+}
+
 /// Whether any MIDI/Instrument track is record-armed. Used to let a
 /// MIDI-only record start through without an audio input device: the
 /// MIDI capture is host-time based and rides the shared CoreMIDI
@@ -424,33 +485,98 @@ impl HirariAmeApp {
     /// MIDI-only record start (no audio routes): opens the core MIDI
     /// recording session on the armed MIDI/Instrument tracks. The
     /// count-in rewind is an audio-transport path and is skipped here
-    /// in v1; independent punch and the loop cycle both apply (punch
-    /// per pass, passes folding onto the cycle span).
+    /// in v1 (so a combined count-in + pre-roll start gets only the
+    /// pre-roll span on this path); independent punch and the loop
+    /// cycle both apply (punch per pass, passes folding onto the cycle
+    /// span). With pre-roll armed the transport rolls from the leader
+    /// start so context plays, the session origin sits there, and the
+    /// punch-in at the capture anchor drops every note before it.
     fn start_midi_only_transport_recording(
         &mut self,
         core: &HirariCore,
         midi_tracks: &[u32],
     ) -> Result<(), String> {
         let playhead = core.get_playhead();
-        let (punch_in, punch_out) = midi_transport_punch(core, playhead);
+        let preroll_bars = self.session_preroll_bars().min(4);
+        // Independent punch pair, gated exactly like
+        // `midi_transport_punch`; the raw start is the pre-roll anchor
+        // (that helper clamps it to the playhead for immediate capture).
+        let punch_pair = if core.is_punch_enabled() {
+            match (core.punch_start_sample(), core.punch_end_sample()) {
+                (Some(start), Some(end)) if start < end && playhead < end => Some((start, end)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let anchor = punch_pair.map(|(start, _)| start).unwrap_or(playhead);
+        let anchor_beat = core.samples_to_beats(anchor);
+        let playhead_beat = core.samples_to_beats(playhead);
+        let measure_starts = arrangement_measure_starts(
+            &core.get_time_signature_events(),
+            (anchor_beat.max(playhead_beat) + f64::from(preroll_bars) * 8.0 + 8.0).max(0.0) as f32,
+        );
+        let start_beats: Vec<f32> = measure_starts.iter().map(|start| start.beat).collect();
+        let leader = record_leader(
+            &start_beats,
+            anchor,
+            preroll_bars,
+            0,
+            false,
+            |sample| core.samples_to_beats(sample),
+            |beats| core.beats_to_samples(beats),
+        );
+        let (punch_in, punch_out) = if preroll_bars > 0 {
+            match punch_pair {
+                Some((start, end)) => (Some(start), Some(end)),
+                None => (Some(anchor), None),
+            }
+        } else {
+            midi_transport_punch(core, playhead)
+        };
         let cycle = midi_transport_cycle(core, playhead);
+        let session_start = if preroll_bars > 0 {
+            leader.playback_start
+        } else {
+            playhead
+        };
+        if session_start != playhead {
+            core.set_playhead(session_start);
+            if core.get_playhead() != session_start {
+                return Err("Transport could not move to the pre-roll position".to_owned());
+            }
+        }
         let diagnostic = core.start_midi_recording_tracks_with_cycle_diagnostic_json(
             midi_tracks,
-            playhead,
+            session_start,
             punch_in,
             punch_out,
             cycle,
         );
         let (ok, _, message, _, _) = parse_midi_recording_diagnostic(&diagnostic);
         if !ok {
+            if session_start != playhead {
+                core.set_playhead(playhead);
+            }
             return Err(format!("MIDI recording could not start: {message}"));
         }
         let track_count = midi_tracks.len();
-        self.set_transport_feedback(format!(
+        let mut feedback = format!(
             "Recording MIDI on {} {}",
             track_count,
             if track_count == 1 { "track" } else { "tracks" },
-        ));
+        );
+        if preroll_bars > 0 {
+            if leader.preroll_truncated {
+                feedback.push_str(" · pre-roll shortened (start near timeline start)");
+            } else {
+                feedback.push_str(&format!(
+                    " · pre-roll {preroll_bars} bar{}",
+                    if preroll_bars == 1 { "" } else { "s" }
+                ));
+            }
+        }
+        self.set_transport_feedback(feedback);
         self.recording_active.set(true);
         Ok(())
     }
@@ -572,75 +698,139 @@ impl HirariAmeApp {
             }
         }
         let click_available = precount_bars == 0 || core.is_metronome_enabled();
-        // Meter-true span from the engine's live meter map (the same
+        // Session pre-roll length (adopted from the persisted
+        // preference by the audio-settings card; see
+        // `session_preroll_bars`). Zero is the historical behavior:
+        // every start below then resolves to the same transport
+        // position and session calls as before pre-roll existed.
+        let preroll_bars = self.session_preroll_bars().min(4);
+        // Capture anchor: punch-in when punching (independent points,
+        // else the legacy cycle punch), else the record position. The
+        // combined leader (count-in clicks, then pre-roll context)
+        // lands before this anchor; `record_leader` documents the
+        // order and the truncation clamps.
+        let anchor = if let Some((punch_in, _)) = independent_punch {
+            punch_in
+        } else if cycle_punching {
+            cycle_start
+        } else {
+            playhead
+        };
+        // Meter-true spans from the engine's live meter map (the same
         // events the ruler mirror is built from), regenerated through
-        // the playhead so a stale/short mirror cannot shorten it.
+        // the anchor so a stale/short mirror cannot shorten them.
         let playhead_beat = core.samples_to_beats(playhead);
+        let anchor_beat = core.samples_to_beats(anchor);
         let measure_starts = arrangement_measure_starts(
             &core.get_time_signature_events(),
-            (playhead_beat + f64::from(precount_bars) * 8.0 + 8.0).max(0.0) as f32,
+            (playhead_beat.max(anchor_beat) + f64::from(precount_bars + preroll_bars) * 8.0 + 8.0)
+                .max(0.0) as f32,
         );
         let start_beats: Vec<f32> = measure_starts.iter().map(|start| start.beat).collect();
-        let span = precount_span(&start_beats, playhead_beat, precount_bars);
-        let requested_frames = if click_available && precount_bars > 0 {
-            core.beats_to_samples(span.beats)
-        } else {
-            0
-        };
-        // Near the timeline start the count-in is shortened to what
+        let leader = record_leader(
+            &start_beats,
+            anchor,
+            preroll_bars,
+            precount_bars,
+            click_available,
+            |sample| core.samples_to_beats(sample),
+            |beats| core.beats_to_samples(beats),
+        );
+        let precount_frames = leader.precount_frames;
+        let preroll_frames = leader.preroll_frames;
+        // Near the timeline start a leader span is shortened to what
         // fits before beat zero (kept, but surfaced in the feedback
-        // below instead of silently).
-        let precount_truncated = precount_bars > 0
-            && click_available
-            && !punching
-            && (span.truncated || requested_frames > playhead);
-        let precount_frames = requested_frames.min(playhead);
+        // below instead of silently). The count-in note keeps its
+        // historical gating: with no pre-roll it names only
+        // non-punching starts (punching starts already roll from the
+        // playhead); with pre-roll armed it names any truncation.
+        let precount_truncated = leader.precount_truncated && (preroll_bars > 0 || !punching);
+        // Punching starts roll from the playhead today; only an armed
+        // pre-roll repositions them (to punch-in minus the leader).
+        let playback_start = if preroll_bars > 0 {
+            leader.playback_start
+        } else {
+            playhead
+        };
         let track_count = routes.len();
         if let Some((punch_in, punch_out)) = independent_punch {
-            // Independent punch: the pre-roll until punch-in is consumed as
-            // count-in and nothing outside the punch window lands in the
-            // take. The cycle range and loop state play no part here.
-            core.start_recording_capture_with_punch(
+            // Independent punch: input before punch-in is consumed and
+            // nothing outside the punch window lands in the take. The
+            // cycle range and loop state play no part here. With
+            // pre-roll armed the transport first repositions to the
+            // leader start (count-in, then pre-roll context) and the
+            // session discards everything until punch-in; without it
+            // the session current sample is the playhead, as before.
+            if playback_start != playhead {
+                core.set_playhead(playback_start);
+                if core.get_playhead() != playback_start {
+                    return Err("Transport could not move to the pre-roll position".to_owned());
+                }
+            }
+            if let Err(error) = core.start_recording_capture_with_punch(
                 core.get_sample_rate() as f32,
                 channels,
                 PREVIEW_FRAMES,
-                playhead,
+                playback_start,
                 punch_in,
                 punch_out,
-            )
-            .map_err(|error| error.to_string())?;
+            ) {
+                if playback_start != playhead {
+                    core.set_playhead(playhead);
+                }
+                return Err(error.to_string());
+            }
         } else if cycle_punching {
-            // Cycle punch (legacy path, punch disabled): the pre-roll until
-            // the cycle start is consumed as count-in and nothing outside
-            // the range lands in the take.
-            core.start_recording_capture_with_punch(
+            // Cycle punch (legacy path, punch disabled): input before
+            // the cycle start is consumed and nothing outside the
+            // range lands in the take. Pre-roll repositions the
+            // transport to the leader start exactly as the
+            // independent-punch branch above.
+            if playback_start != playhead {
+                core.set_playhead(playback_start);
+                if core.get_playhead() != playback_start {
+                    return Err("Transport could not move to the pre-roll position".to_owned());
+                }
+            }
+            if let Err(error) = core.start_recording_capture_with_punch(
                 core.get_sample_rate() as f32,
                 channels,
                 PREVIEW_FRAMES,
-                core.get_playhead(),
+                playback_start,
                 cycle_start,
                 cycle_end,
-            )
-            .map_err(|error| error.to_string())?;
-        } else if precount_frames > 0 {
-            // Metronome count-in: rewind the transport so the click bars run
-            // before the record position, then open the take exactly at the
-            // requested position and keep recording until the user stops.
-            // This uses the count-in host path directly; it used to abuse
-            // the punch API with a `u64::MAX` punch-out sentinel.
-            core.set_playhead(playhead - precount_frames);
-            if core.get_playhead() != playhead - precount_frames {
-                return Err("Transport could not move to the count-in position".to_owned());
+            ) {
+                if playback_start != playhead {
+                    core.set_playhead(playhead);
+                }
+                return Err(error.to_string());
+            }
+        } else if precount_frames + preroll_frames > 0 {
+            // Count-in and/or pre-roll leader: rewind the transport so
+            // the click bars and context run before the record
+            // position, then open the take exactly at the requested
+            // position and keep recording until the user stops. The
+            // session discards the whole leader span either way; this
+            // uses the count-in host path directly (it used to abuse
+            // the punch API with a `u64::MAX` punch-out sentinel).
+            let leader_frames = precount_frames + preroll_frames;
+            core.set_playhead(playhead - leader_frames);
+            if core.get_playhead() != playhead - leader_frames {
+                return Err(if preroll_frames > 0 {
+                    "Transport could not move to the pre-roll position".to_owned()
+                } else {
+                    "Transport could not move to the count-in position".to_owned()
+                });
             }
             if let Err(error) = core.start_recording_capture_with_count_in(
                 core.get_sample_rate() as f32,
                 channels,
                 PREVIEW_FRAMES,
                 playhead,
-                precount_frames,
+                leader_frames,
             ) {
-                // Roll the transport back so a failed count-in does not
-                // strand the user at the rewound position.
+                // Roll the transport back so a failed leader start does
+                // not strand the user at the rewound position.
                 core.set_playhead(playhead);
                 return Err(error.to_string());
             }
@@ -678,9 +868,10 @@ impl HirariAmeApp {
         // Mixed armed takes run both hosts: the audio capture above
         // and a MIDI session on the armed MIDI/Instrument tracks,
         // with the same punch window the audio take just opened.
-        // Count-in notes are dropped by the punch-in at the record
-        // position while the session origin sits at the rewound
-        // transport position, matching the audio count-in spool.
+        // Leader notes (count-in, then pre-roll) are dropped by the
+        // punch-in at the capture anchor while the session origin sits
+        // at the rewound transport position, matching the audio
+        // leader spool.
         let mut midi_track_count = 0usize;
         if !midi_tracks.is_empty() {
             // Independent punch travels as the punch window; the loop
@@ -688,15 +879,33 @@ impl HirariAmeApp {
             // pass and keeps cycling past punch-out. The audio side's
             // legacy cycle punch above is unchanged (audio semantics).
             let (punch_in, punch_out) = if let Some((window_in, window_out)) = independent_punch {
-                (Some(playhead.max(window_in)), Some(window_out))
-            } else if precount_frames > 0 && !punching {
+                // With pre-roll armed the session origin sits at the
+                // leader start and the punch opens at punch-in (the
+                // audio take's anchor); without it the punch clamps to
+                // the playhead exactly as before.
+                if preroll_bars > 0 {
+                    (Some(window_in), Some(window_out))
+                } else {
+                    (Some(playhead.max(window_in)), Some(window_out))
+                }
+            } else if cycle_punching && preroll_bars > 0 {
+                // Legacy cycle punch on the MIDI side: the cycle still
+                // travels separately (passes fold, punch-out never
+                // auto-stops while cycling), and the punch window at
+                // the cycle span drops the pre-roll segment before the
+                // first pass. Punch is judged in folded coordinates,
+                // so it re-applies per pass.
+                (Some(cycle_start), Some(cycle_end))
+            } else if (precount_frames + preroll_frames > 0) && !punching {
                 (Some(playhead), None)
             } else {
                 (None, None)
             };
             let cycle = midi_transport_cycle(core, playhead);
-            let session_start = if !punching && precount_frames > 0 {
-                playhead - precount_frames
+            let session_start = if punching {
+                playback_start
+            } else if precount_frames + preroll_frames > 0 {
+                playhead - (precount_frames + preroll_frames)
             } else {
                 playhead
             };
@@ -732,6 +941,16 @@ impl HirariAmeApp {
         }
         if precount_truncated {
             feedback.push_str(" · count-in shortened (playhead near start)");
+        }
+        if preroll_bars > 0 {
+            if leader.preroll_truncated {
+                feedback.push_str(" · pre-roll shortened (start near timeline start)");
+            } else {
+                feedback.push_str(&format!(
+                    " · pre-roll {preroll_bars} bar{}",
+                    if preroll_bars == 1 { "" } else { "s" }
+                ));
+            }
         }
         if let Some((punch_in, punch_out)) = independent_punch {
             feedback.push_str(&format!(" · punch {punch_in}..{punch_out}"));
@@ -1078,6 +1297,7 @@ mod tests {
         // and click auto-enable are covered by the unit tests above);
         // an enabled count-in would rewind the transport first.
         harness.app().precount_bars.set(0);
+        harness.app().set_session_preroll_bars(0);
 
         core.set_playhead(core.beats_to_samples(4.0));
         harness
@@ -1207,6 +1427,7 @@ mod tests {
         app.show_genesis.set(false);
         app.refresh_arrange_state(&core);
         app.precount_bars.set(0);
+        app.set_session_preroll_bars(0);
         let start = core.beats_to_samples(2.0);
         core.set_playhead(start);
 
@@ -1264,6 +1485,7 @@ mod tests {
         app.show_genesis.set(false);
         app.refresh_arrange_state(&core);
         app.precount_bars.set(0);
+        app.set_session_preroll_bars(0);
 
         let cycle_start = core.beats_to_samples(4.0);
         let cycle_end = core.beats_to_samples(8.0);
@@ -1344,6 +1566,7 @@ mod tests {
         app.arrange_snap_division.set(16.0);
         app.refresh_arrange_state(&core);
         app.precount_bars.set(0);
+        app.set_session_preroll_bars(0);
 
         let viewport = ame_ui::app::Viewport {
             width: 1586,
@@ -1468,6 +1691,75 @@ mod tests {
     }
 
     #[test]
+    fn record_leader_span_math_is_meter_true_for_preroll_bars() {
+        // Synthetic conversions: one beat == 1000 samples.
+        let to_beats = |sample: u64| sample as f64 / 1000.0;
+        let to_samples = |beats: f64| (beats * 1000.0) as u64;
+        // 4/4: two pre-roll bars ending at beat 12 span 8 beats.
+        let four_four = [0.0f32, 4.0, 8.0, 12.0, 16.0];
+        let leader = record_leader(&four_four, 12_000, 2, 0, false, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 8_000);
+        assert_eq!(leader.precount_frames, 0);
+        assert_eq!(leader.playback_start, 4_000);
+        assert!(!leader.preroll_truncated);
+        // 3/4: bars are 3 beats, so two bars span 6 beats.
+        let three_four = [0.0f32, 3.0, 6.0, 9.0, 12.0, 15.0];
+        let leader = record_leader(&three_four, 12_000, 2, 0, false, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 6_000);
+        assert_eq!(leader.playback_start, 6_000);
+        assert!(!leader.preroll_truncated);
+        // 6/8: bars are 3 quarter-note beats; four bars reach beat 0
+        // exactly and are not truncated.
+        let six_eight = [0.0f32, 3.0, 6.0, 9.0, 12.0];
+        let leader = record_leader(&six_eight, 12_000, 4, 0, false, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 12_000);
+        assert_eq!(leader.playback_start, 0);
+        assert!(!leader.preroll_truncated);
+    }
+
+    #[test]
+    fn record_leader_orders_count_in_before_preroll_and_clamps_at_zero() {
+        let to_beats = |sample: u64| sample as f64 / 1000.0;
+        let to_samples = |beats: f64| (beats * 1000.0) as u64;
+        // Meter change pins the order: at beat 18 the final 4/4 bar
+        // spans 4 beats (14..18) and the 3/4 bar before it spans 3
+        // (11..14). Pre-roll-first would swap the two frame counts;
+        // count-in-before-pre-roll makes the count-in the 3-beat span
+        // ending at the pre-roll start (beat 14).
+        let changed = [0.0f32, 4.0, 8.0, 11.0, 14.0, 18.0];
+        let leader = record_leader(&changed, 18_000, 1, 1, true, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 4_000);
+        assert_eq!(leader.precount_frames, 3_000);
+        assert_eq!(leader.playback_start, 11_000);
+        assert!(!leader.preroll_truncated && !leader.precount_truncated);
+        // Without an available click the count-in segment vanishes
+        // but the pre-roll context stays.
+        let leader = record_leader(&changed, 18_000, 1, 2, false, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 4_000);
+        assert_eq!(leader.precount_frames, 0);
+        assert_eq!(leader.playback_start, 14_000);
+        // Zero pre-roll reproduces the historical count-in span ending
+        // at the anchor (two 4/4 bars before beat 12).
+        let four_four = [0.0f32, 4.0, 8.0, 12.0, 16.0];
+        let leader = record_leader(&four_four, 12_000, 0, 2, true, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 0);
+        assert_eq!(leader.precount_frames, 8_000);
+        assert_eq!(leader.playback_start, 4_000);
+        // Truncation at the timeline start: two 3/4 bars requested at
+        // the second barline fit only one, and the fallback span
+        // (no meter map, 4/4 bars) clamps sample-wise too.
+        let three_four = [0.0f32, 3.0, 6.0, 9.0];
+        let leader = record_leader(&three_four, 3_000, 2, 0, false, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 3_000);
+        assert_eq!(leader.playback_start, 0);
+        assert!(leader.preroll_truncated);
+        let leader = record_leader(&[], 4_000, 2, 0, false, to_beats, to_samples);
+        assert_eq!(leader.preroll_frames, 4_000);
+        assert_eq!(leader.playback_start, 0);
+        assert!(leader.preroll_truncated);
+    }
+
+    #[test]
     fn count_in_auto_enables_the_click_only_when_bars_requested_and_off() {
         assert!(should_auto_enable_metronome(1, false));
         assert!(should_auto_enable_metronome(4, false));
@@ -1520,6 +1812,7 @@ mod tests {
         assert_ne!(track, 0);
         assert!(core.set_track_armed(track, true));
         app.precount_bars.set(0);
+        app.set_session_preroll_bars(0);
         (app, core, track)
     }
 
@@ -1634,6 +1927,240 @@ mod tests {
             "refusal must name punch-out: {error}"
         );
         assert!(!core.recording_preview_active());
+    }
+
+    #[test]
+    fn preroll_audio_recording_rolls_before_the_record_position() {
+        let (mut app, core, track) = punch_recording_app();
+        app.set_session_preroll_bars(1);
+        let anchor = core.beats_to_samples(8.0);
+        core.set_playhead(anchor);
+
+        app.start_transport_recording(&core, 2).unwrap();
+        assert!(core.recording_preview_active());
+        assert_eq!(
+            core.get_playhead(),
+            core.beats_to_samples(4.0),
+            "transport must roll from one bar before the record position"
+        );
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("pre-roll 1 bar"),
+            "feedback must name the pre-roll: {feedback}"
+        );
+        // One bar of discarded pre-roll audio, then the real take.
+        let preroll_frames = (anchor - core.beats_to_samples(4.0)) as usize;
+        core.append_recording_preview(&vec![0.5f32; (preroll_frames + 4096) * 2])
+            .unwrap();
+
+        let (start_beat, frames) = finish_and_place(&mut app, &core, track);
+        assert_eq!(start_beat, 8.0, "take must open at the record position");
+        assert_eq!(frames, 4096, "pre-roll audio must not land in the take");
+        app.set_session_preroll_bars(0);
+    }
+
+    #[test]
+    fn preroll_punch_recording_opens_take_at_punch_in_not_preroll_start() {
+        let (mut app, core, track) = punch_recording_app();
+        app.set_session_preroll_bars(1);
+        let punch_in = core.beats_to_samples(8.0);
+        let punch_out = core.beats_to_samples(12.0);
+        assert!(core.set_punch_points(Some(punch_in), Some(punch_out), true));
+        // Playhead exactly at punch-in: without pre-roll there is no
+        // context segment at all.
+        core.set_playhead(punch_in);
+
+        app.start_transport_recording(&core, 2).unwrap();
+        assert!(core.recording_preview_active());
+        assert_eq!(
+            core.get_playhead(),
+            core.beats_to_samples(4.0),
+            "transport must roll from one bar before punch-in"
+        );
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("pre-roll 1 bar"),
+            "feedback must name the pre-roll: {feedback}"
+        );
+        assert!(
+            feedback.contains(&format!("punch {punch_in}..{punch_out}")),
+            "feedback must still name the punch window: {feedback}"
+        );
+        let playback_start = core.beats_to_samples(4.0);
+        let total_frames = (punch_out - playback_start) as usize + 4096;
+        core.append_recording_preview(&vec![0.5f32; total_frames * 2])
+            .unwrap();
+
+        let (start_beat, frames) = finish_and_place(&mut app, &core, track);
+        assert_eq!(start_beat, 8.0, "take must open at punch-in, not pre-roll");
+        assert_eq!(frames, (punch_out - punch_in) as usize);
+        app.set_session_preroll_bars(0);
+    }
+
+    #[test]
+    fn preroll_and_count_in_combine_count_in_first_on_audio() {
+        let (mut app, core, track) = punch_recording_app();
+        app.precount_bars.set(1);
+        app.set_session_preroll_bars(1);
+        core.set_metronome_enabled(true);
+        let anchor = core.beats_to_samples(8.0);
+        core.set_playhead(anchor);
+
+        app.start_transport_recording(&core, 2).unwrap();
+        // Count-in bar (beats 0..4 of the leader) then pre-roll bar
+        // (beats 4..8): the transport starts two bars before anchor.
+        assert_eq!(core.get_playhead(), core.beats_to_samples(0.0));
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("pre-roll 1 bar"),
+            "feedback must name the pre-roll: {feedback}"
+        );
+        let leader_frames = anchor as usize;
+        core.append_recording_preview(&vec![0.5f32; (leader_frames + 4096) * 2])
+            .unwrap();
+
+        let (start_beat, frames) = finish_and_place(&mut app, &core, track);
+        assert_eq!(start_beat, 8.0, "take must open at the record position");
+        assert_eq!(frames, 4096, "the whole leader must be discarded");
+        app.set_session_preroll_bars(0);
+    }
+
+    /// Feeds the shared CoreMIDI packet shape at sample offsets from
+    /// the session origin: a dropped note one beat into the pre-roll
+    /// (pitch 60) and a kept note one beat after the anchor at beat 8
+    /// (pitch 62), relative to a session origin at beat 4. The leading
+    /// control-change packet seeds the synthetic host-time origin at
+    /// the session start (the cycle test's pattern), so offsets land
+    /// on their absolute beats.
+    fn preroll_midi_packets(core: &HirariCore) -> String {
+        let rate = core.get_sample_rate();
+        let beat = core.beats_to_samples(1.0);
+        let host_at = |offset: u64| {
+            1_000_000_000_u64 + (offset as f64 * 1_000_000_000.0 / rate).round() as u64
+        };
+        serde_json::json!([
+            {"source_unique_id": 7, "host_time": host_at(0), "data_hex": "b00100"},
+            {"source_unique_id": 7, "host_time": host_at(beat), "data_hex": "903c5a"},
+            {"source_unique_id": 7, "host_time": host_at(2 * beat), "data_hex": "803c00"},
+            {"source_unique_id": 7, "host_time": host_at(5 * beat), "data_hex": "903e46"},
+            {"source_unique_id": 7, "host_time": host_at(6 * beat), "data_hex": "803e00"},
+        ])
+        .to_string()
+    }
+
+    fn assert_only_anchor_note_committed(core: &HirariCore, midi: u32) {
+        let notes: Vec<hirari_core_bridge::project_contracts::MidiNoteContract> =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON must parse");
+        assert_eq!(notes.len(), 1, "pre-roll notes must be dropped: {notes:?}");
+        assert_eq!(notes[0].track_id, midi);
+        assert_eq!(notes[0].pitch, 62);
+        assert_eq!(notes[0].start_sample, core.beats_to_samples(9.0));
+    }
+
+    #[test]
+    fn midi_only_preroll_drops_notes_before_the_record_anchor() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.show_genesis.set(false);
+        app.refresh_arrange_state(&core);
+        app.precount_bars.set(0);
+        app.set_session_preroll_bars(1);
+        core.set_playhead(core.beats_to_samples(8.0));
+
+        app.start_transport_recording(&core, 0)
+            .expect("MIDI-only pre-roll recording must start");
+        assert!(core.midi_recording_active());
+        assert_eq!(
+            core.get_playhead(),
+            core.beats_to_samples(4.0),
+            "transport must roll from one bar before the record position"
+        );
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("pre-roll 1 bar"),
+            "feedback must name the pre-roll: {feedback}"
+        );
+
+        assert_eq!(
+            core.append_midi_recording_input_json(&preroll_midi_packets(&core)),
+            4
+        );
+        app.finish_transport_recording(&core, None);
+        assert!(!core.midi_recording_active());
+        assert_only_anchor_note_committed(&core, midi);
+        app.set_session_preroll_bars(0);
+    }
+
+    #[test]
+    fn midi_only_preroll_drops_notes_before_punch_in() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.show_genesis.set(false);
+        app.refresh_arrange_state(&core);
+        app.precount_bars.set(0);
+        app.set_session_preroll_bars(1);
+        assert!(core.set_punch_points(
+            Some(core.beats_to_samples(8.0)),
+            Some(core.beats_to_samples(12.0)),
+            true
+        ));
+        core.set_playhead(core.beats_to_samples(8.0));
+
+        app.start_transport_recording(&core, 0)
+            .expect("MIDI-only punch pre-roll recording must start");
+        assert!(core.midi_recording_active());
+        assert_eq!(core.get_playhead(), core.beats_to_samples(4.0));
+
+        assert_eq!(
+            core.append_midi_recording_input_json(&preroll_midi_packets(&core)),
+            4
+        );
+        app.finish_transport_recording(&core, None);
+        assert!(!core.midi_recording_active());
+        assert_only_anchor_note_committed(&core, midi);
+        app.set_session_preroll_bars(0);
+    }
+
+    #[test]
+    fn mixed_preroll_punch_drops_midi_before_punch_in_and_keeps_audio_window() {
+        let (mut app, core, track) = punch_recording_app();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.refresh_arrange_state(&core);
+        app.set_session_preroll_bars(1);
+        let punch_in = core.beats_to_samples(8.0);
+        let punch_out = core.beats_to_samples(12.0);
+        assert!(core.set_punch_points(Some(punch_in), Some(punch_out), true));
+        core.set_playhead(punch_in);
+
+        app.start_transport_recording(&core, 2).unwrap();
+        assert!(core.recording_preview_active());
+        assert!(core.midi_recording_active());
+        assert_eq!(core.get_playhead(), core.beats_to_samples(4.0));
+
+        assert_eq!(
+            core.append_midi_recording_input_json(&preroll_midi_packets(&core)),
+            4
+        );
+        let playback_start = core.beats_to_samples(4.0);
+        let total_frames = (punch_out - playback_start) as usize + 4096;
+        core.append_recording_preview(&vec![0.5f32; total_frames * 2])
+            .unwrap();
+
+        let (start_beat, frames) = finish_and_place(&mut app, &core, track);
+        assert_eq!(start_beat, 8.0, "audio take must open at punch-in");
+        assert_eq!(frames, (punch_out - punch_in) as usize);
+        assert_only_anchor_note_committed(&core, midi);
+        app.set_session_preroll_bars(0);
     }
 
     #[test]

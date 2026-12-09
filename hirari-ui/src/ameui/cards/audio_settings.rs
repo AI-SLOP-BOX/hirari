@@ -17,6 +17,47 @@ fn preserved_precount_bars(precount_state: &ame_ui::app::State<u32>) -> u32 {
     )
 }
 
+/// The stored pre-roll length, for save constructions that rewrite the
+/// whole audio-settings block: those must preserve the persisted
+/// preference instead of resetting it. Falls back to the session value
+/// when nothing valid is stored yet.
+fn preserved_preroll_bars() -> u32 {
+    crate::settings::load_audio()
+        .map_or_else(|| preroll_bars_value(), |stored| stored.preroll_bars.min(4))
+}
+
+// Session pre-roll length in bars. Unlike the count-in there is no app
+// `State` field for it (that field lives outside this card's owned
+// files), so the session copy rides a thread-local cell like the live
+// audition target in `transport_recording.rs`: it adopts the persisted
+// preference on first use (the batch-254 count-in adoption precedent,
+// here at first paint or record start), and the pre-roll selector
+// below moves it only after a successful persist, so the painted and
+// recorded values always match what is stored. Zero (the adopted
+// default when nothing is stored) is the historical no-pre-roll
+// behavior.
+thread_local! {
+    static PREROLL_BARS_SESSION: std::cell::RefCell<Option<u32>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The session pre-roll length, adopting the persisted preference
+/// (clamped to the selector's 0..=4 domain) on first use.
+fn preroll_bars_value() -> u32 {
+    PREROLL_BARS_SESSION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let bars = slot.unwrap_or_else(|| {
+            crate::settings::load_audio().map_or(0, |stored| stored.preroll_bars.min(4))
+        });
+        *slot = Some(bars);
+        bars
+    })
+}
+
+fn set_preroll_bars_value(bars: u32) {
+    PREROLL_BARS_SESSION.with(|cell| *cell.borrow_mut() = Some(bars.min(4)));
+}
+
 /// Next undo-depth cycler preset above `current` (round-15 P3-12),
 /// wrapping to the smallest preset. Presets stay inside the persisted
 /// preference's clamped range (8..=1024); a hand-edited in-between
@@ -89,6 +130,21 @@ fn apply_external_sync(
 }
 
 impl HirariAmeApp {
+    /// Session pre-roll length in bars (see `preroll_bars_value`):
+    /// the transport record starts read this, the settings selector
+    /// paints it, and the selector writes it through
+    /// `set_session_preroll_bars` after persisting.
+    pub(in crate::ameui) fn session_preroll_bars(&self) -> u32 {
+        preroll_bars_value()
+    }
+
+    /// Sets the session pre-roll length (clamped to 0..=4). Paired with
+    /// a successful `save_preroll_bars` persist by the selector; tests
+    /// set it directly to pin record starts deterministically.
+    pub(in crate::ameui) fn set_session_preroll_bars(&self, bars: u32) {
+        set_preroll_bars_value(bars);
+    }
+
     pub(crate) fn audio_settings_view(&self) -> View {
         let sample_rate = self.sample_rate.get();
         // Audio settings (the audio settings parity): sample-rate and
@@ -132,6 +188,7 @@ impl HirariAmeApp {
                         low_latency_mode: crate::settings::load_audio()
                             .is_some_and(|stored| stored.low_latency_mode),
                         precount_bars: preserved_precount_bars(&rate_precount),
+                        preroll_bars: preserved_preroll_bars(),
                     });
                 } else {
                     rate_status.set("AUDIO CONFIG FAILED".to_owned());
@@ -168,6 +225,7 @@ impl HirariAmeApp {
                         low_latency_mode: crate::settings::load_audio()
                             .is_some_and(|stored| stored.low_latency_mode),
                         precount_bars: preserved_precount_bars(&buffer_precount),
+                        preroll_bars: preserved_preroll_bars(),
                     });
                 } else {
                     buffer_status.set("AUDIO CONFIG FAILED".to_owned());
@@ -246,6 +304,7 @@ impl HirariAmeApp {
                         low_latency_mode: crate::settings::load_audio()
                             .is_some_and(|stored| stored.low_latency_mode),
                         precount_bars: preserved_precount_bars(&use_precount),
+                        preroll_bars: preserved_preroll_bars(),
                     });
                 } else {
                     use_status.set("DEVICE SELECTION FAILED".to_owned());
@@ -283,6 +342,32 @@ impl HirariAmeApp {
         // names it in the transport feedback).
         let click_auto_enable_note = bars > 0 && !self.metronome_enabled.get();
 
+        // Transport pre-roll length for record starts: playback rolls
+        // this many bars before the punch-in / record position while
+        // capture stays disarmed until that anchor (the count-in, when
+        // armed, clicks before the pre-roll span). Persist-first like
+        // the undo-depth cycler below: the preference store runs first
+        // and the session copy moves only on a successful store, so a
+        // failed write leaves the painted/recorded value untouched.
+        let preroll_bars_now = self.session_preroll_bars();
+        let mut preroll_options = vec![SelectOption::new("0", "No pre-roll")];
+        for value in 1..=4u32 {
+            preroll_options.push(SelectOption::new(
+                value.to_string(),
+                format!("{value} bar{} roll", if value == 1 { "" } else { "s" }),
+            ));
+        }
+        let preroll_feedback = self.transport_feedback.clone();
+        let preroll_selector = SelectView::new(preroll_bars_now.to_string(), preroll_options)
+            .action_id("audio.preroll")
+            .on_change(move |value| {
+                let bars = value.parse::<u32>().unwrap_or(0).clamp(0, 4);
+                match crate::settings::save_preroll_bars(bars) {
+                    true => set_preroll_bars_value(bars),
+                    false => preroll_feedback.set(Some("Pre-roll could not be saved".to_owned())),
+                }
+            });
+
         let low_latency_core = self.core.clone();
         let low_latency_state = self.low_latency_mode.clone();
         let low_latency_sample_rate = self.sample_rate.clone();
@@ -318,6 +403,7 @@ impl HirariAmeApp {
                         device_uid,
                         low_latency_mode: next,
                         precount_bars: preserved_precount_bars(&low_latency_precount),
+                        preroll_bars: preserved_preroll_bars(),
                     });
                 }
             });
@@ -508,6 +594,8 @@ impl HirariAmeApp {
         if click_auto_enable_note {
             countin_row.push(View::Caption("CLICK AUTO-ENABLES".to_owned()));
         }
+        countin_row.push(View::Caption("PRE-ROLL".to_owned()));
+        countin_row.push(View::from(preroll_selector).frame(Some(160), Some(32)));
         countin_row.push(View::Caption("LOW LATENCY".to_owned()));
         countin_row.push(low_latency_button.into());
 
@@ -539,5 +627,88 @@ impl HirariAmeApp {
         ]);
 
         audio_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preroll_select(tree: &ame_ui::view::ViewTree) -> Option<(ame_ui::view::ViewId, String)> {
+        let mut nodes = vec![&tree.root];
+        while let Some(node) = nodes.pop() {
+            if let ame_ui::view::ViewKind::Select {
+                action_id,
+                selected,
+                ..
+            } = &node.kind
+            {
+                if action_id.as_deref() == Some("audio.preroll") {
+                    return Some((node.id, selected.clone()));
+                }
+            }
+            nodes.extend(&node.children);
+        }
+        None
+    }
+
+    #[test]
+    fn preroll_session_value_clamps_to_the_selector_domain() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.set_session_preroll_bars(9);
+        assert_eq!(app.session_preroll_bars(), 4);
+        app.set_session_preroll_bars(0);
+        assert_eq!(app.session_preroll_bars(), 0);
+    }
+
+    #[test]
+    fn preroll_selector_paints_persists_and_restores() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        // Pin the session value so the painted selection is
+        // deterministic regardless of the machine's stored preference.
+        app.set_session_preroll_bars(0);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let viewport = ame_ui::app::Viewport {
+            width: 1586,
+            height: 1050,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+
+        let (input, selected) = preroll_select(harness.tree()).expect("pre-roll selector");
+        assert_eq!(selected, "0", "no pre-roll until the user opts in");
+
+        assert!(harness.choose_select_option(input, "2").unwrap());
+        assert_eq!(
+            harness.app().session_preroll_bars(),
+            2,
+            "a successful persist moves the session value"
+        );
+        assert_eq!(
+            crate::settings::load_audio().map(|stored| stored.preroll_bars),
+            Some(2),
+            "the selector choice must be persisted"
+        );
+        harness.refresh().unwrap();
+        let (_, selected) = preroll_select(harness.tree()).expect("pre-roll selector");
+        assert_eq!(selected, "2", "the selector repaints the chosen value");
+
+        // Restore zero so the shared settings file returns to the
+        // no-pre-roll default for other tests (the low-latency
+        // toggle test restores the same way).
+        let (input, _) = preroll_select(harness.tree()).expect("pre-roll selector");
+        assert!(harness.choose_select_option(input, "0").unwrap());
+        assert_eq!(harness.app().session_preroll_bars(), 0);
+        assert_eq!(
+            crate::settings::load_audio().map(|stored| stored.preroll_bars),
+            Some(0)
+        );
     }
 }
