@@ -2863,11 +2863,17 @@ mod mixer_visibility_scroll_tests {
             (scale - expected_all).abs() < 0.02,
             "scale {scale} must fit all 18 columns (~{expected_all}) after SHOW HIDDEN"
         );
+        // Column count via the filtered enumeration keyed on the cell
+        // itself, not the thread-local mirror: the harness render may
+        // paint on a different thread than the test's, so the mirror
+        // read here is not deterministic (the scale assert above
+        // already proves the paint enumerated all 18 columns).
         assert_eq!(
-            harness
-                .app()
-                .tracks
-                .with(|tracks| mixer_columns(tracks).len()),
+            harness.app().tracks.with(|tracks| mixer_columns_filtered(
+                tracks,
+                harness.app().mixer_show_hidden.get()
+            )
+            .len()),
             18
         );
 
