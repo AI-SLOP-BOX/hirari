@@ -929,12 +929,14 @@ pub struct HirariAmeApp {
     recording_active: State<bool>,
     recording_processing: State<bool>,
     /// Pending audio placement plus the MIDI notes already committed
-    /// alongside it (mixed armed takes; 0 for audio-only takes).
+    /// alongside it (mixed armed takes; 0 for audio-only takes) and
+    /// whether those notes were input-quantized at commit.
     pending_recording: Option<(
         hirari_core_bridge::PendingRecordingBatch,
         usize,
         Option<String>,
         usize,
+        bool,
     )>,
     transport_feedback: State<Option<String>>,
     /// Last poll-mirror parse error per source, so a repeated failure is
@@ -952,6 +954,11 @@ pub struct HirariAmeApp {
     metronome_enabled: State<bool>,
     /// Bars of metronome count-in before a record start (0 disables it).
     precount_bars: State<u32>,
+    /// Input quantize for transport MIDI recording: when on, the
+    /// record commit quantizes captured note starts to the snap
+    /// grid at the `quantize_strength` cycler's fraction, inside
+    /// the same single undo step as the take itself.
+    input_quantize_midi: State<bool>,
     tempo: State<f32>,
     playhead_beats: State<f64>,
     sample_rate: State<f64>,
@@ -1651,6 +1658,7 @@ pub fn create_app(
         cycle_end_beats: context.state(0.0f32),
         metronome_enabled: context.state(false),
         precount_bars: context.state(1u32),
+        input_quantize_midi: context.state(false),
         tempo: context.state(120.0f32),
         playhead_beats: context.state(0.0f64),
         device_sample_rate: context.state(0.0),

@@ -654,6 +654,17 @@ struct MidiRecordingOpenNote {
 /// is single-pass in v1 — with a cycle punch-out the take ends at the
 /// cycle end instead of wrapping into further passes (the audio
 /// path's per-pass take lanes are a future MIDI note).
+///
+/// Live audition (hearing external notes through the armed track's
+/// instrument while not recording) is deliberately not wired here:
+/// the engine exposes no control-side live-note injection — each
+/// track's MIDI input buffer is cleared at every block head and
+/// filled only from the timeline snapshot during staging, and a
+/// stopped transport declines the block before the graph runs. A
+/// future engine live-MIDI queue drained in staging (plus priming
+/// while stopped) is the seam that would let this feed fan out to
+/// the monitor-selected track; until then the CoreMIDI drain stays
+/// with recording (above) or the learn panel.
 pub(crate) struct MidiRecordingSession {
     track_ids: Vec<u32>,
     start_sample: u64,
@@ -847,6 +858,34 @@ fn decode_midi_recording_messages(
         index += data_len;
     }
     events
+}
+
+/// Input-quantize math for a captured take, mirroring
+/// `quantize_track_midi` exactly (round-to-nearest grid target, then
+/// move `strength` of the way there; lengths unchanged) so recording
+/// commit and the piano-roll Q button agree note for note. Runs on
+/// the take's local notes before the single commit transaction, so
+/// quantized and unquantized takes share one undo step. `false` only
+/// for an invalid grid/strength or a position outside `u64`.
+fn quantize_midi_recording_notes(
+    notes: &mut [MidiNoteContract],
+    grid_samples: u64,
+    strength: f32,
+) -> bool {
+    if grid_samples == 0 || !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+        return false;
+    }
+    for note in notes.iter_mut() {
+        let target = ((note.start_sample as f64 / grid_samples as f64).round()
+            * grid_samples as f64) as u64;
+        let position = note.start_sample as f64
+            + (target as f64 - note.start_sample as f64) * strength as f64;
+        if !position.is_finite() || position < 0.0 || position > u64::MAX as f64 {
+            return false;
+        }
+        note.start_sample = position.round() as u64;
+    }
+    true
 }
 
 fn midi_recording_error_json(code: &str, message: &str, track_id: u32) -> String {
@@ -1238,10 +1277,52 @@ impl HirariCore {
         &self,
         commit: bool,
     ) -> Result<(usize, Vec<u32>), (&'static str, String)> {
+        self.stop_midi_recording_inner_quantized(commit, None)
+            .map(|(committed, track_ids, _)| (committed, track_ids))
+    }
+
+    /// Stop with optional input quantize: `quantize` is
+    /// `(grid_beats, strength)` in the piano-roll Q button's units.
+    /// Invalid parameters are refused before the take is consumed, so
+    /// the session stays active and the caller can retry unquantized.
+    /// Valid parameters move the captured starts on the local take
+    /// (see [`quantize_midi_recording_notes`]) before the one commit
+    /// transaction — quantized takes are still a single undo step.
+    /// Returns `(committed_notes, track_ids, quantized)`.
+    fn stop_midi_recording_inner_quantized(
+        &self,
+        commit: bool,
+        quantize: Option<(f32, f32)>,
+    ) -> Result<(usize, Vec<u32>, bool), (&'static str, String)> {
+        let grid_quantize = match quantize {
+            Some((grid_beats, strength)) if commit => {
+                let invalid = || {
+                    (
+                        "midi_recording_quantize_invalid",
+                        "MIDI input quantize needs a positive grid and strength in (0, 1]"
+                            .to_owned(),
+                    )
+                };
+                if !grid_beats.is_finite()
+                    || grid_beats <= 0.0
+                    || !strength.is_finite()
+                    || strength <= 0.0
+                    || strength > 1.0
+                {
+                    return Err(invalid());
+                }
+                let grid_samples = self.beats_to_samples(f64::from(grid_beats));
+                if grid_samples == 0 {
+                    return Err(invalid());
+                }
+                Some((grid_samples, strength))
+            }
+            _ => None,
+        };
         // Capture whatever is still queued so the final notes played
         // before stop are not stranded in the host queue.
         self.poll_midi_recording();
-        let (notes, track_ids) = {
+        let (mut notes, track_ids) = {
             let mut slot = self.midi_recording_session.lock().map_err(|_| {
                 (
                     "midi_recording_unavailable",
@@ -1278,7 +1359,7 @@ impl HirariCore {
             (std::mem::take(&mut session.notes), session.track_ids.clone())
         };
         if !commit || notes.is_empty() {
-            return Ok((0, track_ids));
+            return Ok((0, track_ids, false));
         }
         if notes.iter().any(|note| note.validate().is_err()) {
             return Err((
@@ -1286,6 +1367,21 @@ impl HirariCore {
                 "Captured MIDI notes failed validation".to_owned(),
             ));
         }
+        // Input quantize moves the local take before the single
+        // commit transaction below, so the quantized take lands in
+        // the same one undo step as an unquantized one.
+        let quantized = match grid_quantize {
+            Some((grid_samples, strength)) => {
+                if !quantize_midi_recording_notes(&mut notes, grid_samples, strength) {
+                    return Err((
+                        "midi_recording_quantize_invalid",
+                        "Captured MIDI notes could not be quantized".to_owned(),
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
         for &track_id in &track_ids {
             let Some((track_type, locked, frozen)) =
                 self.midi_recording_layout_track(track_id)
@@ -1331,7 +1427,7 @@ impl HirariCore {
                 session.last_committed_notes = committed;
             }
         }
-        Ok((committed, track_ids))
+        Ok((committed, track_ids, quantized))
     }
 
     /// Stops the active MIDI recording. With `commit` the captured
@@ -1342,13 +1438,55 @@ impl HirariCore {
         self.stop_midi_recording_inner(commit).is_ok()
     }
 
-    pub fn stop_midi_recording_diagnostic_json(&self, commit: bool) -> String {
-        match self.stop_midi_recording_inner(commit) {
-            Ok((committed_notes, track_ids)) => serde_json::json!({
+    /// Stops the active MIDI recording, quantizing the captured
+    /// starts to `grid_beats` at `strength` (0, 1] inside the same
+    /// single commit/undo step when `commit` is set. Invalid
+    /// quantize parameters refuse before the take is consumed.
+    pub fn stop_midi_recording_quantized(
+        &self,
+        commit: bool,
+        grid_beats: f32,
+        strength: f32,
+    ) -> bool {
+        self.stop_midi_recording_inner_quantized(commit, Some((grid_beats, strength)))
+            .is_ok()
+    }
+
+    pub fn stop_midi_recording_quantized_diagnostic_json(
+        &self,
+        commit: bool,
+        grid_beats: f32,
+        strength: f32,
+    ) -> String {
+        match self.stop_midi_recording_inner_quantized(commit, Some((grid_beats, strength))) {
+            Ok((committed_notes, track_ids, quantized)) => serde_json::json!({
                 "ok": true,
                 "operation": "stop_midi_recording",
                 "committed_notes": committed_notes,
                 "discarded": !commit,
+                "quantized": quantized,
+                "track_ids": track_ids,
+            })
+            .to_string(),
+            Err((code, message)) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "message": message,
+                "retryable": false,
+                "committed_notes": 0,
+            })
+            .to_string(),
+        }
+    }
+
+    pub fn stop_midi_recording_diagnostic_json(&self, commit: bool) -> String {
+        match self.stop_midi_recording_inner_quantized(commit, None) {
+            Ok((committed_notes, track_ids, quantized)) => serde_json::json!({
+                "ok": true,
+                "operation": "stop_midi_recording",
+                "committed_notes": committed_notes,
+                "discarded": !commit,
+                "quantized": quantized,
                 "track_ids": track_ids,
             })
             .to_string(),
@@ -1656,5 +1794,123 @@ mod midi_recording_tests {
             landed[0].start_sample,
             start + (sample_rate * 0.75).round() as u64
         );
+    }
+
+    /// One off-grid take played 60ms into a 16th grid cell; returns
+    /// the core plus the played (unquantized) start and grid size so
+    /// each strength case asserts against the `quantize_track_midi`
+    /// formula recomputed here.
+    fn quantize_fixture() -> (HirariCore, u32, u64, u64, u64) {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(4.0);
+        core.set_playhead(start);
+        assert!(core.start_midi_recording(track));
+        let sample_rate = core.get_sample_rate();
+        // A CC packet at BASE anchors the synthetic host-time origin;
+        // without it the first note packet would adopt the origin and
+        // the 60ms offset would collapse to zero.
+        assert_eq!(feed(&core, vec![packet(BASE_HOST_TIME, "b00100")]), 0);
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME + 60_000_000, "903c5a"),
+                    packet(BASE_HOST_TIME + 160_000_000, "803c00"),
+                ],
+            ),
+            2
+        );
+        let played_start =
+            start + (60_000_000.0 * sample_rate / 1_000_000_000.0).round() as u64;
+        let grid = core.beats_to_samples(0.25);
+        assert_ne!(played_start % grid, 0, "fixture note must start off-grid");
+        (core, track, start, played_start, grid)
+    }
+
+    #[test]
+    fn midi_recording_input_quantize_full_strength_snaps_in_one_undo() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let (core, track, _start, played_start, grid) = quantize_fixture();
+        let depth_before = core.undo_depth();
+        let target = ((played_start as f64 / grid as f64).round() * grid as f64) as u64;
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.stop_midi_recording_quantized_diagnostic_json(true, 0.25, 1.0),
+        )
+        .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["quantized"], true);
+        assert_eq!(diagnostic["committed_notes"], 1);
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "quantized commit is still one undo step"
+        );
+
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].start_sample, target);
+        assert_eq!(landed[0].start_sample % grid, 0, "note lands on the grid");
+        assert_ne!(landed[0].start_sample, played_start);
+        // Quantize moves starts only; the played length is preserved.
+        let sample_rate = core.get_sample_rate();
+        assert_eq!(
+            landed[0].length_samples,
+            (100_000_000.0 * sample_rate / 1_000_000_000.0).round() as u64
+        );
+
+        core.undo();
+        assert!(notes_on(&core, track).is_empty(), "one undo removes the take");
+    }
+
+    #[test]
+    fn midi_recording_input_quantize_partial_strength_moves_proportionally() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let (core, track, _start, played_start, grid) = quantize_fixture();
+        let target = ((played_start as f64 / grid as f64).round() * grid as f64) as u64;
+        let expected =
+            (played_start as f64 + (target as f64 - played_start as f64) * 0.5).round() as u64;
+        assert_ne!(expected, played_start);
+        assert_ne!(expected, target);
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.stop_midi_recording_quantized_diagnostic_json(true, 0.25, 0.5),
+        )
+        .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["quantized"], true);
+
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].start_sample, expected);
+    }
+
+    #[test]
+    fn midi_recording_input_quantize_invalid_params_refuse_without_consuming() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let (core, track, _start, played_start, _grid) = quantize_fixture();
+
+        for (grid_beats, strength) in [(0.25f32, 1.5f32), (0.0, 1.0)] {
+            let diagnostic: serde_json::Value = serde_json::from_str(
+                &core.stop_midi_recording_quantized_diagnostic_json(
+                    true, grid_beats, strength,
+                ),
+            )
+            .expect("stop diagnostic must be JSON");
+            assert_eq!(diagnostic["ok"], false, "diagnostic: {diagnostic}");
+            assert_eq!(diagnostic["code"], "midi_recording_quantize_invalid");
+            assert!(
+                core.midi_recording_active(),
+                "refusal must leave the take recordable"
+            );
+        }
+
+        // The same take still commits unquantized afterwards.
+        assert!(core.stop_midi_recording(true));
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].start_sample, played_start);
     }
 }

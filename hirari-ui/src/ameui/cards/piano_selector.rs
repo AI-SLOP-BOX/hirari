@@ -262,6 +262,23 @@ impl HirariAmeApp {
             strength_state.set((strength_state.get() + 1) % 4);
         });
         piano_tool_buttons.push(strength_button.into());
+        // Input-quantize toggle for transport MIDI recording: the
+        // commit path in `transport_recording.rs` reads this cell
+        // (and the strength cycler above) at stop time.
+        let input_quantize_state = self.input_quantize_midi.clone();
+        let input_quantize_on = self.input_quantize_midi.get();
+        let input_quantize_button = ButtonView::new(if input_quantize_on {
+            "IN Q ON"
+        } else {
+            "IN Q OFF"
+        })
+        .action_id("piano.input_quantize")
+        .secondary()
+        .tooltip("Quantize MIDI recording takes on commit (same undo step)")
+        .on_press(move |_| {
+            input_quantize_state.set(!input_quantize_on);
+        });
+        piano_tool_buttons.push(input_quantize_button.into());
         piano_tool_buttons.push(quantize_button.into());
         let humanize_core = self.core.clone();
         let humanize_notes = self.piano_notes.clone();

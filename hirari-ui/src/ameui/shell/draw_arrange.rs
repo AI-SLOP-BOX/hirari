@@ -2065,6 +2065,72 @@ impl HirariAmeApp {
             );
         }
 
+        // Punch locator: the independent punch points as a red range in
+        // this canvas's ruler band (directly below the TimelineView
+        // ruler, same beat geometry and header indent), shaded through
+        // the lanes with edge lines at punch-in/out. The cycle brace
+        // stays in the TimelineView above, so overlapping cycle and
+        // punch ranges both render; punch is display-only here (no hit
+        // testing), points are set from the transport buttons.
+        if let Some((punch_start, punch_end)) = self
+            .core
+            .as_ref()
+            .and_then(|core| super::transport_recording::punch_locator_range(core))
+        {
+            let punch_left = x_for_beat(punch_start as f32).max(x0 + header);
+            let punch_right = x_for_beat(punch_end as f32).min(x0 + width);
+            if punch_right > punch_left {
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(229, 72, 77, 84),
+                    None,
+                    &Rect::new(punch_left, y0, punch_right, y0 + ruler),
+                );
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(229, 72, 77, 36),
+                    None,
+                    &Rect::new(punch_left, y0 + ruler, punch_right, y0 + height),
+                );
+                scene.stroke(
+                    &Stroke::new(1.2),
+                    Affine::IDENTITY,
+                    Color::from_rgba8(229, 72, 77, 230),
+                    None,
+                    &Line::new((punch_left, y0 + ruler), (punch_right, y0 + ruler)),
+                );
+                for edge_x in [x_for_beat(punch_start as f32), x_for_beat(punch_end as f32)] {
+                    if edge_x >= x0 + header && edge_x <= x0 + width {
+                        scene.stroke(
+                            &Stroke::new(1.5),
+                            Affine::IDENTITY,
+                            Color::from_rgba8(229, 72, 77, 220),
+                            None,
+                            &Line::new((edge_x, y0), (edge_x, y0 + height)),
+                        );
+                    }
+                }
+                let label_width = f64::from(context.measure_text("PUNCH", 10.0, &bounds, None).0);
+                if punch_right - punch_left > label_width + 8.0 {
+                    context.draw_text_in_rect(
+                        scene,
+                        &bounds,
+                        "PUNCH",
+                        punch_left + ((punch_right - punch_left - label_width) / 2.0).max(0.0),
+                        y0,
+                        label_width,
+                        ruler,
+                        10.0,
+                        theme_text,
+                        None,
+                        CanvasTextVAlign::Center,
+                    );
+                }
+            }
+        }
+
         // Live Shift-marquee rectangle over the lanes.
         if let Some((x1, y1, x2, y2)) = self.arrange_marquee {
             let marquee = Rect::new(

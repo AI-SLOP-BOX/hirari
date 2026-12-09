@@ -97,13 +97,80 @@ fn midi_transport_punch(core: &HirariCore, playhead: u64) -> (Option<u64>, Optio
     (None, None)
 }
 
+/// Punch locator range in beats for the arrange ruler band, or `None`
+/// when punch is disabled or either point is missing/inverted. Pure
+/// segment construction: the caller supplies the sample-to-beat
+/// conversion (the core's, like the cycle mirror), so the enabled/set
+/// gating is unit-testable without an engine. The cycle range is
+/// deliberately not consulted — punch and cycle render independently.
+pub(in crate::ameui) fn punch_locator_range_beats(
+    enabled: bool,
+    start_sample: Option<u64>,
+    end_sample: Option<u64>,
+    samples_to_beats: impl Fn(u64) -> f64,
+) -> Option<(f64, f64)> {
+    if !enabled {
+        return None;
+    }
+    let (start_sample, end_sample) = (start_sample?, end_sample?);
+    if start_sample >= end_sample {
+        return None;
+    }
+    let start_beat = samples_to_beats(start_sample);
+    let end_beat = samples_to_beats(end_sample);
+    if !start_beat.is_finite() || !end_beat.is_finite() || end_beat <= start_beat {
+        return None;
+    }
+    Some((start_beat, end_beat))
+}
+
+/// Punch locator range read straight from the core getters at paint
+/// time. No mirror state: unlike the cycle brace (draggable in the
+/// ruler, hence mirrored into beats state by the arrange refresh),
+/// punch points are only set by the transport buttons, and the paint
+/// pass runs after those sets land.
+pub(in crate::ameui) fn punch_locator_range(core: &HirariCore) -> Option<(f64, f64)> {
+    punch_locator_range_beats(
+        core.is_punch_enabled(),
+        core.punch_start_sample(),
+        core.punch_end_sample(),
+        |sample| core.samples_to_beats(sample),
+    )
+}
+
+/// Input-quantize strengths in cycler order, mirroring the piano
+/// tool row's strength cycler (`piano.quantize_strength` cell).
+const INPUT_QUANTIZE_STRENGTHS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+
+/// `(grid_beats, strength)` for an input-quantized MIDI commit, or
+/// `None` when the toggle is off (today's unquantized behavior). The
+/// grid follows the piano-roll Q button: `4.0 / snap_division`
+/// beats, at the strength cycler's fraction.
+fn input_quantize_params(
+    enabled: bool,
+    snap_division: f32,
+    strength_index: u32,
+) -> Option<(f32, f32)> {
+    if !enabled {
+        return None;
+    }
+    let step = 4.0 / snap_division.max(1.0);
+    if !step.is_finite() || step <= 0.0 {
+        return None;
+    }
+    Some((
+        step,
+        INPUT_QUANTIZE_STRENGTHS[strength_index.min(3) as usize],
+    ))
+}
+
 /// Parses a core MIDI-recording diagnostic envelope into
-/// `(ok, committed_notes, message)`. A malformed envelope is a failed
-/// start/commit carrying the raw text as its message.
-fn parse_midi_recording_diagnostic(json: &str) -> (bool, usize, String) {
+/// `(ok, committed_notes, message, quantized)`. A malformed envelope
+/// is a failed start/commit carrying the raw text as its message.
+fn parse_midi_recording_diagnostic(json: &str) -> (bool, usize, String, bool) {
     let value: serde_json::Value = match serde_json::from_str(json) {
         Ok(value) => value,
-        Err(_) => return (false, 0, json.to_owned()),
+        Err(_) => return (false, 0, json.to_owned(), false),
     };
     let ok = value
         .get("ok")
@@ -113,13 +180,17 @@ fn parse_midi_recording_diagnostic(json: &str) -> (bool, usize, String) {
         .get("committed_notes")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0) as usize;
+    let quantized = value
+        .get("quantized")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let message = value
         .get("message")
         .and_then(serde_json::Value::as_str)
         .or_else(|| value.get("code").and_then(serde_json::Value::as_str))
         .unwrap_or("MIDI recording failed")
         .to_owned();
-    (ok, committed_notes, message)
+    (ok, committed_notes, message, quantized)
 }
 
 impl HirariAmeApp {
@@ -254,7 +325,7 @@ impl HirariAmeApp {
             punch_in,
             punch_out,
         );
-        let (ok, _, message) = parse_midi_recording_diagnostic(&diagnostic);
+        let (ok, _, message, _) = parse_midi_recording_diagnostic(&diagnostic);
         if !ok {
             return Err(format!("MIDI recording could not start: {message}"));
         }
@@ -518,7 +589,7 @@ impl HirariAmeApp {
                 punch_in,
                 punch_out,
             );
-            let (ok, _, message) = parse_midi_recording_diagnostic(&diagnostic);
+            let (ok, _, message, _) = parse_midi_recording_diagnostic(&diagnostic);
             if !ok {
                 // Roll the audio take into its finish path (routes are
                 // registered first, as in the cycle-range failure
@@ -582,13 +653,26 @@ impl HirariAmeApp {
         let midi_outcome = if midi_active {
             core.poll_midi_recording();
             let midi_track_count = core.midi_recording_track_ids().len();
-            let diagnostic = core.stop_midi_recording_diagnostic_json(true);
-            let (ok, committed, message) = parse_midi_recording_diagnostic(&diagnostic);
-            Some((ok, committed, message, midi_track_count))
+            // Input quantize is read at stop time (the toggle and the
+            // strength cycler are live cells): when on, the core
+            // quantizes the local take inside its single commit
+            // transaction, so the take stays one undo step.
+            let diagnostic = match input_quantize_params(
+                self.input_quantize_midi.get(),
+                self.arrange_snap_division.get(),
+                self.quantize_strength.get(),
+            ) {
+                Some((grid_beats, strength)) => {
+                    core.stop_midi_recording_quantized_diagnostic_json(true, grid_beats, strength)
+                }
+                None => core.stop_midi_recording_diagnostic_json(true),
+            };
+            let (ok, committed, message, quantized) = parse_midi_recording_diagnostic(&diagnostic);
+            Some((ok, committed, message, midi_track_count, quantized))
         } else {
             None
         };
-        if let Some((true, committed, _, _)) = midi_outcome {
+        if let Some((true, committed, _, _, _)) = midi_outcome {
             if committed > 0 {
                 self.refresh_arrange_state(core);
             }
@@ -597,8 +681,8 @@ impl HirariAmeApp {
         let Some(routes) = routes else {
             // MIDI-only finish: report the commit like an audio take.
             match midi_outcome {
-                Some((true, committed, _, track_count)) => {
-                    self.set_transport_feedback(match interruption {
+                Some((true, committed, _, track_count, quantized)) => {
+                    let mut text = match interruption {
                         Some(reason) => format!("{reason} · kept {committed} MIDI notes"),
                         None => format!(
                             "Recorded {committed} MIDI {} on {} {}",
@@ -606,9 +690,13 @@ impl HirariAmeApp {
                             track_count,
                             if track_count == 1 { "track" } else { "tracks" },
                         ),
-                    });
+                    };
+                    if quantized && committed > 0 {
+                        text.push_str(" · notes quantized");
+                    }
+                    self.set_transport_feedback(text);
                 }
-                Some((false, _, message, _)) => {
+                Some((false, _, message, _, _)) => {
                     self.set_transport_feedback(match interruption {
                         Some(reason) => {
                             format!("{reason} · MIDI recording could not be placed: {message}")
@@ -625,15 +713,16 @@ impl HirariAmeApp {
             .err()
             .map(|error| error.to_string());
         let midi_notes = match &midi_outcome {
-            Some((true, committed, _, _)) => *committed,
+            Some((true, committed, _, _, _)) => *committed,
             _ => 0,
         };
+        let midi_quantized = matches!(midi_outcome, Some((true, _, _, _, true)));
         let interruption =
             interruption
                 .map(str::to_owned)
                 .or(input_error)
                 .or_else(|| match &midi_outcome {
-                    Some((false, _, message, _)) => {
+                    Some((false, _, message, _, _)) => {
                         Some(format!("MIDI recording could not be placed: {message}"))
                     }
                     _ => None,
@@ -643,7 +732,8 @@ impl HirariAmeApp {
         match core.queue_recording_batch(routes, project) {
             Ok(batch) => {
                 self.recording_processing.set(true);
-                self.pending_recording = Some((batch, track_count, interruption, midi_notes));
+                self.pending_recording =
+                    Some((batch, track_count, interruption, midi_notes, midi_quantized));
                 self.set_transport_feedback("Preparing recorded audio…".to_owned());
             }
             Err(error) => self.report_recording_placement(
@@ -652,6 +742,7 @@ impl HirariAmeApp {
                 track_count,
                 interruption,
                 midi_notes,
+                midi_quantized,
             ),
         }
     }
@@ -660,15 +751,24 @@ impl HirariAmeApp {
         let Some(result) = self
             .pending_recording
             .as_ref()
-            .and_then(|(batch, _, _, _)| core.poll_recording_batch(batch))
+            .and_then(|(batch, _, _, _, _)| core.poll_recording_batch(batch))
         else {
             return;
         };
-        let Some((_, track_count, interruption, midi_notes)) = self.pending_recording.take() else {
+        let Some((_, track_count, interruption, midi_notes, midi_quantized)) =
+            self.pending_recording.take()
+        else {
             return;
         };
         self.recording_processing.set(false);
-        self.report_recording_placement(core, result, track_count, interruption, midi_notes);
+        self.report_recording_placement(
+            core,
+            result,
+            track_count,
+            interruption,
+            midi_notes,
+            midi_quantized,
+        );
     }
 
     fn report_recording_placement(
@@ -678,6 +778,7 @@ impl HirariAmeApp {
         track_count: usize,
         interruption: Option<String>,
         midi_notes: usize,
+        midi_quantized: bool,
     ) {
         match result {
             Ok(frames) => {
@@ -695,6 +796,9 @@ impl HirariAmeApp {
                         " · recorded {midi_notes} MIDI {}",
                         if midi_notes == 1 { "note" } else { "notes" }
                     ));
+                    if midi_quantized {
+                        message.push_str(" · notes quantized");
+                    }
                 }
                 self.set_transport_feedback(message);
             }
@@ -708,6 +812,9 @@ impl HirariAmeApp {
                         " · recorded {midi_notes} MIDI {}",
                         if midi_notes == 1 { "note" } else { "notes" }
                     ));
+                    if midi_quantized {
+                        status.push_str(" · notes quantized");
+                    }
                 }
                 if let Some(path) = core.recording_capture_spool_path() {
                     status.push_str(&format!(" · Take saved at {path}"));
@@ -1006,6 +1113,94 @@ mod tests {
     }
 
     #[test]
+    fn input_quantize_params_follow_snap_and_strength_cycler() {
+        assert_eq!(input_quantize_params(false, 16.0, 0), None);
+        assert_eq!(input_quantize_params(true, 16.0, 0), Some((0.25, 1.0)));
+        assert_eq!(input_quantize_params(true, 8.0, 2), Some((0.5, 0.5)));
+        // An out-of-range cycler index clamps to the weakest strength.
+        assert_eq!(input_quantize_params(true, 16.0, 99), Some((0.25, 0.25)));
+    }
+
+    #[test]
+    fn input_quantize_toggle_paints_and_recording_lands_quantized() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.show_genesis.set(false);
+        app.workspace_screen.set("MIDI".to_owned());
+        app.arrange_snap_division.set(16.0);
+        app.refresh_arrange_state(&core);
+        app.precount_bars.set(0);
+
+        let viewport = ame_ui::app::Viewport {
+            width: 1586,
+            height: 992,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+
+        // The toggle paints OFF by default (today's behavior) and a
+        // click flips the cell the commit path reads.
+        assert!(!harness.app().input_quantize_midi.get());
+        let toggle = harness
+            .find_button("IN Q OFF")
+            .expect("input quantize toggle must paint");
+        assert!(harness.click_button(toggle).unwrap());
+        assert!(harness.app().input_quantize_midi.get());
+        harness.refresh().unwrap();
+        assert!(harness.find_button("IN Q ON").is_some());
+
+        // Record one off-grid note (60ms into a 16th cell) through the
+        // transport MIDI-only path, with input quantize on at the
+        // default 100% strength.
+        let start = core.beats_to_samples(2.0);
+        core.set_playhead(start);
+        harness
+            .app_mut()
+            .start_transport_recording(&core, 0)
+            .expect("MIDI-armed transport recording must start");
+        assert!(core.midi_recording_active());
+        let packets = serde_json::json!([
+            {"source_unique_id": 7, "host_time": 1_000_000_000_u64, "data_hex": "b00100"},
+            {"source_unique_id": 7, "host_time": 1_060_000_000_u64, "data_hex": "903c5a"},
+            {"source_unique_id": 7, "host_time": 1_160_000_000_u64, "data_hex": "803c00"},
+        ])
+        .to_string();
+        core.append_midi_recording_input_json(&packets);
+        let depth_before = core.undo_depth();
+        harness.app_mut().finish_transport_recording(&core, None);
+        assert!(!core.midi_recording_active());
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("Recorded 1 MIDI note on 1 track · notes quantized")
+        );
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "quantized take lands in the same single undo step"
+        );
+
+        let sample_rate = core.get_sample_rate();
+        let played_start = start + (60_000_000.0 * sample_rate / 1_000_000_000.0).round() as u64;
+        let grid = core.beats_to_samples(0.25);
+        let target = ((played_start as f64 / grid as f64).round() * grid as f64) as u64;
+        assert_ne!(played_start % grid, 0, "fixture note must start off-grid");
+        let notes: Vec<hirari_core_bridge::project_contracts::MidiNoteContract> =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON must parse");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].track_id, midi);
+        assert_eq!(notes[0].pitch, 60);
+        assert_eq!(notes[0].start_sample, target);
+
+        core.undo();
+        assert_eq!(core.midi_notes_json(), "[]", "one undo removes the take");
+    }
+
+    #[test]
     fn precount_span_is_meter_true_for_three_four_and_six_eight() {
         // 4/4 unchanged: one bar at beat 12 spans 4 beats, two span 8.
         let four_four = [0.0f32, 4.0, 8.0, 12.0, 16.0];
@@ -1229,5 +1424,74 @@ mod tests {
             "refusal must name punch-out: {error}"
         );
         assert!(!core.recording_preview_active());
+    }
+
+    #[test]
+    fn punch_locator_range_beats_gates_on_enabled_and_both_points() {
+        let to_beats = |sample: u64| sample as f64 / 1000.0;
+        // Enabled with an ordered pair: segment spans punch-in..out.
+        assert_eq!(
+            punch_locator_range_beats(true, Some(4000), Some(8000), to_beats),
+            Some((4.0, 8.0))
+        );
+        // Disabled punch never paints, even with both points set.
+        assert_eq!(
+            punch_locator_range_beats(false, Some(4000), Some(8000), to_beats),
+            None
+        );
+        // Either point missing: no segment.
+        assert_eq!(
+            punch_locator_range_beats(true, None, Some(8000), to_beats),
+            None
+        );
+        assert_eq!(
+            punch_locator_range_beats(true, Some(4000), None, to_beats),
+            None
+        );
+        assert_eq!(punch_locator_range_beats(true, None, None, to_beats), None);
+        // Empty or inverted pairs paint nothing.
+        assert_eq!(
+            punch_locator_range_beats(true, Some(4000), Some(4000), to_beats),
+            None
+        );
+        assert_eq!(
+            punch_locator_range_beats(true, Some(8000), Some(4000), to_beats),
+            None
+        );
+        // A conversion that yields non-finite beats paints nothing.
+        assert_eq!(
+            punch_locator_range_beats(true, Some(4000), Some(8000), |_| f64::NAN),
+            None
+        );
+    }
+
+    #[test]
+    fn punch_locator_range_reads_core_and_coexists_with_cycle() {
+        let (_app, core, _track) = punch_recording_app();
+        // Unset punch: no segment.
+        assert_eq!(punch_locator_range(&core), None);
+
+        // Cycle 6..10 beats behind punch 4..8 beats: the overlap must
+        // not suppress either range — punch paints from its own
+        // getters while the cycle brace keeps its own.
+        assert!(core.set_cycle_range(
+            core.beats_to_samples(6.0),
+            core.beats_to_samples(10.0),
+            true
+        ));
+        assert!(core.set_punch_points(
+            Some(core.beats_to_samples(4.0)),
+            Some(core.beats_to_samples(8.0)),
+            true
+        ));
+        let (start, end) = punch_locator_range(&core).expect("enabled punch segment");
+        assert!((start - 4.0).abs() < 1e-6, "punch-in beat: {start}");
+        assert!((end - 8.0).abs() < 1e-6, "punch-out beat: {end}");
+        assert!((core.samples_to_beats(core.cycle_start_sample()) - 6.0).abs() < 1e-6);
+        assert!((core.samples_to_beats(core.cycle_end_sample()) - 10.0).abs() < 1e-6);
+
+        // Points stay set but punch disabled: today's bare ruler.
+        assert!(core.set_punch_points(core.punch_start_sample(), core.punch_end_sample(), false));
+        assert_eq!(punch_locator_range(&core), None);
     }
 }
