@@ -6,7 +6,9 @@ pub unsafe extern "C" fn hirari_engine_block_set_config_transition(
     transition: u8,
 ) {
     if let Some(state) = block(state) {
-        state.config_transition.store(transition != 0, Ordering::Release);
+        state
+            .config_transition
+            .store(transition != 0, Ordering::Release);
     }
 }
 
@@ -145,6 +147,9 @@ pub unsafe extern "C" fn hirari_engine_block_create(
         destinations: destinations_ptr.cast(),
         graph_ids: graph_ids_ptr.cast(),
         process_order: process_order_ptr.cast(),
+        live_midi: Mutex::new(LiveMidiQueue::new()),
+        live_midi_pending: AtomicU32::new(0),
+        live_midi_dropped: AtomicU64::new(0),
     }))
     .cast()
 }
@@ -160,10 +165,7 @@ pub unsafe extern "C" fn hirari_engine_block_destroy(state: *mut c_void) {
     unsafe {
         hirari_midi_buffer_destroy(state.block_midi);
         drop(Box::from_raw(state.fallback_notes));
-        drop(Box::from_raw(slice::from_raw_parts_mut(
-            state.telemetry,
-            2,
-        )));
+        drop(Box::from_raw(slice::from_raw_parts_mut(state.telemetry, 2)));
         drop(Box::from_raw(slice::from_raw_parts_mut(
             state.telemetry_ids,
             MAX_TRACKS,

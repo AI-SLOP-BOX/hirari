@@ -28,10 +28,9 @@ use crate::audio_buffer_ops::{
 };
 use crate::audio_test_tone::hirari_audio_test_tone_render;
 use crate::bounce_driver::{
-    hirari_bounce_offline_active, hirari_bounce_offline_blocks,
-    hirari_bounce_offline_thread, hirari_bounce_include_inserts, hirari_bounce_pre_fader,
-    hirari_bounce_recording_reserved, hirari_bounce_target_active, hirari_bounce_target_id,
-    hirari_callback_thread_token,
+    hirari_bounce_include_inserts, hirari_bounce_offline_active, hirari_bounce_offline_blocks,
+    hirari_bounce_offline_thread, hirari_bounce_pre_fader, hirari_bounce_recording_reserved,
+    hirari_bounce_target_active, hirari_bounce_target_id, hirari_callback_thread_token,
 };
 use crate::bus_audio::{
     hirari_bus_audio_accumulate, hirari_bus_audio_read, hirari_bus_audio_replace_post,
@@ -51,13 +50,15 @@ use crate::control_room_runtime::{
     hirari_control_room_active_cue_gain, hirari_control_room_active_cue_output,
     hirari_control_room_is_cue_bus, hirari_control_room_process_monitor_state,
 };
-use crate::engine_input_block::{hirari_input_blocks_take_monitor, hirari_input_blocks_take_talkback};
-use crate::engine_rings::{hirari_engine_command_ring_pop, CommandRecord, EngineRings};
 use crate::engine_clock::{hirari_engine_chunk_plan, CHUNK_RESTART_PLAYHEAD};
+use crate::engine_input_block::{
+    hirari_input_blocks_take_monitor, hirari_input_blocks_take_talkback,
+};
+use crate::engine_rings::{hirari_engine_command_ring_pop, CommandRecord, EngineRings};
 use crate::engine_track::{
-    hirari_track_end_edit, hirari_track_prepare,
-    hirari_track_record_state, hirari_track_storage, hirari_track_type_byte,
-    STORAGE_ARTICULATION, STORAGE_BUS_STATE, STORAGE_PLUGIN_MIDI, STORAGE_RUNTIME, STORAGE_STRIP,
+    hirari_track_end_edit, hirari_track_prepare, hirari_track_record_state, hirari_track_storage,
+    hirari_track_type_byte, STORAGE_ARTICULATION, STORAGE_BUS_STATE, STORAGE_PLUGIN_MIDI,
+    STORAGE_RUNTIME, STORAGE_STRIP,
 };
 use crate::engine_track_table::{hirari_engine_track_count, hirari_engine_track_ptrs};
 use crate::forensic_scratchpad::hirari_forensic_scratchpad_reset;
@@ -105,10 +106,12 @@ use crate::track_midi_articulation::{
     TimedKeySwitchOutput,
 };
 use crate::track_runtime::{self, hirari_track_runtime_set_muted, TrackRuntime};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// `HirariUnifiedEngine::kMaxTracks`, and the width of one metering payload.
 const MAX_TRACKS: usize = 256;
@@ -242,8 +245,63 @@ impl<'a> View<'a> {
     /// The id-indexed track map the published snapshot carries, or null when the
     /// window was handed over without one.
     fn track_id(self, id: u32) -> *mut c_void {
-        self.map.get(id as usize).copied().unwrap_or(ptr::null_mut())
+        self.map
+            .get(id as usize)
+            .copied()
+            .unwrap_or(ptr::null_mut())
     }
+}
+
+/// Cap on the live-MIDI audition queue: one UI poll burst of playing
+/// cannot approach it, and a stuck consumer degrades to drop-oldest
+/// rather than unbounded growth.
+pub(crate) const LIVE_MIDI_QUEUE_CAPACITY: usize = 1024;
+
+/// One live channel-voice message addressed to a track: the wire shape
+/// (`status, data1[, data2]`) a CoreMIDI packet carries, before the
+/// articulation expansion a timeline note receives at staging.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveMidiEvent {
+    track_id: u32,
+    len: u8,
+    data: [u8; 3],
+}
+
+/// Bounded FIFO behind [`EngineBlockState::live_midi`]. Entries are
+/// preallocated to capacity at creation, so a push within the cap (and
+/// the drop-oldest pop that precedes an over-cap push) never allocates.
+pub(crate) struct LiveMidiQueue {
+    entries: VecDeque<LiveMidiEvent>,
+    dropped: u64,
+}
+
+impl LiveMidiQueue {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(LIVE_MIDI_QUEUE_CAPACITY),
+            dropped: 0,
+        }
+    }
+}
+
+/// Whether `data` is one well-formed channel-voice message: notes,
+/// pitchbend, control change and aftertouch are three bytes with both
+/// data bytes below 0x80; program change and channel pressure are two.
+/// System-voice and malformed bytes are refused at enqueue, never at
+/// drain, so the callback only ever expands valid messages.
+pub(crate) fn live_midi_message_valid(data: &[u8]) -> bool {
+    let Some(&status) = data.first() else {
+        return false;
+    };
+    if !(0x80..=0xef).contains(&status) {
+        return false;
+    }
+    let data_len = if matches!(status & 0xf0, 0xc0 | 0xd0) {
+        1
+    } else {
+        2
+    };
+    data.len() == data_len + 1 && data[1..].iter().all(|byte| *byte < 0x80)
 }
 
 pub struct EngineBlockState {
@@ -319,6 +377,24 @@ pub struct EngineBlockState {
     destinations: *mut [RoutingTrackDestination; MAX_TRACKS],
     graph_ids: *mut [u32; MAX_TRACKS],
     process_order: *mut [u32; MAX_GRAPH_NODES],
+    /// Live-MIDI audition sink (round-15 P1-1): external channel
+    /// messages enqueued from the control/UI thread, drained by the
+    /// audio callback in staging. Threading: the mutex is taken only
+    /// to push one entry or to swap the whole deque out
+    /// (`mem::take`), mirroring the master meter's LRA ring precedent
+    /// — the callback never holds it while expanding messages into
+    /// track buffers, and the atomic pending count below lets the
+    /// callback (and the stopped-priming check) skip the lock entirely
+    /// when nothing is queued. Over-cap pushes drop the oldest entry
+    /// and count it; the callback is never blocked behind allocation
+    /// because the queue is preallocated to capacity.
+    live_midi: Mutex<LiveMidiQueue>,
+    /// Queue length mirrored under the queue lock, so the callback's
+    /// fast path and the head's stopped-priming widening read it
+    /// without taking the lock.
+    live_midi_pending: AtomicU32,
+    /// Entries evicted by the drop-oldest cap, for diagnostics/tests.
+    live_midi_dropped: AtomicU64,
 }
 
 // The handles belong to one engine, and only its serialized audio callback and
@@ -339,11 +415,11 @@ pub(crate) fn request_live_midi_reconciliation(state: *const c_void) {
 pub(crate) fn request_track_midi_chase(state: *const c_void, runtime: *mut c_void) {
     if let (Some(state), Some(runtime)) = (block(state), track_runtime::runtime(runtime)) {
         runtime.request_midi_chase();
-        state.pending_track_midi_chase.store(true, Ordering::Release);
+        state
+            .pending_track_midi_chase
+            .store(true, Ordering::Release);
     }
 }
-
-
 
 /// The one-block context the playback clock's two callbacks need.
 #[derive(Clone, Copy)]
@@ -367,10 +443,9 @@ unsafe extern "C" fn stage_note(
     offset: u64,
     note_off: u8,
 ) {
-    let (Some(stage), Some(note)) = (
-        unsafe { opaque.cast::<MidiStage>().as_ref() },
-        unsafe { raw.as_ref() },
-    ) else {
+    let (Some(stage), Some(note)) = (unsafe { opaque.cast::<MidiStage>().as_ref() }, unsafe {
+        raw.as_ref()
+    }) else {
         return;
     };
     let state = unsafe { &*stage.state };
@@ -382,10 +457,13 @@ unsafe extern "C" fn stage_note(
     }
     if note_off != 0 {
         let held = state.held_note(note.midi_channel, note.pitch);
-        if !held.is_null() && unsafe { *held } > 0
+        if !held.is_null()
+            && unsafe { *held } > 0
             && unsafe { hirari_midi_buffer_remaining_capacity(state.block_midi) } > 0
         {
-            unsafe { hirari_midi_buffer_add_note_off(state.block_midi, channel, note.pitch, offset) };
+            unsafe {
+                hirari_midi_buffer_add_note_off(state.block_midi, channel, note.pitch, offset)
+            };
             unsafe { *held -= 1 };
         }
         return;
@@ -393,7 +471,12 @@ unsafe extern "C" fn stage_note(
     if unsafe { hirari_midi_buffer_remaining_capacity(state.block_midi) } > 0 {
         unsafe {
             hirari_midi_buffer_add_note_on(
-                state.block_midi, channel, note.pitch, note.velocity, offset, 0,
+                state.block_midi,
+                channel,
+                note.pitch,
+                note.velocity,
+                offset,
+                0,
             )
         };
         let held = state.held_note(note.midi_channel, note.pitch);
@@ -464,7 +547,10 @@ impl FreezePlayback<'_> {
             crate::engine_session::H_ENGINE_BLOCK,
         ))?;
         let store = unsafe {
-            state.midi_snapshots.cast::<crate::midi_note_edit::MidiSnapshotStore>().as_ref()
+            state
+                .midi_snapshots
+                .cast::<crate::midi_note_edit::MidiSnapshotStore>()
+                .as_ref()
         }?;
         Some(Self {
             state,
@@ -501,11 +587,16 @@ impl FreezePlayback<'_> {
             playhead,
         };
         let end = playhead + u64::from(frames);
-        self.notes.schedule(playhead..end, crate::midi_note_edit::MidiChase::None, 1, |note, offset, off| {
-            if note.track_id == self.track_id {
-                stage.track_note(self.track, note, offset, off);
-            }
-        });
+        self.notes.schedule(
+            playhead..end,
+            crate::midi_note_edit::MidiChase::None,
+            1,
+            |note, offset, off| {
+                if note.track_id == self.track_id {
+                    stage.track_note(self.track, note, offset, off);
+                }
+            },
+        );
     }
 }
 

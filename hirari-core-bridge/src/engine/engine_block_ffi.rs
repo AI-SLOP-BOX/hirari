@@ -22,7 +22,16 @@ pub unsafe extern "C" fn hirari_engine_block_begin(
         return 0;
     };
     let tracks = state.pin_tracks();
-    unsafe { begin_block(state, output, off, frames, frames_out, EngineBlockState::view(tracks.as_ref())) }
+    unsafe {
+        begin_block(
+            state,
+            output,
+            off,
+            frames,
+            frames_out,
+            EngineBlockState::view(tracks.as_ref()),
+        )
+    }
 }
 
 unsafe fn begin_block(
@@ -74,11 +83,16 @@ unsafe fn begin_block(
         return 0;
     }
     hirari_forensic_scratchpad_reset();
-    let mut playhead = state.render_playhead(offline_thread).load(Ordering::Relaxed);
+    let mut playhead = state
+        .render_playhead(offline_thread)
+        .load(Ordering::Relaxed);
     if !offline_thread {
         let cycle_start = state.cycle_start.load(Ordering::Acquire);
         let cycle_end = state.cycle_end.load(Ordering::Acquire);
-        if state.loop_enabled.load(Ordering::Acquire) && cycle_end > cycle_start && playhead >= cycle_end {
+        if state.loop_enabled.load(Ordering::Acquire)
+            && cycle_end > cycle_start
+            && playhead >= cycle_end
+        {
             playhead = cycle_start;
             state.playhead.store(cycle_start, Ordering::Relaxed);
         }
@@ -105,14 +119,18 @@ unsafe fn begin_block(
     }
     state.drain_commands(view.generation, view);
     // Keep the device callback primed while stopped, but do not traverse the
-    // full graph unless a preview voice, a panic or an offline render owns the
-    // path. Commands drain first so fader, pan, mute and solo edits stay
-    // visible immediately while stopped.
+    // full graph unless a preview voice, a panic, pending live audition
+    // MIDI or an offline render owns the path. Commands drain first so
+    // fader, pan, mute and solo edits stay visible immediately while
+    // stopped. The live-audition widening primes the same graph path a
+    // test tone does; timeline staging stays inactive while stopped
+    // (`playback_active` false), so only the queued live messages sound.
     let playing = offline_thread || state.playing.load(Ordering::Acquire);
     if !playing
         && !state.test_tone.load(Ordering::Relaxed)
         && !hirari_preview_sampler_is_active(state.preview_sampler)
         && !hirari_midi_playback_panic_pending(state.midi_clock)
+        && !state.has_pending_live_midi()
     {
         EngineBlockState::clear_window(planes, channel_count, off, frames as usize);
         return 0;
@@ -124,13 +142,7 @@ unsafe fn begin_block(
         state.range_overflow.store(true, Ordering::Release);
         return 0;
     }
-    state.stage_midi(
-        frames,
-        playhead,
-        sample_rate.max(1.0),
-        playing,
-        view,
-    );
+    state.stage_midi(frames, playhead, sample_rate.max(1.0), playing, view);
     let Some((left, right, _, _)) = state.window(output, off as u32, frames) else {
         return 0;
     };
@@ -188,10 +200,24 @@ pub unsafe extern "C" fn hirari_engine_block_finish(
         return;
     };
     let tracks = state.pin_tracks();
-    unsafe { finish_block(state, output, off, frames, EngineBlockState::view(tracks.as_ref())) };
+    unsafe {
+        finish_block(
+            state,
+            output,
+            off,
+            frames,
+            EngineBlockState::view(tracks.as_ref()),
+        )
+    };
 }
 
-unsafe fn finish_block(state: &EngineBlockState, output: *mut c_void, off: u32, frames: u32, view: View<'_>) {
+unsafe fn finish_block(
+    state: &EngineBlockState,
+    output: *mut c_void,
+    off: u32,
+    frames: u32,
+    view: View<'_>,
+) {
     let Some((left, right, planes, channel_count)) = state.window(output, off, frames) else {
         return;
     };
@@ -262,10 +288,24 @@ pub unsafe extern "C" fn hirari_engine_block_route(
         return;
     };
     let tracks = state.pin_tracks();
-    unsafe { route_block(state, output, off, frames, EngineBlockState::view(tracks.as_ref())) };
+    unsafe {
+        route_block(
+            state,
+            output,
+            off,
+            frames,
+            EngineBlockState::view(tracks.as_ref()),
+        )
+    };
 }
 
-unsafe fn route_block(state: &EngineBlockState, output: *mut c_void, off: u32, frames: u32, view: View<'_>) {
+unsafe fn route_block(
+    state: &EngineBlockState,
+    output: *mut c_void,
+    off: u32,
+    frames: u32,
+    view: View<'_>,
+) {
     let Some((master_left, master_right, _, _)) = state.window(output, off, frames) else {
         return;
     };
@@ -376,10 +416,7 @@ pub unsafe extern "C" fn hirari_engine_block_set_playhead(state: *mut c_void, pl
 
 /// The bounce worker sets its private clock and reconciles MIDI at both
 /// handoffs because the live and offline graph share the same voices.
-pub(crate) unsafe fn hirari_engine_block_set_offline_playhead(
-    state: *mut c_void,
-    playhead: u64,
-) {
+pub(crate) unsafe fn hirari_engine_block_set_offline_playhead(state: *mut c_void, playhead: u64) {
     if let Some(state) = block(state) {
         state.offline_playhead.store(playhead, Ordering::Relaxed);
         hirari_midi_playback_request_panic(state.midi_clock);
@@ -426,9 +463,7 @@ pub unsafe extern "C" fn hirari_engine_block_loop_enabled(state: *const c_void) 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_block_set_loop(state: *mut c_void, enabled: u8) {
     if let Some(state) = block(state) {
-        state
-            .loop_enabled
-            .store(enabled != 0, Ordering::Release);
+        state.loop_enabled.store(enabled != 0, Ordering::Release);
     }
 }
 
@@ -479,6 +514,51 @@ pub unsafe extern "C" fn hirari_engine_block_set_test_tone(state: *mut c_void, e
     }
 }
 
+/// Enqueues one live channel-voice message (notes, pitchbend, control
+/// change, aftertouch, program change) for a track's audition input.
+/// The message drains into the track's MIDI input at the next staged
+/// block — after that block's head clear, so it cannot be erased by
+/// it — and primes the graph while the transport is stopped. Invalid
+/// messages and a zero track id are refused. Returns 1 when queued.
+///
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`]
+/// and `data` must hold `len` readable bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_enqueue_live_midi(
+    state: *mut c_void,
+    track_id: u32,
+    data: *const u8,
+    len: u32,
+) -> u8 {
+    let Some(state) = block(state) else {
+        return 0;
+    };
+    if data.is_null() || len == 0 || len > 3 {
+        return 0;
+    }
+    let bytes = unsafe { slice::from_raw_parts(data, len as usize) };
+    u8::from(state.enqueue_live_midi(track_id, bytes))
+}
+
+/// Live audition messages currently queued for the next block.
+///
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`].
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_live_midi_pending(state: *const c_void) -> u32 {
+    block(state).map_or(0, |state| state.live_midi_pending_count())
+}
+
+/// Live audition messages evicted by the queue's drop-oldest cap.
+///
+/// # Safety
+/// `state` must be null or a pointer from [`hirari_engine_block_create`].
+#[no_mangle]
+pub unsafe extern "C" fn hirari_engine_block_live_midi_dropped(state: *const c_void) -> u64 {
+    block(state).map_or(0, |state| state.live_midi_dropped_count())
+}
+
 /// # Safety
 /// `state` must be null or a pointer from [`hirari_engine_block_create`].
 #[no_mangle]
@@ -502,9 +582,7 @@ pub unsafe extern "C" fn hirari_engine_block_generation(state: *const c_void) ->
 /// `state` must be null or a pointer from [`hirari_engine_block_create`].
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_block_bump_generation(state: *mut c_void) -> u64 {
-    block(state).map_or(0, |state| {
-        state.generation.fetch_add(1, Ordering::AcqRel)
-    })
+    block(state).map_or(0, |state| state.generation.fetch_add(1, Ordering::AcqRel))
 }
 
 /// The sample rate the graph was last prepared for.
@@ -513,8 +591,9 @@ pub unsafe extern "C" fn hirari_engine_block_bump_generation(state: *mut c_void)
 /// `state` must be null or a pointer from [`hirari_engine_block_create`].
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_block_device_sample_rate(state: *const c_void) -> f64 {
-    block(state)
-        .map_or(0.0, |state| f64::from_bits(state.device_sample_rate.load(Ordering::Acquire)))
+    block(state).map_or(0.0, |state| {
+        f64::from_bits(state.device_sample_rate.load(Ordering::Acquire))
+    })
 }
 
 /// The block size the graph was last prepared for.
@@ -541,7 +620,9 @@ pub unsafe extern "C" fn hirari_engine_block_set_device_format(
         state
             .device_sample_rate
             .store(sample_rate.to_bits(), Ordering::Release);
-        state.device_block_frames.store(block_frames, Ordering::Release);
+        state
+            .device_block_frames
+            .store(block_frames, Ordering::Release);
     }
 }
 
@@ -560,7 +641,9 @@ pub unsafe extern "C" fn hirari_engine_block_layout_revision(state: *const c_voi
 /// `state` must be null or a pointer from [`hirari_engine_block_create`].
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_block_master_gain(state: *const c_void) -> f32 {
-    block(state).map_or(1.0, |state| f32::from_bits(state.master_gain.load(Ordering::Acquire)))
+    block(state).map_or(1.0, |state| {
+        f32::from_bits(state.master_gain.load(Ordering::Acquire))
+    })
 }
 
 /// # Safety
@@ -585,9 +668,7 @@ pub unsafe extern "C" fn hirari_engine_block_set_auto_record_mode(state: *mut c_
 /// `state` must be null or a pointer from [`hirari_engine_block_create`].
 #[no_mangle]
 pub unsafe extern "C" fn hirari_engine_block_is_shutdown(state: *const c_void) -> u8 {
-    block(state).map_or(0, |state| {
-        u8::from(state.shutdown.load(Ordering::Acquire))
-    })
+    block(state).map_or(0, |state| u8::from(state.shutdown.load(Ordering::Acquire)))
 }
 
 /// Sets the shutdown flag and reports whether it was already set, so a second

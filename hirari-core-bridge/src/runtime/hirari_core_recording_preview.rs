@@ -627,8 +627,11 @@ struct MidiRecordingPacket {
 
 #[derive(Clone, Copy)]
 struct MidiRecordingOpenNote {
-    start_sample: u64,
-    start_elapsed_samples: u64,
+    /// Folded timeline position of the note-on: its absolute sample
+    /// without a cycle, its cycle-mapped sample with one.
+    mapped_start_sample: u64,
+    /// Unwrapped pass the note-on belongs to (0 without a cycle).
+    pass_index: u64,
     velocity: u8,
 }
 
@@ -650,21 +653,43 @@ struct MidiRecordingOpenNote {
 /// undo transaction at stop. An empty capture commits nothing and
 /// records no undo entry. Punch mirrors the audio capture session:
 /// note-ons before `punch_in` are dropped, capture auto-stops at
-/// `punch_out`, and note lengths clamp at `punch_out`. Cycle looping
-/// is single-pass in v1 — with a cycle punch-out the take ends at the
-/// cycle end instead of wrapping into further passes (the audio
-/// path's per-pass take lanes are a future MIDI note).
+/// `punch_out`, and note lengths clamp at `punch_out`.
 ///
-/// Live audition (hearing external notes through the armed track's
-/// instrument while not recording) is deliberately not wired here:
-/// the engine exposes no control-side live-note injection — each
-/// track's MIDI input buffer is cleared at every block head and
-/// filled only from the timeline snapshot during staging, and a
-/// stopped transport declines the block before the graph runs. A
-/// future engine live-MIDI queue drained in staging (plus priming
-/// while stopped) is the seam that would let this feed fan out to
-/// the monitor-selected track; until then the CoreMIDI drain stays
-/// with recording (above) or the learn panel.
+/// Cycle recording folds every pass back onto the cycle span, mirroring
+/// the audio batch's pass split (`place_recording_cycle_takes`): the
+/// first pass keeps the segment from the record start to the cycle end
+/// at its played positions, and each later pass lands at
+/// `cycle_start + (position - cycle_end) % cycle_len`. Pass boundaries
+/// are tracked on the unwrapped sample position (`start_sample +
+/// elapsed`), never on transport playhead reads, so a wrap can neither
+/// stall nor double-count a pass. Punch applies per pass in folded
+/// coordinates: pre-punch-in notes drop on every pass, lengths clamp at
+/// `punch_out`, and notes still open at a pass boundary close at the
+/// pass end instead of bleeding into the next pass. With a cycle,
+/// punch-out never auto-stops the take — recording runs until transport
+/// stop (Cubase behavior); without a cycle, punch-out auto-stops as
+/// before.
+///
+/// All passes land in the single track-scoped lane (`region_id` 0) in
+/// the one commit transaction. Limitation: the comp registry is
+/// audio-region based (`apply_comping_audio_masks` requires layout
+/// audio regions, and the arrange canvas excludes MIDI clips from comp
+/// lanes), so MIDI passes overlap on the cycle span instead of becoming
+/// comp takes; per-pass separation is the folded note groups plus the
+/// reported pass count, and one undo removes every pass.
+///
+/// Live audition (hearing external notes through a track's instrument
+/// while not recording) is wired since round-15 P1-1: the engine
+/// block owns a bounded live-MIDI queue drained in staging — after
+/// the block-head clear and after timeline staging, so a queued
+/// message survives the clear and expands through the same
+/// articulation note path as a timeline note — and pending live MIDI
+/// primes the graph while the transport is stopped.
+/// [`HirariCore::feed_live_midi_audition_json`] is the control-side
+/// feed; the UI transport poll is its single drainer when neither a
+/// MIDI recording nor the learn panel owns the CoreMIDI stream
+/// (their arbitration above is unchanged), and the wrapper refuses
+/// messages the track's input-monitor mode does not admit.
 pub(crate) struct MidiRecordingSession {
     track_ids: Vec<u32>,
     start_sample: u64,
@@ -677,6 +702,13 @@ pub(crate) struct MidiRecordingSession {
     last_host_time: u64,
     punch_in: Option<u64>,
     punch_out: Option<u64>,
+    /// Enabled cycle `(start, end)` in samples, normalized at start
+    /// (ordered, record start before the end). `None` is the legacy
+    /// single-pass session.
+    cycle_range: Option<(u64, u64)>,
+    /// Elapsed samples of the most recently fed packet, for
+    /// pass-boundary crossing detection between packets.
+    last_elapsed_samples: u64,
     active: bool,
     auto_stop_requested: bool,
     running_status: HashMap<i32, Option<u8>>,
@@ -719,7 +751,62 @@ impl MidiRecordingSession {
         }
     }
 
-    fn end_note(&mut self, source_id: i32, channel: u8, pitch: u8, end_elapsed_samples: u64) {
+    /// Unwrapped pass index for an absolute sample: pass 0 runs from
+    /// the record start to the cycle end, later passes span one cycle
+    /// each. Without a cycle everything is pass 0.
+    fn pass_index_of(&self, absolute_sample: u64) -> u64 {
+        match self.cycle_range {
+            Some((cycle_start, cycle_end)) if absolute_sample >= cycle_end => {
+                1 + (absolute_sample - cycle_end) / (cycle_end - cycle_start)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Folded timeline position of an absolute sample: identity before
+    /// the cycle end (so the first pass keeps a pre-cycle segment at its
+    /// played positions, like the audio batch's first take), modulo the
+    /// cycle span afterwards.
+    fn mapped_position(&self, absolute_sample: u64) -> u64 {
+        match self.cycle_range {
+            Some((cycle_start, cycle_end)) if absolute_sample >= cycle_end => {
+                cycle_start + (absolute_sample - cycle_end) % (cycle_end - cycle_start)
+            }
+            _ => absolute_sample,
+        }
+    }
+
+    /// Mapped end a note may reach: the pass end (the cycle end, or
+    /// unbounded without a cycle), clamped at `punch_out` when set.
+    fn end_limit(&self) -> u64 {
+        let pass_end = self.cycle_range.map_or(u64::MAX, |(_, end)| end);
+        self.punch_out
+            .map_or(pass_end, |punch_out| pass_end.min(punch_out))
+    }
+
+    /// Mapped end for a note closed by an event at `event_absolute`:
+    /// events from a later pass close the note at its own pass limit.
+    fn mapped_end_for(&self, note: &MidiRecordingOpenNote, event_absolute: u64) -> u64 {
+        let limit = self.end_limit();
+        if self.pass_index_of(event_absolute) > note.pass_index {
+            return limit;
+        }
+        self.mapped_position(event_absolute).min(limit)
+    }
+
+    /// Passes elapsed up to an unwrapped stop sample: 1 without a cycle,
+    /// otherwise one per started pass (a stop exactly on a boundary
+    /// still belongs to the pass it completes).
+    fn passes_elapsed_at(&self, stop_absolute: u64) -> u64 {
+        match self.cycle_range {
+            Some((cycle_start, cycle_end)) if stop_absolute > cycle_end => {
+                2 + (stop_absolute - 1 - cycle_end) / (cycle_end - cycle_start)
+            }
+            _ => 1,
+        }
+    }
+
+    fn end_note(&mut self, source_id: i32, channel: u8, pitch: u8, end_absolute_sample: u64) {
         let key = (source_id, channel, pitch);
         let Some(note) = self.open_notes.get_mut(&key).and_then(|queue| queue.pop_front())
         else {
@@ -728,30 +815,20 @@ impl MidiRecordingSession {
         if self.open_notes.get(&key).is_some_and(|queue| queue.is_empty()) {
             self.open_notes.remove(&key);
         }
-        let end_elapsed = match self.punch_out {
-            Some(punch_out) if punch_out > self.start_sample => {
-                end_elapsed_samples.min(punch_out - self.start_sample)
-            }
-            _ => end_elapsed_samples,
-        };
-        let length_samples = end_elapsed
-            .saturating_sub(note.start_elapsed_samples)
+        let length_samples = self
+            .mapped_end_for(&note, end_absolute_sample)
+            .saturating_sub(note.mapped_start_sample)
             .max(1);
         self.push_completed(channel, pitch, note, length_samples);
     }
 
-    fn finish_open_notes(&mut self, stop_elapsed_samples: u64) {
+    fn finish_open_notes(&mut self, stop_absolute_sample: u64) {
         let open = std::mem::take(&mut self.open_notes);
         for ((_, channel, pitch), queue) in open {
             for note in queue {
-                let end_elapsed = match self.punch_out {
-                    Some(punch_out) if punch_out > self.start_sample => {
-                        stop_elapsed_samples.min(punch_out - self.start_sample)
-                    }
-                    _ => stop_elapsed_samples,
-                };
-                let length_samples = end_elapsed
-                    .saturating_sub(note.start_elapsed_samples)
+                let length_samples = self
+                    .mapped_end_for(&note, stop_absolute_sample)
+                    .saturating_sub(note.mapped_start_sample)
                     .max(1);
                 self.push_completed(channel, pitch, note, length_samples);
             }
@@ -773,7 +850,7 @@ impl MidiRecordingSession {
                 midi_channel: channel,
                 articulation: 0,
                 velocity: note.velocity.clamp(1, 127),
-                start_sample: note.start_sample,
+                start_sample: note.mapped_start_sample,
                 length_samples: length_samples.max(1),
                 lyric: String::new(),
                 phoneme: String::new(),
@@ -860,6 +937,89 @@ fn decode_midi_recording_messages(
     events
 }
 
+/// One raw channel-voice message for live audition: the wire bytes as
+/// fed to the engine queue (notes, pitchbend, control change,
+/// aftertouch, program change). Unlike the recording decoder above,
+/// audition forwards every channel message, not only notes.
+#[derive(Clone, Copy)]
+struct LiveAuditionMessage {
+    len: u8,
+    data: [u8; 3],
+}
+
+/// Decodes channel-voice messages from one packet for live audition,
+/// mirroring [`decode_midi_recording_messages`]' running-status
+/// handling. System bytes are skipped; a split message at the packet
+/// tail is dropped (the host packetizes whole messages in practice).
+fn decode_live_audition_messages(
+    data_hex: &str,
+    running_status: &mut Option<u8>,
+) -> Vec<LiveAuditionMessage> {
+    let bytes = data_hex
+        .as_bytes()
+        .chunks_exact(2)
+        .filter_map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some(((high << 4) | low) as u8)
+        })
+        .collect::<Vec<_>>();
+    let mut events = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte >= 0xf8 {
+            index += 1;
+            continue;
+        }
+        if byte >= 0x80 {
+            if byte >= 0xf0 {
+                *running_status = None;
+                index += 1;
+                while index < bytes.len() && bytes[index] < 0x80 {
+                    index += 1;
+                }
+                continue;
+            }
+            *running_status = Some(byte);
+            index += 1;
+            continue;
+        }
+        let Some(status) = *running_status else {
+            index += 1;
+            continue;
+        };
+        let kind = status & 0xf0;
+        let data_len = if matches!(kind, 0xc0 | 0xd0) { 1 } else { 2 };
+        if index + data_len > bytes.len() {
+            break;
+        }
+        let data1 = bytes[index];
+        let data2 = if data_len == 2 { bytes[index + 1] } else { 0 };
+        if data1 < 128 && data2 < 128 {
+            events.push(LiveAuditionMessage {
+                len: (data_len + 1) as u8,
+                data: [status, data1, data2],
+            });
+        }
+        index += data_len;
+    }
+    events
+}
+
+/// Running status kept across audition feed calls, per
+/// `(core, source)`: the live input stream is long-lived, so a
+/// running-status packet sequence may span UI poll ticks. Keyed by
+/// the core's address the way the UI shell's seen-scene table is.
+/// Entries for retired cores are reaped when a new core reuses the
+/// slot only by overwrite — a stale entry is inert because its key
+/// no longer matches any live core's address check below.
+thread_local! {
+    static LIVE_AUDITION_RUNNING_STATUS: std::cell::RefCell<
+        HashMap<(usize, i32), Option<u8>>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
 /// Input-quantize math for a captured take, mirroring
 /// `quantize_track_midi` exactly (round-to-nearest grid target, then
 /// move `strength` of the way there; lengths unchanged) so recording
@@ -900,11 +1060,12 @@ fn midi_recording_error_json(code: &str, message: &str, track_id: u32) -> String
 }
 
 impl HirariCore {
-    /// `(type, locked, frozen)` for one track from the live layout, or
-    /// `None` when the track does not exist. There is no track-level
-    /// locked flag in the layout today; `frozen` is the track edit
-    /// lock, and a future `locked` layout field is honored if present.
-    fn midi_recording_layout_track(&self, track_id: u32) -> Option<(String, bool, bool)> {
+    /// `(type, locked, frozen, record_armed)` for one track from the
+    /// live layout, or `None` when the track does not exist. There is
+    /// no track-level locked flag in the layout today; `frozen` is the
+    /// track edit lock, and a future `locked` layout field is honored
+    /// if present.
+    fn midi_recording_layout_track(&self, track_id: u32) -> Option<(String, bool, bool, bool)> {
         let layout: serde_json::Value =
             serde_json::from_str(&self.get_project_layout_json()).ok()?;
         let tracks = match &layout {
@@ -931,6 +1092,10 @@ impl HirariCore {
                 .get("frozen")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
+            track
+                .get("record_armed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
         ))
     }
 
@@ -940,6 +1105,7 @@ impl HirariCore {
         start_sample: u64,
         punch_in: Option<u64>,
         punch_out: Option<u64>,
+        cycle_range: Option<(u64, u64)>,
     ) -> Result<(), (&'static str, String)> {
         if track_ids.is_empty()
             || track_ids.len() > 32
@@ -969,8 +1135,13 @@ impl HirariCore {
                 "MIDI punch-out is at or before the record start".to_owned(),
             ));
         }
+        // Cycle normalization mirrors the audio batch gate: an ordered
+        // range the record start has not already passed enables cycling;
+        // anything else is a plain single-pass session.
+        let cycle_range =
+            cycle_range.filter(|(start, end)| start < end && start_sample < *end);
         for &track_id in track_ids {
-            let Some((track_type, locked, frozen)) =
+            let Some((track_type, locked, frozen, _record_armed)) =
                 self.midi_recording_layout_track(track_id)
             else {
                 return Err((
@@ -1044,6 +1215,8 @@ impl HirariCore {
             last_host_time: origin,
             punch_in,
             punch_out,
+            cycle_range,
+            last_elapsed_samples: 0,
             active: true,
             auto_stop_requested: false,
             running_status: HashMap::new(),
@@ -1075,13 +1248,13 @@ impl HirariCore {
     /// non-MIDI, locked, or frozen track; see the diagnostic twin for
     /// the refusal code.
     pub fn start_midi_recording(&self, track_id: u32) -> bool {
-        self.start_midi_recording_inner(&[track_id], self.get_playhead(), None, None)
+        self.start_midi_recording_inner(&[track_id], self.get_playhead(), None, None, None)
             .is_ok()
     }
 
     pub fn start_midi_recording_diagnostic_json(&self, track_id: u32) -> String {
         let start_sample = self.get_playhead();
-        match self.start_midi_recording_inner(&[track_id], start_sample, None, None) {
+        match self.start_midi_recording_inner(&[track_id], start_sample, None, None, None) {
             Ok(()) => serde_json::json!({
                 "ok": true,
                 "operation": "start_midi_recording",
@@ -1102,16 +1275,53 @@ impl HirariCore {
         punch_in: Option<u64>,
         punch_out: Option<u64>,
     ) -> String {
-        match self.start_midi_recording_inner(track_ids, start_sample, punch_in, punch_out) {
-            Ok(()) => serde_json::json!({
-                "ok": true,
-                "operation": "start_midi_recording",
-                "track_ids": track_ids,
-                "start_sample": start_sample,
-                "punch_in": punch_in,
-                "punch_out": punch_out,
-            })
-            .to_string(),
+        self.start_midi_recording_tracks_with_cycle_diagnostic_json(
+            track_ids,
+            start_sample,
+            punch_in,
+            punch_out,
+            None,
+        )
+    }
+
+    /// Multi-track start with punch and an optional cycle range
+    /// `(start, end)` in samples. With a cycle, passes fold onto the
+    /// cycle span (see the session docs), punch applies per pass, and
+    /// punch-out no longer auto-stops the take.
+    pub fn start_midi_recording_tracks_with_cycle_diagnostic_json(
+        &self,
+        track_ids: &[u32],
+        start_sample: u64,
+        punch_in: Option<u64>,
+        punch_out: Option<u64>,
+        cycle_range: Option<(u64, u64)>,
+    ) -> String {
+        // Normalized exactly as the session does, so the diagnostic
+        // reports the cycle that will actually run.
+        let cycle_range =
+            cycle_range.filter(|(start, end)| start < end && start_sample < *end);
+        match self.start_midi_recording_inner(
+            track_ids,
+            start_sample,
+            punch_in,
+            punch_out,
+            cycle_range,
+        ) {
+            Ok(()) => {
+                let mut value = serde_json::json!({
+                    "ok": true,
+                    "operation": "start_midi_recording",
+                    "track_ids": track_ids,
+                    "start_sample": start_sample,
+                    "punch_in": punch_in,
+                    "punch_out": punch_out,
+                });
+                if let Some((cycle_start, cycle_end)) = cycle_range {
+                    value["cycle_start"] = cycle_start.into();
+                    value["cycle_end"] = cycle_end.into();
+                }
+                value.to_string()
+            }
             Err((code, message)) => midi_recording_error_json(
                 code,
                 &message,
@@ -1149,17 +1359,36 @@ impl HirariCore {
             }
             // A zero origin (no live host clock) or a timestamp before
             // the origin can only be the synthetic/test feed: adopt it
-            // as the origin and use nanosecond elapsed math.
+            // as the origin and use nanosecond elapsed math. The
+            // last-host-time floor resets with the origin: it was seeded
+            // from the live clock at start, which on hosts with a real
+            // monotonic clock (Linux) sits far above a synthetic feed's
+            // timestamps and would otherwise inflate the stop elapsed
+            // by the host uptime.
             if session.start_host_time == 0 || host_time < session.start_host_time {
                 session.start_host_time = host_time;
+                session.last_host_time = host_time;
+                session.last_elapsed_samples = 0;
                 session.synthetic_host_time = true;
             }
-            session.last_host_time = session.last_host_time.max(host_time);
             let elapsed = session.elapsed_samples(self, host_time);
             let sample = session.start_sample.saturating_add(elapsed);
-            if session.punch_out.is_some_and(|punch_out| sample >= punch_out) {
+            // A pass-boundary crossing closes every still-open note at
+            // its pass end before this packet's messages run, so a held
+            // note never bleeds across the wrap into the next pass.
+            let previous_sample =
+                session.start_sample.saturating_add(session.last_elapsed_samples);
+            if session.pass_index_of(sample) > session.pass_index_of(previous_sample) {
+                session.finish_open_notes(sample);
+            }
+            // Punch-out auto-stops only without a cycle: with cycling the
+            // take keeps wrapping every pass until transport stop.
+            if session.cycle_range.is_none()
+                && session.punch_out.is_some_and(|punch_out| sample >= punch_out)
+            {
                 session.auto_stop_requested = true;
             }
+            let mapped_sample = session.mapped_position(sample);
             let messages = {
                 let running_status = session
                     .running_status
@@ -1167,6 +1396,15 @@ impl HirariCore {
                     .or_default();
                 decode_midi_recording_messages(&packet.data_hex, running_status)
             };
+            // Only note-decoding packets advance the session's
+            // last-host-time floor: clock/keep-alive packets carry no
+            // recording material, and on a shared host queue a foreign
+            // real-clock packet drained at stop must not stretch a
+            // synthetic session's elapsed time by the host uptime.
+            if !messages.is_empty() {
+                session.last_host_time = session.last_host_time.max(host_time);
+                session.last_elapsed_samples = elapsed;
+            }
             for message in messages {
                 decoded += 1;
                 match message {
@@ -1175,8 +1413,13 @@ impl HirariCore {
                         pitch,
                         velocity,
                     } => {
-                        if session.punch_in.is_some_and(|punch_in| sample < punch_in)
-                            || session.punch_out.is_some_and(|punch_out| sample >= punch_out)
+                        // Punch is judged in folded coordinates, so the
+                        // window applies inside every cycle pass; without
+                        // a cycle the folded position is the absolute one.
+                        if session.punch_in.is_some_and(|punch_in| mapped_sample < punch_in)
+                            || session
+                                .punch_out
+                                .is_some_and(|punch_out| mapped_sample >= punch_out)
                         {
                             continue;
                         }
@@ -1185,24 +1428,25 @@ impl HirariCore {
                                 packet.source_unique_id,
                                 channel,
                                 pitch,
-                                elapsed,
+                                sample,
                             );
                             continue;
                         }
+                        let pass_index = session.pass_index_of(sample);
                         let queue = session
                             .open_notes
                             .entry((packet.source_unique_id, channel, pitch))
                             .or_default();
                         if queue.len() < 64 {
                             queue.push_back(MidiRecordingOpenNote {
-                                start_sample: sample,
-                                start_elapsed_samples: elapsed,
+                                mapped_start_sample: mapped_sample,
+                                pass_index,
                                 velocity,
                             });
                         }
                     }
                     MidiRecordingMessage::NoteOff { channel, pitch } => {
-                        session.end_note(packet.source_unique_id, channel, pitch, elapsed);
+                        session.end_note(packet.source_unique_id, channel, pitch, sample);
                     }
                 }
             }
@@ -1273,12 +1517,138 @@ impl HirariCore {
 }
 
 impl HirariCore {
+    /// The engine block state behind this core, for live-MIDI enqueue.
+    fn live_audition_block(&self) -> *mut std::ffi::c_void {
+        self.engine_opt()
+            .map_or(std::ptr::null_mut(), |engine| crate::get_unified_engine(engine).block())
+    }
+
+    /// Whether `track_id` may audition live input right now: the
+    /// track must exist, be MIDI/Instrument, and be neither locked
+    /// nor frozen, and its stored input-monitor mode must admit it
+    /// (`TrackRuntime::input_monitor_audible_at`: In always, Off
+    /// never, Auto only while record-armed or a recording/reserved
+    /// capture is running). A track with no readable monitor mode is
+    /// refused rather than guessed audible.
+    fn live_audition_audible(&self, track_id: u32) -> bool {
+        let Some((track_type, locked, frozen, armed)) =
+            self.midi_recording_layout_track(track_id)
+        else {
+            return false;
+        };
+        if !matches!(track_type.as_str(), "Midi" | "MIDI" | "Instrument") || locked || frozen {
+            return false;
+        }
+        let Some(mode) = self.track_input_monitor_mode(track_id) else {
+            return false;
+        };
+        let recording = self.recording_preview_active() || self.midi_recording_active();
+        crate::track_runtime::TrackRuntime::input_monitor_audible_at(mode, armed, recording)
+    }
+
+    /// Enqueues one raw channel-voice message for live audition,
+    /// gated by the track's input-monitor mode (see
+    /// `live_audition_audible`). A refusal is logged and enqueues
+    /// nothing. The engine queue validates the message again.
+    pub fn enqueue_live_midi_audition(&self, track_id: u32, data: &[u8]) -> bool {
+        if !self.live_audition_audible(track_id) {
+            log::debug!(
+                "live MIDI audition refused for track {track_id}: input monitor does not admit it"
+            );
+            return false;
+        }
+        self.enqueue_live_midi_unchecked(track_id, data)
+    }
+
+    /// Enqueues without the monitor gate. For the feed below (which
+    /// checks the gate once per batch) and for release messages.
+    fn enqueue_live_midi_unchecked(&self, track_id: u32, data: &[u8]) -> bool {
+        let block = self.live_audition_block();
+        if block.is_null() || data.is_empty() || data.len() > 3 {
+            return false;
+        }
+        unsafe {
+            crate::engine_block_host::hirari_engine_block_enqueue_live_midi(
+                block,
+                track_id,
+                data.as_ptr(),
+                data.len() as u32,
+            ) != 0
+        }
+    }
+
+    /// All-notes-off for live audition: enqueues CC 123 on channel 1
+    /// (`B0 7B 00`). The engine drain expands it through the
+    /// articulation all-notes-off (CC 123 every channel plus a
+    /// note-off per held key), so a track switch or transport stop
+    /// releases held live notes even when the track's monitor mode
+    /// has since changed — this release path is deliberately not
+    /// monitor-gated.
+    pub fn enqueue_live_midi_all_notes_off(&self, track_id: u32) -> bool {
+        self.enqueue_live_midi_unchecked(track_id, &[0xb0, 123, 0])
+    }
+
+    /// Feeds one `poll_midi_input_json` batch to live audition on
+    /// `track_id`: every channel-voice message (notes, pitchbend,
+    /// CC, aftertouch, program) is enqueued in packet order. Returns
+    /// the enqueued count; 0 when the monitor mode refuses the track
+    /// (the batch is still consumed by the caller's drain — that is
+    /// the point of the single-drainer arbitration) or when no
+    /// packets decode. Running status is kept across calls per
+    /// source (see `LIVE_AUDITION_RUNNING_STATUS`).
+    pub fn feed_live_midi_audition_json(&self, packets_json: &str, track_id: u32) -> usize {
+        if !self.live_audition_audible(track_id) {
+            log::debug!(
+                "live MIDI audition refused for track {track_id}: input monitor does not admit it"
+            );
+            return 0;
+        }
+        let packets = serde_json::from_str::<Vec<MidiRecordingPacket>>(packets_json)
+            .unwrap_or_default();
+        let core_key = self as *const HirariCore as usize;
+        let mut enqueued = 0usize;
+        for packet in packets {
+            let messages = LIVE_AUDITION_RUNNING_STATUS.with(|statuses| {
+                let mut statuses = statuses.borrow_mut();
+                let running = statuses.entry((core_key, packet.source_unique_id)).or_default();
+                decode_live_audition_messages(&packet.data_hex, running)
+            });
+            for message in messages {
+                if self.enqueue_live_midi_unchecked(track_id, &message.data[..message.len as usize])
+                {
+                    enqueued += 1;
+                }
+            }
+        }
+        enqueued
+    }
+
+    /// Live audition messages queued in the engine for the next block.
+    pub fn live_midi_audition_pending(&self) -> u32 {
+        let block = self.live_audition_block();
+        if block.is_null() {
+            return 0;
+        }
+        unsafe { crate::engine_block_host::hirari_engine_block_live_midi_pending(block) }
+    }
+
+    /// Live audition messages evicted by the engine queue's cap.
+    pub fn live_midi_audition_dropped(&self) -> u64 {
+        let block = self.live_audition_block();
+        if block.is_null() {
+            return 0;
+        }
+        unsafe { crate::engine_block_host::hirari_engine_block_live_midi_dropped(block) }
+    }
+}
+
+impl HirariCore {
     fn stop_midi_recording_inner(
         &self,
         commit: bool,
     ) -> Result<(usize, Vec<u32>), (&'static str, String)> {
         self.stop_midi_recording_inner_quantized(commit, None)
-            .map(|(committed, track_ids, _)| (committed, track_ids))
+            .map(|(committed, track_ids, _, _)| (committed, track_ids))
     }
 
     /// Stop with optional input quantize: `quantize` is
@@ -1288,12 +1658,14 @@ impl HirariCore {
     /// Valid parameters move the captured starts on the local take
     /// (see [`quantize_midi_recording_notes`]) before the one commit
     /// transaction — quantized takes are still a single undo step.
-    /// Returns `(committed_notes, track_ids, quantized)`.
+    /// Returns `(committed_notes, track_ids, quantized, passes)` where
+    /// `passes` is the number of cycle passes elapsed (1 without a
+    /// cycle); every pass lands in the same single commit transaction.
     fn stop_midi_recording_inner_quantized(
         &self,
         commit: bool,
         quantize: Option<(f32, f32)>,
-    ) -> Result<(usize, Vec<u32>, bool), (&'static str, String)> {
+    ) -> Result<(usize, Vec<u32>, bool, u64), (&'static str, String)> {
         let grid_quantize = match quantize {
             Some((grid_beats, strength)) if commit => {
                 let invalid = || {
@@ -1322,7 +1694,7 @@ impl HirariCore {
         // Capture whatever is still queued so the final notes played
         // before stop are not stranded in the host queue.
         self.poll_midi_recording();
-        let (mut notes, track_ids) = {
+        let (mut notes, track_ids, passes) = {
             let mut slot = self.midi_recording_session.lock().map_err(|_| {
                 (
                     "midi_recording_unavailable",
@@ -1353,13 +1725,28 @@ impl HirariCore {
                     session.last_host_time
                 }
             };
-            let stop_elapsed = session.elapsed_samples(self, stop_host_time);
-            session.finish_open_notes(stop_elapsed);
+            // A synthetic session stops at its last fed note packet's
+            // elapsed time, not a recomputation from the raw host-time
+            // floor: the floor can carry the live-clock seed (or a
+            // foreign real-clock packet drained by the stop poll above)
+            // far beyond the synthetic timeline.
+            let stop_elapsed = if session.synthetic_host_time {
+                session.last_elapsed_samples
+            } else {
+                session.elapsed_samples(self, stop_host_time)
+            };
+            let stop_absolute = session.start_sample.saturating_add(stop_elapsed);
+            let passes = session.passes_elapsed_at(stop_absolute);
+            session.finish_open_notes(stop_absolute);
             session.last_committed_notes = 0;
-            (std::mem::take(&mut session.notes), session.track_ids.clone())
+            (
+                std::mem::take(&mut session.notes),
+                session.track_ids.clone(),
+                passes,
+            )
         };
         if !commit || notes.is_empty() {
-            return Ok((0, track_ids, false));
+            return Ok((0, track_ids, false, passes));
         }
         if notes.iter().any(|note| note.validate().is_err()) {
             return Err((
@@ -1383,7 +1770,7 @@ impl HirariCore {
             None => false,
         };
         for &track_id in &track_ids {
-            let Some((track_type, locked, frozen)) =
+            let Some((track_type, locked, frozen, _record_armed)) =
                 self.midi_recording_layout_track(track_id)
             else {
                 return Err((
@@ -1427,7 +1814,7 @@ impl HirariCore {
                 session.last_committed_notes = committed;
             }
         }
-        Ok((committed, track_ids, quantized))
+        Ok((committed, track_ids, quantized, passes))
     }
 
     /// Stops the active MIDI recording. With `commit` the captured
@@ -1459,12 +1846,13 @@ impl HirariCore {
         strength: f32,
     ) -> String {
         match self.stop_midi_recording_inner_quantized(commit, Some((grid_beats, strength))) {
-            Ok((committed_notes, track_ids, quantized)) => serde_json::json!({
+            Ok((committed_notes, track_ids, quantized, passes)) => serde_json::json!({
                 "ok": true,
                 "operation": "stop_midi_recording",
                 "committed_notes": committed_notes,
                 "discarded": !commit,
                 "quantized": quantized,
+                "passes": passes,
                 "track_ids": track_ids,
             })
             .to_string(),
@@ -1481,12 +1869,13 @@ impl HirariCore {
 
     pub fn stop_midi_recording_diagnostic_json(&self, commit: bool) -> String {
         match self.stop_midi_recording_inner_quantized(commit, None) {
-            Ok((committed_notes, track_ids, quantized)) => serde_json::json!({
+            Ok((committed_notes, track_ids, quantized, passes)) => serde_json::json!({
                 "ok": true,
                 "operation": "stop_midi_recording",
                 "committed_notes": committed_notes,
                 "discarded": !commit,
                 "quantized": quantized,
+                "passes": passes,
                 "track_ids": track_ids,
             })
             .to_string(),
@@ -1912,5 +2301,364 @@ mod midi_recording_tests {
         let landed = notes_on(&core, track);
         assert_eq!(landed.len(), 1);
         assert_eq!(landed[0].start_sample, played_start);
+    }
+
+    /// Host timestamp `offset_samples` after the synthetic origin. The
+    /// offsets used below are whole fractions of a second at the
+    /// fixture rate, so the ns<->sample round trip is exact.
+    fn host_at(core: &HirariCore, offset_samples: u64) -> u64 {
+        BASE_HOST_TIME
+            + (offset_samples as f64 * 1_000_000_000.0 / core.get_sample_rate()).round() as u64
+    }
+
+    /// `(cycle_start, cycle_end, one_beat_samples)` for a 4-beat cycle
+    /// starting at beat 4 under the fixture's constant tempo.
+    fn cycle_fixture(core: &HirariCore) -> (u64, u64, u64) {
+        let cycle_start = core.beats_to_samples(4.0);
+        let cycle_end = core.beats_to_samples(8.0);
+        let beat = (cycle_end - cycle_start) / 4;
+        assert!(beat > 0 && (cycle_end - cycle_start) % 4 == 0);
+        (cycle_start, cycle_end, beat)
+    }
+
+    #[test]
+    fn midi_cycle_recording_folds_two_passes_into_one_undo_step() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, beat) = cycle_fixture(&core);
+        let span = cycle_end - cycle_start;
+        let depth_before = core.undo_depth();
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                None,
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["cycle_start"], cycle_start);
+        assert_eq!(diagnostic["cycle_end"], cycle_end);
+
+        // Pass 0: note 60 (velocity 90) one beat in. Pass 1: note 62 at
+        // the same folded position plus note 60 again at a different
+        // velocity — the passes land folded onto one lane.
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "b00100"),
+                    packet(host_at(&core, beat), "903c5a"),
+                    packet(host_at(&core, 2 * beat), "803c00"),
+                    packet(host_at(&core, span + beat), "903e46"),
+                    packet(host_at(&core, span + 2 * beat), "803e00"),
+                    packet(host_at(&core, span + beat), "903c64"),
+                    packet(host_at(&core, span + 2 * beat), "803c00"),
+                ],
+            ),
+            6
+        );
+        assert!(core.midi_recording_active());
+        assert!(!core.midi_recording_auto_stop_requested());
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["committed_notes"], 3);
+        assert_eq!(diagnostic["passes"], 2);
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "all cycle passes land in one undo step"
+        );
+
+        let mut landed = notes_on(&core, track);
+        landed.sort_by_key(|note| (note.pitch, note.velocity));
+        assert_eq!(landed.len(), 3);
+        for note in &landed {
+            assert_eq!(note.region_id, 0, "folded lane stays track-scoped");
+            assert_eq!(note.start_sample, cycle_start + beat, "pass folds modulo cycle");
+            assert_eq!(note.length_samples, beat);
+        }
+        assert_eq!(
+            landed
+                .iter()
+                .map(|note| (note.pitch, note.velocity))
+                .collect::<Vec<_>>(),
+            vec![(60, 90), (60, 100), (62, 70)],
+            "both passes keep their own notes at the folded position"
+        );
+
+        core.undo();
+        assert!(
+            notes_on(&core, track).is_empty(),
+            "one undo removes every pass"
+        );
+    }
+
+    #[test]
+    fn midi_cycle_punch_drops_pre_punch_notes_on_every_pass() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, beat) = cycle_fixture(&core);
+        let span = cycle_end - cycle_start;
+        let half = beat / 2;
+        let depth_before = core.undo_depth();
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                Some(cycle_start + beat),
+                Some(cycle_start + 3 * beat),
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+
+        // Each pass plays: note 60 entirely before punch-in (dropped),
+        // note 62 inside the punch window (kept), note 64 after
+        // punch-out (dropped). Feed pass 0 first and confirm punch-out
+        // did NOT auto-stop the cycling take.
+        let mut packets = vec![packet(BASE_HOST_TIME, "b00100")];
+        for pass in [0u64, span] {
+            packets.extend([
+                packet(host_at(&core, pass), "903c5a"),
+                packet(host_at(&core, pass + half), "803c00"),
+                packet(host_at(&core, pass + 2 * beat), "903e46"),
+                packet(host_at(&core, pass + 2 * beat + half), "803e00"),
+                packet(host_at(&core, pass + 3 * beat + half), "90405a"),
+                packet(host_at(&core, pass + 3 * beat + half + half), "804000"),
+            ]);
+            feed(&core, packets.clone());
+            packets.clear();
+            assert!(
+                core.midi_recording_active(),
+                "cycle+punch keeps cycling past punch-out"
+            );
+            assert!(
+                !core.midi_recording_auto_stop_requested(),
+                "punch-out must not auto-stop a cycling take"
+            );
+        }
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["committed_notes"], 2);
+        assert_eq!(diagnostic["passes"], 2);
+        assert_eq!(core.undo_depth(), depth_before + 1);
+
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 2, "only the in-punch note of each pass lands");
+        for note in &landed {
+            assert_eq!(note.pitch, 62);
+            assert_eq!(note.start_sample, cycle_start + 2 * beat);
+            assert_eq!(note.length_samples, half);
+        }
+
+        core.undo();
+        assert!(notes_on(&core, track).is_empty(), "one undo removes every pass");
+    }
+
+    #[test]
+    fn midi_cycle_open_note_closes_at_pass_end() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, beat) = cycle_fixture(&core);
+        let span = cycle_end - cycle_start;
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                None,
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+
+        // Note-on one beat before the cycle end, note-off one beat into
+        // the next pass: the note must close at the pass end, not bleed
+        // across the wrap.
+        feed(
+            &core,
+            vec![
+                packet(BASE_HOST_TIME, "b00100"),
+                packet(host_at(&core, span - beat), "903c5a"),
+                packet(host_at(&core, span + beat), "803c00"),
+            ],
+        );
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["committed_notes"], 1);
+        assert_eq!(diagnostic["passes"], 2);
+
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].pitch, 60);
+        assert_eq!(landed[0].start_sample, cycle_end - beat);
+        assert_eq!(
+            landed[0].length_samples, beat,
+            "held note closes at the pass end (cycle end)"
+        );
+    }
+
+    #[test]
+    fn midi_cycle_empty_capture_is_noop_without_undo() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, _beat) = cycle_fixture(&core);
+        let depth_before = core.undo_depth();
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                None,
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["committed_notes"], 0);
+        assert_eq!(diagnostic["passes"], 1);
+        assert_eq!(core.undo_depth(), depth_before);
+        assert_eq!(core.midi_notes_json(), "[]");
+    }
+
+    #[test]
+    fn midi_punch_out_without_cycle_still_auto_stops() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, _cycle_end, beat) = cycle_fixture(&core);
+
+        // The legacy tracks entry (no cycle): punch-out auto-stop is
+        // unchanged from the single-pass behavior.
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                Some(cycle_start + 2 * beat),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert!(diagnostic.get("cycle_start").is_none());
+
+        feed(
+            &core,
+            vec![
+                packet(BASE_HOST_TIME, "b00100"),
+                packet(host_at(&core, beat), "903c5a"),
+                packet(host_at(&core, 3 * beat), "b00100"),
+            ],
+        );
+        assert!(core.midi_recording_auto_stop_requested());
+        assert!(core.stop_midi_recording(true));
+    }
+
+    #[test]
+    fn live_audition_monitor_gating_auto_in_off() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let note_on = [0x90, 60, 90];
+
+        // Auto (the engine default) with the track neither armed nor
+        // recording: refused, nothing queued.
+        assert_eq!(core.track_input_monitor_mode(track), Some(0));
+        assert!(!core.enqueue_live_midi_audition(track, &note_on));
+        assert_eq!(core.live_midi_audition_pending(), 0);
+
+        // Auto + armed: admitted.
+        assert!(core.set_track_armed(track, true));
+        assert!(core.enqueue_live_midi_audition(track, &note_on));
+        assert_eq!(core.live_midi_audition_pending(), 1);
+
+        // Off refuses even while armed; In admits even while unarmed.
+        assert!(core.set_track_input_monitor_mode(track, 2));
+        assert!(!core.enqueue_live_midi_audition(track, &note_on));
+        assert_eq!(core.live_midi_audition_pending(), 1);
+        assert!(core.set_track_armed(track, false));
+        assert!(core.set_track_input_monitor_mode(track, 1));
+        assert!(core.enqueue_live_midi_audition(track, &note_on));
+        assert_eq!(core.live_midi_audition_pending(), 2);
+
+        // A non-MIDI track and a missing track never audition.
+        let audio = core.add_audio_track();
+        assert_ne!(audio, 0);
+        assert!(!core.enqueue_live_midi_audition(audio, &note_on));
+        assert!(!core.enqueue_live_midi_audition(999_999, &note_on));
+        assert_eq!(core.live_midi_audition_pending(), 2);
+    }
+
+    #[test]
+    fn live_audition_feed_decodes_notes_cc_and_pitchbend() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_input_monitor_mode(track, 1));
+
+        // Note-on, CC 1, pitchbend, note-off, and a running-status
+        // second note-on in one packet (explicit status first).
+        let packets = serde_json::json!([
+            {"source_unique_id": 9, "host_time": BASE_HOST_TIME, "data_hex": "903c5a"},
+            {"source_unique_id": 9, "host_time": BASE_HOST_TIME, "data_hex": "b10140"},
+            {"source_unique_id": 9, "host_time": BASE_HOST_TIME, "data_hex": "e00040"},
+            {"source_unique_id": 9, "host_time": BASE_HOST_TIME, "data_hex": "803c00"},
+            {"source_unique_id": 9, "host_time": BASE_HOST_TIME, "data_hex": "903c5a3e46"},
+        ])
+        .to_string();
+        assert_eq!(core.feed_live_midi_audition_json(&packets, track), 6);
+        assert_eq!(core.live_midi_audition_pending(), 6);
+
+        // Malformed wire bytes never reach the queue.
+        assert!(!core.enqueue_live_midi_audition(track, &[0x90, 60]));
+        assert!(!core.enqueue_live_midi_audition(track, &[0xf8, 0, 0]));
+        assert!(!core.enqueue_live_midi_audition(track, &[0x90, 200, 90]));
+        assert_eq!(core.live_midi_audition_pending(), 6);
+    }
+
+    #[test]
+    fn live_audition_all_notes_off_bypasses_monitor_gate() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        // Off silences notes but a release must still land, so a held
+        // note cannot stick when the monitor flips off mid-note.
+        assert!(core.set_track_input_monitor_mode(track, 2));
+        assert!(!core.enqueue_live_midi_audition(track, &[0x90, 60, 90]));
+        assert!(core.enqueue_live_midi_all_notes_off(track));
+        assert_eq!(core.live_midi_audition_pending(), 1);
     }
 }

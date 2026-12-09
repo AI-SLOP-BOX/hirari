@@ -13,9 +13,11 @@ use hirari_core_bridge::audio_buffer_ops::{
 };
 use hirari_core_bridge::engine_block_host::{
     hirari_engine_block_begin, hirari_engine_block_create, hirari_engine_block_cycle_start,
-    hirari_engine_block_destroy, hirari_engine_block_playhead,
-    hirari_engine_block_range_overflowed, hirari_engine_block_set_config_transition,
-    hirari_engine_block_set_cycle, hirari_engine_block_set_loop, hirari_engine_block_set_playhead,
+    hirari_engine_block_destroy, hirari_engine_block_enqueue_live_midi,
+    hirari_engine_block_live_midi_dropped, hirari_engine_block_live_midi_pending,
+    hirari_engine_block_playhead, hirari_engine_block_range_overflowed,
+    hirari_engine_block_set_config_transition, hirari_engine_block_set_cycle,
+    hirari_engine_block_set_loop, hirari_engine_block_set_playhead,
     hirari_engine_block_set_playing, hirari_engine_block_set_test_tone, HirariEngineBlockHandles,
 };
 use hirari_core_bridge::engine_rings::{
@@ -25,14 +27,14 @@ use hirari_core_bridge::engine_rings::{
 use hirari_core_bridge::engine_track::{
     hirari_layout_revision_create, hirari_layout_revision_current, hirari_layout_revision_release,
     hirari_track_get_volume, hirari_track_is_muted, hirari_track_new, hirari_track_prepare,
-    hirari_track_storage, STORAGE_PLUGIN_MIDI, TRACK_TYPE_AUDIO,
+    hirari_track_storage, STORAGE_PLUGIN_MIDI, TRACK_TYPE_AUDIO, TRACK_TYPE_MIDI,
 };
 use hirari_core_bridge::engine_track_table::{
     hirari_engine_track_insert, hirari_engine_track_publish, hirari_engine_track_table_create,
     hirari_engine_track_table_destroy,
 };
 use hirari_core_bridge::midi_buffer_ops::{
-    hirari_midi_buffer_add_note_on, hirari_midi_buffer_event_count,
+    hirari_midi_buffer_add_note_on, hirari_midi_buffer_event_count, hirari_midi_buffer_event_data,
 };
 use std::ffi::c_void;
 use std::ptr;
@@ -42,6 +44,15 @@ const SAMPLE_RATE: f64 = 44_100.0;
 /// The device configuration generation every published snapshot in these tests
 /// carries, matching the one `hirari_engine_block_create` starts the transport at.
 const GENERATION: u64 = 1;
+/// The wire shape of one buffer event, byte-for-byte the layout
+/// `hirari_midi_buffer_event_data` publishes.
+#[repr(C)]
+struct FfiMidiEvent {
+    sample_offset: u64,
+    size: u32,
+    data: [u8; 256],
+    articulation_id: u8,
+}
 /// A track prepared for more samples than any block these contracts walk.
 const CAPACITY: u32 = 8;
 
@@ -113,6 +124,14 @@ impl Engine {
 
     /// Adds a track and publishes the snapshot the block head reads.
     fn track(&mut self, id: u32) -> usize {
+        self.track_typed(id, TRACK_TYPE_AUDIO)
+    }
+
+    fn midi_track(&mut self, id: u32) -> usize {
+        self.track_typed(id, TRACK_TYPE_MIDI)
+    }
+
+    fn track_typed(&mut self, id: u32, kind: u32) -> usize {
         let name = b"test track";
         let mut track = ptr::null_mut();
         let owner = unsafe {
@@ -120,7 +139,7 @@ impl Engine {
                 id,
                 name.as_ptr(),
                 name.len(),
-                TRACK_TYPE_AUDIO,
+                kind,
                 self.revision,
                 &mut track,
             )
@@ -160,6 +179,40 @@ impl Engine {
 
     fn midi_events(&self, slot: usize) -> usize {
         unsafe { hirari_midi_buffer_event_count(self.handle(slot, STORAGE_PLUGIN_MIDI)) }
+    }
+
+    /// The track buffer's event payloads, in buffer order.
+    fn midi_event_bytes(&self, slot: usize) -> Vec<(u64, Vec<u8>)> {
+        let midi = self.handle(slot, STORAGE_PLUGIN_MIDI);
+        let events = unsafe { hirari_midi_buffer_event_data(midi) }.cast::<FfiMidiEvent>();
+        (0..self.midi_events(slot))
+            .map(|index| unsafe {
+                let event = &*events.add(index);
+                (
+                    event.sample_offset,
+                    event.data[..event.size as usize].to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    fn enqueue_live(&self, track_id: u32, data: &[u8]) -> u8 {
+        unsafe {
+            hirari_engine_block_enqueue_live_midi(
+                self.state,
+                track_id,
+                data.as_ptr(),
+                data.len() as u32,
+            )
+        }
+    }
+
+    fn live_pending(&self) -> u32 {
+        unsafe { hirari_engine_block_live_midi_pending(self.state) }
+    }
+
+    fn live_dropped(&self) -> u64 {
+        unsafe { hirari_engine_block_live_midi_dropped(self.state) }
     }
 
     fn queue(&self, type_: u32, tid: u32, val: f32, generation: u64) {
@@ -396,4 +449,140 @@ fn the_test_tone_primes_the_callback_while_stopped() {
 
     unsafe { hirari_engine_block_set_test_tone(engine.state, 0) };
     assert_eq!(engine.begin(FRAMES).0, 0, "and the engine goes quiet again");
+}
+
+#[test]
+fn a_live_note_queued_before_the_block_survives_the_head_clear() {
+    let mut engine = Engine::new();
+    engine.start_playback();
+    let slot = engine.midi_track(7);
+    // Stale event from a previous block: the head clear must erase it,
+    // while the live note queued after it (same head) must land.
+    unsafe {
+        hirari_midi_buffer_add_note_on(engine.handle(slot, STORAGE_PLUGIN_MIDI), 1, 61, 90, 0, 0)
+    };
+    assert_eq!(engine.enqueue_live(7, &[0x90, 60, 90]), 1);
+    assert_eq!(engine.enqueue_live(7, &[0xb1, 1, 64]), 1);
+    assert_eq!(engine.enqueue_live(7, &[0xe0, 0x00, 0x40]), 1);
+    assert_eq!(engine.live_pending(), 3);
+
+    let (admitted, _) = engine.begin(FRAMES);
+
+    assert_eq!(admitted, 1);
+    assert_eq!(engine.live_pending(), 0, "the drain empties the queue");
+    let events = engine.midi_event_bytes(slot);
+    assert!(
+        events.iter().any(|(_, data)| data == &[0x90, 60, 90]),
+        "the live note-on entered the track buffer: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(_, data)| data == &[0xb1, 1, 64]),
+        "the live CC entered raw on its channel: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(_, data)| data == &[0xe0, 0x00, 0x40]),
+        "the live pitchbend entered raw: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|(_, data)| data == &[0x90, 61, 90]),
+        "the stale pre-clear event is gone: {events:?}"
+    );
+}
+
+#[test]
+fn a_pending_live_note_primes_the_stopped_engine_once() {
+    let mut engine = Engine::new();
+    let slot = engine.midi_track(7);
+    // Stopped and otherwise unprimed: declined.
+    assert_eq!(engine.begin(FRAMES).0, 0);
+    assert_eq!(engine.enqueue_live(7, &[0x90, 62, 80]), 1);
+
+    let (admitted, frames) = engine.begin(FRAMES);
+
+    assert_eq!(
+        (admitted, frames),
+        (1, FRAMES),
+        "pending live MIDI primes the head"
+    );
+    assert_eq!(engine.playhead(), 0, "audition is not transport motion");
+    let events = engine.midi_event_bytes(slot);
+    assert!(
+        events.iter().any(|(_, data)| data == &[0x90, 62, 80]),
+        "the live note staged while stopped: {events:?}"
+    );
+    // Drained: the next stopped block declines again.
+    assert_eq!(engine.begin(FRAMES).0, 0);
+}
+
+#[test]
+fn live_enqueue_refuses_malformed_messages_and_zero_track() {
+    let engine = Engine::new();
+    assert_eq!(engine.enqueue_live(0, &[0x90, 60, 90]), 0);
+    assert_eq!(
+        engine.enqueue_live(7, &[0xf8]),
+        0,
+        "system bytes are not channel voice"
+    );
+    assert_eq!(
+        engine.enqueue_live(7, &[0x90, 60]),
+        0,
+        "a note needs velocity"
+    );
+    assert_eq!(
+        engine.enqueue_live(7, &[0x90, 200, 90]),
+        0,
+        "data bytes stay below 0x80"
+    );
+    assert_eq!(
+        engine.enqueue_live(7, &[0xc0, 5]),
+        1,
+        "program change is two bytes"
+    );
+    assert_eq!(engine.live_pending(), 1);
+}
+
+#[test]
+fn the_live_queue_drops_oldest_past_its_cap() {
+    let engine = Engine::new();
+    // Cap is 1024 (engine_block_host::LIVE_MIDI_QUEUE_CAPACITY): six
+    // pushes past it evict the six oldest, counted, never blocking.
+    for index in 0..1024u32 {
+        assert_eq!(engine.enqueue_live(7, &[0x90, (index % 128) as u8, 90]), 1);
+        if index == 3 {
+            assert_eq!(engine.live_pending(), 4);
+        }
+    }
+    // 1024 messages fill the queue exactly; the next ones evict.
+    assert_eq!(engine.live_pending(), 1024);
+    assert_eq!(engine.live_dropped(), 0);
+    for _ in 0..6 {
+        assert_eq!(engine.enqueue_live(7, &[0x90, 60, 90]), 1);
+    }
+    assert_eq!(engine.live_pending(), 1024);
+    assert_eq!(engine.live_dropped(), 6);
+}
+
+#[test]
+fn a_live_all_notes_off_releases_through_the_articulation_buffer() {
+    let mut engine = Engine::new();
+    engine.start_playback();
+    let slot = engine.midi_track(7);
+    assert_eq!(engine.enqueue_live(7, &[0x90, 60, 90]), 1);
+    assert_eq!(engine.begin(FRAMES).0, 1);
+    assert!(engine
+        .midi_event_bytes(slot)
+        .iter()
+        .any(|(_, data)| data == &[0x90, 60, 90]));
+
+    assert_eq!(engine.enqueue_live(7, &[0xb0, 123, 0]), 1);
+    assert_eq!(engine.begin(FRAMES).0, 1);
+    let events = engine.midi_event_bytes(slot);
+    assert!(
+        events.iter().any(|(_, data)| data == &[0xb0, 123, 0]),
+        "CC 123 reaches the buffer via all-notes-off: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(_, data)| data == &[0x80, 60, 0]),
+        "the held live note is released: {events:?}"
+    );
 }

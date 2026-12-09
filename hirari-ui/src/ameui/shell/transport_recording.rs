@@ -74,11 +74,55 @@ fn has_armed_midi_track(core: &HirariCore) -> bool {
     })
 }
 
-/// Punch window for a MIDI take, mirroring the audio derivation in
-/// `start_transport_recording`: independent punch points first (when
-/// enabled with a complete ordered pair), then the cycle range while
-/// the loop is on. V1 is single-pass: the take ends at punch-out
-/// instead of wrapping into further cycle passes.
+/// Whether a layout kind carries MIDI audition. The arrange mirror
+/// spells the piano kind `Midi`.
+fn is_midi_audition_kind(kind: &str) -> bool {
+    matches!(kind, "Midi" | "MIDI" | "Instrument")
+}
+
+/// Live-audition target decision, pure: while a recording runs or the
+/// MIDI LEARN panel is open, neither owns the stream for audition
+/// (recording drains it in `poll_transport_recording` first, the
+/// learn poll owns it while open). Otherwise the first armed
+/// MIDI/Instrument track wins, falling back to the piano-selected
+/// track when that track is a MIDI kind. `armed_track` /
+/// `selected_track` are the already-kind-filtered ids.
+fn live_audition_decision(
+    recording: bool,
+    learn_open: bool,
+    armed_track: Option<u32>,
+    selected_track: Option<u32>,
+) -> Option<u32> {
+    if recording || learn_open {
+        return None;
+    }
+    armed_track.or(selected_track)
+}
+
+/// The previous audition track to release with all-notes-off when
+/// the audition target changes or audition stops: `Some(previous)`
+/// exactly when a previous target exists and differs from the next
+/// (including `None`, i.e. stop).
+fn live_audition_release_on_switch(previous: Option<u32>, next: Option<u32>) -> Option<u32> {
+    match previous {
+        Some(previous) if next != Some(previous) => Some(previous),
+        _ => None,
+    }
+}
+
+/// Last live-audition target per core, so a track switch can release
+/// the previous track's held notes. Keyed by core address, following
+/// the shell's seen-scene thread-local precedent.
+thread_local! {
+    static LAST_LIVE_AUDITION_TRACK: std::cell::RefCell<Option<(usize, u32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Independent punch window for a MIDI take: the punch points when
+/// enabled with a complete ordered pair the playhead has not passed.
+/// The cycle range is no longer borrowed as a punch: it travels as its
+/// own session input (see `midi_transport_cycle`) so the core can apply
+/// punch per pass while the take keeps cycling.
 fn midi_transport_punch(core: &HirariCore, playhead: u64) -> (Option<u64>, Option<u64>) {
     if core.is_punch_enabled() {
         if let (Some(start), Some(end)) = (core.punch_start_sample(), core.punch_end_sample()) {
@@ -87,14 +131,22 @@ fn midi_transport_punch(core: &HirariCore, playhead: u64) -> (Option<u64>, Optio
             }
         }
     }
+    (None, None)
+}
+
+/// Cycle range for a MIDI take while the loop is on, mirroring the
+/// audio capture's `set_recording_capture_cycle_range` gate: an ordered
+/// range the playhead has not passed. With a cycle the core folds every
+/// pass onto the span and punch-out no longer auto-stops the take.
+fn midi_transport_cycle(core: &HirariCore, playhead: u64) -> Option<(u64, u64)> {
     if core.is_loop_enabled() {
         let cycle_start = core.cycle_start_sample();
         let cycle_end = core.cycle_end_sample();
         if cycle_start < cycle_end && playhead < cycle_end {
-            return (Some(playhead.max(cycle_start)), Some(cycle_end));
+            return Some((cycle_start, cycle_end));
         }
     }
-    (None, None)
+    None
 }
 
 /// Punch locator range in beats for the arrange ruler band, or `None`
@@ -165,12 +217,14 @@ fn input_quantize_params(
 }
 
 /// Parses a core MIDI-recording diagnostic envelope into
-/// `(ok, committed_notes, message, quantized)`. A malformed envelope
-/// is a failed start/commit carrying the raw text as its message.
-fn parse_midi_recording_diagnostic(json: &str) -> (bool, usize, String, bool) {
+/// `(ok, committed_notes, message, quantized, passes)`. A malformed
+/// envelope is a failed start/commit carrying the raw text as its
+/// message. `passes` is the elapsed cycle-pass count (1 without a
+/// cycle, 0 on malformed/failed envelopes that omit it).
+fn parse_midi_recording_diagnostic(json: &str) -> (bool, usize, String, bool, usize) {
     let value: serde_json::Value = match serde_json::from_str(json) {
         Ok(value) => value,
-        Err(_) => return (false, 0, json.to_owned(), false),
+        Err(_) => return (false, 0, json.to_owned(), false, 0),
     };
     let ok = value
         .get("ok")
@@ -184,13 +238,17 @@ fn parse_midi_recording_diagnostic(json: &str) -> (bool, usize, String, bool) {
         .get("quantized")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let passes = value
+        .get("passes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
     let message = value
         .get("message")
         .and_then(serde_json::Value::as_str)
         .or_else(|| value.get("code").and_then(serde_json::Value::as_str))
         .unwrap_or("MIDI recording failed")
         .to_owned();
-    (ok, committed_notes, message, quantized)
+    (ok, committed_notes, message, quantized, passes)
 }
 
 impl HirariAmeApp {
@@ -305,13 +363,69 @@ impl HirariAmeApp {
                 self.finish_transport_recording(core, None);
             }
         }
+        self.poll_live_midi_audition(core);
         self.playing.set(core.is_playing());
+    }
+
+    /// Live-audition fan-out (round-15 P1-1): when neither a recording
+    /// nor the MIDI LEARN panel owns the shared CoreMIDI stream, this
+    /// poll is the single drainer — it drains `poll_midi_input_json`
+    /// and enqueues the channel messages to the audition target
+    /// (first armed MIDI/Instrument track, else the piano-selected
+    /// MIDI track), through the core wrapper's monitor gate. Runs
+    /// after the recording poll above, so recording keeps first
+    /// claim on the stream in recording ticks.
+    ///
+    /// A target change (or audition stopping) releases the previous
+    /// track with all-notes-off before the new target is fed.
+    /// `start_midi_input` is idempotent while the host port is open;
+    /// the learn poll's `midi_input_started` flag is deliberately not
+    /// touched here, so the engine poll's learn-closed branch does
+    /// not stop the input out from under audition each tick (the
+    /// learn panel still starts/stops its own ownership when it
+    /// opens and closes).
+    pub(in crate::ameui) fn poll_live_midi_audition(&mut self, core: &HirariCore) {
+        let recording = self.recording_routes.is_some() || core.midi_recording_active();
+        let learn_open = self.show_midi.get();
+        let tracks = self.tracks.get();
+        let armed_track = tracks
+            .iter()
+            .find(|track| track.record_armed && is_midi_audition_kind(&track.kind))
+            .map(|track| track.id);
+        let piano_track = self.piano_track.get();
+        let selected_track = tracks
+            .iter()
+            .find(|track| track.id == piano_track && is_midi_audition_kind(&track.kind))
+            .map(|track| track.id);
+        let target = live_audition_decision(recording, learn_open, armed_track, selected_track);
+
+        let core_key = core as *const HirariCore as usize;
+        let previous = LAST_LIVE_AUDITION_TRACK.with(|last| {
+            let mut slot = last.borrow_mut();
+            let previous = slot
+                .filter(|(key, _)| *key == core_key)
+                .map(|(_, track_id)| track_id);
+            *slot = target.map(|track_id| (core_key, track_id));
+            previous
+        });
+        if let Some(release) = live_audition_release_on_switch(previous, target) {
+            core.enqueue_live_midi_all_notes_off(release);
+        }
+
+        let Some(target) = target else {
+            return;
+        };
+        if core.start_midi_input() {
+            let packets = core.poll_midi_input_json();
+            core.feed_live_midi_audition_json(&packets, target);
+        }
     }
 
     /// MIDI-only record start (no audio routes): opens the core MIDI
     /// recording session on the armed MIDI/Instrument tracks. The
     /// count-in rewind is an audio-transport path and is skipped here
-    /// in v1; punch (independent points, then cycle) still applies.
+    /// in v1; independent punch and the loop cycle both apply (punch
+    /// per pass, passes folding onto the cycle span).
     fn start_midi_only_transport_recording(
         &mut self,
         core: &HirariCore,
@@ -319,13 +433,15 @@ impl HirariAmeApp {
     ) -> Result<(), String> {
         let playhead = core.get_playhead();
         let (punch_in, punch_out) = midi_transport_punch(core, playhead);
-        let diagnostic = core.start_midi_recording_tracks_diagnostic_json(
+        let cycle = midi_transport_cycle(core, playhead);
+        let diagnostic = core.start_midi_recording_tracks_with_cycle_diagnostic_json(
             midi_tracks,
             playhead,
             punch_in,
             punch_out,
+            cycle,
         );
-        let (ok, _, message, _) = parse_midi_recording_diagnostic(&diagnostic);
+        let (ok, _, message, _, _) = parse_midi_recording_diagnostic(&diagnostic);
         if !ok {
             return Err(format!("MIDI recording could not start: {message}"));
         }
@@ -567,29 +683,31 @@ impl HirariAmeApp {
         // transport position, matching the audio count-in spool.
         let mut midi_track_count = 0usize;
         if !midi_tracks.is_empty() {
+            // Independent punch travels as the punch window; the loop
+            // cycle travels separately so the core applies punch per
+            // pass and keeps cycling past punch-out. The audio side's
+            // legacy cycle punch above is unchanged (audio semantics).
             let (punch_in, punch_out) = if let Some((window_in, window_out)) = independent_punch {
                 (Some(playhead.max(window_in)), Some(window_out))
-            } else if cycle_punching {
-                (Some(cycle_start), Some(cycle_end))
-            } else if core.is_loop_enabled() && cycle_start < cycle_end && playhead < cycle_end {
-                (Some(playhead), Some(cycle_end))
-            } else if precount_frames > 0 {
+            } else if precount_frames > 0 && !punching {
                 (Some(playhead), None)
             } else {
                 (None, None)
             };
+            let cycle = midi_transport_cycle(core, playhead);
             let session_start = if !punching && precount_frames > 0 {
                 playhead - precount_frames
             } else {
                 playhead
             };
-            let diagnostic = core.start_midi_recording_tracks_diagnostic_json(
+            let diagnostic = core.start_midi_recording_tracks_with_cycle_diagnostic_json(
                 &midi_tracks,
                 session_start,
                 punch_in,
                 punch_out,
+                cycle,
             );
-            let (ok, _, message, _) = parse_midi_recording_diagnostic(&diagnostic);
+            let (ok, _, message, _, _) = parse_midi_recording_diagnostic(&diagnostic);
             if !ok {
                 // Roll the audio take into its finish path (routes are
                 // registered first, as in the cycle-range failure
@@ -667,12 +785,13 @@ impl HirariAmeApp {
                 }
                 None => core.stop_midi_recording_diagnostic_json(true),
             };
-            let (ok, committed, message, quantized) = parse_midi_recording_diagnostic(&diagnostic);
-            Some((ok, committed, message, midi_track_count, quantized))
+            let (ok, committed, message, quantized, passes) =
+                parse_midi_recording_diagnostic(&diagnostic);
+            Some((ok, committed, message, midi_track_count, quantized, passes))
         } else {
             None
         };
-        if let Some((true, committed, _, _, _)) = midi_outcome {
+        if let Some((true, committed, _, _, _, _)) = midi_outcome {
             if committed > 0 {
                 self.refresh_arrange_state(core);
             }
@@ -681,7 +800,7 @@ impl HirariAmeApp {
         let Some(routes) = routes else {
             // MIDI-only finish: report the commit like an audio take.
             match midi_outcome {
-                Some((true, committed, _, track_count, quantized)) => {
+                Some((true, committed, _, track_count, quantized, passes)) => {
                     let mut text = match interruption {
                         Some(reason) => format!("{reason} · kept {committed} MIDI notes"),
                         None => format!(
@@ -694,9 +813,12 @@ impl HirariAmeApp {
                     if quantized && committed > 0 {
                         text.push_str(" · notes quantized");
                     }
+                    if passes > 1 && committed > 0 {
+                        text.push_str(&format!(" · {passes} passes"));
+                    }
                     self.set_transport_feedback(text);
                 }
-                Some((false, _, message, _, _)) => {
+                Some((false, _, message, _, _, _)) => {
                     self.set_transport_feedback(match interruption {
                         Some(reason) => {
                             format!("{reason} · MIDI recording could not be placed: {message}")
@@ -713,16 +835,20 @@ impl HirariAmeApp {
             .err()
             .map(|error| error.to_string());
         let midi_notes = match &midi_outcome {
-            Some((true, committed, _, _, _)) => *committed,
+            Some((true, committed, _, _, _, _)) => *committed,
             _ => 0,
         };
-        let midi_quantized = matches!(midi_outcome, Some((true, _, _, _, true)));
+        let midi_quantized = matches!(midi_outcome, Some((true, _, _, _, true, _)));
+        let midi_passes = match &midi_outcome {
+            Some((true, _, _, _, _, passes)) => *passes,
+            _ => 0,
+        };
         let interruption =
             interruption
                 .map(str::to_owned)
                 .or(input_error)
                 .or_else(|| match &midi_outcome {
-                    Some((false, _, message, _, _)) => {
+                    Some((false, _, message, _, _, _)) => {
                         Some(format!("MIDI recording could not be placed: {message}"))
                     }
                     _ => None,
@@ -732,8 +858,14 @@ impl HirariAmeApp {
         match core.queue_recording_batch(routes, project) {
             Ok(batch) => {
                 self.recording_processing.set(true);
-                self.pending_recording =
-                    Some((batch, track_count, interruption, midi_notes, midi_quantized));
+                self.pending_recording = Some((
+                    batch,
+                    track_count,
+                    interruption,
+                    midi_notes,
+                    midi_quantized,
+                    midi_passes,
+                ));
                 self.set_transport_feedback("Preparing recorded audio…".to_owned());
             }
             Err(error) => self.report_recording_placement(
@@ -743,6 +875,7 @@ impl HirariAmeApp {
                 interruption,
                 midi_notes,
                 midi_quantized,
+                midi_passes,
             ),
         }
     }
@@ -751,11 +884,11 @@ impl HirariAmeApp {
         let Some(result) = self
             .pending_recording
             .as_ref()
-            .and_then(|(batch, _, _, _, _)| core.poll_recording_batch(batch))
+            .and_then(|(batch, _, _, _, _, _)| core.poll_recording_batch(batch))
         else {
             return;
         };
-        let Some((_, track_count, interruption, midi_notes, midi_quantized)) =
+        let Some((_, track_count, interruption, midi_notes, midi_quantized, midi_passes)) =
             self.pending_recording.take()
         else {
             return;
@@ -768,6 +901,7 @@ impl HirariAmeApp {
             interruption,
             midi_notes,
             midi_quantized,
+            midi_passes,
         );
     }
 
@@ -779,6 +913,7 @@ impl HirariAmeApp {
         interruption: Option<String>,
         midi_notes: usize,
         midi_quantized: bool,
+        midi_passes: usize,
     ) {
         match result {
             Ok(frames) => {
@@ -799,6 +934,9 @@ impl HirariAmeApp {
                     if midi_quantized {
                         message.push_str(" · notes quantized");
                     }
+                    if midi_passes > 1 {
+                        message.push_str(&format!(" · {midi_passes} passes"));
+                    }
                 }
                 self.set_transport_feedback(message);
             }
@@ -814,6 +952,9 @@ impl HirariAmeApp {
                     ));
                     if midi_quantized {
                         status.push_str(" · notes quantized");
+                    }
+                    if midi_passes > 1 {
+                        status.push_str(&format!(" · {midi_passes} passes"));
                     }
                 }
                 if let Some(path) = core.recording_capture_spool_path() {
@@ -1110,6 +1251,75 @@ mod tests {
         assert!(core.set_track_armed(midi, false));
         let error = app.start_transport_recording(&core, 0).unwrap_err();
         assert_eq!(error, "Arm an audio track in the arrangement or mixer");
+    }
+
+    #[test]
+    fn midi_cycle_transport_recording_folds_passes_and_reports_them() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.show_genesis.set(false);
+        app.refresh_arrange_state(&core);
+        app.precount_bars.set(0);
+
+        let cycle_start = core.beats_to_samples(4.0);
+        let cycle_end = core.beats_to_samples(8.0);
+        let beat = (cycle_end - cycle_start) / 4;
+        let span = cycle_end - cycle_start;
+        assert!(core.set_cycle_range(cycle_start, cycle_end, true));
+        core.set_loop(true);
+        core.set_playhead(cycle_start);
+
+        app.start_transport_recording(&core, 0)
+            .expect("MIDI cycle transport recording must start");
+        assert!(core.midi_recording_active());
+
+        // Two passes through the shared CoreMIDI packet shape: pass 0
+        // note 60, pass 1 note 62 at the same folded position.
+        let rate = core.get_sample_rate();
+        let host_at = |offset: u64| {
+            1_000_000_000_u64 + (offset as f64 * 1_000_000_000.0 / rate).round() as u64
+        };
+        let packets = serde_json::json!([
+            {"source_unique_id": 7, "host_time": 1_000_000_000_u64, "data_hex": "b00100"},
+            {"source_unique_id": 7, "host_time": host_at(beat), "data_hex": "903c5a"},
+            {"source_unique_id": 7, "host_time": host_at(2 * beat), "data_hex": "803c00"},
+            {"source_unique_id": 7, "host_time": host_at(span + beat), "data_hex": "903e46"},
+            {"source_unique_id": 7, "host_time": host_at(span + 2 * beat), "data_hex": "803e00"},
+        ])
+        .to_string();
+        assert_eq!(core.append_midi_recording_input_json(&packets), 4);
+        // Cycling continues past the first pass: no auto-stop fires.
+        app.poll_transport_recording(&core);
+        assert!(core.midi_recording_active());
+
+        app.finish_transport_recording(&core, None);
+        assert!(!core.midi_recording_active());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Recorded 2 MIDI notes on 1 track · 2 passes")
+        );
+
+        let mut notes: Vec<hirari_core_bridge::project_contracts::MidiNoteContract> =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON must parse");
+        notes.sort_by_key(|note| note.pitch);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].pitch, 60);
+        assert_eq!(notes[1].pitch, 62);
+        for note in &notes {
+            assert_eq!(
+                note.start_sample,
+                cycle_start + beat,
+                "pass folds modulo cycle"
+            );
+            assert_eq!(note.length_samples, beat);
+        }
+
+        core.undo();
+        assert_eq!(core.midi_notes_json(), "[]", "one undo removes every pass");
     }
 
     #[test]
@@ -1424,6 +1634,34 @@ mod tests {
             "refusal must name punch-out: {error}"
         );
         assert!(!core.recording_preview_active());
+    }
+
+    #[test]
+    fn live_audition_decision_arbitrates_recording_learn_and_target() {
+        // Recording or an open learn panel owns the stream: no drain.
+        assert_eq!(live_audition_decision(true, false, Some(7), Some(9)), None);
+        assert_eq!(live_audition_decision(false, true, Some(7), Some(9)), None);
+        assert_eq!(live_audition_decision(true, true, Some(7), Some(9)), None);
+        // Idle: the armed MIDI track wins over the piano selection.
+        assert_eq!(
+            live_audition_decision(false, false, Some(7), Some(9)),
+            Some(7)
+        );
+        // No armed track: the (kind-checked) piano selection is next.
+        assert_eq!(live_audition_decision(false, false, None, Some(9)), Some(9));
+        assert_eq!(live_audition_decision(false, false, None, None), None);
+    }
+
+    #[test]
+    fn live_audition_release_fires_on_switch_and_stop_only() {
+        assert_eq!(live_audition_release_on_switch(Some(7), Some(7)), None);
+        assert_eq!(live_audition_release_on_switch(Some(7), Some(9)), Some(7));
+        assert_eq!(live_audition_release_on_switch(Some(7), None), Some(7));
+        assert_eq!(live_audition_release_on_switch(None, Some(9)), None);
+        assert_eq!(live_audition_release_on_switch(None, None), None);
+        assert!(is_midi_audition_kind("Midi"));
+        assert!(is_midi_audition_kind("Instrument"));
+        assert!(!is_midi_audition_kind("Audio"));
     }
 
     #[test]

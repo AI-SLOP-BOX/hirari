@@ -71,7 +71,9 @@ impl EngineBlockState {
         unsafe { crate::engine_track_table::pin_snapshot(self.track_table) }
     }
 
-    pub(super) fn view<'a>(tracks: Option<&'a crate::engine_track_table::SnapshotRead<'_>>) -> View<'a> {
+    pub(super) fn view<'a>(
+        tracks: Option<&'a crate::engine_track_table::SnapshotRead<'_>>,
+    ) -> View<'a> {
         tracks.map_or_else(View::default, |tracks| View {
             tracks: tracks.active(),
             map: tracks.track_map(),
@@ -94,7 +96,10 @@ impl EngineBlockState {
     }
 
     pub(super) fn midi_input(&self, track: *mut c_void) -> bool {
-        matches!(self.track_type(track), TRACK_TYPE_MIDI | TRACK_TYPE_INSTRUMENT)
+        matches!(
+            self.track_type(track),
+            TRACK_TYPE_MIDI | TRACK_TYPE_INSTRUMENT
+        )
     }
 
     pub(super) fn articulation(&self, track: *mut c_void) -> *mut c_void {
@@ -260,7 +265,12 @@ impl EngineBlockState {
                 // An overloaded schedule must still release the physical key.
                 if !midi.is_null() {
                     unsafe {
-                        hirari_midi_buffer_add_note_off(midi, output.channel + 1, output.pitch, offset)
+                        hirari_midi_buffer_add_note_off(
+                            midi,
+                            output.channel + 1,
+                            output.pitch,
+                            offset,
+                        )
                     };
                 }
             }
@@ -297,7 +307,8 @@ impl EngineBlockState {
                 continue;
             }
             let mut value = 0.0_f32;
-            let command = unsafe { hirari_engine_audio_command(record.type_, record.val, &mut value) };
+            let command =
+                unsafe { hirari_engine_audio_command(record.type_, record.val, &mut value) };
             if matches!(
                 command,
                 AUDIO_COMMAND_VOLUME | AUDIO_COMMAND_PAN | AUDIO_COMMAND_MUTE | AUDIO_COMMAND_SOLO
@@ -324,6 +335,116 @@ impl EngineBlockState {
         unsafe { hirari_track_end_edit(track) };
     }
 
+    /// Whether any live audition message is queued for the next block.
+    /// Read by the head's stopped-priming widening without taking the
+    /// queue lock.
+    pub(in crate::engine_block_host) fn has_pending_live_midi(&self) -> bool {
+        self.live_midi_pending.load(Ordering::Acquire) > 0
+    }
+
+    /// Queued live entries, for diagnostics and tests.
+    pub(in crate::engine_block_host) fn live_midi_pending_count(&self) -> u32 {
+        self.live_midi_pending.load(Ordering::Acquire)
+    }
+
+    /// Live entries evicted by the drop-oldest cap since creation.
+    pub(in crate::engine_block_host) fn live_midi_dropped_count(&self) -> u64 {
+        self.live_midi_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Enqueues one live channel-voice message for `track_id`. Control
+    /// thread only; never blocks the callback — the lock covers one
+    /// push (or a drop-oldest pop plus push at capacity).
+    pub(in crate::engine_block_host) fn enqueue_live_midi(
+        &self,
+        track_id: u32,
+        data: &[u8],
+    ) -> bool {
+        if track_id == 0 || !live_midi_message_valid(data) {
+            return false;
+        }
+        let mut event = LiveMidiEvent {
+            track_id,
+            len: data.len() as u8,
+            data: [0; 3],
+        };
+        event.data[..data.len()].copy_from_slice(data);
+        let mut queue = self
+            .live_midi
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.entries.len() >= LIVE_MIDI_QUEUE_CAPACITY {
+            queue.entries.pop_front();
+            queue.dropped += 1;
+            self.live_midi_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        queue.entries.push_back(event);
+        self.live_midi_pending
+            .store(queue.entries.len() as u32, Ordering::Release);
+        true
+    }
+
+    /// Drains the live queue into per-track buffers, after the head
+    /// clear and after timeline staging (whose panic reconcile must
+    /// not release a just-drained live note-on). Notes enter through
+    /// the same articulation `note_on`/`note_off` expansion a timeline
+    /// note receives; CC 123 (all-notes-off) through the articulation
+    /// all-notes-off, which emits CC 123 on every channel plus a
+    /// note-off per held key; every other channel message (CC,
+    /// pitchbend, aftertouch, program) is written raw, exactly the
+    /// buffer shape `push_generated` produces. Messages for a missing
+    /// or non-MIDI track are dropped. The lock is held only for the
+    /// `mem::take` swap; expansion runs outside it.
+    pub(in crate::engine_block_host) fn drain_live_midi(&self, view: View) {
+        if !self.has_pending_live_midi() {
+            return;
+        }
+        let entries = {
+            let mut queue = self
+                .live_midi
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entries = std::mem::take(&mut queue.entries);
+            self.live_midi_pending.store(0, Ordering::Release);
+            entries
+        };
+        for event in entries {
+            let target = view.track_id(event.track_id);
+            if target.is_null() || !self.midi_input(target) {
+                continue;
+            }
+            let status = event.data[0];
+            let channel = (status & 0x0f) + 1;
+            let data1 = event.data[1];
+            let data2 = event.data[2];
+            match status & 0xf0 {
+                0x90 if data2 > 0 => {
+                    self.note_on(target, channel, data1, data2, 0, 0);
+                }
+                0x80 | 0x90 => {
+                    self.note_off(target, channel, data1, 0, 0);
+                }
+                0xb0 if data1 == 123 => {
+                    self.all_notes_off(target, 0);
+                }
+                _ => {
+                    let midi = self.plugin_midi(target);
+                    if !midi.is_null() {
+                        unsafe {
+                            hirari_midi_buffer_add(
+                                midi,
+                                0,
+                                event.data.as_ptr(),
+                                u32::from(event.len),
+                                0,
+                            )
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     /// Hands the timeline's scheduled notes to the graph: a note addressed to a
     /// live track enters that track's input, an orphan note feeds the built-in
     /// preview, and a transport discontinuity releases every held voice.
@@ -342,7 +463,9 @@ impl EngineBlockState {
             && self.pending_track_midi_chase.swap(false, Ordering::AcqRel)
         {
             for &track in view.active() {
-                let Some(runtime) = self.runtime(track) else { continue };
+                let Some(runtime) = self.runtime(track) else {
+                    continue;
+                };
                 if runtime.take_midi_chase_request() {
                     self.all_notes_off(track, 0);
                     tracks_to_chase[chase_count] = runtime.track_id();
@@ -370,6 +493,14 @@ impl EngineBlockState {
                 &tracks_to_chase[..chase_count],
             )
         };
+        // Live audition drains after the head clear (which emptied each
+        // track's input at block head) and after timeline staging, so a
+        // panic reconcile above cannot release a live note-on drained
+        // into this same block. Offline bounce never consumes live
+        // input: queued messages wait for the live graph.
+        if hirari_bounce_offline_thread() == 0 {
+            self.drain_live_midi(view);
+        }
         // Preview dispatch reads the block in timestamp order, same-sample events
         // in the order they were scheduled.
         unsafe { hirari_midi_buffer_sort_owned(self.block_midi) };

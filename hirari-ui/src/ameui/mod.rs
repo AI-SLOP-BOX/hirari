@@ -929,14 +929,16 @@ pub struct HirariAmeApp {
     recording_active: State<bool>,
     recording_processing: State<bool>,
     /// Pending audio placement plus the MIDI notes already committed
-    /// alongside it (mixed armed takes; 0 for audio-only takes) and
-    /// whether those notes were input-quantized at commit.
+    /// alongside it (mixed armed takes; 0 for audio-only takes),
+    /// whether those notes were input-quantized at commit, and how many
+    /// cycle passes they folded from.
     pending_recording: Option<(
         hirari_core_bridge::PendingRecordingBatch,
         usize,
         Option<String>,
         usize,
         bool,
+        usize,
     )>,
     transport_feedback: State<Option<String>>,
     /// Last poll-mirror parse error per source, so a repeated failure is
