@@ -176,8 +176,9 @@ impl HirariUnifiedEngine {
 
     /// The whole device format transaction: validity gate, quiesce, format
     /// swap, graph preparation and the structural rebuild. Returns false
-    /// without the structural rebuild when the format is invalid or track
-    /// preparation fails, so callers report the failure instead of running
+    /// without the structural rebuild when the format is invalid, track
+    /// preparation fails, or a freeze render currently holds the
+    /// freeze/format lock, so callers report the failure instead of running
     /// on a graph prepared for a different format.
     pub fn prepare_to_play(&self, sample_rate: f64, block_size: u32) -> bool {
         // A failed device negotiation must not advance the audio configuration
@@ -186,7 +187,16 @@ impl HirariUnifiedEngine {
         if !crate::audio_config_rules::hirari_audio_format_valid(sample_rate, block_size) {
             return false;
         }
-        let _format = crate::track_freeze_host::lock_freeze_format(&self.freeze_format);
+        // Fail closed instead of blocking on the freeze/format lock: a freeze
+        // worker holds it for its whole render, so a blocking lock here would
+        // stall the control/UI thread for minutes — and freeze-cancel runs on
+        // that same thread, so it could never interrupt the render it waits
+        // on. Refusing before any generation bump or format swap leaves the
+        // currently valid preparation untouched; callers surface the false as
+        // a retryable refusal (cf. `edit_with_freeze_history`).
+        let Some(_format) = self.freeze_format.try_lock() else {
+            return false;
+        };
         // Close callback admission before waiting for in-flight callbacks.
         let block = self.block();
         unsafe {
@@ -279,5 +289,51 @@ impl AudioEngine {
     /// (no-undo, no-walk) plugin restores.
     pub fn sync_structure_after_load(&self) {
         self.engine.sync_structure_after_load();
+    }
+}
+
+#[cfg(test)]
+mod prepare_to_play_try_lock_tests {
+    fn generation(core: &crate::HirariUnifiedEngine) -> u64 {
+        unsafe { crate::engine_block_host::hirari_engine_block_generation(core.block()) }
+    }
+
+    #[test]
+    fn prepare_to_play_refuses_promptly_while_the_freeze_format_lock_is_held() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        let before = generation(core);
+
+        // Hold the freeze/format lock as the freeze worker does for its whole
+        // render, then run the prepare on a deadline thread: a blocking lock
+        // would never answer inside the timeout, a refused try_lock answers
+        // false at once.
+        let format = core.freeze_format.lock();
+        let host = core.host() as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: mirrors the freeze worker's host-pointer handoff. On
+            // the expected path the result is received (and the thread
+            // joined below) while `engine` still owns the core.
+            let core = unsafe { &*(host as *const crate::HirariUnifiedEngine) };
+            let _ = tx.send(core.prepare_to_play(48_000.0, 256));
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("prepare_to_play blocked on the freeze-format lock");
+        assert!(!refused, "prepare must refuse while a freeze holds the lock");
+        assert_eq!(
+            generation(core),
+            before,
+            "a refused prepare must not advance the audio configuration generation"
+        );
+        drop(format);
+        assert!(thread.join().is_ok());
+        assert!(
+            core.prepare_to_play(48_000.0, 256),
+            "prepare succeeds once the freeze-format lock is released"
+        );
+        assert_ne!(generation(core), before);
     }
 }
