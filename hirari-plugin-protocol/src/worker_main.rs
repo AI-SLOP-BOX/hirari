@@ -19,6 +19,34 @@ use crate::au_host::{
     hirari_au_instance_reset, hirari_au_process_block, hirari_au_set_sidechain_context,
     hirari_au_state_block,
 };
+/// C-ABI mirror of the shim's `OutputBusInfoOut` (vst3_shim.cpp).
+#[cfg(vst3_sdk)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vst3OutputBusInfoOut {
+    index: u32,
+    channels: u32,
+    speaker_arrangement: u64,
+    bus_type: u32,
+    flags: u32,
+    name: [u8; 128],
+}
+#[cfg(vst3_sdk)]
+impl Default for Vst3OutputBusInfoOut {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            channels: 0,
+            speaker_arrangement: 0,
+            bus_type: 0,
+            flags: 0,
+            name: [0; 128],
+        }
+    }
+}
+#[cfg(vst3_sdk)]
+const _: () = assert!(core::mem::size_of::<Vst3OutputBusInfoOut>() == 152);
+
 #[cfg(vst3_sdk)]
 extern "C" {
     fn hirari_worker_vst3_load(
@@ -63,6 +91,21 @@ extern "C" {
         capacity: u32,
         lowest: *mut u32,
         highest: *mut u32,
+    ) -> bool;
+    fn hirari_worker_vst3_class_info(
+        path: *const c_char,
+        out_name: *mut c_char,
+        name_capacity: u32,
+        out_vendor: *mut c_char,
+        vendor_capacity: u32,
+        out_version: *mut c_char,
+        version_capacity: u32,
+    ) -> bool;
+    fn hirari_worker_vst3_output_bus_count(instance: *mut c_void) -> u32;
+    fn hirari_worker_vst3_output_bus_info(
+        instance: *mut c_void,
+        index: u32,
+        out: *mut Vst3OutputBusInfoOut,
     ) -> bool;
     fn hirari_worker_vst3_ara_probe_session(
         path: *const c_char,
@@ -396,8 +439,182 @@ fn json_escape(text: &str) -> String {
     out
 }
 
+/// One VST3 audio output bus in the probe manifest. Discovery only:
+/// the sandbox chain still renders bus 0, so this shapes the routing
+/// follow-up (per-bus taps/auxes) without building it. `bus_type` is
+/// the raw VST3 `BusTypes` value (0 main, 1 aux); `flags` are the raw
+/// `BusInfo::BusFlags` bits (1 default-active, 2 control-voltage —
+/// routing must never send a CV bus to speakers).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OutputBusDescriptor {
+    index: u32,
+    name: String,
+    channels: u32,
+    speaker_arrangement: u64,
+    bus_type: u32,
+    flags: u32,
+}
+
+/// Best-effort layout label for one output bus. The raw
+/// `speaker_arrangement` bitmask is authoritative; this guess only
+/// names the common cases (VST3 speaker bits: L=1<<0, R=1<<1, C=1<<2,
+/// M=1<<19) and falls back to the channel count when a plug-in
+/// reports no arrangement. Anything else is `custom`.
+fn output_bus_layout_guess(channels: u32, speaker_arrangement: u64) -> &'static str {
+    const SPEAKER_C: u64 = 1 << 2;
+    const SPEAKER_M: u64 = 1 << 19;
+    const SPEAKER_LR: u64 = 0x3;
+    if speaker_arrangement == SPEAKER_LR {
+        return "stereo";
+    }
+    if speaker_arrangement == SPEAKER_C || speaker_arrangement == SPEAKER_M {
+        return "mono";
+    }
+    if speaker_arrangement != 0 {
+        return if speaker_arrangement.count_ones() == 1 {
+            "mono"
+        } else {
+            "custom"
+        };
+    }
+    match channels {
+        1 => "mono",
+        2 => "stereo",
+        _ => "unknown",
+    }
+}
+
+fn output_bus_type_name(bus_type: u32) -> &'static str {
+    match bus_type {
+        0 => "main",
+        1 => "aux",
+        _ => "unknown",
+    }
+}
+
+/// Plug-in identity metadata the `--params` probe reports alongside
+/// the parameters. `vendor`/`version` come only from a format
+/// descriptor that actually provides them (CLAP descriptor fields,
+/// VST3 class info); formats without descriptor access (AU here)
+/// leave them empty and the JSON omits them rather than inventing
+/// values. `architecture`/`bitness` describe the host the probe
+/// executed in — a plug-in binary only reaches this code through a
+/// slice the host process could load — never a claim about other
+/// slices packed into a universal binary.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProbeMetadata {
+    vendor: String,
+    version: String,
+    architecture: String,
+    bitness: u8,
+}
+
+fn host_architecture() -> &'static str {
+    if std::env::consts::ARCH.is_empty() {
+        "unknown"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
+fn host_bitness() -> u8 {
+    if core::mem::size_of::<usize>() >= 8 {
+        64
+    } else {
+        32
+    }
+}
+
+fn executed_probe_metadata() -> ProbeMetadata {
+    ProbeMetadata {
+        vendor: String::new(),
+        version: String::new(),
+        architecture: host_architecture().to_owned(),
+        bitness: host_bitness(),
+    }
+}
+
+/// NUL-trimmed lossy decode of a fixed probe buffer filled by the
+/// VST3 shim (the class-info getter writes NUL-terminated text).
+fn probe_buffer_string(buffer: &[u8]) -> String {
+    let end = buffer
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf8_lossy(&buffer[..end]).into_owned()
+}
+
+/// Bounded C-string read for plug-in-provided descriptor text:
+/// mirrors the CLAP loader's `bounded_c_string` discipline (null /
+/// near-null pointers and control bytes yield an empty string, the
+/// read never crosses `max` bytes looking for a terminator).
+unsafe fn bounded_probe_c_string(ptr: *const c_char, max: usize) -> String {
+    if ptr.is_null() || (ptr as usize) <= 0x1000 {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity(max.min(64));
+    for index in 0..max {
+        let byte = unsafe { (ptr as *const u8).add(index).read() };
+        if byte == 0 {
+            break;
+        }
+        if byte < 0x09 || (0x0E..0x20).contains(&byte) {
+            return String::new();
+        }
+        bytes.push(byte);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// ABI mirror of the CLAP plug-in descriptor's leading fields
+/// (`clap_loader.rs`, kept in step with its `Descriptor` layout —
+/// the flexible `features` array past `version_string` is not
+/// modelled because the probe never reads it).
+#[repr(C)]
+struct ClapDescriptorMirror {
+    version: [u32; 3],
+    id: *const c_char,
+    name: *const c_char,
+    vendor: *const c_char,
+    url: *const c_char,
+    manual_url: *const c_char,
+    support_url: *const c_char,
+    version_string: *const c_char,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<ClapDescriptorMirror>() == 72);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<ClapDescriptorMirror>() == 40);
+
+/// First field of the CLAP plug-in record; reading only it is safe
+/// regardless of the remaining (loader-owned) layout.
+#[repr(C)]
+struct ClapPluginMirror {
+    descriptor: *const ClapDescriptorMirror,
+}
+
+/// Vendor/version from the created CLAP plug-in's descriptor, via
+/// the loader's existing `hirari_clap_instance_plugin` accessor.
+/// Empty strings mean the descriptor did not provide a usable value.
+unsafe fn clap_descriptor_vendor_version(plugin: *const c_void) -> (String, String) {
+    if plugin.is_null() {
+        return (String::new(), String::new());
+    }
+    let descriptor = unsafe { (*plugin.cast::<ClapPluginMirror>()).descriptor };
+    if descriptor.is_null() {
+        return (String::new(), String::new());
+    }
+    (
+        unsafe { bounded_probe_c_string((*descriptor).vendor, 256) },
+        unsafe { bounded_probe_c_string((*descriptor).version_string, 128) },
+    )
+}
+
 fn probe_print(
     parameters: &[crate::mailbox::PluginParameterInfo],
+    output_buses: &[OutputBusDescriptor],
+    metadata: &ProbeMetadata,
     ara_factory: Option<(&str, u32, u32)>,
     ara_session_bound: bool,
     ara_rendered_frames: u32,
@@ -405,6 +622,56 @@ fn probe_print(
     ara_audio_source: &str,
     ara_samples_served: u64,
 ) -> bool {
+    let line = probe_json_line_with_metadata(
+        parameters,
+        output_buses,
+        metadata,
+        ara_factory,
+        ara_session_bound,
+        ara_rendered_frames,
+        ara_output_energy,
+        ara_audio_source,
+        ara_samples_served,
+    );
+    unsafe { write_all(1, line.as_bytes()) }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+fn probe_json_line(
+    parameters: &[crate::mailbox::PluginParameterInfo],
+    output_buses: &[OutputBusDescriptor],
+    ara_factory: Option<(&str, u32, u32)>,
+    ara_session_bound: bool,
+    ara_rendered_frames: u32,
+    ara_output_energy: f64,
+    ara_audio_source: &str,
+    ara_samples_served: u64,
+) -> String {
+    probe_json_line_with_metadata(
+        parameters,
+        output_buses,
+        &ProbeMetadata::default(),
+        ara_factory,
+        ara_session_bound,
+        ara_rendered_frames,
+        ara_output_energy,
+        ara_audio_source,
+        ara_samples_served,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_json_line_with_metadata(
+    parameters: &[crate::mailbox::PluginParameterInfo],
+    output_buses: &[OutputBusDescriptor],
+    metadata: &ProbeMetadata,
+    ara_factory: Option<(&str, u32, u32)>,
+    ara_session_bound: bool,
+    ara_rendered_frames: u32,
+    ara_output_energy: f64,
+    ara_audio_source: &str,
+    ara_samples_served: u64,
+) -> String {
     let mut line = String::from("{\"parameters\":[");
     for (index, info) in parameters.iter().enumerate() {
         if index > 0 {
@@ -437,6 +704,53 @@ fn probe_print(
         ));
     }
     line.push(']');
+    // Output-bus manifest (discovery only). Always present so probe
+    // consumers need no format branch: non-VST3 formats and plug-ins
+    // whose enumeration failed report an empty array. Consumers must
+    // treat an empty array as "unknown", not "no buses".
+    line.push_str(",\"output_buses\":[");
+    for (index, bus) in output_buses.iter().enumerate() {
+        if index > 0 {
+            line.push(',');
+        }
+        line.push_str(&format!(
+            "{{\"index\":{},\"name\":\"{}\",\"channels\":{},\"layout\":\"{}\",\"speaker_arrangement\":{},\"bus_type\":\"{}\",\"flags\":{}}}",
+            bus.index,
+            json_escape(&bus.name),
+            bus.channels,
+            output_bus_layout_guess(bus.channels, bus.speaker_arrangement),
+            bus.speaker_arrangement,
+            output_bus_type_name(bus.bus_type),
+            bus.flags,
+        ));
+    }
+    line.push(']');
+    // Identity metadata, additive and per-field optional: a format
+    // that provided no vendor/version omits those keys entirely
+    // (consumers must read absence as "unknown", never as a fact),
+    // while arch/architecture/bitness are present on every real
+    // probe line because the probe itself executed on this host.
+    if !metadata.vendor.is_empty() {
+        line.push_str(&format!(
+            ",\"vendor\":\"{}\"",
+            json_escape(&metadata.vendor)
+        ));
+    }
+    if !metadata.version.is_empty() {
+        line.push_str(&format!(
+            ",\"version\":\"{}\"",
+            json_escape(&metadata.version)
+        ));
+    }
+    if !metadata.architecture.is_empty() {
+        let architecture = json_escape(&metadata.architecture);
+        line.push_str(&format!(
+            ",\"arch\":\"{architecture}\",\"architecture\":\"{architecture}\""
+        ));
+    }
+    if metadata.bitness != 0 {
+        line.push_str(&format!(",\"bitness\":{}", metadata.bitness));
+    }
     if let Some((factory_id, lowest, highest)) = ara_factory {
         line.push_str(&format!(
             ",\"ara_factory_id\":\"{}\",\"ara_api_lowest\":{},\"ara_api_highest\":{}",
@@ -452,7 +766,7 @@ fn probe_print(
         }
     }
     line.push_str("}\n");
-    unsafe { write_all(1, line.as_bytes()) }
+    line
 }
 
 /// Reads a 48 kHz PCM16 WAV and downmixes it to mono floats for the
@@ -518,12 +832,18 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     let lower = path.to_ascii_lowercase();
     let mut midi_instrument = false;
     let mut parameters: Vec<crate::mailbox::PluginParameterInfo> = Vec::new();
+    let mut output_buses: Vec<OutputBusDescriptor> = Vec::new();
     let mut ara_factory: Option<(String, u32, u32)> = None;
     let mut ara_session_bound = false;
     let mut ara_rendered_frames = 0u32;
     let mut ara_output_energy = 0.0f64;
     let mut ara_audio_source = "tone";
     let mut ara_samples_served = 0u64;
+    // Host arch/bitness are known before any format loads; vendor and
+    // version are filled per format below only where a descriptor
+    // provides them (CLAP, VST3). AU has no descriptor access here,
+    // so it reports arch/bitness only.
+    let mut metadata = executed_probe_metadata();
     if lower.ends_with(".vst3") {
         #[cfg(vst3_sdk)]
         unsafe {
@@ -538,6 +858,28 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                 let mut info = crate::mailbox::PluginParameterInfo::default();
                 if hirari_worker_vst3_parameter_info(instance, index, &mut info) {
                     parameters.push(info);
+                }
+            }
+            // Output-bus discovery on the same loaded instance (free:
+            // the component is already initialized and activated for
+            // the parameter enumeration above).
+            let bus_count = hirari_worker_vst3_output_bus_count(instance).min(256);
+            for bus_index in 0..bus_count {
+                let mut info = Vst3OutputBusInfoOut::default();
+                if hirari_worker_vst3_output_bus_info(instance, bus_index, &mut info) {
+                    let name_len = info
+                        .name
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(info.name.len());
+                    output_buses.push(OutputBusDescriptor {
+                        index: info.index,
+                        name: String::from_utf8_lossy(&info.name[..name_len]).into_owned(),
+                        channels: info.channels,
+                        speaker_arrangement: info.speaker_arrangement,
+                        bus_type: info.bus_type,
+                        flags: info.flags,
+                    });
                 }
             }
             let mut id_buffer = [0u8; 128];
@@ -559,6 +901,26 @@ unsafe fn run_params_probe(path: &str) -> i32 {
                     lowest,
                     highest,
                 ));
+            }
+            // Per-class identity (name/vendor/version) from the
+            // factory's class-info enumeration. The shim getter is
+            // path-based like the ARA probe session below: it loads
+            // the module and enumerates class infos without creating
+            // an instance, so the loaded instance above is untouched.
+            let mut class_name = [0u8; 128];
+            let mut class_vendor = [0u8; 128];
+            let mut class_version = [0u8; 128];
+            if hirari_worker_vst3_class_info(
+                cpath.as_ptr(),
+                class_name.as_mut_ptr() as *mut c_char,
+                class_name.len() as u32,
+                class_vendor.as_mut_ptr() as *mut c_char,
+                class_vendor.len() as u32,
+                class_version.as_mut_ptr() as *mut c_char,
+                class_version.len() as u32,
+            ) {
+                metadata.vendor = probe_buffer_string(&class_vendor);
+                metadata.version = probe_buffer_string(&class_version);
             }
             hirari_worker_vst3_destroy(instance);
             if ara_factory.is_some() {
@@ -620,6 +982,14 @@ unsafe fn run_params_probe(path: &str) -> i32 {
             if result != 0 || instance.is_null() {
                 return 2;
             }
+            // Descriptor identity (vendor/version_string) via the
+            // loader's plugin accessor; bounded reads, empty when the
+            // descriptor provides nothing usable.
+            let (vendor, version) = clap_descriptor_vendor_version(hirari_clap_instance_plugin(
+                instance as *const c_void,
+            ));
+            metadata.vendor = vendor;
+            metadata.version = version;
             let count = hirari_clap_instance_parameter_count(instance as *const c_void).min(65_536);
             for index in 0..count {
                 let mut info = crate::mailbox::PluginParameterInfo::default();
@@ -657,6 +1027,8 @@ unsafe fn run_params_probe(path: &str) -> i32 {
     }
     if probe_print(
         &parameters,
+        &output_buses,
+        &metadata,
         ara_factory
             .as_ref()
             .map(|(id, lowest, highest)| (id.as_str(), *lowest, *highest)),
@@ -1062,3 +1434,90 @@ unsafe fn destroy_worker_resources(context: &mut WorkerContext, plugin_handle: *
 #[cfg(test)]
 #[path = "worker_main_tests.rs"]
 mod tests;
+
+/// Probe-metadata shape tests (kept in this owned file beside the
+/// probe rather than in `worker_main_tests.rs`): the metadata keys
+/// appear only when the format/host actually provided them, and the
+/// legacy no-metadata line stays byte-for-byte identical.
+#[cfg(test)]
+mod probe_metadata_tests {
+    use super::*;
+
+    fn metadata(vendor: &str, version: &str, architecture: &str, bitness: u8) -> ProbeMetadata {
+        ProbeMetadata {
+            vendor: vendor.to_owned(),
+            version: version.to_owned(),
+            architecture: architecture.to_owned(),
+            bitness,
+        }
+    }
+
+    #[test]
+    fn probe_line_carries_descriptor_metadata_when_provided() {
+        let line = probe_json_line_with_metadata(
+            &[],
+            &[],
+            &metadata("Acme \"Audio\"", "1.2.3", "x86_64", 64),
+            None,
+            false,
+            0,
+            0.0,
+            "tone",
+            0,
+        );
+        assert!(line.contains("\"vendor\":\"Acme \\\"Audio\\\"\""), "{line}");
+        assert!(line.contains("\"version\":\"1.2.3\""), "{line}");
+        assert!(line.contains("\"arch\":\"x86_64\""), "{line}");
+        assert!(line.contains("\"architecture\":\"x86_64\""), "{line}");
+        assert!(line.contains("\"bitness\":64"), "{line}");
+        assert!(
+            line.starts_with("{\"parameters\":[],\"output_buses\":[]"),
+            "{line}"
+        );
+        assert!(line.ends_with("}\n"), "{line}");
+    }
+
+    #[test]
+    fn probe_line_omits_unprovided_vendor_and_version() {
+        // AU-shaped probe: no descriptor access, so vendor/version
+        // keys must be absent (absence = unknown) while the host
+        // arch/bitness the probe executed under are still reported.
+        let line = probe_json_line_with_metadata(
+            &[],
+            &[],
+            &metadata("", "", "aarch64", 64),
+            None,
+            false,
+            0,
+            0.0,
+            "tone",
+            0,
+        );
+        assert!(!line.contains("\"vendor\""), "{line}");
+        assert!(!line.contains("\"version\""), "{line}");
+        assert!(line.contains("\"arch\":\"aarch64\""), "{line}");
+        assert!(line.contains("\"bitness\":64"), "{line}");
+    }
+
+    #[test]
+    fn legacy_probe_line_without_metadata_is_unchanged() {
+        let line = probe_json_line(&[], &[], None, false, 0, 0.0, "tone", 0);
+        assert_eq!(line, "{\"parameters\":[],\"output_buses\":[]}\n");
+    }
+
+    #[test]
+    fn executed_metadata_reports_the_real_host() {
+        let metadata = executed_probe_metadata();
+        assert!(!metadata.architecture.is_empty(), "{metadata:?}");
+        assert!(matches!(metadata.bitness, 32 | 64), "{}", metadata.bitness);
+        assert_eq!(
+            metadata.bitness,
+            if core::mem::size_of::<usize>() >= 8 {
+                64
+            } else {
+                32
+            }
+        );
+        assert!(metadata.vendor.is_empty() && metadata.version.is_empty());
+    }
+}

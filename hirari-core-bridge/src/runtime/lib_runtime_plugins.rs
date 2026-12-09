@@ -11,13 +11,16 @@ impl HirariCore {
         crate::plugin_catalog::json()
     }
 
-    /// Forced rescan twin of the catalog entry above: runs the scan
-    /// entry point (`scan_with_skipped_count`, which also records the
-    /// Plugin Manager registry) and reports the found count plus how
-    /// many plugin-shaped candidates were skipped as unreadable or
-    /// invalid — the plain catalog JSON carries neither count.
+    /// Forced rescan twin of the catalog entry above: runs the forced
+    /// scan entry point (`scan_with_skipped_count_forced`, which also
+    /// records the Plugin Manager registry) and reports the found
+    /// count plus how many plugin-shaped candidates were skipped as
+    /// unreadable or invalid — the plain catalog JSON carries neither
+    /// count. Forced means every binary identity is recomputed from
+    /// contents, bypassing the persisted identity cache that normal
+    /// scans consult; an explicit rescan never presents a stale hash.
     pub fn rescan_plugins_diagnostic_json(&self) -> String {
-        let (plugins, skipped_count) = crate::plugin_catalog::scan_with_skipped_count();
+        let (plugins, skipped_count) = crate::plugin_catalog::scan_with_skipped_count_forced();
         let plugin_count = plugins.len();
         serde_json::json!({
             "ok": true,
@@ -54,6 +57,101 @@ impl HirariCore {
             Err(error) => serde_json::json!({
                 "ok": false,
                 "code": "plugin_quarantine_failed",
+                "message": error,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Process-wide Plugin Manager registry + quarantine-store
+    /// snapshot (blacklisted ids, failed scans, blocklist entries
+    /// with reasons, and every quarantined binary hash including
+    /// orphans with no catalog row). Cheap in-memory reads only;
+    /// never rescans plugin folders.
+    pub fn registry_snapshot_json(&self) -> String {
+        crate::plugin_catalog::registry_snapshot_value().to_string()
+    }
+
+    /// Clear one orphan quarantine entry by binary hash. The
+    /// path-based clear cannot reach hashes whose binary is gone;
+    /// this is the only store path that can.
+    pub fn clear_quarantine_hash_diagnostic_json(&self, binary_hash: &str) -> String {
+        match crate::plugin_catalog::clear_quarantine_hash(binary_hash) {
+            Ok(cleared) => serde_json::json!({
+                "ok": true,
+                "operation": "clear_quarantine_hash",
+                "binary_hash": binary_hash,
+                "cleared": cleared,
+            })
+            .to_string(),
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "code": "plugin_quarantine_clear_failed",
+                "message": error,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Clear every store that can block `path`, by path: the
+    /// quarantine entry (hash recomputed from the binary itself, no
+    /// catalog row required), the fingerprint scan-cache blacklist
+    /// entry (via its record-success export, which removes and
+    /// persists), and the manager-registry block when the path is
+    /// no longer quarantined. Each store reports its own outcome;
+    /// `ok` covers the quarantine clear, the admission gate.
+    pub fn clear_blocklist_entry_diagnostic_json(&self, path: &str) -> String {
+        match crate::plugin_catalog::clear_quarantine_by_path(path) {
+            Ok(quarantine_cleared) => {
+                let scan_cache_cleared = unsafe {
+                    crate::plugin_blacklist::hirari_plugin_scan_cache_record_success(
+                        path.as_ptr(),
+                        path.len(),
+                    )
+                };
+                let registry_reactivated =
+                    crate::plugin_catalog::reactivate_scanned_plugin_by_path(path);
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "clear_blocklist_entry",
+                    "path": path,
+                    "quarantine_cleared": quarantine_cleared,
+                    "scan_cache_cleared": scan_cache_cleared,
+                    "registry_reactivated": registry_reactivated,
+                })
+                .to_string()
+            }
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "code": "plugin_quarantine_clear_failed",
+                "path": path,
+                "message": error,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Catalog record for `path` with probe-reported identity
+    /// (vendor/version/architecture/bitness) filled from the
+    /// worker `--params` probe. The filesystem-only catalog scan
+    /// leaves those fields empty/0; this diagnostic is the
+    /// probe-consumer surface that populates them.
+    pub fn plugin_probe_metadata_diagnostic_json(&self, path: &str) -> String {
+        match crate::plugin_catalog::probed_installed_plugin(path) {
+            Ok(plugin) => serde_json::json!({
+                "ok": true,
+                "operation": "plugin_probe_metadata",
+                "plugin": plugin,
+            })
+            .to_string(),
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "code": if error.contains("not in the installed catalog") {
+                    "plugin_not_found"
+                } else {
+                    "plugin_probe_unavailable"
+                },
+                "path": path,
                 "message": error,
             })
             .to_string(),
@@ -303,5 +401,60 @@ impl HirariCore {
             !(entry.source_path == source_path && entry.rendered_audio_path == rendered_audio_path)
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod registry_snapshot_diagnostic_tests {
+    #[test]
+    fn registry_snapshot_json_reports_the_blocklist_shape() {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        let value: serde_json::Value =
+            serde_json::from_str(&core.registry_snapshot_json()).expect("snapshot parses");
+        assert_eq!(value.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            value.get("operation").and_then(serde_json::Value::as_str),
+            Some("plugin_registry_snapshot")
+        );
+        for key in [
+            "registered_count",
+            "plugins",
+            "blacklisted_ids",
+            "failed_scans",
+            "blocklist",
+            "quarantined_hashes",
+        ] {
+            assert!(value.get(key).is_some(), "snapshot must carry {key}: {value}");
+        }
+        assert!(value["blacklisted_ids"].is_array());
+        assert!(value["blocklist"].is_array());
+        assert!(value["quarantined_hashes"].is_array());
+    }
+
+    #[test]
+    fn clear_quarantine_hash_diagnostic_rejects_junk_and_absent_hashes() {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        let junk =
+            serde_json::from_str::<serde_json::Value>(&core.clear_quarantine_hash_diagnostic_json("nope"))
+                .expect("diagnostic parses");
+        assert_eq!(junk.get("ok").and_then(serde_json::Value::as_bool), Some(false));
+
+        // A well-formed hash that was never quarantined clears
+        // nothing and still succeeds (no store write happens).
+        let absent = format!("{}0", "a".repeat(63));
+        let absent_response: serde_json::Value = serde_json::from_str(
+            &core.clear_quarantine_hash_diagnostic_json(&absent),
+        )
+        .expect("diagnostic parses");
+        assert_eq!(
+            absent_response.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            absent_response
+                .get("cleared")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
     }
 }

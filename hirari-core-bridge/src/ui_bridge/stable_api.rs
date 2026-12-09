@@ -213,6 +213,21 @@ impl CoreApiV1 {
             .ara2_set_editor_parent_json(track_id, plugin_index, parent_handle)
     }
 
+    pub fn ara2_set_editor_content_scale_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        scale: f64,
+    ) -> String {
+        self.core
+            .ara2_set_editor_content_scale_json(track_id, plugin_index, scale)
+    }
+
+    pub fn ara2_ack_editor_resize_json(&self, track_id: u32, plugin_index: u32) -> String {
+        self.core
+            .ara2_ack_editor_resize_json(track_id, plugin_index)
+    }
+
     pub fn detect_region_tempo_json(&self, track_id: u32, region_id: u32, apply: bool) -> String {
         self.core
             .detect_region_tempo_json(track_id, region_id, apply)
@@ -697,7 +712,11 @@ fn require_nested_ok(raw: String, fallback_code: &str) -> Result<serde_json::Val
     // An explicit outer `ok:false` hard-fails even when the nested
     // result claims success: the envelope as a whole rejected the call.
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
-        let source = if value.get("code").and_then(serde_json::Value::as_str).is_some() {
+        let source = if value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+        {
             &value
         } else {
             result

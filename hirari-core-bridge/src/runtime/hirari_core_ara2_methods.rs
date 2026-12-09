@@ -975,6 +975,7 @@ impl HirariCore {
         let (mut preferred_width, mut preferred_height) = (0u32, 0u32);
         let (mut requested_width, mut requested_height) = (0u32, 0u32);
         let mut content_scale = 0.0f32;
+        let mut resize_requested = 0u8;
         if let Some(slot) = found_slot {
             unsafe {
                 let _ = hirari_effect_chain_sandbox_ara_editor_size(
@@ -985,6 +986,7 @@ impl HirariCore {
                     &mut requested_width,
                     &mut requested_height,
                     &mut content_scale,
+                    &mut resize_requested,
                 );
             }
         }
@@ -1002,6 +1004,11 @@ impl HirariCore {
             "requested_width": requested_width,
             "requested_height": requested_height,
             "content_scale": content_scale,
+            // The worker's resize-dirty flag: true while a plug-in
+            // resizeView request awaits `ara2_ack_editor_resize_json`.
+            // The requested size above stays as the last-known
+            // request whether or not the flag is set.
+            "resize_requested": resize_requested != 0,
         })
         .to_string()
     }
@@ -1075,6 +1082,171 @@ impl HirariCore {
             "plugin_index": plugin_index,
             "parent_handle": parent_handle,
             "restarted": restarted,
+        })
+        .to_string()
+    }
+
+    /// Publishes the host window content scale (DPI scale factor)
+    /// for the track's plug-in editor view. Mirrors the parent-handle
+    /// publish (`ara2_set_editor_parent_json`): the sanitized scale
+    /// is cached host-side and re-seeded into every fresh worker
+    /// mapping before spawn, and written into a running worker's
+    /// mailbox. Only finite scales in `0.25..=8.0` are accepted;
+    /// anything else is rejected and the previously published scale
+    /// is kept. Unlike the parent setter this never restarts the
+    /// worker: the worker forwards the mailbox bits to
+    /// `IPlugViewContentScaleSupport` views at attach time, so a
+    /// live scale change takes visual effect on the next editor
+    /// attach/restart without churn on every DPI move. Sizing
+    /// ownership stays with the plug-in (it answers a scale change
+    /// with `resizeView` when it cares); nothing is resized here.
+    pub fn ara2_set_editor_content_scale_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+        scale: f64,
+    ) -> String {
+        if track_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"})
+                .to_string();
+        }
+        // Validate in f64 before narrowing: the mailbox stores f32
+        // bits, and a value that is finite in f64 but overflows f32
+        // must be rejected, not saturated.
+        if !scale.is_finite() || !(0.25..=8.0).contains(&scale) {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_editor_content_scale"})
+                .to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_set_ara_editor_content_scale,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+        };
+        let mut applied = false;
+        let mut slot_found = false;
+        let mut applied_scale = 0.0f32;
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
+                slot_found = true;
+                applied = unsafe {
+                    hirari_effect_chain_sandbox_set_ara_editor_content_scale(
+                        chain,
+                        slot,
+                        scale as f32,
+                        &mut applied_scale,
+                    )
+                };
+                break;
+            }
+        }
+        if !slot_found {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
+                .to_string();
+        }
+        if !applied {
+            return serde_json::json!({"ok": false, "code": "ara2_editor_content_scale_failed"})
+                .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_set_editor_content_scale",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "content_scale": applied_scale,
+            "restarted": false,
+            "binds_on": "editor_attach",
+        })
+        .to_string()
+    }
+
+    /// Acknowledges the plug-in's pending editor resize request for
+    /// the track's sandbox plug-in. Ack semantics match the worker's
+    /// v14 `resizeView` writes: this clears ONLY the resize-dirty
+    /// flag in the worker mailbox; the requested width/height stay
+    /// as the last-known plug-in request (surfaced in the response
+    /// and in `ara2_editor_view_state_json`) until the next
+    /// `resizeView` overwrites them. Explicit by design — observing
+    /// the size state never acks implicitly, so a host that wants
+    /// to honour the request acks after validating it. Returns
+    /// `ara2_editor_resize_ack_failed` when no live worker mailbox
+    /// is mapped (a fresh mapping always starts with dirty clear).
+    pub fn ara2_ack_editor_resize_json(&self, track_id: u32, plugin_index: u32) -> String {
+        if track_id == 0 {
+            return serde_json::json!({"ok": false, "code": "invalid_ara2_audio_request"})
+                .to_string();
+        }
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({"ok": false, "code": "engine_unavailable"}).to_string();
+        };
+        let Some(session) = crate::track_session::TrackSession::open(
+            crate::audio_engine_delegate_ext::host(engine),
+            track_id,
+        ) else {
+            return serde_json::json!({"ok": false, "code": "ara2_track_unavailable"}).to_string();
+        };
+        let chain = session.chain();
+        use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_ack_ara_editor_resize,
+            hirari_effect_chain_sandbox_ara_editor_size,
+            hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
+        };
+        let mut acked = false;
+        let mut slot_found = false;
+        let mut found_slot = 0usize;
+        for slot in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
+            if unsafe { hirari_effect_chain_sandbox_slot_index(chain, slot) } == plugin_index {
+                slot_found = true;
+                found_slot = slot;
+                acked = unsafe { hirari_effect_chain_sandbox_ack_ara_editor_resize(chain, slot) };
+                break;
+            }
+        }
+        if !slot_found {
+            return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
+                .to_string();
+        }
+        if !acked {
+            return serde_json::json!({"ok": false, "code": "ara2_editor_resize_ack_failed"})
+                .to_string();
+        }
+        // Report the post-ack handshake so callers can confirm the
+        // dirty flag cleared while the requested size was kept.
+        let (mut preferred_width, mut preferred_height) = (0u32, 0u32);
+        let (mut requested_width, mut requested_height) = (0u32, 0u32);
+        let mut content_scale = 0.0f32;
+        let mut resize_requested = 0u8;
+        unsafe {
+            let _ = hirari_effect_chain_sandbox_ara_editor_size(
+                chain,
+                found_slot,
+                &mut preferred_width,
+                &mut preferred_height,
+                &mut requested_width,
+                &mut requested_height,
+                &mut content_scale,
+                &mut resize_requested,
+            );
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "ara2_ack_editor_resize",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "preferred_width": preferred_width,
+            "preferred_height": preferred_height,
+            "requested_width": requested_width,
+            "requested_height": requested_height,
+            "content_scale": content_scale,
+            "resize_requested": resize_requested != 0,
         })
         .to_string()
     }

@@ -31,14 +31,42 @@ struct ChangedPluginRow {
 /// dedicated quarantine-list core API; the listing is the existing
 /// `installed_plugin_catalog_json` filtered on its per-plugin
 /// `quarantined` flag, and clearing goes through
-/// `clear_plugin_quarantine_diagnostic_json(path)`. Orphan quarantine
-/// hashes whose binary is no longer installed have no catalog row and
-/// therefore no reachable clear path in the core either.
+/// `clear_plugin_quarantine_diagnostic_json(path)`. The
+/// vendor/version/architecture/bitness fields are the catalog's
+/// probe-reported identity when a probe filled them (empty/0 from
+/// the filesystem-only scan) and only paint when present. Orphan
+/// quarantine hashes (no catalog row) are listed in the BLOCKLIST
+/// section instead, with a clear-by-hash path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QuarantinedPluginRow {
     name: String,
     format: String,
     path: String,
+    binary_hash: String,
+    vendor: String,
+    version: String,
+    architecture: String,
+    bitness: u64,
+}
+
+/// One BLOCKLIST row from `HirariCore::registry_snapshot_json`:
+/// either a Plugin Manager registry inspection blocked with a
+/// reason (clearable by path across quarantine + scan-cache +
+/// registry), or an orphan quarantine hash with no catalog row
+/// (clearable by hash). Registry inspections carry no binary hash,
+/// so `binary_hash` stays empty on blocked rows and is the full
+/// hash on orphan rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlocklistRow {
+    name: String,
+    path: String,
+    reason: String,
+    binary_hash: String,
+    vendor: String,
+    version: String,
+    architecture: String,
+    bitness: u64,
+    orphan_hash: bool,
 }
 
 /// Parses `HirariCore::missing_plugins_json`. `None` is the
@@ -159,9 +187,166 @@ fn parse_quarantined_plugins(catalog_json: &str) -> Vec<QuarantinedPluginRow> {
                     .unwrap_or_default()
                     .to_owned(),
                 path,
+                binary_hash: plugin
+                    .get("binary_hash")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                vendor: plugin
+                    .get("vendor")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                version: plugin
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                architecture: plugin
+                    .get("architecture")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                bitness: plugin
+                    .get("bitness")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
             })
         })
         .collect()
+}
+
+/// Human-readable block reason for one registry inspection: the
+/// snapshot's `block_reason_text` when present, else the
+/// externally-tagged `block_reason` enum decoded conservatively
+/// (`{"LoadFailure":"..."}` → `load_failure: ...`, unit variants →
+/// their snake-case names).
+fn blocklist_reason_text(entry: &serde_json::Value) -> String {
+    if let Some(text) = entry
+        .get("block_reason_text")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        return text.to_owned();
+    }
+    match entry.get("block_reason") {
+        Some(serde_json::Value::String(reason)) if !reason.trim().is_empty() => reason.clone(),
+        Some(serde_json::Value::Object(map)) => {
+            let Some((kind, detail)) = map.iter().next() else {
+                return "blocked".to_owned();
+            };
+            let snake = kind
+                .chars()
+                .enumerate()
+                .flat_map(|(index, ch)| {
+                    if ch.is_ascii_uppercase() && index > 0 {
+                        vec!['_', ch.to_ascii_lowercase()]
+                    } else {
+                        vec![ch.to_ascii_lowercase()]
+                    }
+                })
+                .collect::<String>();
+            match detail.as_str().filter(|text| !text.trim().is_empty()) {
+                Some(message) => format!("{snake}: {message}"),
+                None => snake,
+            }
+        }
+        _ => "blocked".to_owned(),
+    }
+}
+
+/// Parses `HirariCore::registry_snapshot_json` into BLOCKLIST rows:
+/// registry-blocked inspections first (by path, with reason), then
+/// orphan quarantine hashes (quarantined hashes with no catalog
+/// row). Rows already covered by the QUARANTINED section — a
+/// blocked inspection whose path is a quarantined catalog row, or
+/// a hash that catalog row carries — are skipped so the same
+/// plug-in never paints two clear actions. `None` is the
+/// unavailable/malformed response, kept distinct from an empty
+/// (but readable) list.
+fn parse_blocklist_snapshot(
+    snapshot_json: &str,
+    quarantined: &[QuarantinedPluginRow],
+) -> Option<Vec<BlocklistRow>> {
+    let value: serde_json::Value = serde_json::from_str(snapshot_json).ok()?;
+    if value.get("ok")?.as_bool()? != true {
+        return None;
+    }
+    let catalog_paths: std::collections::HashSet<&str> =
+        quarantined.iter().map(|row| row.path.as_str()).collect();
+    let catalog_hashes: std::collections::HashSet<&str> = quarantined
+        .iter()
+        .map(|row| row.binary_hash.as_str())
+        .filter(|hash| !hash.is_empty())
+        .collect();
+    let mut rows = Vec::new();
+    if let Some(blocklist) = value.get("blocklist").and_then(serde_json::Value::as_array) {
+        for entry in blocklist {
+            let Some(path) = entry.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if path.trim().is_empty() || catalog_paths.contains(path) {
+                continue;
+            }
+            rows.push(BlocklistRow {
+                name: entry
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                path: path.to_owned(),
+                reason: blocklist_reason_text(entry),
+                binary_hash: entry
+                    .get("binary_hash")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                vendor: entry
+                    .get("vendor")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                version: entry
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                architecture: entry
+                    .get("architecture")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                bitness: entry
+                    .get("bitness")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                orphan_hash: false,
+            });
+        }
+    }
+    if let Some(hashes) = value
+        .get("quarantined_hashes")
+        .and_then(serde_json::Value::as_array)
+    {
+        for hash in hashes {
+            let Some(hash) = hash.as_str() else { continue };
+            if hash.trim().is_empty() || catalog_hashes.contains(hash) {
+                continue;
+            }
+            rows.push(BlocklistRow {
+                name: String::new(),
+                path: String::new(),
+                reason: "orphan quarantine".to_owned(),
+                binary_hash: hash.to_owned(),
+                vendor: String::new(),
+                version: String::new(),
+                architecture: String::new(),
+                bitness: 0,
+                orphan_hash: true,
+            });
+        }
+    }
+    Some(rows)
 }
 
 /// Whether a bridge diagnostic response (`{"ok":true,...}`) accepted
@@ -355,6 +540,27 @@ fn changed_row_label(row: &ChangedPluginRow, track_name: &str) -> String {
     )
 }
 
+/// ` · vendor · version · architecture · N-bit` suffix painted
+/// only from probe-reported catalog fields that are actually
+/// present (the filesystem-only scan leaves them empty/0).
+fn catalog_metadata_suffix(
+    vendor: &str,
+    version: &str,
+    architecture: &str,
+    bitness: u64,
+) -> String {
+    let mut suffix = String::new();
+    for value in [vendor, version, architecture] {
+        if !value.trim().is_empty() {
+            suffix.push_str(&format!(" · {}", value.trim()));
+        }
+    }
+    if matches!(bitness, 32 | 64) {
+        suffix.push_str(&format!(" · {bitness}-bit"));
+    }
+    suffix
+}
+
 /// Row label for one quarantined catalog plugin.
 fn quarantine_row_label(row: &QuarantinedPluginRow) -> String {
     let name = if row.name.trim().is_empty() {
@@ -371,7 +577,43 @@ fn quarantine_row_label(row: &QuarantinedPluginRow) -> String {
     } else {
         format!(" · {}", row.format)
     };
-    elide_plugin_label(&format!("{name}{format} · {}", row.path), 88)
+    let metadata =
+        catalog_metadata_suffix(&row.vendor, &row.version, &row.architecture, row.bitness);
+    elide_plugin_label(&format!("{name}{format}{metadata} · {}", row.path), 88)
+}
+
+/// Row label for one blocklist entry: name/path/reason for a
+/// registry-blocked plug-in (with probe metadata when the snapshot
+/// carries it), or the shortened orphan hash for a quarantine
+/// entry with no catalog row (the full hash rides in the CLEAR
+/// tooltip).
+fn blocklist_row_label(row: &BlocklistRow) -> String {
+    if row.orphan_hash {
+        return elide_plugin_label(
+            &format!(
+                "orphan quarantine · {}",
+                short_binary_hash(&row.binary_hash)
+            ),
+            88,
+        );
+    }
+    let name = if row.name.trim().is_empty() {
+        std::path::Path::new(&row.path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("plugin")
+            .to_owned()
+    } else {
+        row.name.clone()
+    };
+    let metadata =
+        catalog_metadata_suffix(&row.vendor, &row.version, &row.architecture, row.bitness);
+    let reason = if row.reason.trim().is_empty() {
+        "blocked"
+    } else {
+        row.reason.trim()
+    };
+    elide_plugin_label(&format!("{name}{metadata} · {} · {reason}", row.path), 88)
 }
 
 fn missing_footer(missing: &Option<Vec<MissingPluginRow>>) -> String {
@@ -420,6 +662,27 @@ fn quarantine_footer(quarantined: &Option<Vec<QuarantinedPluginRow>>) -> String 
         Some(rows) => format!(
             "{} quarantined plugin(s) — CLEAR re-admits the installed binary.",
             rows.len()
+        ),
+    }
+}
+
+fn blocklist_footer(blocklisted: &Option<Vec<BlocklistRow>>) -> String {
+    match blocklisted {
+        None => "Blocklist unavailable — engine not ready.".to_owned(),
+        Some(rows) if rows.is_empty() => {
+            "No blocklisted plugins or orphan quarantine entries.".to_owned()
+        }
+        Some(rows) if rows.len() > BLOCKLIST_VISIBLE_ROWS => format!(
+            "Showing the first {BLOCKLIST_VISIBLE_ROWS} of {} blocklist entr{} — \
+             CLEAR re-admits the plug-in or removes the orphan hash.",
+            rows.len(),
+            if rows.len() == 1 { "y" } else { "ies" }
+        ),
+        Some(rows) => format!(
+            "{} blocklist entr{} — CLEAR re-admits the plug-in or removes \
+             the orphan hash.",
+            rows.len(),
+            if rows.len() == 1 { "y" } else { "ies" }
         ),
     }
 }
@@ -661,6 +924,10 @@ const CHANGED_VISIBLE_ROWS: usize = 4;
 /// [`MISSING_VISIBLE_ROWS`].
 const QUARANTINE_VISIBLE_ROWS: usize = 4;
 
+/// Blocklist slots (registry-blocked plug-ins + orphan quarantine
+/// hashes), fixed for the same reason as [`MISSING_VISIBLE_ROWS`].
+const BLOCKLIST_VISIBLE_ROWS: usize = 4;
+
 /// Fixed slot-row height, identical for entry and pad slots (see the
 /// slot-count note on [`MISSING_VISIBLE_ROWS`]).
 const PLUGIN_MANAGER_ROW_HEIGHT: u32 = 28;
@@ -704,6 +971,24 @@ impl HirariAmeApp {
             } else {
                 self.core.as_ref().map(|_| Vec::new())
             };
+        // Registry/blocklist snapshot: cheap in-memory reads like
+        // the missing/changed diagnostics, but deduped against the
+        // quarantined catalog rows above, so it shares their
+        // PLUGINS gating (off-page the catalog subset is empty and
+        // every blocked row would otherwise look uncatalogued).
+        let blocklisted: Option<Vec<BlocklistRow>> = if self.workspace_screen.get() == "PLUGINS" {
+            self.core
+                .as_ref()
+                .map(|core| {
+                    parse_blocklist_snapshot(
+                        &core.registry_snapshot_json(),
+                        quarantined.as_deref().unwrap_or(&[]),
+                    )
+                })
+                .unwrap_or(None)
+        } else {
+            self.core.as_ref().map(|_| Vec::new())
+        };
         // Persisted extra scan folders, read at paint like the cheap
         // diagnostics (a small JSON read) and gated to PLUGINS with
         // the catalog above: off-page views are discarded here, and
@@ -717,6 +1002,7 @@ impl HirariAmeApp {
         let missing_count = missing.as_ref().map_or(0, Vec::len);
         let changed_count = changed.as_ref().map_or(0, Vec::len);
         let quarantined_count = quarantined.as_ref().map_or(0, Vec::len);
+        let blocklisted_count = blocklisted.as_ref().map_or(0, Vec::len);
 
         let mut rows: Vec<View> = Vec::new();
         rows.push(View::HStack(vec![
@@ -724,7 +1010,7 @@ impl HirariAmeApp {
             View::Text("PLUGIN MANAGER".to_owned()),
             View::Caption(format!(
                 "{missing_count} missing · {changed_count} changed · \
-                 {quarantined_count} quarantined"
+                 {quarantined_count} quarantined · {blocklisted_count} blocklisted"
             )),
         ]));
 
@@ -975,6 +1261,88 @@ impl HirariAmeApp {
         }
         rows.push(View::Caption(quarantine_footer(&quarantined)));
 
+        // BLOCKLIST: Plugin Manager registry entries blocked with a
+        // reason (clear by path across quarantine + scan-cache +
+        // registry) and orphan quarantine hashes with no catalog
+        // row (clear by hash). Re-read at paint like the other
+        // cheap diagnostics, so a successful clear removes its own
+        // row on the next frame with no cache to bust.
+        rows.push(View::Caption("BLOCKLIST".to_owned()));
+        let blocklisted_rows: &[BlocklistRow] = blocklisted.as_deref().unwrap_or(&[]);
+        for slot in 0..BLOCKLIST_VISIBLE_ROWS {
+            match blocklisted_rows.get(slot) {
+                Some(entry) => {
+                    let label = blocklist_row_label(entry);
+                    let clear_core = self.core.clone();
+                    let clear_status = self.status.clone();
+                    let clear_feedback = self.transport_feedback.clone();
+                    let orphan_hash = entry.orphan_hash;
+                    let clear_path = entry.path.clone();
+                    let clear_hash = entry.binary_hash.clone();
+                    let clear_name = if orphan_hash {
+                        short_binary_hash(&entry.binary_hash)
+                    } else if entry.name.trim().is_empty() {
+                        entry.path.clone()
+                    } else {
+                        entry.name.clone()
+                    };
+                    let tooltip = if orphan_hash {
+                        format!(
+                            "Remove orphan quarantine hash {} (no installed plug-in carries it)",
+                            entry.binary_hash
+                        )
+                    } else {
+                        format!(
+                            "Clear blocklist entry for {} — {}",
+                            entry.path, entry.reason
+                        )
+                    };
+                    let clear_button = ButtonView::new("CLEAR")
+                        .action_id(format!("plugin_manager.blocklist_clear.{slot}"))
+                        .tooltip(tooltip)
+                        .secondary()
+                        .on_press(move |_| {
+                            let Some(core) = &clear_core else { return };
+                            let response = if orphan_hash {
+                                core.clear_quarantine_hash_diagnostic_json(&clear_hash)
+                            } else {
+                                core.clear_blocklist_entry_diagnostic_json(&clear_path)
+                            };
+                            if diagnostic_ok(&response) {
+                                clear_status
+                                    .set(format!("PLUGIN BLOCKLIST ENTRY CLEARED · {clear_name}"));
+                                clear_feedback.set(None);
+                            } else {
+                                let message = diagnostic_message(&response)
+                                    .unwrap_or_else(|| "the engine clear was refused".to_owned());
+                                clear_status.set("PLUGIN BLOCKLIST CLEAR FAILED".to_owned());
+                                clear_feedback
+                                    .set(Some(format!("Clear blocklist entry failed: {message}")));
+                            }
+                        });
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(label),
+                            View::Spacer,
+                            clear_button.into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+                None => {
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(String::new()),
+                            View::Spacer,
+                            ButtonView::new("").ghost().disabled(true).into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+            }
+        }
+        rows.push(View::Caption(blocklist_footer(&blocklisted)));
+
         View::Card(vec![View::VStack(rows)])
     }
 }
@@ -1033,7 +1401,8 @@ mod tests {
              {\"id\":\"a\",\"name\":\"Good\",\"format\":\"clap\",\"path\":\"/bin/Good.clap\",\
              \"quarantined\":false},\
              {\"id\":\"b\",\"name\":\"Bad\",\"format\":\"vst3\",\"path\":\"/bin/Bad.vst3\",\
-             \"quarantined\":true},\
+             \"quarantined\":true,\"binary_hash\":\"badhash\",\"vendor\":\"Acme\",\
+             \"version\":\"3.1\",\"architecture\":\"x86_64\",\"bitness\":64},\
              {\"id\":\"c\",\"name\":\"NoPath\",\"format\":\"clap\",\"path\":\"\",\
              \"quarantined\":true}]}",
         );
@@ -1043,6 +1412,11 @@ mod tests {
                 name: "Bad".to_owned(),
                 format: "vst3".to_owned(),
                 path: "/bin/Bad.vst3".to_owned(),
+                binary_hash: "badhash".to_owned(),
+                vendor: "Acme".to_owned(),
+                version: "3.1".to_owned(),
+                architecture: "x86_64".to_owned(),
+                bitness: 64,
             }],
             "only quarantined catalog entries with a clearable path list"
         );
@@ -1093,8 +1467,128 @@ mod tests {
                 name: "Bad".to_owned(),
                 format: "vst3".to_owned(),
                 path: "/bin/Bad.vst3".to_owned(),
+                binary_hash: "badhash".to_owned(),
+                vendor: String::new(),
+                version: String::new(),
+                architecture: String::new(),
+                bitness: 0,
             }),
             "Bad · vst3 · /bin/Bad.vst3"
+        );
+
+        // Probe-reported identity paints only when the catalog
+        // record actually carries it.
+        let labelled = quarantine_row_label(&QuarantinedPluginRow {
+            name: "Bad".to_owned(),
+            format: "vst3".to_owned(),
+            path: "/bin/Bad.vst3".to_owned(),
+            binary_hash: "badhash".to_owned(),
+            vendor: "Acme".to_owned(),
+            version: "3.1".to_owned(),
+            architecture: "x86_64".to_owned(),
+            bitness: 64,
+        });
+        assert_eq!(
+            labelled,
+            "Bad · vst3 · Acme · 3.1 · x86_64 · 64-bit · /bin/Bad.vst3"
+        );
+    }
+
+    #[test]
+    fn parse_blocklist_snapshot_lists_blocked_and_orphans_without_duplicates() {
+        let catalogued = vec![QuarantinedPluginRow {
+            name: "Bad".to_owned(),
+            format: "vst3".to_owned(),
+            path: "/bin/Bad.vst3".to_owned(),
+            binary_hash: "cataloguedhash".to_owned(),
+            vendor: String::new(),
+            version: String::new(),
+            architecture: String::new(),
+            bitness: 0,
+        }];
+        let snapshot = "{\"ok\":true,\"operation\":\"plugin_registry_snapshot\",\
+            \"blacklisted_ids\":[\"bad\",\"crashy\"],\
+            \"blocklist\":[\
+              {\"id\":\"bad\",\"name\":\"Bad\",\"path\":\"/bin/Bad.vst3\",\
+               \"block_reason\":{\"LoadFailure\":\"quarantined\"}},\
+              {\"id\":\"crashy\",\"name\":\"Crashy\",\"path\":\"/bin/Crashy.clap\",\
+               \"vendor\":\"Acme\",\"version\":\"9.9\",\"bitness\":64,\
+               \"block_reason_text\":\"scan_crash\"}],\
+            \"quarantined_hashes\":[\"cataloguedhash\",\"orphanhashvalue\"]}";
+        let rows = parse_blocklist_snapshot(snapshot, &catalogued).expect("ok snapshot parses");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        // The catalogued quarantined plug-in is covered by the
+        // QUARANTINED section, so its blocklist twin is deduped.
+        assert_eq!(rows[0].name, "Crashy");
+        assert_eq!(rows[0].path, "/bin/Crashy.clap");
+        assert_eq!(rows[0].reason, "scan_crash");
+        assert_eq!(rows[0].vendor, "Acme");
+        assert_eq!(rows[0].bitness, 64);
+        assert!(!rows[0].orphan_hash);
+        let label = blocklist_row_label(&rows[0]);
+        assert!(label.contains("Crashy · Acme · 9.9 · 64-bit"), "{label}");
+        assert!(label.contains("/bin/Crashy.clap"), "{label}");
+        assert!(label.contains("scan_crash"), "{label}");
+        // The catalogued hash is not an orphan; the uncatalogued
+        // one is, clearable by its full hash.
+        assert!(rows[1].orphan_hash);
+        assert_eq!(rows[1].binary_hash, "orphanhashvalue");
+        assert_eq!(
+            blocklist_row_label(&rows[1]),
+            "orphan quarantine · orphanha…"
+        );
+
+        // The externally-tagged enum decodes when no text is present.
+        assert_eq!(
+            blocklist_reason_text(&serde_json::json!({
+                "block_reason": {"LoadFailure": "quarantined"}
+            })),
+            "load_failure: quarantined"
+        );
+        assert_eq!(
+            blocklist_reason_text(&serde_json::json!({
+                "block_reason": "ScanCrash"
+            })),
+            "ScanCrash"
+        );
+
+        assert_eq!(parse_blocklist_snapshot("{\"ok\":false}", &[]), None);
+        assert_eq!(parse_blocklist_snapshot("not json", &[]), None);
+        assert_eq!(
+            parse_blocklist_snapshot(
+                "{\"ok\":true,\"blocklist\":[],\"quarantined_hashes\":[]}",
+                &[]
+            ),
+            Some(Vec::new()),
+            "an empty readable snapshot stays distinct from unavailable"
+        );
+    }
+
+    #[test]
+    fn blocklist_footer_is_honest_about_empty_unavailable_and_overflow() {
+        assert_eq!(
+            blocklist_footer(&None),
+            "Blocklist unavailable — engine not ready."
+        );
+        assert_eq!(
+            blocklist_footer(&Some(Vec::new())),
+            "No blocklisted plugins or orphan quarantine entries."
+        );
+        let row = BlocklistRow {
+            name: "Bad".to_owned(),
+            path: "/bin/Bad.vst3".to_owned(),
+            reason: "scan_crash".to_owned(),
+            binary_hash: String::new(),
+            vendor: String::new(),
+            version: String::new(),
+            architecture: String::new(),
+            bitness: 64,
+            orphan_hash: false,
+        };
+        let overflow = blocklist_footer(&Some(vec![row; BLOCKLIST_VISIBLE_ROWS + 1]));
+        assert!(
+            overflow.contains(&format!("of {}", BLOCKLIST_VISIBLE_ROWS + 1)),
+            "{overflow}"
         );
     }
 

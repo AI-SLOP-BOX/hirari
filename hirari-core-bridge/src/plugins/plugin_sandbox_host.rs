@@ -149,6 +149,11 @@ pub(crate) struct AraSessionCache {
     /// Host native parent window handle for editor-view attach
     /// (X11 Window ID on Linux, NSView pointer on macOS; 0 = none).
     editor_parent_handle: u64,
+    /// Sanitized host-published editor content scale (`f32` bits;
+    /// 0 = unknown). Mirrors `editor_parent_handle`: cached here so
+    /// every fresh mapping is seeded before spawn, and mirrored into
+    /// a live worker's mailbox on change.
+    editor_content_scale_bits: u32,
 }
 
 impl Default for AraSessionCache {
@@ -161,6 +166,7 @@ impl Default for AraSessionCache {
             archive_id: String::new(),
             archive: Vec::new(),
             editor_parent_handle: 0,
+            editor_content_scale_bits: 0,
         }
     }
 }
@@ -549,10 +555,7 @@ fn spawn_environment() -> (Vec<CString>, Vec<*mut c_char>) {
             owned.push(entry);
         }
     }
-    if let Ok(entry) = CString::new(format!(
-        "HIRARI_PLUGIN_HOST_PID={}",
-        std::process::id()
-    )) {
+    if let Ok(entry) = CString::new(format!("HIRARI_PLUGIN_HOST_PID={}", std::process::id())) {
         owned.push(entry);
     }
     let mut pointers: Vec<*mut c_char> = owned

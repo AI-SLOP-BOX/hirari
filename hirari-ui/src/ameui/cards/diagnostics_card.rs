@@ -42,6 +42,18 @@ fn native_editor_parent_handle() -> u64 {
     }
 }
 
+/// Current backing-scale factor of the primary native window — the
+/// same winit `Window::scale_factor` AmeUI itself sanitizes
+/// (`valid_scale_factor`: non-finite/non-positive reads as 1.0
+/// there; here 0.0 = unknown so the Core setter can ignore it).
+/// Returns 0.0 when no native window is registered (headless test
+/// harness). The Core side re-validates to `0.25..=8.0` before
+/// publishing into the worker mailbox, so this stays a raw read.
+fn native_editor_content_scale() -> f64 {
+    ame_ui::app::WindowManager::native_window(ame_ui::app::PRIMARY_WINDOW_KEY)
+        .map_or(0.0, |window| window.scale_factor())
+}
+
 impl HirariAmeApp {
     /// Refreshes the cached native parent handle for editor attach.
     pub(crate) fn refresh_ara_editor_parent(&self) {
@@ -67,6 +79,41 @@ impl HirariAmeApp {
             core.ara2_set_editor_parent_json(snapshot.track_id, snapshot.plugin_index, handle);
         if json_result_ok(&result) {
             self.ara_editor_parent_published = true;
+        }
+    }
+
+    /// Publishes the current window content scale to the first
+    /// sandbox plug-in slot whenever it changes (monitor move /
+    /// DPI change), mirroring the parent auto-publish slot choice.
+    /// Called from the poll beside `publish_ara_editor_parent`.
+    /// The Core setter caches the sanitized scale and mirrors it
+    /// into the live worker mailbox; it never restarts the worker
+    /// and never resizes host windows (the plug-in owns child
+    /// sizing and answers on its next attach).
+    pub(crate) fn publish_ara_editor_content_scale(
+        &mut self,
+        core: &hirari_core_bridge::HirariCore,
+    ) {
+        let scale = native_editor_content_scale();
+        // Unknown (no native window) or unchanged: nothing to send.
+        // The Core range check (0.25..=8.0) is the authority; this
+        // pre-check only avoids re-publishing a known value.
+        if !scale.is_finite()
+            || scale <= 0.0
+            || (scale as f32) == self.ara_editor_content_scale_published
+        {
+            return;
+        }
+        let Some(snapshot) = core.sandbox_snapshots().into_iter().next() else {
+            return;
+        };
+        let result = core.ara2_set_editor_content_scale_json(
+            snapshot.track_id,
+            snapshot.plugin_index,
+            scale,
+        );
+        if json_result_ok(&result) {
+            self.ara_editor_content_scale_published = scale as f32;
         }
     }
 
@@ -168,7 +215,7 @@ impl HirariAmeApp {
                 .and_then(|value| value.as_f64())
                 .unwrap_or(0.0);
             let editor_label = format!(
-                "ARA EDITOR · parent {editor_parent:#x} · avail {} created {} notified {} attached {} · pref {}x{} req {}x{} scale {:.2}",
+                "ARA EDITOR · parent {editor_parent:#x} · avail {} created {} notified {} attached {} · pref {}x{} req {}x{} scale {:.2} dirty {}",
                 editor_flag("available"),
                 editor_flag("created"),
                 editor_flag("selection_notified"),
@@ -178,6 +225,7 @@ impl HirariAmeApp {
                 editor_size("requested_width"),
                 editor_size("requested_height"),
                 editor_scale,
+                editor_flag("resize_requested"),
             );
             let parent_core = self.core.clone();
             let parent_status = self.status.clone();
@@ -192,6 +240,18 @@ impl HirariAmeApp {
                         parent_status
                             .set("ARA EDITOR PARENT UNAVAILABLE (NO NATIVE WINDOW)".to_owned());
                     } else if let Some(core) = &parent_core {
+                        // Publish the scale BEFORE the parent: the
+                        // parent setter restarts the worker, and the
+                        // fresh mapping seeds the cached scale so the
+                        // rebind's attach forwards it to the view.
+                        let scale = native_editor_content_scale();
+                        if scale.is_finite() && scale > 0.0 {
+                            let _ = core.ara2_set_editor_content_scale_json(
+                                editor_track,
+                                editor_plugin,
+                                scale,
+                            );
+                        }
                         let result =
                             core.ara2_set_editor_parent_json(editor_track, editor_plugin, handle);
                         if json_result_ok(&result) {
@@ -201,11 +261,33 @@ impl HirariAmeApp {
                         }
                     }
                 });
-            rows.push(View::HStack(vec![
-                icon("audio"),
-                View::Caption(editor_label),
-                parent_button.into(),
-            ]));
+            // ACK RESIZE only while the plug-in has an unacked
+            // resizeView request outstanding (dirty flag). Acking
+            // clears the dirty flag in the worker mailbox and keeps
+            // the requested size as last-known; observing the row
+            // never acks implicitly.
+            let mut editor_row = vec![icon("audio"), View::Caption(editor_label)];
+            if editor_flag("resize_requested") {
+                let ack_core = self.core.clone();
+                let ack_status = self.status.clone();
+                let ack_button = ButtonView::new("ACK RESIZE")
+                    .action_id("diagnostics.ara_ack_resize")
+                    .secondary()
+                    .on_press(move |_| {
+                        if let Some(core) = &ack_core {
+                            let result =
+                                core.ara2_ack_editor_resize_json(editor_track, editor_plugin);
+                            if json_result_ok(&result) {
+                                ack_status.set(format!("ARA EDITOR RESIZE ACKED · {result}"));
+                            } else {
+                                ack_status.set(format!("ARA EDITOR RESIZE ACK FAILED · {result}"));
+                            }
+                        }
+                    });
+                editor_row.push(ack_button.into());
+            }
+            editor_row.push(parent_button.into());
+            rows.push(View::HStack(editor_row));
             if health.audio_silent_fallback
                 || matches!(health.audio_driver_status, "start-failed" | "unavailable")
             {
@@ -292,6 +374,19 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "ARA PARENT"),
             "editor parent button missing from diagnostics card: {texts:?}"
+        );
+        // The editor row surfaces the resize-dirty flag, and the ACK
+        // affordance stays hidden while no resize request is
+        // outstanding (headless: no worker, dirty reads false).
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("ARA EDITOR") && text.contains("dirty false")),
+            "editor row must surface the resize-dirty state: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "ACK RESIZE"),
+            "ACK RESIZE must stay hidden while not dirty: {texts:?}"
         );
     }
 }

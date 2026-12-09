@@ -735,12 +735,14 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_view_state(
 }
 
 /// ARA editor size handshake (protocol v14) for one slot: preferred
-/// and plug-in-requested editor sizes plus the host-published
-/// content scale. Null out-pointers are skipped; returns false when
-/// the chain/slot has no sandbox node. Sizing ownership note: the
-/// plug-in owns its child window (created inside the host parent at
-/// its preferred size); this only surfaces the sizes, it does not
-/// resize any host window.
+/// and plug-in-requested editor sizes, the host-published content
+/// scale, and the worker's resize-dirty flag (`resize_requested`
+/// receives 1 while a plug-in resize request awaits ack). Null
+/// out-pointers are skipped; returns false when the chain/slot has
+/// no sandbox node. Sizing ownership note: the plug-in owns its
+/// child window (created inside the host parent at its preferred
+/// size); this only surfaces the sizes, it does not resize any host
+/// window.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_size(
     state: *mut c_void,
@@ -750,6 +752,7 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_size(
     requested_width: *mut u32,
     requested_height: *mut u32,
     content_scale: *mut f32,
+    resize_requested: *mut u8,
 ) -> bool {
     let Some(host) = (unsafe { host(state) }) else {
         return false;
@@ -760,7 +763,7 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_size(
     let Some(sandbox) = node.sandbox_node() else {
         return false;
     };
-    let (preferred_w, preferred_h, requested_w, requested_h, scale) =
+    let (preferred_w, preferred_h, requested_w, requested_h, scale, dirty) =
         sandbox.ara_editor_size_state();
     unsafe {
         if !preferred_width.is_null() {
@@ -777,6 +780,9 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_size(
         }
         if !content_scale.is_null() {
             *content_scale = scale;
+        }
+        if !resize_requested.is_null() {
+            *resize_requested = u8::from(dirty);
         }
     }
     true
@@ -800,6 +806,64 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_set_ara_editor_parent(
         return false;
     };
     sandbox.set_ara_editor_parent_handle(parent_handle)
+}
+
+/// Publishes the host window content scale (DPI factor) for one
+/// slot's editor view. Mirrors the parent-handle setter: cached
+/// host-side and re-seeded into every fresh worker mapping, and
+/// written to a live worker's mailbox. Only finite scales in
+/// `0.25..=8.0` are accepted (the previous scale is kept otherwise);
+/// returns false on rejection or when the slot has no sandbox node.
+/// Never restarts the worker and never resizes any host window —
+/// the worker forwards accepted scales to
+/// `IPlugViewContentScaleSupport` views at attach time.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_set_ara_editor_content_scale(
+    state: *mut c_void,
+    slot: usize,
+    content_scale: f32,
+    applied_scale: *mut f32,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    match sandbox.set_ara_editor_content_scale(content_scale) {
+        Some(applied) => {
+            if !applied_scale.is_null() {
+                unsafe { *applied_scale = applied };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Acknowledges one slot's pending editor resize request: clears
+/// the worker's resize-dirty flag in its mailbox while keeping the
+/// requested width/height as the last-known plug-in request.
+/// Returns false when the slot has no sandbox node or no live
+/// worker mailbox is mapped.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_ack_ara_editor_resize(
+    state: *mut c_void,
+    slot: usize,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    sandbox.ack_ara_editor_resize()
 }
 
 /// Restarts one worker. `record_success` distinguishes the explicit user

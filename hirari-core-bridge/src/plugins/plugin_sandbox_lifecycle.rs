@@ -81,8 +81,7 @@ impl SandboxHost {
         // the deferred state would leak or double-release it.
         if !self.retry_deferred_locked(control) {
             if self.failure() == FAILURE_NONE {
-                self.failure
-                    .store(FAILURE_PROCESS_HUNG, Ordering::Release);
+                self.failure.store(FAILURE_PROCESS_HUNG, Ordering::Release);
             }
             return false;
         }
@@ -362,6 +361,11 @@ impl SandboxHost {
                     .ara_editor_parent_handle
                     .store(cache.editor_parent_handle, Ordering::Relaxed);
             }
+            if cache.editor_content_scale_bits != 0 {
+                (*mapped)
+                    .ara_editor_content_scale_bits
+                    .store(cache.editor_content_scale_bits, Ordering::Relaxed);
+            }
         }
         control.mapped = mapped;
         control.mapped_len = length;
@@ -444,8 +448,7 @@ impl SandboxHost {
             // group so it cannot linger), and defer the release + reap to
             // `retry_deferred_locked` on the next lifecycle tick.
             if self.failure() == FAILURE_NONE {
-                self.failure
-                    .store(FAILURE_PROCESS_HUNG, Ordering::Release);
+                self.failure.store(FAILURE_PROCESS_HUNG, Ordering::Release);
             }
             control.deferred_release = true;
             if control.pid > 0 && !control.unreaped_pids.contains(&control.pid) {
@@ -499,7 +502,10 @@ impl SandboxHost {
         // Only now that group termination had its chance, reap the leader.
         let mut last_wait = wait_for_child(child);
         for _ in 0..100 {
-            if matches!(last_wait, ChildWait::Exited | ChildWait::Absent | ChildWait::Failed) {
+            if matches!(
+                last_wait,
+                ChildWait::Exited | ChildWait::Absent | ChildWait::Failed
+            ) {
                 break;
             }
             usleep(5000);
@@ -1075,6 +1081,43 @@ mod tests {
         // SAFETY: see above.
         let block = unsafe { &*control.mapped };
         assert_eq!(block.ara_session_enabled.load(Ordering::Acquire), 0);
+        host.release_shared(&mut control);
+    }
+
+    // Same seam for the v14 content scale: the setter caches the
+    // sanitized bits host-side (no live worker yet), and the fresh
+    // mapping must carry them before spawn so the worker forwards
+    // the scale at editor attach. A rejected update must not
+    // displace the cached bits, and a default cache seeds 0
+    // (unknown).
+    #[cfg(unix)]
+    #[test]
+    fn ara_editor_content_scale_cache_seeds_the_mailbox_at_shared_memory_creation() {
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        assert_eq!(host.set_ara_editor_content_scale(1.5), Some(1.5));
+        assert_eq!(host.set_ara_editor_content_scale(f32::NAN), None);
+        {
+            let mut control = lock_control(&host.control);
+            assert!(host.create_shared_memory(&mut control));
+            // SAFETY: create_shared_memory just mapped the block and
+            // exclusively owns it before spawn.
+            let block = unsafe { &*control.mapped };
+            assert_eq!(
+                block
+                    .ara_editor_content_scale_bits
+                    .load(Ordering::Acquire),
+                1.5f32.to_bits()
+            );
+            assert_eq!(block.ara_editor_content_scale(), 1.5);
+            host.release_shared(&mut control);
+        }
+
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        let mut control = lock_control(&host.control);
+        assert!(host.create_shared_memory(&mut control));
+        // SAFETY: see above.
+        let block = unsafe { &*control.mapped };
+        assert_eq!(block.ara_editor_content_scale(), 0.0);
         host.release_shared(&mut control);
     }
 }

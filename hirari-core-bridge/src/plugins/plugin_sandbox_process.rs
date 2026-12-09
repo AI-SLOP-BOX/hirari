@@ -2,6 +2,23 @@
 //! plugin worker, split out of plugin_sandbox_host.rs.
 use super::*;
 
+/// Sanitizes a host-published editor content scale for the v14
+/// mailbox bits: only finite values in `0.25..=8.0` are accepted
+/// (returned unchanged); anything else — non-finite, non-positive,
+/// or out of range — is rejected so the caller keeps the previously
+/// published scale (0 bits = unknown on a fresh cache). Values are
+/// never clamped into range: an out-of-range report is a caller bug
+/// or a transient window-system reading, and silently publishing a
+/// different scale than the window has would mislead scale-aware
+/// views.
+pub(in crate::plugin_sandbox_host) fn sanitize_ara_editor_content_scale(scale: f32) -> Option<f32> {
+    if scale.is_finite() && (0.25..=8.0).contains(&scale) {
+        Some(scale)
+    } else {
+        None
+    }
+}
+
 impl SandboxHost {
     pub(in crate::plugin_sandbox_host) fn remember_parameter(
         &self,
@@ -653,12 +670,19 @@ impl SandboxHost {
 
     /// ARA editor size handshake (protocol v14): `(preferred_width,
     /// preferred_height, requested_width, requested_height,
-    /// content_scale)` published by the worker; all zero when no
-    /// mailbox is mapped or no view was created. `content_scale` is
-    /// the host-published scale sanitized to 0.0 when unset.
-    pub(in crate::plugin_sandbox_host) fn ara_editor_size_state(&self) -> (u32, u32, u32, u32, f32) {
+    /// content_scale, resize_requested)` published by the worker;
+    /// all zero/false when no mailbox is mapped or no view was
+    /// created. `content_scale` is the host-published scale
+    /// sanitized to 0.0 when unset. `resize_requested` is the
+    /// worker's resize-dirty flag: the worker raises it (with
+    /// Release ordering, after the requested size) from
+    /// `IPlugFrame::resizeView`; the host clears it via
+    /// `ack_ara_editor_resize` after observing the request.
+    pub(in crate::plugin_sandbox_host) fn ara_editor_size_state(
+        &self,
+    ) -> (u32, u32, u32, u32, f32, bool) {
         let Some(access) = self.acquire_shared_access() else {
-            return (0, 0, 0, 0, 0.0);
+            return (0, 0, 0, 0, 0.0, false);
         };
         // SAFETY: `access` pins the mapping for these reads.
         unsafe {
@@ -669,8 +693,67 @@ impl SandboxHost {
                 block.ara_editor_requested_width.load(Ordering::Acquire),
                 block.ara_editor_requested_height.load(Ordering::Acquire),
                 block.ara_editor_content_scale(),
+                block.ara_editor_resize_requested.load(Ordering::Acquire) != 0,
             )
         }
+    }
+
+    /// Publishes the host window content scale (DPI scale factor)
+    /// for the worker's `IPlugViewContentScaleSupport` forwarding.
+    /// Mirrors `set_ara_editor_parent_handle` exactly: the sanitized
+    /// value is cached host-side so every future worker start seeds
+    /// its fresh mapping with the bits before spawn, and written
+    /// into a running worker's mailbox for its next editor attach.
+    /// Returns the sanitized scale actually published, or `None`
+    /// when the input is rejected (non-finite or outside
+    /// `0.25..=8.0`), in which case the previously published scale
+    /// is kept untouched. Publishing a scale never resizes anything
+    /// host-side and never restarts the worker: the worker forwards
+    /// the bits to scale-supporting views at attach time, and
+    /// sizing ownership stays with the plug-in (see the v14
+    /// handshake in mailbox.rs).
+    pub(in crate::plugin_sandbox_host) fn set_ara_editor_content_scale(
+        &self,
+        scale: f32,
+    ) -> Option<f32> {
+        let scale = sanitize_ara_editor_content_scale(scale)?;
+        {
+            let mut cache = lock_control(&self.ara_session);
+            cache.editor_content_scale_bits = scale.to_bits();
+        }
+        if let Some(access) = self.acquire_shared_access() {
+            // SAFETY: `access` pins the mapping for this write.
+            unsafe {
+                (*access.ptr)
+                    .ara_editor_content_scale_bits
+                    .store(scale.to_bits(), Ordering::Release)
+            };
+        }
+        Some(scale)
+    }
+
+    /// Acknowledges the worker's pending editor resize request.
+    /// Ack semantics (matching the worker's v14 `resizeView`
+    /// writes): the dirty flag `ara_editor_resize_requested` is
+    /// cleared, and the requested width/height are kept as the
+    /// last-known plug-in request — they are diagnostics of what
+    /// the plug-in last asked for, not a queue to drain, and the
+    /// next `resizeView` overwrites them before re-raising dirty.
+    /// Returns false when no live worker mailbox is mapped (nothing
+    /// to ack; a fresh mapping always starts with dirty cleared).
+    /// A `resizeView` racing the clear re-raises the flag after
+    /// storing its size, so no request is lost.
+    pub(in crate::plugin_sandbox_host) fn ack_ara_editor_resize(&self) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
+        // SAFETY: `access` pins the mapping for this write.
+        unsafe {
+            (*access.ptr)
+                .ara_editor_resize_requested
+                .store(0, Ordering::Release)
+        };
+        true
     }
 
     /// Records the host native parent handle for editor-view attach.
@@ -1001,5 +1084,90 @@ impl SandboxHost {
             signal_child_group(control.pid, libc::SIGKILL);
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_content_scale_sanitization_accepts_only_the_finite_window() {
+        // Boundaries are inclusive: 0.25x (quarter-density) through
+        // 8x (extreme HiDPI) publish unchanged.
+        assert_eq!(sanitize_ara_editor_content_scale(0.25), Some(0.25));
+        assert_eq!(sanitize_ara_editor_content_scale(1.0), Some(1.0));
+        assert_eq!(sanitize_ara_editor_content_scale(1.5), Some(1.5));
+        assert_eq!(sanitize_ara_editor_content_scale(2.0), Some(2.0));
+        assert_eq!(sanitize_ara_editor_content_scale(8.0), Some(8.0));
+        // Outside the window the value is IGNORED, never clamped into
+        // range: a misreported scale must not publish a fabricated one.
+        assert_eq!(sanitize_ara_editor_content_scale(0.0), None);
+        assert_eq!(sanitize_ara_editor_content_scale(0.24), None);
+        assert_eq!(sanitize_ara_editor_content_scale(-1.0), None);
+        assert_eq!(sanitize_ara_editor_content_scale(8.01), None);
+        assert_eq!(sanitize_ara_editor_content_scale(100.0), None);
+        // Non-finite garbage (uninitialized window-system reads) too.
+        assert_eq!(sanitize_ara_editor_content_scale(f32::NAN), None);
+        assert_eq!(sanitize_ara_editor_content_scale(f32::INFINITY), None);
+        assert_eq!(sanitize_ara_editor_content_scale(f32::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn editor_content_scale_setter_keeps_the_previous_value_on_reject() {
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        assert_eq!(host.set_ara_editor_content_scale(2.0), Some(2.0));
+        // A rejected update leaves the cached bits untouched, so the
+        // next worker start still seeds the last good scale.
+        assert_eq!(host.set_ara_editor_content_scale(f32::NAN), None);
+        assert_eq!(host.set_ara_editor_content_scale(0.0), None);
+        assert_eq!(host.set_ara_editor_content_scale(16.0), None);
+        let cache = lock_control(&host.ara_session);
+        assert_eq!(cache.editor_content_scale_bits, 2.0f32.to_bits());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_resize_ack_clears_dirty_only_and_keeps_the_requested_size() {
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        // No live mailbox: nothing to ack.
+        assert!(!host.ack_ara_editor_resize());
+        {
+            let mut control = lock_control(&host.control);
+            assert!(host.create_shared_memory(&mut control));
+            // SAFETY: create_shared_memory just mapped the block and
+            // exclusively owns it before spawn.
+            let block = unsafe { &*control.mapped };
+            // Simulate the worker's resizeView writes (requested size
+            // first, dirty flag last with Release — see the adapter).
+            block
+                .ara_editor_requested_width
+                .store(640, Ordering::Relaxed);
+            block
+                .ara_editor_requested_height
+                .store(480, Ordering::Relaxed);
+            block
+                .ara_editor_resize_requested
+                .store(1, Ordering::Release);
+            // The mailbox accessors require a live worker; the mapping
+            // is the same one a running worker would share.
+            host.process_alive.store(true, Ordering::SeqCst);
+            assert!(host.ack_ara_editor_resize());
+            assert_eq!(block.ara_editor_resize_requested.load(Ordering::Acquire), 0);
+            // The requested size survives the ack as last-known state.
+            assert_eq!(
+                block.ara_editor_requested_width.load(Ordering::Acquire),
+                640
+            );
+            assert_eq!(
+                block.ara_editor_requested_height.load(Ordering::Acquire),
+                480
+            );
+            let (_, _, requested_w, requested_h, _, dirty) = host.ara_editor_size_state();
+            assert_eq!((requested_w, requested_h), (640, 480));
+            assert!(!dirty);
+            host.process_alive.store(false, Ordering::SeqCst);
+            host.release_shared(&mut control);
+        }
     }
 }

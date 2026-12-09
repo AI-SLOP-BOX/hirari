@@ -6245,6 +6245,50 @@ fn ara2_editor_view_state_validates_and_reports_missing_slot() {
     assert_eq!(missing_parent_slot["code"], "ara2_sandbox_slot_unavailable");
 }
 
+// ARA2 editor content-scale publish + resize ack: invalid inputs
+// refuse before slot resolution and a missing slot reports the
+// slot code for both new diagnostics.
+#[test]
+fn ara2_editor_content_scale_and_resize_ack_diagnostics() {
+    let fixture = CoreProjectLoadFixture::new("ara2-editor-scale");
+    let audio = fixture.core.add_audio_track();
+    assert_ne!(audio, 0);
+
+    let invalid_track: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_set_editor_content_scale_json(0, 0, 1.5)).unwrap();
+    assert_eq!(invalid_track["code"], "invalid_ara2_audio_request");
+    let invalid_track_ack: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_ack_editor_resize_json(0, 0)).unwrap();
+    assert_eq!(invalid_track_ack["code"], "invalid_ara2_audio_request");
+
+    // Rejected scales never reach slot resolution: non-finite and
+    // out-of-window values keep the previously published scale.
+    for scale in [f64::NAN, f64::INFINITY, 0.0, 0.1, 100.0] {
+        let rejected: serde_json::Value =
+            serde_json::from_str(&fixture.core.ara2_set_editor_content_scale_json(audio, 0, scale))
+                .unwrap();
+        assert_eq!(
+            rejected["code"], "invalid_ara2_editor_content_scale",
+            "scale {scale} must be rejected"
+        );
+    }
+
+    let missing_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_set_editor_content_scale_json(audio, 0, 1.5))
+            .unwrap();
+    assert_eq!(missing_slot["code"], "ara2_sandbox_slot_unavailable");
+    let missing_ack_slot: serde_json::Value =
+        serde_json::from_str(&fixture.core.ara2_ack_editor_resize_json(audio, 0)).unwrap();
+    assert_eq!(missing_ack_slot["code"], "ara2_sandbox_slot_unavailable");
+
+    // The ok-path handshake fields (`content_scale`,
+    // `resize_requested` in `ara2_editor_view_state_json`) forward
+    // the host-level size state proven by the sandbox-host tests;
+    // a live slot needs the plugin-edit fixture context this
+    // project fixture does not provide, so this test pins the
+    // refusal surface deterministically.
+}
+
 // Tempo detection: a 126 BPM click region detects within tolerance,
 // detection alone leaves the project tempo untouched, and applying
 // moves the project tempo to the detected value.

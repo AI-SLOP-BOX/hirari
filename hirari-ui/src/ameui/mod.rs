@@ -1285,6 +1285,10 @@ pub struct HirariAmeApp {
     /// Whether the parent handle was already published to a sandbox
     /// plug-in slot this session (auto-publish on poll).
     ara_editor_parent_published: bool,
+    /// Last window content scale published to a sandbox plug-in
+    /// slot this session (0 = none yet); the poll republishes only
+    /// on change, mirroring the parent-handle once-per-session gate.
+    ara_editor_content_scale_published: f32,
     /// Parameter page for the last explicitly paged track and insert.
     plugin_parameter_page: State<Option<(u32, u32, usize)>>,
     plugin_parameter_query: State<String>,
@@ -1880,6 +1884,7 @@ pub fn create_app(
         selected_plugin: context.state(0u32),
         ara_editor_parent: context.state(0u64),
         ara_editor_parent_published: false,
+        ara_editor_content_scale_published: 0.0,
         plugin_parameter_page: context.state(None),
         plugin_parameter_query: context.state(String::new()),
         selected_note: context.state(None),

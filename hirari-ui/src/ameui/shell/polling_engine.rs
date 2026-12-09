@@ -29,6 +29,9 @@ impl HirariAmeApp {
         self.poll_render();
         self.poll_moufu();
         self.publish_ara_editor_parent(&core);
+        // Content scale republishes only on window scale change
+        // (the publisher dedups against its last published value).
+        self.publish_ara_editor_content_scale(&core);
         self.poll_autosave(&core);
         self.poll_track_stacks();
         if self.show_midi.get() {

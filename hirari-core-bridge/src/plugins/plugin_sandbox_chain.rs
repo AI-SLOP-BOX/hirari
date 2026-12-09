@@ -257,9 +257,23 @@ impl SandboxNode {
     }
 
     /// ARA editor size handshake (protocol v14): preferred/requested
-    /// sizes and host-published content scale from the worker mailbox.
-    pub fn ara_editor_size_state(&self) -> (u32, u32, u32, u32, f32) {
+    /// sizes, host-published content scale, and the resize-dirty
+    /// flag from the worker mailbox.
+    pub fn ara_editor_size_state(&self) -> (u32, u32, u32, u32, f32, bool) {
         self.host.ara_editor_size_state()
+    }
+
+    /// Publishes the sanitized host content scale for editor views.
+    /// Returns the scale actually published, or `None` when the
+    /// input was rejected (previous published scale kept).
+    pub fn set_ara_editor_content_scale(&self, scale: f32) -> Option<f32> {
+        self.host.set_ara_editor_content_scale(scale)
+    }
+
+    /// Clears the worker's editor resize-dirty flag (ack semantics:
+    /// dirty only; the requested size stays as last-known).
+    pub fn ack_ara_editor_resize(&self) -> bool {
+        self.host.ack_ara_editor_resize()
     }
 
     /// One realtime block. A false return tells the chain traversal to keep

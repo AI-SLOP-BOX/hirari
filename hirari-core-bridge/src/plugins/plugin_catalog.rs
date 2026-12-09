@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InstalledPlugin {
     pub id: String,
     pub name: String,
@@ -30,6 +30,25 @@ pub struct InstalledPlugin {
     /// Stable browser metadata used by CLI/UI filtering.
     pub tags: Vec<String>,
     pub favorite: bool,
+    /// Descriptor-reported vendor (CLAP descriptor / VST3 class
+    /// info). Additive: old catalog JSON without the field parses
+    /// with the empty default, and the filesystem-only catalog scan
+    /// leaves it empty — only a probe-consumer
+    /// (`apply_probe_metadata`) fills it, so empty honestly means
+    /// "not reported", never a guessed vendor.
+    #[serde(default)]
+    pub vendor: String,
+    /// Descriptor-reported version; same empty-means-unreported
+    /// semantics as `vendor`.
+    #[serde(default)]
+    pub version: String,
+    /// Architecture the plug-in was probed under (host arch string
+    /// from the worker probe); empty when never probed.
+    #[serde(default)]
+    pub architecture: String,
+    /// Bitness the plug-in was probed under (32/64); 0 = not probed.
+    #[serde(default)]
+    pub bitness: u8,
 }
 
 /// Host-facing contract for the two common third-party synths.  This is kept
@@ -173,6 +192,10 @@ pub fn json() -> String {
             quarantined: false,
             tags: vec!["dynamics".into(), "internal".into()],
             favorite: false,
+            vendor: "Hirari".into(),
+            version: String::new(),
+            architecture: String::new(),
+            bitness: 0,
         },
         InstalledPlugin {
             id: "hirari.internal.compressor".into(),
@@ -188,6 +211,10 @@ pub fn json() -> String {
             quarantined: false,
             tags: vec!["dynamics".into(), "internal".into()],
             favorite: false,
+            vendor: "Hirari".into(),
+            version: String::new(),
+            architecture: String::new(),
+            bitness: 0,
         },
     ];
     plugins.extend(scan());
@@ -203,6 +230,57 @@ pub fn json() -> String {
         "openutau": crate::openutau::status(),
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod catalog_metadata_tests {
+    use super::InstalledPlugin;
+
+    /// A catalog document written before vendor/version/architecture/
+    /// bitness existed must still parse, with the new fields at their
+    /// empty/0 defaults, and favorites matching by id/path must be
+    /// unaffected by the additive fields.
+    #[test]
+    fn old_catalog_json_without_metadata_fields_still_parses() {
+        let old_json = "{\"id\":\"vital.clap.abc\",\"name\":\"Vital\",\"format\":\"clap\",\
+            \"path\":\"/plugins/Vital.clap\",\"installed\":true,\"sandboxed\":true,\
+            \"capability\":\"sandbox-ready\",\"binary_hash\":\"deadbeef\",\"binary_bytes\":42,\
+            \"modified_unix_seconds\":7,\"quarantined\":false,\"tags\":[\"clap\"],\
+            \"favorite\":true}";
+        let parsed: InstalledPlugin =
+            serde_json::from_str(old_json).expect("old catalog JSON must parse");
+        assert_eq!(parsed.id, "vital.clap.abc");
+        assert_eq!(parsed.path, "/plugins/Vital.clap");
+        assert!(parsed.favorite);
+        assert_eq!(parsed.vendor, "");
+        assert_eq!(parsed.version, "");
+        assert_eq!(parsed.architecture, "");
+        assert_eq!(parsed.bitness, 0);
+        // Favorites are matched by catalog id (path keying rides on
+        // the same record): the parsed record round-trips with its
+        // identity fields intact and the new fields present-but-empty.
+        let encoded = serde_json::to_string(&parsed).expect("re-encode");
+        assert!(encoded.contains("\"vendor\":\"\""), "{encoded}");
+        assert!(encoded.contains("\"bitness\":0"), "{encoded}");
+        let reparsed: InstalledPlugin =
+            serde_json::from_str(&encoded).expect("new catalog JSON must parse");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn catalog_json_with_probe_metadata_keeps_the_reported_values() {
+        let json = "{\"id\":\"vital.clap.abc\",\"name\":\"Vital\",\"format\":\"clap\",\
+            \"path\":\"/plugins/Vital.clap\",\"installed\":true,\"sandboxed\":true,\
+            \"capability\":\"sandbox-ready\",\"binary_hash\":\"deadbeef\",\"binary_bytes\":42,\
+            \"modified_unix_seconds\":7,\"quarantined\":false,\"tags\":[\"clap\"],\
+            \"favorite\":false,\"vendor\":\"Matt Tytel\",\"version\":\"1.5.5\",\
+            \"architecture\":\"x86_64\",\"bitness\":64}";
+        let parsed: InstalledPlugin = serde_json::from_str(json).expect("new catalog JSON parses");
+        assert_eq!(parsed.vendor, "Matt Tytel");
+        assert_eq!(parsed.version, "1.5.5");
+        assert_eq!(parsed.architecture, "x86_64");
+        assert_eq!(parsed.bitness, 64);
+    }
 }
 
 include!("plugin_catalog_tests.rs");

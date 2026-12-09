@@ -92,6 +92,39 @@ extern "C" bool hirari_worker_vst3_ara_factory_info(void* instance, char* outId,
     return true;
 }
 
+// Per-class identity for the `--params` probe, mirroring the ARA
+// factory-info export above: loads the module by path (no instance
+// creation) and copies the name/vendor/version of the first audio
+// effect class — the same class `Runtime::loadInternal` selects.
+// Vendor falls back to the factory vendor when the class info
+// carries none. Returns false when no audio-effect class exists.
+extern "C" bool hirari_worker_vst3_class_info(const char* path, char* outName,
+                                              uint32_t nameCapacity, char* outVendor,
+                                              uint32_t vendorCapacity, char* outVersion,
+                                              uint32_t versionCapacity) {
+    if (!path || !outName || nameCapacity == 0 || !outVendor || vendorCapacity == 0 ||
+        !outVersion || versionCapacity == 0)
+        return false;
+    std::string error;
+    auto module = VST3::Hosting::Module::create(path, error);
+    if (!module) return false;
+    const auto copy = [](char* dest, uint32_t capacity, const std::string& value) {
+        const auto take = std::min(capacity - 1, static_cast<uint32_t>(value.size()));
+        std::memcpy(dest, value.data(), take);
+        dest[take] = '\0';
+    };
+    for (const auto& info : module->getFactory().classInfos()) {
+        if (info.category() != kVstAudioEffectClass) continue;
+        std::string vendor = info.vendor();
+        if (vendor.empty()) vendor = module->getFactory().info().vendor();
+        copy(outName, nameCapacity, info.name());
+        copy(outVendor, vendorCapacity, vendor);
+        copy(outVersion, versionCapacity, info.version());
+        return true;
+    }
+    return false;
+}
+
 extern "C" bool hirari_worker_vst3_ara_probe_session(const char* path, char* outId,
                                                      uint32_t capacity, uint32_t* lowest,
                                                      uint32_t* highest, uint32_t* renderedFrames,
@@ -170,6 +203,49 @@ extern "C" bool hirari_worker_vst3_parameter_info(void* instance, uint32_t index
     };
     copy(out->name, sizeof(out->name), record.name);
     copy(out->unit, sizeof(out->unit), record.unit);
+    return true;
+}
+
+namespace {
+// Mirrors the Rust probe-side output-bus descriptor in worker_main.rs.
+struct OutputBusInfoOut {
+    uint32_t index = 0;
+    uint32_t channels = 0;
+    uint64_t speakerArrangement = 0;
+    uint32_t busType = 0;
+    uint32_t flags = 0;
+    uint8_t name[128]{};
+};
+
+static_assert(sizeof(OutputBusInfoOut) == 152);
+static_assert(alignof(OutputBusInfoOut) == 8);
+static_assert(offsetof(OutputBusInfoOut, index) == 0);
+static_assert(offsetof(OutputBusInfoOut, channels) == 4);
+static_assert(offsetof(OutputBusInfoOut, speakerArrangement) == 8);
+static_assert(offsetof(OutputBusInfoOut, busType) == 16);
+static_assert(offsetof(OutputBusInfoOut, flags) == 20);
+static_assert(offsetof(OutputBusInfoOut, name) == 24);
+} // namespace
+
+extern "C" uint32_t hirari_worker_vst3_output_bus_count(void* instance) {
+    auto* runtime = static_cast<Hirari::Core::Plugins::SandboxVST3::Runtime*>(instance);
+    return runtime ? runtime->outputBusCount() : 0;
+}
+
+extern "C" bool hirari_worker_vst3_output_bus_info(void* instance, uint32_t index,
+                                                   OutputBusInfoOut* out) {
+    auto* runtime = static_cast<Hirari::Core::Plugins::SandboxVST3::Runtime*>(instance);
+    if (!runtime || !out) return false;
+    Hirari::Core::Plugins::SandboxVST3::Runtime::OutputBusRecord record;
+    if (!runtime->outputBusInfo(index, record)) return false;
+    out->index = record.index;
+    out->channels = record.channels;
+    out->speakerArrangement = record.speakerArrangement;
+    out->busType = record.busType;
+    out->flags = record.flags;
+    const auto take = std::min(sizeof(out->name) - 1, record.name.size());
+    std::memcpy(out->name, record.name.data(), take);
+    out->name[take] = '\0';
     return true;
 }
 
