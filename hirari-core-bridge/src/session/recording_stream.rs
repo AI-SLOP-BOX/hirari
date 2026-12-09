@@ -110,26 +110,39 @@ enum RecordingSampleFormat {
 
 pub(crate) fn recording_storage_root() -> io::Result<PathBuf> {
     let environment_path = |name| {
-        std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     };
     if let Some(path) = environment_path("HIRARI_RECORDING_DIR") {
-        return if path.is_absolute() { Ok(path) } else { Ok(std::env::current_dir()?.join(path)) };
+        return if path.is_absolute() {
+            Ok(path)
+        } else {
+            Ok(std::env::current_dir()?.join(path))
+        };
     }
     #[cfg(target_os = "macos")]
     let base = environment_path("HOME").map(|home| home.join("Library/Application Support"));
     #[cfg(target_os = "windows")]
     let base = environment_path("LOCALAPPDATA").or_else(|| environment_path("APPDATA"));
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let base = environment_path("XDG_DATA_HOME").filter(|path| path.is_absolute())
+    let base = environment_path("XDG_DATA_HOME")
+        .filter(|path| path.is_absolute())
         .or_else(|| environment_path("HOME").map(|home| home.join(".local/share")));
-    base.map(|path| path.join("Hirari/Recordings")).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "Hirari recording storage is unavailable")
-    })
+    base.map(|path| path.join("Hirari/Recordings"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Hirari recording storage is unavailable",
+            )
+        })
 }
 
 pub(crate) fn recording_output_directory(project_path: Option<&str>) -> io::Result<PathBuf> {
     let directory = match project_path.filter(|path| !path.trim().is_empty()) {
-        Some(path) => crate::support_parent_dir::parent_or_dot(Path::new(path)).join("Audio Recordings"),
+        Some(path) => {
+            crate::support_parent_dir::parent_or_dot(Path::new(path)).join("Audio Recordings")
+        }
         None => recording_storage_root()?,
     };
     fs::create_dir_all(&directory)?;
@@ -143,10 +156,12 @@ pub(crate) struct CaptureLease {
 }
 
 pub(crate) fn is_managed_capture(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-        name.starts_with("hirari-capture-pending-")
-            && (name.ends_with(".wav") || name.ends_with(".wav.part"))
-    })
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.starts_with("hirari-capture-pending-")
+                && (name.ends_with(".wav") || name.ends_with(".wav.part"))
+        })
 }
 
 fn capture_sidecar(path: &Path, extension: &str) -> PathBuf {
@@ -160,7 +175,10 @@ fn capture_sidecar(path: &Path, extension: &str) -> PathBuf {
 pub(crate) fn lease_managed_capture(path: &Path) -> io::Result<CaptureLease> {
     // A saved take is excluded even when no process still holds its lease.
     if capture_sidecar(path, "wav.saved").is_file() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "recording is already saved"));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "recording is already saved",
+        ));
     }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -171,24 +189,40 @@ pub(crate) fn lease_managed_capture(path: &Path) -> io::Result<CaptureLease> {
     }
     let file = options.open(capture_sidecar(path, "wav.lease"))?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid recording lease"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid recording lease",
+        ));
     }
-    file.try_lock().map_err(|error| io::Error::other(error.to_string()))?;
+    file.try_lock()
+        .map_err(|error| io::Error::other(error.to_string()))?;
     // Recheck after acquiring the lease: another saver may have raced open.
     if capture_sidecar(path, "wav.saved").is_file() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "recording is already saved"));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "recording is already saved",
+        ));
     }
     Ok(CaptureLease { _file: file })
 }
 
 pub(crate) fn mark_capture_saved(path: &Path) -> io::Result<()> {
     let marker = capture_sidecar(path, "wav.saved");
-    let file = match OpenOptions::new().write(true).create_new(true).open(&marker) {
+    let file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && marker.is_file() => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && marker.is_file() => {
+            return Ok(())
+        }
         Err(error) => return Err(error),
     };
-    if let Err(error) = file.sync_all().and_then(|()| sync_parent_directory(&marker)) {
+    if let Err(error) = file
+        .sync_all()
+        .and_then(|()| sync_parent_directory(&marker))
+    {
         drop(file);
         let _ = fs::remove_file(marker);
         return Err(error);
@@ -268,9 +302,7 @@ pub fn recoverable_spools(directory: impl AsRef<Path>) -> Vec<PathBuf> {
     recoverable_spools_diagnostic(directory).candidates
 }
 
-pub fn recoverable_spools_diagnostic(
-    directory: impl AsRef<Path>,
-) -> RecoverableSpoolsDiagnostic {
+pub fn recoverable_spools_diagnostic(directory: impl AsRef<Path>) -> RecoverableSpoolsDiagnostic {
     let entries = match fs::read_dir(directory.as_ref()) {
         Ok(entries) => entries,
         Err(error) => {
@@ -347,7 +379,10 @@ fn recovery_format(fmt: &[u8; 16]) -> Option<(u16, u32, RecordingSampleFormat, u
 /// frames are the recoverable extent; the original file is left intact.
 fn canonical_recovery_audio(header: &[u8; 80], file_size: u64) -> Option<RecoveryAudio> {
     if &header[8..12] != b"WAVE"
-        || !matches!((&header[..4], &header[12..16]), (b"RIFF", b"JUNK") | (b"RF64", b"ds64"))
+        || !matches!(
+            (&header[..4], &header[12..16]),
+            (b"RIFF", b"JUNK") | (b"RF64", b"ds64")
+        )
         || header[16..20] != 28u32.to_le_bytes()
         || &header[48..52] != b"fmt "
         || header[52..56] != 16u32.to_le_bytes()
@@ -382,7 +417,10 @@ pub fn recording_wav_frame_bytes(bytes: &[u8]) -> Option<u16> {
 
 /// Parses external/legacy WAV spools by seeking over chunks. Only headers
 /// and format fields are read, even when the data payload spans gigabytes.
-fn read_recovery_metadata(reader: &mut (impl Read + Seek), file_size: u64) -> Option<RecoveryAudio> {
+fn read_recovery_metadata(
+    reader: &mut (impl Read + Seek),
+    file_size: u64,
+) -> Option<RecoveryAudio> {
     reader.seek(SeekFrom::Start(0)).ok()?;
     let mut header = [0; 12];
     reader.read_exact(&mut header).ok()?;
@@ -430,7 +468,14 @@ fn read_recovery_metadata(reader: &mut (impl Read + Seek), file_size: u64) -> Op
     if data_bytes == 0 || data_bytes % u64::from(block_align) != 0 {
         return None;
     }
-    Some(RecoveryAudio { channels, sample_rate, sample_format, block_align, data_offset, data_bytes })
+    Some(RecoveryAudio {
+        channels,
+        sample_rate,
+        sample_format,
+        block_align,
+        data_offset,
+        data_bytes,
+    })
 }
 
 fn open_recovery_audio(path: &Path) -> Result<(File, RecoveryAudio), RecordingStreamError> {
@@ -449,7 +494,9 @@ fn open_recovery_audio(path: &Path) -> Result<(File, RecoveryAudio), RecordingSt
         .map_err(|_| RecordingStreamError::Io("recording spool is in use".to_owned()))?;
     let file_size = file.metadata()?.len();
     let mut header = [0; 80];
-    let canonical = file.read_exact(&mut header).is_ok()
+    let canonical = file
+        .read_exact(&mut header)
+        .is_ok()
         .then(|| canonical_recovery_audio(&header, file_size))
         .flatten();
     let audio = canonical
@@ -476,11 +523,17 @@ pub(crate) fn publish_recording_copy(
     }
 }
 
-pub(crate) fn copy_recovered_recording(source: &Path, destination: &Path) -> Result<u64, RecordingStreamError> {
+pub(crate) fn copy_recovered_recording(
+    source: &Path,
+    destination: &Path,
+) -> Result<u64, RecordingStreamError> {
     let (mut source, audio) = open_recovery_audio(source)?;
     source.seek(SeekFrom::Start(audio.data_offset))?;
     let mut output = StreamingRecordingWriter::create_with_format(
-        destination, audio.sample_rate, audio.channels, audio.sample_format,
+        destination,
+        audio.sample_rate,
+        audio.channels,
+        audio.sample_format,
     )?;
     let copied = io::copy(&mut source.take(audio.data_bytes), &mut output.file)?;
     if copied != audio.data_bytes {
@@ -543,9 +596,12 @@ impl StreamingRecordingWriter {
             .write(true)
             .read(true)
             .open(&temp_path)?;
-        let initialized = file.try_lock()
+        let initialized = file
+            .try_lock()
             .map_err(|error| RecordingStreamError::Io(error.to_string()))
-            .and_then(|()| write_header_for_format(&mut file, sample_rate, channels, 0, sample_format));
+            .and_then(|()| {
+                write_header_for_format(&mut file, sample_rate, channels, 0, sample_format)
+            });
         if let Err(error) = initialized {
             drop(file);
             let _ = fs::remove_file(&temp_path);
@@ -752,7 +808,7 @@ fn publish_recording_without_replace(source: &Path, destination: &Path) -> io::R
 
 #[cfg(unix)]
 fn sync_parent_directory(path: &Path) -> io::Result<()> {
-    let parent =crate::support_parent_dir::parent_or_dot(path);
+    let parent = crate::support_parent_dir::parent_or_dot(path);
     File::open(parent)?.sync_all()
 }
 
@@ -846,4 +902,3 @@ fn write_header_for_format(
 #[cfg(test)]
 #[path = "recording_stream_tests.rs"]
 mod tests;
-

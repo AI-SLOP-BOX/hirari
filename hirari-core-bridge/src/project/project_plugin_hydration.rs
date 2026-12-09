@@ -17,10 +17,12 @@ use std::ffi::c_void;
 
 use crate::effect_chain_host::{
     hirari_effect_chain_add_builtin, hirari_effect_chain_add_sandbox, hirari_effect_chain_count,
-    hirari_effect_chain_processor_gui_state_restore,
-    hirari_effect_chain_processor_state_restore, hirari_effect_chain_set_bypass,
+    hirari_effect_chain_processor_gui_state_restore, hirari_effect_chain_processor_state_restore,
+    hirari_effect_chain_set_bypass,
 };
-use crate::ffi::{NativeAutomationPoint, NativeProjectState, NativeTrackState, NativeTrackStorages, };
+use crate::ffi::{
+    NativeAutomationPoint, NativeProjectState, NativeTrackState, NativeTrackStorages,
+};
 use crate::track_automation_store::{
     hirari_track_automation_store_set_plugin_lanes, hirari_track_automation_store_set_points,
     AutomationPoint, PluginLaneView,
@@ -110,7 +112,12 @@ fn hydrate_chain(chain: *mut c_void, track: &NativeTrackState) -> bool {
             continue;
         }
         if !unsafe {
-            hirari_effect_chain_add_builtin(chain, *plugin_type, track.trackType == TRACK_TYPE_BUS, false)
+            hirari_effect_chain_add_builtin(
+                chain,
+                *plugin_type,
+                track.trackType == TRACK_TYPE_BUS,
+                false,
+            )
         } {
             return false;
         }

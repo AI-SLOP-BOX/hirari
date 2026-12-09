@@ -26,7 +26,14 @@ pub(in crate::routing_edit_host) fn set_route_with(
     if !apply_route_payload(
         ops,
         host,
-        &route_payload(HIRARI_ROUTING_EDIT_ROUTE, source_id, dest_id, 1.0, enabled, false),
+        &route_payload(
+            HIRARI_ROUTING_EDIT_ROUTE,
+            source_id,
+            dest_id,
+            1.0,
+            enabled,
+            false,
+        ),
     ) {
         return false;
     }
@@ -88,7 +95,14 @@ pub(in crate::routing_edit_host) fn set_route_gain_with(
     if !apply_route_payload(
         ops,
         host,
-        &route_payload(HIRARI_ROUTING_EDIT_ROUTE_GAIN, source_id, dest_id, gain, enabled, false),
+        &route_payload(
+            HIRARI_ROUTING_EDIT_ROUTE_GAIN,
+            source_id,
+            dest_id,
+            gain,
+            enabled,
+            false,
+        ),
     ) {
         return false;
     }
@@ -160,7 +174,13 @@ pub(in crate::routing_edit_host) fn set_send_route_with(
     edit: HirariRoutingEditPayload,
     history: SendHistory,
 ) -> bool {
-    let HirariRoutingEditPayload { source_id, dest_id, gain, enabled, .. } = edit;
+    let HirariRoutingEditPayload {
+        source_id,
+        dest_id,
+        gain,
+        enabled,
+        ..
+    } = edit;
     if source_id >= MAX_ROUTING_NODES
         || dest_id >= MAX_ROUTING_NODES
         || source_id == dest_id
@@ -210,7 +230,15 @@ pub(in crate::routing_edit_host) fn set_send_route_with(
         SendHistory::Preview => return changed,
     };
     if !same_send(&baseline, &edit) {
-        record_undo(ops, host, b"Audio Send\0", &[baseline], &[edit], false, false);
+        record_undo(
+            ops,
+            host,
+            b"Audio Send\0",
+            &[baseline],
+            &[edit],
+            false,
+            false,
+        );
         return true;
     }
     changed
@@ -271,7 +299,11 @@ pub(in crate::routing_edit_host) fn set_feedback_route_with(
 
 /// True when `target` is reachable from `from` following sidechain edges
 /// (source -> destination). Mirrors the C++ depth-first walk.
-pub(in crate::routing_edit_host) fn sidechain_reaches(routes: &[HirariRoutingSidechainEntry], from: u32, target: u32) -> bool {
+pub(in crate::routing_edit_host) fn sidechain_reaches(
+    routes: &[HirariRoutingSidechainEntry],
+    from: u32,
+    target: u32,
+) -> bool {
     let mut pending = vec![from];
     let mut visited: Vec<u32> = Vec::new();
     while let Some(node) = pending.pop() {
@@ -645,7 +677,11 @@ pub(in crate::routing_edit_host) fn set_track_pan_with(
             ops,
             host,
             &name,
-            &[track_mix_payload(HIRARI_ROUTING_EDIT_PAN, track_id, track.pan)],
+            &[track_mix_payload(
+                HIRARI_ROUTING_EDIT_PAN,
+                track_id,
+                track.pan,
+            )],
             &[track_mix_payload(HIRARI_ROUTING_EDIT_PAN, track_id, value)],
             false,
             false,

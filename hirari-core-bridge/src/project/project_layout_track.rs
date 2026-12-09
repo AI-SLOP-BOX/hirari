@@ -80,11 +80,10 @@ pub(crate) unsafe fn write_region_note_segments(
             if writer.cancelled() {
                 return false;
             }
-            let anchors =
-                match unsafe { optional_slice(curve.anchors, curve.anchor_count) } {
-                    Some(anchors) => anchors,
-                    None => return false,
-                };
+            let anchors = match unsafe { optional_slice(curve.anchors, curve.anchor_count) } {
+                Some(anchors) => anchors,
+                None => return false,
+            };
             if !first {
                 writer.raw(b",");
             }
@@ -108,7 +107,11 @@ pub(crate) unsafe fn write_region_note_segments(
     let mut segment_count = 0usize;
     let mut anchor_total = 0usize;
     if !unsafe {
-        hirari_region_vari_audio_store_sizes(region.note_store, &mut segment_count, &mut anchor_total)
+        hirari_region_vari_audio_store_sizes(
+            region.note_store,
+            &mut segment_count,
+            &mut anchor_total,
+        )
     } {
         return false;
     }
@@ -398,18 +401,21 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
             None => return false,
         };
     let delay_automation = match unsafe {
-        optional_slice(track.track_delay_automation, track.track_delay_automation_count)
+        optional_slice(
+            track.track_delay_automation,
+            track.track_delay_automation_count,
+        )
     } {
         Some(points) => points,
         None => return false,
     };
-    let lanes = match unsafe {
-        optional_slice(track.plugin_automation, track.plugin_automation_count)
-    } {
-        Some(lanes) => lanes,
-        None => return false,
-    };
-    let plugin_types = match unsafe { optional_slice(track.plugin_types, track.plugin_type_count) } {
+    let lanes =
+        match unsafe { optional_slice(track.plugin_automation, track.plugin_automation_count) } {
+            Some(lanes) => lanes,
+            None => return false,
+        };
+    let plugin_types = match unsafe { optional_slice(track.plugin_types, track.plugin_type_count) }
+    {
         Some(types) => types,
         None => return false,
     };
@@ -417,23 +423,19 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
         Some(bypass) => bypass,
         None => return false,
     };
-    let parameters =
-        match unsafe { optional_slice(track.plugin_parameters, plugin_types.len()) } {
-            Some(parameters) => parameters,
+    let parameters = match unsafe { optional_slice(track.plugin_parameters, plugin_types.len()) } {
+        Some(parameters) => parameters,
+        None => return false,
+    };
+    let states = match unsafe { optional_slice(track.plugin_states, track.plugin_state_count) } {
+        Some(states) => states,
+        None => return false,
+    };
+    let gui_states =
+        match unsafe { optional_slice(track.plugin_gui_states, track.plugin_gui_state_count) } {
+            Some(states) => states,
             None => return false,
         };
-    let states = match unsafe {
-        optional_slice(track.plugin_states, track.plugin_state_count)
-    } {
-        Some(states) => states,
-        None => return false,
-    };
-    let gui_states = match unsafe {
-        optional_slice(track.plugin_gui_states, track.plugin_gui_state_count)
-    } {
-        Some(states) => states,
-        None => return false,
-    };
     let sandbox_paths = match unsafe {
         optional_slice(track.sandbox_plugin_paths, track.sandbox_plugin_path_count)
     } {
@@ -441,7 +443,10 @@ pub(crate) unsafe fn write_track(writer: &mut LayoutWriter, track: &HirariLayout
         None => return false,
     };
     let sandbox_states = match unsafe {
-        optional_slice(track.sandbox_plugin_states, track.sandbox_plugin_state_count)
+        optional_slice(
+            track.sandbox_plugin_states,
+            track.sandbox_plugin_state_count,
+        )
     } {
         Some(states) => states,
         None => return false,
@@ -788,18 +793,18 @@ impl<'a> LayoutWriter<'a> {
             Some(tracks) => tracks,
             None => return false,
         };
-        let routes =
-            match unsafe { optional_slice(snapshot.sidechain_routes, snapshot.sidechain_route_count) }
-            {
-                Some(routes) => routes,
-                None => return false,
-            };
-        let feedback =
-            match unsafe { optional_slice(snapshot.feedback_routes, snapshot.feedback_route_count) }
-            {
-                Some(feedback) => feedback,
-                None => return false,
-            };
+        let routes = match unsafe {
+            optional_slice(snapshot.sidechain_routes, snapshot.sidechain_route_count)
+        } {
+            Some(routes) => routes,
+            None => return false,
+        };
+        let feedback = match unsafe {
+            optional_slice(snapshot.feedback_routes, snapshot.feedback_route_count)
+        } {
+            Some(feedback) => feedback,
+            None => return false,
+        };
         self.sidechain_routes = routes;
         self.feedback_routes = feedback;
         self.raw(b"[");

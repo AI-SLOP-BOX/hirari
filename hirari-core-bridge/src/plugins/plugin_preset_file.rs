@@ -32,9 +32,10 @@ fn preset_path(path: *const u8, length: usize) -> Option<PathBuf> {
 }
 
 fn legacy_checksum(data: &[u8]) -> u64 {
-    data.iter().fold(1_469_598_103_934_665_603_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(1_099_511_628_211)
-    })
+    data.iter()
+        .fold(1_469_598_103_934_665_603_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(1_099_511_628_211)
+        })
 }
 
 fn temporary_path(target: &Path) -> PathBuf {
@@ -136,9 +137,7 @@ pub unsafe extern "C" fn hirari_plugin_preset_file_load(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_plugin_preset_file_type(
-    preset: *const PluginPresetFile,
-) -> u32 {
+pub unsafe extern "C" fn hirari_plugin_preset_file_type(preset: *const PluginPresetFile) -> u32 {
     unsafe { preset.as_ref() }.map_or(0, |preset| preset.plugin_type)
 }
 
@@ -150,9 +149,7 @@ pub unsafe extern "C" fn hirari_plugin_preset_file_data(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_plugin_preset_file_size(
-    preset: *const PluginPresetFile,
-) -> usize {
+pub unsafe extern "C" fn hirari_plugin_preset_file_size(preset: *const PluginPresetFile) -> usize {
     unsafe { preset.as_ref() }.map_or(0, |preset| preset.state.len())
 }
 

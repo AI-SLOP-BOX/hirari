@@ -66,7 +66,9 @@ unsafe fn free_boxed<T>(values: *mut T, count: usize) {
         return;
     }
     unsafe {
-        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(values, count)));
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+            values, count,
+        )));
     }
 }
 
@@ -141,7 +143,10 @@ pub unsafe extern "C" fn hirari_region_split_plan(
     left.source_length = source_split;
     right.source_length = right_source_length;
     if state.reverse {
-        let Some(offset) = state.source_offset.checked_add(source_length - source_split) else {
+        let Some(offset) = state
+            .source_offset
+            .checked_add(source_length - source_split)
+        else {
             return false;
         };
         left.source_offset = offset;
@@ -167,8 +172,7 @@ pub unsafe extern "C" fn hirari_region_split_plan(
     let mut left_comp_ranges = Vec::with_capacity(input.comp_range_count);
     let mut right_comp_ranges = Vec::with_capacity(input.comp_range_count);
     if input.comp_range_count != 0 {
-        let ranges =
-            unsafe { slice::from_raw_parts(input.comp_ranges, input.comp_range_count) };
+        let ranges = unsafe { slice::from_raw_parts(input.comp_ranges, input.comp_range_count) };
         split_comp_ranges(
             ranges,
             state.len,
@@ -568,15 +572,25 @@ mod tests {
             pitch_offset_cents: 100.0,
             formant_offset_cents: -50.0,
         };
-        assert!(unsafe { hirari_region_vari_audio_store_upsert(store, segment, std::ptr::null(), 0) });
-        assert!(unsafe { hirari_region_vari_audio_store_upsert_anchor(store, 0.0, 0.5, 200.0, 50.0) });
-        assert!(unsafe { hirari_region_vari_audio_store_upsert_anchor(store, 0.0, 1.5, 300.0, 80.0) });
+        assert!(unsafe {
+            hirari_region_vari_audio_store_upsert(store, segment, std::ptr::null(), 0)
+        });
+        assert!(unsafe {
+            hirari_region_vari_audio_store_upsert_anchor(store, 0.0, 0.5, 200.0, 50.0)
+        });
+        assert!(unsafe {
+            hirari_region_vari_audio_store_upsert_anchor(store, 0.0, 1.5, 300.0, 80.0)
+        });
 
         let (left, right) = split_store(store, 1_000, 2_000);
-        let left_view = unsafe { crate::vari_audio::vari_store_view(left, 0.0) }.expect("left segment");
+        let left_view =
+            unsafe { crate::vari_audio::vari_store_view(left, 0.0) }.expect("left segment");
         assert_eq!((left_view.start, left_view.end), (0.0, 1.0));
         assert_eq!(left_view.detected_pitch, 4_400.0);
-        assert_eq!((left_view.pitch_offset, left_view.formant_offset), (100.0, -50.0));
+        assert_eq!(
+            (left_view.pitch_offset, left_view.formant_offset),
+            (100.0, -50.0)
+        );
         assert_eq!(left_view.anchors.len(), 3);
         assert_eq!(left_view.anchors[0].position_seconds, 0.0);
         assert_eq!(left_view.anchors[1].position_seconds, 0.5);
@@ -589,7 +603,8 @@ mod tests {
         assert_eq!(left_view.anchors[2].pitch_cents, 250.0);
         assert_eq!(left_view.anchors[2].formant_cents, 65.0);
 
-        let right_view = unsafe { crate::vari_audio::vari_store_view(right, 0.0) }.expect("right segment");
+        let right_view =
+            unsafe { crate::vari_audio::vari_store_view(right, 0.0) }.expect("right segment");
         assert_eq!((right_view.start, right_view.end), (0.0, 1.0));
         assert_eq!(right_view.anchors.len(), 3);
         assert_eq!(right_view.anchors[0].position_seconds, 0.0);
@@ -622,13 +637,25 @@ mod tests {
                 pitch_offset_cents: 0.0,
                 formant_offset_cents: 0.0,
             };
-            assert!(unsafe { hirari_region_vari_audio_store_upsert(store, segment, std::ptr::null(), 0) });
+            assert!(unsafe {
+                hirari_region_vari_audio_store_upsert(store, segment, std::ptr::null(), 0)
+            });
         }
         let (left, right) = split_store(store, 1_000, 2_000);
-        assert_eq!(unsafe { crate::vari_audio::vari_store_view(left, 0.0) }.unwrap().end, 0.5);
+        assert_eq!(
+            unsafe { crate::vari_audio::vari_store_view(left, 0.0) }
+                .unwrap()
+                .end,
+            0.5
+        );
         assert!(unsafe { crate::vari_audio::vari_store_view(left, 1.0) }.is_none());
         assert!(unsafe { crate::vari_audio::vari_store_view(right, 0.0) }.is_none());
-        assert_eq!(unsafe { crate::vari_audio::vari_store_view(right, 0.5) }.unwrap().end, 1.0);
+        assert_eq!(
+            unsafe { crate::vari_audio::vari_store_view(right, 0.5) }
+                .unwrap()
+                .end,
+            1.0
+        );
         unsafe {
             hirari_region_vari_audio_store_clear(left);
             hirari_region_vari_audio_store_clear(right);
@@ -646,7 +673,9 @@ mod tests {
             pitch_offset_cents: 100.0,
             formant_offset_cents: -50.0,
         };
-        assert!(unsafe { hirari_region_vari_audio_store_upsert(store, segment, std::ptr::null(), 0) });
+        assert!(unsafe {
+            hirari_region_vari_audio_store_upsert(store, segment, std::ptr::null(), 0)
+        });
         assert!(unsafe {
             hirari_region_vari_audio_store_upsert_anchor(store, 0.0, 0.5, 200.0, 50.0)
         });
@@ -677,17 +706,25 @@ mod tests {
             let b = unsafe { crate::vari_audio::vari_store_view(from_frozen, 0.0) }
                 .expect("frozen split segment");
             assert_eq!(
-                (a.start, a.end, a.detected_pitch, a.pitch_offset, a.formant_offset),
-                (b.start, b.end, b.detected_pitch, b.pitch_offset, b.formant_offset)
+                (
+                    a.start,
+                    a.end,
+                    a.detected_pitch,
+                    a.pitch_offset,
+                    a.formant_offset
+                ),
+                (
+                    b.start,
+                    b.end,
+                    b.detected_pitch,
+                    b.pitch_offset,
+                    b.formant_offset
+                )
             );
             assert_eq!(a.anchors.len(), b.anchors.len());
             for (left, right) in a.anchors.iter().zip(b.anchors.iter()) {
                 assert_eq!(
-                    (
-                        left.position_seconds,
-                        left.pitch_cents,
-                        left.formant_cents
-                    ),
+                    (left.position_seconds, left.pitch_cents, left.formant_cents),
                     (
                         right.position_seconds,
                         right.pitch_cents,

@@ -13,9 +13,9 @@ use crate::region_edit_host::{HirariRegionHostOps, HirariRegionState};
 /// timeline. Regions that start beyond every other end still extend the
 /// project.
 pub fn project_end(spans: &[(u64, u64)]) -> u64 {
-    spans
-        .iter()
-        .fold(0u64, |end, (start, len)| end.max(start.saturating_add(*len)))
+    spans.iter().fold(0u64, |end, (start, len)| {
+        end.max(start.saturating_add(*len))
+    })
 }
 
 /// Section markers as `(start_sample, length_samples)`. The analyzer receives
@@ -29,15 +29,22 @@ pub fn section_markers(
     valence: f32,
 ) -> Vec<(u64, u64)> {
     let starts: Vec<u64> = spans.iter().map(|(start, _)| *start).collect();
-    analysis_structure_sections(&starts, project_end(spans), bpm, sample_rate, tension, valence)
-        .into_iter()
-        .map(|section| {
-            (
-                section.start_sample,
-                section.end_sample.saturating_sub(section.start_sample),
-            )
-        })
-        .collect()
+    analysis_structure_sections(
+        &starts,
+        project_end(spans),
+        bpm,
+        sample_rate,
+        tension,
+        valence,
+    )
+    .into_iter()
+    .map(|section| {
+        (
+            section.start_sample,
+            section.end_sample.saturating_sub(section.start_sample),
+        )
+    })
+    .collect()
 }
 
 pub type EmitSectionFn = unsafe extern "C" fn(*mut c_void, u64, u64);
@@ -56,7 +63,8 @@ unsafe fn gather_spans(host: *mut c_void, ops: &HirariRegionHostOps) -> Option<V
         return None;
     }
     let mut tracks = vec![0u32; track_total];
-    let track_total = unsafe { list_tracks(host, tracks.as_mut_ptr(), tracks.len()) }.min(track_total);
+    let track_total =
+        unsafe { list_tracks(host, tracks.as_mut_ptr(), tracks.len()) }.min(track_total);
     let mut spans = Vec::new();
     for &track in &tracks[..track_total] {
         let region_total = unsafe { list_regions(host, track, std::ptr::null_mut(), 0) };

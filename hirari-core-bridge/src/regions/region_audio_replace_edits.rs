@@ -38,11 +38,9 @@ pub(crate) fn replace_audio_with(
     if path.is_empty() {
         return false;
     }
-    let (Some(find), Some(apply), Some(snapshot)) = (
-        ops.find_region,
-        ops.apply_edit,
-        ops.snapshot_region,
-    ) else {
+    let (Some(find), Some(apply), Some(snapshot)) =
+        (ops.find_region, ops.apply_edit, ops.snapshot_region)
+    else {
         return false;
     };
     let Some(read_rate) = ops.sample_rate else {

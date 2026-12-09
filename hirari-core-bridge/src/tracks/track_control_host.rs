@@ -132,7 +132,9 @@ mod tests {
         fn drop(&mut self) {
             // Releasing the bag runs the track's own storage teardown and retires
             // the host binding, so the address cannot be read by a later session.
-            { hirari_engine_session_destroy(self.session) };
+            {
+                hirari_engine_session_destroy(self.session)
+            };
         }
     }
 
@@ -173,12 +175,21 @@ mod tests {
         let taps = vec![0.5f32; MAX_HRTF_TAPS + 1];
         assert!(
             !unsafe {
-                hirari_track_set_hrtf_kernel(engine.host, 5, std::ptr::null(), 0, std::ptr::null(), 0)
+                hirari_track_set_hrtf_kernel(
+                    engine.host,
+                    5,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                )
             },
             "an empty kernel is not a kernel"
         );
         assert!(
-            !unsafe { hirari_track_set_hrtf_kernel(engine.host, 5, taps.as_ptr(), 2, taps.as_ptr(), 3) },
+            !unsafe {
+                hirari_track_set_hrtf_kernel(engine.host, 5, taps.as_ptr(), 2, taps.as_ptr(), 3)
+            },
             "the two taps have to describe the same length"
         );
         assert!(

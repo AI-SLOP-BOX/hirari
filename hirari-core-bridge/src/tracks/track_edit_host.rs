@@ -135,11 +135,7 @@ mod chain;
 pub use capture::*;
 pub use chain::*;
 
-fn add_track_impl(
-    ops: &HirariTrackEditHostOps,
-    host: *mut c_void,
-    track_type: u32,
-) -> u32 {
+fn add_track_impl(ops: &HirariTrackEditHostOps, host: *mut c_void, track_type: u32) -> u32 {
     let Some(stores) = Stores::new(ops, host) else {
         return 0;
     };
@@ -182,11 +178,7 @@ fn add_track_impl(
     id
 }
 
-fn duplicate_track_impl(
-    ops: &HirariTrackEditHostOps,
-    host: *mut c_void,
-    track_id: u32,
-) -> u32 {
+fn duplicate_track_impl(ops: &HirariTrackEditHostOps, host: *mut c_void, track_id: u32) -> u32 {
     let Some(stores) = Stores::new(ops, host) else {
         return 0;
     };
@@ -229,8 +221,9 @@ fn duplicate_track_impl(
                 track_session::track_type(copy) == TRACK_TYPE_BUS,
             )
         };
-        let regions =
-            unsafe { hirari_region_store_copy_regions(source, copy, region_ids.as_ptr(), region_ids.len()) };
+        let regions = unsafe {
+            hirari_region_store_copy_regions(source, copy, region_ids.as_ptr(), region_ids.len())
+        };
         if !cloned || !regions {
             return 0;
         }
@@ -366,4 +359,3 @@ pub unsafe extern "C" fn hirari_track_remove(host: *mut c_void, track_id: u32) -
 #[cfg(test)]
 #[path = "track_edit_host_tests.rs"]
 mod tests;
-

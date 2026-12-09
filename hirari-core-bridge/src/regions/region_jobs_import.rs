@@ -228,8 +228,14 @@ impl PreparedRegionAudio {
     ) -> Option<u32> {
         let ops = self.audio.ops;
         commit_import(
-            &ops, host, track_id, identity, path.as_bytes(), start_sample,
-            self.audio, self.source_rate,
+            &ops,
+            host,
+            track_id,
+            identity,
+            path.as_bytes(),
+            start_sample,
+            self.audio,
+            self.source_rate,
         )
     }
 }
@@ -242,11 +248,7 @@ pub(crate) fn import_commit_job(job: &ImportJob) -> bool {
     let Some(audio) = job.audio.lock().ok().and_then(|mut slot| slot.take()) else {
         return false;
     };
-    let source_rate = job
-        .source_rate
-        .lock()
-        .map(|rate| *rate)
-        .unwrap_or(0.0);
+    let source_rate = job.source_rate.lock().map(|rate| *rate).unwrap_or(0.0);
     let Some(ops) = host_ops() else {
         return false;
     };
@@ -260,7 +262,8 @@ pub(crate) fn import_commit_job(job: &ImportJob) -> bool {
         job.start_sample,
         audio,
         source_rate,
-    ).is_some()
+    )
+    .is_some()
 }
 
 /// Starts a synchronous import. Returns one of the `IMPORT_*` codes.
@@ -298,7 +301,18 @@ pub unsafe extern "C" fn hirari_region_import_add(
     } else {
         start_sample as u64
     };
-    if commit_import(&ops, host, track_id, identity, path, start, audio, source_rate).is_some() {
+    if commit_import(
+        &ops,
+        host,
+        track_id,
+        identity,
+        path,
+        start,
+        audio,
+        source_rate,
+    )
+    .is_some()
+    {
         IMPORT_OK
     } else {
         IMPORT_COMMIT_REFUSED

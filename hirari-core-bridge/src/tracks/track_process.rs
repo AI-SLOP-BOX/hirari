@@ -5,13 +5,8 @@ pub(crate) const MAX_TRACK_BLOCK_FRAMES: u32 = 65_536;
 const MAX_TRACK_FREEZE_SAMPLES: u64 = 64 * 1024 * 1024;
 
 pub type TrackFreezeReset = unsafe extern "C" fn(*mut c_void) -> bool;
-pub type TrackFreezeProcess = unsafe extern "C" fn(
-    *mut c_void,
-    *mut f32,
-    *mut f32,
-    u32,
-    u64,
-) -> bool;
+pub type TrackFreezeProcess =
+    unsafe extern "C" fn(*mut c_void, *mut f32, *mut f32, u32, u64) -> bool;
 
 /// Owns the bounded offline freeze render loop. Native callbacks only reset
 /// and render one track block into caller-provided scratch storage.
@@ -100,15 +95,21 @@ pub unsafe extern "C" fn hirari_track_freeze_write_float32(
     right: *const f32,
     total_samples: u64,
 ) -> bool {
-    if path.is_null() || path_size == 0 || path_size > 1024 * 1024
-        || left.is_null() || right.is_null() || sample_rate == 0
-        || total_samples == 0 || total_samples > MAX_TRACK_FREEZE_SAMPLES
+    if path.is_null()
+        || path_size == 0
+        || path_size > 1024 * 1024
+        || left.is_null()
+        || right.is_null()
+        || sample_rate == 0
+        || total_samples == 0
+        || total_samples > MAX_TRACK_FREEZE_SAMPLES
     {
         return false;
     }
-    let Ok(total_samples) = usize::try_from(total_samples) else { return false };
+    let Ok(total_samples) = usize::try_from(total_samples) else {
+        return false;
+    };
     let left = unsafe { slice::from_raw_parts(left, total_samples) };
     let right = unsafe { slice::from_raw_parts(right, total_samples) };
     crate::export::write_stereo_float32_stream(path, path_size, sample_rate, left, right)
 }
-

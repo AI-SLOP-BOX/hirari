@@ -109,7 +109,15 @@ mod tests {
 
     #[test]
     fn tables_match_the_builtin_effects() {
-        let compressor = ["Threshold", "Ratio", "Attack", "Release", "Makeup", "Knee", "Lookahead"];
+        let compressor = [
+            "Threshold",
+            "Ratio",
+            "Attack",
+            "Release",
+            "Makeup",
+            "Knee",
+            "Lookahead",
+        ];
         for (id, expected) in compressor.iter().enumerate() {
             assert_eq!(name(COMPRESSOR, id as u32), *expected);
         }

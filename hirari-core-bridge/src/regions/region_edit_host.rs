@@ -36,9 +36,8 @@ use crate::region_mutations::hirari_region_sync_move_positions;
 use crate::region_processing::{
     hirari_free_range_edits, hirari_region_fade_samples, hirari_region_range_edits_apply,
     hirari_region_set_slip_geometry, hirari_region_set_trim_geometry,
-    hirari_region_set_warp_ratio_geometry, NativeRangeEdit,
-    HirariRegionScalarDecision, HirariRegionScalarEdit, HirariRegionScalarField,
-    NativeRegionGeometry,
+    hirari_region_set_warp_ratio_geometry, HirariRegionScalarDecision, HirariRegionScalarEdit,
+    HirariRegionScalarField, NativeRangeEdit, NativeRegionGeometry,
 };
 use crate::region_split::{
     hirari_region_duplicate_state, hirari_region_split_plan, hirari_region_split_plan_free,
@@ -236,13 +235,8 @@ pub type HirariRegionRangeEditsFn =
     unsafe extern "C" fn(*mut c_void, u32, u32, *mut NativeRangeEdit, usize) -> usize;
 pub type HirariRegionNoteEditFn =
     unsafe extern "C" fn(*mut c_void, *mut HirariRegionVariAudioStore) -> bool;
-pub type HirariRegionNoteEditHostFn = unsafe extern "C" fn(
-    *mut c_void,
-    u32,
-    u32,
-    *mut c_void,
-    HirariRegionNoteEditFn,
-) -> bool;
+pub type HirariRegionNoteEditHostFn =
+    unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void, HirariRegionNoteEditFn) -> bool;
 pub type HirariRegionRecordUndoFn = unsafe extern "C" fn(
     *mut c_void,
     *const c_char,
@@ -275,7 +269,8 @@ pub type HirariRegionTrackTokenFn =
 /// Lists track ids in engine order. Reports the total even when `out` is short.
 pub type HirariRegionListTracksFn = unsafe extern "C" fn(*mut c_void, *mut u32, usize) -> usize;
 /// Lists one track's region ids in storage order.
-pub type HirariRegionListRegionsFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32, usize) -> usize;
+pub type HirariRegionListRegionsFn =
+    unsafe extern "C" fn(*mut c_void, u32, *mut u32, usize) -> usize;
 /// Returns the Rust-owned tempo map handle.
 pub type HirariRegionTempoStateFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 /// Returns the Rust-owned undo history handle.
@@ -284,8 +279,7 @@ pub type HirariRegionUndoStateFn = unsafe extern "C" fn(*mut c_void) -> *mut c_v
 pub type HirariRegionSampleRateFn = unsafe extern "C" fn(*mut c_void) -> f64;
 /// Copies a region's source path into `out` and returns its byte length. A
 /// null or short buffer reports the length without writing.
-pub type HirariRegionPathFn =
-    unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> usize;
+pub type HirariRegionPathFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> usize;
 /// Inserts a freshly decoded region under the id the caller allocated. The
 /// audio handle is consumed on every path. Returns the new region id, or 0 on
 /// failure.
@@ -303,8 +297,7 @@ pub type HirariRegionInsertFn = unsafe extern "C" fn(
     *mut c_void,
 ) -> u32;
 /// Reports the live track's identity, or 0 when the id is not in the project.
-pub type HirariRegionTrackIdentityFn =
-    unsafe extern "C" fn(*mut c_void, u32) -> usize;
+pub type HirariRegionTrackIdentityFn = unsafe extern "C" fn(*mut c_void, u32) -> usize;
 /// Retains a track in an owned handle so a worker can use it safely.
 pub type HirariRegionRetainTrackFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
 /// Releases a handle from `HirariRegionRetainTrackFn`.
@@ -314,17 +307,11 @@ pub type HirariRegionPitchBeginFn = unsafe extern "C" fn(*mut c_void) -> bool;
 /// Ends F0 analysis ownership on a retained track.
 pub type HirariRegionPitchFinishFn = unsafe extern "C" fn(*mut c_void);
 /// Copies a region's note table from a retained track into an owned store.
-pub type HirariRegionNoteSnapshotFn =
-    unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
+pub type HirariRegionNoteSnapshotFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
 /// Clones a region under the id the caller allocated, optionally replacing its
 /// editable state first, and adds the copy. Returns the new id, or 0 on failure.
-pub type HirariRegionCloneFn = unsafe extern "C" fn(
-    *mut c_void,
-    u32,
-    u32,
-    *const HirariRegionState,
-    u32,
-) -> u32;
+pub type HirariRegionCloneFn =
+    unsafe extern "C" fn(*mut c_void, u32, u32, *const HirariRegionState, u32) -> u32;
 /// Copies a region's comp ranges into `out` and reports the managed flag,
 /// with the same count-then-copy contract as the range-edit listing.
 pub type HirariRegionCompRangesFn =
@@ -387,19 +374,31 @@ pub(crate) fn host_ops() -> Option<HirariRegionHostOps> {
 /// operation, even if a concurrent stop reclaims detached tracks.
 fn with_track_store<T>(host: *mut c_void, track_id: u32, read: impl FnOnce(*mut c_void) -> T) -> T {
     let session = crate::track_session::TrackSession::open(host, track_id);
-    read(session.as_ref().map_or(ptr::null_mut(), |track| track.track()))
+    read(
+        session
+            .as_ref()
+            .map_or(ptr::null_mut(), |track| track.track()),
+    )
 }
 
-extern "C" fn store_find(host: *mut c_void, track_id: u32, region_id: u32,
-                         out: *mut HirariRegionState) -> bool {
+extern "C" fn store_find(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    out: *mut HirariRegionState,
+) -> bool {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_find(key, region_id, out)
     })
 }
 
 extern "C" fn store_apply_edit(host: *mut c_void, payload: *const HirariRegionEditPayload) -> bool {
-    let Some(edit) = (unsafe { payload.as_ref() }) else { return false; };
-    let Some(_graph) = crate::track_session::GraphLock::acquire(host) else { return false };
+    let Some(edit) = (unsafe { payload.as_ref() }) else {
+        return false;
+    };
+    let Some(_graph) = crate::track_session::GraphLock::acquire(host) else {
+        return false;
+    };
     let key = unsafe { crate::track_session::find(host, edit.track_id) };
     if edit.op == HIRARI_REGION_EDIT_TRANSFER {
         let destination = unsafe { crate::track_session::find(host, edit.destination_track_id) };
@@ -409,18 +408,31 @@ extern "C" fn store_apply_edit(host: *mut c_void, payload: *const HirariRegionEd
 }
 
 pub(crate) fn transfer_region(
-    host: *mut c_void, source_id: u32, destination_id: u32, region_id: u32, start: u64,
+    host: *mut c_void,
+    source_id: u32,
+    destination_id: u32,
+    region_id: u32,
+    start: u64,
 ) -> bool {
-    let Some(ops) = host_ops() else { return false; };
-    let (Some(find), Some(apply)) = (ops.find_region, ops.apply_edit) else { return false; };
+    let Some(ops) = host_ops() else {
+        return false;
+    };
+    let (Some(find), Some(apply)) = (ops.find_region, ops.apply_edit) else {
+        return false;
+    };
     let mut before = HirariRegionState::default();
-    if !unsafe { find(host, source_id, region_id, &mut before) } || before.locked || before.sync_group != 0 {
+    if !unsafe { find(host, source_id, region_id, &mut before) }
+        || before.locked
+        || before.sync_group != 0
+    {
         return false;
     }
     let after = if before.start == start {
         before
     } else {
-        let Some(state) = comp_edits::moved_region_state(before, start) else { return false; };
+        let Some(state) = comp_edits::moved_region_state(before, start) else {
+            return false;
+        };
         state
     };
     let redo = HirariRegionEditPayload {
@@ -429,31 +441,56 @@ pub(crate) fn transfer_region(
     };
     let undo = HirariRegionEditPayload {
         destination_track_id: source_id,
-        ..state_payload(destination_id, region_id, HIRARI_REGION_EDIT_TRANSFER, before)
+        ..state_payload(
+            destination_id,
+            region_id,
+            HIRARI_REGION_EDIT_TRANSFER,
+            before,
+        )
     };
     if !unsafe { apply(host, &redo) } {
         return false;
     }
-    if !record(&ops, host, b"Move Region Between Tracks\0", &[undo], &[redo], false) {
+    if !record(
+        &ops,
+        host,
+        b"Move Region Between Tracks\0",
+        &[undo],
+        &[redo],
+        false,
+    ) {
         let _ = unsafe { apply(host, &undo) };
         return false;
     }
     true
 }
 
-extern "C" fn store_list_sync_group(host: *mut c_void, group: u32,
-                                    out: *mut HirariRegionGroupMember, capacity: usize) -> usize {
+extern "C" fn store_list_sync_group(
+    host: *mut c_void,
+    group: u32,
+    out: *mut HirariRegionGroupMember,
+    capacity: usize,
+) -> usize {
     unsafe { crate::region_store::hirari_region_store_list_sync_group(host, group, out, capacity) }
 }
 
-extern "C" fn store_note_edit(host: *mut c_void, track_id: u32, region_id: u32,
-                              context: *mut c_void, mutate: HirariRegionNoteEditFn) -> bool {
+extern "C" fn store_note_edit(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    context: *mut c_void,
+    mutate: HirariRegionNoteEditFn,
+) -> bool {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_note_edit(key, region_id, context, mutate)
     })
 }
 
-extern "C" fn store_snapshot_region(host: *mut c_void, track_id: u32, region_id: u32) -> *mut c_void {
+extern "C" fn store_snapshot_region(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+) -> *mut c_void {
     with_track_store(host, track_id, |key| {
         crate::region_store::hirari_region_store_snapshot_region(key, region_id)
     })
@@ -463,25 +500,38 @@ extern "C" fn store_release_snapshot(_host: *mut c_void, handle: *mut c_void) {
     unsafe { crate::region_store::hirari_region_store_release_snapshot(handle) };
 }
 
-extern "C" fn store_warp_markers(host: *mut c_void, track_id: u32, region_id: u32,
-                                 out: *mut crate::region_warp::HirariWarpMarker,
-                                 capacity: usize) -> usize {
+extern "C" fn store_warp_markers(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    out: *mut crate::region_warp::HirariWarpMarker,
+    capacity: usize,
+) -> usize {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_warp_markers(key, region_id, out, capacity)
     })
 }
 
-extern "C" fn store_range_edits(host: *mut c_void, track_id: u32, region_id: u32,
-                                out: *mut crate::region_processing::NativeRangeEdit,
-                                capacity: usize) -> usize {
+extern "C" fn store_range_edits(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    out: *mut crate::region_processing::NativeRangeEdit,
+    capacity: usize,
+) -> usize {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_range_edits(key, region_id, out, capacity)
     })
 }
 
-extern "C" fn store_comp_ranges(host: *mut c_void, track_id: u32, region_id: u32,
-                                out: *mut crate::region_comp_ranges::NativeCompRange,
-                                capacity: usize, managed: *mut bool) -> usize {
+extern "C" fn store_comp_ranges(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    out: *mut crate::region_comp_ranges::NativeCompRange,
+    capacity: usize,
+    managed: *mut bool,
+) -> usize {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_comp_ranges(key, region_id, out, capacity, managed)
     })
@@ -493,8 +543,12 @@ extern "C" fn store_retain_audio(host: *mut c_void, track_id: u32, region_id: u3
     })
 }
 
-extern "C" fn store_track_token(host: *mut c_void, track_id: u32, generation: *mut u64,
-                                snapshot: *mut usize) -> bool {
+extern "C" fn store_track_token(
+    host: *mut c_void,
+    track_id: u32,
+    generation: *mut u64,
+    snapshot: *mut usize,
+) -> bool {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_track_token(key, generation, snapshot)
     })
@@ -502,25 +556,42 @@ extern "C" fn store_track_token(host: *mut c_void, track_id: u32, generation: *m
 
 /// Lists a track's region ids for the host tables that address tracks by id.
 #[no_mangle]
-pub unsafe extern "C" fn hirari_region_store_list_regions(host: *mut c_void, track_id: u32,
-                                                          out: *mut u32,
-                                                          capacity: usize) -> usize {
+pub unsafe extern "C" fn hirari_region_store_list_regions(
+    host: *mut c_void,
+    track_id: u32,
+    out: *mut u32,
+    capacity: usize,
+) -> usize {
     with_track_store(host, track_id, |key| {
         crate::region_store::hirari_region_store_list_track_regions(key, out, capacity)
     })
 }
 
-extern "C" fn store_region_path(host: *mut c_void, track_id: u32, region_id: u32, out: *mut u8,
-                                capacity: usize) -> usize {
+extern "C" fn store_region_path(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_region_path(key, region_id, out, capacity)
     })
 }
 
-extern "C" fn store_insert_region(host: *mut c_void, track_id: u32, expected: usize,
-                                  path: *const u8, length: usize, start: u64, source_rate: f64,
-                                  timeline_rate: f64, duration: u64, region_id: u32,
-                                  audio: *mut c_void) -> u32 {
+extern "C" fn store_insert_region(
+    host: *mut c_void,
+    track_id: u32,
+    expected: usize,
+    path: *const u8,
+    length: usize,
+    start: u64,
+    source_rate: f64,
+    timeline_rate: f64,
+    duration: u64,
+    region_id: u32,
+    audio: *mut c_void,
+) -> u32 {
     // Keep the graph locked from resolving the instance to inserting into
     // its store. A late decode must never commit into a detached track.
     with_track_store(host, track_id, |mut track| unsafe {
@@ -529,8 +600,15 @@ extern "C" fn store_insert_region(host: *mut c_void, track_id: u32, expected: us
             track = ptr::null_mut();
         }
         crate::region_store::hirari_region_store_insert_region(
-            track, path, length, start, source_rate, timeline_rate,
-            duration, region_id, audio
+            track,
+            path,
+            length,
+            start,
+            source_rate,
+            timeline_rate,
+            duration,
+            region_id,
+            audio,
         )
     })
 }
@@ -567,8 +645,13 @@ pub(crate) fn insert_video_region(
     })
 }
 
-extern "C" fn store_clone_region(host: *mut c_void, track_id: u32, region_id: u32,
-                                 state: *const HirariRegionState, new_id: u32) -> u32 {
+extern "C" fn store_clone_region(
+    host: *mut c_void,
+    track_id: u32,
+    region_id: u32,
+    state: *const HirariRegionState,
+    new_id: u32,
+) -> u32 {
     with_track_store(host, track_id, |key| unsafe {
         crate::region_store::hirari_region_store_clone_region(key, region_id, state, new_id)
     })
@@ -842,7 +925,6 @@ pub unsafe extern "C" fn hirari_region_edit_move_sync_group(
     edit_move_sync_group_with(&ops, host, track_id, region_id, start)
 }
 
-
 /// Payload op: restore the note table from an owned Rust snapshot handle.
 pub const HIRARI_REGION_EDIT_NOTE_STORE: i32 = 11;
 
@@ -853,39 +935,43 @@ pub const HIRARI_REGION_EDIT_NOTE_STORE: i32 = 11;
 mod note_edits;
 pub(in crate::region_edit_host) use note_edits::*;
 pub use note_edits::{
-    hirari_region_edit_note_segment, hirari_region_edit_note_move_anchor,
-    hirari_region_edit_note_anchor, hirari_region_edit_note_pitch_anchor,
-    hirari_region_edit_note_formant_anchor, hirari_region_edit_note_remove,
-    hirari_region_edit_note_clear, hirari_region_edit_note_warp, hirari_region_edit_note_warp_selected,
-    hirari_region_edit_note_quantize, hirari_region_edit_note_split, hirari_region_edit_note_split_selected,
-    hirari_region_edit_note_join, hirari_region_edit_note_join_selected, hirari_region_edit_note_smooth,
-    hirari_region_edit_note_flatten, hirari_region_edit_note_shift_formant,
-    hirari_region_edit_note_shift_pitch, hirari_region_edit_note_flatten_formant,
-    hirari_region_edit_note_smooth_formant, hirari_region_edit_note_scale_pitch,
-    hirari_region_edit_note_scale_formant, hirari_region_edit_note_scale_segment_pitch,
-    hirari_region_edit_note_scale_selected_pitch,
-    hirari_region_edit_note_scale_segment_formant, hirari_region_edit_note_scale_selected_formant,
-    hirari_region_edit_note_set_pitch_target, hirari_region_edit_note_set_selected_pitch_target,
-    hirari_region_edit_note_set_formant_target, hirari_region_edit_note_set_selected_formant_target,
-    hirari_region_edit_note_remove_anchor,
-    hirari_region_edit_note_quantize_anchors, hirari_region_edit_note_quantize_timing,
-    hirari_region_edit_note_move_segment, hirari_region_edit_note_move_selected, hirari_region_edit_note_snap_anchor_positions,
-    hirari_region_edit_note_duplicate_segment, hirari_region_edit_note_duplicate_selected, hirari_region_edit_note_replace_segments,
-    hirari_region_edit_note_segments_snapshot, hirari_region_edit_note_segment_anchors_snapshot,
-    hirari_region_edit_note_quantize_segment_anchors, hirari_region_edit_note_quantize_segment_pitch,
-    hirari_region_edit_note_quantize_selected_pitch, hirari_region_edit_note_quantize_selected_anchors,
-    hirari_region_edit_note_shift_segment_formant, hirari_region_edit_note_shift_selected_segment_formant,
-    hirari_region_edit_note_shift_segment_pitch, hirari_region_edit_note_shift_selected_segment_pitch,
-    hirari_region_edit_note_reset_segment, hirari_region_edit_note_reset_selected_segment,
-    hirari_region_edit_note_reset_segments, hirari_region_edit_note_reset_segment_pitch,
-    hirari_region_edit_note_reset_selected_segment_pitch,
-    hirari_region_edit_note_reset_segment_formant, hirari_region_edit_note_reset_selected_segment_formant,
-    hirari_region_edit_note_reset_segments_pitch,
-    hirari_region_edit_note_reset_segments_formant, hirari_region_edit_note_smooth_segment_pitch,
-    hirari_region_edit_note_smooth_selected_pitch,
-    hirari_region_edit_note_smooth_segment_formant, hirari_region_edit_note_smooth_selected_formant,
-    hirari_region_edit_note_flatten_segment_pitch, hirari_region_edit_note_flatten_selected_pitch,
-    hirari_region_edit_note_flatten_segment_formant, hirari_region_edit_note_flatten_selected_formant,
+    hirari_region_edit_note_anchor, hirari_region_edit_note_clear,
+    hirari_region_edit_note_duplicate_segment, hirari_region_edit_note_duplicate_selected,
+    hirari_region_edit_note_flatten, hirari_region_edit_note_flatten_formant,
+    hirari_region_edit_note_flatten_segment_formant, hirari_region_edit_note_flatten_segment_pitch,
+    hirari_region_edit_note_flatten_selected_formant,
+    hirari_region_edit_note_flatten_selected_pitch, hirari_region_edit_note_formant_anchor,
+    hirari_region_edit_note_join, hirari_region_edit_note_join_selected,
+    hirari_region_edit_note_move_anchor, hirari_region_edit_note_move_segment,
+    hirari_region_edit_note_move_selected, hirari_region_edit_note_pitch_anchor,
+    hirari_region_edit_note_quantize, hirari_region_edit_note_quantize_anchors,
+    hirari_region_edit_note_quantize_segment_anchors,
+    hirari_region_edit_note_quantize_segment_pitch,
+    hirari_region_edit_note_quantize_selected_anchors,
+    hirari_region_edit_note_quantize_selected_pitch, hirari_region_edit_note_quantize_timing,
+    hirari_region_edit_note_remove, hirari_region_edit_note_remove_anchor,
+    hirari_region_edit_note_replace_segments, hirari_region_edit_note_reset_segment,
+    hirari_region_edit_note_reset_segment_formant, hirari_region_edit_note_reset_segment_pitch,
+    hirari_region_edit_note_reset_segments, hirari_region_edit_note_reset_segments_formant,
+    hirari_region_edit_note_reset_segments_pitch, hirari_region_edit_note_reset_selected_segment,
+    hirari_region_edit_note_reset_selected_segment_formant,
+    hirari_region_edit_note_reset_selected_segment_pitch, hirari_region_edit_note_scale_formant,
+    hirari_region_edit_note_scale_pitch, hirari_region_edit_note_scale_segment_formant,
+    hirari_region_edit_note_scale_segment_pitch, hirari_region_edit_note_scale_selected_formant,
+    hirari_region_edit_note_scale_selected_pitch, hirari_region_edit_note_segment,
+    hirari_region_edit_note_segment_anchors_snapshot, hirari_region_edit_note_segments_snapshot,
+    hirari_region_edit_note_set_formant_target, hirari_region_edit_note_set_pitch_target,
+    hirari_region_edit_note_set_selected_formant_target,
+    hirari_region_edit_note_set_selected_pitch_target, hirari_region_edit_note_shift_formant,
+    hirari_region_edit_note_shift_pitch, hirari_region_edit_note_shift_segment_formant,
+    hirari_region_edit_note_shift_segment_pitch,
+    hirari_region_edit_note_shift_selected_segment_formant,
+    hirari_region_edit_note_shift_selected_segment_pitch, hirari_region_edit_note_smooth,
+    hirari_region_edit_note_smooth_formant, hirari_region_edit_note_smooth_segment_formant,
+    hirari_region_edit_note_smooth_segment_pitch, hirari_region_edit_note_smooth_selected_formant,
+    hirari_region_edit_note_smooth_selected_pitch, hirari_region_edit_note_snap_anchor_positions,
+    hirari_region_edit_note_split, hirari_region_edit_note_split_selected,
+    hirari_region_edit_note_warp, hirari_region_edit_note_warp_selected,
     hirari_region_note_store_restore,
 };
 
@@ -897,5 +983,4 @@ mod tests;
 mod split_host;
 #[cfg(test)]
 pub(in crate::region_edit_host) use split_host::*;
-pub use split_host::{hirari_region_split, hirari_region_duplicate};
-
+pub use split_host::{hirari_region_duplicate, hirari_region_split};

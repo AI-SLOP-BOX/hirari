@@ -469,13 +469,15 @@ pub fn magnitude_response_db(
         let band_frequency = params[base + 1].clamp(FREQ_MIN, FREQ_MAX);
         let gain = params[base + 2].clamp(-GAIN_MAX_DB, GAIN_MAX_DB);
         let q = params[base + 3].clamp(Q_MIN, Q_MAX);
-        sections.push(match params[base].clamp(BAND_PEAK, BAND_NOTCH).round() as i32 {
-            1 => shelf(band_frequency, gain, q, sr, false),
-            2 => shelf(band_frequency, gain, q, sr, true),
-            3 => notch(band_frequency, q, sr),
-            _ if gain == 0.0 => Biquad::FLAT,
-            _ => peak(band_frequency, gain, q, sr),
-        });
+        sections.push(
+            match params[base].clamp(BAND_PEAK, BAND_NOTCH).round() as i32 {
+                1 => shelf(band_frequency, gain, q, sr, false),
+                2 => shelf(band_frequency, gain, q, sr, true),
+                3 => notch(band_frequency, q, sr),
+                _ if gain == 0.0 => Biquad::FLAT,
+                _ => peak(band_frequency, gain, q, sr),
+            },
+        );
     }
     sections.push(if params[ID_LPF_ENABLED] >= 0.5 {
         low_pass(
@@ -1022,7 +1024,8 @@ mod response_tests {
             while offset < frames {
                 let end = (offset + BLOCK).min(frames);
                 let mut pointers = [self.left[offset..end].as_mut_ptr()];
-                self.state.process(pointers.as_mut_ptr(), 1, (end - offset) as u32);
+                self.state
+                    .process(pointers.as_mut_ptr(), 1, (end - offset) as u32);
                 offset = end;
             }
         }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::audio_buffer_ops::{
     hirari_audio_buffer_storage_channel_pointers, hirari_audio_buffer_storage_channels,
     hirari_audio_buffer_storage_create, hirari_audio_buffer_storage_destroy,
-    hirari_audio_buffer_storage_resize, hirari_audio_buffer_storage_reserve_buffer,
+    hirari_audio_buffer_storage_reserve_buffer, hirari_audio_buffer_storage_resize,
     hirari_audio_buffer_storage_samples,
 };
 use crate::effect_chain::{self, RuntimeSnapshot};
@@ -237,9 +237,16 @@ pub extern "C" fn hirari_effect_chain_create() -> *mut c_void {
     // scratch, so no control-thread resize can race an audio callback that is
     // reading the channel pointers.
     let ready = unsafe {
-        hirari_audio_buffer_storage_reserve_buffer(parallel_storage, PARALLEL_CHANNELS, PARALLEL_FRAMES)
-            == 0
-            && hirari_audio_buffer_storage_resize(parallel_storage, PARALLEL_CHANNELS, PARALLEL_FRAMES)
+        hirari_audio_buffer_storage_reserve_buffer(
+            parallel_storage,
+            PARALLEL_CHANNELS,
+            PARALLEL_FRAMES,
+        ) == 0
+            && hirari_audio_buffer_storage_resize(
+                parallel_storage,
+                PARALLEL_CHANNELS,
+                PARALLEL_FRAMES,
+            )
     };
     if !ready {
         unsafe {
@@ -286,8 +293,15 @@ pub unsafe extern "C" fn hirari_effect_chain_destroy(state: *mut c_void) {
         Box::leak(host);
         return;
     }
-    let EffectChainHost { runtime, inner, parallel_storage, .. } = *host;
-    let inner = inner.into_inner().unwrap_or_else(|error| error.into_inner());
+    let EffectChainHost {
+        runtime,
+        inner,
+        parallel_storage,
+        ..
+    } = *host;
+    let inner = inner
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner());
     unsafe {
         hirari_sandbox_slots_destroy(inner.slots);
         hirari_audio_buffer_storage_destroy(parallel_storage);
@@ -354,7 +368,8 @@ pub unsafe extern "C" fn hirari_effect_chain_add_sandbox(
     };
     let reject = |host: &EffectChainHost, text: &'static [u8]| {
         host.last_sandbox_failure.store(0, Ordering::Release);
-        host.last_sandbox_text.store(text_pointer(text), Ordering::Release);
+        host.last_sandbox_text
+            .store(text_pointer(text), Ordering::Release);
         false
     };
     if path.is_null() || path_len == 0 {
@@ -414,7 +429,8 @@ pub unsafe extern "C" fn hirari_effect_chain_add_sandbox(
         hirari_plugin_scan_cache_record_success(path, path_len);
     }
     host.last_sandbox_failure.store(0, Ordering::Release);
-    host.last_sandbox_text.store(text_pointer(TEXT_NONE), Ordering::Release);
+    host.last_sandbox_text
+        .store(text_pointer(TEXT_NONE), Ordering::Release);
     let chain_node: Arc<ChainNode> = Arc::from(ChainNode::sandbox(node));
     if sample_rate > 0.0 && block_size > 0 {
         chain_node.prepare(sample_rate, block_size);
@@ -518,11 +534,7 @@ pub unsafe extern "C" fn hirari_effect_chain_restore(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_effect_chain_move(
-    state: *mut c_void,
-    from: u32,
-    to: u32,
-) -> bool {
+pub unsafe extern "C" fn hirari_effect_chain_move(state: *mut c_void, from: u32, to: u32) -> bool {
     let Some(host) = (unsafe { host(state) }) else {
         return false;
     };
@@ -647,10 +659,7 @@ pub unsafe extern "C" fn hirari_effect_chain_bypass(state: *const c_void, index:
 /// The chain node's smoothed gain-reduction amplitude (1.0 = unity), or
 /// 1.0 for a missing chain/slot or a processor that publishes none.
 #[no_mangle]
-pub unsafe extern "C" fn hirari_effect_chain_gr_amplitude(
-    state: *const c_void,
-    index: u32,
-) -> f32 {
+pub unsafe extern "C" fn hirari_effect_chain_gr_amplitude(state: *const c_void, index: u32) -> f32 {
     let Some(host) = (unsafe { host(state.cast_mut()) }) else {
         return 1.0;
     };

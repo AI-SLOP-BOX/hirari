@@ -51,10 +51,7 @@ fn with_counters<T>(host: *mut c_void, edit: impl FnOnce(&mut Counters) -> T) ->
 }
 
 /// Lists the track ids in storage order, or `None` when the host cannot answer.
-fn listed_tracks(
-    list: Option<HirariRegionListTracksFn>,
-    host: *mut c_void,
-) -> Option<Vec<u32>> {
+fn listed_tracks(list: Option<HirariRegionListTracksFn>, host: *mut c_void) -> Option<Vec<u32>> {
     let list = list?;
     let count = unsafe { list(host, std::ptr::null_mut(), 0) };
     if count == 0 {
@@ -157,12 +154,14 @@ pub fn next_region_ids(
             None => return Vec::new(),
         }
     }
-    with_counters(host, |counters| match take_ids(counters.region, &used, count) {
-        Some((ids, next)) => {
-            counters.region = next;
-            ids
+    with_counters(host, |counters| {
+        match take_ids(counters.region, &used, count) {
+            Some((ids, next)) => {
+                counters.region = next;
+                ids
+            }
+            None => Vec::new(),
         }
-        None => Vec::new(),
     })
 }
 
@@ -307,7 +306,10 @@ mod tests {
     #[test]
     fn unset_counters_start_at_one_and_reserved_ids_end_the_range() {
         assert_eq!(take_one(0, &used(&[])), Some((1, 2)));
-        assert_eq!(take_one(u32::MAX - 1, &used(&[])), Some((u32::MAX - 1, u32::MAX)));
+        assert_eq!(
+            take_one(u32::MAX - 1, &used(&[])),
+            Some((u32::MAX - 1, u32::MAX))
+        );
         // A counter at the sentinel wraps to 1 rather than handing it out.
         assert_eq!(take_one(u32::MAX, &used(&[1, 2])), Some((3, 4)));
         assert_eq!(take_one(1, &used(&[1, 2, 3])), Some((4, 5)));
@@ -342,8 +344,14 @@ mod tests {
         *tracks().lock().unwrap() = vec![1];
         *regions().lock().unwrap() = vec![1, 2];
         unsafe { hirari_ids_reset_project(host) };
-        assert_eq!(next_region_ids(Some(list_tracks), Some(list_regions), host, 3), vec![3, 4, 5]);
-        assert_eq!(next_region_id(Some(list_tracks), Some(list_regions), host), 6);
+        assert_eq!(
+            next_region_ids(Some(list_tracks), Some(list_regions), host, 3),
+            vec![3, 4, 5]
+        );
+        assert_eq!(
+            next_region_id(Some(list_tracks), Some(list_regions), host),
+            6
+        );
         assert_eq!(region_count(Some(list_regions), host, 1), 2);
         assert_eq!(
             next_region_ids(Some(list_tracks), Some(list_regions), host, 0),
@@ -359,10 +367,16 @@ mod tests {
         *regions().lock().unwrap() = vec![7];
         seed_from_project(Some(list_tracks), Some(list_regions), host);
         assert_eq!(next_track_id(Some(list_tracks), host), 10);
-        assert_eq!(next_region_id(Some(list_tracks), Some(list_regions), host), 8);
+        assert_eq!(
+            next_region_id(Some(list_tracks), Some(list_regions), host),
+            8
+        );
         unsafe { hirari_ids_reset_project(host) };
         assert_eq!(next_track_id(Some(list_tracks), host), 2);
-        assert_eq!(next_region_id(Some(list_tracks), Some(list_regions), host), 1);
+        assert_eq!(
+            next_region_id(Some(list_tracks), Some(list_regions), host),
+            1
+        );
     }
 
     #[test]

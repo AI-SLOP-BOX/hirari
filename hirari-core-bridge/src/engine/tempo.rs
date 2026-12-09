@@ -47,8 +47,7 @@ impl NativeTempoMap {
             current_bpm_bits: std::sync::atomic::AtomicU32::new(120.0f32.to_bits()),
         }
     }
-
-    }
+}
 
 unsafe fn tempo_map_from_ptr<'a>(state: *const std::ffi::c_void) -> Option<&'a NativeTempoMap> {
     if state.is_null() {
@@ -349,9 +348,7 @@ pub unsafe extern "C" fn hirari_tempo_map_get_event_count(state: *const std::ffi
 }
 
 /// Copies the tempo events in the order the project encoder expects.
-pub(crate) unsafe fn project_tempo_events(
-    state: *const std::ffi::c_void,
-) -> Vec<(u64, f64, bool)> {
+pub(crate) unsafe fn project_tempo_events(state: *const std::ffi::c_void) -> Vec<(u64, f64, bool)> {
     let Some(map) = (unsafe { tempo_map_from_ptr(state) }) else {
         return Vec::new();
     };
@@ -776,4 +773,4 @@ fn safe_native_sample_offset(base: u64, offset: f64) -> u64 {
 
 #[path = "tempo_orchestrator.rs"]
 mod orchestrator;
-pub use orchestrator::{TempoOrchestrator, TapTempo};
+pub use orchestrator::{TapTempo, TempoOrchestrator};

@@ -831,9 +831,7 @@ mod tests;
 
 #[cfg(test)]
 mod controller_tests {
-    use super::{
-        parse_standard_midi, ImportedMidiController, ImportedMidiControllerKind,
-    };
+    use super::{parse_standard_midi, ImportedMidiController, ImportedMidiControllerKind};
 
     fn vlq(mut value: u32) -> Vec<u8> {
         let mut bytes = vec![(value & 0x7f) as u8];
@@ -962,4 +960,3 @@ mod controller_tests {
         assert!(parsed.tracks[0].controllers.is_empty());
     }
 }
-

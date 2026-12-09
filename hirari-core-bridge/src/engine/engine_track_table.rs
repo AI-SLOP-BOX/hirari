@@ -581,10 +581,12 @@ pub(crate) unsafe fn pin_snapshot<'a>(table: *const c_void) -> Option<SnapshotRe
     let publication = &as_table(table)?.publication;
     publication.readers.fetch_add(1, Ordering::SeqCst);
     let snapshot = publication.current.load(Ordering::SeqCst);
-    Some(SnapshotRead { publication, snapshot })
+    Some(SnapshotRead {
+        publication,
+        snapshot,
+    })
 }
 
 #[cfg(test)]
 #[path = "engine_track_table_tests.rs"]
 mod tests;
-

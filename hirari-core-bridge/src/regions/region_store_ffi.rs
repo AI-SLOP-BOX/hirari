@@ -50,10 +50,11 @@ pub(crate) fn empty_history() -> *mut HirariRegionProcessingHistoryStore {
     unsafe { hirari_region_processing_history_new() }
 }
 
-
 /// Materializes a history into `(id, operation, parameter, enabled)` tuples for
 /// an undo snapshot.
-pub(crate) fn history_steps(store: *const HirariRegionProcessingHistoryStore) -> Vec<(u32, Vec<u8>, f32, bool)> {
+pub(crate) fn history_steps(
+    store: *const HirariRegionProcessingHistoryStore,
+) -> Vec<(u32, Vec<u8>, f32, bool)> {
     let mut steps = 0usize;
     let mut bytes = 0usize;
     unsafe { hirari_region_processing_history_sizes(store, &mut steps, &mut bytes) };
@@ -84,7 +85,12 @@ pub(crate) fn history_steps(store: *const HirariRegionProcessingHistoryStore) ->
         .map(|view| {
             let start = view.operation_offset.min(operations.len());
             let end = (start + view.operation_len).min(operations.len());
-            (view.id, operations[start..end].to_vec(), view.parameter, view.enabled)
+            (
+                view.id,
+                operations[start..end].to_vec(),
+                view.parameter,
+                view.enabled,
+            )
         })
         .collect()
 }
@@ -136,22 +142,36 @@ pub(crate) fn bytes_of<'a>(data: *const u8, len: usize) -> &'a [u8] {
 }
 
 #[no_mangle]
-pub extern "C" fn hirari_region_store_draft_clip(draft: *mut HirariRegionDraft) -> *mut RegionClipEdits {
-    unsafe { draft.as_mut().map_or(ptr::null_mut(), |draft| &mut draft.clip) }
+pub extern "C" fn hirari_region_store_draft_clip(
+    draft: *mut HirariRegionDraft,
+) -> *mut RegionClipEdits {
+    unsafe {
+        draft
+            .as_mut()
+            .map_or(ptr::null_mut(), |draft| &mut draft.clip)
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn hirari_region_store_draft_notes(
     draft: *mut HirariRegionDraft,
 ) -> *mut HirariRegionVariAudioStore {
-    unsafe { draft.as_mut().map_or(ptr::null_mut(), |draft| &mut draft.notes) }
+    unsafe {
+        draft
+            .as_mut()
+            .map_or(ptr::null_mut(), |draft| &mut draft.notes)
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn hirari_region_store_draft_history(
     draft: *mut HirariRegionDraft,
 ) -> *mut HirariRegionProcessingHistoryStore {
-    unsafe { draft.as_mut().map_or(ptr::null_mut(), |draft| draft.history) }
+    unsafe {
+        draft
+            .as_mut()
+            .map_or(ptr::null_mut(), |draft| draft.history)
+    }
 }
 
 /// Adds a drafted region to a track. The draft and the audio handle are consumed
@@ -255,7 +275,11 @@ pub extern "C" fn hirari_region_store_forget(key: *mut c_void) {
 /// Re-prepares the stretchers for a new rate and block size and republishes, so
 /// a snapshot baked at the previous rate cannot keep rendering at it.
 #[no_mangle]
-pub extern "C" fn hirari_region_store_prepare(key: *mut c_void, sample_rate: f64, block_size: u32) -> bool {
+pub extern "C" fn hirari_region_store_prepare(
+    key: *mut c_void,
+    sample_rate: f64,
+    block_size: u32,
+) -> bool {
     if !sample_rate.is_finite() || sample_rate <= 0.0 || block_size == 0 {
         return false;
     }
@@ -288,5 +312,7 @@ pub extern "C" fn hirari_region_store_trim_retired(key: *mut c_void) {
             return;
         }
     };
-    track.retired.retain(|generation| Arc::ptr_eq(generation, &keep));
+    track
+        .retired
+        .retain(|generation| Arc::ptr_eq(generation, &keep));
 }

@@ -166,7 +166,11 @@ pub(crate) fn resolve_path(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn unique_package_path(base: &str, hash: &str, used: &mut BTreeMap<String, String>) -> String {
+pub(crate) fn unique_package_path(
+    base: &str,
+    hash: &str,
+    used: &mut BTreeMap<String, String>,
+) -> String {
     let stem = Path::new(base)
         .file_stem()
         .and_then(|v| v.to_str())

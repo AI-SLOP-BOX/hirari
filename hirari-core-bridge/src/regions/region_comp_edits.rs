@@ -12,8 +12,7 @@ pub(crate) fn set_range_edit_with(
     fade_in: u64,
     fade_out: u64,
 ) -> bool {
-    let (Some(find), Some(apply), Some(read)) =
-        (ops.find_region, ops.apply_edit, ops.range_edits)
+    let (Some(find), Some(apply), Some(read)) = (ops.find_region, ops.apply_edit, ops.range_edits)
     else {
         return false;
     };
@@ -44,7 +43,12 @@ pub(crate) fn set_range_edit_with(
     }
     let after = unsafe { slice::from_raw_parts(result, produced) }.to_vec();
     unsafe { hirari_free_range_edits(result, produced) };
-    if !unsafe { apply(host, &range_edit_payload(track_id, region_id, state, &after)) } {
+    if !unsafe {
+        apply(
+            host,
+            &range_edit_payload(track_id, region_id, state, &after),
+        )
+    } {
         return false;
     }
     record_performed(
@@ -63,8 +67,7 @@ pub(crate) fn clear_range_edits_with(
     track_id: u32,
     region_id: u32,
 ) -> bool {
-    let (Some(find), Some(apply), Some(read)) =
-        (ops.find_region, ops.apply_edit, ops.range_edits)
+    let (Some(find), Some(apply), Some(read)) = (ops.find_region, ops.apply_edit, ops.range_edits)
     else {
         return false;
     };
@@ -236,7 +239,9 @@ pub(crate) fn edit_move_with(
     if !unsafe { find(host, track_id, region_id, &mut state) } || state.locked {
         return false;
     }
-    let Some(after) = moved_region_state(state, start as u64) else { return false; };
+    let Some(after) = moved_region_state(state, start as u64) else {
+        return false;
+    };
     let before = state_payload(track_id, region_id, HIRARI_REGION_EDIT_STATE, state);
     let redo = state_payload(track_id, region_id, HIRARI_REGION_EDIT_STATE, after);
     if !unsafe { apply(host, &redo) } {
@@ -246,7 +251,10 @@ pub(crate) fn edit_move_with(
     true
 }
 
-pub(crate) fn moved_region_state(state: HirariRegionState, new_start: u64) -> Option<HirariRegionState> {
+pub(crate) fn moved_region_state(
+    state: HirariRegionState,
+    new_start: u64,
+) -> Option<HirariRegionState> {
     let source_trim = if state.source_offset >= state.base_source_offset {
         state.source_offset - state.base_source_offset
     } else {
@@ -340,8 +348,18 @@ pub(crate) fn edit_move_sync_group_with(
         let mut after = state;
         after.start = moved_starts[index];
         after.base_start = moved_base_starts[index];
-        undo.push(state_payload(member.track_id, member.region_id, HIRARI_REGION_EDIT_STATE, state));
-        redo.push(state_payload(member.track_id, member.region_id, HIRARI_REGION_EDIT_STATE, after));
+        undo.push(state_payload(
+            member.track_id,
+            member.region_id,
+            HIRARI_REGION_EDIT_STATE,
+            state,
+        ));
+        redo.push(state_payload(
+            member.track_id,
+            member.region_id,
+            HIRARI_REGION_EDIT_STATE,
+            after,
+        ));
     }
     for payload in &redo {
         // `addRegion` normalisation can reject a single member; the original
@@ -351,4 +369,3 @@ pub(crate) fn edit_move_sync_group_with(
     record(ops, host, b"Move Region Sync Group\0", &undo, &redo, true);
     true
 }
-

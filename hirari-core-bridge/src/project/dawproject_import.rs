@@ -61,7 +61,8 @@ pub fn import_dawproject_file(
     }
     let mut archive_names = std::collections::HashSet::with_capacity(archive.len());
     for name in archive.file_names() {
-        let name = name.map_err(anyhow::Error::msg)
+        let name = name
+            .map_err(anyhow::Error::msg)
             .context("DAWproject archive entry is unreadable")?;
         if !archive_names.insert(name.into_owned()) {
             bail!("DAWproject contains a duplicate archive entry");
@@ -138,10 +139,10 @@ pub fn import_dawproject_file(
     if external_tracks.len() > crate::project::MAX_PROJECT_TRACKS {
         bail!("DAWproject contains too many tracks");
     }
-#[path = "dawproject_import_tracks.rs"]
-mod tracks_;
-#[path = "dawproject_import_media.rs"]
-mod media_;
+    #[path = "dawproject_import_tracks.rs"]
+    mod tracks_;
+    #[path = "dawproject_import_media.rs"]
+    mod media_;
 
     let TrackBuildOutcome {
         track_ids,
@@ -161,25 +162,29 @@ mod media_;
         time_signature_events,
     )?;
 
-    let MediaImportOutcome { mut regions, mut warp_markers, midi_notes, embedded_media_count } =
-        import_content(
-            &mut archive,
-            arrangement,
-            &external_tracks,
-            &track_ids,
-            &track_content,
-            &mut tracks,
-            &plugin_parameter_refs_by_track,
-            &tempo_events,
-            base_bpm,
-            sample_rate,
-            &asset_dir,
-            &asset_dir_name,
-            &destination_parent,
-        )?;
+    let MediaImportOutcome {
+        mut regions,
+        mut warp_markers,
+        midi_notes,
+        embedded_media_count,
+    } = import_content(
+        &mut archive,
+        arrangement,
+        &external_tracks,
+        &track_ids,
+        &track_content,
+        &mut tracks,
+        &plugin_parameter_refs_by_track,
+        &tempo_events,
+        base_bpm,
+        sample_rate,
+        &asset_dir,
+        &asset_dir_name,
+        &destination_parent,
+    )?;
 
-    use tracks_::{build_tracks, TrackBuildOutcome};
     use media_::{import_content, MediaImportOutcome};
+    use tracks_::{build_tracks, TrackBuildOutcome};
 
     let mut markers = Vec::new();
     for marker in arrangement
@@ -234,7 +239,10 @@ mod media_;
         .collect::<std::collections::HashMap<u32, usize>>();
     regions.sort_by_key(|region| {
         (
-            track_positions.get(&region.track_id).copied().unwrap_or(usize::MAX),
+            track_positions
+                .get(&region.track_id)
+                .copied()
+                .unwrap_or(usize::MAX),
             region.start,
         )
     });
@@ -245,7 +253,10 @@ mod media_;
         .collect::<std::collections::HashMap<u32, usize>>();
     warp_markers.sort_by_key(|marker| {
         (
-            region_positions.get(&marker.region_id).copied().unwrap_or(usize::MAX),
+            region_positions
+                .get(&marker.region_id)
+                .copied()
+                .unwrap_or(usize::MAX),
             marker.timeline_sample,
         )
     });
@@ -303,8 +314,8 @@ mod media_;
         vca_groups: Vec::new(),
         hardware_inserts: Vec::new(),
         control_room: None,
-            mix_snapshots: Vec::new(),
-            ara2_document: None,
+        mix_snapshots: Vec::new(),
+        ara2_document: None,
     };
     document
         .validate()

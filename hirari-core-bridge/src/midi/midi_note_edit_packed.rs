@@ -6,8 +6,10 @@ pub(crate) const PACKED_NOTE_FIELDS: usize = 9;
 pub(crate) const MAX_PACKED_NOTES: usize = 100_000;
 
 pub(crate) fn decode_packed_note(fields: &[u64]) -> Option<ScheduledMidiNoteFfi> {
-    let [track, pitch, velocity, midi_channel, start, length, probability, region, articulation] =
-        [fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8]];
+    let [track, pitch, velocity, midi_channel, start, length, probability, region, articulation] = [
+        fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
+        fields[8],
+    ];
     if track > u64::from(u32::MAX)
         || pitch > 127
         || velocity == 0
@@ -39,7 +41,8 @@ pub(crate) fn decode_packed_note(fields: &[u64]) -> Option<ScheduledMidiNoteFfi>
 }
 
 pub(crate) fn packed_notes(packed: &[u64]) -> Option<impl Iterator<Item = &[u64]>> {
-    if packed.len() % PACKED_NOTE_FIELDS != 0 || packed.len() / PACKED_NOTE_FIELDS > MAX_PACKED_NOTES
+    if packed.len() % PACKED_NOTE_FIELDS != 0
+        || packed.len() / PACKED_NOTE_FIELDS > MAX_PACKED_NOTES
     {
         return None;
     }

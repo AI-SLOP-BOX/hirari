@@ -90,10 +90,12 @@ pub(in crate::dawproject) fn read_zip_text_optional<R: Read + Seek>(
 ) -> Result<Option<String>> {
     // zip 9.x makes the name iterator fallible: unreadable local headers
     // yield Err entries, which count as "not present" for the lookup.
-    if !archive
-        .file_names()
-        .any(|entry| entry.as_ref().map(|candidate| candidate == name).unwrap_or(false))
-    {
+    if !archive.file_names().any(|entry| {
+        entry
+            .as_ref()
+            .map(|candidate| candidate == name)
+            .unwrap_or(false)
+    }) {
         return Ok(None);
     }
     read_zip_text(archive, name, limit).map(Some)
@@ -132,13 +134,19 @@ pub(in crate::dawproject) fn bounded_utf8(value: &str, max_bytes: usize) -> Stri
     value[..end].to_owned()
 }
 
-pub(in crate::dawproject) fn optional_number(node: &roxmltree::Node<'_, '_>, attribute: &str) -> Option<f64> {
+pub(in crate::dawproject) fn optional_number(
+    node: &roxmltree::Node<'_, '_>,
+    attribute: &str,
+) -> Option<f64> {
     node.attribute(attribute)
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite())
 }
 
-pub(in crate::dawproject) fn required_number(node: &roxmltree::Node<'_, '_>, attribute: &str) -> Result<f64> {
+pub(in crate::dawproject) fn required_number(
+    node: &roxmltree::Node<'_, '_>,
+    attribute: &str,
+) -> Result<f64> {
     optional_number(node, attribute).with_context(|| {
         format!(
             "DAWproject element {} has invalid {attribute}",

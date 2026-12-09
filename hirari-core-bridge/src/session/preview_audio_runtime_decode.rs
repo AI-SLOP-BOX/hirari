@@ -467,27 +467,47 @@ pub(crate) unsafe extern "C" fn hirari_import_audio_file(
     let Some(dot) = path_bytes.iter().rposition(|byte| *byte == b'.') else {
         return empty(4);
     };
-    if path_bytes.iter().rposition(|byte| *byte == b'/' || *byte == b'\\')
-        .is_some_and(|separator| dot < separator) {
+    if path_bytes
+        .iter()
+        .rposition(|byte| *byte == b'/' || *byte == b'\\')
+        .is_some_and(|separator| dot < separator)
+    {
         return empty(4);
     }
     let extension = &path_bytes[dot + 1..];
-    if extension.is_empty() || ![
-        b"wav".as_slice(), b"wave", b"rf64", b"mp3", b"flac",
-        b"aif", b"aiff", b"m4a", b"ogg", b"aac",
-    ].iter().any(|supported| extension.eq_ignore_ascii_case(supported)) {
+    if extension.is_empty()
+        || ![
+            b"wav".as_slice(),
+            b"wave",
+            b"rf64",
+            b"mp3",
+            b"flac",
+            b"aif",
+            b"aiff",
+            b"m4a",
+            b"ogg",
+            b"aac",
+        ]
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+    {
         return empty(4);
     }
-    let Ok(path) = std::str::from_utf8(path_bytes) else { return empty(2) };
+    let Ok(path) = std::str::from_utf8(path_bytes) else {
+        return empty(2);
+    };
     let (samples, sample_rate, channels, bits_per_sample) =
         match decode_audio_channels(Path::new(path)) {
             Ok(decoded) => decoded,
             Err(_) => return empty(3),
         };
-    if channels == 0 || channels > 32 || samples.is_empty()
+    if channels == 0
+        || channels > 32
+        || samples.is_empty()
         || samples.len() % channels as usize != 0
         || samples.len() > (512_u64 * 1024 * 1024 / 4) as usize
-        || !sample_rate.is_finite() || !(8_000.0..=384_000.0).contains(&sample_rate)
+        || !sample_rate.is_finite()
+        || !(8_000.0..=384_000.0).contains(&sample_rate)
         || samples.len() / channels as usize > u32::MAX as usize
     {
         return empty(5);
@@ -511,7 +531,11 @@ pub(crate) unsafe extern "C" fn hirari_free_decoded_audio(samples: *mut f32, sam
     }
 }
 
-pub(crate) fn read_array<const N: usize>(bytes: &[u8], start: usize, what: &str) -> Result<[u8; N], String> {
+pub(crate) fn read_array<const N: usize>(
+    bytes: &[u8],
+    start: usize,
+    what: &str,
+) -> Result<[u8; N], String> {
     let end = start
         .checked_add(N)
         .ok_or_else(|| format!("{} offset overflow", what))?;

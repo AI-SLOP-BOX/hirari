@@ -37,7 +37,12 @@ pub(super) unsafe fn read_property<T: Copy>(
     }
 }
 
-pub(super) unsafe fn read_cfstring(object: u32, selector: u32, scope: u32, element: u32) -> Option<String> {
+pub(super) unsafe fn read_cfstring(
+    object: u32,
+    selector: u32,
+    scope: u32,
+    element: u32,
+) -> Option<String> {
     let address = property_address(selector, scope, element);
     let mut value: sys::CFStringRef = ptr::null();
     let mut size = size_of::<sys::CFStringRef>() as u32;
@@ -70,7 +75,9 @@ pub(super) unsafe fn cfstring_to_string(value: sys::CFStringRef) -> Option<Strin
     if converted == 0 {
         return None;
     }
-    let text = CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned();
+    let text = CStr::from_ptr(buffer.as_ptr())
+        .to_string_lossy()
+        .into_owned();
     if text.is_empty() {
         None
     } else {
@@ -292,15 +299,13 @@ pub(super) fn append_json_string(json: &mut String, value: &str) {
 }
 
 pub(super) unsafe fn stream_channel_count(device: u32, scope: u32) -> u32 {
-    let address = property_address(sys::kAudioDevicePropertyStreamConfiguration, scope, sys::kAudioObjectPropertyElementMain);
+    let address = property_address(
+        sys::kAudioDevicePropertyStreamConfiguration,
+        scope,
+        sys::kAudioObjectPropertyElementMain,
+    );
     let mut size = 0u32;
-    if sys::AudioObjectGetPropertyDataSize(
-        device,
-        &address,
-        0,
-        ptr::null(),
-        &mut size,
-    ) != 0
+    if sys::AudioObjectGetPropertyDataSize(device, &address, 0, ptr::null(), &mut size) != 0
         || (size as usize) < offset_of!(sys::AudioBufferList, mBuffers)
         || size as usize > 64 * 1024
     {
@@ -345,14 +350,8 @@ pub(super) unsafe fn channel_names_for_scope(
 ) -> Vec<String> {
     let mut names = Vec::with_capacity(channel_count as usize);
     for channel in 1..=channel_count {
-        let name = read_cfstring(
-            device,
-            sys::kAudioObjectPropertyElementName,
-            scope,
-            channel,
-        );
+        let name = read_cfstring(device, sys::kAudioObjectPropertyElementName, scope, channel);
         names.push(name.unwrap_or_else(|| format!("{fallback_prefix} {channel}")));
     }
     names
 }
-

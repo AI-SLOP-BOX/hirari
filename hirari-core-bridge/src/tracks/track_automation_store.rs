@@ -172,10 +172,9 @@ pub unsafe extern "C" fn hirari_track_automation_store_record(
     volume: f32,
     pan: f32,
 ) -> bool {
-    let (Some(store), Some(recorder)) = (
-        store_ref(store),
-        unsafe { recorder.cast::<AutomationRecorderState>().as_ref() },
-    ) else {
+    let (Some(store), Some(recorder)) = (store_ref(store), unsafe {
+        recorder.cast::<AutomationRecorderState>().as_ref()
+    }) else {
         return false;
     };
     store
@@ -186,9 +185,7 @@ pub unsafe extern "C" fn hirari_track_automation_store_record(
 /// Drains the captured points and appends them to the published volume/pan
 /// lists. Returns the number of captured points that were merged.
 #[no_mangle]
-pub unsafe extern "C" fn hirari_track_automation_store_flush_recorded(
-    store: *mut c_void,
-) -> u32 {
+pub unsafe extern "C" fn hirari_track_automation_store_flush_recorded(store: *mut c_void) -> u32 {
     let Some(store) = store_ref(store) else {
         return 0;
     };
@@ -340,9 +337,7 @@ pub unsafe extern "C" fn hirari_track_automation_store_replace_plugin_lane(
         return;
     };
     let mut lanes = store.lanes_snapshot();
-    lanes.retain(|lane| {
-        lane.processor_index != plugin_index || lane.parameter_id != parameter_id
-    });
+    lanes.retain(|lane| lane.processor_index != plugin_index || lane.parameter_id != parameter_id);
     if !copied.is_empty() {
         lanes.push(PluginLane {
             processor_index: plugin_index,
@@ -430,12 +425,24 @@ mod tests {
     fn set_points_sorts_and_publishes_the_latest_generation() {
         let store = hirari_track_automation_store_create();
         let points = [
-            AutomationPoint { time: 20.0, value: 0.2, curve: 0.0 },
-            AutomationPoint { time: 10.0, value: 0.1, curve: 0.0 },
+            AutomationPoint {
+                time: 20.0,
+                value: 0.2,
+                curve: 0.0,
+            },
+            AutomationPoint {
+                time: 10.0,
+                value: 0.1,
+                curve: 0.0,
+            },
         ];
         unsafe {
             hirari_track_automation_store_set_points(
-                store, KIND_VOLUME, points.as_ptr(), points.len());
+                store,
+                KIND_VOLUME,
+                points.as_ptr(),
+                points.len(),
+            );
         }
         let mut count = 0usize;
         let published =
@@ -450,15 +457,38 @@ mod tests {
     #[test]
     fn replace_plugin_lane_merges_and_removes_by_key() {
         let store = hirari_track_automation_store_create();
-        let points = [AutomationPoint { time: 1.0, value: 0.5, curve: 0.0 }];
-        let other = [AutomationPoint { time: 2.0, value: 0.25, curve: 0.0 }];
+        let points = [AutomationPoint {
+            time: 1.0,
+            value: 0.5,
+            curve: 0.0,
+        }];
+        let other = [AutomationPoint {
+            time: 2.0,
+            value: 0.25,
+            curve: 0.0,
+        }];
         unsafe {
             hirari_track_automation_store_replace_plugin_lane(
-                store, 1, 7, points.as_ptr(), points.len());
+                store,
+                1,
+                7,
+                points.as_ptr(),
+                points.len(),
+            );
             hirari_track_automation_store_replace_plugin_lane(
-                store, 2, 9, other.as_ptr(), other.len());
+                store,
+                2,
+                9,
+                other.as_ptr(),
+                other.len(),
+            );
             hirari_track_automation_store_replace_plugin_lane(
-                store, 1, 7, other.as_ptr(), other.len());
+                store,
+                1,
+                7,
+                other.as_ptr(),
+                other.len(),
+            );
         }
         assert_eq!(
             unsafe { hirari_track_automation_store_plugin_lane_count(store) },
@@ -471,14 +501,18 @@ mod tests {
         let mut count = 0usize;
         let published = unsafe {
             hirari_track_automation_store_plugin_lane(
-                store, 1, &mut plugin_index, &mut parameter_id, &mut count)
+                store,
+                1,
+                &mut plugin_index,
+                &mut parameter_id,
+                &mut count,
+            )
         };
         assert_eq!((plugin_index, parameter_id, count), (1, 7, 1));
         assert_eq!(unsafe { *published }.value, 0.25);
 
         unsafe {
-            hirari_track_automation_store_replace_plugin_lane(
-                store, 1, 7, std::ptr::null(), 0);
+            hirari_track_automation_store_replace_plugin_lane(store, 1, 7, std::ptr::null(), 0);
         }
         assert_eq!(
             unsafe { hirari_track_automation_store_plugin_lane_count(store) },
@@ -494,16 +528,15 @@ mod tests {
         unsafe {
             crate::automation_capture_runtime::hirari_automation_recorder_set_mode(recorder, 1);
             assert!(hirari_track_automation_store_record(
-                store, recorder, 3, 100, 0.5, -0.25));
+                store, recorder, 3, 100, 0.5, -0.25
+            ));
             assert_eq!(hirari_track_automation_store_flush_recorded(store), 1);
         }
         let mut volume_count = 0usize;
         let mut pan_count = 0usize;
-        let volume = unsafe {
-            hirari_track_automation_store_points(store, KIND_VOLUME, &mut volume_count)
-        };
-        let pan =
-            unsafe { hirari_track_automation_store_points(store, KIND_PAN, &mut pan_count) };
+        let volume =
+            unsafe { hirari_track_automation_store_points(store, KIND_VOLUME, &mut volume_count) };
+        let pan = unsafe { hirari_track_automation_store_points(store, KIND_PAN, &mut pan_count) };
         assert_eq!(volume_count, 1);
         assert_eq!(pan_count, 1);
         assert_eq!(unsafe { *volume }.value, 0.5);

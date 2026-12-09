@@ -197,8 +197,8 @@ pub unsafe extern "C" fn hirari_audio_buffer_storage_reserve_buffer(
     let required_pointers = channels.max(storage.channels) as usize;
     let target_pointer_count = required_pointers.max(AUDIO_BUFFER_INLINE_CHANNELS);
     let needs_pointer_table = storage.pointer_count < target_pointer_count;
-    let needs_pointer_allocation = needs_pointer_table
-        && required_pointers > AUDIO_BUFFER_INLINE_CHANNELS;
+    let needs_pointer_allocation =
+        needs_pointer_table && required_pointers > AUDIO_BUFFER_INLINE_CHANNELS;
     if !needs_data && !needs_pointer_table {
         return 0;
     }
@@ -223,13 +223,13 @@ pub unsafe extern "C" fn hirari_audio_buffer_storage_reserve_buffer(
         };
         return if needs_data { 1 } else { 5 };
     }
-    if needs_data
-        && !unsafe { hirari_audio_buffer_storage_reserve(storage_handle, required) }
-    {
+    if needs_data && !unsafe { hirari_audio_buffer_storage_reserve(storage_handle, required) } {
         return 3;
     }
     if needs_pointer_table
-        && !unsafe { hirari_audio_buffer_storage_prepare_channels(storage_handle, target_pointer_count) }
+        && !unsafe {
+            hirari_audio_buffer_storage_prepare_channels(storage_handle, target_pointer_count)
+        }
     {
         return 4;
     }
@@ -262,7 +262,10 @@ pub unsafe extern "C" fn hirari_audio_buffer_storage_resize(
     storage.frame_count = samples;
     if !unsafe {
         hirari_audio_buffer_storage_update_channel_pointers(
-            storage_handle, storage.samples, channels, samples,
+            storage_handle,
+            storage.samples,
+            channels,
+            samples,
         )
     } {
         return false;
@@ -303,16 +306,12 @@ pub unsafe extern "C" fn hirari_audio_buffer_storage_wrap_channels(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_audio_buffer_storage_channels(
-    storage: *const c_void,
-) -> u32 {
+pub unsafe extern "C" fn hirari_audio_buffer_storage_channels(storage: *const c_void) -> u32 {
     unsafe { storage.cast::<AlignedAudioStorage>().as_ref() }.map_or(0, |storage| storage.channels)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_audio_buffer_storage_samples(
-    storage: *const c_void,
-) -> u32 {
+pub unsafe extern "C" fn hirari_audio_buffer_storage_samples(storage: *const c_void) -> u32 {
     unsafe { storage.cast::<AlignedAudioStorage>().as_ref() }
         .map_or(0, |storage| storage.frame_count)
 }
@@ -359,7 +358,11 @@ pub unsafe extern "C" fn hirari_audio_buffer_storage_write_pointer(
     if storage.external {
         return unsafe { *storage.external_data.add(channel as usize) };
     }
-    unsafe { storage.samples.add(channel as usize * storage.frame_count as usize) }
+    unsafe {
+        storage
+            .samples
+            .add(channel as usize * storage.frame_count as usize)
+    }
 }
 
 #[no_mangle]
@@ -400,9 +403,7 @@ pub unsafe extern "C" fn hirari_audio_buffer_storage_clear(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_audio_buffer_storage_sanitize(
-    storage: *const c_void,
-) -> u32 {
+pub unsafe extern "C" fn hirari_audio_buffer_storage_sanitize(storage: *const c_void) -> u32 {
     let Some(storage) = (unsafe { storage.cast::<AlignedAudioStorage>().as_ref() }) else {
         return 0;
     };
@@ -417,10 +418,7 @@ pub unsafe extern "C" fn hirari_audio_buffer_storage_sanitize(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_audio_buffer_storage_apply_gain(
-    storage: *const c_void,
-    gain: f32,
-) {
+pub unsafe extern "C" fn hirari_audio_buffer_storage_apply_gain(storage: *const c_void, gain: f32) {
     let Some(storage) = (unsafe { storage.cast::<AlignedAudioStorage>().as_ref() }) else {
         return;
     };

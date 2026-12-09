@@ -51,12 +51,12 @@ pub(crate) fn chain_bytes(chain: *mut c_void, index: u32, gui: bool) -> Vec<u8> 
     let data = unsafe {
         if gui {
             crate::effect_chain_host::hirari_effect_chain_processor_gui_state(
-                chain, index, &mut length,
+                chain,
+                index,
+                &mut length,
             )
         } else {
-            crate::effect_chain_host::hirari_effect_chain_processor_state(
-                chain, index, &mut length,
-            )
+            crate::effect_chain_host::hirari_effect_chain_processor_state(chain, index, &mut length)
         }
     };
     if data.is_null() || length == 0 {
@@ -69,8 +69,14 @@ pub(crate) fn chain_bytes(chain: *mut c_void, index: u32, gui: bool) -> Vec<u8> 
 
 /// Copies one sandbox slot's bundle path out of the chain.
 pub(crate) fn sandbox_path(chain: *mut c_void, slot: usize) -> Vec<u8> {
-    let length =
-        unsafe { crate::effect_chain_host::hirari_effect_chain_sandbox_slot_path(chain, slot, std::ptr::null_mut(), 0) };
+    let length = unsafe {
+        crate::effect_chain_host::hirari_effect_chain_sandbox_slot_path(
+            chain,
+            slot,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     if length == 0 {
         return Vec::new();
     }
@@ -93,7 +99,9 @@ pub(crate) fn expression_map(articulation: *mut c_void, kind: u8) -> Vec<u8> {
     let mut length = 0usize;
     let data = unsafe {
         crate::track_midi_articulation::hirari_track_midi_expression_map_take(
-            articulation, kind, &mut length,
+            articulation,
+            kind,
+            &mut length,
         )
     };
     if data.is_null() || length == 0 {
@@ -125,15 +133,19 @@ pub(crate) fn owned_points(
 
 pub(crate) fn track_points(store: *mut c_void, kind: u32) -> Vec<HirariLayoutAutomationPoint> {
     let mut count = 0usize;
-    let raw =
-        unsafe { crate::track_automation_store::hirari_track_automation_store_points(store, kind, &mut count) };
+    let raw = unsafe {
+        crate::track_automation_store::hirari_track_automation_store_points(store, kind, &mut count)
+    };
     owned_points(raw, count)
 }
 
 pub(crate) fn plugin_lanes(store: *mut c_void) -> Vec<LaneScratch> {
     let mut count = 0usize;
-    let views =
-        unsafe { crate::track_automation_store::hirari_track_automation_store_plugin_lane_views(store, &mut count) };
+    let views = unsafe {
+        crate::track_automation_store::hirari_track_automation_store_plugin_lane_views(
+            store, &mut count,
+        )
+    };
     if views.is_null() || count == 0 {
         return Vec::new();
     }
@@ -149,7 +161,11 @@ pub(crate) fn plugin_lanes(store: *mut c_void) -> Vec<LaneScratch> {
 
 pub(crate) fn clamped_source_rate(raw: f64, timeline: f64) -> u32 {
     let value = if raw > 0.0 { raw } else { timeline };
-    let rounded = if value.is_finite() { value.round() as i64 } else { 0 };
+    let rounded = if value.is_finite() {
+        value.round() as i64
+    } else {
+        0
+    };
     rounded.clamp(8_000, 384_000) as u32
 }
 
@@ -178,9 +194,7 @@ pub(crate) unsafe fn gather_track(
         pan: unsafe { crate::channel_strip::hirari_channel_strip_pan(strip) },
         muted: unsafe { crate::track_runtime::hirari_track_runtime_is_muted(runtime) },
         solo: unsafe { crate::channel_strip::hirari_channel_strip_is_solo(strip) },
-        record_armed: unsafe {
-            crate::channel_strip::hirari_channel_strip_is_record_armed(strip)
-        },
+        record_armed: unsafe { crate::channel_strip::hirari_channel_strip_is_record_armed(strip) },
         phase_inverted: unsafe {
             crate::track_runtime::hirari_track_runtime_is_phase_inverted(runtime)
         },
@@ -242,9 +256,9 @@ pub(crate) unsafe fn gather_track(
     scratch.plugin_types.reserve(plugin_count as usize);
     scratch.plugin_bypass.reserve(plugin_count as usize);
     for plugin in 0..plugin_count {
-        scratch
-            .plugin_types
-            .push(unsafe { crate::effect_chain_host::hirari_effect_chain_node_kind(chain, plugin) });
+        scratch.plugin_types.push(unsafe {
+            crate::effect_chain_host::hirari_effect_chain_node_kind(chain, plugin)
+        });
         scratch.plugin_bypass.push(
             if unsafe { crate::effect_chain_host::hirari_effect_chain_bypass(chain, plugin) } {
                 1
@@ -252,20 +266,23 @@ pub(crate) unsafe fn gather_track(
                 0
             },
         );
-        scratch.plugin_states.push(chain_bytes(chain, plugin, false));
+        scratch
+            .plugin_states
+            .push(chain_bytes(chain, plugin, false));
         if save_only {
-            scratch.plugin_gui_states.push(chain_bytes(chain, plugin, true));
+            scratch
+                .plugin_gui_states
+                .push(chain_bytes(chain, plugin, true));
         } else {
-            let count =
-                unsafe { crate::effect_chain_host::hirari_effect_chain_parameter_count(chain, plugin) };
+            let count = unsafe {
+                crate::effect_chain_host::hirari_effect_chain_parameter_count(chain, plugin)
+            };
             scratch.plugin_parameters.push(
                 (0..count)
-                    .map(|parameter| {
-                        unsafe {
-                            crate::effect_chain_host::hirari_effect_chain_parameter(
-                                chain, plugin, parameter,
-                            )
-                        }
+                    .map(|parameter| unsafe {
+                        crate::effect_chain_host::hirari_effect_chain_parameter(
+                            chain, plugin, parameter,
+                        )
                     })
                     .collect(),
             );
@@ -276,9 +293,12 @@ pub(crate) unsafe fn gather_track(
         unsafe { crate::effect_chain_host::hirari_effect_chain_sandbox_slot_count(chain) };
     for slot in 0..slot_count {
         scratch.sandbox_paths.push(sandbox_path(chain, slot));
-        let plugin =
-            unsafe { crate::effect_chain_host::hirari_effect_chain_sandbox_slot_index(chain, slot) };
-        scratch.sandbox_states.push(chain_bytes(chain, plugin, false));
+        let plugin = unsafe {
+            crate::effect_chain_host::hirari_effect_chain_sandbox_slot_index(chain, slot)
+        };
+        scratch
+            .sandbox_states
+            .push(chain_bytes(chain, plugin, false));
     }
 
     let region_count = crate::region_store::hirari_region_store_count(track);
@@ -346,9 +366,8 @@ pub(crate) unsafe fn gather(
     save_only: bool,
     cancel: Option<(unsafe extern "C" fn(*const c_void) -> bool, *const c_void)>,
 ) -> Option<Box<LayoutOwned>> {
-    let cancelled = || {
-        cancel.is_some_and(|(is_cancelled, context)| unsafe { is_cancelled(context) })
-    };
+    let cancelled =
+        || cancel.is_some_and(|(is_cancelled, context)| unsafe { is_cancelled(context) });
     unsafe { (ops.begin)(host) };
     let gathered = (|| -> Option<Box<LayoutOwned>> {
         let timeline_sample_rate = unsafe { (ops.sample_rate)(host) };
@@ -365,8 +384,7 @@ pub(crate) unsafe fn gather(
                 scratch.push(track);
             }
         }
-        let sidechain_routes =
-            sidechain_route_list(unsafe { (ops.sidechain_routes_store)(host) });
+        let sidechain_routes = sidechain_route_list(unsafe { (ops.sidechain_routes_store)(host) });
         let feedback_routes = feedback_route_list(unsafe { (ops.routing_store)(host) });
         let mut tracks = Vec::with_capacity(scratch.len());
         for entry in &mut scratch {
@@ -436,7 +454,13 @@ pub unsafe extern "C" fn hirari_layout_json_from_host(
     };
     let snapshot = owned.snapshot();
     let written = unsafe {
-        hirari_project_layout_write_json(&snapshot, is_cancelled, cancel_context, json_data, json_size)
+        hirari_project_layout_write_json(
+            &snapshot,
+            is_cancelled,
+            cancel_context,
+            json_data,
+            json_size,
+        )
     };
     drop(owned);
     written

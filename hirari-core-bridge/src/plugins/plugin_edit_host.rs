@@ -20,9 +20,9 @@
 use std::ffi::c_void;
 
 use crate::effect_chain_host::{
-    hirari_effect_chain_add_builtin, hirari_effect_chain_add_sandbox, hirari_effect_chain_bypass,
-    hirari_effect_chain_buffer_free, hirari_effect_chain_count, hirari_effect_chain_move,
-    hirari_effect_chain_node_kind, hirari_effect_chain_parameter,
+    hirari_effect_chain_add_builtin, hirari_effect_chain_add_sandbox,
+    hirari_effect_chain_buffer_free, hirari_effect_chain_bypass, hirari_effect_chain_count,
+    hirari_effect_chain_move, hirari_effect_chain_node_kind, hirari_effect_chain_parameter,
     hirari_effect_chain_processor_gui_state_restore, hirari_effect_chain_processor_state,
     hirari_effect_chain_processor_state_restore, hirari_effect_chain_remove,
     hirari_effect_chain_restore, hirari_effect_chain_set_bypass, hirari_effect_chain_set_parameter,
@@ -93,7 +93,15 @@ pub(crate) fn commit_closures(
         return false;
     }
     unsafe {
-        hirari_undo_manager_commit(state, name.as_ptr(), name.len(), undo_id, redo_id, false, false)
+        hirari_undo_manager_commit(
+            state,
+            name.as_ptr(),
+            name.len(),
+            undo_id,
+            redo_id,
+            false,
+            false,
+        )
     }
 }
 
@@ -162,13 +170,7 @@ fn apply_bypass(host: *mut c_void, track_id: u32, index: u32, bypassed: bool) {
     }
 }
 
-fn apply_parameter(
-    host: *mut c_void,
-    track_id: u32,
-    index: u32,
-    parameter_id: u32,
-    value: f32,
-) {
+fn apply_parameter(host: *mut c_void, track_id: u32, index: u32, parameter_id: u32, value: f32) {
     if let Some(session) = TrackSession::open(host, track_id) {
         let chain = session.chain();
         session.commit_edit(unsafe {
@@ -240,8 +242,7 @@ fn replay_restore(host: *mut c_void, track_id: u32, index: u32, snapshot: Captur
 
 /// How a plugin gets back into a chain: built-ins are re-created by type, a
 /// sandboxed bundle by its path.
-enum AppendKind<'a>
-{
+enum AppendKind<'a> {
     Builtin(u32),
     Sandboxed(&'a [u8]),
 }
@@ -380,8 +381,9 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_parameter(
         return false;
     }
     let Some((before, applied)) = chain_edit(host, track_id, |chain, _| {
-        let before =
-            unsafe { hirari_effect_chain_parameter(chain as *const c_void, plugin_index, parameter_id) };
+        let before = unsafe {
+            hirari_effect_chain_parameter(chain as *const c_void, plugin_index, parameter_id)
+        };
         let applied =
             unsafe { hirari_effect_chain_set_parameter(chain, plugin_index, parameter_id, value) };
         (applied, (before, applied))
@@ -468,19 +470,21 @@ pub unsafe extern "C" fn hirari_plugin_edit_load_preset(
         before: Vec<u8>,
         applied: bool,
     }
-    let step = chain_edit(host, track_id, |chain, _| match read_chain_state(chain, plugin_index) {
-        None => (false, Step::default()),
-        Some((plugin_type, _)) if plugin_type != preset_type => (false, Step::default()),
-        Some((_, before)) => {
-            let applied = unsafe {
-                hirari_effect_chain_processor_state_restore(
-                    chain,
-                    plugin_index,
-                    after.as_ptr(),
-                    after.len(),
-                )
-            };
-            (applied, Step { before, applied })
+    let step = chain_edit(host, track_id, |chain, _| {
+        match read_chain_state(chain, plugin_index) {
+            None => (false, Step::default()),
+            Some((plugin_type, _)) if plugin_type != preset_type => (false, Step::default()),
+            Some((_, before)) => {
+                let applied = unsafe {
+                    hirari_effect_chain_processor_state_restore(
+                        chain,
+                        plugin_index,
+                        after.as_ptr(),
+                        after.len(),
+                    )
+                };
+                (applied, Step { before, applied })
+            }
         }
     });
     let Some(step) = step else {
@@ -521,9 +525,9 @@ pub unsafe extern "C" fn hirari_plugin_edit_save_preset(
     if path.is_null() || path_length == 0 {
         return false;
     }
-    let Some(read) =
-        chain_edit(host, track_id, |chain, _| (false, read_chain_state(chain, plugin_index)))
-    else {
+    let Some(read) = chain_edit(host, track_id, |chain, _| {
+        (false, read_chain_state(chain, plugin_index))
+    }) else {
         return false;
     };
     let Some((plugin_type, state)) = read else {
@@ -557,9 +561,9 @@ pub unsafe extern "C" fn hirari_plugin_edit_get_state(
     out: *mut u8,
     capacity: usize,
 ) -> usize {
-    let Some(read) =
-        chain_edit(host, track_id, |chain, _| (false, read_chain_state(chain, plugin_index)))
-    else {
+    let Some(read) = chain_edit(host, track_id, |chain, _| {
+        (false, read_chain_state(chain, plugin_index))
+    }) else {
         return 0;
     };
     let Some((_, state)) = read else {
@@ -594,7 +598,12 @@ pub unsafe extern "C" fn hirari_plugin_edit_set_state(
     };
     chain_edit(host, track_id, |chain, _| {
         let applied = unsafe {
-            hirari_effect_chain_processor_state_restore(chain, plugin_index, bytes.as_ptr(), bytes.len())
+            hirari_effect_chain_processor_state_restore(
+                chain,
+                plugin_index,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
         };
         (applied, applied)
     })
@@ -675,7 +684,14 @@ pub unsafe extern "C" fn hirari_plugin_edit_add(
         host,
         "Add Plugin",
         move || replay_remove(host, track_id, undo_capture.index),
-        move || replay_append(host, track_id, AppendKind::Builtin(plugin_type), &redo_capture),
+        move || {
+            replay_append(
+                host,
+                track_id,
+                AppendKind::Builtin(plugin_type),
+                &redo_capture,
+            )
+        },
     );
     sync_structural_changes(host);
     true
@@ -691,8 +707,7 @@ pub unsafe extern "C" fn hirari_plugin_edit_add_silent(
     track_id: u32,
     plugin_type: u32,
 ) -> bool {
-    insert_plugin(host, track_id, &AppendKind::Builtin(plugin_type), true)
-        .is_some()
+    insert_plugin(host, track_id, &AppendKind::Builtin(plugin_type), true).is_some()
 }
 
 /// Appends a sandboxed bundle and records one `Add Sandboxed Plugin` entry.
@@ -715,7 +730,10 @@ pub unsafe extern "C" fn hirari_plugin_edit_add_sandboxed(
     }
     let bytes = unsafe { std::slice::from_raw_parts(path, path_length) };
     if !unsafe {
-        crate::plugin_sandbox_host::hirari_plugin_sandbox_path_supported(bytes.as_ptr(), bytes.len())
+        crate::plugin_sandbox_host::hirari_plugin_sandbox_path_supported(
+            bytes.as_ptr(),
+            bytes.len(),
+        )
     } {
         return false;
     }
@@ -734,7 +752,14 @@ pub unsafe extern "C" fn hirari_plugin_edit_add_sandboxed(
         host,
         "Add Sandboxed Plugin",
         move || replay_remove(host, track_id, undo_capture.index),
-        move || replay_append(host, track_id, AppendKind::Sandboxed(&redo_path), &redo_capture),
+        move || {
+            replay_append(
+                host,
+                track_id,
+                AppendKind::Sandboxed(&redo_path),
+                &redo_capture,
+            )
+        },
     );
     sync_structural_changes(host);
     true
@@ -760,7 +785,10 @@ pub unsafe extern "C" fn hirari_plugin_edit_add_sandboxed_silent(
     }
     let bytes = unsafe { std::slice::from_raw_parts(path, path_length) };
     if !unsafe {
-        crate::plugin_sandbox_host::hirari_plugin_sandbox_path_supported(bytes.as_ptr(), bytes.len())
+        crate::plugin_sandbox_host::hirari_plugin_sandbox_path_supported(
+            bytes.as_ptr(),
+            bytes.len(),
+        )
     } {
         return false;
     }

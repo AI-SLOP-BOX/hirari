@@ -208,7 +208,14 @@ mod tests {
 mod chunk_plan_tests {
     use super::*;
 
-    fn plan(remaining: u32, playing: bool, loop_enabled: bool, start: u64, end: u64, head: u64) -> u64 {
+    fn plan(
+        remaining: u32,
+        playing: bool,
+        loop_enabled: bool,
+        start: u64,
+        end: u64,
+        head: u64,
+    ) -> u64 {
         hirari_engine_chunk_plan(remaining, playing, loop_enabled, start, end, head)
     }
 
@@ -227,7 +234,10 @@ mod chunk_plan_tests {
 
     #[test]
     fn a_playhead_on_the_cycle_end_requests_a_restart() {
-        assert_eq!(plan(512, true, true, 0, 10_000, 10_000), CHUNK_RESTART_PLAYHEAD);
+        assert_eq!(
+            plan(512, true, true, 0, 10_000, 10_000),
+            CHUNK_RESTART_PLAYHEAD
+        );
         assert_eq!(plan(512, false, true, 0, 10_000, 10_000), 512);
     }
 }

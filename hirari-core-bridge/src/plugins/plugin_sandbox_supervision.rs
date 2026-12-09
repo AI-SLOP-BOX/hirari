@@ -153,17 +153,17 @@ pub(super) fn configure_spawn_attributes(attributes: *mut libc::posix_spawnattr_
             attributes,
             (libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short)
                 | (libc::POSIX_SPAWN_SETPGROUP as libc::c_short),
-        ) == 0 && libc::posix_spawnattr_setpgroup(attributes, 0) == 0
+        ) == 0
+            && libc::posix_spawnattr_setpgroup(attributes, 0) == 0
     }
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn configure_spawn_attributes(attributes: *mut libc::posix_spawnattr_t) -> bool {
     unsafe {
-        libc::posix_spawnattr_setflags(
-            attributes,
-            libc::POSIX_SPAWN_SETPGROUP as libc::c_short,
-        ) == 0 && libc::posix_spawnattr_setpgroup(attributes, 0) == 0
+        libc::posix_spawnattr_setflags(attributes, libc::POSIX_SPAWN_SETPGROUP as libc::c_short)
+            == 0
+            && libc::posix_spawnattr_setpgroup(attributes, 0) == 0
     }
 }
 

@@ -199,7 +199,10 @@ impl PreviewAudioRuntime {
             let mut queue = scan_results
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queue.push_back(PreviewScanResult { generation, entries });
+            queue.push_back(PreviewScanResult {
+                generation,
+                entries,
+            });
             while queue.len() > 4 {
                 queue.pop_front();
             }
@@ -208,7 +211,9 @@ impl PreviewAudioRuntime {
     }
 
     /// Returns the newest completed scan index and discards stale results.
-    pub fn take_completed_scan(&self) -> Option<(u64, Result<Vec<PreviewAudioIndexEntry>, String>)> {
+    pub fn take_completed_scan(
+        &self,
+    ) -> Option<(u64, Result<Vec<PreviewAudioIndexEntry>, String>)> {
         let mut queue = self
             .scan_results
             .lock()

@@ -2,13 +2,7 @@ use super::*;
 
 #[cfg(unix)]
 fn new_test_host() -> Box<SandboxHost> {
-    SandboxHost::new(
-        "unused.clap".to_owned(),
-        44_100.0,
-        64,
-        2,
-        "CLAP".to_owned(),
-    )
+    SandboxHost::new("unused.clap".to_owned(), 44_100.0, 64, 2, "CLAP".to_owned())
 }
 
 #[cfg(unix)]
@@ -107,13 +101,7 @@ fn poll_health_defers_then_cleans_up_after_audio_calls_drain() {
 
 #[test]
 fn shared_memory_is_mapped_and_marked_close_on_exec() {
-    let host = SandboxHost::new(
-        "unused.clap".to_owned(),
-        44_100.0,
-        64,
-        2,
-        "CLAP".to_owned(),
-    );
+    let host = SandboxHost::new("unused.clap".to_owned(), 44_100.0, 64, 2, "CLAP".to_owned());
     let mut control = lock_control(&host.control);
     assert!(host.create_shared_memory(&mut control));
     assert!(control.shared_fd >= 0);

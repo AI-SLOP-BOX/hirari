@@ -68,7 +68,9 @@ pub(in crate::region_edit_host) fn apply_split_side(
         },
         note_store_payload(track_id, region_id, notes),
     ];
-    payloads.iter().all(|payload| unsafe { apply(host, payload) })
+    payloads
+        .iter()
+        .all(|payload| unsafe { apply(host, payload) })
 }
 
 /// Splits one region at an absolute timeline sample position.
@@ -352,15 +354,7 @@ pub(in crate::region_edit_host) fn duplicate_region_with(
     let redo = [restore_payload(track_id, duplicate_id, snapshot_handle)];
     // The native copier recorded through `performAction`, which always
     // coalesces: repeated duplicates in one gesture stay a single entry.
-    record_with(
-        ops,
-        host,
-        b"Duplicate Region\0",
-        &undo,
-        &redo,
-        true,
-        false,
-    );
+    record_with(ops, host, b"Duplicate Region\0", &undo, &redo, true, false);
     duplicate_id
 }
 
@@ -393,4 +387,3 @@ pub unsafe extern "C" fn hirari_region_duplicate(
     let Some(ops) = host_ops() else { return 0 };
     duplicate_region_with(&ops, host, track_id, region_id, start_sample)
 }
-

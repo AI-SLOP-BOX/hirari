@@ -54,10 +54,7 @@ pub struct HirariArrangementPartInput {
 /// the document mutex.
 pub fn snapshot(
     handle: *mut std::ffi::c_void,
-) -> Option<(
-    Vec<(u64, Vec<u8>, u32)>,
-    Vec<(u64, u64, Vec<u8>, u32)>,
-)> {
+) -> Option<(Vec<(u64, Vec<u8>, u32)>, Vec<(u64, u64, Vec<u8>, u32)>)> {
     let doc = document(handle)?;
     let state = doc.document.lock().ok()?;
     Some((
@@ -69,14 +66,7 @@ pub fn snapshot(
         state
             .parts
             .iter()
-            .map(|part| {
-                (
-                    part.start,
-                    part.length,
-                    part.name.clone(),
-                    part.repeats,
-                )
-            })
+            .map(|part| (part.start, part.length, part.name.clone(), part.repeats))
             .collect(),
     ))
 }
@@ -148,7 +138,10 @@ pub unsafe extern "C" fn hirari_arrangement_document_upsert_marker(
         name,
         color,
     };
-    match state.markers.binary_search_by_key(&sample, |entry| entry.sample) {
+    match state
+        .markers
+        .binary_search_by_key(&sample, |entry| entry.sample)
+    {
         Ok(index) => state.markers[index] = marker,
         Err(index) => state.markers.insert(index, marker),
     }

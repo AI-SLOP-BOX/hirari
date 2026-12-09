@@ -215,9 +215,7 @@ mod tests {
     }
 
     fn orchestrator(map: GrooveMap) -> GrooveOrchestrator {
-        GrooveOrchestrator {
-            library: vec![map],
-        }
+        GrooveOrchestrator { library: vec![map] }
     }
 
     #[test]
@@ -257,10 +255,7 @@ mod tests {
 
     #[test]
     fn apply_blends_velocity_by_strength() {
-        let orch = orchestrator(GrooveMap::new(
-            "g".into(),
-            vec![point(0, 0, 2.0)],
-        ));
+        let orch = orchestrator(GrooveMap::new("g".into(), vec![point(0, 0, 2.0)]));
         let mut positions = vec![0];
         let mut velocities = vec![100.0f32];
         orch.apply_groove(&mut positions, Some(&mut velocities), 0, 0.5);
@@ -292,10 +287,7 @@ mod tests {
 
     #[test]
     fn apply_wrapped_nearest_crosses_the_seam() {
-        let mut map = GrooveMap::new(
-            "g".into(),
-            vec![point(480, 5, 1.0), point(1440, 6, 1.0)],
-        );
+        let mut map = GrooveMap::new("g".into(), vec![point(480, 5, 1.0), point(1440, 6, 1.0)]);
         map.length_ticks = 1920;
         // Just before the seam the last point of the cycle is nearest;
         // just after it the first point of the next cycle is.

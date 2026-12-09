@@ -561,7 +561,8 @@ pub(in crate::dawproject) fn plugin_automation_points_xml(
                 }
                 let amount = (sample - point.sample) as f64 / (next.sample - point.sample) as f64;
                 let shaped = f64::from(crate::automation::curve_eval::shaped_amount(
-                    amount as f32, point.curve as f32,
+                    amount as f32,
+                    point.curve as f32,
                 ));
                 flattened.push((
                     sample,
@@ -609,7 +610,11 @@ pub(in crate::dawproject) fn automation_points_xml(
 mod tests {
     use super::*;
 
-    fn note(track_id: u32, pitch: u8, start_sample: u64) -> crate::project_contracts::MidiNoteContract {
+    fn note(
+        track_id: u32,
+        pitch: u8,
+        start_sample: u64,
+    ) -> crate::project_contracts::MidiNoteContract {
         crate::project_contracts::MidiNoteContract {
             track_id,
             region_id: 0,
@@ -673,7 +678,10 @@ mod tests {
             .unwrap();
         let early = project_xml.find("key=\"64\"").expect("early note present");
         let late = project_xml.find("key=\"60\"").expect("late note present");
-        assert!(early < late, "notes must be written chronologically: {project_xml}");
+        assert!(
+            early < late,
+            "notes must be written chronologically: {project_xml}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

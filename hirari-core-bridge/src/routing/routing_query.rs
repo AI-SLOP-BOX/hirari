@@ -1,14 +1,22 @@
 //! Routing graph query + apply helpers, split out of routing_edit_host.rs.
 use super::*;
 
-pub(in crate::routing_edit_host) fn sidechain_routes_store(ops: &HirariRoutingHostOps, host: *mut c_void) -> Option<*mut c_void> {
+pub(in crate::routing_edit_host) fn sidechain_routes_store(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+) -> Option<*mut c_void> {
     let access = ops.sidechain_routes_store?;
     Some(unsafe { access(host) })
 }
 
 /// Removes one link from both Rust stores that describe it: the sidechain gate
 /// holds the live audio routing, the route table the saved model.
-pub(in crate::routing_edit_host) fn remove_sidechain(ops: &HirariRoutingHostOps, host: *mut c_void, dest: u32, plugin: u32) -> bool {
+pub(in crate::routing_edit_host) fn remove_sidechain(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+    dest: u32,
+    plugin: u32,
+) -> bool {
     let gate_removed = match ops.sidechain_engine_store {
         Some(access) => unsafe {
             crate::sidechain_manager::hirari_sidechain_engine_remove_link(
@@ -60,7 +68,10 @@ pub(in crate::routing_edit_host) fn query_edge(
 /// the fader, pan, solo and record-arm live in its channel strip, mute, phase
 /// and the manual timing offset in its runtime, and the bus flag is the
 /// engine's own track type.
-pub(in crate::routing_edit_host) fn track_state(host: *mut c_void, track_id: u32) -> Option<HirariRoutingTrackState> {
+pub(in crate::routing_edit_host) fn track_state(
+    host: *mut c_void,
+    track_id: u32,
+) -> Option<HirariRoutingTrackState> {
     let session = TrackSession::open(host, track_id)?;
     let strip = session.strip();
     let runtime = session.runtime();
@@ -129,7 +140,12 @@ pub(in crate::routing_edit_host) fn apply_track_scalar(
 }
 
 /// Applies one fader or pan edit downstream of the frozen render.
-pub(in crate::routing_edit_host) fn apply_track_mix(host: *mut c_void, track_id: u32, op: i32, value: f32) -> bool {
+pub(in crate::routing_edit_host) fn apply_track_mix(
+    host: *mut c_void,
+    track_id: u32,
+    op: i32,
+    value: f32,
+) -> bool {
     let Some(session) = TrackSession::open(host, track_id) else {
         return false;
     };
@@ -184,12 +200,18 @@ pub(in crate::routing_edit_host) fn list_sidechain(
     )
 }
 
-pub(in crate::routing_edit_host) fn sidechain_engine_store(ops: &HirariRoutingHostOps, host: *mut c_void) -> Option<*mut c_void> {
+pub(in crate::routing_edit_host) fn sidechain_engine_store(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+) -> Option<*mut c_void> {
     let access = ops.sidechain_engine_store?;
     Some(unsafe { access(host) })
 }
 
-pub(in crate::routing_edit_host) fn engine_block_store(ops: &HirariRoutingHostOps, host: *mut c_void) -> Option<*mut c_void> {
+pub(in crate::routing_edit_host) fn engine_block_store(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+) -> Option<*mut c_void> {
     let access = ops.engine_block_store?;
     let state = unsafe { access(host) };
     (!state.is_null()).then_some(state)
@@ -210,10 +232,9 @@ pub(in crate::routing_edit_host) fn sidechain_context_native(
     let block_size =
         unsafe { crate::engine_block_host::hirari_engine_block_device_block_frames(engine_block) }
             .min(4096);
-    let sample_rate = unsafe {
-        crate::engine_block_host::hirari_engine_block_device_sample_rate(engine_block)
-    }
-    .max(1.0) as u32;
+    let sample_rate =
+        unsafe { crate::engine_block_host::hirari_engine_block_device_sample_rate(engine_block) }
+            .max(1.0) as u32;
     let generation =
         unsafe { crate::engine_block_host::hirari_engine_block_generation(engine_block) }.max(1);
     let (source_found, source_prepared) = match TrackSession::open(host, source_id) {
@@ -288,7 +309,8 @@ pub(in crate::routing_edit_host) fn register_sidechain_native(
     };
     let work = session.work_buffer();
     let channels = unsafe { crate::audio_buffer_ops::hirari_audio_buffer_storage_channels(work) };
-    let left = unsafe { crate::audio_buffer_ops::hirari_audio_buffer_storage_read_pointer(work, 0, 0) };
+    let left =
+        unsafe { crate::audio_buffer_ops::hirari_audio_buffer_storage_read_pointer(work, 0, 0) };
     let right = if channels > 1 {
         unsafe { crate::audio_buffer_ops::hirari_audio_buffer_storage_read_pointer(work, 1, 0) }
     } else {
@@ -313,7 +335,10 @@ pub(in crate::routing_edit_host) fn register_sidechain_native(
     }
 }
 
-pub(in crate::routing_edit_host) fn build_graph(ops: &HirariRoutingHostOps, host: *mut c_void) -> bool {
+pub(in crate::routing_edit_host) fn build_graph(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+) -> bool {
     let Some(routing) = routing_store(ops, host) else {
         return false;
     };
@@ -324,7 +349,10 @@ pub(in crate::routing_edit_host) fn build_graph(ops: &HirariRoutingHostOps, host
     true
 }
 
-pub(in crate::routing_edit_host) fn mark_layout_changed(ops: &HirariRoutingHostOps, host: *mut c_void) {
+pub(in crate::routing_edit_host) fn mark_layout_changed(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+) {
     if let Some(mark) = ops.mark_layout_changed {
         unsafe { mark(host) };
     }
@@ -346,7 +374,12 @@ pub(in crate::routing_edit_host) fn add_dependency(
     }
 }
 
-pub(in crate::routing_edit_host) fn remove_dependency(ops: &HirariRoutingHostOps, host: *mut c_void, source_id: u32, dest_id: u32) {
+pub(in crate::routing_edit_host) fn remove_dependency(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+    source_id: u32,
+    dest_id: u32,
+) {
     if let Some(routing) = routing_store(ops, host) {
         unsafe {
             crate::routing_engine_core::hirari_routing_engine_remove_dependency(
@@ -383,7 +416,11 @@ pub(in crate::routing_edit_host) fn try_update_send_gain(
     };
     if !unsafe {
         crate::routing_engine_core::update_existing_send_gain(
-            routing, edit.source_id, edit.dest_id, edit.gain, edit.pre_fader,
+            routing,
+            edit.source_id,
+            edit.dest_id,
+            edit.gain,
+            edit.pre_fader,
         )
     } {
         return false;
@@ -394,7 +431,11 @@ pub(in crate::routing_edit_host) fn try_update_send_gain(
 
 /// Applies one resolved route/send mutation to the Rust-owned graph. A route
 /// without a saved gain is a unity route; a disabled entry removes the edge.
-pub(in crate::routing_edit_host) fn apply_route_payload(ops: &HirariRoutingHostOps, host: *mut c_void, edit: &HirariRoutingEditPayload) -> bool {
+pub(in crate::routing_edit_host) fn apply_route_payload(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+    edit: &HirariRoutingEditPayload,
+) -> bool {
     let Some(routing) = routing_store(ops, host) else {
         return false;
     };
@@ -411,7 +452,9 @@ pub(in crate::routing_edit_host) fn apply_route_payload(ops: &HirariRoutingHostO
                 );
             } else {
                 crate::routing_engine_core::hirari_routing_engine_remove_send(
-                    routing, edit.source_id, edit.dest_id,
+                    routing,
+                    edit.source_id,
+                    edit.dest_id,
                 );
             }
         } else if edit.enabled {
@@ -425,7 +468,9 @@ pub(in crate::routing_edit_host) fn apply_route_payload(ops: &HirariRoutingHostO
             );
         } else {
             crate::routing_engine_core::hirari_routing_engine_remove_connection(
-                routing, edit.source_id, edit.dest_id,
+                routing,
+                edit.source_id,
+                edit.dest_id,
             );
         }
     }
@@ -433,7 +478,13 @@ pub(in crate::routing_edit_host) fn apply_route_payload(ops: &HirariRoutingHostO
 }
 
 /// A negative feedback gain names the absent edge, so it removes it.
-pub(in crate::routing_edit_host) fn apply_feedback(ops: &HirariRoutingHostOps, host: *mut c_void, source_id: u32, dest_id: u32, gain: f32) -> bool {
+pub(in crate::routing_edit_host) fn apply_feedback(
+    ops: &HirariRoutingHostOps,
+    host: *mut c_void,
+    source_id: u32,
+    dest_id: u32,
+    gain: f32,
+) -> bool {
     let Some(routing) = routing_store(ops, host) else {
         return false;
     };

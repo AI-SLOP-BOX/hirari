@@ -14,7 +14,9 @@ use std::ffi::c_void;
 use std::slice;
 
 use crate::engine_input_block::{hirari_input_blocks_clear_focus, hirari_input_blocks_set_focus};
-use crate::engine_session::{handle_of_host, H_INPUT_BLOCKS, H_MACRO_CONTROL, H_MIDI_LEARN, H_UNDO};
+use crate::engine_session::{
+    handle_of_host, H_INPUT_BLOCKS, H_MACRO_CONTROL, H_MIDI_LEARN, H_UNDO,
+};
 use crate::plugin_edit_host::commit_closures;
 use crate::track_name_store::MAX_TRACK_NAME_BYTES;
 use crate::track_runtime::{
@@ -359,7 +361,6 @@ pub unsafe extern "C" fn hirari_control_edit_get_track_deactivated(
     true
 }
 
-
 /// Sets a macro value. Non-finite values are ignored without touching the
 /// engine, as before.
 #[no_mangle]
@@ -391,7 +392,15 @@ fn bind_macro(
     curve: f32,
     pickup: bool,
 ) -> bool {
-    if !valid_macro_binding(macro_index, channel, cc14, controller, minimum, maximum, curve) {
+    if !valid_macro_binding(
+        macro_index,
+        channel,
+        cc14,
+        controller,
+        minimum,
+        maximum,
+        curve,
+    ) {
         return false;
     }
     // The learn manager stores a pointer to the macro control it drives, so a
@@ -446,7 +455,15 @@ pub unsafe extern "C" fn hirari_control_edit_bind_midi_cc(
     pickup: bool,
 ) -> bool {
     bind_macro(
-        host, channel, false, cc, macro_index, minimum, maximum, curve, pickup,
+        host,
+        channel,
+        false,
+        cc,
+        macro_index,
+        minimum,
+        maximum,
+        curve,
+        pickup,
     )
 }
 
@@ -465,7 +482,15 @@ pub unsafe extern "C" fn hirari_control_edit_bind_midi_cc14(
     pickup: bool,
 ) -> bool {
     bind_macro(
-        host, channel, true, controller, macro_index, minimum, maximum, curve, pickup,
+        host,
+        channel,
+        true,
+        controller,
+        macro_index,
+        minimum,
+        maximum,
+        curve,
+        pickup,
     )
 }
 
@@ -499,15 +524,7 @@ mod tests {
         assert!(!valid_macro_binding(0, 0, false, 128, 0.0, 1.0, 0.0));
         assert!(!valid_macro_binding(0, 0, true, 16384, 0.0, 1.0, 0.0));
         assert!(valid_macro_binding(0, 0, true, 16383, 0.0, 1.0, 0.0));
-        assert!(!valid_macro_binding(
-            0,
-            0,
-            false,
-            1,
-            f32::NAN,
-            1.0,
-            0.0
-        ));
+        assert!(!valid_macro_binding(0, 0, false, 1, f32::NAN, 1.0, 0.0));
         assert!(!valid_macro_binding(0, 0, false, 1, 1.0, 0.0, 0.0));
         assert!(!valid_macro_binding(0, 0, false, 1, 0.0, 1.0, 1.5));
     }

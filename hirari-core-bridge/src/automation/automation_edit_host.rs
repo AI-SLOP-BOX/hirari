@@ -202,8 +202,9 @@ fn read_points(
         lane_points(store, plugin_index, parameter_id)
     } else {
         let mut count = 0usize;
-        let raw =
-            unsafe { hirari_track_automation_store_points(store, track_store_kind(kind), &mut count) };
+        let raw = unsafe {
+            hirari_track_automation_store_points(store, track_store_kind(kind), &mut count)
+        };
         if raw.is_null() {
             Vec::new()
         } else {
@@ -300,12 +301,7 @@ impl OwnedAutomationEdit {
 // entries recorded in its history.
 unsafe impl Send for OwnedAutomationEdit {}
 
-fn record(
-    host: *mut c_void,
-    name: &[u8],
-    undo: OwnedAutomationEdit,
-    redo: OwnedAutomationEdit,
-) {
+fn record(host: *mut c_void, name: &[u8], undo: OwnedAutomationEdit, redo: OwnedAutomationEdit) {
     let state = undo_state(host);
     if state.is_null() {
         return;
@@ -375,15 +371,7 @@ pub unsafe extern "C" fn hirari_automation_edit_track(
     packed: *const f64,
     packed_len: usize,
 ) -> bool {
-    edit_with(
-        host,
-        track_id,
-        kind,
-        0,
-        parameter_id,
-        packed,
-        packed_len,
-    )
+    edit_with(host, track_id, kind, 0, parameter_id, packed, packed_len)
 }
 
 /// Replaces one plugin parameter lane, removing the lane when the curve is

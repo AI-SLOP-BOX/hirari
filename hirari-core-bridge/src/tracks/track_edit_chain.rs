@@ -4,7 +4,9 @@ use super::*;
 
 pub(crate) fn chain_state(chain: *mut c_void, index: u32) -> Vec<u8> {
     let mut length = 0usize;
-    let data = unsafe { crate::effect_chain_host::hirari_effect_chain_processor_state(chain, index, &mut length) };
+    let data = unsafe {
+        crate::effect_chain_host::hirari_effect_chain_processor_state(chain, index, &mut length)
+    };
     if data.is_null() || length == 0 {
         return Vec::new();
     }
@@ -15,8 +17,14 @@ pub(crate) fn chain_state(chain: *mut c_void, index: u32) -> Vec<u8> {
 
 /// Reads one sandbox slot's path out of a chain.
 pub(crate) fn chain_sandbox_path(chain: *mut c_void, slot: usize) -> Vec<u8> {
-    let length =
-        unsafe { crate::effect_chain_host::hirari_effect_chain_sandbox_slot_path(chain, slot, std::ptr::null_mut(), 0) };
+    let length = unsafe {
+        crate::effect_chain_host::hirari_effect_chain_sandbox_slot_path(
+            chain,
+            slot,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     if length == 0 {
         return Vec::new();
     }
@@ -72,11 +80,9 @@ pub unsafe extern "C" fn hirari_track_clone_state(
     }
     // A name that cannot carry the suffix aborts the duplicate before any other
     // storage is touched.
-    if !unsafe { crate::track_name_store::copy_with_suffix(
-        source_name as *const c_void,
-        dest_name,
-        b" Copy",
-    ) } {
+    if !unsafe {
+        crate::track_name_store::copy_with_suffix(source_name as *const c_void, dest_name, b" Copy")
+    } {
         return false;
     }
     unsafe {
@@ -98,12 +104,16 @@ pub unsafe extern "C" fn hirari_track_clone_state(
         );
         for kind in 0..3u32 {
             let mut count = 0usize;
-            let points =
-                crate::track_automation_store::hirari_track_automation_store_points(
-                    source_automation, kind, &mut count,
-                );
+            let points = crate::track_automation_store::hirari_track_automation_store_points(
+                source_automation,
+                kind,
+                &mut count,
+            );
             crate::track_automation_store::hirari_track_automation_store_set_points(
-                dest_automation, kind, points, count,
+                dest_automation,
+                kind,
+                points,
+                count,
             );
         }
         let mut lane_count = 0usize;
@@ -113,15 +123,19 @@ pub unsafe extern "C" fn hirari_track_clone_state(
         );
         if lane_count != 0 {
             crate::track_automation_store::hirari_track_automation_store_set_plugin_lanes(
-                dest_automation, lanes, lane_count,
+                dest_automation,
+                lanes,
+                lane_count,
             );
         }
-        let slot_count = crate::effect_chain_host::hirari_effect_chain_sandbox_slot_count(source_chain);
+        let slot_count =
+            crate::effect_chain_host::hirari_effect_chain_sandbox_slot_count(source_chain);
         let mut sandbox_slot = 0usize;
         for index in 0..crate::effect_chain_host::hirari_effect_chain_count(source_chain) {
             let kind = crate::effect_chain_host::hirari_effect_chain_node_kind(source_chain, index);
             let state = chain_state(source_chain, index);
-            let bypassed = crate::effect_chain_host::hirari_effect_chain_bypass(source_chain, index);
+            let bypassed =
+                crate::effect_chain_host::hirari_effect_chain_bypass(source_chain, index);
             let added = if kind == crate::effect_chain_nodes::SANDBOX_KIND {
                 let path_index = sandbox_slot;
                 sandbox_slot += 1;
@@ -138,7 +152,10 @@ pub unsafe extern "C" fn hirari_track_clone_state(
                 }
             } else {
                 crate::effect_chain_host::hirari_effect_chain_add_builtin(
-                    dest_chain, kind, dest_is_bus, false,
+                    dest_chain,
+                    kind,
+                    dest_is_bus,
+                    false,
                 )
             };
             if added && !state.is_empty() {
@@ -151,9 +168,7 @@ pub unsafe extern "C" fn hirari_track_clone_state(
                     state.len(),
                 );
                 crate::effect_chain_host::hirari_effect_chain_set_bypass(
-                    dest_chain,
-                    dest_index,
-                    bypassed,
+                    dest_chain, dest_index, bypassed,
                 );
             }
         }

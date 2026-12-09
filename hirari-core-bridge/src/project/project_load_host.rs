@@ -70,8 +70,7 @@ impl<'a> HydrationGuard<'a> {
             return None;
         }
         let flag = unsafe { &*flag };
-        flag
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
             .map(|_| Self(flag))
     }
@@ -261,8 +260,12 @@ fn load(host: *mut c_void, path: &str) -> bool {
 
     // A bus claims its slot only now that the graph it sums into exists.
     let bus_system = handle_of_host(host, H_BUS_SYSTEM);
-    let published =
-        unsafe { std::slice::from_raw_parts(hirari_engine_track_ptrs(table), hirari_engine_track_count(table)) };
+    let published = unsafe {
+        std::slice::from_raw_parts(
+            hirari_engine_track_ptrs(table),
+            hirari_engine_track_count(table),
+        )
+    };
     for &track in published {
         if unsafe { hirari_track_type(track) } != TRACK_TYPE_BUS {
             continue;
@@ -307,20 +310,13 @@ fn load(host: *mut c_void, path: &str) -> bool {
             repeats: part.repeats,
         })
         .collect();
-    let _ = unsafe {
-        hirari_arrangement_document_set_parts(arrangement, parts.as_ptr(), parts.len())
-    };
+    let _ =
+        unsafe { hirari_arrangement_document_set_parts(arrangement, parts.as_ptr(), parts.len()) };
 
     let _ = unsafe { hirari_tempo_map_clear(tempo, sample_rate, state.bpm) };
     for event in &state.tempoEvents {
         let _ = unsafe {
-            hirari_tempo_map_add_tempo(
-                tempo,
-                event.sample,
-                event.bpm,
-                sample_rate,
-                event.ramp != 0,
-            )
+            hirari_tempo_map_add_tempo(tempo, event.sample, event.bpm, sample_rate, event.ramp != 0)
         };
     }
 

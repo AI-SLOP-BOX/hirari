@@ -277,8 +277,8 @@ fn undo_callback_holds_the_midi_gate_until_replay_finishes() {
     }
 
     let undo_address = undo as usize;
-    let undo_worker = std::thread::spawn(move || {
-        unsafe { hirari_undo_manager_apply_and_invoke(undo_address as *mut std::ffi::c_void, false) }
+    let undo_worker = std::thread::spawn(move || unsafe {
+        hirari_undo_manager_apply_and_invoke(undo_address as *mut std::ffi::c_void, false)
     });
     entered_rx
         .recv_timeout(Duration::from_secs(5))
@@ -378,7 +378,9 @@ fn locked_project_reset_excludes_writers_until_the_authoring_mirror_is_cleared()
         .recv_timeout(Duration::from_secs(5))
         .expect("MIDI writer must start");
     assert!(
-        finished_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        finished_rx
+            .recv_timeout(Duration::from_millis(200))
+            .is_err(),
         "MIDI writer must wait for the project reset gate"
     );
 

@@ -21,9 +21,7 @@ fn host(engine: &crate::AudioEngine) -> *mut c_void {
 /// Copy a live history-ID snapshot, retrying if a concurrent edit grows the
 /// stacks between the capacity query and the copy. The FFI reports the required
 /// capacity without writing when the supplied buffer is too small.
-fn copy_live_entry_ids_with_retry(
-    mut copy: impl FnMut(*mut u64, usize) -> usize,
-) -> Vec<u64> {
+fn copy_live_entry_ids_with_retry(mut copy: impl FnMut(*mut u64, usize) -> usize) -> Vec<u64> {
     let mut capacity = copy(std::ptr::null_mut(), 0);
     if capacity == 0 {
         return Vec::new();
@@ -134,7 +132,9 @@ impl TrackEditExt for crate::AudioEngine {
     }
 
     fn freeze_track(&self, tid: u32, total_samples: u64, sample_rate: u32) -> bool {
-        unsafe { track_freeze_host::hirari_track_freeze(host(self), tid, total_samples, sample_rate) }
+        unsafe {
+            track_freeze_host::hirari_track_freeze(host(self), tid, total_samples, sample_rate)
+        }
     }
 
     fn freeze_track_to_file(
@@ -195,13 +195,21 @@ impl TrackEditExt for crate::AudioEngine {
     }
 
     fn freeze_track_to_project_end(&self, tid: u32, sample_rate: u32) -> bool {
-        unsafe { track_freeze_host::hirari_track_freeze_to_project_end(host(self), tid, sample_rate) }
+        unsafe {
+            track_freeze_host::hirari_track_freeze_to_project_end(host(self), tid, sample_rate)
+        }
     }
 
     fn get_plugin_state(&self, tid: u32, plugin_index: u32) -> Vec<u8> {
         let h = host(self);
         let required = unsafe {
-            plugin_edit_host::hirari_plugin_edit_get_state(h, tid, plugin_index, std::ptr::null_mut(), 0)
+            plugin_edit_host::hirari_plugin_edit_get_state(
+                h,
+                tid,
+                plugin_index,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         if required == 0 {
             return Vec::new();
@@ -409,7 +417,9 @@ impl TrackEditExt for crate::AudioEngine {
     }
 
     fn is_undo_transaction_active(&self) -> bool {
-        unsafe { undo_edit_host::hirari_undo_edit_transaction_active(self.undo_state() as *const c_void) }
+        unsafe {
+            undo_edit_host::hirari_undo_edit_transaction_active(self.undo_state() as *const c_void)
+        }
     }
 
     fn begin_undo_transaction(&self, name: &str) {
@@ -488,11 +498,7 @@ mod tests {
                     assert_eq!(capacity, 2);
                     let snapshot = [11_u64, 22];
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            snapshot.as_ptr(),
-                            output,
-                            snapshot.len(),
-                        );
+                        std::ptr::copy_nonoverlapping(snapshot.as_ptr(), output, snapshot.len());
                     }
                     2
                 }

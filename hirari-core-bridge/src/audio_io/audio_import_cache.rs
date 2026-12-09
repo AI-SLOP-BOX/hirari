@@ -325,7 +325,12 @@ fn native_decode(path: *const u8, path_size: usize) -> NativeDecodedAudio {
     unsafe { hirari_import_audio_file(path, path_size) }
 }
 
-fn native_acquire(path: *const u8, path_size: usize, rate: *mut f64, handle: *mut *mut c_void) -> i32 {
+fn native_acquire(
+    path: *const u8,
+    path_size: usize,
+    rate: *mut f64,
+    handle: *mut *mut c_void,
+) -> i32 {
     unsafe { hirari_audio_import_cache_acquire(path, path_size, rate, handle) }
 }
 
@@ -370,7 +375,12 @@ fn usable_rate(rate: f64) -> f64 {
 /// sample rate, channel count and frame count; `None` means the media is
 /// unusable and the region stays unloaded for Relink.
 pub fn import_audio_file(path: &[u8]) -> Option<(*mut c_void, f64, u32, u64)> {
-    import_with(&IMPORT_OPS.with(|ops| ops.get()).unwrap_or(NATIVE_IMPORT_OPS), path)
+    import_with(
+        &IMPORT_OPS
+            .with(|ops| ops.get())
+            .unwrap_or(NATIVE_IMPORT_OPS),
+        path,
+    )
 }
 
 /// Test seam: replaces the native decode and buffer-handle callbacks for the
@@ -494,7 +504,10 @@ mod tests {
         assert_eq!(path_text(std::ptr::null(), 0), None);
         assert_eq!(path_text(b"a\0b".as_ptr(), 3), None);
         assert_eq!(path_text(std::ptr::null(), 10), None);
-        assert_eq!(path_text(b"audio.wav".as_ptr(), 9).as_deref(), Some("audio.wav"));
+        assert_eq!(
+            path_text(b"audio.wav".as_ptr(), 9).as_deref(),
+            Some("audio.wav")
+        );
     }
 
     #[test]
@@ -596,13 +609,22 @@ mod tests {
         STORED.store(0, SEQ);
     }
 
-    fn test_acquire(_path: *const u8, _length: usize, rate: *mut f64, out: *mut *mut c_void) -> i32 {
+    fn test_acquire(
+        _path: *const u8,
+        _length: usize,
+        rate: *mut f64,
+        out: *mut *mut c_void,
+    ) -> i32 {
         match ACQUIRE_MODE.load(SEQ) {
             0 => {
                 let storage = { hirari_audio_buffer_storage_create() };
                 let frames = HIT_FRAMES.load(SEQ) as u32;
                 unsafe {
-                    hirari_audio_buffer_storage_reserve_buffer(storage, HIT_CHANNELS.load(SEQ), frames);
+                    hirari_audio_buffer_storage_reserve_buffer(
+                        storage,
+                        HIT_CHANNELS.load(SEQ),
+                        frames,
+                    );
                     hirari_audio_buffer_storage_resize(storage, HIT_CHANNELS.load(SEQ), frames)
                 };
                 unsafe {

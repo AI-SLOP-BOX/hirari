@@ -120,9 +120,7 @@ pub unsafe extern "C" fn hirari_sidechain_routes_remove_link(
 ) -> bool {
     with_routes(handle, false, |routes| {
         let before = routes.len();
-        routes.retain(|route| {
-            route.destination_id != destination || route.plugin_index != plugin
-        });
+        routes.retain(|route| route.destination_id != destination || route.plugin_index != plugin);
         routes.len() != before
     })
 }

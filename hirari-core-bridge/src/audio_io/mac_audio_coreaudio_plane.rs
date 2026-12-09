@@ -121,7 +121,10 @@ pub(super) unsafe extern "C" fn audio_unit_render_callback(
     let input_channels = state.input_channels.load(Ordering::Acquire) as usize;
     let input_capacity = state.input_buffer_frames.load(Ordering::Acquire);
     let input_buffer = state.input_buffer.load(Ordering::Acquire);
-    let unit = state.unit.load(Ordering::Acquire).cast::<sys::ComponentInstanceRecord>();
+    let unit = state
+        .unit
+        .load(Ordering::Acquire)
+        .cast::<sys::ComponentInstanceRecord>();
     if !state.stopping.load(Ordering::Acquire)
         && state.running.load(Ordering::Acquire)
         && !input_buffer.is_null()
@@ -176,11 +179,9 @@ pub(super) unsafe extern "C" fn audio_unit_render_callback(
             };
 
             if planes_inside_allocation {
-                let _ = state.queue.push_planar(
-                    channels.as_ptr(),
-                    input_channels as u32,
-                    frames,
-                );
+                let _ = state
+                    .queue
+                    .push_planar(channels.as_ptr(), input_channels as u32, frames);
             } else {
                 state.queue.note_dropped_block();
             }

@@ -431,7 +431,11 @@ pub unsafe extern "C" fn hirari_track_midi_expression_map_take_free(data: *mut u
     if data.is_null() {
         return;
     }
-    unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, size))) };
+    unsafe {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+            data, size,
+        )))
+    };
 }
 
 #[no_mangle]
@@ -760,4 +764,3 @@ pub unsafe extern "C" fn hirari_track_midi_flush_scheduled_note_offs(
 #[cfg(test)]
 #[path = "track_midi_articulation_tests.rs"]
 mod tests;
-

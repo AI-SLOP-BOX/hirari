@@ -396,14 +396,35 @@ fn rust_spectral_stretch_eligibility_matches_frozen_cpp_thresholds() {
         (1.0, 1.0, 1.0, 0, 0.0, curve(&[], 1.001e-3, 0.0)),
         (1.0, 1.0, 1.0, 0, 0.0, curve(&[], 0.0, -1.001e-3)),
         (1.0, 1.0, 1.0, 0, 0.0, curve(&neutral_anchor, 0.0, 0.0)),
-        (1.0, 1.0, 1.0, 0, 0.0, curve(&changed_pitch_anchor, 0.0, 0.0)),
-        (1.0, 1.0, 1.0, 0, 0.0, curve(&changed_formant_anchor, 0.0, 0.0)),
+        (
+            1.0,
+            1.0,
+            1.0,
+            0,
+            0.0,
+            curve(&changed_pitch_anchor, 0.0, 0.0),
+        ),
+        (
+            1.0,
+            1.0,
+            1.0,
+            0,
+            0.0,
+            curve(&changed_formant_anchor, 0.0, 0.0),
+        ),
         // Rate and warp mapping: the ratio itself is derived in Rust now.
         (48_000.0, 48_000.0, 1.0, 0, 0.0, curve(&[], 0.0, 0.0)),
         (44_100.0, 48_000.0, 1.0, 0, 0.0, curve(&[], 0.0, 0.0)),
         (48_000.0, 48_000.0, 1.05, 0, 0.0, curve(&[], 0.0, 0.0)),
         (0.0, 0.0, 0.0, 0, 0.0, curve(&[], 0.0, 0.0)),
-        (f64::NAN, f64::INFINITY, f64::NAN, 0, 0.0, curve(&[], 0.0, 0.0)),
+        (
+            f64::NAN,
+            f64::INFINITY,
+            f64::NAN,
+            0,
+            0.0,
+            curve(&[], 0.0, 0.0),
+        ),
     ];
     for (source_rate, timeline_rate, warp_ratio, warp_count, semitones, curve) in fixtures {
         let pointer = if curve.anchor_count == 0

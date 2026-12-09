@@ -80,11 +80,7 @@ fn journal(host: *mut c_void, entry: (u32, u32, f32, u64)) {
     // for the engine.
     unsafe {
         crate::forensic_journaler::hirari_forensic_journaler_log(
-            journaler,
-            entry.0,
-            entry.1,
-            entry.2,
-            entry.3,
+            journaler, entry.0, entry.1, entry.2, entry.3,
         );
     }
 }
@@ -245,8 +241,7 @@ mod tests {
     // The last-command error table and the diagnostic log ring are process
     // state, so these tests must not overlap.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
-    static JOURNAL_SEQUENCE: std::sync::atomic::AtomicU32 =
-        std::sync::atomic::AtomicU32::new(0);
+    static JOURNAL_SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
@@ -265,7 +260,17 @@ mod tests {
         project: u64,
         audio: u64,
     ) -> bool {
-        unsafe { hirari_engine_push_command(host, command_type, track_id, value, timestamp, project, audio) }
+        unsafe {
+            hirari_engine_push_command(
+                host,
+                command_type,
+                track_id,
+                value,
+                timestamp,
+                project,
+                audio,
+            )
+        }
     }
 
     const JOURNAL_BYTES: usize = 24;
@@ -357,7 +362,9 @@ mod tests {
 
         fn push_to_ring(&self, record: &CommandRecord) -> bool {
             // SAFETY: `rings` is this engine's own ring handle.
-            unsafe { crate::engine_rings::hirari_engine_command_ring_push(self.rings.cast(), record) }
+            unsafe {
+                crate::engine_rings::hirari_engine_command_ring_push(self.rings.cast(), record)
+            }
         }
 
         fn drain_ring(&self) -> Vec<CommandRecord> {
@@ -435,7 +442,9 @@ mod tests {
             // Releasing the bag stops and destroys the journaler, frees the
             // rings and retires the host binding, so the address cannot be read
             // by a later session.
-            { hirari_engine_session_destroy(self.session) };
+            {
+                hirari_engine_session_destroy(self.session)
+            };
             let _ = std::fs::remove_file(&self.journal_path);
         }
     }
@@ -623,9 +632,7 @@ mod audio_command_tests {
     #[test]
     fn other_commands_and_missing_output_are_ignored() {
         assert_eq!(decide(4, 1.0), (AUDIO_COMMAND_NONE, 1.0));
-        let op = unsafe {
-            hirari_engine_audio_command(0, 1.0, core::ptr::null_mut())
-        };
+        let op = unsafe { hirari_engine_audio_command(0, 1.0, core::ptr::null_mut()) };
         assert_eq!(op, AUDIO_COMMAND_NONE);
     }
 }

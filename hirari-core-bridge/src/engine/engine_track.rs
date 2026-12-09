@@ -32,14 +32,15 @@ use crate::channel_strip::{
     hirari_channel_strip_begin_pitch_analysis, hirari_channel_strip_create,
     hirari_channel_strip_destroy, hirari_channel_strip_finish_pitch_analysis,
     hirari_channel_strip_gain, hirari_channel_strip_is_pitch_analysis_running,
-    hirari_channel_strip_is_record_armed, hirari_channel_strip_pan,
-    hirari_channel_strip_set_gain, hirari_channel_strip_set_pan,
-    hirari_channel_strip_set_record_armed, hirari_channel_strip_set_solo,
+    hirari_channel_strip_is_record_armed, hirari_channel_strip_pan, hirari_channel_strip_set_gain,
+    hirari_channel_strip_set_pan, hirari_channel_strip_set_record_armed,
+    hirari_channel_strip_set_solo,
 };
 use crate::effect_chain_host::{
-    hirari_effect_chain_create, hirari_effect_chain_destroy, hirari_effect_chain_reclaim, hirari_effect_chain_sandbox_maintain,
-    hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_status,
-    hirari_effect_chain_total_latency_samples, SandboxStatusOut,
+    hirari_effect_chain_create, hirari_effect_chain_destroy, hirari_effect_chain_reclaim,
+    hirari_effect_chain_sandbox_maintain, hirari_effect_chain_sandbox_slot_count,
+    hirari_effect_chain_sandbox_status, hirari_effect_chain_total_latency_samples,
+    SandboxStatusOut,
 };
 use crate::midi_buffer_ops::{hirari_midi_buffer_create, hirari_midi_buffer_destroy};
 use crate::plugin_sandbox_maintenance::{HirariPluginSandboxStatus, StatusVisitorFn};
@@ -72,11 +73,12 @@ use crate::track_name_store::{
 use crate::track_pdc_delay::{hirari_track_pdc_delay_create, hirari_track_pdc_delay_destroy};
 use crate::track_region_render::HirariTrackRegionRenderInput;
 use crate::track_runtime::{
-    hirari_track_runtime_create, hirari_track_runtime_destroy, hirari_track_runtime_is_muted, hirari_track_runtime_pdc_requested,
-    hirari_track_runtime_prepare, hirari_track_runtime_publish_regions,
-    hirari_track_runtime_reset_for_offline_render, hirari_track_runtime_set_delays,
-    hirari_track_runtime_set_muted, hirari_track_runtime_set_phase_invert,
-    hirari_track_runtime_set_spatial, hirari_track_runtime_track_delay_samples,
+    hirari_track_runtime_create, hirari_track_runtime_destroy, hirari_track_runtime_is_muted,
+    hirari_track_runtime_pdc_requested, hirari_track_runtime_prepare,
+    hirari_track_runtime_publish_regions, hirari_track_runtime_reset_for_offline_render,
+    hirari_track_runtime_set_delays, hirari_track_runtime_set_muted,
+    hirari_track_runtime_set_phase_invert, hirari_track_runtime_set_spatial,
+    hirari_track_runtime_track_delay_samples,
 };
 use std::ffi::c_void;
 use std::slice;
@@ -189,7 +191,9 @@ impl Track {
     fn new(id: u32, kind: u32, revision: Option<Arc<LayoutRevision>>) -> Self {
         static NEXT_INSTANCE: AtomicUsize = AtomicUsize::new(1);
         let instance = NEXT_INSTANCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
             .expect("track instance counter exhausted");
         Self {
             revision,
@@ -322,5 +326,3 @@ pub(crate) unsafe fn track_instance(handle: *mut c_void) -> usize {
 fn track_ref<'a>(handle: *mut c_void) -> Option<&'a Track> {
     unsafe { (handle as *const Track).as_ref() }
 }
-
-

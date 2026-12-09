@@ -172,7 +172,9 @@ impl ChainNode {
             // The built-in host sizes its own scratch from the sample rate; the
             // engine's block was always ignored, so forwarding it would change
             // nothing but invite the opposite assumption.
-            NodeKind::Internal(host) => unsafe { hirari_native_plugin_host_prepare(*host, sample_rate, 0) },
+            NodeKind::Internal(host) => unsafe {
+                hirari_native_plugin_host_prepare(*host, sample_rate, 0)
+            },
             NodeKind::Sandbox(node) => node.prepare(sample_rate, block_size),
         }
     }
@@ -212,7 +214,9 @@ impl ChainNode {
 
     pub fn set_parameter(&self, id: u32, value: f32) {
         match &self.kind {
-            NodeKind::Internal(host) => unsafe { hirari_native_plugin_host_set_parameter(*host, id, value) },
+            NodeKind::Internal(host) => unsafe {
+                hirari_native_plugin_host_set_parameter(*host, id, value)
+            },
             NodeKind::Sandbox(node) => node.set_parameter(id, value, 0),
         }
     }
@@ -260,13 +264,20 @@ impl ChainNode {
         match &self.kind {
             NodeKind::Internal(_) => (0..self.num_parameters())
                 .map(|id| {
-                    let name = crate::builtin_effect_names::internal_plugin_parameter_name(kind, id);
+                    let name =
+                        crate::builtin_effect_names::internal_plugin_parameter_name(kind, id);
                     let name = if name.is_null() {
                         String::new()
                     } else {
-                        unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned()
+                        unsafe { std::ffi::CStr::from_ptr(name) }
+                            .to_string_lossy()
+                            .into_owned()
                     };
-                    PluginParameterControl { id, name, read_only: false }
+                    PluginParameterControl {
+                        id,
+                        name,
+                        read_only: false,
+                    }
                 })
                 .collect(),
             NodeKind::Sandbox(node) => node
@@ -441,7 +452,8 @@ impl ChainNode {
                 &mut sidechain,
             )
         } {
-            self.restored_bypassed.store(bypassed != 0, Ordering::Relaxed);
+            self.restored_bypassed
+                .store(bypassed != 0, Ordering::Relaxed);
             self.set_mix(mix);
             self.sidechain_bus_id.store(sidechain, Ordering::Relaxed);
             return true;
@@ -453,7 +465,8 @@ impl ChainNode {
         match &self.kind {
             NodeKind::Sandbox(node) => node.state(),
             NodeKind::Internal(host) => {
-                let mut buffer = vec![0_u8; crate::native_plugin_host::MAX_NATIVE_PLUGIN_STATE_BYTES];
+                let mut buffer =
+                    vec![0_u8; crate::native_plugin_host::MAX_NATIVE_PLUGIN_STATE_BYTES];
                 let written = unsafe {
                     hirari_native_plugin_host_state_save(
                         *host,
@@ -493,7 +506,8 @@ impl ChainNode {
                     )
                 };
                 if restored {
-                    self.restored_bypassed.store(bypassed != 0, Ordering::Relaxed);
+                    self.restored_bypassed
+                        .store(bypassed != 0, Ordering::Relaxed);
                     self.set_mix(mix);
                     self.sidechain_bus_id.store(sidechain, Ordering::Relaxed);
                     return true;

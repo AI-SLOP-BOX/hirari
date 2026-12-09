@@ -79,14 +79,20 @@ pub unsafe extern "C" fn hirari_region_pitch_analysis_start(
             if *registry_host != host_key(host) {
                 continue;
             }
-            if matches!(existing.status.load(Ordering::Acquire), STATUS_DECODING | STATUS_READY) {
+            if matches!(
+                existing.status.load(Ordering::Acquire),
+                STATUS_DECODING | STATUS_READY
+            ) {
                 active += 1;
             }
         }
         let duplicate = registry
             .get(&(host_key(host), key))
             .is_some_and(|existing| {
-                matches!(existing.status.load(Ordering::Acquire), STATUS_DECODING | STATUS_READY)
+                matches!(
+                    existing.status.load(Ordering::Acquire),
+                    STATUS_DECODING | STATUS_READY
+                )
             });
         if active >= MAX_ACTIVE_ANALYSES || duplicate {
             job.track.pitch_finish();
@@ -210,14 +216,7 @@ pub unsafe extern "C" fn hirari_region_pitch_analysis_finalize(
     let name = format!("Analyze Audio Pitch {track_id}:{region_id}");
     let label = CString::new(name).ok();
     if let Some(label) = label {
-        record(
-            &ops,
-            host,
-            label.as_bytes_with_nul(),
-            &undo,
-            &redo,
-            false,
-        );
+        record(&ops, host, label.as_bytes_with_nul(), &undo, &redo, false);
     }
     job.status.store(STATUS_APPLIED, Ordering::Release);
     true

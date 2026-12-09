@@ -11,9 +11,8 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
 type ComputeLayout = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> bool;
-type ReadLayout = unsafe extern "C" fn(
-    *mut c_void, *mut u64, *mut u64, *mut *const u8, *mut usize,
-) -> bool;
+type ReadLayout =
+    unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64, *mut *const u8, *mut usize) -> bool;
 type DestroyObject = unsafe extern "C" fn(*mut c_void);
 type SetCancelled = unsafe extern "C" fn(*mut c_void);
 type IsCancelled = unsafe extern "C" fn(*const c_void) -> bool;
@@ -97,7 +96,9 @@ pub unsafe extern "C" fn hirari_layout_snapshot_request(
     set_cancelled: Option<SetCancelled>,
     is_cancelled: Option<IsCancelled>,
 ) -> u64 {
-    let Some(destroy_context) = destroy_context else { return 0 };
+    let Some(destroy_context) = destroy_context else {
+        return 0;
+    };
     if context.is_null() {
         return 0;
     }
@@ -117,59 +118,83 @@ pub unsafe extern "C" fn hirari_layout_snapshot_request(
         let mut state = layouts().lock().unwrap_or_else(|e| e.into_inner());
         if state.released_owners.contains(&owner)
             || state.active.values().any(|active| active.owner == owner)
-            || state.results.values().any(|(result_owner, _)| *result_owner == owner)
+            || state
+                .results
+                .values()
+                .any(|(result_owner, _)| *result_owner == owner)
         {
             unsafe { destroy_context(context) };
             return 0;
         }
-        state.active.insert(id, ActiveLayout { context: context_id, cancel: set_cancelled, owner });
+        state.active.insert(
+            id,
+            ActiveLayout {
+                context: context_id,
+                cancel: set_cancelled,
+                owner,
+            },
+        );
     }
-    let worker = thread::Builder::new().name("hirari-layout-snapshot".into()).spawn(move || {
-        let _context = ContextGuard { context: context_id, destroy: destroy_context };
-        let mut native_result = std::ptr::null_mut();
-        let mut serialized = None;
-        if unsafe { compute(context_id as *mut c_void, &mut native_result) }
-            && !native_result.is_null()
-        {
-            let mut before = 0;
-            let mut after = 0;
-            let mut data = std::ptr::null();
-            let mut length = 0;
-            if unsafe { read(native_result, &mut before, &mut after, &mut data, &mut length) }
-                && (length == 0 || !data.is_null())
+    let worker = thread::Builder::new()
+        .name("hirari-layout-snapshot".into())
+        .spawn(move || {
+            let _context = ContextGuard {
+                context: context_id,
+                destroy: destroy_context,
+            };
+            let mut native_result = std::ptr::null_mut();
+            let mut serialized = None;
+            if unsafe { compute(context_id as *mut c_void, &mut native_result) }
+                && !native_result.is_null()
             {
-                let bytes = if length == 0 { &[] } else {
-                    unsafe { std::slice::from_raw_parts(data, length) }
-                };
-                serialized = Some((before, after, String::from_utf8_lossy(bytes).into_owned()));
+                let mut before = 0;
+                let mut after = 0;
+                let mut data = std::ptr::null();
+                let mut length = 0;
+                if unsafe {
+                    read(
+                        native_result,
+                        &mut before,
+                        &mut after,
+                        &mut data,
+                        &mut length,
+                    )
+                } && (length == 0 || !data.is_null())
+                {
+                    let bytes = if length == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(data, length) }
+                    };
+                    serialized = Some((before, after, String::from_utf8_lossy(bytes).into_owned()));
+                }
             }
-        }
-        if !native_result.is_null() {
-            unsafe { destroy_result(native_result) };
-        }
-        let mut state = layouts().lock().unwrap_or_else(|e| e.into_inner());
-        let active = state.active.remove(&id);
-        let cancelled = unsafe { is_cancelled(context_id as *const c_void) };
-        let result = if cancelled {
-            "CANCELLED".to_owned()
-        } else if serialized.is_none() {
-            "STALE".to_owned()
-        } else {
-            let (before, after, layout) = serialized.unwrap();
-            if before == after && !layout.is_empty() {
-                format!("READY {after}\n{layout}")
-            } else {
+            if !native_result.is_null() {
+                unsafe { destroy_result(native_result) };
+            }
+            let mut state = layouts().lock().unwrap_or_else(|e| e.into_inner());
+            let active = state.active.remove(&id);
+            let cancelled = unsafe { is_cancelled(context_id as *const c_void) };
+            let result = if cancelled {
+                "CANCELLED".to_owned()
+            } else if serialized.is_none() {
                 "STALE".to_owned()
+            } else {
+                let (before, after, layout) = serialized.unwrap();
+                if before == after && !layout.is_empty() {
+                    format!("READY {after}\n{layout}")
+                } else {
+                    "STALE".to_owned()
+                }
+            };
+            if let Some(active) = active {
+                if !state.released_owners.remove(&active.owner) {
+                    state.results.insert(id, (active.owner, result));
+                }
             }
-        };
-        if let Some(active) = active {
-            if !state.released_owners.remove(&active.owner) {
-                state.results.insert(id, (active.owner, result));
-            }
-        }
-        state.finished.insert(id);
-        LAYOUT_COMPLETION.notify_all();
-    });
+            state.finished.insert(id);
+            LAYOUT_COMPLETION.notify_all();
+        });
     if worker.is_err() {
         let mut state = layouts().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = state.active.remove(&id) {
@@ -198,7 +223,15 @@ pub unsafe extern "C" fn hirari_layout_snapshot_poll(
             return 1;
         }
     }
-    if state.active.get(&id).is_some_and(|active| active.owner == owner) { 0 } else { 2 }
+    if state
+        .active
+        .get(&id)
+        .is_some_and(|active| active.owner == owner)
+    {
+        0
+    } else {
+        2
+    }
 }
 
 #[no_mangle]
@@ -208,7 +241,10 @@ pub unsafe extern "C" fn hirari_layout_snapshot_cancel(id: u64, owner: u64) -> b
         unsafe { (active.cancel)(active.context as *mut c_void) };
         return true;
     }
-    state.results.get(&id).is_some_and(|(result_owner, _)| *result_owner == owner)
+    state
+        .results
+        .get(&id)
+        .is_some_and(|(result_owner, _)| *result_owner == owner)
         && state.results.remove(&id).is_some()
 }
 
@@ -226,25 +262,31 @@ pub(crate) fn queue_waveform_snapshot(compute: impl FnOnce() -> Vec<f32> + Send 
         }
         state.pending.insert(id);
     }
-    let worker = thread::Builder::new().name("hirari-waveform-snapshot".into()).spawn(move || {
-        let samples = compute();
-        let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
-        state.pending.remove(&id);
-        if !state.results.contains_key(&id) {
-            state.result_order.push_back(id);
-            state.results.insert(id, samples);
-            while state.results.len() > MAX_WAVEFORM_RESULTS {
-                let Some(oldest) = state.result_order.pop_front() else {
-                    break;
-                };
-                if oldest != id {
-                    state.results.remove(&oldest);
+    let worker = thread::Builder::new()
+        .name("hirari-waveform-snapshot".into())
+        .spawn(move || {
+            let samples = compute();
+            let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
+            state.pending.remove(&id);
+            if !state.results.contains_key(&id) {
+                state.result_order.push_back(id);
+                state.results.insert(id, samples);
+                while state.results.len() > MAX_WAVEFORM_RESULTS {
+                    let Some(oldest) = state.result_order.pop_front() else {
+                        break;
+                    };
+                    if oldest != id {
+                        state.results.remove(&oldest);
+                    }
                 }
             }
-        }
-    });
+        });
     if worker.is_err() {
-        waveforms().lock().unwrap_or_else(|e| e.into_inner()).pending.remove(&id);
+        waveforms()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .remove(&id);
         return 0;
     }
     id
@@ -258,7 +300,9 @@ pub unsafe extern "C" fn hirari_waveform_snapshot_poll(
 ) -> bool {
     let Some(visit) = visit else { return false };
     let mut state = waveforms().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(samples) = state.results.remove(&id) else { return false };
+    let Some(samples) = state.results.remove(&id) else {
+        return false;
+    };
     state.result_order.retain(|queued| *queued != id);
     unsafe { visit(context, samples.as_ptr(), samples.len()) };
     true
@@ -266,7 +310,11 @@ pub unsafe extern "C" fn hirari_waveform_snapshot_poll(
 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_waveform_snapshot_pending(id: u64) -> bool {
-    waveforms().lock().unwrap_or_else(|e| e.into_inner()).pending.contains(&id)
+    waveforms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending
+        .contains(&id)
 }
 
 #[cfg(test)]
@@ -340,7 +388,10 @@ mod tests {
             if queue_waveform_snapshot(|| vec![3.0]) != 0 {
                 break;
             }
-            assert!(Instant::now() < accept_deadline, "completed work must free slots");
+            assert!(
+                Instant::now() < accept_deadline,
+                "completed work must free slots"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }

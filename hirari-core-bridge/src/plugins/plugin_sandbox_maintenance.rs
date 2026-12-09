@@ -54,8 +54,7 @@ pub type MaintainFn =
     unsafe extern "C" fn(*mut c_void, u32, bool, *mut c_void, Option<StatusVisitorFn>) -> u32;
 /// Posts one sandbox engine event. The native side stamps the current
 /// playhead and copies the pre-formatted label.
-pub type PublishEventFn =
-    unsafe extern "C" fn(*mut c_void, u32, u32, f32, *const u8, usize);
+pub type PublishEventFn = unsafe extern "C" fn(*mut c_void, u32, u32, f32, *const u8, usize);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -109,11 +108,7 @@ fn with_track_chain<T>(
 /// Visits every track's plug-in chain in engine order, with the graph locked
 /// for the whole walk so the slots stay where the callback left them.
 fn each_track_chain(host: *mut c_void, visit: impl FnMut(u32, *mut c_void)) {
-    crate::layout_gather::each_track_storage(
-        host.cast_const(),
-        crate::layout_gather::CHAIN,
-        visit,
-    );
+    crate::layout_gather::each_track_storage(host.cast_const(), crate::layout_gather::CHAIN, visit);
 }
 
 /// The bundle path one sandbox slot is loading, as the chain stores it.
@@ -123,9 +118,8 @@ fn slot_path(chain: *const c_void, slot: usize) -> String {
         return String::new();
     }
     let mut path = vec![0u8; length];
-    if unsafe {
-        hirari_effect_chain_sandbox_slot_path(chain, slot, path.as_mut_ptr(), length)
-    } != length
+    if unsafe { hirari_effect_chain_sandbox_slot_path(chain, slot, path.as_mut_ptr(), length) }
+        != length
     {
         return String::new();
     }
@@ -137,7 +131,9 @@ fn c_text(value: *const std::os::raw::c_char) -> String {
     if value.is_null() {
         return String::new();
     }
-    unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Every sandbox status in engine order, or `None` when the host callbacks are
@@ -203,7 +199,10 @@ pub fn sandbox_slots(host: *mut c_void) -> Vec<SandboxSlot> {
 
 /// Bundle path of every sandboxed plugin, in engine order.
 pub fn sandbox_plugin_paths(host: *mut c_void) -> Vec<String> {
-    sandbox_slots(host).into_iter().map(|entry| entry.path).collect()
+    sandbox_slots(host)
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect()
 }
 
 /// The plugin index bound to one sandbox slot.
@@ -356,9 +355,7 @@ pub fn last_sandbox_failure(host: *mut c_void, track_id: u32) -> (u8, String) {
     with_track_chain(host, track_id, |chain| {
         (
             unsafe { hirari_effect_chain_last_sandbox_failure(chain.cast_const()) },
-            c_text(unsafe {
-                hirari_effect_chain_last_sandbox_failure_text(chain.cast_const())
-            }),
+            c_text(unsafe { hirari_effect_chain_last_sandbox_failure_text(chain.cast_const()) }),
         )
     })
     .unwrap_or((0, String::new()))
@@ -387,7 +384,8 @@ const MAX_SANDBOX_MIDI_BYTES: usize = 256;
 
 /// Installs the native host callbacks. Passing null clears them.
 #[no_mangle]
-pub unsafe extern "C" fn hirari_plugin_sandbox_maintenance_host_install(    ops: *const HirariPluginSandboxHostOps,
+pub unsafe extern "C" fn hirari_plugin_sandbox_maintenance_host_install(
+    ops: *const HirariPluginSandboxHostOps,
 ) {
     let slot = HOST_OPS.get_or_init(|| Mutex::new(None));
     let value = if ops.is_null() {
@@ -456,8 +454,7 @@ fn maintain_track(
         if context.is_null() || status.is_null() {
             return false;
         }
-        unsafe { &mut *context.cast::<Vec<HirariPluginSandboxStatus>>() }
-            .push(unsafe { *status });
+        unsafe { &mut *context.cast::<Vec<HirariPluginSandboxStatus>>() }.push(unsafe { *status });
         true
     }
     let mut statuses = Vec::new();
@@ -692,7 +689,11 @@ mod tests {
     ) {
         let label = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(label, length) })
             .into_owned();
-        EVENTS.with(|events| events.borrow_mut().push((event_type, track_id, value, label)));
+        EVENTS.with(|events| {
+            events
+                .borrow_mut()
+                .push((event_type, track_id, value, label))
+        });
     }
 
     /// The host table is process-wide and the engine installs its own copy,

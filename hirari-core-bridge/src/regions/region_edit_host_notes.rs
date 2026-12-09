@@ -38,7 +38,11 @@ pub(in crate::region_edit_host) fn note_store_payload(
     }
 }
 
-pub(in crate::region_edit_host) fn note_action_name(prefix: &str, track_id: u32, region_id: u32) -> Vec<u8> {
+pub(in crate::region_edit_host) fn note_action_name(
+    prefix: &str,
+    track_id: u32,
+    region_id: u32,
+) -> Vec<u8> {
     let mut name = format!("{prefix} {track_id}:{region_id}").into_bytes();
     name.push(0);
     name
@@ -921,7 +925,8 @@ unsafe extern "C" fn mutate_smooth_segment_formant(
         return false;
     }
     let context = &mut *(context as *mut SmoothSegmentFormantContext);
-    match crate::vari_audio::vari_store_smooth_segment_formant_anchors(store, context.segment_start) {
+    match crate::vari_audio::vari_store_smooth_segment_formant_anchors(store, context.segment_start)
+    {
         Some(true) => {
             context.changed = 1;
             true
@@ -1046,7 +1051,8 @@ unsafe extern "C" fn mutate_flatten_segment_pitch(
         return false;
     }
     let context = &mut *(context as *mut FlattenSegmentPitchContext);
-    match crate::vari_audio::vari_store_flatten_segment_pitch_anchors(store, context.segment_start) {
+    match crate::vari_audio::vari_store_flatten_segment_pitch_anchors(store, context.segment_start)
+    {
         Some(true) => {
             context.changed = 1;
             true
@@ -1312,7 +1318,10 @@ unsafe extern "C" fn mutate_flatten_segment_formant(
         return false;
     }
     let context = &mut *(context as *mut FlattenSegmentFormantContext);
-    match crate::vari_audio::vari_store_flatten_segment_formant_anchors(store, context.segment_start) {
+    match crate::vari_audio::vari_store_flatten_segment_formant_anchors(
+        store,
+        context.segment_start,
+    ) {
         Some(true) => {
             context.changed = 1;
             true
@@ -1530,11 +1539,7 @@ pub(in crate::region_edit_host) fn note_scale_pitch_with(
     region_id: u32,
     factor: f64,
 ) -> Option<usize> {
-    if track_id == 0
-        || region_id == 0
-        || !factor.is_finite()
-        || !(0.0..=4.0).contains(&factor)
-    {
+    if track_id == 0 || region_id == 0 || !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
         return None;
     }
     let name = note_action_name("Scale Audio Pitch Curve", track_id, region_id);
@@ -1657,11 +1662,7 @@ pub(in crate::region_edit_host) fn note_scale_selected_pitch_with(
     segment_starts: &[f64],
     factor: f64,
 ) -> Option<usize> {
-    if track_id == 0
-        || region_id == 0
-        || !factor.is_finite()
-        || !(0.0..=4.0).contains(&factor)
-    {
+    if track_id == 0 || region_id == 0 || !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
         return None;
     }
     if segment_starts
@@ -1805,11 +1806,7 @@ pub(in crate::region_edit_host) fn note_scale_selected_formant_with(
     segment_starts: &[f64],
     factor: f64,
 ) -> Option<usize> {
-    if track_id == 0
-        || region_id == 0
-        || !factor.is_finite()
-        || !(0.0..=4.0).contains(&factor)
-    {
+    if track_id == 0 || region_id == 0 || !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
         return None;
     }
     if segment_starts
@@ -1862,8 +1859,7 @@ unsafe extern "C" fn mutate_scale_formant(
         return false;
     }
     let context = &mut *(context as *mut ScaleFormantContext);
-    context.changed =
-        crate::vari_audio::vari_store_scale_formant_deviations(store, context.factor);
+    context.changed = crate::vari_audio::vari_store_scale_formant_deviations(store, context.factor);
     true
 }
 
@@ -1874,11 +1870,7 @@ pub(in crate::region_edit_host) fn note_scale_formant_with(
     region_id: u32,
     factor: f64,
 ) -> Option<usize> {
-    if track_id == 0
-        || region_id == 0
-        || !factor.is_finite()
-        || !(0.0..=4.0).contains(&factor)
-    {
+    if track_id == 0 || region_id == 0 || !factor.is_finite() || !(0.0..=4.0).contains(&factor) {
         return None;
     }
     let name = note_action_name("Scale Audio Formant Curve", track_id, region_id);
@@ -2536,12 +2528,9 @@ pub(in crate::region_edit_host) fn note_duplicate_selected_with(
     if track_id == 0 || region_id == 0 {
         return None;
     }
-    if specs
-        .iter()
-        .any(|&(orig, new_start)| {
-            !orig.is_finite() || orig < 0.0 || !new_start.is_finite() || new_start < 0.0
-        })
-    {
+    if specs.iter().any(|&(orig, new_start)| {
+        !orig.is_finite() || orig < 0.0 || !new_start.is_finite() || new_start < 0.0
+    }) {
         return None;
     }
     // Dedupe by original start within the store lookup tolerance so
@@ -2586,10 +2575,7 @@ unsafe extern "C" fn mutate_replace_segments(
         return false;
     }
     let context = &*(context as *const ReplaceSegmentsContext);
-    crate::region_hydration::hirari_region_note_store_load_native(
-        store as usize,
-        &context.segments,
-    )
+    crate::region_hydration::hirari_region_note_store_load_native(store as usize, &context.segments)
 }
 
 pub(in crate::region_edit_host) fn note_replace_segments_with(
@@ -3048,11 +3034,7 @@ pub(in crate::region_edit_host) fn note_shift_selected_segment_formant_with(
     if deduped.is_empty() {
         return Some(0);
     }
-    let name = note_action_name(
-        "Shift Audio Formant Selected Segments",
-        track_id,
-        region_id,
-    );
+    let name = note_action_name("Shift Audio Formant Selected Segments", track_id, region_id);
     let mut context = ShiftSelectedSegmentFormantContext {
         segment_starts: deduped,
         delta_cents,
@@ -3576,8 +3558,7 @@ unsafe extern "C" fn mutate_reset_selected_segment_formant(
     for &segment_start in &context.segment_starts {
         // Skip-unknown: unknown starts (None) and already-clean
         // segments (Some(false)) neither fail the batch nor count.
-        if crate::vari_audio::vari_store_reset_segment_formant(store, segment_start) == Some(true)
-        {
+        if crate::vari_audio::vari_store_reset_segment_formant(store, segment_start) == Some(true) {
             changed += 1;
         }
     }
@@ -3728,8 +3709,8 @@ unsafe extern "C" fn mutate_segment(
     // Re-editing the same span keeps its detected pitch and curve anchors, the
     // way the C++ version reused the existing segment before overwriting the
     // offsets.
-    let existing = vari_store_view(store, context.start)
-        .filter(|view| (view.end - context.end).abs() < 1e-9);
+    let existing =
+        vari_store_view(store, context.start).filter(|view| (view.end - context.end).abs() < 1e-9);
     let (detected_pitch, anchors) = match existing {
         Some(view) => (view.detected_pitch, view.anchors),
         None => (0.0, Vec::new()),
@@ -4083,7 +4064,9 @@ pub unsafe extern "C" fn hirari_region_edit_note_split_selected(
         Vec::new()
     } else {
         let flat = unsafe { std::slice::from_raw_parts(specs, count * 2) };
-        flat.chunks_exact(2).map(|chunk| (chunk[0], chunk[1])).collect()
+        flat.chunks_exact(2)
+            .map(|chunk| (chunk[0], chunk[1]))
+            .collect()
     };
     match note_split_selected_with(&ops, host, track_id, region_id, &plan) {
         Some(changed) => {
@@ -4672,8 +4655,14 @@ pub unsafe extern "C" fn hirari_region_edit_note_set_selected_formant_target(
     } else {
         unsafe { std::slice::from_raw_parts(segment_starts, count).to_vec() }
     };
-    match note_set_selected_formant_target_with(&ops, host, track_id, region_id, &plan, target_cents)
-    {
+    match note_set_selected_formant_target_with(
+        &ops,
+        host,
+        track_id,
+        region_id,
+        &plan,
+        target_cents,
+    ) {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };
@@ -4695,7 +4684,14 @@ pub unsafe extern "C" fn hirari_region_edit_note_remove_anchor(
     let Some(ops) = host_ops() else {
         return false;
     };
-    note_remove_anchor_with(&ops, host, track_id, region_id, segment_start, position_seconds)
+    note_remove_anchor_with(
+        &ops,
+        host,
+        track_id,
+        region_id,
+        segment_start,
+        position_seconds,
+    )
 }
 
 #[no_mangle]
@@ -4766,7 +4762,14 @@ pub unsafe extern "C" fn hirari_region_edit_note_move_segment(
     let Some(ops) = host_ops() else {
         return false;
     };
-    note_move_segment_with(&ops, host, track_id, region_id, segment_start, delta_seconds)
+    note_move_segment_with(
+        &ops,
+        host,
+        track_id,
+        region_id,
+        segment_start,
+        delta_seconds,
+    )
 }
 
 #[no_mangle]
@@ -4815,9 +4818,7 @@ pub unsafe extern "C" fn hirari_region_edit_note_snap_anchor_positions(
     let Some(ops) = host_ops() else {
         return false;
     };
-    if triples > crate::vari_audio::MAX_NOTE_SEGMENTS * 4096
-        || (triples > 0 && moves.is_null())
-    {
+    if triples > crate::vari_audio::MAX_NOTE_SEGMENTS * 4096 || (triples > 0 && moves.is_null()) {
         return false;
     }
     let plan: Vec<(f64, f64, f64)> = if triples == 0 {
@@ -4872,7 +4873,9 @@ pub unsafe extern "C" fn hirari_region_edit_note_duplicate_selected(
         Vec::new()
     } else {
         let flat = unsafe { std::slice::from_raw_parts(specs, count * 2) };
-        flat.chunks_exact(2).map(|chunk| (chunk[0], chunk[1])).collect()
+        flat.chunks_exact(2)
+            .map(|chunk| (chunk[0], chunk[1]))
+            .collect()
     };
     match note_duplicate_selected_with(&ops, host, track_id, region_id, &plan) {
         Some(changed) => {
@@ -4906,7 +4909,8 @@ unsafe extern "C" fn read_segments_trampoline(
     context.values.reserve(count * 4);
     for index in 0..count {
         let mut segment = HirariAudioNoteSegment::default();
-        if !crate::vari_audio::hirari_region_vari_audio_store_get(store, index as u32, &mut segment) {
+        if !crate::vari_audio::hirari_region_vari_audio_store_get(store, index as u32, &mut segment)
+        {
             return false;
         }
         context.values.extend([
@@ -5000,9 +5004,11 @@ unsafe extern "C" fn read_segment_anchors_trampoline(
     context.values.clear();
     context.values.reserve(view.anchors.len() * 3);
     for anchor in &view.anchors {
-        context
-            .values
-            .extend([anchor.position_seconds, anchor.pitch_cents, anchor.formant_cents]);
+        context.values.extend([
+            anchor.position_seconds,
+            anchor.pitch_cents,
+            anchor.formant_cents,
+        ]);
     }
     true
 }
@@ -5193,13 +5199,7 @@ pub unsafe extern "C" fn hirari_region_edit_note_quantize_selected_pitch(
         unsafe { std::slice::from_raw_parts(segment_starts, count).to_vec() }
     };
     match note_quantize_selected_pitch_with(
-        &ops,
-        host,
-        track_id,
-        region_id,
-        &plan,
-        root_note,
-        scale_mask,
+        &ops, host, track_id, region_id, &plan, root_note, scale_mask,
     ) {
         Some(changed) => {
             if !changed_out.is_null() {
@@ -5234,13 +5234,7 @@ pub unsafe extern "C" fn hirari_region_edit_note_quantize_selected_anchors(
         unsafe { std::slice::from_raw_parts(segment_starts, count).to_vec() }
     };
     match note_quantize_selected_anchors_with(
-        &ops,
-        host,
-        track_id,
-        region_id,
-        &plan,
-        root_note,
-        scale_mask,
+        &ops, host, track_id, region_id, &plan, root_note, scale_mask,
     ) {
         Some(changed) => {
             if !changed_out.is_null() {
@@ -5264,7 +5258,14 @@ pub unsafe extern "C" fn hirari_region_edit_note_shift_segment_formant(
     let Some(ops) = host_ops() else {
         return false;
     };
-    match note_shift_segment_formant_with(&ops, host, track_id, region_id, segment_start, delta_cents) {
+    match note_shift_segment_formant_with(
+        &ops,
+        host,
+        track_id,
+        region_id,
+        segment_start,
+        delta_cents,
+    ) {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };
@@ -5326,7 +5327,8 @@ pub unsafe extern "C" fn hirari_region_edit_note_shift_segment_pitch(
     let Some(ops) = host_ops() else {
         return false;
     };
-    match note_shift_segment_pitch_with(&ops, host, track_id, region_id, segment_start, delta_cents) {
+    match note_shift_segment_pitch_with(&ops, host, track_id, region_id, segment_start, delta_cents)
+    {
         Some(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = changed };
@@ -5768,7 +5770,9 @@ mod locked_region_tests {
 
     #[test]
     fn locked_region_refuses_note_mutations_but_unlocked_region_allows_them() {
-        let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let host = 1usize as *mut c_void;
         let ops = HirariRegionHostOps {
             find_region: Some(fake_find),
@@ -5801,7 +5805,10 @@ mod locked_region_tests {
         assert!(note_anchor_with(&ops, host, 1, 2, 0.0, 0.5, 100.0, 0.0));
         assert_eq!(NOTE_EDIT_CALLS.load(Ordering::SeqCst), 1);
         let view = unsafe { vari_store_view(store, 0.0) }.unwrap();
-        assert!(view.anchors.iter().any(|anchor| anchor.pitch_cents == 100.0));
+        assert!(view
+            .anchors
+            .iter()
+            .any(|anchor| anchor.pitch_cents == 100.0));
 
         NOTE_STORE.store(0, Ordering::SeqCst);
         unsafe { vari_store_release(store) };

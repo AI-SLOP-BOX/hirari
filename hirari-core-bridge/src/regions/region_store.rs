@@ -69,42 +69,35 @@ use crate::vari_audio::{
 /// taps, constructed once before any callback can run.
 const WSOLA_WINDOW_TAPS: usize = 1024;
 
-#[path = "region_store_types_setup.rs"]
-mod types_setup;
+#[path = "region_store_insert.rs"]
+mod insert_;
 #[path = "region_store_publish.rs"]
 mod publish_;
 #[path = "region_store_read.rs"]
 mod read_;
-#[path = "region_store_insert.rs"]
-mod insert_;
-pub(crate) use types_setup::*;
+#[path = "region_store_types_setup.rs"]
+mod types_setup;
+pub(crate) use insert_::*;
 pub(crate) use publish_::*;
 pub(crate) use read_::*;
-pub(crate) use insert_::*;
+pub(crate) use types_setup::*;
 #[path = "region_store_ffi.rs"]
 mod store_ffi;
 pub(crate) use store_ffi::*;
 
 fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> bool {
-
     invalidate_frozen(track.host);
 
     match payload.op {
-
         HIRARI_REGION_EDIT_STATE => {
-
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             let mut snapshot = match region_snapshot(track, payload.region_id) {
-
                 Some(snapshot) => snapshot,
 
                 None => return false,
-
             };
 
             snapshot.state = payload.state;
@@ -116,23 +109,17 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             track.entries.remove(index);
 
             if !add_snapshot(track, payload.region_id, &snapshot) {
-
                 return false;
-
             }
 
             publish(track);
 
             true
-
         }
 
         HIRARI_REGION_EDIT_REMOVE => {
-
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             track.entries.remove(index);
@@ -140,17 +127,12 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             publish(track);
 
             true
-
         }
 
         HIRARI_REGION_EDIT_RESTORE => {
-
             let Some(snapshot) = (unsafe { (payload.blob as *const RegionSnapshot).as_ref() })
-
             else {
-
                 return false;
-
             };
 
             // Undo replays a whole-region snapshot over whatever the region has
@@ -160,79 +142,63 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             // handle is released by that drop and the snapshot keeps its own.
 
             if let Some(index) = entry_index(track, payload.region_id) {
-
                 track.entries.remove(index);
-
             }
 
             if !add_snapshot(track, payload.region_id, snapshot) {
-
                 return false;
-
             }
 
             publish(track);
 
             true
-
         }
 
         HIRARI_REGION_EDIT_NOTE_STORE => {
-
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             let store = ptr::from_mut(&mut track.entries[index].notes);
 
             if !unsafe { hirari_region_note_store_restore(payload.blob as *mut c_void, store) } {
-
                 return false;
-
             }
 
             publish(track);
 
             true
-
         }
 
         HIRARI_REGION_EDIT_GEOMETRY => {
-
             let Some(markers) = (unsafe { blob_span::<HirariWarpMarker>(payload) }) else {
-
                 return false;
-
             };
 
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             let locked = track.entries[index].state.locked;
 
             if locked {
-
                 return false;
-
             }
 
             let clip = ptr::from_mut(&mut track.entries[index].clip);
 
             if unsafe {
-
-                hirari_region_clip_edits_set_warp_markers(clip, markers.as_ptr(), markers.len(), 0, 0, false)
-
+                hirari_region_clip_edits_set_warp_markers(
+                    clip,
+                    markers.as_ptr(),
+                    markers.len(),
+                    0,
+                    0,
+                    false,
+                )
             } < 0
-
             {
-
                 return false;
-
             }
 
             let state = payload.state;
@@ -260,39 +226,27 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             publish(track);
 
             true
-
         }
 
         HIRARI_REGION_EDIT_MARKERS => {
-
             let Some(markers) = (unsafe { blob_span::<HirariWarpMarker>(payload) }) else {
-
                 return false;
-
             };
 
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             let entry = &mut track.entries[index];
 
             if entry.state.locked {
-
                 return false;
-
             }
 
             let source_span = if entry.state.source_length > 0 {
-
                 entry.state.source_length
-
             } else {
-
                 entry.state.len
-
             };
 
             let timeline = entry.state.len;
@@ -300,59 +254,38 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             let clip = ptr::from_mut(&mut entry.clip);
 
             let applied = unsafe {
-
                 hirari_region_clip_edits_set_warp_markers(
-
                     clip,
-
                     markers.as_ptr(),
-
                     markers.len(),
-
                     source_span,
-
                     timeline,
-
                     true,
-
                 )
-
             };
 
             if applied < 0 {
-
                 return false;
-
             }
 
             if applied > 0 {
-
                 publish(track);
-
             }
 
             true
-
         }
 
         HIRARI_REGION_EDIT_RANGE_EDITS => {
-
             let Some(edits) = (unsafe { blob_span::<NativeRangeEdit>(payload) }) else {
-
                 return false;
-
             };
 
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             if track.entries[index].state.locked {
-
                 return false;
-
             }
 
             let length = track.entries[index].state.len;
@@ -360,33 +293,29 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             let clip = ptr::from_mut(&mut track.entries[index].clip);
 
             if unsafe {
-
-                hirari_region_clip_edits_replace_range_edits(clip, edits.as_ptr(), edits.len(), length, false)
-
+                hirari_region_clip_edits_replace_range_edits(
+                    clip,
+                    edits.as_ptr(),
+                    edits.len(),
+                    length,
+                    false,
+                )
             } {
-
                 publish(track);
 
                 return true;
-
             }
 
             false
-
         }
 
         HIRARI_REGION_EDIT_COMP_RANGES => {
-
             let Some(ranges) = (unsafe { blob_span::<NativeCompRange>(payload) }) else {
-
                 return false;
-
             };
 
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             let managed = payload.managed;
@@ -394,29 +323,26 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             let clip = ptr::from_mut(&mut track.entries[index].clip);
 
             if unsafe {
-
-                hirari_region_clip_edits_replace_comp_ranges(clip, ranges.as_ptr(), ranges.len(), managed)
-
+                hirari_region_clip_edits_replace_comp_ranges(
+                    clip,
+                    ranges.as_ptr(),
+                    ranges.len(),
+                    managed,
+                )
             } {
-
                 publish(track);
 
                 return true;
-
             }
 
             false
-
         }
 
         HIRARI_REGION_EDIT_PITCH_COMMIT => {
-
             let analysis = payload.blob as *mut c_void;
 
             if analysis.is_null() {
-
                 return false;
-
             }
 
             let current_generation = track.publications;
@@ -424,37 +350,28 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             let index = entry_index(track, payload.region_id);
 
             let accepted = index.is_some()
-
                 && (current_generation == payload.generation || payload.generation == 0);
 
             let mut applied = false;
 
             if accepted {
-
                 let store = ptr::from_mut(&mut track.entries[index.unwrap()].notes).cast();
 
                 applied = unsafe { hirari_audio_pitch_commit_region_result(analysis, store) };
 
                 if applied {
-
                     publish(track);
-
                 }
-
             }
 
             unsafe { hirari_audio_pitch_result_destroy(analysis) };
 
             applied
-
         }
 
         HIRARI_REGION_EDIT_REPLACE_AUDIO => {
-
             if payload.blob.is_null() || payload.blob_len < HANDLE_BYTES {
-
                 return false;
-
             }
 
             let mut raw = [0u8; HANDLE_BYTES];
@@ -463,14 +380,16 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
 
             let handle = usize::from_ne_bytes(raw) as *mut c_void;
 
-            let path = bytes_of(unsafe { payload.blob.add(HANDLE_BYTES) }, payload.blob_len - HANDLE_BYTES).to_vec();
+            let path = bytes_of(
+                unsafe { payload.blob.add(HANDLE_BYTES) },
+                payload.blob_len - HANDLE_BYTES,
+            )
+            .to_vec();
 
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 release_audio(handle);
 
                 return false;
-
             };
 
             let entry = &mut track.entries[index];
@@ -491,23 +410,17 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             let clip = ptr::from_mut(&mut entry.clip);
 
             unsafe {
-
                 hirari_region_clip_edits_set_warp_markers(clip, ptr::null(), 0, 0, 0, false);
-
             }
 
             publish(track);
 
             true
-
         }
 
         _ => {
-
             let Some(index) = entry_index(track, payload.region_id) else {
-
                 return false;
-
             };
 
             let entry = &mut track.entries[index];
@@ -515,15 +428,11 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             let state = payload.state;
 
             if state.pitch_preserve_warp != entry.state.pitch_preserve_warp
-
                 && entry.state.source_length == 0
-
             {
-
                 // The renderer needs the untrimmed length to build the warp map.
 
                 entry.state.source_length = entry.state.len;
-
             }
 
             entry.state.clip_gain = state.clip_gain;
@@ -553,14 +462,9 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
             publish(track);
 
             true
-
         }
-
     }
-
 }
-
-
 
 /// Borrows a payload blob as a slice of `T`, rejecting a ragged length or a
 
@@ -573,57 +477,40 @@ fn apply_one(track: &mut TrackRegions, payload: &HirariRegionEditPayload) -> boo
 /// `payload.blob` is readable for `payload.blob_len` bytes.
 
 unsafe fn blob_span<T>(payload: &HirariRegionEditPayload) -> Option<&[T]> {
-
     let size = std::mem::size_of::<T>();
 
     if size == 0 || payload.blob_len % size != 0 {
-
         return None;
-
     }
 
     let count = payload.blob_len / size;
 
     if count == 0 {
-
         return Some(&[]);
-
     }
 
     if payload.blob.is_null() {
-
         return None;
-
     }
 
     Some(unsafe { slice::from_raw_parts(payload.blob.cast::<T>(), count) })
-
 }
-
-
 
 /// Clears a region's processing history. Returns false when the region is gone.
 
 #[no_mangle]
 
 pub extern "C" fn hirari_region_store_clear_processing(key: *mut c_void, region_id: u32) -> bool {
-
     let Ok(mut tracks) = store().lock() else {
-
         return false;
-
     };
 
     let Some(track) = tracks.iter_mut().find(|stored| stored.host == key) else {
-
         return false;
-
     };
 
     let Some(index) = entry_index(track, region_id) else {
-
         return false;
-
     };
 
     // A locked region refuses processing edits, exactly as the host-layer
@@ -632,15 +519,11 @@ pub extern "C" fn hirari_region_store_clear_processing(key: *mut c_void, region_
     // stays exempt so a locked region's steps survive a reload.
 
     if track.entries[index].state.locked {
-
         return false;
-
     }
 
     if unsafe { hirari_region_processing_history_count(track.entries[index].history) } == 0 {
-
         return false;
-
     }
 
     unsafe { hirari_region_processing_history_reset(track.entries[index].history) };
@@ -650,10 +533,7 @@ pub extern "C" fn hirari_region_store_clear_processing(key: *mut c_void, region_
     publish(track);
 
     true
-
 }
-
-
 
 /// Appends one processing step. The store owns the admissibility policy.
 
@@ -666,31 +546,22 @@ pub extern "C" fn hirari_region_store_clear_processing(key: *mut c_void, region_
 #[no_mangle]
 
 pub unsafe extern "C" fn hirari_region_store_append_processing(
-
     key: *mut c_void,
 
     region_id: u32,
 
     step: HirariEventStep,
-
 ) -> bool {
-
     let Ok(mut tracks) = store().lock() else {
-
         return false;
-
     };
 
     let Some(track) = tracks.iter_mut().find(|stored| stored.host == key) else {
-
         return false;
-
     };
 
     let Some(index) = entry_index(track, region_id) else {
-
         return false;
-
     };
 
     // A locked region refuses processing edits, exactly as the host-layer
@@ -699,15 +570,11 @@ pub unsafe extern "C" fn hirari_region_store_append_processing(
     // stays exempt so a locked region's steps survive a reload.
 
     if track.entries[index].state.locked {
-
         return false;
-
     }
 
     if unsafe { !hirari_region_processing_history_append(track.entries[index].history, step) } {
-
         return false;
-
     }
 
     invalidate_frozen(track.host);
@@ -715,7 +582,6 @@ pub unsafe extern "C" fn hirari_region_store_append_processing(
     publish(track);
 
     true
-
 }
 
 /// Installs a whole processing history, replacing whatever the region carries.
@@ -797,9 +663,5 @@ pub fn replace_notes(
 }
 
 #[cfg(test)]
-
 #[path = "region_store_tests.rs"]
-
 mod region_store_tests;
-
-

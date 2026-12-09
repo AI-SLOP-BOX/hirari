@@ -36,7 +36,15 @@ pub(crate) fn edit_trim_with(
     } {
         return false;
     }
-    commit_geometry(ops, host, track_id, region_id, state, output, b"Trim Region\0")
+    commit_geometry(
+        ops,
+        host,
+        track_id,
+        region_id,
+        state,
+        output,
+        b"Trim Region\0",
+    )
 }
 
 pub(crate) fn edit_slip_with(
@@ -58,12 +66,18 @@ pub(crate) fn edit_slip_with(
     }
     let input = geometry_of(state);
     let mut output = NativeRegionGeometry::default();
-    if !unsafe {
-        hirari_region_set_slip_geometry(&input, delta_samples, &mut output)
-    } {
+    if !unsafe { hirari_region_set_slip_geometry(&input, delta_samples, &mut output) } {
         return false;
     }
-    commit_geometry(ops, host, track_id, region_id, state, output, b"Slip Region\0")
+    commit_geometry(
+        ops,
+        host,
+        track_id,
+        region_id,
+        state,
+        output,
+        b"Slip Region\0",
+    )
 }
 
 #[no_mangle]
@@ -104,7 +118,15 @@ pub(crate) fn edit_warp_ratio_with(
     if !unsafe { hirari_region_set_warp_ratio_geometry(&input, ratio, &mut output) } {
         return false;
     }
-    commit_geometry(ops, host, track_id, region_id, state, output, b"Flex Warp Ratio\0")
+    commit_geometry(
+        ops,
+        host,
+        track_id,
+        region_id,
+        state,
+        output,
+        b"Flex Warp Ratio\0",
+    )
 }
 
 /// Recomputes and applies a normalized trim. The engine keeps region storage;
@@ -191,7 +213,14 @@ pub(crate) fn set_warp_markers_from_slices(
             transient: u8::from(flags[index] != 0),
         })
         .collect();
-    set_warp_markers_with(ops, host, track_id, region_id, markers.as_ptr(), markers.len())
+    set_warp_markers_with(
+        ops,
+        host,
+        track_id,
+        region_id,
+        markers.as_ptr(),
+        markers.len(),
+    )
 }
 
 /// Replaces a region's warp markers from the bridge's three parallel slices.
@@ -264,4 +293,3 @@ pub(crate) fn range_edit_payload(
         ..Default::default()
     }
 }
-

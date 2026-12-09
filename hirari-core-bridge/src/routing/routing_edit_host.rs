@@ -466,7 +466,14 @@ pub unsafe extern "C" fn hirari_routing_edit_set_send_route(
     pre_fader: bool,
     enabled: bool,
 ) -> bool {
-    let edit = route_payload(HIRARI_ROUTING_EDIT_SEND, source_id, dest_id, gain, enabled, pre_fader);
+    let edit = route_payload(
+        HIRARI_ROUTING_EDIT_SEND,
+        source_id,
+        dest_id,
+        gain,
+        enabled,
+        pre_fader,
+    );
     with_ops(|ops| set_send_route_with(ops, host, edit, SendHistory::Current))
 }
 
@@ -492,8 +499,16 @@ pub(crate) fn update_send_drag(
     gain: f32,
     commit: bool,
 ) -> bool {
-    let edit = HirariRoutingEditPayload { gain, enabled: gain > 0.0, ..initial };
-    let history = if commit { SendHistory::From(initial) } else { SendHistory::Preview };
+    let edit = HirariRoutingEditPayload {
+        gain,
+        enabled: gain > 0.0,
+        ..initial
+    };
+    let history = if commit {
+        SendHistory::From(initial)
+    } else {
+        SendHistory::Preview
+    };
     let host = engine.get_core() as *const crate::HirariUnifiedEngine as *mut c_void;
     with_ops(|ops| set_send_route_with(ops, host, edit, history))
 }

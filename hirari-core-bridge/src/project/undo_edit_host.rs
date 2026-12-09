@@ -16,9 +16,8 @@ use crate::undo_transaction::{
     hirari_undo_manager_abort_and_invoke_locked, hirari_undo_manager_apply_and_invoke_locked,
     hirari_undo_manager_begin_transaction, hirari_undo_manager_clear,
     hirari_undo_manager_end_transaction_with_entry_id, hirari_undo_manager_live_entry_ids_copy,
-    hirari_undo_manager_redo_count, hirari_undo_manager_top_entry_id,
-    hirari_undo_manager_top_name, hirari_undo_manager_transaction_active,
-    hirari_undo_manager_undo_count,
+    hirari_undo_manager_redo_count, hirari_undo_manager_top_entry_id, hirari_undo_manager_top_name,
+    hirari_undo_manager_transaction_active, hirari_undo_manager_undo_count,
 };
 
 const HISTORY_COMPONENT: u32 = 0xA001;
@@ -83,13 +82,7 @@ pub(crate) unsafe fn hirari_undo_edit_undo_locked(
             b"UNDO | REPLAY_REJECTED"
         };
         unsafe {
-            hirari_log_buffer_post(
-                log,
-                1,
-                HISTORY_COMPONENT,
-                message.as_ptr(),
-                message.len(),
-            )
+            hirari_log_buffer_post(log, 1, HISTORY_COMPONENT, message.as_ptr(), message.len())
         };
         return false;
     }
@@ -129,13 +122,7 @@ pub(crate) unsafe fn hirari_undo_edit_redo_locked(
             b"UNDO | REDO_REPLAY_REJECTED"
         };
         unsafe {
-            hirari_log_buffer_post(
-                log,
-                1,
-                HISTORY_COMPONENT,
-                message.as_ptr(),
-                message.len(),
-            )
+            hirari_log_buffer_post(log, 1, HISTORY_COMPONENT, message.as_ptr(), message.len())
         };
         return false;
     }
@@ -366,9 +353,25 @@ mod tests {
     fn live_entry_ids_include_both_stacks_and_report_required_capacity() {
         unsafe {
             let state = hirari_undo_manager_create(8, 0);
-            assert!(hirari_undo_manager_record(state, b"a".as_ptr(), 1, 1, 2, 10, false));
+            assert!(hirari_undo_manager_record(
+                state,
+                b"a".as_ptr(),
+                1,
+                1,
+                2,
+                10,
+                false
+            ));
             let first = hirari_undo_edit_top_entry_id(state, false);
-            assert!(hirari_undo_manager_record(state, b"b".as_ptr(), 1, 3, 4, 20, false));
+            assert!(hirari_undo_manager_record(
+                state,
+                b"b".as_ptr(),
+                1,
+                3,
+                4,
+                20,
+                false
+            ));
             let second = hirari_undo_edit_top_entry_id(state, false);
             let mut callbacks = [0u64; 1];
             assert_eq!(
@@ -404,9 +407,25 @@ mod tests {
     fn entry_ids_are_not_reused_after_invalidation_eviction_or_clear() {
         unsafe {
             let state = hirari_undo_manager_create(1, 0);
-            assert!(hirari_undo_manager_record(state, b"a".as_ptr(), 1, 1, 2, 10, false));
+            assert!(hirari_undo_manager_record(
+                state,
+                b"a".as_ptr(),
+                1,
+                1,
+                2,
+                10,
+                false
+            ));
             let first = hirari_undo_edit_top_entry_id(state, false);
-            assert!(hirari_undo_manager_record(state, b"b".as_ptr(), 1, 3, 4, 20, false));
+            assert!(hirari_undo_manager_record(
+                state,
+                b"b".as_ptr(),
+                1,
+                3,
+                4,
+                20,
+                false
+            ));
             let second = hirari_undo_edit_top_entry_id(state, false);
             assert_ne!(first, second);
             assert_eq!(hirari_undo_manager_undo_count(state), 1);
@@ -416,13 +435,29 @@ mod tests {
                 hirari_undo_manager_apply_history(state, false, callbacks.as_mut_ptr(), 1),
                 1
             );
-            assert!(hirari_undo_manager_record(state, b"c".as_ptr(), 1, 5, 6, 30, false));
+            assert!(hirari_undo_manager_record(
+                state,
+                b"c".as_ptr(),
+                1,
+                5,
+                6,
+                30,
+                false
+            ));
             let third = hirari_undo_edit_top_entry_id(state, false);
             assert!(third != first && third != second);
             assert_eq!(hirari_undo_edit_top_entry_id(state, true), 0);
 
             hirari_undo_manager_clear(state);
-            assert!(hirari_undo_manager_record(state, b"d".as_ptr(), 1, 7, 8, 40, false));
+            assert!(hirari_undo_manager_record(
+                state,
+                b"d".as_ptr(),
+                1,
+                7,
+                8,
+                40,
+                false
+            ));
             let fourth = hirari_undo_edit_top_entry_id(state, false);
             assert!(fourth != first && fourth != second && fourth != third);
 

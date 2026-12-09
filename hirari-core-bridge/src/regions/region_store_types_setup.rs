@@ -135,9 +135,8 @@ pub struct HirariRegionStorageHostOps {
     /// Releases a handle the store or the host produced.
     pub release_handle: Option<unsafe extern "C" fn(*mut c_void)>,
     /// Installs a published render-input array into the track's atomics.
-    pub install_regions: Option<
-        unsafe extern "C" fn(*mut c_void, *const HirariTrackRegionRenderInput, usize, u8),
-    >,
+    pub install_regions:
+        Option<unsafe extern "C" fn(*mut c_void, *const HirariTrackRegionRenderInput, usize, u8)>,
     /// Drops the rendered freeze: a region edit makes it stale.
     pub invalidate_frozen: Option<unsafe extern "C" fn(*mut c_void)>,
     /// Flags the project layout dirty after a region write.
@@ -151,7 +150,8 @@ unsafe impl Sync for HirariRegionStorageHostOps {}
 
 pub(crate) static STORE: OnceLock<Mutex<Vec<TrackRegions>>> = OnceLock::new();
 pub(crate) static HOST_OPS: OnceLock<Mutex<Option<HirariRegionStorageHostOps>>> = OnceLock::new();
-pub(crate) static DATA_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static DATA_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn store() -> &'static Mutex<Vec<TrackRegions>> {
     STORE.get_or_init(|| Mutex::new(Vec::new()))
@@ -189,7 +189,10 @@ pub(crate) fn retain_audio(handle: *mut c_void) -> *mut c_void {
     unsafe { retain(handle) }
 }
 
-pub(crate) fn track_call(host: *mut c_void, pick: impl Fn(HirariRegionStorageHostOps) -> Option<unsafe extern "C" fn(*mut c_void)>) {
+pub(crate) fn track_call(
+    host: *mut c_void,
+    pick: impl Fn(HirariRegionStorageHostOps) -> Option<unsafe extern "C" fn(*mut c_void)>,
+) {
     let Some(ops) = host_ops() else { return };
     if let Some(call) = pick(ops) {
         unsafe { call(host) };
@@ -247,6 +250,10 @@ pub(crate) fn audio_view(
         return;
     }
     *left = pointers[0];
-    *right = if channels > 1 { pointers[1] } else { pointers[0] };
+    *right = if channels > 1 {
+        pointers[1]
+    } else {
+        pointers[0]
+    };
     *samples = frames;
 }

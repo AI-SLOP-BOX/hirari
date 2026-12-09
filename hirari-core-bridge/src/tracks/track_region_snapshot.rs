@@ -13,9 +13,7 @@ use std::slice;
 use crate::audio_note_curve::{HirariAudioNoteCurveView, HirariAudioNoteSegmentRange};
 use crate::region_clip_edits::RegionClipEditsView;
 use crate::region_edit_host::HirariRegionState;
-use crate::region_processing::{
-    hirari_regions_apply_overlap_crossfades, HirariRegionOverlapView,
-};
+use crate::region_processing::{hirari_regions_apply_overlap_crossfades, HirariRegionOverlapView};
 use crate::region_render::hirari_region_needs_spectral_stretch;
 use crate::track_region_render::HirariTrackRegionRenderInput;
 
@@ -116,8 +114,15 @@ pub unsafe extern "C" fn hirari_track_build_region_render_inputs(
         } else {
             Some(unsafe { &*source.clip })
         };
-        let (range_edits, range_edit_count, comp_ranges, comp_range_count, warp_markers,
-            warp_marker_count, comp_managed) = match clip {
+        let (
+            range_edits,
+            range_edit_count,
+            comp_ranges,
+            comp_range_count,
+            warp_markers,
+            warp_marker_count,
+            comp_managed,
+        ) = match clip {
             Some(clip) => (
                 clip.range_edits,
                 clip.range_edit_count,

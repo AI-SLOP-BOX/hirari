@@ -495,10 +495,9 @@ impl HardwareOrchestrator {
     }
 }
 
+#[path = "hardware_remote.rs"]
+mod remote;
 #[cfg(test)]
 #[path = "hardware_tests.rs"]
 mod tests;
-#[path = "hardware_remote.rs"]
-mod remote;
 pub use remote::*;
-

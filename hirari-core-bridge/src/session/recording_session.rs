@@ -98,7 +98,14 @@ impl PendingRecordingStop {
     pub(crate) fn finish(self) -> (CompletedRecordingStop, CaptureLease) {
         let partial_path = self.writer.spool_path().to_path_buf();
         let result = self.writer.finish();
-        (CompletedRecordingStop { region: self.region, partial_path, result }, self.lease)
+        (
+            CompletedRecordingStop {
+                region: self.region,
+                partial_path,
+                result,
+            },
+            self.lease,
+        )
     }
 }
 
@@ -175,7 +182,10 @@ impl RecordingSession {
         if range.is_some_and(|(start, end)| start >= end) {
             return false;
         }
-        if matches!(self.lifecycle, RecordingLifecycle::Armed | RecordingLifecycle::Recording) {
+        if matches!(
+            self.lifecycle,
+            RecordingLifecycle::Armed | RecordingLifecycle::Recording
+        ) {
             self.cycle_range = range;
             true
         } else {
@@ -214,7 +224,10 @@ impl RecordingSession {
         channels: u16,
         max_frames: usize,
     ) -> Result<(), RecordingSessionError> {
-        if self.lifecycle == RecordingLifecycle::Finalizing || self.state == RecordingSessionState::Recording || self.count_in_remaining_frames > 0 {
+        if self.lifecycle == RecordingLifecycle::Finalizing
+            || self.state == RecordingSessionState::Recording
+            || self.count_in_remaining_frames > 0
+        {
             return Err(RecordingSessionError::AlreadyRecording);
         }
         if !self.configuration_matches(sample_rate, channels, max_frames) {
@@ -224,7 +237,9 @@ impl RecordingSession {
     }
 
     pub fn start(&mut self, start_sample: u64) -> Result<(), RecordingSessionError> {
-        if self.lifecycle == RecordingLifecycle::Finalizing || self.state == RecordingSessionState::Recording {
+        if self.lifecycle == RecordingLifecycle::Finalizing
+            || self.state == RecordingSessionState::Recording
+        {
             return Err(RecordingSessionError::AlreadyRecording);
         }
         let stamp = std::time::SystemTime::now()
@@ -277,7 +292,9 @@ impl RecordingSession {
         if count_in_frames == 0 {
             return self.start(start_sample);
         }
-        if self.lifecycle == RecordingLifecycle::Finalizing || self.state == RecordingSessionState::Recording {
+        if self.lifecycle == RecordingLifecycle::Finalizing
+            || self.state == RecordingSessionState::Recording
+        {
             return Err(RecordingSessionError::AlreadyRecording);
         }
         self.live_input_failed = false;
@@ -304,7 +321,9 @@ impl RecordingSession {
         if current_sample >= punch_out_sample {
             return Err(RecordingSessionError::PunchRangeExpired);
         }
-        if self.lifecycle == RecordingLifecycle::Finalizing || self.state == RecordingSessionState::Recording {
+        if self.lifecycle == RecordingLifecycle::Finalizing
+            || self.state == RecordingSessionState::Recording
+        {
             return Err(RecordingSessionError::AlreadyRecording);
         }
 
@@ -385,7 +404,8 @@ impl RecordingSession {
     pub(crate) fn accepts_live_input(&self) -> bool {
         !self.live_input_failed
             && (self.state == RecordingSessionState::Recording
-                || (self.lifecycle == RecordingLifecycle::Armed && self.count_in_remaining_frames > 0))
+                || (self.lifecycle == RecordingLifecycle::Armed
+                    && self.count_in_remaining_frames > 0))
     }
 
     pub(crate) fn stop_live_input(&mut self) {
@@ -423,7 +443,11 @@ impl RecordingSession {
         match (region, writer, lease) {
             (Some(region), Some(writer), Some(lease)) => {
                 self.last_spool_path = Some(writer.spool_path().to_path_buf());
-                Ok(PendingRecordingStop { writer, region, lease })
+                Ok(PendingRecordingStop {
+                    writer,
+                    region,
+                    lease,
+                })
             }
             _ => {
                 self.last_region = None;
@@ -438,7 +462,11 @@ impl RecordingSession {
         &mut self,
         completed: CompletedRecordingStop,
     ) -> Result<RecordingPreviewRegion, RecordingSessionError> {
-        let CompletedRecordingStop { mut region, partial_path, result } = completed;
+        let CompletedRecordingStop {
+            mut region,
+            partial_path,
+            result,
+        } = completed;
         if self.lifecycle != RecordingLifecycle::Finalizing
             || self.last_spool_path.as_ref() != Some(&partial_path)
         {
@@ -527,7 +555,8 @@ impl RecordingSession {
     pub fn select_take(&mut self, index: usize) -> bool {
         if self.lifecycle == RecordingLifecycle::Finalizing
             || self.state == RecordingSessionState::Recording
-            || index >= self.takes.len() {
+            || index >= self.takes.len()
+        {
             return false;
         }
         self.active_take = index;
@@ -592,7 +621,9 @@ impl RecordingSession {
                 RecordingLifecycle::Recording => {
                     self.state == RecordingSessionState::Recording && self.active_writer.is_some()
                 }
-                RecordingLifecycle::Finalizing => self.active_writer.is_none() && self.last_spool_path.is_some(),
+                RecordingLifecycle::Finalizing => {
+                    self.active_writer.is_none() && self.last_spool_path.is_some()
+                }
                 RecordingLifecycle::Idle | RecordingLifecycle::Armed => {
                     self.state != RecordingSessionState::Recording
                 }

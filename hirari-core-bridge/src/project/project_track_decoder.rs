@@ -4,7 +4,7 @@
 //! encoded byte layout. The engine adapter only produces and consumes the
 //! owned [`NativeTrackState`] records from the bridge.
 
-use crate::ffi::{NativeAutomationPoint, NativeBlob, NativePluginAutomationLane, NativeTrackState, };
+use crate::ffi::{NativeAutomationPoint, NativeBlob, NativePluginAutomationLane, NativeTrackState};
 use std::collections::HashSet;
 
 struct Cursor<'a> {
@@ -313,12 +313,16 @@ fn owned_track(track: TrackRecord<'_>) -> NativeTrackState {
         pluginStates: track
             .plugin_states
             .iter()
-            .map(|blob| NativeBlob { bytes: blob.to_vec() })
+            .map(|blob| NativeBlob {
+                bytes: blob.to_vec(),
+            })
             .collect(),
         pluginGuiStates: track
             .plugin_gui_states
             .iter()
-            .map(|blob| NativeBlob { bytes: blob.to_vec() })
+            .map(|blob| NativeBlob {
+                bytes: blob.to_vec(),
+            })
             .collect(),
         pluginBypass: track.plugin_bypass,
         sandboxedPluginPaths: track
@@ -329,7 +333,9 @@ fn owned_track(track: TrackRecord<'_>) -> NativeTrackState {
         sandboxedPluginStates: track
             .sandboxed_plugin_states
             .iter()
-            .map(|blob| NativeBlob { bytes: blob.to_vec() })
+            .map(|blob| NativeBlob {
+                bytes: blob.to_vec(),
+            })
             .collect(),
         volumeAutomation: track.volume_automation,
         panAutomation: track.pan_automation,
@@ -337,11 +343,13 @@ fn owned_track(track: TrackRecord<'_>) -> NativeTrackState {
         pluginAutomation: track
             .plugin_automation
             .into_iter()
-            .map(|(plugin_index, parameter_id, points)| NativePluginAutomationLane {
-                pluginIndex: plugin_index,
-                parameterId: parameter_id,
-                points,
-            })
+            .map(
+                |(plugin_index, parameter_id, points)| NativePluginAutomationLane {
+                    pluginIndex: plugin_index,
+                    parameterId: parameter_id,
+                    points,
+                },
+            )
             .collect(),
     }
 }
@@ -473,8 +481,7 @@ pub(crate) fn encode_tracks(version: u32, tracks: &[NativeTrackState]) -> Option
         if version >= 13
             && (!append_automation(&mut output, &track.volumeAutomation)
                 || !append_automation(&mut output, &track.panAutomation)
-                || (version >= 30
-                    && !append_automation(&mut output, &track.trackDelayAutomation)))
+                || (version >= 30 && !append_automation(&mut output, &track.trackDelayAutomation)))
         {
             return None;
         }

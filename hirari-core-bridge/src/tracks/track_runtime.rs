@@ -52,7 +52,9 @@ use crate::track_region_render::hirari_track_render_regions;
 use std::ffi::c_void;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 
 /// Per-block plugin automation capacity, allocated once per track instead of
 /// on the audio thread's stack.
@@ -261,10 +263,18 @@ pub unsafe extern "C" fn hirari_track_runtime_destroy(state: *mut c_void) {
     // The scratch was leaked out of a Vec so the block pipeline could write it
     // through the shared track handle.
     drop(unsafe {
-        Vec::from_raw_parts(runtime.plugin_events, PLUGIN_EVENTS_PER_BLOCK, PLUGIN_EVENTS_PER_BLOCK)
+        Vec::from_raw_parts(
+            runtime.plugin_events,
+            PLUGIN_EVENTS_PER_BLOCK,
+            PLUGIN_EVENTS_PER_BLOCK,
+        )
     });
     drop(unsafe {
-        Vec::from_raw_parts(runtime.midi_events, MIDI_EVENTS_PER_BLOCK, MIDI_EVENTS_PER_BLOCK)
+        Vec::from_raw_parts(
+            runtime.midi_events,
+            MIDI_EVENTS_PER_BLOCK,
+            MIDI_EVENTS_PER_BLOCK,
+        )
     });
 }
 
@@ -284,8 +294,8 @@ pub unsafe extern "C" fn hirari_track_process_block(
     let Some(runtime) = runtime(state) else {
         return false;
     };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        unsafe { runtime.process(audio, frames, playhead, clear_input != 0, false, false) }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        runtime.process(audio, frames, playhead, clear_input != 0, false, false)
     }))
     .unwrap_or(false)
 }
@@ -338,9 +348,7 @@ pub unsafe extern "C" fn hirari_track_runtime_set_input_monitor_mode(
     }
     match runtime(state) {
         Some(runtime) => {
-            runtime
-                .input_monitor_mode
-                .store(mode, Ordering::Release);
+            runtime.input_monitor_mode.store(mode, Ordering::Release);
             true
         }
         None => false,
@@ -363,10 +371,9 @@ pub unsafe extern "C" fn hirari_track_runtime_input_monitor_mode(state: *mut c_v
 /// `state` is a live runtime.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_runtime_transport_bpm(state: *mut c_void) -> f64 {
-    runtime(state)
-        .map_or(120.0, |runtime| {
-            f64::from_bits(runtime.transport_bpm.load(Ordering::Relaxed))
-        })
+    runtime(state).map_or(120.0, |runtime| {
+        f64::from_bits(runtime.transport_bpm.load(Ordering::Relaxed))
+    })
 }
 
 /// Publishes the tempo and playback flag for one block. The engine clamps the
@@ -375,9 +382,15 @@ pub unsafe extern "C" fn hirari_track_runtime_transport_bpm(state: *mut c_void) 
 /// # Safety
 /// `state` is a live runtime.
 #[no_mangle]
-pub unsafe extern "C" fn hirari_track_runtime_set_transport(state: *mut c_void, bpm: f64, playing: u8) {
+pub unsafe extern "C" fn hirari_track_runtime_set_transport(
+    state: *mut c_void,
+    bpm: f64,
+    playing: u8,
+) {
     if let Some(runtime) = runtime(state) {
-        runtime.transport_bpm.store(bpm.to_bits(), Ordering::Relaxed);
+        runtime
+            .transport_bpm
+            .store(bpm.to_bits(), Ordering::Relaxed);
         runtime
             .transport_playing
             .store(playing != 0, Ordering::Relaxed);
@@ -409,9 +422,7 @@ pub unsafe extern "C" fn hirari_track_runtime_set_delays(
 /// `state` is a live runtime.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_runtime_pdc_requested(state: *mut c_void) -> u32 {
-    runtime(state).map_or(0, |runtime| {
-        runtime.pdc_requested.load(Ordering::Acquire)
-    })
+    runtime(state).map_or(0, |runtime| runtime.pdc_requested.load(Ordering::Acquire))
 }
 
 /// # Safety
@@ -445,12 +456,10 @@ pub unsafe extern "C" fn hirari_track_runtime_set_spatial(
 /// `state` is a live runtime.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_runtime_spatial(state: *mut c_void, axis: u32) -> f32 {
-    runtime(state).map_or(0.0, |runtime| {
-        match axis {
-            0 => read(&runtime.spatial_x),
-            1 => read(&runtime.spatial_y),
-            _ => read(&runtime.spatial_z),
-        }
+    runtime(state).map_or(0.0, |runtime| match axis {
+        0 => read(&runtime.spatial_x),
+        1 => read(&runtime.spatial_y),
+        _ => read(&runtime.spatial_z),
     })
 }
 
@@ -493,11 +502,11 @@ pub unsafe extern "C" fn hirari_track_runtime_publish_regions(
     published: u8,
 ) {
     if let Some(runtime) = runtime(state) {
-        runtime.region_inputs.store(inputs.cast_mut().cast(), Ordering::Release);
-        runtime.region_count.store(count, Ordering::Release);
         runtime
-            .region_published
-            .store(published, Ordering::Release);
+            .region_inputs
+            .store(inputs.cast_mut().cast(), Ordering::Release);
+        runtime.region_count.store(count, Ordering::Release);
+        runtime.region_published.store(published, Ordering::Release);
     }
 }
 
@@ -512,7 +521,10 @@ pub unsafe extern "C" fn hirari_track_runtime_reset_for_offline_render(state: *m
         return;
     };
     let requested = runtime.pdc_requested.load(Ordering::Acquire);
-    let manual = runtime.track_delay_samples.load(Ordering::Acquire).min(MAX_DELAY_SAMPLES);
+    let manual = runtime
+        .track_delay_samples
+        .load(Ordering::Acquire)
+        .min(MAX_DELAY_SAMPLES);
     let bounded = if requested > MAX_DELAY_SAMPLES - manual {
         MAX_DELAY_SAMPLES
     } else {
@@ -586,4 +598,3 @@ pub unsafe extern "C" fn hirari_track_runtime_prepare(
 #[cfg(test)]
 #[path = "track_runtime_tests.rs"]
 mod tests;
-

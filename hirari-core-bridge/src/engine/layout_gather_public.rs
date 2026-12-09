@@ -38,23 +38,32 @@ pub(crate) struct RecordedLayout {
 
 extern "C" fn session_cancelled(context: *const c_void) -> bool {
     let session = context.cast::<LayoutSession>();
-    !session.is_null() && unsafe { (*session).cancelled.load(std::sync::atomic::Ordering::Acquire) }
+    !session.is_null()
+        && unsafe {
+            (*session)
+                .cancelled
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
 }
 
 extern "C" fn session_set_cancelled(context: *mut c_void) {
     let session = context.cast::<LayoutSession>();
     if !session.is_null() {
-        unsafe { (*session).cancelled.store(true, std::sync::atomic::Ordering::Release) };
+        unsafe {
+            (*session)
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release)
+        };
     }
 }
 
 /// Gathers and serializes the layout, bracketing it with the project state
 /// revision so the poller can tell a snapshot that aged out from a usable one.
 extern "C" fn session_compute(context: *mut c_void, output: *mut *mut c_void) -> bool {
-    let (Some(session), Some(output)) = (unsafe {
-        context.cast::<LayoutSession>().as_mut()
-    }, unsafe { output.as_mut() })
-    else {
+    let (Some(session), Some(output)) = (
+        unsafe { context.cast::<LayoutSession>().as_mut() },
+        unsafe { output.as_mut() },
+    ) else {
         return false;
     };
     if session.cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -213,10 +222,7 @@ pub fn request_layout_snapshot(engine: *mut crate::HirariUnifiedEngine) -> u64 {
 
 /// Empty while the snapshot is still being prepared, otherwise
 /// `READY <revision>\n<layout-json>` or a failure marker.
-pub fn poll_layout_snapshot(
-    engine: *const crate::HirariUnifiedEngine,
-    request_id: u64,
-) -> String {
+pub fn poll_layout_snapshot(engine: *const crate::HirariUnifiedEngine, request_id: u64) -> String {
     if request_id == 0 {
         return "ERROR".to_owned();
     }
@@ -237,10 +243,7 @@ pub fn poll_layout_snapshot(
     }
 }
 
-pub fn cancel_layout_snapshot(
-    engine: *const crate::HirariUnifiedEngine,
-    request_id: u64,
-) -> bool {
+pub fn cancel_layout_snapshot(engine: *const crate::HirariUnifiedEngine, request_id: u64) -> bool {
     if request_id == 0 {
         return false;
     }

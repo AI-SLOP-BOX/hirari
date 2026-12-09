@@ -139,7 +139,10 @@ use std::os::raw::c_char;
 /// [`hirari_xml_string_free`]. Returns null only when `input` is null.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_xml_escape_attribute(input: *const c_char) -> *mut c_char {
-    copy_out(unsafe { borrow_str(input) }, crate::xml_attribute::escape_xml)
+    copy_out(
+        unsafe { borrow_str(input) },
+        crate::xml_attribute::escape_xml,
+    )
 }
 
 /// Reverse of [`hirari_xml_escape_attribute`].

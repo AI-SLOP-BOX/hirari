@@ -66,15 +66,13 @@ pub unsafe extern "C" fn hirari_region_pitch_analyze(
     let Some(ops) = host_ops() else {
         return false;
     };
-    let (Some(find_region), Some(apply), Some(retain_audio), Some(audio_view), Some(release_audio)) =
-        (
-            ops.find_region,
-            ops.apply_edit,
-            ops.retain_audio,
-            ops.audio_view,
-            ops.release_audio,
-        )
-    else {
+    let (Some(find_region), Some(apply), Some(retain_audio), Some(audio_view), Some(release_audio)) = (
+        ops.find_region,
+        ops.apply_edit,
+        ops.retain_audio,
+        ops.audio_view,
+        ops.release_audio,
+    ) else {
         return false;
     };
 
@@ -111,7 +109,12 @@ pub unsafe extern "C" fn hirari_region_pitch_analyze(
 
     let mut channels: Vec<*const f32> = vec![ptr::null(); MAX_CHANNELS];
     let mut samples = 0u64;
-    let channel_count = audio_view(audio.handle, channels.as_mut_ptr(), channels.len(), &mut samples);
+    let channel_count = audio_view(
+        audio.handle,
+        channels.as_mut_ptr(),
+        channels.len(),
+        &mut samples,
+    );
     if channel_count == 0
         || channel_count as usize > channels.len()
         || samples == 0

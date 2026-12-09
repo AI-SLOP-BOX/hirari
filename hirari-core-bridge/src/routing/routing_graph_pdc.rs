@@ -330,10 +330,10 @@ pub unsafe extern "C" fn hirari_routing_graph_has_dependency(
     let Some(state) = (unsafe { routing_graph_state(handle) }) else {
         return false;
     };
-    state
-        .data
-        .lock()
-        .is_ok_and(|data| data.processing_dependencies.contains(&(source, destination)))
+    state.data.lock().is_ok_and(|data| {
+        data.processing_dependencies
+            .contains(&(source, destination))
+    })
 }
 
 #[no_mangle]
@@ -445,7 +445,9 @@ pub unsafe extern "C" fn hirari_routing_graph_snapshot_destroy(snapshot: *mut c_
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_routing_graph_snapshot_json(handle: *const c_void) -> *mut std::ffi::c_char {
+pub unsafe extern "C" fn hirari_routing_graph_snapshot_json(
+    handle: *const c_void,
+) -> *mut std::ffi::c_char {
     let connections = unsafe { routing_graph_state(handle) }
         .and_then(|state| state.data.lock().ok().map(|data| data.connections.clone()))
         .unwrap_or_default();
@@ -460,7 +462,11 @@ pub unsafe extern "C" fn hirari_routing_graph_snapshot_json(handle: *const c_voi
             r#"{{"source_id":{},"destination_id":{},"gain":{},"send":{},"pre_fader":{}}}"#,
             conn.source_id,
             conn.destination_id,
-            if conn.gain.is_finite() { conn.gain } else { 0.0 },
+            if conn.gain.is_finite() {
+                conn.gain
+            } else {
+                0.0
+            },
             conn.send,
             conn.pre_fader
         );
@@ -703,4 +709,3 @@ impl RoutingOrchestrator {
 #[cfg(test)]
 #[path = "routing_graph_pdc_tests.rs"]
 mod tests;
-

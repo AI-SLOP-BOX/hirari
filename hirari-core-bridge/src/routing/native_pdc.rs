@@ -423,17 +423,13 @@ impl NativePdcManager {
             return;
         };
         for track in 0..MAX_TRACKS {
-            self.published.track_offsets[write][track].store(
-                solution.node_own_compensation[track],
-                Ordering::Relaxed,
-            );
+            self.published.track_offsets[write][track]
+                .store(solution.node_own_compensation[track], Ordering::Relaxed);
         }
         for bus in 0..MAX_BUSES {
             let node = MAX_TRACKS + bus;
-            self.published.bus_offsets[write][bus].store(
-                solution.node_own_compensation[node],
-                Ordering::Relaxed,
-            );
+            self.published.bus_offsets[write][bus]
+                .store(solution.node_own_compensation[node], Ordering::Relaxed);
         }
         for offset in self.published.send_offsets[write].iter() {
             offset.store(0, Ordering::Relaxed);
@@ -692,10 +688,7 @@ pub unsafe fn sync_graph(
         };
     }
     unsafe {
-        crate::routing_engine_core::hirari_routing_connection_array_free(
-            records,
-            connection_count,
-        );
+        crate::routing_engine_core::hirari_routing_connection_array_free(records, connection_count);
     }
     for (index, track) in tracks.iter().enumerate() {
         if let Some(slot) = offsets.get_mut(index) {

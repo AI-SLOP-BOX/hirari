@@ -464,10 +464,24 @@ mod tests {
         let recorder = AutomationRecorderState::new();
         let capture = hirari_track_automation_capture_create();
         assert!(unsafe {
-            hirari_track_automation_capture_record(capture, &recorder as *const _ as *const c_void, 7, 100, 0.5, 0.25)
+            hirari_track_automation_capture_record(
+                capture,
+                &recorder as *const _ as *const c_void,
+                7,
+                100,
+                0.5,
+                0.25,
+            )
         });
         assert!(unsafe {
-            hirari_track_automation_capture_record(capture, &recorder as *const _ as *const c_void, 7, 200, 0.75, -0.5)
+            hirari_track_automation_capture_record(
+                capture,
+                &recorder as *const _ as *const c_void,
+                7,
+                200,
+                0.75,
+                -0.5,
+            )
         });
 
         let mut drained = 0usize;
@@ -486,7 +500,10 @@ mod tests {
         let mut again = 1usize;
         assert!(unsafe { hirari_track_automation_capture_drain(capture, &mut again) }.is_null());
         assert_eq!(again, 0);
-        assert!(unsafe { hirari_track_automation_capture_drain(std::ptr::null(), &mut again) }.is_null());
+        assert!(
+            unsafe { hirari_track_automation_capture_drain(std::ptr::null(), &mut again) }
+                .is_null()
+        );
         assert_eq!(again, 0);
         unsafe { hirari_track_automation_capture_destroy(capture) };
     }

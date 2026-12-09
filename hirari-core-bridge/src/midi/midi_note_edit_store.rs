@@ -67,7 +67,10 @@ pub(crate) struct PinnedMidiSnapshot<'a> {
 impl PinnedMidiSnapshot<'_> {
     fn track_notes(&self, track_id: u32) -> impl Iterator<Item = &ScheduledMidiNoteFfi> {
         let snapshot = unsafe { &*self.store.slots[self.view.slot].get() };
-        snapshot.notes_by_start.iter().filter(move |note| note.track_id == track_id)
+        snapshot
+            .notes_by_start
+            .iter()
+            .filter(move |note| note.track_id == track_id)
     }
 
     /// The caller holds the edit gate through the freeze publication.
@@ -75,14 +78,17 @@ impl PinnedMidiSnapshot<'_> {
         if self.revision() == self.store.revision.load(Ordering::Acquire) {
             return true;
         }
-        self.store.pin_snapshot().is_some_and(|current| {
-            self.track_notes(track_id).eq(current.track_notes(track_id))
-        })
+        self.store
+            .pin_snapshot()
+            .is_some_and(|current| self.track_notes(track_id).eq(current.track_notes(track_id)))
     }
 
     pub(crate) fn track_end(&self, track_id: u32) -> u64 {
         let snapshot = unsafe { &*self.store.slots[self.view.slot].get() };
-        snapshot.indices_by_end.iter().rev()
+        snapshot
+            .indices_by_end
+            .iter()
+            .rev()
             .map(|&index| &snapshot.notes_by_start[index])
             .find(|note| note.track_id == track_id)
             .map_or(0, scheduled_note_end)
@@ -286,7 +292,9 @@ fn changed_tracks(before: &[ScheduledMidiNoteFfi], after: &[ScheduledMidiNoteFfi
 /// Builds and publishes one immutable note snapshot, applying the same
 /// validation and ordering the standalone publish entry point used.
 pub(crate) fn publish_snapshot(
-    store: &MidiSnapshotStore, notes: &[ScheduledMidiNoteFfi], inspect_changes: bool,
+    store: &MidiSnapshotStore,
+    notes: &[ScheduledMidiNoteFfi],
+    inspect_changes: bool,
 ) -> Option<Vec<u32>> {
     if notes.len() > 100_000 {
         return None;
@@ -305,11 +313,14 @@ pub(crate) fn publish_snapshot(
     }
     let mut chase_max_end = vec![0; notes_by_start.len()];
     build_chase_index(&notes_by_start, &mut chase_max_end);
-    Some(store.publish(MidiSnapshot {
-        notes_by_start,
-        indices_by_end,
-        chase_max_end,
-    }, inspect_changes))
+    Some(store.publish(
+        MidiSnapshot {
+            notes_by_start,
+            indices_by_end,
+            chase_max_end,
+        },
+        inspect_changes,
+    ))
 }
 
 /// Replays one history snapshot under the same edit mutex the forward path

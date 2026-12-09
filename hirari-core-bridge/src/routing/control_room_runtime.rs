@@ -139,9 +139,9 @@ impl ControlRoomRuntimeSnapshot {
         }
         let active_cue_id = state.active_cue.unwrap_or(0);
         if active_cue_id != 0
-            && !cues.iter().any(|cue| {
-                cue.id == active_cue_id && cue.enabled && cue.bus_track_id != 0
-            })
+            && !cues
+                .iter()
+                .any(|cue| cue.id == active_cue_id && cue.enabled && cue.bus_track_id != 0)
         {
             anyhow::bail!("active Control Room Cue is not routable");
         }
@@ -224,7 +224,8 @@ impl ControlRoomRuntime {
     fn restore(&self, snapshot: &ControlRoomRuntimeSnapshot) {
         let mut model = self.lock_model();
         *model = snapshot.model.clone();
-        self.active_cue_id.store(snapshot.active_cue_id, Ordering::Release);
+        self.active_cue_id
+            .store(snapshot.active_cue_id, Ordering::Release);
         self.talkback_input_channel
             .store(snapshot.talkback_input_channel, Ordering::Release);
         self.talkback_gain

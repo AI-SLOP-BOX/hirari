@@ -16,12 +16,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::native_builtin_dsp::{
     hirari_native_processor_create, hirari_native_processor_destroy,
     hirari_native_processor_get_parameter, hirari_native_processor_gr_amplitude,
-    hirari_native_processor_kind_for_path,
-    hirari_native_processor_latency_samples, hirari_native_processor_parameter_count,
-    hirari_native_processor_prepare, hirari_native_processor_process,
-    hirari_native_processor_reset, hirari_native_processor_set_parameter,
-    hirari_native_processor_state_restore, hirari_native_processor_state_save,
-    hirari_native_processor_tail_samples,
+    hirari_native_processor_kind_for_path, hirari_native_processor_latency_samples,
+    hirari_native_processor_parameter_count, hirari_native_processor_prepare,
+    hirari_native_processor_process, hirari_native_processor_reset,
+    hirari_native_processor_set_parameter, hirari_native_processor_state_restore,
+    hirari_native_processor_state_save, hirari_native_processor_tail_samples,
 };
 
 /// Host-visible parameter slots. The C++ mirror never exposed more than this,
@@ -70,8 +69,7 @@ impl NativePluginHost {
                 let bit = pending.trailing_zeros() as u32;
                 pending &= pending - 1;
                 let id = word as u32 * 64 + bit;
-                let value =
-                    f32::from_bits(self.parameters[id as usize].load(Ordering::Relaxed));
+                let value = f32::from_bits(self.parameters[id as usize].load(Ordering::Relaxed));
                 unsafe { hirari_native_processor_set_parameter(self.kind, self.state, id, value) };
             }
         }
@@ -79,8 +77,7 @@ impl NativePluginHost {
 
     fn restore_parameters(&self) {
         for id in 0..self.parameter_count().min(MAX_PARAMS as u32) {
-            let value =
-                unsafe { hirari_native_processor_get_parameter(self.kind, self.state, id) };
+            let value = unsafe { hirari_native_processor_get_parameter(self.kind, self.state, id) };
             self.parameters[id as usize].store(value.to_bits(), Ordering::Relaxed);
         }
     }
@@ -154,7 +151,9 @@ pub unsafe extern "C" fn hirari_native_plugin_host_process(
     frames: u32,
     bpm: f64,
 ) {
-    let Some(host) = (unsafe { host(state) }) else { return };
+    let Some(host) = (unsafe { host(state) }) else {
+        return;
+    };
     host.flush_parameters();
     unsafe {
         hirari_native_processor_process(host.kind, host.state, channels, channel_count, frames, bpm)
@@ -180,9 +179,7 @@ pub unsafe extern "C" fn hirari_native_plugin_host_tail_samples(state: *const c_
 #[no_mangle]
 pub unsafe extern "C" fn hirari_native_plugin_host_gr_amplitude(state: *const c_void) -> f32 {
     match unsafe { host(state) } {
-        Some(host) => unsafe {
-            hirari_native_processor_gr_amplitude(host.kind, host.state)
-        },
+        Some(host) => unsafe { hirari_native_processor_gr_amplitude(host.kind, host.state) },
         None => 1.0,
     }
 }
@@ -201,7 +198,9 @@ pub unsafe extern "C" fn hirari_native_plugin_host_set_parameter(
     id: u32,
     value: f32,
 ) {
-    let Some(host) = (unsafe { host(state) }) else { return };
+    let Some(host) = (unsafe { host(state) }) else {
+        return;
+    };
     if id as usize >= MAX_PARAMS || !value.is_finite() {
         return;
     }
@@ -238,7 +237,9 @@ pub unsafe extern "C" fn hirari_native_plugin_host_state_save(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    let Some(host) = (unsafe { host(state) }) else { return 0 };
+    let Some(host) = (unsafe { host(state) }) else {
+        return 0;
+    };
     let mut scratch = [0u8; MAX_NATIVE_PLUGIN_STATE_BYTES];
     let written = unsafe {
         hirari_native_processor_state_save(
@@ -269,7 +270,9 @@ pub unsafe extern "C" fn hirari_native_plugin_host_state_restore(
     mix: *mut f32,
     sidechain_bus_id: *mut u32,
 ) -> bool {
-    let Some(host) = (unsafe { host(state) }) else { return false };
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
     if bytes.is_null() || size == 0 {
         return false;
     }
@@ -391,14 +394,7 @@ mod tests {
         set(source, 1, 0.3);
         let mut blob = [0u8; 32];
         let written = unsafe {
-            hirari_native_plugin_host_state_save(
-                source,
-                1,
-                0.5,
-                7,
-                blob.as_mut_ptr(),
-                blob.len(),
-            )
+            hirari_native_plugin_host_state_save(source, 1, 0.5, 7, blob.as_mut_ptr(), blob.len())
         };
         assert!(written > 0);
 

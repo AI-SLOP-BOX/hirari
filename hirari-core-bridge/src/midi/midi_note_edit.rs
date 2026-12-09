@@ -125,7 +125,9 @@ pub unsafe extern "C" fn hirari_midi_snapshot_store_publish(
     notes: *const ScheduledMidiNoteFfi,
     count: usize,
 ) -> bool {
-    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let _gate = MIDI_EDIT_GATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store.cast::<MidiSnapshotStore>().as_ref() }) else {
         return false;
     };
@@ -409,9 +411,19 @@ pub unsafe extern "C" fn hirari_midi_schedule_block(
     if end_indices.iter().any(|&index| index >= notes.len()) {
         return;
     }
-    schedule_sorted_midi(notes, end_indices, None, playhead..block_end,
-        if reconcile != 0 { MidiChase::All } else { MidiChase::None }, pass,
-        |note, offset, off| unsafe { callback(context, note, offset, u8::from(off)) });
+    schedule_sorted_midi(
+        notes,
+        end_indices,
+        None,
+        playhead..block_end,
+        if reconcile != 0 {
+            MidiChase::All
+        } else {
+            MidiChase::None
+        },
+        pass,
+        |note, offset, off| unsafe { callback(context, note, offset, u8::from(off)) },
+    );
 }
 
 fn scheduled_note_end(note: &ScheduledMidiNoteFfi) -> u64 {
@@ -469,9 +481,8 @@ fn schedule_sorted_midi(
         }
     }
 
-    let first_end = end_indices.partition_point(|&index| {
-        scheduled_note_end(&notes[index]) < playhead
-    });
+    let first_end =
+        end_indices.partition_point(|&index| scheduled_note_end(&notes[index]) < playhead);
     let mut starts = notes[first_note..]
         .iter()
         .take_while(|note| note.start_sample < block_end)
@@ -766,7 +777,9 @@ pub unsafe extern "C" fn hirari_midi_notes_replace_with_entry_id(
     if let Some(entry_id) = unsafe { entry_id.as_mut() } {
         *entry_id = 0;
     }
-    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let _gate = MIDI_EDIT_GATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store_ref(store) }) else {
         return false;
     };
@@ -779,7 +792,14 @@ pub unsafe extern "C" fn hirari_midi_notes_replace_with_entry_id(
         unsafe { std::slice::from_raw_parts(notes, count) }.to_vec()
     };
     let mut published_entry_id = 0;
-    let published = replace_notes(store, notes, record_undo, undo, log, &mut published_entry_id);
+    let published = replace_notes(
+        store,
+        notes,
+        record_undo,
+        undo,
+        log,
+        &mut published_entry_id,
+    );
     if published {
         if let Some(entry_id) = unsafe { entry_id.as_mut() } {
             *entry_id = published_entry_id;
@@ -829,7 +849,9 @@ pub unsafe extern "C" fn hirari_midi_notes_replace_force_undo_with_entry_id(
     if let Some(entry_id) = unsafe { entry_id.as_mut() } {
         *entry_id = 0;
     }
-    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let _gate = MIDI_EDIT_GATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store_ref(store) }) else {
         return false;
     };
@@ -843,15 +865,8 @@ pub unsafe extern "C" fn hirari_midi_notes_replace_force_undo_with_entry_id(
     };
     let _edit = store.edit.lock().unwrap_or_else(|error| error.into_inner());
     let mut published_entry_id = 0;
-    let published = replace_notes_locked(
-        store,
-        notes,
-        true,
-        true,
-        undo,
-        log,
-        &mut published_entry_id,
-    );
+    let published =
+        replace_notes_locked(store, notes, true, true, undo, log, &mut published_entry_id);
     if published {
         if let Some(entry_id) = unsafe { entry_id.as_mut() } {
             *entry_id = published_entry_id;
@@ -909,7 +924,9 @@ pub unsafe extern "C" fn hirari_midi_notes_edit_range_with_entry_id(
     if let Some(entry_id) = unsafe { entry_id.as_mut() } {
         *entry_id = 0;
     }
-    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let _gate = MIDI_EDIT_GATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store_ref(store) }) else {
         return false;
     };
@@ -931,15 +948,8 @@ pub unsafe extern "C" fn hirari_midi_notes_edit_range_with_entry_id(
     }
     next.truncate(edited as usize);
     let mut published_entry_id = 0;
-    let published = replace_notes_locked(
-        store,
-        next,
-        true,
-        false,
-        undo,
-        log,
-        &mut published_entry_id,
-    );
+    let published =
+        replace_notes_locked(store, next, true, false, undo, log, &mut published_entry_id);
     if published {
         if let Some(entry_id) = unsafe { entry_id.as_mut() } {
             *entry_id = published_entry_id;
@@ -1029,7 +1039,9 @@ pub unsafe extern "C" fn hirari_midi_notes_upsert_checked_with_entry_id(
     if let Some(entry_id) = unsafe { entry_id.as_mut() } {
         *entry_id = 0;
     }
-    let _gate = MIDI_EDIT_GATE.lock().unwrap_or_else(|error| error.into_inner());
+    let _gate = MIDI_EDIT_GATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let Some(store) = (unsafe { store_ref(store) }) else {
         return MidiNoteUpsertResult::Rejected;
     };
@@ -1051,15 +1063,7 @@ pub unsafe extern "C" fn hirari_midi_notes_upsert_checked_with_entry_id(
     }
     let mut published_entry_id = 0;
     if result == MidiNoteUpsertResult::Rejected
-        || !replace_notes_locked(
-            store,
-            next,
-            true,
-            false,
-            undo,
-            log,
-            &mut published_entry_id,
-        )
+        || !replace_notes_locked(store, next, true, false, undo, log, &mut published_entry_id)
     {
         return MidiNoteUpsertResult::Rejected;
     }

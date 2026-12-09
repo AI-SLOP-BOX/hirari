@@ -65,9 +65,8 @@ pub unsafe extern "C" fn hirari_routing_process_track_fanout(
     {
         return;
     }
-    let source_planes = unsafe {
-        std::slice::from_raw_parts(source_channels, source_channel_count as usize)
-    };
+    let source_planes =
+        unsafe { std::slice::from_raw_parts(source_channels, source_channel_count as usize) };
     let Some(source_left) = source_planes.first().copied() else {
         return;
     };
@@ -195,7 +194,11 @@ pub unsafe extern "C" fn hirari_routing_process_track_fanout(
                     add_pre_fx(
                         destination.bus_context,
                         if processed { send_pdc_left } else { input_left },
-                        if processed { send_pdc_right } else { input_right },
+                        if processed {
+                            send_pdc_right
+                        } else {
+                            input_right
+                        },
                         frames,
                         if processed { 1.0 } else { send_gain },
                     );
@@ -352,7 +355,10 @@ mod tests {
     fn assert_samples_near(actual: &[f32], expected: &[f32]) {
         assert_eq!(actual.len(), expected.len());
         for (actual, expected) in actual.iter().zip(expected) {
-            assert!((actual - expected).abs() <= 1.0e-6, "{actual} != {expected}");
+            assert!(
+                (actual - expected).abs() <= 1.0e-6,
+                "{actual} != {expected}"
+            );
         }
     }
 
@@ -369,7 +375,10 @@ mod tests {
         let mut normal_work_left = [0.3, 0.3, 0.3];
         let mut normal_work_right = [0.4, 0.4, 0.4];
         let bus_work = [bus_work_left.as_mut_ptr(), bus_work_right.as_mut_ptr()];
-        let normal_work = [normal_work_left.as_mut_ptr(), normal_work_right.as_mut_ptr()];
+        let normal_work = [
+            normal_work_left.as_mut_ptr(),
+            normal_work_right.as_mut_ptr(),
+        ];
         let mut bus = BusCapture {
             left: [0.0; 3],
             right: [0.0; 3],

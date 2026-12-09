@@ -16,7 +16,11 @@ impl HostCore {
         }
     }
 
-    pub(crate) fn default_request(&self, log: Option<LogCallback>, log_context: *mut c_void) -> FormatRequest {
+    pub(crate) fn default_request(
+        &self,
+        log: Option<LogCallback>,
+        log_context: *mut c_void,
+    ) -> FormatRequest {
         let fallback = FormatRequest {
             sample_rate: FALLBACK_SAMPLE_RATE,
             buffer_size: FALLBACK_BUFFER_SIZE,
@@ -112,14 +116,7 @@ impl HostCore {
             Some(request) => match request.validate() {
                 Ok(request) => request,
                 Err(error) => {
-                    return self.fail(
-                        error,
-                        state,
-                        last_error,
-                        realtime,
-                        log,
-                        log_context,
-                    )
+                    return self.fail(error, state, last_error, realtime, log, log_context)
                 }
             },
             None => self.default_request(log, log_context),
@@ -167,28 +164,23 @@ impl HostCore {
 
         let dimensions = match self.backend.channel_counts(resolved) {
             Ok(dimensions) => dimensions,
-            Err(error) => {
-                return self.fail(error, state, last_error, realtime, log, log_context)
-            }
+            Err(error) => return self.fail(error, state, last_error, realtime, log, log_context),
         };
         let channels = match channel_map(dimensions.0, dimensions.1) {
             Ok(channels) => channels,
-            Err(error) => {
-                return self.fail(error, state, last_error, realtime, log, log_context)
-            }
+            Err(error) => return self.fail(error, state, last_error, realtime, log, log_context),
         };
 
-        let device = match self.backend.open(
-            request,
-            requested_device,
-            channels,
-            Arc::clone(realtime),
-        ) {
-            Ok(device) => device,
-            Err(error) => {
-                return self.fail(error, state, last_error, realtime, log, log_context)
-            }
-        };
+        let device =
+            match self
+                .backend
+                .open(request, requested_device, channels, Arc::clone(realtime))
+            {
+                Ok(device) => device,
+                Err(error) => {
+                    return self.fail(error, state, last_error, realtime, log, log_context)
+                }
+            };
 
         if let Err(error) = self.backend.start() {
             return self.fail(error, state, last_error, realtime, log, log_context);
@@ -282,25 +274,11 @@ impl HostCore {
         let previous = self.selected_device;
         self.selected_device = device;
         self.stop(state, realtime);
-        if self.start(
-            Some(request),
-            state,
-            last_error,
-            realtime,
-            log,
-            log_context,
-        ) {
+        if self.start(Some(request), state, last_error, realtime, log, log_context) {
             return true;
         }
         self.selected_device = previous;
-        let _ = self.start(
-            Some(request),
-            state,
-            last_error,
-            realtime,
-            log,
-            log_context,
-        );
+        let _ = self.start(Some(request), state, last_error, realtime, log, log_context);
         false
     }
 
@@ -344,7 +322,9 @@ impl HostCore {
     }
 
     pub(crate) fn input_channel_count(&self) -> u32 {
-        self.negotiated.map(|format| format.channels.inputs).unwrap_or(0)
+        self.negotiated
+            .map(|format| format.channels.inputs)
+            .unwrap_or(0)
     }
 
     pub(crate) fn output_channel_count(&self) -> u32 {

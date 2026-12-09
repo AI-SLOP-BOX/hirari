@@ -43,7 +43,7 @@ impl Metronome {
         }
     }
 
-            fn process(
+    fn process(
         &self,
         left: &mut [f32],
         right: &mut [f32],
@@ -300,7 +300,15 @@ mod tests {
         );
 
         let previous = left;
-        metronome.process(&mut left, &mut right, u64::MAX - 1, 48_000.0, 120.0, u64::MAX, 0);
+        metronome.process(
+            &mut left,
+            &mut right,
+            u64::MAX - 1,
+            48_000.0,
+            120.0,
+            u64::MAX,
+            0,
+        );
         assert_eq!(left, previous);
     }
 
@@ -331,13 +339,24 @@ mod tests {
         metronome.process(&mut left, &mut right, 0, 48_000.0, 120.0, 24_000, 72_000);
         // The beat-1 crossing at the block's last sample retriggers a
         // plain (non-accent) click: 1920 - 1 rendered.
-        assert_eq!(unsafe { (*metronome.audio.get()).click_sample_count }, 1_919);
+        assert_eq!(
+            unsafe { (*metronome.audio.get()).click_sample_count },
+            1_919
+        );
 
         // Next block starts mid-beat with no beat crossing at sample 0;
         // the scheduled accent (next barline) must still retrigger.
         let mut one_left = [0.0f32; 1];
         let mut one_right = [0.0f32; 1];
-        metronome.process(&mut one_left, &mut one_right, 24_000, 48_000.0, 120.0, 0, 72_000);
+        metronome.process(
+            &mut one_left,
+            &mut one_right,
+            24_000,
+            48_000.0,
+            120.0,
+            0,
+            72_000,
+        );
         assert_eq!(
             unsafe { (*metronome.audio.get()).click_sample_count },
             (0.04_f32 * 48_000.0) as u32 - 1

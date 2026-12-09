@@ -51,7 +51,10 @@ pub(in crate::region_edit_host) fn normalize_markers(
     Some(ordered)
 }
 
-pub(in crate::region_edit_host) fn same_markers(left: &[HirariWarpMarker], right: &[HirariWarpMarker]) -> bool {
+pub(in crate::region_edit_host) fn same_markers(
+    left: &[HirariWarpMarker],
+    right: &[HirariWarpMarker],
+) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(a, b)| {
             a.source_sample == b.source_sample

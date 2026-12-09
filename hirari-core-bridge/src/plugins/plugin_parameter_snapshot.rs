@@ -1,7 +1,7 @@
 //! Sparse, bounded parameter cache used to replay third-party plugin controls
 //! after an isolated worker restarts.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 const CAPACITY: usize = 4096;
 
@@ -113,4 +113,3 @@ impl Snapshot {
 }
 
 pub type VisitCallback = unsafe extern "C" fn(*mut std::ffi::c_void, u32, f64) -> bool;
-

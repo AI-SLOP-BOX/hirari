@@ -103,7 +103,11 @@ mod tests {
 
     fn rejection(path: &CStr) -> Option<String> {
         let text = unsafe { hirari_plugin_scan_rejection(path.as_ptr()) };
-        (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned())
+        (!text.is_null()).then(|| {
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        })
     }
 
     #[test]

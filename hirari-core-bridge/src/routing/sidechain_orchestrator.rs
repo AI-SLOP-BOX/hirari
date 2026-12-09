@@ -9,8 +9,6 @@ pub enum SidechainTapPointRust {
     PostFader,
 }
 
-
-
 #[derive(Clone, Debug)]
 pub struct SidechainLinkRust {
     pub source_track_id: u32,
@@ -470,11 +468,7 @@ pub unsafe extern "C" fn hirari_sidechain_engine_remove_track(state: *const c_vo
     let Some(engine) = (unsafe { engine_ref(state) }) else {
         return;
     };
-    unsafe {
-        with_control(engine, |gate| {
-            hirari_sidechain_remove_track(gate, track)
-        })
-    };
+    unsafe { with_control(engine, |gate| hirari_sidechain_remove_track(gate, track)) };
 }
 
 #[no_mangle]
@@ -482,9 +476,7 @@ pub unsafe extern "C" fn hirari_sidechain_engine_reset(state: *const c_void) {
     let Some(engine) = (unsafe { engine_ref(state) }) else {
         return;
     };
-    unsafe {
-        with_control(engine, |gate| { hirari_sidechain_reset(gate) })
-    };
+    unsafe { with_control(engine, |gate| hirari_sidechain_reset(gate)) };
 }
 
 #[no_mangle]

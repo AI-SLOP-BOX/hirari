@@ -1,7 +1,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 const FIR: [[f32; 12]; 4] = [
     [
@@ -207,11 +207,12 @@ impl MeterDspState {
 
 #[no_mangle]
 pub extern "C" fn hirari_master_meter_create(sample_rate: f64) -> *mut c_void {
-    let sample_rate = if sample_rate.is_finite() && crate::dsp_limits::is_supported_sample_rate(sample_rate) {
-        sample_rate
-    } else {
-        44_100.0
-    };
+    let sample_rate =
+        if sample_rate.is_finite() && crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+            sample_rate
+        } else {
+            44_100.0
+        };
     Box::into_raw(Box::new(MeterCore {
         dsp: UnsafeCell::new(MeterDspState::new(sample_rate)),
         analysis: crate::analysis_engine::hirari_analysis_engine_create(sample_rate),
@@ -245,11 +246,12 @@ pub unsafe extern "C" fn hirari_master_meter_prepare(state: *mut c_void, sample_
     }
     let core = unsafe { &*state.cast::<MeterCore>() };
     let dsp = unsafe { &mut *core.dsp.get() };
-    dsp.sample_rate = if sample_rate.is_finite() && crate::dsp_limits::is_supported_sample_rate(sample_rate) {
-        sample_rate
-    } else {
-        44_100.0
-    };
+    dsp.sample_rate =
+        if sample_rate.is_finite() && crate::dsp_limits::is_supported_sample_rate(sample_rate) {
+            sample_rate
+        } else {
+            44_100.0
+        };
     dsp.reset();
     unsafe { hirari_master_meter_reset(state) };
 }
@@ -440,8 +442,7 @@ mod loudness_range_tests {
             let total = 48_000 * seconds;
             let samples: Vec<f32> = (0..total)
                 .map(|i| {
-                    amplitude
-                        * ((2.0 * std::f32::consts::PI * 1_000.0 * i as f32) / 48_000.0).sin()
+                    amplitude * ((2.0 * std::f32::consts::PI * 1_000.0 * i as f32) / 48_000.0).sin()
                 })
                 .collect();
             for chunk in samples.chunks(512) {
@@ -477,11 +478,17 @@ mod loudness_range_tests {
         let meter = Meter::new();
         // No audio yet: no history, no invented range.
         assert_eq!(meter.range(), None);
-        assert_eq!(unsafe { hirari_master_meter_loudness_range(std::ptr::null()) }, None);
+        assert_eq!(
+            unsafe { hirari_master_meter_loudness_range(std::ptr::null()) },
+            None
+        );
 
         meter.feed_programme();
         let range = meter.range().expect("range after programme audio");
-        assert!(range.is_finite() && (0.0..=70.0).contains(&range), "got {range}");
+        assert!(
+            range.is_finite() && (0.0..=70.0).contains(&range),
+            "got {range}"
+        );
         assert!(range > 4.0 && range < 12.0, "got {range}");
 
         // The meter reset lifecycle (also run by prepare) clears the
@@ -491,13 +498,24 @@ mod loudness_range_tests {
         // previous programme's loudness across a seek/stop).
         let mut stats = [0.0f32; 4];
         unsafe { hirari_master_meter_analysis_stats(meter.0, stats.as_mut_ptr()) };
-        assert!(stats[2] > -70.0 && stats[1] > -70.0, "stats before reset: {stats:?}");
+        assert!(
+            stats[2] > -70.0 && stats[1] > -70.0,
+            "stats before reset: {stats:?}"
+        );
         unsafe { hirari_master_meter_reset(meter.0) };
         assert_eq!(meter.range(), None);
         unsafe { hirari_master_meter_analysis_stats(meter.0, stats.as_mut_ptr()) };
-        assert_eq!(stats, [-70.0, -70.0, -70.0, -100.0], "analysis stats after reset");
+        assert_eq!(
+            stats,
+            [-70.0, -70.0, -70.0, -100.0],
+            "analysis stats after reset"
+        );
         meter.feed_programme();
-        assert!(meter.range().is_some_and(|r| r > 4.0), "got {:?}", meter.range());
+        assert!(
+            meter.range().is_some_and(|r| r > 4.0),
+            "got {:?}",
+            meter.range()
+        );
     }
 
     #[test]
@@ -509,4 +527,3 @@ mod loudness_range_tests {
         assert_eq!(meter.range(), None);
     }
 }
-

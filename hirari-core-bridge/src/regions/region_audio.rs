@@ -41,8 +41,7 @@ pub unsafe extern "C" fn hirari_float_buffer_len(buffer: *const c_void) -> usize
 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_float_buffer_data(buffer: *const c_void) -> *const f32 {
-    unsafe { buffer.cast::<FloatBuffer>().as_ref() }
-        .map_or(ptr::null(), |buffer| buffer.0.as_ptr())
+    unsafe { buffer.cast::<FloatBuffer>().as_ref() }.map_or(ptr::null(), |buffer| buffer.0.as_ptr())
 }
 
 #[no_mangle]
@@ -53,7 +52,11 @@ pub unsafe extern "C" fn hirari_float_buffer_destroy(buffer: *mut c_void) {
 }
 
 fn finite(value: f32) -> f32 {
-    if value.is_finite() { value } else { 0.0 }
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
 }
 
 /// A native audio buffer retained for the duration of one call or one cache
@@ -84,8 +87,14 @@ impl RetainedAudio {
         let view = self.ops.audio_view?;
         let mut pointers = vec![ptr::null(); channels as usize];
         let mut written_samples = 0u64;
-        if unsafe { view(self.handle, pointers.as_mut_ptr(), pointers.len(), &mut written_samples) }
-            != channels
+        if unsafe {
+            view(
+                self.handle,
+                pointers.as_mut_ptr(),
+                pointers.len(),
+                &mut written_samples,
+            )
+        } != channels
         {
             return None;
         }
@@ -131,13 +140,7 @@ fn decode(ops: &HirariRegionHostOps, path: &[u8]) -> Option<(RetainedAudio, f64)
     // owned handle so the region can read it through the host callbacks.
     let (handle, sample_rate, _channels, _frames) =
         crate::audio_import_cache::import_audio_file(path)?;
-    Some((
-        RetainedAudio {
-            ops: *ops,
-            handle,
-        },
-        sample_rate,
-    ))
+    Some((RetainedAudio { ops: *ops, handle }, sample_rate))
 }
 
 fn opened_region(
@@ -439,7 +442,8 @@ pub(crate) fn queue_region_waveform(host: *mut c_void, track_id: u32, region_id:
         return 0;
     }
     crate::async_snapshots::queue_waveform_snapshot(move || {
-        let Some(audio) = audio.or_else(|| decode(&ops, path.as_deref()?).map(|(audio, _)| audio)) else {
+        let Some(audio) = audio.or_else(|| decode(&ops, path.as_deref()?).map(|(audio, _)| audio))
+        else {
             return Vec::new();
         };
         let Some((channels, samples, pointers)) = audio.view() else {

@@ -230,8 +230,6 @@ mod normalization_tests {
         assert_eq!(result[2].transient, 1);
         unsafe { super::hirari_free_warp_markers(normalized, count) };
         assert_eq!(markers.len(), 6, "input must not be modified in place");
-
-
     }
     /// Pins the contract the C++ caller depends on: the transform keeps every
     /// marker it returns in strictly increasing order, and drops anything it
@@ -242,13 +240,31 @@ mod normalization_tests {
     #[test]
     fn normalization_drops_only_invalid_markers_and_reports_the_count() {
         let valid = [
-            HirariWarpMarker { source_sample: 0, timeline_sample: 0, transient: 0 },
-            HirariWarpMarker { source_sample: 512, timeline_sample: 512, transient: 1 },
-            HirariWarpMarker { source_sample: 1024, timeline_sample: 1024, transient: 0 },
+            HirariWarpMarker {
+                source_sample: 0,
+                timeline_sample: 0,
+                transient: 0,
+            },
+            HirariWarpMarker {
+                source_sample: 512,
+                timeline_sample: 512,
+                transient: 1,
+            },
+            HirariWarpMarker {
+                source_sample: 1024,
+                timeline_sample: 1024,
+                transient: 0,
+            },
         ];
         let mut count = 0usize;
         let out = unsafe {
-            hirari_region_normalize_warp_markers(valid.as_ptr(), valid.len(), 4096, 4096, &mut count)
+            hirari_region_normalize_warp_markers(
+                valid.as_ptr(),
+                valid.len(),
+                4096,
+                4096,
+                &mut count,
+            )
         };
         assert_eq!(count, 3);
         unsafe { super::hirari_free_warp_markers(out, count) };
@@ -257,20 +273,39 @@ mod normalization_tests {
         // caller accepts exactly this case by comparing counts, so the output
         // order, and not just the count, is the contract that matters here.
         let unordered = [
-            HirariWarpMarker { source_sample: 0, timeline_sample: 0, transient: 0 },
-            HirariWarpMarker { source_sample: 1024, timeline_sample: 1024, transient: 0 },
-            HirariWarpMarker { source_sample: 512, timeline_sample: 512, transient: 0 },
+            HirariWarpMarker {
+                source_sample: 0,
+                timeline_sample: 0,
+                transient: 0,
+            },
+            HirariWarpMarker {
+                source_sample: 1024,
+                timeline_sample: 1024,
+                transient: 0,
+            },
+            HirariWarpMarker {
+                source_sample: 512,
+                timeline_sample: 512,
+                transient: 0,
+            },
         ];
         let mut reordered = 0usize;
         let out = unsafe {
             hirari_region_normalize_warp_markers(
-                unordered.as_ptr(), unordered.len(), 4096, 4096, &mut reordered,
+                unordered.as_ptr(),
+                unordered.len(),
+                4096,
+                4096,
+                &mut reordered,
             )
         };
         assert_eq!(reordered, 3);
         let ordered = unsafe { std::slice::from_raw_parts(out, reordered) };
         assert_eq!(
-            ordered.iter().map(|m| m.timeline_sample).collect::<Vec<_>>(),
+            ordered
+                .iter()
+                .map(|m| m.timeline_sample)
+                .collect::<Vec<_>>(),
             vec![0, 512, 1024],
             "the output is sorted even though nothing was dropped"
         );
@@ -279,25 +314,49 @@ mod normalization_tests {
         // A marker that duplicates its predecessor is not strictly increasing
         // and is the case that actually changes the count.
         let duplicate = [
-            HirariWarpMarker { source_sample: 0, timeline_sample: 0, transient: 0 },
-            HirariWarpMarker { source_sample: 1024, timeline_sample: 1024, transient: 0 },
-            HirariWarpMarker { source_sample: 1024, timeline_sample: 1024, transient: 0 },
+            HirariWarpMarker {
+                source_sample: 0,
+                timeline_sample: 0,
+                transient: 0,
+            },
+            HirariWarpMarker {
+                source_sample: 1024,
+                timeline_sample: 1024,
+                transient: 0,
+            },
+            HirariWarpMarker {
+                source_sample: 1024,
+                timeline_sample: 1024,
+                transient: 0,
+            },
         ];
         let mut dropped = 0usize;
         let out = unsafe {
             hirari_region_normalize_warp_markers(
-                duplicate.as_ptr(), duplicate.len(), 4096, 4096, &mut dropped,
+                duplicate.as_ptr(),
+                duplicate.len(),
+                4096,
+                4096,
+                &mut dropped,
             )
         };
         assert_eq!(dropped, 2, "one marker must be dropped, changing the count");
         unsafe { super::hirari_free_warp_markers(out, dropped) };
 
         // Beyond the timeline bound.
-        let out_of_range = [HirariWarpMarker { source_sample: 0, timeline_sample: 999, transient: 0 }];
+        let out_of_range = [HirariWarpMarker {
+            source_sample: 0,
+            timeline_sample: 999,
+            transient: 0,
+        }];
         let mut rejected = 0usize;
         let out = unsafe {
             hirari_region_normalize_warp_markers(
-                out_of_range.as_ptr(), out_of_range.len(), 4096, 100, &mut rejected,
+                out_of_range.as_ptr(),
+                out_of_range.len(),
+                4096,
+                100,
+                &mut rejected,
             )
         };
         assert_eq!(rejected, 0, "the out-of-range marker must be dropped");

@@ -81,13 +81,7 @@ impl AudioHandle {
         // the host only frees the handle when this guard goes out of scope.
         let (handle, sample_rate, _channels, _frames) =
             crate::audio_import_cache::import_audio_file(path)?;
-        Some((
-            Self {
-                ops: *ops,
-                handle,
-            },
-            sample_rate,
-        ))
+        Some((Self { ops: *ops, handle }, sample_rate))
     }
 
     /// Hands the buffer to the native region. The host takes ownership.
@@ -283,4 +277,3 @@ pub unsafe extern "C" fn hirari_region_jobs_shutdown_for_host(host: *mut c_void)
 #[cfg(test)]
 #[path = "region_jobs_tests.rs"]
 mod tests;
-

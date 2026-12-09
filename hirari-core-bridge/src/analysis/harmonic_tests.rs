@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use crate::harmonic::*;
     use crate::harmonic::ScaleType;
+    use crate::harmonic::*;
 
     #[test]
     fn chord_track_following_moves_notes_to_nearest_chord_tones() {

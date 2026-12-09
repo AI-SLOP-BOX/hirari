@@ -152,9 +152,7 @@ pub unsafe extern "C" fn hirari_sidechain_publication_gate_begin_control(gate: *
         return;
     };
     gate.control_mutation.store(true, Ordering::SeqCst);
-    while gate.audio_publishing.load(Ordering::SeqCst)
-        || gate.readers.load(Ordering::SeqCst) != 0
-    {
+    while gate.audio_publishing.load(Ordering::SeqCst) || gate.readers.load(Ordering::SeqCst) != 0 {
         std::thread::yield_now();
     }
 }
@@ -182,9 +180,7 @@ pub unsafe extern "C" fn hirari_sidechain_publication_gate_try_begin_audio(
     {
         return false;
     }
-    if gate.control_mutation.load(Ordering::SeqCst)
-        || gate.readers.load(Ordering::SeqCst) != 0
-    {
+    if gate.control_mutation.load(Ordering::SeqCst) || gate.readers.load(Ordering::SeqCst) != 0 {
         gate.audio_publishing.store(false, Ordering::SeqCst);
         return false;
     }
@@ -261,10 +257,9 @@ pub unsafe extern "C" fn hirari_sidechain_register_link(
     let next = 1 - active.min(1);
     // SAFETY: Control mutation excludes audio publishers/readers; source slices
     // are supplied by the caller for the declared frame count.
-    let (Some(left), Some(right)) = (
-        unsafe { &mut *slot.buffers[next * 2].get() },
-        unsafe { &mut *slot.buffers[next * 2 + 1].get() },
-    ) else {
+    let (Some(left), Some(right)) = (unsafe { &mut *slot.buffers[next * 2].get() }, unsafe {
+        &mut *slot.buffers[next * 2 + 1].get()
+    }) else {
         return false;
     };
     let frames = frames as usize;
@@ -274,13 +269,19 @@ pub unsafe extern "C" fn hirari_sidechain_register_link(
     }
     clear_tail(left, frames);
     clear_tail(right, frames);
-    let generation = slot.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let generation = slot
+        .generation
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
     slot.source_track.store(source_track, Ordering::Relaxed);
-    slot.level_bits.store(level.max(0.0).to_bits(), Ordering::Relaxed);
+    slot.level_bits
+        .store(level.max(0.0).to_bits(), Ordering::Relaxed);
     slot.tap_point.store(tap_point, Ordering::Relaxed);
     slot.source_frames.store(frames as u32, Ordering::Relaxed);
-    slot.source_sample_rate.store(sample_rate, Ordering::Relaxed);
-    slot.source_generation.store(source_generation, Ordering::Relaxed);
+    slot.source_sample_rate
+        .store(sample_rate, Ordering::Relaxed);
+    slot.source_generation
+        .store(source_generation, Ordering::Relaxed);
     slot.owned_frames[next].store(frames as u32, Ordering::Relaxed);
     slot.owned_sample_rates[next].store(sample_rate, Ordering::Relaxed);
     slot.owned_source_generations[next].store(source_generation, Ordering::Relaxed);
@@ -336,21 +337,26 @@ pub unsafe extern "C" fn hirari_sidechain_register_silent_link(
     let active = slot.published_buffer.load(Ordering::Relaxed) as usize;
     let next = 1 - active.min(1);
     // SAFETY: Control mutation excludes all buffer readers and writers.
-    let (Some(left), Some(right)) = (
-        unsafe { &mut *slot.buffers[next * 2].get() },
-        unsafe { &mut *slot.buffers[next * 2 + 1].get() },
-    ) else {
+    let (Some(left), Some(right)) = (unsafe { &mut *slot.buffers[next * 2].get() }, unsafe {
+        &mut *slot.buffers[next * 2 + 1].get()
+    }) else {
         return false;
     };
     left.fill(0.0);
     right.fill(0.0);
-    let generation = slot.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let generation = slot
+        .generation
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
     slot.source_track.store(source_track, Ordering::Relaxed);
-    slot.level_bits.store(level.max(0.0).to_bits(), Ordering::Relaxed);
+    slot.level_bits
+        .store(level.max(0.0).to_bits(), Ordering::Relaxed);
     slot.tap_point.store(tap_point, Ordering::Relaxed);
     slot.source_frames.store(frames, Ordering::Relaxed);
-    slot.source_sample_rate.store(sample_rate, Ordering::Relaxed);
-    slot.source_generation.store(source_generation, Ordering::Relaxed);
+    slot.source_sample_rate
+        .store(sample_rate, Ordering::Relaxed);
+    slot.source_generation
+        .store(source_generation, Ordering::Relaxed);
     slot.owned_frames[next].store(frames, Ordering::Relaxed);
     slot.owned_sample_rates[next].store(sample_rate, Ordering::Relaxed);
     slot.owned_source_generations[next].store(source_generation, Ordering::Relaxed);
@@ -440,7 +446,11 @@ pub unsafe extern "C" fn hirari_sidechain_copy_link(
         return 0;
     };
     let key = sidechain_key(destination_track, plugin_index);
-    let Some(slot) = runtime.slots.iter().find(|slot| slot.key.load(Ordering::Acquire) == key) else {
+    let Some(slot) = runtime
+        .slots
+        .iter()
+        .find(|slot| slot.key.load(Ordering::Acquire) == key)
+    else {
         return 0;
     };
     let active = slot.published_buffer.load(Ordering::Acquire) as usize;
@@ -449,10 +459,9 @@ pub unsafe extern "C" fn hirari_sidechain_copy_link(
     }
     // SAFETY: Reader gate prevents a writer from rotating/replacing storage
     // until both channel copies and metadata reads have completed.
-    let (Some(left), Some(right)) = (
-        unsafe { &*slot.buffers[active * 2].get() },
-        unsafe { &*slot.buffers[active * 2 + 1].get() },
-    ) else {
+    let (Some(left), Some(right)) = (unsafe { &*slot.buffers[active * 2].get() }, unsafe {
+        &*slot.buffers[active * 2 + 1].get()
+    }) else {
         return 0;
     };
     let frames = slot.owned_frames[active].load(Ordering::Relaxed) as usize;
@@ -484,12 +493,18 @@ pub unsafe extern "C" fn hirari_sidechain_refresh_source(
     sample_rate: u32,
     source_generation: u64,
 ) -> bool {
-    if left.is_null() || right.is_null() || frames == 0 || frames as usize > SIDECHAIN_BLOCK
-        || sample_rate == 0 || source_generation == 0
+    if left.is_null()
+        || right.is_null()
+        || frames == 0
+        || frames as usize > SIDECHAIN_BLOCK
+        || sample_rate == 0
+        || source_generation == 0
     {
         return false;
     }
-    let Some(runtime) = (unsafe { gate_ref(state) }) else { return false };
+    let Some(runtime) = (unsafe { gate_ref(state) }) else {
+        return false;
+    };
     let mut refreshed = false;
     for slot in &runtime.slots {
         if slot.key.load(Ordering::Acquire) == EMPTY_SIDECHAIN_KEY
@@ -500,14 +515,17 @@ pub unsafe extern "C" fn hirari_sidechain_refresh_source(
         {
             continue;
         }
-        if !slot.ensure_buffers() { continue }
+        if !slot.ensure_buffers() {
+            continue;
+        }
         let active = slot.published_buffer.load(Ordering::Relaxed) as usize;
         let next = 1 - active.min(1);
         // SAFETY: Caller holds the control mutation gate.
-        let (Some(target_left), Some(target_right)) = (
-            unsafe { &mut *slot.buffers[next * 2].get() },
-            unsafe { &mut *slot.buffers[next * 2 + 1].get() },
-        ) else {
+        let (Some(target_left), Some(target_right)) =
+            (unsafe { &mut *slot.buffers[next * 2].get() }, unsafe {
+                &mut *slot.buffers[next * 2 + 1].get()
+            })
+        else {
             continue;
         };
         let frames = frames as usize;
@@ -517,7 +535,10 @@ pub unsafe extern "C" fn hirari_sidechain_refresh_source(
         }
         clear_tail(target_left, frames);
         clear_tail(target_right, frames);
-        let generation = slot.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let generation = slot
+            .generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         slot.owned_frames[next].store(frames as u32, Ordering::Relaxed);
         slot.owned_sample_rates[next].store(sample_rate, Ordering::Relaxed);
         slot.owned_source_generations[next].store(source_generation, Ordering::Relaxed);
@@ -557,9 +578,16 @@ pub unsafe extern "C" fn hirari_sidechain_publish_source(
     sample_rate: u32,
     source_generation: u64,
 ) {
-    if [pre_left, pre_right, post_left, post_right, fader_left, fader_right]
-        .iter()
-        .any(|pointer| pointer.is_null())
+    if [
+        pre_left,
+        pre_right,
+        post_left,
+        post_right,
+        fader_left,
+        fader_right,
+    ]
+    .iter()
+    .any(|pointer| pointer.is_null())
         || frames == 0
         || frames as usize > SIDECHAIN_BLOCK
         || sample_rate == 0
@@ -567,7 +595,9 @@ pub unsafe extern "C" fn hirari_sidechain_publish_source(
     {
         return;
     }
-    let Some(runtime) = (unsafe { gate_ref(state) }) else { return };
+    let Some(runtime) = (unsafe { gate_ref(state) }) else {
+        return;
+    };
     for slot in &runtime.slots {
         if slot.key.load(Ordering::Acquire) == EMPTY_SIDECHAIN_KEY
             || slot.source_track.load(Ordering::Relaxed) != source_track
@@ -578,10 +608,11 @@ pub unsafe extern "C" fn hirari_sidechain_publish_source(
         let active = slot.published_buffer.load(Ordering::Relaxed) as usize;
         let next = 1 - active.min(1);
         // Audio publication never allocates; registration provisions all buffers.
-        let (Some(target_left), Some(target_right)) = (
-            unsafe { &mut *slot.buffers[next * 2].get() },
-            unsafe { &mut *slot.buffers[next * 2 + 1].get() },
-        ) else {
+        let (Some(target_left), Some(target_right)) =
+            (unsafe { &mut *slot.buffers[next * 2].get() }, unsafe {
+                &mut *slot.buffers[next * 2 + 1].get()
+            })
+        else {
             continue;
         };
         let (source_left, source_right) = match slot.tap_point.load(Ordering::Relaxed) {
@@ -597,14 +628,19 @@ pub unsafe extern "C" fn hirari_sidechain_publish_source(
         }
         clear_tail(target_left, frames);
         clear_tail(target_right, frames);
-        let generation = slot.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let generation = slot
+            .generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         slot.owned_frames[next].store(frames as u32, Ordering::Relaxed);
         slot.owned_sample_rates[next].store(sample_rate, Ordering::Relaxed);
         slot.owned_source_generations[next].store(source_generation, Ordering::Relaxed);
         slot.owned_generations[next].store(generation, Ordering::Relaxed);
         slot.source_frames.store(frames as u32, Ordering::Relaxed);
-        slot.source_sample_rate.store(sample_rate, Ordering::Relaxed);
-        slot.source_generation.store(source_generation, Ordering::Relaxed);
+        slot.source_sample_rate
+            .store(sample_rate, Ordering::Relaxed);
+        slot.source_generation
+            .store(source_generation, Ordering::Relaxed);
         slot.published_buffer.store(next as u32, Ordering::Release);
     }
 }
@@ -637,22 +673,26 @@ pub unsafe extern "C" fn hirari_sidechain_capture_track(
         let key = slot.key.load(Ordering::Acquire);
         let destination = (key >> 32) as u32;
         let source = slot.source_track.load(Ordering::Relaxed);
-        if key == EMPTY_SIDECHAIN_KEY || (destination != track && source != track)
+        if key == EMPTY_SIDECHAIN_KEY
+            || (destination != track && source != track)
             || !slot.owned.load(Ordering::Relaxed)
         {
             continue;
         }
         let active = slot.published_buffer.load(Ordering::Relaxed) as usize;
-        if active > 1 { continue }
+        if active > 1 {
+            continue;
+        }
         // SAFETY: Caller holds the control mutation gate throughout capture.
-        let (Some(left), Some(right)) = (
-            unsafe { &*slot.buffers[active * 2].get() },
-            unsafe { &*slot.buffers[active * 2 + 1].get() },
-        ) else {
+        let (Some(left), Some(right)) = (unsafe { &*slot.buffers[active * 2].get() }, unsafe {
+            &*slot.buffers[active * 2 + 1].get()
+        }) else {
             continue;
         };
         let frames = slot.owned_frames[active].load(Ordering::Relaxed);
-        if frames == 0 || frames as usize > SIDECHAIN_BLOCK { continue }
+        if frames == 0 || frames as usize > SIDECHAIN_BLOCK {
+            continue;
+        }
         let plugin_index = key as u32;
         let level = f32::from_bits(slot.level_bits.load(Ordering::Relaxed));
         let tap = slot.tap_point.load(Ordering::Relaxed);

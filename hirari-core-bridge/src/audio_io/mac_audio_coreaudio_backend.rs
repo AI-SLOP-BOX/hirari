@@ -124,7 +124,9 @@ impl CoreAudioBackend {
 
     unsafe fn clear_realtime(realtime: &RealtimeState) {
         realtime.unit.store(ptr::null_mut(), Ordering::Release);
-        realtime.input_buffer.store(ptr::null_mut(), Ordering::Release);
+        realtime
+            .input_buffer
+            .store(ptr::null_mut(), Ordering::Release);
         realtime.input_buffer_frames.store(0, Ordering::Release);
         realtime.running.store(false, Ordering::Release);
     }
@@ -235,7 +237,9 @@ impl CoreAudioBackend {
         realtime
             .buffer_size
             .store(request.buffer_size, Ordering::Release);
-        realtime.unit.store(unit.cast::<c_void>(), Ordering::Release);
+        realtime
+            .unit
+            .store(unit.cast::<c_void>(), Ordering::Release);
 
         let maximum_frames = request.buffer_size;
         let status = au_set(
@@ -270,12 +274,8 @@ impl CoreAudioBackend {
         }
         self.initialized = true;
 
-        let io_latency = self.io_latency_seconds(
-            device,
-            unit,
-            request.sample_rate,
-            request.buffer_size,
-        );
+        let io_latency =
+            self.io_latency_seconds(device, unit, request.sample_rate, request.buffer_size);
         realtime.set_io_latency_secs(io_latency);
 
         let address = property_address(
@@ -321,8 +321,7 @@ impl Drop for CoreAudioBackend {
                 self.default_device_listener_installed = false;
             }
         }
-        self.default_input_changed
-            .store(false, Ordering::Release);
+        self.default_input_changed.store(false, Ordering::Release);
         if self.default_input_listener_installed {
             unsafe {
                 let address = property_address(

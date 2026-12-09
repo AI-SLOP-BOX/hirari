@@ -6,14 +6,19 @@
 //! maps that snapshot onto the encoder types. Every field rule - catalogue
 //! bounds, little-endian plug-in ids, store materialisation - lives here.
 
-use crate::ffi::{NativeAutomationPoint, NativeBlob, NativeNoteAnchor, NativeNoteSegment, NativePluginAutomationLane, NativeProcessingStep, NativeProjectState, NativeRangeEdit, NativeRegionState, NativeRouteState, NativeSidechainState, NativeTempoEventState, NativeTrackState, NativeWarpMarker, };
+use crate::audio_note_curve::HirariAudioNoteAnchor;
+use crate::ffi::{
+    NativeAutomationPoint, NativeBlob, NativeNoteAnchor, NativeNoteSegment,
+    NativePluginAutomationLane, NativeProcessingStep, NativeProjectState, NativeRangeEdit,
+    NativeRegionState, NativeRouteState, NativeSidechainState, NativeTempoEventState,
+    NativeTrackState, NativeWarpMarker,
+};
 use crate::project_layout::{
-    HirariLayoutAutomationPoint, HirariLayoutByteBlock, HirariLayoutPluginLane,
-    HirariLayoutRegion, HirariLayoutString, HirariLayoutTrack, HirariProjectLayoutSnapshot,
+    HirariLayoutAutomationPoint, HirariLayoutByteBlock, HirariLayoutPluginLane, HirariLayoutRegion,
+    HirariLayoutString, HirariLayoutTrack, HirariProjectLayoutSnapshot,
 };
 use crate::region_processing_history::{HirariEventStepView, HirariRegionProcessingHistoryStore};
 use crate::vari_audio::{HirariAudioNoteSegment, HirariRegionVariAudioStore};
-use crate::audio_note_curve::HirariAudioNoteAnchor;
 use std::ffi::c_void;
 
 // Default-projects stay at v42; `build_state`/`save_state` force v43
@@ -82,9 +87,7 @@ fn plugin_automation(lanes: &[HirariLayoutPluginLane]) -> Option<Vec<NativePlugi
     Some(out)
 }
 
-unsafe fn region_notes(
-    store: *const HirariRegionVariAudioStore,
-) -> Option<Vec<NativeNoteSegment>> {
+unsafe fn region_notes(store: *const HirariRegionVariAudioStore) -> Option<Vec<NativeNoteSegment>> {
     if store.is_null() {
         return Some(Vec::new());
     }
@@ -288,7 +291,10 @@ fn track_state(track: &HirariLayoutTrack) -> Option<NativeTrackState> {
     for path in sandbox_paths {
         sandboxed_paths.push(layout_string(*path)?);
     }
-    let sandbox_states = slice_of(track.sandbox_plugin_states, track.sandbox_plugin_state_count)?;
+    let sandbox_states = slice_of(
+        track.sandbox_plugin_states,
+        track.sandbox_plugin_state_count,
+    )?;
     let gui_states = slice_of(track.plugin_gui_states, track.plugin_gui_state_count)?;
     let lanes = slice_of(track.plugin_automation, track.plugin_automation_count)?;
     Some(NativeTrackState {
@@ -325,7 +331,10 @@ fn track_state(track: &HirariLayoutTrack) -> Option<NativeTrackState> {
 fn project_routes(routing_state: *const c_void) -> Option<Vec<NativeRouteState>> {
     let mut count = 0usize;
     let records = unsafe {
-        crate::routing_engine_core::hirari_routing_engine_copy_connections(routing_state, &mut count)
+        crate::routing_engine_core::hirari_routing_engine_copy_connections(
+            routing_state,
+            &mut count,
+        )
     };
     let slice = slice_of(records, count)?;
     let routes = slice

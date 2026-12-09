@@ -59,9 +59,7 @@ impl Job {
             JobKind::Align { reference, targets } => std::iter::once(reference.key())
                 .chain(targets.iter().map(CapturedRegion::key))
                 .collect(),
-            JobKind::Quantize { targets, .. } => {
-                targets.iter().map(CapturedRegion::key).collect()
-            }
+            JobKind::Quantize { targets, .. } => targets.iter().map(CapturedRegion::key).collect(),
         }
     }
 }
@@ -149,7 +147,10 @@ pub(in crate::region_time_jobs) fn capture_region(
     })
 }
 
-pub(in crate::region_time_jobs) fn audio_matches(state: &HirariRegionState, view: &AudioView) -> bool {
+pub(in crate::region_time_jobs) fn audio_matches(
+    state: &HirariRegionState,
+    view: &AudioView,
+) -> bool {
     let span = region_span(state);
     span <= view.samples
         && state.source_offset <= view.samples
@@ -157,7 +158,11 @@ pub(in crate::region_time_jobs) fn audio_matches(state: &HirariRegionState, view
         && (1..=MAX_CHANNELS).contains(&view.channel_count)
 }
 
-pub(in crate::region_time_jobs) fn alignable(state: &HirariRegionState, view: &AudioView, expected_length: u64) -> bool {
+pub(in crate::region_time_jobs) fn alignable(
+    state: &HirariRegionState,
+    view: &AudioView,
+    expected_length: u64,
+) -> bool {
     let span = region_span(state);
     !state.locked
         && !state.reverse
@@ -308,15 +313,20 @@ pub(in crate::region_time_jobs) fn align_with(
     false
 }
 
-pub(in crate::region_time_jobs) fn tempo_snapshot(state: *mut c_void) -> Vec<HirariAudioQuantizerTempoEvent> {
+pub(in crate::region_time_jobs) fn tempo_snapshot(
+    state: *mut c_void,
+) -> Vec<HirariAudioQuantizerTempoEvent> {
     if state.is_null() {
         return Vec::new();
     }
-    let mut events =
-        vec![HirariAudioQuantizerTempoEvent::default(); unsafe { hirari_tempo_map_get_event_count(state) }];
+    let mut events = vec![
+        HirariAudioQuantizerTempoEvent::default();
+        unsafe { hirari_tempo_map_get_event_count(state) }
+    ];
     loop {
-        let count =
-            unsafe { hirari_tempo_map_copy_events(state, events.as_mut_ptr().cast(), events.len()) };
+        let count = unsafe {
+            hirari_tempo_map_copy_events(state, events.as_mut_ptr().cast(), events.len())
+        };
         if count <= events.len() {
             events.resize(count, HirariAudioQuantizerTempoEvent::default());
             return events;
@@ -325,7 +335,10 @@ pub(in crate::region_time_jobs) fn tempo_snapshot(state: *mut c_void) -> Vec<Hir
     }
 }
 
-pub(in crate::region_time_jobs) fn list_track_ids(ops: &HirariRegionHostOps, host: *mut c_void) -> Option<Vec<u32>> {
+pub(in crate::region_time_jobs) fn list_track_ids(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+) -> Option<Vec<u32>> {
     let list = ops.list_tracks?;
     let count = unsafe { list(host, ptr::null_mut(), 0) };
     let mut ids = vec![0_u32; count];
@@ -387,8 +400,7 @@ pub(in crate::region_time_jobs) fn collect_quantize_targets(
                     continue;
                 }
             }
-            let Some(captured) =
-                capture_region(ops, host, candidate_track, candidate_region)
+            let Some(captured) = capture_region(ops, host, candidate_track, candidate_region)
             else {
                 // A group region without decoded audio is outside the job, the
                 // same way the engine used to skip it before validation.
@@ -521,9 +533,9 @@ fn quantize_with_mode(
             || (groove_length_beats.is_finite()
                 && groove_length_beats > groove_points.last().unwrap().tick_beats);
         if !valid_length
-            || groove_points.iter().any(|point| {
-                !point.tick_beats.is_finite() || !point.offset_beats.is_finite()
-            })
+            || groove_points
+                .iter()
+                .any(|point| !point.tick_beats.is_finite() || !point.offset_beats.is_finite())
             || !groove_points
                 .windows(2)
                 .all(|pair| pair[0].tick_beats < pair[1].tick_beats)
@@ -632,11 +644,18 @@ pub(in crate::region_time_jobs) fn lookup_job(
     jobs.get(&(host as usize, key)).cloned()
 }
 
-pub(in crate::region_time_jobs) fn status_of(registry: &'static Registry, host: *mut c_void, key: u64) -> u8 {
+pub(in crate::region_time_jobs) fn status_of(
+    registry: &'static Registry,
+    host: *mut c_void,
+    key: u64,
+) -> u8 {
     lookup_job(registry, host, key).map_or(0, |job| job.status())
 }
 
-pub(in crate::region_time_jobs) fn undo_locked(ops: &HirariRegionHostOps, host: *mut c_void) -> bool {
+pub(in crate::region_time_jobs) fn undo_locked(
+    ops: &HirariRegionHostOps,
+    host: *mut c_void,
+) -> bool {
     let Some(state) = ops.undo_state.map(|f| unsafe { f(host) }) else {
         return false;
     };
@@ -743,13 +762,7 @@ pub(in crate::region_time_jobs) fn align_finalize(
     let Some(job) = lookup_job(alignment_registry(), host, region_key(track_id, region_id)) else {
         return false;
     };
-    finalize_common(
-        &job,
-        ops,
-        host,
-        b"Align Audio Regions to Reference\0",
-        true,
-    )
+    finalize_common(&job, ops, host, b"Align Audio Regions to Reference\0", true)
 }
 
 pub(in crate::region_time_jobs) fn quantize_finalize(
@@ -787,9 +800,14 @@ pub(in crate::region_time_jobs) fn quantize_finalize(
     if (current_bpm - base_tempo).abs() > 1.0e-9
         || (current_rate - sample_rate).abs() > 1.0e-9
         || current_events.len() != tempo_events.len()
-        || !current_events.iter().zip(tempo_events).all(|(left, right)| {
-            left.sample_pos == right.sample_pos && left.bpm == right.bpm && left.ramp == right.ramp
-        })
+        || !current_events
+            .iter()
+            .zip(tempo_events)
+            .all(|(left, right)| {
+                left.sample_pos == right.sample_pos
+                    && left.bpm == right.bpm
+                    && left.ramp == right.ramp
+            })
     {
         job.status.store(STATUS_FAILED, Ordering::Release);
         return false;

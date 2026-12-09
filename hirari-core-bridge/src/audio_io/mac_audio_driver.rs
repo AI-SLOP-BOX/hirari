@@ -203,7 +203,11 @@ pub fn split_frames(frames: u32, max_chunk: u32) -> FrameChunks {
     FrameChunks {
         offset: 0,
         remaining: frames,
-        max_chunk: if max_chunk == 0 { frames.max(1) } else { max_chunk },
+        max_chunk: if max_chunk == 0 {
+            frames.max(1)
+        } else {
+            max_chunk
+        },
     }
 }
 
@@ -420,12 +424,7 @@ pub trait AudioBackend: Send {
 mod host_core;
 pub(crate) use host_core::*;
 
-fn log_message(
-    log: Option<LogCallback>,
-    context: *mut c_void,
-    level: u32,
-    message: &str,
-) {
+fn log_message(log: Option<LogCallback>, context: *mut c_void, level: u32, message: &str) {
     let Some(log) = log else { return };
     let Ok(message) = CString::new(message) else {
         return;
@@ -467,7 +466,11 @@ unsafe impl Send for MacAudioHost {}
 unsafe impl Sync for MacAudioHost {}
 
 impl MacAudioHost {
-    fn new(backend: Box<dyn AudioBackend>, log: Option<LogCallback>, log_context: *mut c_void) -> Self {
+    fn new(
+        backend: Box<dyn AudioBackend>,
+        log: Option<LogCallback>,
+        log_context: *mut c_void,
+    ) -> Self {
         Self {
             core: Mutex::new(HostCore::new(backend)),
             state: AtomicU8::new(STATE_UNAVAILABLE),
@@ -479,7 +482,9 @@ impl MacAudioHost {
     }
 
     fn lock_core(&self) -> std::sync::MutexGuard<'_, HostCore> {
-        self.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.core
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn start(&self, request: Option<FormatRequest>) -> bool {
@@ -498,8 +503,7 @@ impl MacAudioHost {
     }
 
     fn is_running(&self) -> bool {
-        self.lock_core()
-            .is_running(&self.state, &self.realtime)
+        self.lock_core().is_running(&self.state, &self.realtime)
     }
 
     fn sample_rate(&self) -> f64 {
@@ -635,8 +639,7 @@ impl MacAudioHost {
     fn dropped_input_blocks(&self) -> u64 {
         self.realtime.queue.dropped_blocks()
     }
-
-        }
+}
 
 impl Drop for MacAudioHost {
     fn drop(&mut self) {
@@ -652,17 +655,17 @@ pub struct BlockInfo {
 }
 
 #[cfg(target_os = "macos")]
-#[path = "mac_audio_coreaudio_plane.rs"]
-mod mac_audio_coreaudio_plane;
+#[path = "mac_audio_coreaudio_backend.rs"]
+mod mac_audio_coreaudio_backend;
 #[cfg(target_os = "macos")]
 #[path = "mac_audio_coreaudio_cf.rs"]
 mod mac_audio_coreaudio_cf;
 #[cfg(target_os = "macos")]
-#[path = "mac_audio_coreaudio_backend.rs"]
-mod mac_audio_coreaudio_backend;
-pub(in crate::mac_audio_driver) use mac_audio_coreaudio_plane::*;
-pub(in crate::mac_audio_driver) use mac_audio_coreaudio_cf::*;
+#[path = "mac_audio_coreaudio_plane.rs"]
+mod mac_audio_coreaudio_plane;
 pub(crate) use mac_audio_coreaudio_backend::*;
+pub(in crate::mac_audio_driver) use mac_audio_coreaudio_cf::*;
+pub(in crate::mac_audio_driver) use mac_audio_coreaudio_plane::*;
 
 #[no_mangle]
 pub extern "C" fn hirari_mac_audio_host_create(

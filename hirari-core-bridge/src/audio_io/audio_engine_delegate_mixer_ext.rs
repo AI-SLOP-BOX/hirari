@@ -101,7 +101,9 @@ impl crate::AudioEngine {
     }
 
     pub fn maintain_sandboxed_plugins(&self, auto_restart: bool) -> u32 {
-        unsafe { plugin_sandbox_maintenance::hirari_plugin_sandbox_maintain(host(self), auto_restart) }
+        unsafe {
+            plugin_sandbox_maintenance::hirari_plugin_sandbox_maintain(host(self), auto_restart)
+        }
     }
 
     pub fn set_track_input_monitor_channels(
@@ -204,12 +206,7 @@ impl crate::AudioEngine {
 
     pub fn handle_midi_cc(&self, channel: u8, cc: u8, value: u8) {
         unsafe {
-            crate::midi_learn::hirari_midi_learn_handle_cc(
-                learn_state(self),
-                channel,
-                cc,
-                value,
-            )
+            crate::midi_learn::hirari_midi_learn_handle_cc(learn_state(self), channel, cc, value)
         };
     }
 
@@ -225,7 +222,9 @@ impl crate::AudioEngine {
     }
 
     pub fn set_preview_synth_engine(&self, engine: u32) {
-        unsafe { crate::preview_synth::hirari_preview_synth_set_engine(preview_state(self), engine) };
+        unsafe {
+            crate::preview_synth::hirari_preview_synth_set_engine(preview_state(self), engine)
+        };
     }
 
     pub fn set_sidechain_link(
@@ -279,7 +278,9 @@ impl crate::AudioEngine {
         unsafe { crate::metronome_renderer::hirari_metronome_is_enabled(metronome(self)) }
     }
     pub fn set_metronome_enabled(&self, enabled: bool) {
-        unsafe { crate::metronome_renderer::hirari_metronome_set_enabled(metronome(self), enabled) };
+        unsafe {
+            crate::metronome_renderer::hirari_metronome_set_enabled(metronome(self), enabled)
+        };
         self.mark_project_state_changed();
     }
     pub fn get_playhead(&self) -> u64 {
@@ -311,7 +312,9 @@ impl crate::AudioEngine {
             if json.is_null() {
                 return "[]".to_owned();
             }
-            let text = std::ffi::CStr::from_ptr(json).to_string_lossy().into_owned();
+            let text = std::ffi::CStr::from_ptr(json)
+                .to_string_lossy()
+                .into_owned();
             crate::routing_engine_core::hirari_routing_engine_connections_json_free(json);
             text
         }
@@ -338,10 +341,14 @@ impl crate::AudioEngine {
         unsafe { crate::native_pdc::hirari_native_pdc_low_latency_mode(pdc_state(self)) }
     }
     pub fn set_low_latency_mode(&self, active: bool) -> bool {
-        unsafe { crate::native_pdc::hirari_native_pdc_set_low_latency_mode(pdc_state(self), active) }
+        unsafe {
+            crate::native_pdc::hirari_native_pdc_set_low_latency_mode(pdc_state(self), active)
+        }
     }
     pub fn get_tempo(&self) -> f32 {
-        unsafe { crate::tempo::hirari_tempo_map_get_current_bpm(self.tempo_state() as *const c_void) }
+        unsafe {
+            crate::tempo::hirari_tempo_map_get_current_bpm(self.tempo_state() as *const c_void)
+        }
     }
     pub fn trigger_preview_sample(&self) {
         unsafe { crate::preview_sampler::hirari_preview_sampler_trigger(preview_sampler(self)) }
@@ -353,15 +360,16 @@ impl crate::AudioEngine {
         crate::engine_analysis_reads::non_finite_plugin_samples(self.get_core())
     }
     pub fn get_sandbox_plugin_state_error(&self, track_id: u32, sandbox_index: u32) -> u8 {
-        crate::plugin_sandbox_maintenance::sandbox_state_error(
-            host(self),
-            track_id,
-            sandbox_index,
-        )
-        .0
+        crate::plugin_sandbox_maintenance::sandbox_state_error(host(self), track_id, sandbox_index)
+            .0
     }
     pub fn get_plugin_parameter(&self, tid: u32, plugin_index: u32, parameter_id: u32) -> f32 {
-        crate::engine_analysis_reads::plugin_parameter(self.get_core(), tid, plugin_index, parameter_id)
+        crate::engine_analysis_reads::plugin_parameter(
+            self.get_core(),
+            tid,
+            plugin_index,
+            parameter_id,
+        )
     }
     pub fn get_plugin_parameter_count(&self, tid: u32, plugin_index: u32) -> u32 {
         crate::engine_analysis_reads::plugin_parameter_count(self.get_core(), tid, plugin_index)
@@ -405,7 +413,11 @@ impl crate::AudioEngine {
         crate::engine_analysis_reads::watchdog_trips(self.get_core())
     }
     pub fn retry_sandboxed_plugin(&self, track_id: u32, sandbox_index: u32) -> bool {
-        crate::engine_analysis_reads::retry_sandboxed_plugin(self.get_core(), track_id, sandbox_index)
+        crate::engine_analysis_reads::retry_sandboxed_plugin(
+            self.get_core(),
+            track_id,
+            sandbox_index,
+        )
     }
     pub fn restart_sandboxed_plugin(&self, track_id: u32, sandbox_index: u32) -> bool {
         crate::engine_analysis_reads::restart_sandboxed_plugin(
@@ -530,7 +542,12 @@ impl crate::AudioEngine {
         self.mark_project_state_changed();
     }
     pub fn set_cycle_range(&self, start_sample: u64, end_sample: u64, enabled: bool) -> bool {
-        if !crate::engine_transport::set_cycle_range(self.get_core(), start_sample, end_sample, enabled) {
+        if !crate::engine_transport::set_cycle_range(
+            self.get_core(),
+            start_sample,
+            end_sample,
+            enabled,
+        ) {
             return false;
         }
         self.mark_project_state_changed();

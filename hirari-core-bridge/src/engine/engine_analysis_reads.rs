@@ -11,15 +11,12 @@ use crate::bounce_driver;
 use crate::channel_strip;
 use crate::dsp_utils::hirari_samples_to_milliseconds;
 use crate::effect_chain_host;
-use crate::engine_track_table;
 use crate::engine_block_host::{
-    HirariEngineTelemetry, hirari_engine_block_device_block_frames,
-    hirari_engine_block_device_sample_rate, hirari_engine_block_master_limiter,
-    hirari_engine_block_track_table, hirari_engine_telemetry_active_index,
-    hirari_engine_telemetry_snapshot,
+    hirari_engine_block_device_block_frames, hirari_engine_block_device_sample_rate,
+    hirari_engine_block_master_limiter, hirari_engine_block_track_table,
+    hirari_engine_telemetry_active_index, hirari_engine_telemetry_snapshot, HirariEngineTelemetry,
 };
-use crate::AudioEngine;
-use crate::HirariUnifiedEngine;
+use crate::engine_track_table;
 use crate::ffi::BridgeLoudness;
 use crate::harmonic_context;
 use crate::layout_gather;
@@ -29,6 +26,8 @@ use crate::tempo;
 use crate::track_channel_eq;
 use crate::track_runtime;
 use crate::track_session::{self, TrackSession};
+use crate::AudioEngine;
+use crate::HirariUnifiedEngine;
 use std::ffi::c_void;
 
 fn block_handle(core: &HirariUnifiedEngine) -> *const c_void {
@@ -37,7 +36,10 @@ fn block_handle(core: &HirariUnifiedEngine) -> *const c_void {
 
 /// The deleted C++ accessors each kept their own retry budget against the
 /// seqlock-style publication, so the reads preserve them per entry point.
-fn snapshot_with_retries(core: &HirariUnifiedEngine, attempts: usize) -> Option<HirariEngineTelemetry> {
+fn snapshot_with_retries(
+    core: &HirariUnifiedEngine,
+    attempts: usize,
+) -> Option<HirariEngineTelemetry> {
     let state = block_handle(core);
     for _ in 0..attempts {
         let index = { hirari_engine_telemetry_active_index(state) };
@@ -128,7 +130,10 @@ pub fn song_structure_json(engine: &AudioEngine, core: &HirariUnifiedEngine) -> 
     let tracks = core.published_tracks_live_locked();
     let mut region_starts = Vec::new();
     let mut max_len = 0u64;
-    for track in tracks.into_iter().take(engine_track_table::MAX_ACTIVE_TRACKS) {
+    for track in tracks
+        .into_iter()
+        .take(engine_track_table::MAX_ACTIVE_TRACKS)
+    {
         if track.is_null() {
             continue;
         }
@@ -166,7 +171,8 @@ pub fn song_structure_json(engine: &AudioEngine, core: &HirariUnifiedEngine) -> 
             std::ptr::null_mut(),
         )
     };
-    let bpm = unsafe { tempo::hirari_tempo_map_get_current_bpm(engine.tempo_state() as *const c_void) };
+    let bpm =
+        unsafe { tempo::hirari_tempo_map_get_current_bpm(engine.tempo_state() as *const c_void) };
     let sections = analysis_views::analysis_structure_sections(
         &region_starts,
         max_len,
@@ -210,8 +216,9 @@ pub fn runtime_telemetry(engine: &AudioEngine, core: &HirariUnifiedEngine) -> Ve
             .filter(|sample| sample.is_finite())
             .fold(0.0f32, |best, sample| best.max(sample.abs()))
     };
-    let device_running =
-        audio_driver_host::hirari_audio_driver_host_is_running(engine.audio_driver_host() as *mut c_void);
+    let device_running = audio_driver_host::hirari_audio_driver_host_is_running(
+        engine.audio_driver_host() as *mut c_void,
+    );
     vec![
         telemetry.dsp_load,
         peak(&telemetry.peaks_left),
@@ -248,18 +255,24 @@ pub fn set_offline_target(core: &HirariUnifiedEngine, tid: u32) -> bool {
     {
         return false;
     }
-    { bounce_driver::hirari_bounce_set_offline_target(bounce_session(core), tid) };
+    {
+        bounce_driver::hirari_bounce_set_offline_target(bounce_session(core), tid)
+    };
     true
 }
 
 pub fn clear_offline_target(core: &HirariUnifiedEngine) {
-    { bounce_driver::hirari_bounce_clear_offline_target(bounce_session(core)) };
+    {
+        bounce_driver::hirari_bounce_clear_offline_target(bounce_session(core))
+    };
 }
 
 /// Bounds and non-finite rejection are enforced by the caller; the session
 /// stores the millisecond value the render plan consumes.
 pub fn set_offline_tail_seconds(core: &HirariUnifiedEngine, seconds: f32) {
-    { bounce_driver::hirari_bounce_set_tail_seconds(bounce_session(core), seconds) };
+    {
+        bounce_driver::hirari_bounce_set_tail_seconds(bounce_session(core), seconds)
+    };
 }
 
 pub fn set_offline_options(core: &HirariUnifiedEngine, pre_fader: bool, include_inserts: bool) {
@@ -306,10 +319,7 @@ fn for_each_chain(core: &HirariUnifiedEngine, mut visit: impl FnMut(*mut c_void)
         if track.is_null() {
             continue;
         }
-        visit(unsafe { track_session::storage(
-            track,
-            track_session::STORAGE_CHAIN,
-        ) });
+        visit(unsafe { track_session::storage(track, track_session::STORAGE_CHAIN) });
     }
 }
 
@@ -358,7 +368,10 @@ pub(crate) fn plugin_parameter_controls(
 /// Whether one insert is bypassed, or false for a missing track.
 pub fn plugin_bypass(core: &HirariUnifiedEngine, tid: u32, plugin_index: u32) -> bool {
     session(core, tid).is_some_and(|session| unsafe {
-        effect_chain_host::hirari_effect_chain_bypass(session.chain() as *const c_void, plugin_index)
+        effect_chain_host::hirari_effect_chain_bypass(
+            session.chain() as *const c_void,
+            plugin_index,
+        )
     })
 }
 
@@ -384,8 +397,7 @@ pub fn plugin_parameter_name(
     if kind == crate::effect_chain_nodes::SANDBOX_KIND {
         return effect_chain_host::sandbox_parameter_name(chain, plugin_index, parameter_id);
     }
-    let name =
-        crate::builtin_effect_names::internal_plugin_parameter_name(kind, parameter_id);
+    let name = crate::builtin_effect_names::internal_plugin_parameter_name(kind, parameter_id);
     if name.is_null() {
         return String::new();
     }
@@ -421,7 +433,12 @@ pub fn non_finite_plugin_samples(core: &HirariUnifiedEngine) -> u64 {
 /// Restarts one quarantined worker. `clears_scan_fault` separates the explicit
 /// user restart from the retry, which also clears the path's scan-cache fault.
 /// A change only bumps the layout revision, leaving the frozen render valid.
-fn sandbox_restart(core: &HirariUnifiedEngine, tid: u32, slot: u32, clears_scan_fault: bool) -> bool {
+fn sandbox_restart(
+    core: &HirariUnifiedEngine,
+    tid: u32,
+    slot: u32,
+    clears_scan_fault: bool,
+) -> bool {
     session(core, tid).is_some_and(|session| {
         let changed = unsafe {
             effect_chain_host::hirari_effect_chain_sandbox_restart(
@@ -481,7 +498,9 @@ pub fn track_latency_ms(core: &HirariUnifiedEngine, tid: u32) -> f32 {
     let rate = unsafe { hirari_engine_block_device_sample_rate(block_handle(core)) };
     session(core, tid).map_or(0.0, |session| unsafe {
         hirari_samples_to_milliseconds(
-            u64::from(crate::engine_track::hirari_track_latency_samples(session.track())),
+            u64::from(crate::engine_track::hirari_track_latency_samples(
+                session.track(),
+            )),
             rate,
         )
     })
@@ -492,7 +511,9 @@ pub fn track_pdc_compensation_ms(core: &HirariUnifiedEngine, tid: u32) -> f32 {
     let rate = unsafe { hirari_engine_block_device_sample_rate(block_handle(core)) };
     session(core, tid).map_or(0.0, |session| unsafe {
         hirari_samples_to_milliseconds(
-            u64::from(crate::engine_track::hirari_track_pdc_requested(session.track())),
+            u64::from(crate::engine_track::hirari_track_pdc_requested(
+                session.track(),
+            )),
             rate,
         )
     })
@@ -532,13 +553,10 @@ pub fn plugin_parameters_snapshot_json(core: &HirariUnifiedEngine) -> String {
             continue;
         }
         let track_id = unsafe { crate::engine_track::hirari_track_id(track) };
-        let chain = unsafe {
-            track_session::storage(track, track_session::STORAGE_CHAIN)
-        };
+        let chain = unsafe { track_session::storage(track, track_session::STORAGE_CHAIN) };
         let mut plugins = Vec::new();
         if !chain.is_null() {
-            let plugin_count =
-                unsafe { effect_chain_host::hirari_effect_chain_count(chain) };
+            let plugin_count = unsafe { effect_chain_host::hirari_effect_chain_count(chain) };
             for plugin_index in 0..plugin_count {
                 let bypassed =
                     unsafe { effect_chain_host::hirari_effect_chain_bypass(chain, plugin_index) };

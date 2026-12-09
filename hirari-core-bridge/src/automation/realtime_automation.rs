@@ -452,12 +452,7 @@ mod tests {
                 let t = probe as f64 * time / 32.0;
                 let mut hint = 0usize;
                 let value = unsafe {
-                    hirari_realtime_automation_evaluate(
-                        points.as_ptr(),
-                        points.len(),
-                        t,
-                        &mut hint,
-                    )
+                    hirari_realtime_automation_evaluate(points.as_ptr(), points.len(), t, &mut hint)
                 };
                 // Recompute via the shared segment evaluator.
                 let value_via_shared = super::evaluate_points(&points, t, &mut 0);

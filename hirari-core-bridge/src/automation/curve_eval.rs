@@ -34,7 +34,6 @@ pub(crate) fn interpolate_segment(
     left_value + (right_value - left_value) * shaped_amount(amount, curve)
 }
 
-
 /// A cubic Bézier ease between segment endpoints expressed through two
 /// control points (the endpoints are always (0, 0) and (1, 1)).
 /// Control-point `x` stays inside the unit interval and is non-decreasing,
@@ -106,7 +105,9 @@ pub(crate) const LANE_BAKE_SUBDIVISIONS: usize = 16;
 /// point, so a bake can never repeat or straddle a timestamp.
 ///
 /// `points` are carried as `(time, value, curve)` triples.
-pub(crate) fn pack_lane_triples(points: &[(f64, f64, crate::project_contracts::Curve)]) -> Vec<f64> {
+pub(crate) fn pack_lane_triples(
+    points: &[(f64, f64, crate::project_contracts::Curve)],
+) -> Vec<f64> {
     let mut out = Vec::with_capacity(points.len() * 3 * LANE_BAKE_SUBDIVISIONS);
     if points.is_empty() {
         return out;
@@ -140,13 +141,7 @@ pub(crate) fn pack_lane_triples(points: &[(f64, f64, crate::project_contracts::C
                                 .round()
                                 .min(ceiling);
                             let baked_value = value + (next_value - value) * ease;
-                            push_lane_point(
-                                &mut out,
-                                &mut last_time,
-                                baked_time,
-                                baked_value,
-                                0.0,
-                            );
+                            push_lane_point(&mut out, &mut last_time, baked_time, baked_value, 0.0);
                         }
                     }
                 }
@@ -195,8 +190,7 @@ mod tests {
         assert_eq!(shaped_amount(0.5, 0.0), 0.5);
         for curve in [-1.0f32, -0.5, 0.25, 1.0] {
             for amount in [0.25f32, 0.5, 0.75] {
-                let expected = (amount
-                    + curve * amount * (1.0 - amount) * (1.0 - 2.0 * amount))
+                let expected = (amount + curve * amount * (1.0 - amount) * (1.0 - 2.0 * amount))
                     .clamp(0.0, 1.0);
                 assert_eq!(shaped_amount(amount, curve), expected);
             }
@@ -227,7 +221,10 @@ mod tests {
         for step in 0..=64 {
             let amount = step as f32 / 64.0;
             let value = evaluate_ease(&curve, amount);
-            assert!((previous..=1.0).contains(&value), "non-monotone ease at {amount}");
+            assert!(
+                (previous..=1.0).contains(&value),
+                "non-monotone ease at {amount}"
+            );
             previous = value;
         }
         assert_eq!(evaluate_ease(&curve, 0.0), 0.0);

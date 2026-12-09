@@ -209,7 +209,10 @@ impl StretchState {
             );
         }
         let out_start = output_offset as usize;
-        let inputs: [&[f32]; 2] = [&self.input_left[..input_count], &self.input_right[..input_count]];
+        let inputs: [&[f32]; 2] = [
+            &self.input_left[..input_count],
+            &self.input_right[..input_count],
+        ];
         let (out_l, out_r) = (&mut self.output_left, &mut self.output_right);
         let mut outputs: [&mut [f32]; 2] = [
             &mut out_l[out_start..out_start + frames as usize],
@@ -268,7 +271,10 @@ impl StretchState {
                 );
             }
         }
-        let seek_inputs: [&[f32]; 2] = [&self.seek_left[..seek_samples as usize], &self.seek_right[..seek_samples as usize]];
+        let seek_inputs: [&[f32]; 2] = [
+            &self.seek_left[..seek_samples as usize],
+            &self.seek_right[..seek_samples as usize],
+        ];
         self.kernel.output_seek(&seek_inputs, seek_samples as usize);
         self.next_input_offset = input_position;
         self.stream_valid = true;
@@ -536,7 +542,10 @@ mod differential_tests {
             for i in 0..512 {
                 let left_delta = (rust.output_left[i] - reference_left[i]).abs();
                 let right_delta = (rust.output_right[i] - reference_right[i]).abs();
-                assert!(left_delta <= DELTA_TOLERANCE, "left sample {i}: delta={left_delta}");
+                assert!(
+                    left_delta <= DELTA_TOLERANCE,
+                    "left sample {i}: delta={left_delta}"
+                );
                 assert!(
                     right_delta <= DELTA_TOLERANCE,
                     "right sample {i}: delta={right_delta}"

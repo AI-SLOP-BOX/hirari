@@ -324,7 +324,9 @@ mod processing_history_tests {
     #[test]
     fn appends_and_materializes_in_order() {
         let store = store();
-        assert!(unsafe { hirari_region_processing_history_append(store, step(1, "gain", 0.5, true)) });
+        assert!(unsafe {
+            hirari_region_processing_history_append(store, step(1, "gain", 0.5, true))
+        });
         assert!(unsafe {
             hirari_region_processing_history_append(store, step(2, "normalize", -1.25, false))
         });
@@ -342,7 +344,9 @@ mod processing_history_tests {
     fn rejects_the_policy_the_two_c_layers_disagreed_on() {
         let store = store();
         // Zero id, empty and oversized operations, non-finite parameter.
-        assert!(!unsafe { hirari_region_processing_history_append(store, step(0, "gain", 0.0, true)) });
+        assert!(!unsafe {
+            hirari_region_processing_history_append(store, step(0, "gain", 0.0, true))
+        });
         assert!(!unsafe { hirari_region_processing_history_append(store, step(1, "", 0.0, true)) });
         let long = "x".repeat(OPERATION_MAX + 1);
         assert!(!unsafe {
@@ -370,7 +374,10 @@ mod processing_history_tests {
         let store = store();
         for index in 0..STEP_CAP {
             assert!(unsafe {
-                hirari_region_processing_history_append(store, step(index as u32 + 1, "g", 0.0, true))
+                hirari_region_processing_history_append(
+                    store,
+                    step(index as u32 + 1, "g", 0.0, true),
+                )
             });
         }
         assert!(!unsafe {
@@ -386,11 +393,15 @@ mod processing_history_tests {
     #[test]
     fn reset_drops_steps_without_freeing_the_store() {
         let store = store();
-        assert!(unsafe { hirari_region_processing_history_append(store, step(1, "gain", 0.0, true)) });
+        assert!(unsafe {
+            hirari_region_processing_history_append(store, step(1, "gain", 0.0, true))
+        });
         unsafe { hirari_region_processing_history_reset(store) };
         assert_eq!(unsafe { hirari_region_processing_history_count(store) }, 0);
         // The store is still usable afterwards.
-        assert!(unsafe { hirari_region_processing_history_append(store, step(2, "gain", 0.0, true)) });
+        assert!(unsafe {
+            hirari_region_processing_history_append(store, step(2, "gain", 0.0, true))
+        });
         assert_eq!(view(store).len(), 1);
         unsafe { hirari_region_processing_history_clear(store) };
     }
@@ -398,7 +409,9 @@ mod processing_history_tests {
     #[test]
     fn materialize_reports_failure_without_touching_the_counts() {
         let store = store();
-        assert!(unsafe { hirari_region_processing_history_append(store, step(1, "gain", 0.0, true)) });
+        assert!(unsafe {
+            hirari_region_processing_history_append(store, step(1, "gain", 0.0, true))
+        });
         let mut count = 7usize;
         let mut bytes_total = 7usize;
         // One view slot but the step needs one: capacity is short.
@@ -413,7 +426,11 @@ mod processing_history_tests {
                 &mut bytes_total,
             )
         });
-        assert_eq!((count, bytes_total), (7, 7), "counts must survive a failure");
+        assert_eq!(
+            (count, bytes_total),
+            (7, 7),
+            "counts must survive a failure"
+        );
         unsafe { hirari_region_processing_history_clear(store) };
     }
 

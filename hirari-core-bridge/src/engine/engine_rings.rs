@@ -125,7 +125,12 @@ macro_rules! spsc_ring {
     };
 }
 
-spsc_ring!(CommandRing, CommandRecord, EMPTY_COMMAND, COMMAND_RING_CAPACITY);
+spsc_ring!(
+    CommandRing,
+    CommandRecord,
+    EMPTY_COMMAND,
+    COMMAND_RING_CAPACITY
+);
 spsc_ring!(EventRing, EventRecord, EMPTY_EVENT, EVENT_RING_CAPACITY);
 
 /// One engine's pair of queues. C++ holds the handle as an opaque `void*`, so
@@ -356,9 +361,7 @@ mod tests {
         assert!(!unsafe { hirari_engine_command_ring_push(rings, std::ptr::null()) });
         assert!(!unsafe { hirari_engine_command_ring_pop(null, &mut out) });
         assert!(!unsafe { hirari_engine_command_ring_pop(rings, std::ptr::null_mut()) });
-        assert!(
-            !unsafe { hirari_engine_event_ring_push(null, 0, 0, 0, 0.0, std::ptr::null(), 0) }
-        );
+        assert!(!unsafe { hirari_engine_event_ring_push(null, 0, 0, 0, 0.0, std::ptr::null(), 0) });
         unsafe {
             hirari_engine_command_ring_clear(null);
             hirari_engine_rings_destroy(std::ptr::null_mut());
@@ -432,7 +435,15 @@ mod tests {
         assert_eq!(&out[..EVENT_LABEL_MAX], &long[..EVENT_LABEL_MAX]);
         assert_eq!(out[EVENT_LABEL_MAX], 0);
         assert!(!unsafe {
-            hirari_engine_event_ring_pop(rings, &mut t, &mut e, &mut id, &mut v, out.as_mut_ptr(), 0)
+            hirari_engine_event_ring_pop(
+                rings,
+                &mut t,
+                &mut e,
+                &mut id,
+                &mut v,
+                out.as_mut_ptr(),
+                0,
+            )
         });
         unsafe { hirari_engine_rings_destroy(rings) };
     }

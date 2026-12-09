@@ -52,7 +52,11 @@ impl Stores {
     /// command queued for the old generation is never applied to a new one.
     pub(crate) fn publish(&self, stamp: bool) {
         unsafe {
-            hirari_engine_track_publish(self.table, hirari_engine_block_generation(self.block), stamp)
+            hirari_engine_track_publish(
+                self.table,
+                hirari_engine_block_generation(self.block),
+                stamp,
+            )
         };
     }
 
@@ -77,9 +81,7 @@ impl Stores {
                 hirari_bus_system_register(self.bus_system, id)
                     .then(|| hirari_bus_system_bus(self.bus_system, id))
             };
-            unsafe {
-                hirari_track_resolve_bus(track, state.unwrap_or(std::ptr::null_mut()), true)
-            };
+            unsafe { hirari_track_resolve_bus(track, state.unwrap_or(std::ptr::null_mut()), true) };
         }
         unsafe {
             hirari_track_prepare(
@@ -165,8 +167,9 @@ impl Drop for TrackOwner {
 /// Removes one node's routing connections and owns them for the undo entry.
 pub(crate) fn take_routing_records(stores: &Stores, track_id: u32) -> Vec<RoutingConnectionRecord> {
     let mut count = 0usize;
-    let records =
-        unsafe { hirari_routing_engine_remove_connections_for_node(stores.routing, track_id, &mut count) };
+    let records = unsafe {
+        hirari_routing_engine_remove_connections_for_node(stores.routing, track_id, &mut count)
+    };
     if records.is_null() {
         return Vec::new();
     }
@@ -178,8 +181,9 @@ pub(crate) fn take_routing_records(stores: &Stores, track_id: u32) -> Vec<Routin
 /// Removes one node's feedback connections and owns them for the undo entry.
 pub(crate) fn take_feedback_records(stores: &Stores, track_id: u32) -> Vec<FeedbackConnection> {
     let mut count = 0usize;
-    let records =
-        unsafe { hirari_routing_engine_remove_feedback_for_node(stores.routing, track_id, &mut count) };
+    let records = unsafe {
+        hirari_routing_engine_remove_feedback_for_node(stores.routing, track_id, &mut count)
+    };
     if records.is_null() {
         return Vec::new();
     }
@@ -191,12 +195,18 @@ pub(crate) fn take_feedback_records(stores: &Stores, track_id: u32) -> Vec<Feedb
 /// Drops whatever a removed node still owned, with no undo record kept for it.
 pub(crate) fn discard_routing(stores: &Stores, track_id: u32) {
     let mut count = 0usize;
-    let records =
-        unsafe { hirari_routing_engine_remove_connections_for_node(stores.routing, track_id, &mut count) };
+    let records = unsafe {
+        hirari_routing_engine_remove_connections_for_node(stores.routing, track_id, &mut count)
+    };
     unsafe { hirari_routing_connection_array_free(records, count) };
     let mut feedback_count = 0usize;
-    let records =
-        unsafe { hirari_routing_engine_remove_feedback_for_node(stores.routing, track_id, &mut feedback_count) };
+    let records = unsafe {
+        hirari_routing_engine_remove_feedback_for_node(
+            stores.routing,
+            track_id,
+            &mut feedback_count,
+        )
+    };
     unsafe { hirari_routing_feedback_array_free(records, feedback_count) };
 }
 
@@ -422,7 +432,11 @@ pub(crate) fn restore_captured(stores: &Stores, captured: &CapturedTrack, stamp_
         let _guard = stores.lock();
         stores.restore_at(captured, stamp_generation);
         unsafe {
-            hirari_sidechain_routes_restore(stores.routes, stores.routing, captured.sidechain_routes)
+            hirari_sidechain_routes_restore(
+                stores.routes,
+                stores.routing,
+                captured.sidechain_routes,
+            )
         };
     }
     // The links and the connections are replayed after the lock is released, as

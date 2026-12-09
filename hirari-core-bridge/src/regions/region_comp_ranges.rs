@@ -1,4 +1,3 @@
-
 /// C ABI mirror of a comping range. Layout matches `HirariRegionCompRange`
 /// (and therefore `Region::CompRange`); see the static_assert at the C++ call
 /// site.
@@ -81,12 +80,7 @@ mod comp_range_policy_tests {
         }
     }
 
-    fn validate(
-        ranges: &[NativeCompRange],
-        region_len: u64,
-        locked: bool,
-        managed: bool,
-    ) -> bool {
+    fn validate(ranges: &[NativeCompRange], region_len: u64, locked: bool, managed: bool) -> bool {
         unsafe {
             hirari_region_comp_ranges_validate(
                 ranges.as_ptr(),

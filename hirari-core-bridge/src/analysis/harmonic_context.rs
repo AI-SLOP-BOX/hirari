@@ -13,7 +13,11 @@ pub struct HarmonicContextState {
 
 impl Default for HarmonicContextState {
     fn default() -> Self {
-        Self { tension: 0.5, valence: 0.5, stability: 0.5 }
+        Self {
+            tension: 0.5,
+            valence: 0.5,
+            stability: 0.5,
+        }
     }
 }
 
@@ -24,7 +28,9 @@ static STATE: Mutex<HarmonicContextState> = Mutex::new(HarmonicContextState {
 });
 
 fn lock() -> std::sync::MutexGuard<'static, HarmonicContextState> {
-    STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[no_mangle]
@@ -47,7 +53,11 @@ pub unsafe extern "C" fn hirari_harmonic_context_get(
 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_harmonic_context_set(tension: f32, valence: f32, stability: f32) {
-    *lock() = HarmonicContextState { tension, valence, stability };
+    *lock() = HarmonicContextState {
+        tension,
+        valence,
+        stability,
+    };
 }
 
 #[cfg(test)]
@@ -58,7 +68,9 @@ mod tests {
 
     #[test]
     fn defaults_match_the_former_cpp_singleton() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         unsafe { hirari_harmonic_context_set(0.5, 0.5, 0.5) };
         let (mut tension, mut valence, mut stability) = (0.0, 0.0, 0.0);
         unsafe { hirari_harmonic_context_get(&mut tension, &mut valence, &mut stability) };
@@ -67,7 +79,9 @@ mod tests {
 
     #[test]
     fn set_then_get_round_trips_and_null_pointers_are_ignored() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         unsafe {
             hirari_harmonic_context_set(0.25, 0.75, 0.125);
             let mut tension = 0.0;

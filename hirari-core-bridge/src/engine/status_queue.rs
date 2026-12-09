@@ -179,8 +179,7 @@ pub extern "C" fn hirari_status_queue_take_dropped_default() -> u64 {
 }
 
 #[cfg(test)]
-pub(crate) static DEFAULT_QUEUE_TEST_LOCK: std::sync::Mutex<()> =
-    std::sync::Mutex::new(());
+pub(crate) static DEFAULT_QUEUE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serialises the tests that read and write the process-wide default queue, so
 /// one of them cannot consume another's notification.
@@ -194,10 +193,9 @@ pub(crate) fn default_queue_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        hirari_status_queue_pop_default, hirari_status_queue_push_default,
-        hirari_status_queue_take_dropped_default, default_queue_test_lock, StatusMessage,
-        StatusQueue, MESSAGE_TEXT_BYTES, QUEUE_CAPACITY, SEVERITY_ERROR, SEVERITY_INFO,
-        SEVERITY_WARNING,
+        default_queue_test_lock, hirari_status_queue_pop_default, hirari_status_queue_push_default,
+        hirari_status_queue_take_dropped_default, StatusMessage, StatusQueue, MESSAGE_TEXT_BYTES,
+        QUEUE_CAPACITY, SEVERITY_ERROR, SEVERITY_INFO, SEVERITY_WARNING,
     };
     use std::sync::Arc;
     use std::thread;

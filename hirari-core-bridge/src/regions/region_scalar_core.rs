@@ -20,7 +20,9 @@ pub(in crate::region_edit_host) fn scalar_field(value: i32) -> Option<HirariRegi
 
 /// Undo labels, kept identical to the strings the C++ layer used to record.
 /// The undo label, or `None` for fields the engine edited without one.
-pub(in crate::region_edit_host) fn field_name(field: HirariRegionScalarField) -> Option<&'static [u8]> {
+pub(in crate::region_edit_host) fn field_name(
+    field: HirariRegionScalarField,
+) -> Option<&'static [u8]> {
     Some(match field {
         HirariRegionScalarField::ClipGain => b"Region Gain\0",
         HirariRegionScalarField::Muted => b"Mute Region\0",

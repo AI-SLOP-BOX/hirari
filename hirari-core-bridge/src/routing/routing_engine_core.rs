@@ -62,8 +62,12 @@ pub unsafe extern "C" fn hirari_routing_engine_destroy(state: *mut c_void) {
 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_routing_engine_reset(state: *mut c_void) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
-    let Ok(_edit) = core.connection_edits.lock() else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
+    let Ok(_edit) = core.connection_edits.lock() else {
+        return;
+    };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_reset(
             core.graph,
@@ -87,7 +91,9 @@ pub unsafe extern "C" fn hirari_routing_engine_add_connection(
     let Some(core) = (unsafe { engine(state) }) else {
         return false;
     };
-    let Ok(_edit) = core.connection_edits.lock() else { return false };
+    let Ok(_edit) = core.connection_edits.lock() else {
+        return false;
+    };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_add_connection(
             core.graph,
@@ -117,7 +123,9 @@ pub(crate) unsafe fn update_existing_send_gain(
     let Some(core) = (unsafe { engine(state) }) else {
         return false;
     };
-    let Ok(_edit) = core.connection_edits.lock() else { return false };
+    let Ok(_edit) = core.connection_edits.lock() else {
+        return false;
+    };
     let Some(gains) = (unsafe { crate::routing_gains::state(core.gains) }) else {
         return false;
     };
@@ -125,7 +133,11 @@ pub(crate) unsafe fn update_existing_send_gain(
         || gains.send_is_pre_fader(source, destination) != pre_fader
         || !unsafe {
             crate::routing_graph_pdc::set_existing_send_gain(
-                core.graph, source, destination, gain, pre_fader,
+                core.graph,
+                source,
+                destination,
+                gain,
+                pre_fader,
             )
         }
     {
@@ -141,8 +153,12 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_connection(
     source: u32,
     destination: u32,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
-    let Ok(_edit) = core.connection_edits.lock() else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
+    let Ok(_edit) = core.connection_edits.lock() else {
+        return;
+    };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_remove_connection(
             core.graph,
@@ -160,8 +176,12 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_send(
     source: u32,
     destination: u32,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
-    let Ok(_edit) = core.connection_edits.lock() else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
+    let Ok(_edit) = core.connection_edits.lock() else {
+        return;
+    };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_remove_send(
             core.graph,
@@ -199,7 +219,9 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_dependency(
     source: u32,
     destination: u32,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_remove_dependency(
             core.graph,
@@ -233,7 +255,9 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_dependencies_for_node(
     state: *mut c_void,
     node: u32,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
     unsafe {
         crate::routing_runtime::hirari_routing_runtime_remove_dependencies_for_node(
             core.graph,
@@ -308,7 +332,8 @@ pub unsafe extern "C" fn hirari_routing_engine_copy_connections(
     let Some(core) = (unsafe { engine(state) }) else {
         return std::ptr::null_mut();
     };
-    let snapshot = unsafe { crate::routing_graph_pdc::hirari_routing_graph_snapshot_create(core.graph) };
+    let snapshot =
+        unsafe { crate::routing_graph_pdc::hirari_routing_graph_snapshot_create(core.graph) };
     unsafe { take_connection_snapshot(snapshot, count) }
 }
 
@@ -412,7 +437,9 @@ pub unsafe extern "C" fn hirari_routing_engine_has_connection(
     let Some(core) = (unsafe { engine(state) }) else {
         return false;
     };
-    unsafe { crate::routing_gains::hirari_routing_gains_route(core.gains, source, destination) > 0.0 }
+    unsafe {
+        crate::routing_gains::hirari_routing_gains_route(core.gains, source, destination) > 0.0
+    }
 }
 
 #[no_mangle]
@@ -448,7 +475,9 @@ pub unsafe extern "C" fn hirari_routing_engine_send_pre_fader(
     let Some(core) = (unsafe { engine(state) }) else {
         return false;
     };
-    unsafe { crate::routing_gains::hirari_routing_gains_send_pre_fader(core.gains, source, destination) }
+    unsafe {
+        crate::routing_gains::hirari_routing_gains_send_pre_fader(core.gains, source, destination)
+    }
 }
 
 #[no_mangle]
@@ -460,7 +489,9 @@ pub unsafe extern "C" fn hirari_routing_engine_feedback_gain(
     let Some(core) = (unsafe { engine(state) }) else {
         return -1.0;
     };
-    unsafe { crate::routing_feedback::hirari_routing_feedback_gain(core.feedback, source, destination) }
+    unsafe {
+        crate::routing_feedback::hirari_routing_feedback_gain(core.feedback, source, destination)
+    }
 }
 
 #[no_mangle]
@@ -499,10 +530,7 @@ pub unsafe extern "C" fn hirari_routing_engine_solo_eligible(
     };
     unsafe {
         crate::routing_gains::hirari_routing_solo_eligible(
-            core.gains,
-            source,
-            solo_nodes,
-            solo_count,
+            core.gains, source, solo_nodes, solo_count,
         )
     }
 }
@@ -518,7 +546,12 @@ pub unsafe extern "C" fn hirari_routing_engine_add_feedback(
         return false;
     };
     unsafe {
-        crate::routing_feedback::hirari_routing_feedback_add(core.feedback, source, destination, gain)
+        crate::routing_feedback::hirari_routing_feedback_add(
+            core.feedback,
+            source,
+            destination,
+            gain,
+        )
     }
 }
 
@@ -528,7 +561,9 @@ pub unsafe extern "C" fn hirari_routing_engine_remove_feedback(
     source: u32,
     destination: u32,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
     unsafe {
         crate::routing_feedback::hirari_routing_feedback_remove(core.feedback, source, destination);
     }
@@ -550,7 +585,9 @@ pub unsafe extern "C" fn hirari_routing_engine_inject_feedback(
     right: *mut f32,
     len: u32,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
     unsafe {
         crate::routing_feedback::hirari_routing_feedback_inject(
             core.feedback,
@@ -570,7 +607,9 @@ pub unsafe extern "C" fn hirari_routing_engine_capture_feedback(
     right: *const f32,
     len: u32,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
     unsafe {
         crate::routing_feedback::hirari_routing_feedback_capture(
             core.feedback,
@@ -679,7 +718,9 @@ pub unsafe extern "C" fn hirari_routing_engine_process_track_fanout(
     max_send_frames: u32,
     add_bus_pre_fx: Option<crate::routing_fanout::BusPreFxAdd>,
 ) {
-    let Some(core) = (unsafe { engine(state) }) else { return };
+    let Some(core) = (unsafe { engine(state) }) else {
+        return;
+    };
     unsafe {
         crate::routing_fanout::hirari_routing_process_track_fanout(
             core.gains,
@@ -741,7 +782,8 @@ mod tests {
         assert!((unsafe { hirari_routing_engine_send_gain(state, 1, 3) } - 0.25).abs() < 1.0e-6);
 
         let mut count = 0usize;
-        let removed = unsafe { hirari_routing_engine_remove_connections_for_node(state, 1, &mut count) };
+        let removed =
+            unsafe { hirari_routing_engine_remove_connections_for_node(state, 1, &mut count) };
         assert!(!removed.is_null());
         unsafe { hirari_routing_connection_array_free(removed, count) };
         assert!(connections(state).is_empty());
@@ -766,11 +808,15 @@ mod tests {
 
     #[test]
     fn degenerate_nodes_and_handles_do_nothing() {
-        assert!(!unsafe { hirari_routing_engine_add_connection(std::ptr::null_mut(), 1, 2, 1.0, false, false) });
+        assert!(!unsafe {
+            hirari_routing_engine_add_connection(std::ptr::null_mut(), 1, 2, 1.0, false, false)
+        });
         assert!(!unsafe { hirari_routing_engine_has_connection(std::ptr::null(), 1, 2) });
         let state = hirari_routing_engine_create();
         let mut count = 0usize;
-        let out = unsafe { hirari_routing_engine_remove_connections_for_node(state, MAX_NODES, &mut count) };
+        let out = unsafe {
+            hirari_routing_engine_remove_connections_for_node(state, MAX_NODES, &mut count)
+        };
         assert!(out.is_null());
         assert_eq!(count, 0);
         unsafe { hirari_routing_engine_destroy(state) };

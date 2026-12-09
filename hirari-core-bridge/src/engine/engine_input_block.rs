@@ -83,7 +83,8 @@ impl Drop for InputBlocks {
         for plane in [self.monitor_left, self.monitor_right, self.talkback] {
             unsafe {
                 drop(Box::from_raw(std::slice::from_raw_parts_mut(
-                    plane, self.capacity,
+                    plane,
+                    self.capacity,
                 )))
             };
         }
@@ -139,9 +140,10 @@ pub unsafe extern "C" fn hirari_input_blocks_set_focus(
     if track_id == NO_TRACK || left_channel == right_channel {
         return false;
     }
-    blocks
-        .focus_pair
-        .store((u64::from(right_channel) << 32) | u64::from(left_channel), Ordering::Release);
+    blocks.focus_pair.store(
+        (u64::from(right_channel) << 32) | u64::from(left_channel),
+        Ordering::Release,
+    );
     blocks.focus_track.store(track_id, Ordering::Release);
     true
 }
@@ -155,9 +157,12 @@ pub unsafe extern "C" fn hirari_input_blocks_set_focus(
 pub unsafe extern "C" fn hirari_input_blocks_clear_focus(handle: *mut c_void, track_id: u32) {
     if let Some(blocks) = as_blocks(handle) {
         // A failing compare means another track already owns the focus.
-        let _ = blocks
-            .focus_track
-            .compare_exchange(track_id, NO_TRACK, Ordering::Release, Ordering::Relaxed);
+        let _ = blocks.focus_track.compare_exchange(
+            track_id,
+            NO_TRACK,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -203,28 +208,26 @@ pub unsafe extern "C" fn hirari_input_blocks_publish_monitor(
             selected[left_channel as usize],
             selected[right_channel as usize],
         );
-        !source_left.is_null()
-            && !source_right.is_null()
-            && {
-                let (out_left, out_right, in_left, in_right) = unsafe {
-                    (
-                        std::slice::from_raw_parts_mut(blocks.monitor_left, frames as usize),
-                        std::slice::from_raw_parts_mut(blocks.monitor_right, frames as usize),
-                        std::slice::from_raw_parts(source_left, frames as usize),
-                        std::slice::from_raw_parts(source_right, frames as usize),
-                    )
-                };
-                for (((out_left, out_right), in_left), in_right) in out_left
-                    .iter_mut()
-                    .zip(out_right)
-                    .zip(in_left)
-                    .zip(in_right)
-                {
-                    *out_left = if in_left.is_finite() { *in_left } else { 0.0 };
-                    *out_right = if in_right.is_finite() { *in_right } else { 0.0 };
-                }
-                true
+        !source_left.is_null() && !source_right.is_null() && {
+            let (out_left, out_right, in_left, in_right) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(blocks.monitor_left, frames as usize),
+                    std::slice::from_raw_parts_mut(blocks.monitor_right, frames as usize),
+                    std::slice::from_raw_parts(source_left, frames as usize),
+                    std::slice::from_raw_parts(source_right, frames as usize),
+                )
+            };
+            for (((out_left, out_right), in_left), in_right) in out_left
+                .iter_mut()
+                .zip(out_right)
+                .zip(in_left)
+                .zip(in_right)
+            {
+                *out_left = if in_left.is_finite() { *in_left } else { 0.0 };
+                *out_right = if in_right.is_finite() { *in_right } else { 0.0 };
             }
+            true
+        }
     };
     if !copied {
         hirari_input_blocks_end_monitor(handle);
@@ -297,13 +300,17 @@ pub unsafe extern "C" fn hirari_input_blocks_publish_talkback(
         return;
     };
     let enabled = !control_room.is_null()
-        && unsafe { crate::control_room_runtime::hirari_control_room_talkback_enabled(control_room) };
+        && unsafe {
+            crate::control_room_runtime::hirari_control_room_talkback_enabled(control_room)
+        };
     let input_channel = if enabled {
         unsafe { crate::control_room_runtime::hirari_control_room_talkback_channel(control_room) }
     } else {
         u32::MAX
     };
-    let source = channels(inputs, channel_count).get(input_channel as usize).copied();
+    let source = channels(inputs, channel_count)
+        .get(input_channel as usize)
+        .copied();
     let valid = enabled
         && frames != 0
         && frames as usize <= blocks.capacity
@@ -548,7 +555,13 @@ mod tests {
             hirari_input_blocks_clear_focus(std::ptr::null_mut(), 1);
             hirari_input_blocks_reset(std::ptr::null_mut());
             hirari_input_blocks_publish_monitor(std::ptr::null_mut(), std::ptr::null(), 0, 4);
-            hirari_input_blocks_publish_talkback(std::ptr::null_mut(), std::ptr::null(), 0, 4, std::ptr::null());
+            hirari_input_blocks_publish_talkback(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                4,
+                std::ptr::null(),
+            );
             hirari_input_blocks_end_monitor(std::ptr::null_mut());
             hirari_input_blocks_end_talkback(std::ptr::null_mut());
             hirari_input_blocks_destroy(std::ptr::null_mut());

@@ -13,12 +13,12 @@ use std::os::raw::c_void;
 
 use crate::audio_config_rules::apply_config_valid;
 use crate::audio_device_mode::hirari_native_test_isolation;
-use crate::audio_driver_host::{
-    hirari_audio_driver_host_is_running, hirari_audio_driver_host_select_device,
-};
 #[cfg(not(target_os = "linux"))]
 use crate::audio_driver_host::{
     hirari_audio_driver_host_buffer_size, hirari_audio_driver_host_sample_rate,
+};
+use crate::audio_driver_host::{
+    hirari_audio_driver_host_is_running, hirari_audio_driver_host_select_device,
 };
 use crate::engine_block_host::{
     hirari_engine_block_device_block_frames, hirari_engine_block_generation,
@@ -95,9 +95,10 @@ unsafe fn pinned_core(
     engine: &crate::AudioEngine,
 ) -> core::pin::Pin<&mut crate::HirariUnifiedEngine> {
     unsafe {
-        core::pin::Pin::new_unchecked(&mut *(crate::audio_engine_delegate_ext::host(
-            engine,
-        ) as *mut crate::HirariUnifiedEngine))
+        core::pin::Pin::new_unchecked(
+            &mut *(crate::audio_engine_delegate_ext::host(engine)
+                as *mut crate::HirariUnifiedEngine),
+        )
     }
 }
 
@@ -174,7 +175,12 @@ fn apply_config_locked_outcome(
     }
 }
 
-fn prepare_engine(engine: &crate::AudioEngine, tempo: f32, sample_rate: u32, block_size: u32) -> bool {
+fn prepare_engine(
+    engine: &crate::AudioEngine,
+    tempo: f32,
+    sample_rate: u32,
+    block_size: u32,
+) -> bool {
     engine.get_core().join_audio_callbacks();
     unsafe { hirari_tempo_map_set_current_bpm(tempo_state(engine), tempo) };
     unsafe { pinned_core(engine) }.prepare_to_play(f64::from(sample_rate), block_size)

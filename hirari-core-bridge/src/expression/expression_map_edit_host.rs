@@ -9,8 +9,8 @@
 //!
 //! Every entry point runs on the control thread.
 
-use std::ffi::c_void;
 use crate::track_session::{self, TrackSession};
+use std::ffi::c_void;
 
 use crate::track_midi_articulation::{
     hirari_track_midi_articulation_begin, hirari_track_midi_articulation_finish,
@@ -25,10 +25,8 @@ fn articulation(session: &TrackSession) -> *mut c_void {
 /// Count/copy read of the packed articulation map, retried when a concurrent
 /// writer reports a size larger than the buffer.
 fn read_packed(state: *mut c_void) -> Vec<u32> {
-    let mut values = vec![
-        0u32;
-        unsafe { hirari_track_midi_articulation_pack(state, std::ptr::null_mut(), 0) }
-    ];
+    let mut values =
+        vec![0u32; unsafe { hirari_track_midi_articulation_pack(state, std::ptr::null_mut(), 0) }];
     loop {
         let output = if values.is_empty() {
             std::ptr::null_mut()
@@ -47,19 +45,19 @@ fn read_packed(state: *mut c_void) -> Vec<u32> {
 /// The map JSON (`kind` 0: articulation map, 1: pro map), read through the
 /// same retrying copy the native `copyExpressionMapJson` helper used.
 fn read_json(state: *mut c_void, kind: u8) -> Vec<u8> {
-    let mut bytes = vec![
-        0u8;
-        unsafe { hirari_track_midi_expression_map_copy(state, kind, std::ptr::null_mut(), 0) }
-    ];
+    let mut bytes =
+        vec![
+            0u8;
+            unsafe { hirari_track_midi_expression_map_copy(state, kind, std::ptr::null_mut(), 0) }
+        ];
     loop {
         let output = if bytes.is_empty() {
             std::ptr::null_mut()
         } else {
             bytes.as_mut_ptr()
         };
-        let copied = unsafe {
-            hirari_track_midi_expression_map_copy(state, kind, output, bytes.len())
-        };
+        let copied =
+            unsafe { hirari_track_midi_expression_map_copy(state, kind, output, bytes.len()) };
         if copied <= bytes.len() {
             bytes.truncate(copied);
             return bytes;
@@ -128,18 +126,16 @@ fn apply_snapshot(
     apply_to_track(&session, kind, packed, json)
 }
 
-fn apply_to_track(
-    session: &TrackSession,
-    kind: u8,
-    packed: Option<&[u32]>,
-    json: &[u8],
-) -> bool {
+fn apply_to_track(session: &TrackSession, kind: u8, packed: Option<&[u32]>, json: &[u8]) -> bool {
     if packed.is_some_and(|values| !apply_packed(articulation(session), values)) {
         return false;
     }
     unsafe {
         crate::engine_track::hirari_track_expression_map_set(
-            session.track(), kind, json.as_ptr(), json.len(),
+            session.track(),
+            kind,
+            json.as_ptr(),
+            json.len(),
         )
     }
 }
@@ -274,13 +270,15 @@ mod tests {
         let state = hirari_track_midi_articulation_create();
         let rows = [
             1u32, 0, 1, 60, 100, 0, // articulation 1, key switch A0
-            1u32, 0, 3, 64, 0, 0,   // articulation 1, control change
-            2u32, 2, 16, 1, 0, 0,   // articulation 2, group select
+            1u32, 0, 3, 64, 0, 0, // articulation 1, control change
+            2u32, 2, 16, 1, 0, 0, // articulation 2, group select
         ];
         assert!(apply_packed(state, &rows));
-        let mut packed = vec![0u32; unsafe {
-            hirari_track_midi_articulation_pack(state, std::ptr::null_mut(), 0)
-        }];
+        let mut packed =
+            vec![
+                0u32;
+                unsafe { hirari_track_midi_articulation_pack(state, std::ptr::null_mut(), 0) }
+            ];
         let count = unsafe {
             hirari_track_midi_articulation_pack(state, packed.as_mut_ptr(), packed.len())
         };
@@ -295,7 +293,8 @@ mod tests {
         let state = hirari_track_midi_articulation_create();
         assert!(apply_packed(state, &[1, 0, 1, 60, 100, 0]));
         assert!(apply_packed(state, &[]));
-        let required = unsafe { hirari_track_midi_articulation_pack(state, std::ptr::null_mut(), 0) };
+        let required =
+            unsafe { hirari_track_midi_articulation_pack(state, std::ptr::null_mut(), 0) };
         assert_eq!(required, 0);
         unsafe { hirari_track_midi_articulation_destroy(state) };
     }

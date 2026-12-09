@@ -61,16 +61,18 @@ impl MidiLearnState {
     }
 
     fn snapshot(&self) -> MidiLearnSnapshot {
-        let store = self.snapshots.lock().unwrap_or_else(|error| error.into_inner());
+        let store = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         MidiLearnSnapshot(
             store
                 .active
                 .iter()
                 .map(|mapping| {
                     let mut captured = mapping.clone();
-                    captured.picked_up = Arc::new(AtomicBool::new(
-                        mapping.picked_up.load(Ordering::Relaxed),
-                    ));
+                    captured.picked_up =
+                        Arc::new(AtomicBool::new(mapping.picked_up.load(Ordering::Relaxed)));
                     captured
                 })
                 .collect(),
@@ -78,7 +80,10 @@ impl MidiLearnState {
     }
 
     fn restore(&self, snapshot: &MidiLearnSnapshot) {
-        let mut store = self.snapshots.lock().unwrap_or_else(|error| error.into_inner());
+        let mut store = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         self.publish(&mut store, snapshot.0.clone());
     }
 
@@ -124,7 +129,7 @@ impl MidiLearnState {
         self.publish(&mut store, mappings);
     }
 
-        fn handle(&self, channel: u8, controller: u16, value: u16, fourteen_bit: bool) {
+    fn handle(&self, channel: u8, controller: u16, value: u16, fourteen_bit: bool) {
         if channel > 15
             || controller > if fourteen_bit { 16_383 } else { 127 }
             || value > if fourteen_bit { 16_383 } else { 127 }
@@ -198,9 +203,7 @@ pub(crate) unsafe fn hirari_midi_learn_revision(state: *const c_void) -> u64 {
         .map_or(0, |state| state.revision.load(Ordering::Relaxed))
 }
 
-pub(crate) unsafe fn hirari_midi_learn_snapshot(
-    state: *const c_void,
-) -> Option<MidiLearnSnapshot> {
+pub(crate) unsafe fn hirari_midi_learn_snapshot(state: *const c_void) -> Option<MidiLearnSnapshot> {
     unsafe { state.cast::<MidiLearnState>().as_ref() }.map(MidiLearnState::snapshot)
 }
 

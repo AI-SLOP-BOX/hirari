@@ -18,7 +18,10 @@ pub(crate) unsafe extern "C" fn hirari_native_noise_gate_reset(state: *const c_v
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn hirari_native_noise_gate_set_threshold(state: *const c_void, value: f32) {
+pub(crate) unsafe extern "C" fn hirari_native_noise_gate_set_threshold(
+    state: *const c_void,
+    value: f32,
+) {
     if !value.is_finite() {
         return;
     }
@@ -30,7 +33,9 @@ pub(crate) unsafe extern "C" fn hirari_native_noise_gate_set_threshold(state: *c
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn hirari_native_noise_gate_get_threshold(state: *const c_void) -> f32 {
+pub(crate) unsafe extern "C" fn hirari_native_noise_gate_get_threshold(
+    state: *const c_void,
+) -> f32 {
     unsafe { state.cast::<GateState>().as_ref() }.map_or(0.01, |state| {
         f32::from_bits(state.threshold.load(Ordering::Relaxed))
     })
@@ -116,7 +121,9 @@ pub(crate) unsafe extern "C" fn hirari_native_transient_shaper_set_amount(
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn hirari_native_transient_shaper_get_amount(state: *const c_void) -> f32 {
+pub(crate) unsafe extern "C" fn hirari_native_transient_shaper_get_amount(
+    state: *const c_void,
+) -> f32 {
     unsafe { state.cast::<TransientState>().as_ref() }.map_or(0.5, |state| {
         f32::from_bits(state.amount.load(Ordering::Relaxed))
     })
@@ -257,7 +264,10 @@ pub(crate) unsafe extern "C" fn hirari_native_delay_destroy(state: *mut c_void) 
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn hirari_native_delay_prepare(state: *const c_void, sample_rate: f64) {
+pub(crate) unsafe extern "C" fn hirari_native_delay_prepare(
+    state: *const c_void,
+    sample_rate: f64,
+) {
     let Some(state) = (unsafe { state.cast::<DelayState>().as_ref() }) else {
         return;
     };
@@ -465,7 +475,10 @@ pub(crate) unsafe extern "C" fn hirari_native_dynamic_eq_reset(state: *const c_v
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn hirari_native_dynamic_eq_set_amount(state: *const c_void, value: f32) {
+pub(crate) unsafe extern "C" fn hirari_native_dynamic_eq_set_amount(
+    state: *const c_void,
+    value: f32,
+) {
     if !value.is_finite() {
         return;
     }

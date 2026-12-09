@@ -10,19 +10,29 @@ pub(crate) fn transfer_region(
     destination: *mut c_void,
     edit: &HirariRegionEditPayload,
 ) -> bool {
-    let Ok(mut tracks) = store().lock() else { return false; };
+    let Ok(mut tracks) = store().lock() else {
+        return false;
+    };
     let (Some(source), Some(destination)) = (
         track_position(&tracks, source),
         track_position(&tracks, destination),
-    ) else { return false; };
+    ) else {
+        return false;
+    };
     if source == destination || entry_index(&tracks[destination], edit.region_id).is_some() {
         return false;
     }
-    let Some(index) = entry_index(&tracks[source], edit.region_id) else { return false; };
+    let Some(index) = entry_index(&tracks[source], edit.region_id) else {
+        return false;
+    };
     let state = tracks[source].entries[index].state;
-    if state.locked || state.sync_group != 0
-        || state.len.checked_mul(u64::from(state.loop_count.max(1)))
-            .and_then(|span| edit.state.start.checked_add(span)).is_none()
+    if state.locked
+        || state.sync_group != 0
+        || state
+            .len
+            .checked_mul(u64::from(state.loop_count.max(1)))
+            .and_then(|span| edit.state.start.checked_add(span))
+            .is_none()
     {
         return false;
     }
@@ -31,7 +41,9 @@ pub(crate) fn transfer_region(
     entry.state.base_start = edit.state.base_start;
     // Same stable-insert rule as `finish_insert`: land after equal starts
     // so a transferred region does not leapfrog existing ones on reload.
-    let index = tracks[destination].entries.partition_point(|item| item.state.start <= entry.state.start);
+    let index = tracks[destination]
+        .entries
+        .partition_point(|item| item.state.start <= entry.state.start);
     tracks[destination].entries.insert(index, entry);
     invalidate_frozen(tracks[source].host);
     invalidate_frozen(tracks[destination].host);
@@ -59,9 +71,7 @@ pub(crate) fn region_snapshot(track: &TrackRegions, region_id: u32) -> Option<Re
 /// # Safety
 /// `handle` is null or a handle from `hirari_region_store_snapshot_region`.
 #[no_mangle]
-pub(crate) unsafe extern "C" fn hirari_region_store_release_snapshot(
-    handle: *mut c_void,
-) {
+pub(crate) unsafe extern "C" fn hirari_region_store_release_snapshot(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
@@ -104,10 +114,10 @@ pub(crate) unsafe extern "C" fn hirari_region_store_insert_region(
     // on add (macOS turns /var into /private/var), so a raw path would flip
     // on every save/load cycle. Unreachable media keeps its literal form.
     let raw_path = source.to_vec();
-    let path = std::fs::canonicalize(std::str::from_utf8(&raw_path).unwrap_or("")).map_or(
-        raw_path,
-        |resolved| resolved.to_string_lossy().into_owned().into_bytes(),
-    );
+    let path = std::fs::canonicalize(std::str::from_utf8(&raw_path).unwrap_or(""))
+        .map_or(raw_path, |resolved| {
+            resolved.to_string_lossy().into_owned().into_bytes()
+        });
     let name = path.clone();
     // Only the fields the old host callback filled in; the base geometry is
     // left at zero so `finish_insert` derives it from the decoded source.
@@ -168,10 +178,10 @@ pub(crate) unsafe extern "C" fn hirari_region_store_insert_video_region(
     };
     let source = bytes_of(path, path_length);
     let raw_path = source.to_vec();
-    let path = std::fs::canonicalize(std::str::from_utf8(&raw_path).unwrap_or("")).map_or(
-        raw_path,
-        |resolved| resolved.to_string_lossy().into_owned().into_bytes(),
-    );
+    let path = std::fs::canonicalize(std::str::from_utf8(&raw_path).unwrap_or(""))
+        .map_or(raw_path, |resolved| {
+            resolved.to_string_lossy().into_owned().into_bytes()
+        });
     let name = path.clone();
     let state = HirariRegionState {
         start: start_sample,
@@ -258,7 +268,9 @@ pub(crate) unsafe extern "C" fn hirari_region_store_copy_regions(
     ) else {
         return false;
     };
-    if source == destination || tracks[source].entries.len() != count || count != 0 && region_ids.is_null()
+    if source == destination
+        || tracks[source].entries.len() != count
+        || count != 0 && region_ids.is_null()
     {
         return false;
     }
@@ -281,7 +293,11 @@ pub(crate) unsafe extern "C" fn hirari_region_store_copy_regions(
 
 /// Adopts an owned snapshot as a new region. The snapshot keeps ownership of
 /// its buffers so the undo history can replay it.
-pub(crate) fn add_snapshot(track: &mut TrackRegions, region_id: u32, snapshot: &RegionSnapshot) -> bool {
+pub(crate) fn add_snapshot(
+    track: &mut TrackRegions,
+    region_id: u32,
+    snapshot: &RegionSnapshot,
+) -> bool {
     let history = empty_history();
     for (id, operation, parameter, enabled) in snapshot.history.iter() {
         let step = HirariEventStep {
@@ -300,8 +316,13 @@ pub(crate) fn add_snapshot(track: &mut TrackRegions, region_id: u32, snapshot: &
         &snapshot.name,
         snapshot.state,
         retain_audio(snapshot.audio),
-        snapshot.audio_revision,        unsafe { *Box::from_raw(hirari_region_clip_edits_clone(snapshot.clip as *const _)) },
-        unsafe { *Box::from_raw(hirari_region_vari_audio_store_clone(snapshot.notes as *const _)) },
+        snapshot.audio_revision,
+        unsafe { *Box::from_raw(hirari_region_clip_edits_clone(snapshot.clip as *const _)) },
+        unsafe {
+            *Box::from_raw(hirari_region_vari_audio_store_clone(
+                snapshot.notes as *const _,
+            ))
+        },
         history,
     )
 }
@@ -342,14 +363,26 @@ pub(crate) unsafe extern "C" fn hirari_region_store_layout_header(
                 state: entry.state,
                 source_sample_rate: entry.state.source_sample_rate,
                 audio_loaded: !entry.audio.is_null(),
-                warp_markers: if view.is_null() { ptr::null() } else { (*view).warp_markers },
+                warp_markers: if view.is_null() {
+                    ptr::null()
+                } else {
+                    (*view).warp_markers
+                },
                 warp_marker_count: if view.is_null() {
                     0
                 } else {
                     (*view).warp_marker_count
                 },
-                range_edits: if view.is_null() { ptr::null() } else { (*view).range_edits },
-                range_edit_count: if view.is_null() { 0 } else { (*view).range_edit_count },
+                range_edits: if view.is_null() {
+                    ptr::null()
+                } else {
+                    (*view).range_edits
+                },
+                range_edit_count: if view.is_null() {
+                    0
+                } else {
+                    (*view).range_edit_count
+                },
                 note_store: ptr::from_ref(&entry.notes),
                 note_frozen: frozen_notes,
                 processing_store: entry.history as *const _,
@@ -392,7 +425,10 @@ pub(crate) unsafe extern "C" fn hirari_region_store_layout_string(
 /// # Safety
 /// `out` is writable or null.
 #[no_mangle]
-pub(crate) unsafe extern "C" fn hirari_region_store_project_end(key: *mut c_void, out: *mut u64) -> bool {
+pub(crate) unsafe extern "C" fn hirari_region_store_project_end(
+    key: *mut c_void,
+    out: *mut u64,
+) -> bool {
     let Ok(tracks) = store().lock() else {
         return false;
     };
@@ -401,9 +437,7 @@ pub(crate) unsafe extern "C" fn hirari_region_store_project_end(key: *mut c_void
     };
     let mut end = 0u64;
     for entry in track.entries.iter() {
-        if entry.state.len == 0
-            || entry.state.start > u64::MAX - entry.state.len
-        {
+        if entry.state.len == 0 || entry.state.start > u64::MAX - entry.state.len {
             return false;
         }
         end = end.max(entry.state.start + entry.state.len);

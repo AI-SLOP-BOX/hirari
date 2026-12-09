@@ -236,7 +236,10 @@ pub fn each_track_storage(host: *const c_void, kind: u32, mut visit: impl FnMut(
         }
         let storage = unsafe { crate::engine_track::hirari_track_storage(track, kind) };
         if !storage.is_null() {
-            visit(unsafe { crate::engine_track::hirari_track_id(track) }, storage);
+            visit(
+                unsafe { crate::engine_track::hirari_track_id(track) },
+                storage,
+            );
         }
     }
     unsafe { native_end(host) };
@@ -392,8 +395,7 @@ fn byte_blocks(blocks: &[Vec<u8>]) -> Vec<HirariLayoutByteBlock> {
 /// Copies the engine's sidechain route table out of its Rust store.
 unsafe fn sidechain_route_list(store: *mut c_void) -> Vec<HirariLayoutSidechainRoute> {
     let count = unsafe { crate::sidechain_route_store::hirari_sidechain_routes_count(store) };
-    let mut routes =
-        vec![crate::sidechain_route_store::HirariSidechainRoute::default(); count];
+    let mut routes = vec![crate::sidechain_route_store::HirariSidechainRoute::default(); count];
     unsafe {
         crate::sidechain_route_store::hirari_sidechain_routes_copy(
             store,
@@ -415,8 +417,9 @@ unsafe fn sidechain_route_list(store: *mut c_void) -> Vec<HirariLayoutSidechainR
 /// Copies the routing graph's feedback edges out of their Rust store.
 unsafe fn feedback_route_list(store: *mut c_void) -> Vec<HirariLayoutFeedbackRoute> {
     let mut count = 0usize;
-    let raw =
-        unsafe { crate::routing_engine_core::hirari_routing_engine_copy_feedback(store, &mut count) };
+    let raw = unsafe {
+        crate::routing_engine_core::hirari_routing_engine_copy_feedback(store, &mut count)
+    };
     if raw.is_null() || count == 0 {
         return Vec::new();
     }
@@ -441,4 +444,3 @@ pub use public_::*;
 #[cfg(test)]
 #[path = "layout_gather_tests.rs"]
 mod layout_gather_tests;
-

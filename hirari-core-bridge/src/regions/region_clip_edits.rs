@@ -338,9 +338,7 @@ pub unsafe extern "C" fn hirari_region_clip_edits_frozen_view(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_region_clip_edits_frozen_free(
-    frozen: *mut RegionClipEditsFrozen,
-) {
+pub unsafe extern "C" fn hirari_region_clip_edits_frozen_free(frozen: *mut RegionClipEditsFrozen) {
     if frozen.is_null() {
         return;
     }
@@ -492,14 +490,8 @@ mod tests {
         let store = hirari_region_clip_edits_create();
         let raw = [marker(0, 0), marker(5, 10), marker(9, 10)];
         assert!(unsafe {
-            hirari_region_clip_edits_set_warp_markers(
-                store,
-                raw.as_ptr(),
-                raw.len(),
-                0,
-                0,
-                false,
-            ) >= 0
+            hirari_region_clip_edits_set_warp_markers(store, raw.as_ptr(), raw.len(), 0, 0, false)
+                >= 0
         });
         unsafe { hirari_region_clip_edits_normalize_warp_markers(store, 100, 100) };
         let frozen = unsafe { hirari_region_clip_edits_freeze(store) };
@@ -549,12 +541,7 @@ mod tests {
             },
         ];
         assert!(unsafe {
-            hirari_region_clip_edits_replace_comp_ranges(
-                store,
-                ranges.as_ptr(),
-                ranges.len(),
-                true,
-            )
+            hirari_region_clip_edits_replace_comp_ranges(store, ranges.as_ptr(), ranges.len(), true)
         });
         let frozen = unsafe { hirari_region_clip_edits_freeze(store) };
         let view = unsafe { &*hirari_region_clip_edits_frozen_view(frozen) };
@@ -596,23 +583,11 @@ mod tests {
     fn rejects_null_store_and_oversized_batches() {
         let bogus = edit(0, 1, 1.0, 0, 0);
         assert!(!unsafe {
-            hirari_region_clip_edits_replace_range_edits(
-                std::ptr::null_mut(),
-                &bogus,
-                1,
-                8,
-                false,
-            )
+            hirari_region_clip_edits_replace_range_edits(std::ptr::null_mut(), &bogus, 1, 8, false)
         });
         let store = hirari_region_clip_edits_create();
         assert!(!unsafe {
-            hirari_region_clip_edits_replace_range_edits(
-                store,
-                std::ptr::null(),
-                1,
-                8,
-                false,
-            )
+            hirari_region_clip_edits_replace_range_edits(store, std::ptr::null(), 1, 8, false)
         });
         assert!(!unsafe {
             hirari_region_clip_edits_replace_comp_ranges(
@@ -624,14 +599,7 @@ mod tests {
         });
         assert_eq!(
             unsafe {
-                hirari_region_clip_edits_set_warp_markers(
-                    store,
-                    std::ptr::null(),
-                    1,
-                    0,
-                    0,
-                    true,
-                )
+                hirari_region_clip_edits_set_warp_markers(store, std::ptr::null(), 1, 0, 0, true)
             },
             -1
         );

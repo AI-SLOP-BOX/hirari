@@ -33,7 +33,7 @@ pub struct InputBlock {
 
 #[cfg(target_os = "macos")]
 mod device {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{c_char, c_void, CStr};
     use std::ptr;
 
     use super::InputBlock;
@@ -277,7 +277,12 @@ mod device {
     /// this host a bounded stereo block gets the engine's own process callback
     /// invoked for it, which is how the non-hardware build renders at all. It
     /// never claims a running device.
-    pub fn dispatch_process(host: *mut c_void, left: *mut f32, right: *mut f32, frames: u32) -> bool {
+    pub fn dispatch_process(
+        host: *mut c_void,
+        left: *mut f32,
+        right: *mut f32,
+        frames: u32,
+    ) -> bool {
         let Some(silent) = (unsafe { host.cast::<SilentHost>().as_ref() }) else {
             return false;
         };
@@ -500,7 +505,9 @@ mod tests {
         assert_eq!(hirari_audio_driver_host_last_error_code(null), 0);
         assert_ne!(status_str(null), "running");
         assert!(!hirari_audio_driver_host_reconfigure(null, 48_000.0, 256));
-        assert!(!hirari_audio_driver_host_select_device(null, 3, 48_000.0, 256));
+        assert!(!hirari_audio_driver_host_select_device(
+            null, 3, 48_000.0, 256
+        ));
         hirari_audio_driver_host_stop(null);
         hirari_audio_driver_host_try_reconnect(null);
         let mut left = [0.0_f32; 4];
@@ -571,7 +578,9 @@ mod tests {
         assert_eq!(hirari_audio_driver_host_buffer_size(host), 512);
         assert_eq!(status_str(host), "silent-fallback");
         assert!(!hirari_audio_driver_host_reconfigure(host, 48_000.0, 256));
-        assert!(!hirari_audio_driver_host_select_device(host, 1, 48_000.0, 256));
+        assert!(!hirari_audio_driver_host_select_device(
+            host, 1, 48_000.0, 256
+        ));
         assert!(poll_input(host as usize).interleaved.is_empty());
         hirari_audio_driver_host_stop(host);
 
@@ -630,7 +639,10 @@ mod tests {
     fn an_unrequested_creation_start_claims_nothing_and_reports_nothing() {
         let _serial = crate::status_queue::default_queue_test_lock();
         drain_status();
-        assert!(!hirari_audio_driver_host_start_at_creation(ptr::null_mut(), false));
+        assert!(!hirari_audio_driver_host_start_at_creation(
+            ptr::null_mut(),
+            false
+        ));
         assert!(take_status().is_none());
     }
 
@@ -647,7 +659,10 @@ mod tests {
             .position(|byte| *byte == 0)
             .unwrap_or(message.text.len());
         let text = String::from_utf8_lossy(&message.text[..end]).into_owned();
-        assert!(text.starts_with("Audio device startup failed: status="), "{text}");
+        assert!(
+            text.starts_with("Audio device startup failed: status="),
+            "{text}"
+        );
         assert!(text.contains(" error="), "{text}");
     }
 

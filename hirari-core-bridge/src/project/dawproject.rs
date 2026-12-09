@@ -7,11 +7,11 @@
 
 use crate::persistence::ProjectMetadata;
 use crate::project::{ProjectDocument, ProjectRegion, ProjectTrack};
-use crate::xml_attribute::escape_xml;
 use crate::project_contracts::{
     AutomationPointContract, MarkerContract, MidiNoteContract, TempoEventContract,
     TimeSignatureEventContract, WarpMarkerContract,
 };
+use crate::xml_attribute::escape_xml;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -525,12 +525,10 @@ mod tests {
         assert_eq!(region.length, 4_800);
         assert!((region.clip_gain - 0.5).abs() < 1e-6);
         assert_eq!(loaded.warp_markers.len(), 2);
-        assert!(
-            loaded
-                .warp_markers
-                .iter()
-                .all(|marker| marker.region_id == region.id)
-        );
+        assert!(loaded
+            .warp_markers
+            .iter()
+            .all(|marker| marker.region_id == region.id));
         let pitches: Vec<u8> = loaded.midi_notes.iter().map(|note| note.pitch).collect();
         assert_eq!(pitches, vec![60, 64]);
         assert_eq!(loaded.markers.len(), 1);
