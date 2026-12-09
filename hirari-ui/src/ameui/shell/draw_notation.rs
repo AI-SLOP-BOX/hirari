@@ -2,11 +2,66 @@
 use crate::ameui::*;
 use hirari_core_bridge::project_contracts::{KeySignatureContract, NotationAccidental};
 
-/// Visible span of the notation canvas, in beats. The window start is
-/// not fixed at beat 0 any more: [`notation_window_start`] follows the
-/// playhead (bar-snapped) so later notes stay reachable, while the span
-/// itself stays fixed (no manual scrolling/zoom yet).
+/// Default visible span of the notation canvas, in beats, and the
+/// span every size/layout test below was pinned against. The window
+/// start is not fixed at beat 0: [`resolve_notation_window_start`]
+/// follows the playhead (bar-snapped, with hysteresis) by default so
+/// later notes stay reachable. The span is selectable among
+/// [`NOTATION_WINDOW_SPANS`] and the follow can be broken by a manual
+/// scroll — both session-only state in the `NOTATION_VIEW` thread-local
+/// below, driven by the notation header controls in `view.rs` (there
+/// is no prefs persistence for the notation view this wave).
 const NOTATION_WINDOW_BEATS: f64 = 64.0;
+
+/// Selectable notation window spans, in beats. The header zoom cycler
+/// steps through these (32 -> 64 -> 128 -> 32); `px_per_beat` is always
+/// derived as canvas width / span, so zooming never changes the staff
+/// layout, only how much music fits across it. Independent of the
+/// arrange-wide `arrange_zoom`.
+const NOTATION_WINDOW_SPANS: [f64; 3] = [32.0, 64.0, 128.0];
+
+/// The nearest selectable span to `beats` (ties keep the smaller span;
+/// a non-finite input falls back to the 64-beat default). Span state
+/// is only ever written by [`cycle_notation_window_beats`] or this
+/// sanitizer, so an off-menu value can only come from that defensive
+/// path, never from persisted data.
+fn sanitize_notation_window_beats(beats: f64) -> f64 {
+    if !beats.is_finite() {
+        return NOTATION_WINDOW_BEATS;
+    }
+    let mut best = NOTATION_WINDOW_SPANS[0];
+    for span in &NOTATION_WINDOW_SPANS[1..] {
+        if (span - beats).abs() < (best - beats).abs() {
+            best = *span;
+        }
+    }
+    best
+}
+
+/// Next selectable span after `current` (sanitized first), wrapping
+/// 128 back to 32 — the header zoom cycler's step.
+fn cycle_notation_window_beats(current: f64) -> f64 {
+    let current = sanitize_notation_window_beats(current);
+    let index = NOTATION_WINDOW_SPANS
+        .iter()
+        .position(|span| *span == current)
+        .unwrap_or(1);
+    NOTATION_WINDOW_SPANS[(index + 1) % NOTATION_WINDOW_SPANS.len()]
+}
+
+/// A window start sanitized to a finite, non-negative beat, falling
+/// back to `fallback` (itself sanitized, then 0.0) when `start` is not
+/// finite — a NaN scroll delta or a stale manual offset must never
+/// poison the canvas origin.
+fn sanitize_notation_start(start: f64, fallback: f64) -> f64 {
+    if start.is_finite() {
+        start.max(0.0)
+    } else if fallback.is_finite() {
+        fallback.max(0.0)
+    } else {
+        0.0
+    }
+}
 
 /// Bar start at-or-before `playhead`, from the meter-aware
 /// `measure_starts` the barlines already paint from. When the supplied
@@ -53,11 +108,32 @@ fn bar_start_at_or_before(playhead: f64, measure_starts: &[MeasureStart]) -> f64
 /// canvas never jitters under playback. Only when the playhead leaves
 /// the window — before it, or at/past its end — does the window snap to
 /// the bar start at-or-before the playhead.
+#[allow(dead_code)] // the 64-beat reference the window tests pin against
 fn notation_window_start(
     playhead: f64,
     measure_starts: &[MeasureStart],
     current_start: f64,
 ) -> f64 {
+    notation_window_start_span(
+        playhead,
+        measure_starts,
+        current_start,
+        NOTATION_WINDOW_BEATS,
+    )
+}
+
+/// [`notation_window_start`] at a selectable span: the hysteresis
+/// window is `[current_start, current_start + span)`, so a zoomed-out
+/// 128-beat window keeps following without re-snapping more often, and
+/// a zoomed-in 32-beat window re-snaps sooner. The span is sanitized
+/// to [`NOTATION_WINDOW_SPANS`] first.
+fn notation_window_start_span(
+    playhead: f64,
+    measure_starts: &[MeasureStart],
+    current_start: f64,
+    window_beats: f64,
+) -> f64 {
+    let span = sanitize_notation_window_beats(window_beats);
     let current_start = if current_start.is_finite() {
         current_start.max(0.0)
     } else {
@@ -67,10 +143,35 @@ fn notation_window_start(
         return current_start;
     }
     let playhead = playhead.max(0.0);
-    if playhead >= current_start && playhead < current_start + NOTATION_WINDOW_BEATS {
+    if playhead >= current_start && playhead < current_start + span {
         return current_start;
     }
     bar_start_at_or_before(playhead, measure_starts)
+}
+
+/// The window start the paint uses, resolving the session view state
+/// (see `NotationViewState`): a manual override wins whenever follow
+/// is off and an override is stashed (the playhead then moves freely
+/// outside the window — inspecting a distant section while playback
+/// sits elsewhere is the point); otherwise the follow-playhead
+/// hysteresis of [`notation_window_start_span`] runs at the selected
+/// span, exactly as before this feature when follow is on at the
+/// default 64 beats. `current_start` is the last painted window start
+/// (the geometry stash), which is also the hysteresis base a resumed
+/// follow starts from: re-engaging FOLLOW does not snap unless the
+/// playhead is already outside the manual window it left behind.
+fn resolve_notation_window_start(
+    playhead: f64,
+    measure_starts: &[MeasureStart],
+    current_start: f64,
+    view: NotationViewState,
+) -> f64 {
+    if !view.follow {
+        if let Some(manual_start) = view.manual_start {
+            return sanitize_notation_start(manual_start, current_start);
+        }
+    }
+    notation_window_start_span(playhead, measure_starts, current_start, view.window_beats)
 }
 
 /// One painted tempo mark: `label` is the plain rounded BPM number for
@@ -95,18 +196,31 @@ fn notation_tempo_label(bpm: f64, ramp: bool) -> String {
     }
 }
 
-/// Tempo marks inside `[window_start, window_start + 64)`, parsed from
-/// the engine's flat `[beat, bpm, ramp, ...]` stream with the same
-/// `chunks_exact(3)` shape as the tempo card's `parse_tempo_events`
-/// (a trailing partial chunk is ignored). Non-finite/non-positive
-/// events are skipped; input order is preserved.
+/// Tempo marks inside `[window_start, window_start + 64)` (the
+/// default span), parsed from the engine's flat
+/// `[beat, bpm, ramp, ...]` stream with the same `chunks_exact(3)`
+/// shape as the tempo card's `parse_tempo_events` (a trailing partial
+/// chunk is ignored). Non-finite/non-positive events are skipped;
+/// input order is preserved.
+#[allow(dead_code)] // the 64-beat reference the tempo-mark tests pin against
 fn notation_tempo_marks(flat: &[f64], window_start: f64) -> Vec<NotationTempoMark> {
+    notation_tempo_marks_span(flat, window_start, NOTATION_WINDOW_BEATS)
+}
+
+/// [`notation_tempo_marks`] at a selectable span: the painted window
+/// end is `window_start + span`, so zooming changes which tempo marks
+/// are inside exactly like it changes which notes and barlines are.
+fn notation_tempo_marks_span(
+    flat: &[f64],
+    window_start: f64,
+    window_beats: f64,
+) -> Vec<NotationTempoMark> {
     let window_start = if window_start.is_finite() {
         window_start.max(0.0)
     } else {
         0.0
     };
-    let window_end = window_start + NOTATION_WINDOW_BEATS;
+    let window_end = window_start + sanitize_notation_window_beats(window_beats);
     flat.chunks_exact(3)
         .filter_map(|chunk| {
             let (beat, bpm, ramp) = (chunk[0], chunk[1], chunk[2] != 0.0);
@@ -227,10 +341,21 @@ struct NotationGeometry {
     y0: f64,
     px_per_beat: f64,
     /// Absolute beat at the canvas left edge. The paint recomputes it
-    /// from the playhead each frame (see [`notation_window_start`]) and
-    /// stashes the whole geometry for the pointer handler, so painting
-    /// and hit-testing share exactly one window offset.
+    /// each frame (see [`resolve_notation_window_start`]: the manual
+    /// override while follow is off, else the follow-playhead
+    /// hysteresis) and stashes the whole geometry for the pointer
+    /// handler, so painting and hit-testing share exactly one window
+    /// offset.
     window_start: f64,
+    /// Canvas width in px, kept so [`Self::with_window_beats`] can
+    /// re-derive `px_per_beat` for a zoom without the painter having
+    /// to thread the bounds through again.
+    width: f64,
+    /// Visible span in beats (one of [`NOTATION_WINDOW_SPANS`]),
+    /// selected by the header zoom cycler. The painter's notes/barline/
+    /// playhead filters and the pointer handler's visible set all end
+    /// at [`Self::window_end`], never a fixed 64.
+    window_beats: f64,
     line_w: f64,
     treble_top: f64,
     bass_top: f64,
@@ -246,10 +371,32 @@ impl NotationGeometry {
             y0,
             px_per_beat: width / NOTATION_WINDOW_BEATS,
             window_start: 0.0,
+            width,
+            window_beats: NOTATION_WINDOW_BEATS,
             line_w,
             treble_top: treble_bottom - 4.0 * line_w,
             bass_top: bass_bottom - 4.0 * line_w,
         }
+    }
+
+    /// This geometry zoomed to `window_beats` (sanitized to a
+    /// selectable span): `px_per_beat` is re-derived as canvas width /
+    /// span, so at 640px the spans 32/64/128 paint at exactly
+    /// 20/10/5 px per beat and every window-relative helper
+    /// (`x_for_beat`, `beat_at_local_x`, the hit test's head width)
+    /// follows without further changes.
+    fn with_window_beats(mut self, window_beats: f64) -> Self {
+        self.window_beats = sanitize_notation_window_beats(window_beats);
+        if self.width > 0.0 {
+            self.px_per_beat = self.width / self.window_beats;
+        }
+        self
+    }
+
+    /// Absolute beat at the canvas right edge (exclusive, like note
+    /// and barline visibility): the end every window filter uses.
+    fn window_end(&self) -> f64 {
+        self.window_start + self.window_beats
     }
 
     /// This geometry shifted so `window_start` (sanitized to a finite,
@@ -347,9 +494,160 @@ fn notation_geometry_snapshot() -> Option<NotationGeometry> {
     NOTATION_GEOMETRY.with(|cell| *cell.borrow())
 }
 
+/// Session-only notation view state: whether the window follows the
+/// playhead, the manual window-start override a scroll stashes, and
+/// the selected window span. The default (`follow: true`, no override,
+/// 64 beats) is byte-identical to the pre-scroll/zoom behavior — the
+/// window follows the playhead with the original hysteresis at the
+/// original span. Lives in a thread-local beside
+/// [`NOTATION_GEOMETRY`] following the same stash pattern (the
+/// header buttons in `view.rs` run in press closures that cannot
+/// borrow the app, so the state they drive has to be reachable
+/// without it; the paint and the scene-revision query read it back
+/// on the UI thread). No prefs persistence this wave: a relaunch
+/// starts following at 64 beats again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::ameui) struct NotationViewState {
+    /// Follow-playhead is on: the paint resolves the window through
+    /// the hysteresis even if a stale manual override is stashed.
+    pub(in crate::ameui) follow: bool,
+    /// Explicit window-start override set by a manual scroll (or by
+    /// switching follow off, which freezes the then-current window).
+    /// Cleared when follow is re-engaged.
+    pub(in crate::ameui) manual_start: Option<f64>,
+    /// Selected window span in beats (see [`NOTATION_WINDOW_SPANS`]).
+    pub(in crate::ameui) window_beats: f64,
+}
+
+impl Default for NotationViewState {
+    fn default() -> Self {
+        Self {
+            follow: true,
+            manual_start: None,
+            window_beats: NOTATION_WINDOW_BEATS,
+        }
+    }
+}
+
+thread_local! {
+    static NOTATION_VIEW: std::cell::RefCell<NotationViewState> = const {
+        std::cell::RefCell::new(NotationViewState {
+            follow: true,
+            manual_start: None,
+            window_beats: NOTATION_WINDOW_BEATS,
+        })
+    };
+}
+
+/// Snapshot of the session notation view state (the header row reads
+/// it to label its FOLLOW/zoom controls; the paint resolves through
+/// it every frame).
+pub(in crate::ameui) fn notation_view_snapshot() -> NotationViewState {
+    NOTATION_VIEW.with(|cell| *cell.borrow())
+}
+
+/// The window start currently in effect: the manual override while
+/// follow is off, else the last painted window start from the
+/// geometry stash (0.0 before the first paint). The header uses it
+/// to disable scroll-left at beat 0.
+pub(in crate::ameui) fn notation_resolved_window_start() -> f64 {
+    let view = notation_view_snapshot();
+    if !view.follow {
+        if let Some(manual_start) = view.manual_start {
+            return sanitize_notation_start(manual_start, 0.0);
+        }
+    }
+    notation_geometry_snapshot().map_or(0.0, |geometry| geometry.window_start)
+}
+
+/// Re-engage or break follow-playhead. Turning follow on clears the
+/// manual override (the next paint hysteresis-resolves from the last
+/// painted window, so a playhead still inside the manual window
+/// keeps it); turning it off freezes the currently painted window as
+/// the override, so the view does not jump at the moment of the
+/// toggle. Returns the new state.
+pub(in crate::ameui) fn notation_view_set_follow(follow: bool) -> NotationViewState {
+    let frozen_start = notation_resolved_window_start();
+    NOTATION_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        if follow {
+            view.follow = true;
+            view.manual_start = None;
+        } else {
+            if view.follow {
+                view.manual_start = Some(sanitize_notation_start(frozen_start, 0.0));
+            }
+            view.follow = false;
+        }
+        *view
+    })
+}
+
+/// Toggle follow-playhead (the header FOLLOW button); returns the new
+/// follow value.
+pub(in crate::ameui) fn notation_view_toggle_follow() -> bool {
+    let follow = !notation_view_snapshot().follow;
+    notation_view_set_follow(follow).follow
+}
+
+/// Scroll the window by `delta_beats` (the header ◀ ▶ buttons pass
+/// ∓16): sets an explicit manual override from the currently
+/// resolved start and breaks follow, so the playhead can sit
+/// elsewhere while a distant section is inspected. The result clamps
+/// at beat 0 and there is no upper clamp (scrolling past the end
+/// shows empty staff until FOLLOW is re-engaged). Returns the new
+/// window start.
+pub(in crate::ameui) fn notation_view_scroll_by(delta_beats: f64) -> f64 {
+    let base = notation_resolved_window_start();
+    let new_start = if delta_beats.is_finite() {
+        sanitize_notation_start(base + delta_beats, base)
+    } else {
+        sanitize_notation_start(base, 0.0)
+    };
+    NOTATION_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        view.follow = false;
+        view.manual_start = Some(new_start);
+    });
+    new_start
+}
+
+/// Cycle the window span 32 -> 64 -> 128 -> 32 (the header zoom
+/// button); follow/manual state is untouched, so zooming a manual
+/// window keeps its left edge and a followed window keeps its
+/// hysteresis base at the new span. Returns the new span.
+pub(in crate::ameui) fn notation_view_cycle_zoom() -> f64 {
+    NOTATION_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        view.window_beats = cycle_notation_window_beats(view.window_beats);
+        view.window_beats
+    })
+}
+
+/// The notation canvas scene revision: the piano revision folded with
+/// the resolved window start, span and follow flag. The notation
+/// canvas shares the piano revision token, but a scroll/zoom press
+/// changes no engine or selection state the poll snapshot diffs — and
+/// while paused the playhead does not move either — so without this
+/// fold a header scroll would relabel the header yet leave the
+/// canvas stale until playback next bumped the piano revision. The
+/// fold is pure (reads both thread-locals, consumes nothing), as
+/// `canvas_scene_revision` requires.
+pub(in crate::ameui) fn notation_scene_revision(piano_revision: u64) -> u64 {
+    let view = notation_view_snapshot();
+    let start_milli = (notation_resolved_window_start() * 1000.0) as u64;
+    let span_milli = (sanitize_notation_window_beats(view.window_beats) * 1000.0) as u64;
+    let follow_bit = u64::from(view.follow);
+    piano_revision
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(span_milli)
+        .wrapping_add(start_milli.wrapping_mul(31))
+        .wrapping_add(follow_bit)
+}
+
 /// Global `piano_notes` index of the painted note under a canvas-local
 /// point, if any. `visible` carries `(global_index, note)` pairs for the
-/// active track inside the geometry's 64-beat window starting at
+/// active track inside the geometry's window span starting at
 /// `window_start` (the notes the paint shows).
 ///
 /// A note hits when the click resolves to its spelled diatonic step
@@ -542,10 +840,16 @@ impl HirariAmeApp {
     ///
     /// Editing (round-13 F6 score half, bounded v1): notes are the
     /// active piano track's (`piano_track`/`piano_notes`, the same list
-    /// the piano roll edits) inside a 64-beat window. The window start
-    /// follows the playhead (bar-snapped via `measure_starts`, with
-    /// hysteresis — see `notation_window_start`), so notes past beat
-    /// 64 are reachable; the playhead itself paints as a faint line
+    /// the piano roll edits) inside the current window. By default the
+    /// window start follows the playhead (bar-snapped via
+    /// `measure_starts`, with hysteresis — see
+    /// `resolve_notation_window_start`) at the default 64-beat span,
+    /// so notes past beat 64 are reachable; the header controls in
+    /// `view.rs` can instead scroll it manually by 16 beats (breaking
+    /// follow until FOLLOW is clicked again) and cycle the span
+    /// 32/64/128 beats, session state in the `NOTATION_VIEW`
+    /// thread-local beside the geometry stash. The playhead itself
+    /// paints as a faint line
     /// through both staves when inside the window. Tempo events inside
     /// the window paint as small ASCII marks above the treble staff
     /// (plain BPM number, ` RAMP` appended for ramp events, with a
@@ -560,9 +864,9 @@ impl HirariAmeApp {
     /// snapped beat/pitch. All gestures arm the piano roll's own
     /// `PianoEdit` and commit through `commit_piano_edit` on release —
     /// one undo step per gesture, locked arrange refuses. Not shipped:
-    /// ties, beams, voices, lyrics/note resizing, marquee selection and
-    /// manual window scrolling/scales; empty clicks always add the natural
-    /// pitch of the clicked staff step.
+    /// ties, beams, voices, lyrics/note resizing and marquee selection;
+    /// empty clicks always add the natural pitch of the clicked staff
+    /// step.
     ///
     /// Score PNG export (round-16 P3) is BLOCKED on an AmeUI API gap,
     /// not on this painter: `draw_notation` already paints into any
@@ -608,12 +912,20 @@ impl HirariAmeApp {
         let current_window_start = notation_geometry_snapshot()
             .map(|geometry| geometry.window_start)
             .unwrap_or(0.0);
-        let window_start = notation_window_start(
+        // Session view state: the manual override wins while follow is
+        // off; with follow on (the default) this is exactly the old
+        // follow-playhead resolution at the selected span.
+        let view = notation_view_snapshot();
+        let window_start = resolve_notation_window_start(
             self.playhead_beats.get(),
             &measure_starts,
             current_window_start,
+            view,
         );
-        let geometry = NotationGeometry::new(x0, y0, width, height).with_window_start(window_start);
+        let geometry = NotationGeometry::new(x0, y0, width, height)
+            .with_window_start(window_start)
+            .with_window_beats(view.window_beats);
+        let window_beats = geometry.window_beats;
         store_notation_geometry(geometry);
         let treble_top = geometry.treble_top;
         let bass_top = geometry.bass_top;
@@ -651,7 +963,7 @@ impl HirariAmeApp {
         let bar_s = Stroke::new(1.0);
         for measure in &measure_starts {
             let beat = f64::from(measure.beat);
-            if beat <= window_start || beat >= window_start + NOTATION_WINDOW_BEATS {
+            if beat <= window_start || beat >= window_start + window_beats {
                 continue;
             }
             let x = geometry.x_for_beat(beat);
@@ -669,7 +981,7 @@ impl HirariAmeApp {
         let playhead = self.playhead_beats.get();
         if playhead.is_finite() {
             let playhead = playhead.max(0.0);
-            if playhead >= window_start && playhead < window_start + NOTATION_WINDOW_BEATS {
+            if playhead >= window_start && playhead < window_start + window_beats {
                 let x = geometry.x_for_beat(playhead);
                 scene.stroke(
                     &bar_s,
@@ -733,7 +1045,7 @@ impl HirariAmeApp {
                 continue;
             }
             let beat = f64::from(note.start_beat.max(0.0));
-            if beat < window_start || beat >= window_start + NOTATION_WINDOW_BEATS {
+            if beat < window_start || beat >= window_start + window_beats {
                 continue;
             }
             // Same live preview arithmetic as the piano roll's paint
@@ -836,7 +1148,7 @@ impl HirariAmeApp {
             .map(|core| core.get_tempo_events())
             .unwrap_or_default();
         let tempo_tick_color = themed(context.theme().text, 180);
-        for mark in notation_tempo_marks(&tempo_flat, window_start) {
+        for mark in notation_tempo_marks_span(&tempo_flat, window_start, window_beats) {
             let x = geometry.x_for_beat(mark.beat);
             scene.stroke(
                 &bar_s,
@@ -892,7 +1204,7 @@ impl HirariAmeApp {
                         let beat = f64::from(note.start_beat.max(0.0));
                         note.track_id == track_id
                             && beat >= geometry.window_start
-                            && beat < geometry.window_start + NOTATION_WINDOW_BEATS
+                            && beat < geometry.window_end()
                     })
                     .map(|(index, note)| (index, note.clone()))
                     .collect();
@@ -994,7 +1306,7 @@ impl HirariAmeApp {
                         self.selected_notes.set(Vec::new());
                         let step = 4.0 / self.arrange_snap_division.get().max(1.0);
                         let beat = geometry.beat_at_local_x(event.x).min(
-                            (geometry.window_start as f32 + NOTATION_WINDOW_BEATS as f32 - step)
+                            (geometry.window_start as f32 + geometry.window_beats as f32 - step)
                                 .max(geometry.window_start as f32),
                         );
                         self.piano_edit = Some(PianoEdit {
@@ -1764,5 +2076,254 @@ mod tests {
         let c_sharp = notation_note_spelling(61, KeySignatureContract::default());
         assert_eq!(c_sharp.steps, diatonic_steps(60));
         assert_eq!(c_sharp.accidental, Some("#"));
+    }
+
+    /// Reset the session view thread-local (and, via callers, the
+    /// geometry stash) so a scroll/zoom test cannot leak manual state
+    /// into a later test reusing this pool thread.
+    fn reset_notation_view() {
+        NOTATION_VIEW.with(|cell| *cell.borrow_mut() = NotationViewState::default());
+    }
+
+    #[test]
+    fn notation_view_default_is_the_old_follow_behavior() {
+        reset_notation_view();
+        let view = NotationViewState::default();
+        assert!(view.follow);
+        assert_eq!(view.manual_start, None);
+        assert_eq!(view.window_beats, NOTATION_WINDOW_BEATS);
+        // Default resolution is byte-identical to the pre-feature
+        // follow math at 64 beats, inside and outside the window.
+        let starts = four_four_starts(128.0);
+        for (playhead, current) in [
+            (10.0, 0.0),
+            (63.9, 0.0),
+            (64.0, 0.0),
+            (70.0, 0.0),
+            (10.0, 64.0),
+        ] {
+            assert_eq!(
+                resolve_notation_window_start(playhead, &starts, current, view),
+                notation_window_start(playhead, &starts, current),
+                "default follow must not change outcomes at playhead {playhead} from {current}"
+            );
+        }
+        reset_notation_view();
+    }
+
+    #[test]
+    fn manual_override_wins_over_follow_and_follow_reengages() {
+        let starts = four_four_starts(256.0);
+        // Pure resolution: manual wins wherever the playhead sits, and
+        // a stashed override is ignored while follow is on.
+        let manual = NotationViewState {
+            follow: false,
+            manual_start: Some(128.0),
+            window_beats: 64.0,
+        };
+        assert_eq!(
+            resolve_notation_window_start(10.0, &starts, 0.0, manual),
+            128.0
+        );
+        assert_eq!(
+            resolve_notation_window_start(200.0, &starts, 0.0, manual),
+            128.0
+        );
+        assert_eq!(
+            resolve_notation_window_start(f64::NAN, &starts, 0.0, manual),
+            128.0
+        );
+        let following = NotationViewState {
+            follow: true,
+            ..manual
+        };
+        assert_eq!(
+            resolve_notation_window_start(10.0, &starts, 128.0, following),
+            8.0,
+            "follow ignores the stale override and snaps to the playhead bar"
+        );
+        // Sanitizers: a non-finite override falls back to the current
+        // start instead of poisoning the canvas origin.
+        let bogus = NotationViewState {
+            manual_start: Some(f64::NAN),
+            ..manual
+        };
+        assert_eq!(
+            resolve_notation_window_start(10.0, &starts, 64.0, bogus),
+            64.0
+        );
+
+        // Thread-local ops: scroll from a followed window breaks
+        // follow at the scrolled start; FOLLOW resumes following and
+        // clears the override.
+        reset_notation_view();
+        store_notation_geometry(test_geometry().with_window_start(64.0));
+        assert_eq!(notation_view_scroll_by(16.0), 80.0);
+        let view = notation_view_snapshot();
+        assert!(!view.follow, "a manual scroll breaks follow");
+        assert_eq!(view.manual_start, Some(80.0));
+        assert_eq!(notation_resolved_window_start(), 80.0);
+        assert!(notation_view_toggle_follow(), "FOLLOW re-engages");
+        let view = notation_view_snapshot();
+        assert!(view.follow);
+        assert_eq!(view.manual_start, None, "follow clears the override");
+        assert!(!notation_view_toggle_follow(), "toggling off breaks follow");
+        assert_eq!(
+            notation_view_snapshot().manual_start,
+            Some(64.0),
+            "breaking follow freezes the last painted window (geometry stash)"
+        );
+        reset_notation_view();
+        store_notation_geometry(test_geometry());
+    }
+
+    #[test]
+    fn scroll_clamps_at_zero_and_tolerates_non_finite_deltas() {
+        reset_notation_view();
+        store_notation_geometry(test_geometry().with_window_start(8.0));
+        assert_eq!(
+            notation_view_scroll_by(-16.0),
+            0.0,
+            "scroll clamps at beat 0"
+        );
+        assert_eq!(
+            notation_view_scroll_by(f64::NAN),
+            0.0,
+            "a non-finite delta keeps the current start"
+        );
+        assert_eq!(notation_view_scroll_by(16.0), 16.0);
+        reset_notation_view();
+        store_notation_geometry(test_geometry());
+    }
+
+    #[test]
+    fn zoom_spans_sanitize_and_cycle() {
+        for span in NOTATION_WINDOW_SPANS {
+            assert_eq!(sanitize_notation_window_beats(span), span);
+        }
+        assert_eq!(sanitize_notation_window_beats(f64::NAN), 64.0);
+        assert_eq!(sanitize_notation_window_beats(0.0), 32.0);
+        assert_eq!(sanitize_notation_window_beats(999.0), 128.0);
+        // Ties keep the smaller span (48 is equidistant 32/64, 96 too).
+        assert_eq!(sanitize_notation_window_beats(48.0), 32.0);
+        assert_eq!(sanitize_notation_window_beats(96.0), 64.0);
+        assert_eq!(cycle_notation_window_beats(32.0), 64.0);
+        assert_eq!(cycle_notation_window_beats(64.0), 128.0);
+        assert_eq!(
+            cycle_notation_window_beats(128.0),
+            32.0,
+            "zoom wraps to the closest span"
+        );
+        assert_eq!(cycle_notation_window_beats(f64::NAN), 128.0);
+
+        // The thread-local cycler only ever lands on a selectable span
+        // and leaves follow/manual alone.
+        reset_notation_view();
+        assert_eq!(notation_view_cycle_zoom(), 128.0);
+        assert_eq!(notation_view_cycle_zoom(), 32.0);
+        let view = notation_view_snapshot();
+        assert!(view.follow);
+        assert_eq!(view.manual_start, None);
+        reset_notation_view();
+    }
+
+    #[test]
+    fn zoom_and_manual_offset_drive_geometry_hit_test_and_add() {
+        // Manual window [80, 112) at the closest span: 640px / 32 =
+        // 20px per beat, so beat 84 paints 80px from the left edge —
+        // and hit-tests / adds there, not at its beat-0 position.
+        let geometry = test_geometry()
+            .with_window_start(80.0)
+            .with_window_beats(32.0);
+        assert_eq!(geometry.window_beats, 32.0);
+        assert_eq!(geometry.window_end(), 112.0);
+        assert_eq!(geometry.px_per_beat, 20.0);
+        assert_eq!(geometry.x_for_beat(80.0), geometry.x0);
+        assert_eq!(geometry.beat_at_local_x(80.0), 84.0);
+
+        let visible = vec![(7usize, test_note(64, 84.0, 1.0))];
+        let (hx, hy) = head_at(&geometry, 64, 84.0);
+        assert_eq!(
+            notation_note_at(&geometry, KeySignatureContract::default(), &visible, hx, hy),
+            Some(7),
+            "the head hits at its zoomed, manually offset position"
+        );
+        assert_eq!(
+            notation_note_at(
+                &geometry,
+                KeySignatureContract::default(),
+                &visible,
+                0.0,
+                hy
+            ),
+            None,
+            "the window left edge is beat 80, not the note's beat 84"
+        );
+
+        // Widest span: 640px / 128 = 5px per beat; the inverse still
+        // round-trips at the manual start.
+        let wide = test_geometry()
+            .with_window_start(80.0)
+            .with_window_beats(128.0);
+        assert_eq!(wide.px_per_beat, 5.0);
+        assert_eq!(wide.beat_at_local_x(640.0), 208.0);
+
+        // End to end through the pointer handler: with the zoomed
+        // manual geometry stashed (what the header buttons leave
+        // behind), an empty click adds at the windowed beat.
+        let (mut app, core, track) = app_with_one_note();
+        store_notation_geometry(geometry);
+        let (ax, ay) = head_at(&geometry, 67, 84.0);
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Down, ax, ay)));
+        assert!(app.on_canvas_pointer_event("notation", pointer(CanvasPointerPhase::Up, ax, ay)));
+        let notes = core_notes(&core, track);
+        let added = notes
+            .iter()
+            .find(|note| note.pitch == 67)
+            .expect("zoomed manual-window click must add the G4");
+        assert!(
+            (added.start_beat - 84.0).abs() < 0.001,
+            "the add lands at the zoomed manual beat, not beat 4: {added:?}"
+        );
+        store_notation_geometry(test_geometry());
+    }
+
+    #[test]
+    fn tempo_marks_follow_the_zoom_span() {
+        let flat = vec![
+            80.0, 120.0, 0.0, 111.0, 90.0, 0.0, 112.0, 80.0, 0.0, 207.0, 60.0, 0.0,
+        ];
+        let marks = notation_tempo_marks_span(&flat, 80.0, 32.0);
+        assert_eq!(
+            marks.iter().map(|mark| mark.beat).collect::<Vec<_>>(),
+            vec![80.0, 111.0],
+            "the 32-beat window ends at 112 (exclusive)"
+        );
+        let marks = notation_tempo_marks_span(&flat, 80.0, 128.0);
+        assert_eq!(
+            marks.iter().map(|mark| mark.beat).collect::<Vec<_>>(),
+            vec![80.0, 111.0, 112.0, 207.0],
+            "the 128-beat window reaches beat 208"
+        );
+    }
+
+    #[test]
+    fn notation_scene_revision_folds_the_view_state() {
+        reset_notation_view();
+        store_notation_geometry(test_geometry().with_window_start(64.0));
+        let followed = notation_scene_revision(7);
+        // Same piano revision, zoomed: the revision must move so a
+        // paused canvas repaints.
+        assert_eq!(notation_view_cycle_zoom(), 128.0);
+        assert_ne!(notation_scene_revision(7), followed);
+        // Manual scroll on top: moves again; re-engaging follow with
+        // the same span/painted start returns to a followed token
+        // distinct from the manual one only via the geometry start.
+        notation_view_scroll_by(16.0);
+        let manual = notation_scene_revision(7);
+        assert_ne!(manual, followed);
+        notation_view_toggle_follow();
+        reset_notation_view();
+        store_notation_geometry(test_geometry());
     }
 }

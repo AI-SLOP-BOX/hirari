@@ -1567,11 +1567,86 @@ impl HirariAmeApp {
                     page_views.push(midi_learn_card);
                 }
                 if self.show_notation.get() {
+                    // Notation window controls (round-16 P2-8): manual
+                    // scroll by 16 beats, FOLLOW toggle and the
+                    // 32/64/128-beat zoom cycler. The view state lives
+                    // in draw_notation's thread-local stash (the press
+                    // closures below cannot borrow the app, so they
+                    // drive it through those free functions and capture
+                    // only the status State for feedback/rebuild; the
+                    // repaint itself rides notation_scene_revision).
+                    use crate::ameui::shell::draw_notation::{
+                        notation_resolved_window_start, notation_view_cycle_zoom,
+                        notation_view_scroll_by, notation_view_snapshot,
+                        notation_view_toggle_follow,
+                    };
+                    let notation_view = notation_view_snapshot();
+                    let scroll_left_status = self.status.clone();
+                    let scroll_left = ButtonView::new("<")
+                        .small()
+                        .ghost()
+                        .disabled(notation_resolved_window_start() <= 0.0)
+                        .tooltip("Scroll notation window left 16 beats (breaks FOLLOW)")
+                        .action_id("notation.scroll_left")
+                        .on_press(move |_| {
+                            let start = notation_view_scroll_by(-16.0);
+                            scroll_left_status
+                                .set(format!("NOTATION WINDOW FROM {start:.0} BEATS"));
+                        });
+                    let scroll_right_status = self.status.clone();
+                    let scroll_right = ButtonView::new(">")
+                        .small()
+                        .ghost()
+                        .tooltip("Scroll notation window right 16 beats (breaks FOLLOW)")
+                        .action_id("notation.scroll_right")
+                        .on_press(move |_| {
+                            let start = notation_view_scroll_by(16.0);
+                            scroll_right_status
+                                .set(format!("NOTATION WINDOW FROM {start:.0} BEATS"));
+                        });
+                    let follow_status = self.status.clone();
+                    let follow_button = ButtonView::new(if notation_view.follow {
+                        "FOLLOW ON"
+                    } else {
+                        "FOLLOW OFF"
+                    })
+                    .small()
+                    .tooltip("Notation window follows the playhead")
+                    .action_id("notation.follow_toggle")
+                    .on_press(move |_| {
+                        let follow = notation_view_toggle_follow();
+                        follow_status.set(if follow {
+                            "NOTATION FOLLOW ON".to_owned()
+                        } else {
+                            "NOTATION FOLLOW OFF".to_owned()
+                        });
+                    });
+                    let follow_button: View = if notation_view.follow {
+                        follow_button.primary().into()
+                    } else {
+                        follow_button.secondary().into()
+                    };
+                    let zoom_status = self.status.clone();
+                    let zoom_button =
+                        ButtonView::new(format!("ZOOM {:.0}", notation_view.window_beats))
+                            .small()
+                            .ghost()
+                            .tooltip("Notation window span (click to cycle 32 / 64 / 128 beats)")
+                            .action_id("notation.zoom_cycle")
+                            .on_press(move |_| {
+                                let beats = notation_view_cycle_zoom();
+                                zoom_status.set(format!("NOTATION WINDOW {beats:.0} BEATS"));
+                            });
                     page_views.push(View::Card(vec![View::VStack(vec![
                         View::HStack(vec![
                             icon("note"),
                             View::Text("MIDI NOTATION".to_owned()),
                             View::Caption("EDITABLE".to_owned()),
+                            View::Spacer,
+                            scroll_left.into(),
+                            scroll_right.into(),
+                            follow_button,
+                            zoom_button.into(),
                         ]),
                         View::canvas("notation").frame(None, Some(260)),
                     ])]));
@@ -4456,7 +4531,10 @@ impl App for HirariAmeApp {
     /// (`refresh_canvas_scene_revisions`) and bumps the arrange/piano
     /// revision cells. Waveform/spectrum ride the shared plot-frame
     /// revision; notation draws only the piano track, its measures
-    /// and its notes (no playhead), so it shares the piano revision.
+    /// and its notes (no playhead), so it shares the piano revision —
+    /// folded with the notation window state (see
+    /// `notation_scene_revision`) so a header scroll/zoom repaints
+    /// even while paused, when no snapshot diff would bump it.
     /// During a project transition
     /// there is no settled revision (`None` → the dirty fallback).
     fn canvas_scene_revision(&self, canvas_id: &str) -> Option<u64> {
@@ -4466,7 +4544,10 @@ impl App for HirariAmeApp {
         match canvas_id {
             "waveform" | "spectrum" => Some(self.plots.snapshot().revision),
             "arrange" => Some(self.arrange_scene_revision.get()),
-            "piano" | "notation" => Some(self.piano_scene_revision.get()),
+            "piano" => Some(self.piano_scene_revision.get()),
+            "notation" => Some(crate::ameui::shell::draw_notation::notation_scene_revision(
+                self.piano_scene_revision.get(),
+            )),
             _ => None,
         }
     }

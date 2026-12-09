@@ -4,7 +4,7 @@ mod committers;
 mod draw_arrange;
 pub(crate) mod draw_eq;
 pub(crate) mod draw_mixer;
-mod draw_notation;
+pub(in crate::ameui) mod draw_notation;
 pub(in crate::ameui) mod draw_piano;
 pub(in crate::ameui) mod draw_tempo;
 mod file_dropped_zoom;
