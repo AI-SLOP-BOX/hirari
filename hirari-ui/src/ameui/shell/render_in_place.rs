@@ -65,9 +65,14 @@ thread_local! {
 const FREEZE_DEFAULT_TAIL_INDEX: u32 = 2;
 
 fn freeze_tail_index_for(core_key: usize) -> u32 {
-    FREEZE_TAIL_INDEX.with(|slot| match slot.borrow().as_ref() {
-        Some((key, index)) if *key == core_key => *index,
-        _ => FREEZE_DEFAULT_TAIL_INDEX,
+    let hit = FREEZE_TAIL_INDEX.with(|slot| match slot.borrow().as_ref() {
+        Some((key, index)) if *key == core_key => Some(*index),
+        _ => None,
+    });
+    hit.unwrap_or_else(|| {
+        let index = crate::ui_shared::preferences::load_freeze_tail_index();
+        FREEZE_TAIL_INDEX.with(|slot| *slot.borrow_mut() = Some((core_key, index)));
+        index
     })
 }
 
@@ -78,13 +83,23 @@ fn freeze_tail_seconds_for(core_key: usize) -> u64 {
 fn cycle_freeze_tail_for(core_key: usize) -> u32 {
     let next = (freeze_tail_index_for(core_key) + 1) % RIP_TAIL_LABELS.len() as u32;
     FREEZE_TAIL_INDEX.with(|slot| *slot.borrow_mut() = Some((core_key, next)));
+    let _ = crate::ui_shared::preferences::store_freeze_tail_index(next);
     next
 }
 
 fn rip_options_for(core_key: usize) -> RenderInPlaceOptions {
-    RIP_OPTIONS.with(|slot| match slot.borrow().as_ref() {
-        Some((key, options)) if *key == core_key => *options,
-        _ => RIP_DEFAULT_OPTIONS,
+    let hit = RIP_OPTIONS.with(|slot| match slot.borrow().as_ref() {
+        Some((key, options)) if *key == core_key => Some(*options),
+        _ => None,
+    });
+    hit.unwrap_or_else(|| {
+        // First sight of this core: seed the tail from the persisted
+        // preference (dry/wet stays session-default WET), then keep
+        // the thread-local authoritative for the session.
+        let mut options = RIP_DEFAULT_OPTIONS;
+        options.tail_index = crate::ui_shared::preferences::load_rip_tail_index();
+        RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((core_key, options)));
+        options
     })
 }
 
@@ -94,6 +109,10 @@ fn store_rip_options(core_key: usize, options: RenderInPlaceOptions) {
         tail_index: options.tail_index.min(5),
     };
     RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((core_key, options)));
+    // Persist the tail best-effort: a failed store keeps the session
+    // selection (this cycle still applies) but does not survive a
+    // restart. Dry/wet remains session-only by design.
+    let _ = crate::ui_shared::preferences::store_rip_tail_index(options.tail_index);
 }
 
 fn cycle_rip_dry_wet_for(core_key: usize) -> RenderInPlaceOptions {
@@ -764,6 +783,9 @@ mod tests {
         clear_rip_options();
         let key = app.render_in_place_core_key();
 
+        // Seed the thread-local directly so the test is independent
+        // of whatever tail previous runs persisted on this machine.
+        RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((key, RIP_DEFAULT_OPTIONS)));
         // Default (no interaction): WET plus the tail choice closest to
         // the historical hard-coded 0.5 s (1 s; see the tie-break on
         // RIP_DEFAULT_TAIL_INDEX), mapped exactly like the export card.
@@ -817,16 +839,31 @@ mod tests {
         }
         assert_eq!(app.render_in_place_options(), selected);
 
-        // A different core key falls back to defaults rather than
-        // inheriting this app's selection.
-        assert_eq!(rip_options_for(key.wrapping_add(1)), RIP_DEFAULT_OPTIONS);
+        // A different core key falls back to the persisted preference
+        // rather than inheriting this app's selection.
+        assert_eq!(
+            rip_options_for(key.wrapping_add(1)),
+            RenderInPlaceOptions {
+                pre_fader: false,
+                tail_index: crate::ui_shared::preferences::load_rip_tail_index(),
+            }
+        );
         clear_rip_options();
-        assert_eq!(app.render_in_place_options(), RIP_DEFAULT_OPTIONS);
+        assert_eq!(
+            app.render_in_place_options(),
+            RenderInPlaceOptions {
+                pre_fader: false,
+                tail_index: crate::ui_shared::preferences::load_rip_tail_index(),
+            }
+        );
     }
 
     #[test]
     fn freeze_tail_defaults_to_two_seconds_and_cycles() {
         let key = 977_001usize;
+        // Seed the thread-local directly so the test does not depend
+        // on whatever the machine's persisted preference holds.
+        FREEZE_TAIL_INDEX.with(|slot| *slot.borrow_mut() = Some((key, FREEZE_DEFAULT_TAIL_INDEX)));
         // Default is the historical FREEZE_TAIL_SECONDS (2s).
         assert_eq!(freeze_tail_index_for(key), FREEZE_DEFAULT_TAIL_INDEX);
         assert_eq!(freeze_tail_seconds_for(key), 2);
@@ -836,8 +873,8 @@ mod tests {
         assert_eq!(cycle_freeze_tail_for(key), 5);
         assert_eq!(cycle_freeze_tail_for(key), 0);
         assert_eq!(freeze_tail_seconds_for(key), 0);
-        // A different core key falls back to the default.
-        assert_eq!(freeze_tail_seconds_for(key.wrapping_add(1)), 2);
+        // Leave no residue for later tests on this thread.
+        FREEZE_TAIL_INDEX.with(|slot| *slot.borrow_mut() = None);
     }
 
     #[test]
@@ -893,6 +930,9 @@ mod tests {
 
         clear_rip_options();
         let key = app.render_in_place_core_key();
+        // Seed directly: persisted tails from earlier runs must not
+        // shift this test's WET-1s baseline.
+        RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((key, RIP_DEFAULT_OPTIONS)));
         assert_eq!(app.render_in_place_options(), RIP_DEFAULT_OPTIONS);
         let start = |app: &mut HirariAmeApp| {
             app.on_event(&AmeEvent::ActionInvoked {

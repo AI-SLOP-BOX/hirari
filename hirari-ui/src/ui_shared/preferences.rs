@@ -37,6 +37,16 @@ struct Preferences {
     /// a missing key means the 300s default, a stored `0` means off.
     #[serde(default)]
     autosave_interval_secs: Option<u64>,
+    /// Render-in-Place tail choice (index into the shared
+    /// None/1s/2s/5s/10s/30s list). `Option` so missing means the
+    /// historical default index 1 (1s), matching the RIP options
+    /// thread-local default in `shell/render_in_place.rs`.
+    #[serde(default)]
+    rip_tail_index: Option<u64>,
+    /// Freeze tail choice (same index list). Missing means the
+    /// historical default index 2 (2s, the old `FREEZE_TAIL_SECONDS`).
+    #[serde(default)]
+    freeze_tail_index: Option<u64>,
 }
 
 impl Default for Preferences {
@@ -47,6 +57,8 @@ impl Default for Preferences {
             plugin_scan_paths: Vec::new(),
             undo_max_depth: None,
             autosave_interval_secs: None,
+            rip_tail_index: None,
+            freeze_tail_index: None,
         }
     }
 }
@@ -80,6 +92,16 @@ pub(crate) fn clamp_undo_max_depth(value: Option<u64>) -> usize {
     value.map_or(UNDO_MAX_DEPTH_DEFAULT, |value| {
         value.clamp(UNDO_MAX_DEPTH_MIN as u64, UNDO_MAX_DEPTH_MAX as u64) as usize
     })
+}
+
+/// Tail-index defaults mirroring `shell/render_in_place.rs`
+/// (`RIP_DEFAULT_TAIL_INDEX` = 1s, freeze default = 2s). Indices
+/// clamp into the six-entry tail list (`0..=5`).
+pub(crate) const RIP_TAIL_INDEX_DEFAULT: u32 = 1;
+pub(crate) const FREEZE_TAIL_INDEX_DEFAULT: u32 = 2;
+
+pub(crate) fn clamp_tail_index(value: Option<u64>, default: u32) -> u32 {
+    value.map_or(default, |value| value.min(5) as u32)
 }
 
 /// The applied autosave interval seconds for a raw stored value:
@@ -207,6 +229,21 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
         &serde_json::json!(clamp_autosave_interval_secs(
             preferences.autosave_interval_secs
         )),
+    )?;
+    merge_key(
+        path,
+        "rip_tail_index",
+        &serde_json::json!(
+            clamp_tail_index(preferences.rip_tail_index, RIP_TAIL_INDEX_DEFAULT) as u64
+        ),
+    )?;
+    merge_key(
+        path,
+        "freeze_tail_index",
+        &serde_json::json!(clamp_tail_index(
+            preferences.freeze_tail_index,
+            FREEZE_TAIL_INDEX_DEFAULT
+        ) as u64),
     )
 }
 
@@ -308,6 +345,34 @@ pub(crate) fn store_autosave_interval_secs(secs: u64) -> std::io::Result<u64> {
     Ok(clamped)
 }
 
+/// Persisted Render-in-Place tail index (missing → default 1s).
+pub(crate) fn load_rip_tail_index() -> u32 {
+    clamp_tail_index(load().rip_tail_index, RIP_TAIL_INDEX_DEFAULT)
+}
+
+/// Persisted freeze tail index (missing → default 2s, the historical
+/// freeze tail). The render/freeze thread-local selections seed from
+/// these on first use per core and persist best-effort on cycle.
+pub(crate) fn load_freeze_tail_index() -> u32 {
+    clamp_tail_index(load().freeze_tail_index, FREEZE_TAIL_INDEX_DEFAULT)
+}
+
+pub(crate) fn store_rip_tail_index(index: u32) -> std::io::Result<u32> {
+    let clamped = clamp_tail_index(Some(u64::from(index)), RIP_TAIL_INDEX_DEFAULT);
+    let mut preferences = load();
+    preferences.rip_tail_index = Some(u64::from(clamped));
+    store(&preferences)?;
+    Ok(clamped)
+}
+
+pub(crate) fn store_freeze_tail_index(index: u32) -> std::io::Result<u32> {
+    let clamped = clamp_tail_index(Some(u64::from(index)), FREEZE_TAIL_INDEX_DEFAULT);
+    let mut preferences = load();
+    preferences.freeze_tail_index = Some(u64::from(clamped));
+    store(&preferences)?;
+    Ok(clamped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +413,8 @@ mod tests {
                 plugin_scan_paths: vec!["/extra/plugins".to_owned()],
                 undo_max_depth: None,
                 autosave_interval_secs: None,
+                rip_tail_index: None,
+                freeze_tail_index: None,
             },
         )
         .unwrap();
@@ -392,6 +459,8 @@ mod tests {
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: None,
                 autosave_interval_secs: None,
+                rip_tail_index: None,
+                freeze_tail_index: None,
             },
         )
         .unwrap_err();
@@ -415,6 +484,8 @@ mod tests {
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: None,
                 autosave_interval_secs: None,
+                rip_tail_index: None,
+                freeze_tail_index: None,
             }
         );
 
@@ -429,6 +500,8 @@ mod tests {
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: None,
                 autosave_interval_secs: None,
+                rip_tail_index: None,
+                freeze_tail_index: None,
             },
         )
         .unwrap();
@@ -443,6 +516,8 @@ mod tests {
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: Some(128),
                 autosave_interval_secs: Some(300),
+                rip_tail_index: Some(1),
+                freeze_tail_index: Some(2),
             }
         );
 
@@ -457,8 +532,35 @@ mod tests {
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: Some(128),
                 autosave_interval_secs: Some(300),
+                rip_tail_index: Some(1),
+                freeze_tail_index: Some(2),
             }
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tail_indices_round_trip_and_clamp() {
+        let root = test_directory("tails");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Missing keys read back as the historical defaults.
+        assert_eq!(clamp_tail_index(load_at(&path).rip_tail_index, 1), 1);
+        assert_eq!(clamp_tail_index(load_at(&path).freeze_tail_index, 2), 2);
+        // Out-of-range stored values clamp into the six-entry list.
+        store_at(
+            &path,
+            &Preferences {
+                rip_tail_index: Some(99),
+                freeze_tail_index: Some(0),
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+        let stored = load_at(&path);
+        assert_eq!(stored.rip_tail_index, Some(5));
+        assert_eq!(stored.freeze_tail_index, Some(0));
+        assert_eq!(clamp_tail_index(stored.rip_tail_index, 1), 5);
         fs::remove_dir_all(root).unwrap();
     }
 
