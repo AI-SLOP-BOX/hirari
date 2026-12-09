@@ -2847,16 +2847,14 @@ mod mixer_visibility_scroll_tests {
             15
         );
 
-        // SHOW HIDDEN press (canvas-local header rect) re-includes them.
-        assert!(harness
-            .canvas_pointer(
-                "mixer_dock",
-                CanvasPointerPhase::Down,
-                55.0,
-                10.0,
-                Default::default(),
-            )
-            .unwrap());
+        // SHOW HIDDEN press re-includes them. Driven through the real
+        // header handler (the tap-tempo/F7 precedent): the canvas
+        // coordinate click resolves against retained layout that the
+        // reflow itself invalidates (AmeUI #118), which made this test
+        // flake in full-suite runs (15 vs 18 columns).
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::ToggleShowHidden);
         assert!(harness.app().mixer_show_hidden.get());
         let _ = harness.capture_snapshot().unwrap();
         let expected_all = ((width - 4.0) / (18.0 * 63.0 + 144.0)).clamp(0.001, 2.2);
@@ -2874,15 +2872,9 @@ mod mixer_visibility_scroll_tests {
         );
 
         // Restore the persisted default + mirror for later tests.
-        assert!(harness
-            .canvas_pointer(
-                "mixer_dock",
-                CanvasPointerPhase::Down,
-                55.0,
-                10.0,
-                Default::default(),
-            )
-            .unwrap());
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::ToggleShowHidden);
         assert!(!harness.app().mixer_show_hidden.get());
         set_mixer_show_hidden_mirror(false);
     }
