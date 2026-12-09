@@ -52,10 +52,15 @@ struct QuarantinedPluginRow {
 /// One BLOCKLIST row from `HirariCore::registry_snapshot_json`:
 /// either a Plugin Manager registry inspection blocked with a
 /// reason (clearable by path across quarantine + scan-cache +
-/// registry), or an orphan quarantine hash with no catalog row
-/// (clearable by hash). Registry inspections carry no binary hash,
-/// so `binary_hash` stays empty on blocked rows and is the full
-/// hash on orphan rows.
+/// registry), a fingerprint scan-cache blacklist record (clearable
+/// by fingerprint, or by path when the record carries none), or an
+/// orphan quarantine hash with no catalog row (clearable by hash).
+/// Registry inspections carry no binary hash, so `binary_hash`
+/// stays empty on blocked rows and is the full hash on orphan rows.
+/// Scan-cache rows carry the stored numeric reason and fingerprint
+/// in `scan_cache_reason` / `scan_cache_fingerprint` (the latter
+/// `None` on legacy fingerprint-less records) and leave `reason`
+/// empty; the fingerprint store has no name/vendor metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BlocklistRow {
     name: String,
@@ -67,6 +72,9 @@ struct BlocklistRow {
     architecture: String,
     bitness: u64,
     orphan_hash: bool,
+    scan_cache_entry: bool,
+    scan_cache_reason: Option<u32>,
+    scan_cache_fingerprint: Option<u64>,
 }
 
 /// Parses `HirariCore::missing_plugins_json`. `None` is the
@@ -257,11 +265,20 @@ fn blocklist_reason_text(entry: &serde_json::Value) -> String {
 
 /// Parses `HirariCore::registry_snapshot_json` into BLOCKLIST rows:
 /// registry-blocked inspections first (by path, with reason), then
-/// orphan quarantine hashes (quarantined hashes with no catalog
-/// row). Rows already covered by the QUARANTINED section — a
-/// blocked inspection whose path is a quarantined catalog row, or
-/// a hash that catalog row carries — are skipped so the same
-/// plug-in never paints two clear actions. `None` is the
+/// fingerprint scan-cache blacklist records (by path, with the
+/// stored numeric reason and fingerprint), then orphan quarantine
+/// hashes (quarantined hashes with no catalog row). Rows already
+/// covered by the QUARANTINED section — a blocked inspection whose
+/// path is a quarantined catalog row, or a hash that catalog row
+/// carries — are skipped so the same plug-in never paints two
+/// clear actions. Scan-cache rows are instead deduped against the
+/// registry blocklist by path: the registry clear-by-path already
+/// reaches the scan-cache store, so a twin row would offer the same
+/// removal twice; a quarantined catalog clear reaches only the
+/// quarantine store, so a scan-cache row for a quarantined path
+/// stays (its clear is a distinct store). Scan-cache entries
+/// without a path or a numeric stored reason are skipped rather
+/// than painted with invented values. `None` is the
 /// unavailable/malformed response, kept distinct from an empty
 /// (but readable) list.
 fn parse_blocklist_snapshot(
@@ -279,6 +296,21 @@ fn parse_blocklist_snapshot(
         .map(|row| row.binary_hash.as_str())
         .filter(|hash| !hash.is_empty())
         .collect();
+    // Every registry-blocklist path in the snapshot, whether or not
+    // the row itself paints (a catalogued row is deduped below):
+    // scan-cache twins of any of them are skipped, because the
+    // registry clear-by-path reaches the scan-cache store too.
+    let registry_blocklist_paths: std::collections::HashSet<&str> = value
+        .get("blocklist")
+        .and_then(serde_json::Value::as_array)
+        .map(|blocklist| {
+            blocklist
+                .iter()
+                .filter_map(|entry| entry.get("path").and_then(serde_json::Value::as_str))
+                .filter(|path| !path.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut rows = Vec::new();
     if let Some(blocklist) = value.get("blocklist").and_then(serde_json::Value::as_array) {
         for entry in blocklist {
@@ -321,6 +353,50 @@ fn parse_blocklist_snapshot(
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0),
                 orphan_hash: false,
+                scan_cache_entry: false,
+                scan_cache_reason: None,
+                scan_cache_fingerprint: None,
+            });
+        }
+    }
+    if let Some(entries) = value
+        .get("blacklist_entries")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut seen_scan_cache_paths: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for entry in entries {
+            let Some(path) = entry.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if path.trim().is_empty()
+                || registry_blocklist_paths.contains(path)
+                || !seen_scan_cache_paths.insert(path)
+            {
+                continue;
+            }
+            let Some(reason) = entry
+                .get("reason")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+            else {
+                continue;
+            };
+            rows.push(BlocklistRow {
+                name: String::new(),
+                path: path.to_owned(),
+                reason: String::new(),
+                binary_hash: String::new(),
+                vendor: String::new(),
+                version: String::new(),
+                architecture: String::new(),
+                bitness: 0,
+                orphan_hash: false,
+                scan_cache_entry: true,
+                scan_cache_reason: Some(reason),
+                scan_cache_fingerprint: entry
+                    .get("fingerprint")
+                    .and_then(serde_json::Value::as_u64),
             });
         }
     }
@@ -343,6 +419,9 @@ fn parse_blocklist_snapshot(
                 architecture: String::new(),
                 bitness: 0,
                 orphan_hash: true,
+                scan_cache_entry: false,
+                scan_cache_reason: None,
+                scan_cache_fingerprint: None,
             });
         }
     }
@@ -584,10 +663,26 @@ fn quarantine_row_label(row: &QuarantinedPluginRow) -> String {
 
 /// Row label for one blocklist entry: name/path/reason for a
 /// registry-blocked plug-in (with probe metadata when the snapshot
-/// carries it), or the shortened orphan hash for a quarantine
-/// entry with no catalog row (the full hash rides in the CLEAR
-/// tooltip).
+/// carries it), `scan-cache · path · reason <stored number>` for a
+/// fingerprint-blacklist record (the stored reason is an opaque
+/// numeric code, painted verbatim; the fingerprint is shortened to
+/// its leading digits here and rides full in the CLEAR tooltip), or
+/// the shortened orphan hash for a quarantine entry with no catalog
+/// row (the full hash rides in the CLEAR tooltip).
 fn blocklist_row_label(row: &BlocklistRow) -> String {
+    if row.scan_cache_entry {
+        let reason = row
+            .scan_cache_reason
+            .map_or_else(String::new, |reason| reason.to_string());
+        let fingerprint = row
+            .scan_cache_fingerprint
+            .map(|fingerprint| format!(" · fp {}", short_binary_hash(&fingerprint.to_string())))
+            .unwrap_or_default();
+        return elide_plugin_label(
+            &format!("scan-cache · {} · reason {reason}{fingerprint}", row.path),
+            88,
+        );
+    }
     if row.orphan_hash {
         return elide_plugin_label(
             &format!(
@@ -670,17 +765,18 @@ fn blocklist_footer(blocklisted: &Option<Vec<BlocklistRow>>) -> String {
     match blocklisted {
         None => "Blocklist unavailable — engine not ready.".to_owned(),
         Some(rows) if rows.is_empty() => {
-            "No blocklisted plugins or orphan quarantine entries.".to_owned()
+            "No blocklisted plugins, scan-cache entries, or orphan quarantine entries.".to_owned()
         }
         Some(rows) if rows.len() > BLOCKLIST_VISIBLE_ROWS => format!(
             "Showing the first {BLOCKLIST_VISIBLE_ROWS} of {} blocklist entr{} — \
-             CLEAR re-admits the plug-in or removes the orphan hash.",
+             CLEAR re-admits the plug-in, clears a scan-cache entry, or removes \
+             the orphan hash.",
             rows.len(),
             if rows.len() == 1 { "y" } else { "ies" }
         ),
         Some(rows) => format!(
-            "{} blocklist entr{} — CLEAR re-admits the plug-in or removes \
-             the orphan hash.",
+            "{} blocklist entr{} — CLEAR re-admits the plug-in, clears a \
+             scan-cache entry, or removes the orphan hash.",
             rows.len(),
             if rows.len() == 1 { "y" } else { "ies" }
         ),
@@ -1263,10 +1359,12 @@ impl HirariAmeApp {
 
         // BLOCKLIST: Plugin Manager registry entries blocked with a
         // reason (clear by path across quarantine + scan-cache +
-        // registry) and orphan quarantine hashes with no catalog
-        // row (clear by hash). Re-read at paint like the other
-        // cheap diagnostics, so a successful clear removes its own
-        // row on the next frame with no cache to bust.
+        // registry), fingerprint scan-cache records (clear by
+        // fingerprint, or by path when the record stores none), and
+        // orphan quarantine hashes with no catalog row (clear by
+        // hash). Re-read at paint like the other cheap diagnostics,
+        // so a successful clear removes its own row on the next
+        // frame with no cache to bust.
         rows.push(View::Caption("BLOCKLIST".to_owned()));
         let blocklisted_rows: &[BlocklistRow] = blocklisted.as_deref().unwrap_or(&[]);
         for slot in 0..BLOCKLIST_VISIBLE_ROWS {
@@ -1277,6 +1375,10 @@ impl HirariAmeApp {
                     let clear_status = self.status.clone();
                     let clear_feedback = self.transport_feedback.clone();
                     let orphan_hash = entry.orphan_hash;
+                    let scan_cache_entry = entry.scan_cache_entry;
+                    let clear_fingerprint = entry
+                        .scan_cache_fingerprint
+                        .map(|fingerprint| fingerprint.to_string());
                     let clear_path = entry.path.clone();
                     let clear_hash = entry.binary_hash.clone();
                     let clear_name = if orphan_hash {
@@ -1291,6 +1393,27 @@ impl HirariAmeApp {
                             "Remove orphan quarantine hash {} (no installed plug-in carries it)",
                             entry.binary_hash
                         )
+                    } else if scan_cache_entry {
+                        match (entry.scan_cache_reason, &clear_fingerprint) {
+                            (Some(reason), Some(fingerprint)) => format!(
+                                "Clear scan-cache blacklist entry for {} — \
+                                 reason {reason}, fingerprint {fingerprint}",
+                                entry.path
+                            ),
+                            (Some(reason), None) => format!(
+                                "Clear blocklist entry for {} — reason {reason} \
+                                 (no fingerprint stored)",
+                                entry.path
+                            ),
+                            (None, Some(fingerprint)) => format!(
+                                "Clear scan-cache blacklist entry for {} — \
+                                 fingerprint {fingerprint}",
+                                entry.path
+                            ),
+                            (None, None) => {
+                                format!("Clear blocklist entry for {}", entry.path)
+                            }
+                        }
                     } else {
                         format!(
                             "Clear blocklist entry for {} — {}",
@@ -1305,6 +1428,15 @@ impl HirariAmeApp {
                             let Some(core) = &clear_core else { return };
                             let response = if orphan_hash {
                                 core.clear_quarantine_hash_diagnostic_json(&clear_hash)
+                            } else if scan_cache_entry {
+                                // By fingerprint when the record carries
+                                // one (reaches binaries that are gone);
+                                // the combined path clear otherwise.
+                                match &clear_fingerprint {
+                                    Some(fingerprint) => core
+                                        .clear_blacklist_fingerprint_diagnostic_json(fingerprint),
+                                    None => core.clear_blocklist_entry_diagnostic_json(&clear_path),
+                                }
                             } else {
                                 core.clear_blocklist_entry_diagnostic_json(&clear_path)
                             };
@@ -1565,6 +1697,80 @@ mod tests {
     }
 
     #[test]
+    fn parse_blocklist_snapshot_lists_scan_cache_entries_deduped_against_registry() {
+        // A scan-cache record for a quarantined catalog path still
+        // paints: the QUARANTINED clear reaches only the quarantine
+        // store, so the scan-cache row is a distinct clear. The
+        // registry-twin record does not paint — the registry
+        // clear-by-path already reaches the scan-cache store.
+        let catalogued = vec![QuarantinedPluginRow {
+            name: "ScanBad".to_owned(),
+            format: "clap".to_owned(),
+            path: "/bin/ScanBad.clap".to_owned(),
+            binary_hash: "scanbadhash".to_owned(),
+            vendor: String::new(),
+            version: String::new(),
+            architecture: String::new(),
+            bitness: 0,
+        }];
+        let snapshot = "{\"ok\":true,\"operation\":\"plugin_registry_snapshot\",\
+            \"blocklist\":[\
+              {\"id\":\"crashy\",\"name\":\"Crashy\",\"path\":\"/bin/Crashy.clap\",\
+               \"block_reason_text\":\"scan_crash\"}],\
+            \"quarantined_hashes\":[],\
+            \"blacklist_entries\":[\
+              {\"path\":\"/bin/Crashy.clap\",\"reason\":7,\"fingerprint\":111},\
+              {\"path\":\"/bin/ScanBad.clap\",\"reason\":17,\
+               \"fingerprint\":1469598103934665603},\
+              {\"path\":\"/bin/Legacy.clap\",\"reason\":3,\"fingerprint\":null},\
+              {\"path\":\"\",\"reason\":1,\"fingerprint\":5},\
+              {\"reason\":1,\"fingerprint\":5},\
+              {\"path\":\"/bin/NoReason.clap\",\"fingerprint\":5}\
+            ]}";
+        let rows = parse_blocklist_snapshot(snapshot, &catalogued).expect("ok snapshot parses");
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        // Registry row first, untouched by the scan-cache twin.
+        assert!(!rows[0].scan_cache_entry);
+        assert_eq!(rows[0].path, "/bin/Crashy.clap");
+        // Scan-cache rows follow with stored reason/fingerprint.
+        assert!(rows[1].scan_cache_entry);
+        assert!(!rows[1].orphan_hash);
+        assert_eq!(rows[1].path, "/bin/ScanBad.clap");
+        assert_eq!(rows[1].scan_cache_reason, Some(17));
+        assert_eq!(rows[1].scan_cache_fingerprint, Some(1469598103934665603));
+        let label = blocklist_row_label(&rows[1]);
+        assert!(label.starts_with("scan-cache · "), "{label}");
+        assert!(label.contains("/bin/ScanBad.clap"), "{label}");
+        assert!(label.contains("reason 17"), "{label}");
+        assert!(label.contains("fp 14695981…"), "{label}");
+        // Legacy fingerprint-less records list by path + reason,
+        // with no invented fingerprint.
+        assert!(rows[2].scan_cache_entry);
+        assert_eq!(rows[2].path, "/bin/Legacy.clap");
+        assert_eq!(rows[2].scan_cache_reason, Some(3));
+        assert_eq!(rows[2].scan_cache_fingerprint, None);
+        let legacy_label = blocklist_row_label(&rows[2]);
+        assert!(legacy_label.contains("/bin/Legacy.clap"), "{legacy_label}");
+        assert!(legacy_label.contains("reason 3"), "{legacy_label}");
+        assert!(!legacy_label.contains("fp "), "{legacy_label}");
+
+        // A snapshot from before `blacklist_entries` existed still
+        // parses, and an explicit empty list stays distinct from
+        // unavailable.
+        assert_eq!(
+            parse_blocklist_snapshot(
+                "{\"ok\":true,\"blocklist\":[],\"quarantined_hashes\":[]}",
+                &[]
+            ),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            parse_blocklist_snapshot("{\"ok\":true,\"blacklist_entries\":[]}", &[]),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
     fn blocklist_footer_is_honest_about_empty_unavailable_and_overflow() {
         assert_eq!(
             blocklist_footer(&None),
@@ -1572,7 +1778,7 @@ mod tests {
         );
         assert_eq!(
             blocklist_footer(&Some(Vec::new())),
-            "No blocklisted plugins or orphan quarantine entries."
+            "No blocklisted plugins, scan-cache entries, or orphan quarantine entries."
         );
         let row = BlocklistRow {
             name: "Bad".to_owned(),
@@ -1584,6 +1790,9 @@ mod tests {
             architecture: String::new(),
             bitness: 64,
             orphan_hash: false,
+            scan_cache_entry: false,
+            scan_cache_reason: None,
+            scan_cache_fingerprint: None,
         };
         let overflow = blocklist_footer(&Some(vec![row; BLOCKLIST_VISIBLE_ROWS + 1]));
         assert!(

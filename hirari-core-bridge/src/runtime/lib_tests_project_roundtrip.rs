@@ -1872,6 +1872,7 @@ fn a_zero_gain_audio_route_is_refused_before_the_write() {
         gain: 0.0,
         send: false,
         pre_fader: false,
+        source_bus_index: 0,
     });
     let error = document
         .save_atomic(&fixture.path)
@@ -2309,6 +2310,7 @@ fn a_routing_cycle_across_audio_and_sidechain_edges_is_refused_before_the_write(
             gain: 1.0,
             send: false,
             pre_fader: false,
+            source_bus_index: 0,
         });
     document
         .sidechain_routes

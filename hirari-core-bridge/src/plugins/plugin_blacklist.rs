@@ -12,6 +12,18 @@ struct Entry {
     fingerprint: Option<u64>,
 }
 
+/// One persisted fingerprint-blacklist record, verbatim as stored:
+/// the canonicalised path key, the numeric failure `reason`, and the
+/// content `fingerprint` when one was recorded (`None` on legacy
+/// lines that carry no fingerprint and block unconditionally). No
+/// fields are synthesised beyond what the file line holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlacklistEntryRecord {
+    pub(crate) path: String,
+    pub(crate) reason: u32,
+    pub(crate) fingerprint: Option<u64>,
+}
+
 struct Blacklist {
     path: PathBuf,
     entries: Mutex<BTreeMap<String, Entry>>,
@@ -79,6 +91,53 @@ impl Blacklist {
             let _ = std::fs::remove_file(&temporary);
         }
         result
+    }
+
+    /// Every record currently held, in key (path) order — the map is
+    /// a `BTreeMap`, so iteration is already sorted.
+    fn list_entries(&self) -> Vec<BlacklistEntryRecord> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .map(|(path, entry)| BlacklistEntryRecord {
+                path: path.clone(),
+                reason: entry.reason,
+                fingerprint: entry.fingerprint,
+            })
+            .collect()
+    }
+
+    /// Remove every record carrying `fingerprint`, persisting before
+    /// reporting success and rolling the in-memory removal back when
+    /// the persist fails (the quarantine-store idiom). Returns how
+    /// many records were removed; an absent fingerprint is a no-op
+    /// success with no store write.
+    fn remove_by_fingerprint(&self, fingerprint: u64) -> std::io::Result<usize> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| std::io::Error::other("blacklist lock poisoned"))?;
+        let removed: Vec<(String, Entry)> = entries
+            .iter()
+            .filter(|(_, entry)| entry.fingerprint == Some(fingerprint))
+            .map(|(path, entry)| (path.clone(), *entry))
+            .collect();
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        for (path, _) in &removed {
+            entries.remove(path);
+        }
+        let count = removed.len();
+        match self.persist(&entries) {
+            Ok(()) => Ok(count),
+            Err(error) => {
+                entries.extend(removed);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -206,6 +265,22 @@ fn scan_cache() -> Option<&'static Blacklist> {
             Some(Blacklist::open(PathBuf::from(path)))
         })
         .as_ref()
+}
+
+/// Every record in the process-wide scan-cache blacklist, verbatim
+/// as stored (path / numeric reason / optional fingerprint). Empty
+/// when no cache path is available.
+pub(crate) fn list_entries() -> Vec<BlacklistEntryRecord> {
+    scan_cache().map_or_else(Vec::new, Blacklist::list_entries)
+}
+
+/// Remove every process-wide scan-cache record carrying
+/// `fingerprint` (the only removal key that reaches records whose
+/// binary is gone, where the path-keyed record-success export's
+/// callers cannot recompute an identity). Returns how many records
+/// were removed.
+pub(crate) fn clear_by_fingerprint(fingerprint: u64) -> std::io::Result<usize> {
+    scan_cache().map_or(Ok(0), |state| state.remove_by_fingerprint(fingerprint))
 }
 
 fn valid_path(path: *const u8, path_size: usize) -> Option<String> {
@@ -363,5 +438,92 @@ mod scan_cache_tests {
             },
         );
         store.persist(&entries).expect("persist");
+    }
+
+    #[test]
+    fn listing_returns_persisted_entries_verbatim_and_roundtrips() {
+        let dir = scratch("listing");
+        let store = Blacklist::open(dir.join("blacklist"));
+        // Seeded out of order through the existing helper, plus a
+        // fingerprint-less legacy record (`None` blocks
+        // unconditionally), to prove the listing carries exactly
+        // what was stored — path, numeric reason, fingerprint.
+        entries_with(&store, "/plugins/zeta.clap", 111, 17);
+        entries_with(&store, "/plugins/alpha.clap", 222, 3);
+        {
+            let mut entries = store.entries.lock().expect("entries");
+            entries.insert(
+                "/plugins/mid.clap".to_owned(),
+                Entry {
+                    reason: 9,
+                    fingerprint: None,
+                },
+            );
+            store.persist(&entries).expect("persist");
+        }
+        let listed = store.list_entries();
+        assert_eq!(
+            listed,
+            vec![
+                BlacklistEntryRecord {
+                    path: "/plugins/alpha.clap".to_owned(),
+                    reason: 3,
+                    fingerprint: Some(222),
+                },
+                BlacklistEntryRecord {
+                    path: "/plugins/mid.clap".to_owned(),
+                    reason: 9,
+                    fingerprint: None,
+                },
+                BlacklistEntryRecord {
+                    path: "/plugins/zeta.clap".to_owned(),
+                    reason: 17,
+                    fingerprint: Some(111),
+                },
+            ],
+            "records list in path order with stored fields only"
+        );
+        // The persisted file lines roundtrip through a reopen.
+        let reopened = Blacklist::open(dir.join("blacklist"));
+        assert_eq!(reopened.list_entries(), listed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_by_fingerprint_clears_only_matching_records_and_persists() {
+        let dir = scratch("clearfp");
+        let store = Blacklist::open(dir.join("blacklist"));
+        entries_with(&store, "/plugins/alpha.clap", 222, 3);
+        entries_with(&store, "/plugins/zeta.clap", 111, 17);
+
+        assert_eq!(
+            store.remove_by_fingerprint(222).expect("remove by fingerprint"),
+            1
+        );
+        let remaining: Vec<String> = store
+            .list_entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        assert_eq!(remaining, vec!["/plugins/zeta.clap".to_owned()]);
+
+        // An absent fingerprint is a no-op success.
+        assert_eq!(
+            store.remove_by_fingerprint(222).expect("absent fingerprint"),
+            0
+        );
+        assert_eq!(store.list_entries().len(), 1);
+
+        assert_eq!(
+            store.remove_by_fingerprint(111).expect("remove last match"),
+            1
+        );
+        assert!(store.list_entries().is_empty());
+        let reopened = Blacklist::open(dir.join("blacklist"));
+        assert!(
+            reopened.list_entries().is_empty(),
+            "the removal must persist to the file store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

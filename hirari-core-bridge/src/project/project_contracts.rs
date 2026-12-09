@@ -375,6 +375,149 @@ pub struct AudioRouteContract {
     /// Selects the source tap before its fader; only meaningful for sends.
     #[serde(default)]
     pub pre_fader: bool,
+    /// Source plug-in output-bus index for multi-output aux bindings
+    /// (round-16 P1-1 remainder): `0` is the plug-in's main bus — the
+    /// legacy route, omitted from JSON so pre-existing documents stay
+    /// byte-identical. `1..=MAX_AUX_ROUTE_BUS_INDEX` selects an extra
+    /// stereo bus of the sandbox plug-in in chain slot order on the
+    /// source track (protocol v15 plane `index - 1`), routed to the
+    /// destination aux track instead of the source's main pair. The
+    /// routing kernel's gain/send tables carry only the main pair, so
+    /// a bus-indexed edge must never be hydrated through them; the
+    /// live-session binding registry below is the authority this wave
+    /// (save-snapshot emission and hydration consumption live in files
+    /// outside this change's ownership and are the documented
+    /// follow-up — see the registry note).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_bus_index: u32,
+}
+
+/// Largest representable [`AudioRouteContract::source_bus_index`]:
+/// mirrors the protocol's `MAX_AUX_OUTPUT_BUSES` (v15 aux planes for
+/// plug-in buses 1..=4) without coupling the contract module to the
+/// mailbox layout.
+pub const MAX_AUX_ROUTE_BUS_INDEX: u32 = 4;
+
+impl AudioRouteContract {
+    /// Fail-closed range check for the bus-index field. Document
+    /// validation (`project_validation.rs`) is outside this change's
+    /// ownership and does not call this yet, so the registry and the
+    /// graph tap re-check the same bound at their own boundaries.
+    pub fn validate(&self) -> Result<()> {
+        if self.source_bus_index > MAX_AUX_ROUTE_BUS_INDEX {
+            bail!(
+                "audio route source bus index {} exceeds the staged aux plane count",
+                self.source_bus_index
+            );
+        }
+        Ok(())
+    }
+}
+
+/// One live multi-output aux binding: plug-in bus `source_bus_index`
+/// (1..=4) of sandbox slot `plugin_index` on `source_track_id` feeds
+/// `destination_track_id` (an aux/bus track created by ENABLE
+/// OUTPUTS) at `gain`. Keyed by the owning engine block state's
+/// address (`engine_key`, the `EngineBlockState` pointer the graph
+/// walk runs on) so bindings for one engine can never be read by
+/// another engine's walk. Runtime-only: the persisted form is
+/// [`AudioRouteContract`] with `source_bus_index` set; this registry
+/// is the live-session authority until save/hydration wiring lands
+/// (see the field doc).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuxOutputBinding {
+    pub engine_key: usize,
+    pub source_track_id: u32,
+    pub plugin_index: u32,
+    pub source_bus_index: u32,
+    pub destination_track_id: u32,
+    pub gain: f32,
+}
+
+fn aux_output_binding_registry()
+-> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<AuxOutputBinding>>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, Vec<AuxOutputBinding>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Total live binding count mirrored atomically, so the audio-thread
+/// graph walk can skip the registry lock entirely on the (overwhelming)
+/// unbound path — the `live_midi_pending` precedent in the block host.
+fn aux_output_binding_count_state() -> &'static std::sync::atomic::AtomicU32 {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    &COUNT
+}
+
+/// Number of live aux bindings across all engines (fast-path gate for
+/// the graph walk and the solo-eligibility augmentation).
+pub(crate) fn aux_output_binding_count() -> u32 {
+    aux_output_binding_count_state().load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn refresh_aux_output_binding_count(
+    registry: &std::collections::HashMap<usize, Vec<AuxOutputBinding>>,
+) {
+    let total: usize = registry.values().map(Vec::len).sum();
+    aux_output_binding_count_state()
+        .store(total.min(u32::MAX as usize) as u32, std::sync::atomic::Ordering::Release);
+}
+
+/// Records one aux binding (or replaces the destination/gain of the
+/// binding for the same engine/source/plugin/bus — the ENABLE
+/// OUTPUTS idempotency rule). Returns false for an unrepresentable
+/// binding: zero engine/track ids, a self-edge, a bus index outside
+/// `1..=MAX_AUX_ROUTE_BUS_INDEX`, or a non-finite/out-of-range gain
+/// (the same `0 < gain <= 2` window persisted routes use).
+pub(crate) fn register_aux_output_binding(binding: AuxOutputBinding) -> bool {
+    if binding.engine_key == 0
+        || binding.source_track_id == 0
+        || binding.destination_track_id == 0
+        || binding.source_track_id == binding.destination_track_id
+        || !(1..=MAX_AUX_ROUTE_BUS_INDEX).contains(&binding.source_bus_index)
+        || !binding.gain.is_finite()
+        || binding.gain <= 0.0
+        || binding.gain > 2.0
+    {
+        return false;
+    }
+    let mut registry = aux_output_binding_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let engine_bindings = registry.entry(binding.engine_key).or_default();
+    if let Some(existing) = engine_bindings.iter_mut().find(|existing| {
+        existing.source_track_id == binding.source_track_id
+            && existing.plugin_index == binding.plugin_index
+            && existing.source_bus_index == binding.source_bus_index
+    }) {
+        *existing = binding;
+    } else {
+        engine_bindings.push(binding);
+    }
+    refresh_aux_output_binding_count(&registry);
+    true
+}
+
+/// Snapshot of one engine's live aux bindings (empty for an unknown
+/// engine). The graph walk takes this once per block.
+pub(crate) fn aux_output_bindings_for_engine(engine_key: usize) -> Vec<AuxOutputBinding> {
+    aux_output_binding_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&engine_key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Drops every binding registered under `engine_key`. Exists for
+/// tests and engine teardown symmetry; production ENABLE only adds.
+pub(crate) fn clear_aux_output_bindings_for_engine(engine_key: usize) {
+    let mut registry = aux_output_binding_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.remove(&engine_key);
+    refresh_aux_output_binding_count(&registry);
 }
 
 impl MidiNoteContract {
@@ -1271,6 +1414,10 @@ pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 
+pub(crate) fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 pub(crate) fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
@@ -1750,5 +1897,126 @@ mod key_signature_tests {
                 mode: KeySignatureMode::Major
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod aux_route_contract_tests {
+    use super::*;
+
+    fn route(source_bus_index: u32) -> AudioRouteContract {
+        AudioRouteContract {
+            source_id: 21,
+            destination_id: 22,
+            gain: 0.75,
+            send: false,
+            pre_fader: false,
+            source_bus_index,
+        }
+    }
+
+    #[test]
+    fn main_bus_index_is_legacy_byte_identical_and_defaults_to_zero() {
+        // Legacy documents carry no bus key: parsing fills main bus 0,
+        // and serializing a main-bus route omits the key again, so
+        // pre-existing files round-trip byte-identically.
+        let legacy: AudioRouteContract = serde_json::from_str(
+            r#"{"source_id":21,"destination_id":22,"gain":0.75,"send":false,"pre_fader":false}"#,
+        )
+        .expect("legacy route parses");
+        assert_eq!(legacy.source_bus_index, 0);
+        let text = serde_json::to_string(&legacy).expect("legacy route serializes");
+        assert_eq!(
+            text,
+            r#"{"source_id":21,"destination_id":22,"gain":0.75,"send":false,"pre_fader":false}"#,
+            "main-bus routes must not grow a bus key"
+        );
+        assert_eq!(legacy, route(0));
+    }
+
+    #[test]
+    fn aux_bus_index_round_trips_and_validates_its_range() {
+        for bus in 1..=MAX_AUX_ROUTE_BUS_INDEX {
+            let expected = route(bus);
+            let text = serde_json::to_string(&expected).expect("aux route serializes");
+            assert!(
+                text.contains(&format!("\"source_bus_index\":{bus}")),
+                "aux bus index must serialize: {text}"
+            );
+            let parsed: AudioRouteContract =
+                serde_json::from_str(&text).expect("aux route reparses");
+            assert_eq!(parsed, expected);
+            expected.validate().expect("staged aux bus validates");
+        }
+        route(0).validate().expect("main bus validates");
+        assert!(
+            route(MAX_AUX_ROUTE_BUS_INDEX + 1).validate().is_err(),
+            "a bus past the staged planes is unrepresentable"
+        );
+    }
+
+    #[test]
+    fn aux_binding_registry_replaces_in_place_and_rejects_unrepresentable() {
+        // Unique engine key per test run segment: the registry is
+        // process-wide, and clear restores isolation afterwards.
+        let engine_key = 0x4155_5852_4f55_5453usize.wrapping_add(std::process::id() as usize);
+        clear_aux_output_bindings_for_engine(engine_key);
+        let binding = AuxOutputBinding {
+            engine_key,
+            source_track_id: 7,
+            plugin_index: 1,
+            source_bus_index: 2,
+            destination_track_id: 9,
+            gain: 1.0,
+        };
+        assert!(register_aux_output_binding(binding));
+        assert_eq!(aux_output_bindings_for_engine(engine_key), vec![binding]);
+        assert!(aux_output_binding_count() >= 1, "fast-path counter must move");
+
+        // Idempotent re-register (ENABLE OUTPUTS second run) replaces
+        // the destination in place instead of stacking a duplicate.
+        let rebound = AuxOutputBinding {
+            destination_track_id: 11,
+            gain: 0.5,
+            ..binding
+        };
+        assert!(register_aux_output_binding(rebound));
+        assert_eq!(aux_output_bindings_for_engine(engine_key), vec![rebound]);
+
+        // A second bus for the same slot is a distinct binding.
+        let second_bus = AuxOutputBinding {
+            source_bus_index: 3,
+            destination_track_id: 12,
+            ..binding
+        };
+        assert!(register_aux_output_binding(second_bus));
+        assert_eq!(aux_output_bindings_for_engine(engine_key).len(), 2);
+
+        // Unrepresentable bindings are refused, never clamped.
+        for bad in [
+            AuxOutputBinding { engine_key: 0, ..binding },
+            AuxOutputBinding { source_track_id: 0, ..binding },
+            AuxOutputBinding { destination_track_id: 0, ..binding },
+            AuxOutputBinding { destination_track_id: 7, ..binding },
+            AuxOutputBinding { source_bus_index: 0, ..binding },
+            AuxOutputBinding {
+                source_bus_index: MAX_AUX_ROUTE_BUS_INDEX + 1,
+                ..binding
+            },
+            AuxOutputBinding { gain: 0.0, ..binding },
+            AuxOutputBinding { gain: f32::NAN, ..binding },
+        ] {
+            assert!(!register_aux_output_binding(bad), "must refuse {bad:?}");
+        }
+        assert_eq!(
+            aux_output_bindings_for_engine(engine_key).len(),
+            2,
+            "refusals must not mutate the registry"
+        );
+
+        // Another engine's key never observes these bindings.
+        assert!(aux_output_bindings_for_engine(engine_key + 1).is_empty());
+        clear_aux_output_bindings_for_engine(engine_key);
+        assert!(aux_output_bindings_for_engine(engine_key).is_empty());
     }
 }

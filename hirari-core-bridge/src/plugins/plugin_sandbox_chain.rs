@@ -37,6 +37,117 @@ fn lock(mutation: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutation.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// Staged aux planes for one (track, chain-index) sandbox slot,
+/// published by `SandboxNode::process` at the collection point where
+/// the host staged them (protocol v15) and read by the engine graph
+/// walk's aux tap. The entry is preallocated by ENABLE OUTPUTS on the
+/// control thread so the audio-thread publish never allocates; a
+/// slot with no entry publishes nowhere (the unbound fast path).
+struct StagedAuxEntry {
+    sequence: u64,
+    count: u32,
+    planes: Box<[[[f32; MAX_FRAMES]; 2]; crate::plugin_sandbox_host::MAX_AUX_OUTPUT_BUSES]>,
+}
+
+fn staged_aux_registry() -> &'static Mutex<
+    std::collections::HashMap<(u32, u32), StagedAuxEntry>,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<(u32, u32), StagedAuxEntry>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Monotonic publish counter. The graph walk samples it before its
+/// track loop and only taps planes published after that sample, so a
+/// muted/bypassed/frozen source (whose chain never ran `process`
+/// this block) can never replay stale planes.
+static STAGED_AUX_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// The current aux publish sequence (graph-walk freshness gate).
+pub(crate) fn current_staged_aux_sequence() -> u64 {
+    STAGED_AUX_SEQUENCE.load(Ordering::Acquire)
+}
+
+/// Preallocates the staged-planes entry for one slot (control thread,
+/// ENABLE OUTPUTS). Idempotent: an existing entry keeps its planes.
+pub(crate) fn preallocate_staged_aux_planes(track_id: u32, plugin_index: u32) {
+    if track_id == 0 {
+        return;
+    }
+    let mut registry = staged_aux_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry
+        .entry((track_id, plugin_index))
+        .or_insert_with(|| StagedAuxEntry {
+            sequence: 0,
+            count: 0,
+            // SAFETY: the all-zero bit pattern is a valid plane set.
+            planes: unsafe { super::zeroed_box() },
+        });
+}
+
+/// Publishes one collected block's staged aux planes for
+/// (`track_id`, `plugin_index`) via `fill` (the host staging copy in
+/// production, a synthetic fill in tests) and stamps the entry with
+/// the next publish sequence. No entry (slot never ENABLEd) means no
+/// publish and no allocation.
+pub(crate) fn publish_staged_aux_planes(
+    track_id: u32,
+    plugin_index: u32,
+    fill: &mut dyn FnMut(
+        &mut [[[f32; MAX_FRAMES]; 2]; crate::plugin_sandbox_host::MAX_AUX_OUTPUT_BUSES],
+    ) -> u32,
+) {
+    let mut registry = staged_aux_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = registry.get_mut(&(track_id, plugin_index)) else {
+        return;
+    };
+    entry.count = fill(&mut entry.planes);
+    entry.sequence = STAGED_AUX_SEQUENCE.fetch_add(1, Ordering::AcqRel) + 1;
+}
+
+/// Copies staged plane `bus` (0-based: plug-in bus `bus + 1`) into
+/// the caller's buffers, but only when the entry was published after
+/// `min_sequence` (the graph walk's per-block gate). Returns false —
+/// buffers untouched — when there is no entry, the publish is stale,
+/// or the bus was not staged by the last collected block.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_staged_aux_plane(
+    track_id: u32,
+    plugin_index: u32,
+    bus: usize,
+    min_sequence: u64,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> bool {
+    let registry = staged_aux_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = registry.get(&(track_id, plugin_index)) else {
+        return false;
+    };
+    if entry.sequence <= min_sequence
+        || bus >= crate::plugin_sandbox_host::MAX_AUX_OUTPUT_BUSES
+        || bus as u32 >= entry.count
+    {
+        return false;
+    }
+    let frames = left.len().min(right.len()).min(MAX_FRAMES);
+    left[..frames].copy_from_slice(&entry.planes[bus][0][..frames]);
+    right[..frames].copy_from_slice(&entry.planes[bus][1][..frames]);
+    for sample in &mut left[frames..] {
+        *sample = 0.0;
+    }
+    for sample in &mut right[frames..] {
+        *sample = 0.0;
+    }
+    true
+}
+
 impl SandboxNode {
     pub fn new(plugin_path: &[u8], sample_rate: f64, max_block_size: u32) -> Box<Self> {
         let path = String::from_utf8_lossy(plugin_path).into_owned();
@@ -151,6 +262,23 @@ impl SandboxNode {
 
     pub fn copy_aux_output_bus(&self, bus: u32, left: &mut [f32], right: &mut [f32]) -> bool {
         self.host.copy_aux_output_bus(bus, left, right)
+    }
+
+    /// Publishes this block's staged aux planes into the graph walk's
+    /// staging registry, keyed by the (track, chain-index) context
+    /// the realtime traversal stamped before `process`. Runs only on
+    /// a produced (collected) block, so the planes are the same block
+    /// whose main pair the chain traversal just mixed — never stale
+    /// staging from a lagged pipeline. No ENABLEd binding for the
+    /// slot means the registry has no entry and this is a no-op.
+    fn publish_staged_aux_planes(&self) {
+        let (track_id, plugin_index) = self.host.aux_staging_context();
+        if track_id == 0 {
+            return;
+        }
+        publish_staged_aux_planes(track_id, plugin_index, &mut |out| {
+            self.host.copy_staged_aux_planes(out)
+        });
     }
 
     pub fn latency_samples(&self) -> u32 {
@@ -343,6 +471,12 @@ impl SandboxNode {
                     }
                     midi.sort();
                 }
+                if produced {
+                    // The host staged this collected block's aux
+                    // planes beside the main pair; publish them for
+                    // the graph walk's aux tap (no-op unbound).
+                    self.publish_staged_aux_planes();
+                }
             }
         }
         // Overrun streak, failure latch and MIDI invalidation are classified
@@ -410,5 +544,97 @@ impl SandboxNode {
             self.host.latch_recovery_failure();
         }
         restored
+    }
+}
+
+#[cfg(test)]
+mod staged_aux_plane_tests {
+    use super::*;
+
+    #[test]
+    fn staged_aux_planes_publish_copy_and_respect_the_freshness_gate() {
+        // Unique track id: the registry is process-wide and other
+        // tests/engine instances share it.
+        let track_id = 900_000 + (std::process::id() % 10_000);
+        let plugin_index = 3;
+        let mut left = [7.0f32; 4];
+        let mut right = [8.0f32; 4];
+
+        // No preallocation (slot never ENABLEd): publish is a no-op
+        // and copies refuse without touching the buffers.
+        publish_staged_aux_planes(track_id, plugin_index, &mut |out| {
+            out[0][0][..4].copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+            1
+        });
+        assert!(!copy_staged_aux_plane(
+            track_id,
+            plugin_index,
+            0,
+            0,
+            &mut left,
+            &mut right
+        ));
+        assert_eq!(left, [7.0; 4]);
+
+        preallocate_staged_aux_planes(track_id, plugin_index);
+        let before = current_staged_aux_sequence();
+        // Preallocated but never published: still refused.
+        assert!(!copy_staged_aux_plane(
+            track_id,
+            plugin_index,
+            0,
+            before,
+            &mut left,
+            &mut right
+        ));
+
+        publish_staged_aux_planes(track_id, plugin_index, &mut |out| {
+            out[0][0][..4].copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+            out[0][1][..4].copy_from_slice(&[-0.1, -0.2, -0.3, -0.4]);
+            out[1][0][..4].copy_from_slice(&[5.0, 6.0, 7.0, 8.0]);
+            out[1][1][..4].copy_from_slice(&[-5.0, -6.0, -7.0, -8.0]);
+            2
+        });
+        // A gate sampled before the publish admits the fresh planes...
+        assert!(copy_staged_aux_plane(
+            track_id,
+            plugin_index,
+            0,
+            before,
+            &mut left,
+            &mut right
+        ));
+        assert_eq!(left, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(right, [-0.1, -0.2, -0.3, -0.4]);
+        assert!(copy_staged_aux_plane(
+            track_id,
+            plugin_index,
+            1,
+            before,
+            &mut left,
+            &mut right
+        ));
+        assert_eq!(left, [5.0, 6.0, 7.0, 8.0]);
+        // ...a gate sampled at/after the publish refuses them (the
+        // muted/bypassed source path: no new publish this block)...
+        let after = current_staged_aux_sequence();
+        assert!(!copy_staged_aux_plane(
+            track_id,
+            plugin_index,
+            0,
+            after,
+            &mut left,
+            &mut right
+        ));
+        assert_eq!(left, [5.0, 6.0, 7.0, 8.0], "refused copy leaves buffers");
+        // ...and an unstaged bus refuses even when fresh.
+        assert!(!copy_staged_aux_plane(
+            track_id,
+            plugin_index,
+            2,
+            before,
+            &mut left,
+            &mut right
+        ));
     }
 }

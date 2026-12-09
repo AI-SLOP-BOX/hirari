@@ -352,16 +352,25 @@ fn ara_harvest_and_apply_checked(
 }
 
 /// One `plugin_output_buses_diagnostic_json` envelope reduced to
-/// display rows: `(ok, labels)`. A label joins the non-empty parts
-/// of the manifest entry (`Out {index+1}`, name, layout, channel
-/// count, bus type) so a sparse probe entry still reads honestly.
-/// `ok:false` (no sandbox slot) yields no rows.
-fn parse_plugin_output_bus_rows(json: &str) -> (bool, Vec<String>) {
+/// display rows: `(ok, labels, routing)`. A label joins the non-empty
+/// parts of the manifest entry (`Out {index+1}`, name, layout,
+/// channel count, bus type) so a sparse probe entry still reads
+/// honestly. `ok:false` (no sandbox slot) yields no rows. `routing`
+/// is the envelope's binding readback (`aux_routed` once ENABLE
+/// OUTPUTS bound this slot); an absent field reads as the honest
+/// `not_yet_routed` default.
+fn parse_plugin_output_bus_rows(json: &str) -> (bool, Vec<String>, String) {
     let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     let ok = value
         .get("ok")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let routing = value
+        .get("routing")
+        .and_then(serde_json::Value::as_str)
+        .filter(|routing| !routing.trim().is_empty())
+        .unwrap_or("not_yet_routed")
+        .to_owned();
     let mut labels = Vec::new();
     if let Some(buses) = value
         .get("output_buses")
@@ -391,7 +400,7 @@ fn parse_plugin_output_bus_rows(json: &str) -> (bool, Vec<String>) {
             labels.push(parts.join(" · "));
         }
     }
-    (ok, labels)
+    (ok, labels, routing)
 }
 
 /// Manifest rows cached per (core, track, slot): the core
@@ -402,7 +411,7 @@ const PLUGIN_OUTPUT_BUS_CACHE_TTL: std::time::Duration = std::time::Duration::fr
 
 thread_local! {
     static PLUGIN_OUTPUT_BUS_CACHE: std::cell::RefCell<
-        std::collections::HashMap<(usize, u32, u32), (std::time::Instant, Vec<String>)>,
+        std::collections::HashMap<(usize, u32, u32), (std::time::Instant, Vec<String>, String)>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -411,17 +420,17 @@ fn cached_plugin_output_buses(
     track_id: u32,
     slot: u32,
     force: bool,
-) -> (bool, Vec<String>) {
+) -> (bool, Vec<String>, String) {
     let key = (core as *const HirariCore as usize, track_id, slot);
     if !force {
         let hit = PLUGIN_OUTPUT_BUS_CACHE.with(|cache| {
-            cache.borrow().get(&key).and_then(|(at, labels)| {
+            cache.borrow().get(&key).and_then(|(at, labels, routing)| {
                 (std::time::Instant::now().duration_since(*at) < PLUGIN_OUTPUT_BUS_CACHE_TTL)
-                    .then(|| labels.clone())
+                    .then(|| (labels.clone(), routing.clone()))
             })
         });
-        if let Some(labels) = hit {
-            return (true, labels);
+        if let Some((labels, routing)) = hit {
+            return (true, labels, routing);
         }
     }
     let json = if force {
@@ -429,15 +438,26 @@ fn cached_plugin_output_buses(
     } else {
         core.plugin_output_buses_diagnostic_json(track_id, slot)
     };
-    let (ok, labels) = parse_plugin_output_bus_rows(&json);
+    let (ok, labels, routing) = parse_plugin_output_bus_rows(&json);
     if ok {
         PLUGIN_OUTPUT_BUS_CACHE.with(|cache| {
-            cache
-                .borrow_mut()
-                .insert(key, (std::time::Instant::now(), labels.clone()));
+            cache.borrow_mut().insert(
+                key,
+                (std::time::Instant::now(), labels.clone(), routing.clone()),
+            );
         });
     }
-    (ok, labels)
+    (ok, labels, routing)
+}
+
+/// Drops one slot's cached manifest rows so the next read re-asks the
+/// core diagnostic (ENABLE OUTPUTS uses this: the manifest itself is
+/// unchanged, but the routing readback in the envelope moved).
+fn invalidate_cached_plugin_output_buses(core: &HirariCore, track_id: u32, slot: u32) {
+    let key = (core as *const HirariCore as usize, track_id, slot);
+    PLUGIN_OUTPUT_BUS_CACHE.with(|cache| {
+        cache.borrow_mut().remove(&key);
+    });
 }
 
 impl HirariAmeApp {
@@ -882,10 +902,16 @@ impl HirariAmeApp {
                 // Output-bus manifest: only for the selected sandbox
                 // slot on the PLUGINS page. Rows come from the cached
                 // diagnostic (one worker probe per binary, not per
-                // paint); RE-PROBE forces a fresh probe. This wave is
-                // manifest-only: buses beyond the main pair are
-                // listed, never routed — the caption says so instead
-                // of implying an ENABLE OUTPUTS action exists.
+                // paint); RE-PROBE forces a fresh probe. When the
+                // manifest carries buses beyond the main pair, ENABLE
+                // OUTPUTS creates and binds the aux tracks (the core
+                // diagnostic is the authority — its refusal codes land
+                // in the status line, never a guessed success), and
+                // the caption follows the envelope's routing readback:
+                // "not yet audible" until bound, routed afterwards.
+                // The readback is live-session state: bindings are
+                // registered in the running engine, so a reloaded
+                // project starts unbound until ENABLE runs again.
                 if self.workspace_screen.get() == "PLUGINS" {
                     let selected = self.selected_plugin.get();
                     let is_sandbox_slot = track
@@ -894,7 +920,8 @@ impl HirariAmeApp {
                         .is_some_and(|plugin_type| *plugin_type == u32::MAX);
                     if is_sandbox_slot {
                         if let Some(core) = self.core.as_deref() {
-                            let (ok, buses) = cached_plugin_output_buses(core, track_id, selected, false);
+                            let (ok, buses, routing) =
+                                cached_plugin_output_buses(core, track_id, selected, false);
                             if ok {
                                 let heading = if buses.is_empty() {
                                     "OUTPUT BUSES · none probed".to_owned()
@@ -908,10 +935,16 @@ impl HirariAmeApp {
                                 for label in &buses {
                                     rows.push(View::Caption(label.clone()));
                                 }
+                                let routed = routing == "aux_routed";
                                 if buses.len() > 1 {
                                     rows.push(View::Caption(
-                                        "Aux routing arrives in a later wave — extra buses are not yet audible on aux tracks."
-                                            .to_owned(),
+                                        if routed {
+                                            "Aux outputs routed — audible through the aux tracks."
+                                                .to_owned()
+                                        } else {
+                                            "Extra buses are not yet audible until ENABLE OUTPUTS binds them."
+                                                .to_owned()
+                                        },
                                     ));
                                 }
                                 let reprobe_core = self.core.clone();
@@ -924,7 +957,7 @@ impl HirariAmeApp {
                                         .secondary()
                                         .on_press(move |_| {
                                             if let Some(core) = &reprobe_core {
-                                                let (_, labels) =
+                                                let (_, labels, _) =
                                                     cached_plugin_output_buses(core, track_id, selected, true);
                                                 reprobe_status.set(format!(
                                                     "OUTPUT BUSES RE-PROBED · {}",
@@ -935,7 +968,63 @@ impl HirariAmeApp {
                                                 );
                                             }
                                         });
-                                rows.push(View::HStack(vec![reprobe_button.into()]));
+                                let mut action_row = vec![reprobe_button.into()];
+                                if buses.len() > 1 {
+                                    let enable_core = self.core.clone();
+                                    let enable_status = self.status.clone();
+                                    let enable_tracks = self.tracks.clone();
+                                    let enable_button =
+                                        ButtonView::new("ENABLE OUTPUTS")
+                                            .tooltip(
+                                                "Create aux tracks for the plug-in's extra output buses and bind them",
+                                            )
+                                            .action_id(format!(
+                                                "plugin.output_buses_enable.{selected}"
+                                            ))
+                                            .secondary()
+                                            .disabled(routed)
+                                            .on_press(move |_| {
+                                                if let Some(core) = &enable_core {
+                                                    let response =
+                                                        core.plugin_enable_outputs_diagnostic_json(
+                                                            track_id, selected,
+                                                        );
+                                                    let value: serde_json::Value =
+                                                        serde_json::from_str(&response)
+                                                            .unwrap_or_default();
+                                                    let enabled = value
+                                                        .get("ok")
+                                                        .and_then(serde_json::Value::as_bool)
+                                                        .unwrap_or(false);
+                                                    if enabled {
+                                                        invalidate_cached_plugin_output_buses(
+                                                            core, track_id, selected,
+                                                        );
+                                                        let bound = value
+                                                            .get("bindings")
+                                                            .and_then(serde_json::Value::as_array)
+                                                            .map(Vec::len)
+                                                            .unwrap_or(0);
+                                                        enable_status.set(format!(
+                                                            "OUTPUTS ENABLED · {bound} AUX"
+                                                        ));
+                                                    } else {
+                                                        let code = value
+                                                            .get("code")
+                                                            .and_then(serde_json::Value::as_str)
+                                                            .unwrap_or("unknown");
+                                                        enable_status.set(format!(
+                                                            "ENABLE OUTPUTS REJECTED · {code}"
+                                                        ));
+                                                    }
+                                                    enable_tracks.set(
+                                                        HirariAmeApp::read_arrange_tracks(&core),
+                                                    );
+                                                }
+                                            });
+                                    action_row.push(enable_button.into());
+                                }
+                                rows.push(View::HStack(action_row));
                             }
                         }
                     }
@@ -1135,7 +1224,7 @@ mod tests {
 
     #[test]
     fn output_bus_rows_parse_manifest_and_skip_unavailable_slots() {
-        let (ok, rows) = parse_plugin_output_bus_rows(
+        let (ok, rows, routing) = parse_plugin_output_bus_rows(
             r#"{"ok":true,"routing":"not_yet_routed","output_buses":[
                 {"index":0,"name":"Main","channels":2,"layout":"stereo","speaker_arrangement":3,"bus_type":"main","flags":1},
                 {"index":1,"name":"","channels":2,"layout":"stereo","speaker_arrangement":3,"bus_type":"aux","flags":0},
@@ -1151,12 +1240,25 @@ mod tests {
                 "Out 3 · custom · 6ch".to_owned(),
             ]
         );
-        let (ok, rows) = parse_plugin_output_bus_rows(
+        assert_eq!(routing, "not_yet_routed");
+        let (ok, rows, routing) = parse_plugin_output_bus_rows(
+            r#"{"ok":true,"routing":"aux_routed","aux_bindings":[{"bus_index":1,"destination_id":9,"gain":1.0}],"output_buses":[]}"#,
+        );
+        assert!(ok);
+        assert_eq!(
+            routing, "aux_routed",
+            "the ENABLE readback must survive parsing for the strip caption"
+        );
+        let (ok, rows, routing) = parse_plugin_output_bus_rows(
             r#"{"ok":false,"code":"sandbox_slot_unavailable","output_buses":[]}"#,
         );
         assert!(!ok);
         assert!(rows.is_empty());
-        let (ok, rows) = parse_plugin_output_bus_rows(r#"{"ok":true,"output_buses":[]}"#);
+        assert_eq!(
+            routing, "not_yet_routed",
+            "an absent routing field reads as the honest default"
+        );
+        let (ok, rows, _) = parse_plugin_output_bus_rows(r#"{"ok":true,"output_buses":[]}"#);
         assert!(ok, "probed-but-unknown manifest is still a probe answer");
         assert!(rows.is_empty());
     }

@@ -454,6 +454,40 @@ impl SandboxHost {
         true
     }
 
+    /// The (track, chain-index) staging context the realtime traversal
+    /// refreshed immediately before this node's `process` call
+    /// (`realtime_process_node` stamps the sidechain context on every
+    /// node pass). The aux publish step in the chain keys its staged
+    /// planes by this pair; a context never stamped reads track 0 and
+    /// publishes nowhere.
+    pub(in crate::plugin_sandbox_host) fn aux_staging_context(&self) -> (u32, u32) {
+        (
+            self.sidechain_track.load(Ordering::Relaxed),
+            self.sidechain_plugin.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Copies every staged aux plane (protocol v15) into `out` and
+    /// returns the staged count. The caller owns `out` (the chain's
+    /// publish registry entry), so this stays a plain staging read.
+    pub(in crate::plugin_sandbox_host) fn copy_staged_aux_planes(
+        &self,
+        out: &mut [[[f32; MAX_FRAMES]; 2]; MAX_AUX_OUTPUT_BUSES],
+    ) -> u32 {
+        let Some(_access) = self.acquire_audio_access() else {
+            return 0;
+        };
+        let audio = self.audio_state();
+        let count = audio
+            .aux_output_count
+            .min(MAX_AUX_OUTPUT_BUSES as u32) as usize;
+        for (index, plane) in out.iter_mut().take(count).enumerate() {
+            plane[0].copy_from_slice(&audio.aux_outputs[index].samples[0]);
+            plane[1].copy_from_slice(&audio.aux_outputs[index].samples[1]);
+        }
+        count as u32
+    }
+
     pub(in crate::plugin_sandbox_host) fn output_midi_count(&self) -> u32 {
         let Some(_access) = self.acquire_audio_access() else {
             return 0;

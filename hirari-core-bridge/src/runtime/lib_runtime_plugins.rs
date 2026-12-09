@@ -65,6 +65,90 @@ pub(crate) fn parse_plugin_output_buses(
     buses
 }
 
+/// One planned aux binding from [`plan_aux_output_bindings`]:
+/// manifest bus `bus_index` (1..=4) lands on a new aux track named
+/// `name`, or on `existing_destination` when a live binding for that
+/// bus still points at a track that exists (the idempotent re-run).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AuxOutputPlan {
+    pub bus_index: u32,
+    pub name: String,
+    pub existing_destination: Option<u32>,
+}
+
+/// Sanitizes a plug-in label for aux track names: control characters
+/// stripped, trimmed, capped at 48 chars, never empty (snapshot
+/// display name, else bundle file stem, else `Plugin`).
+fn aux_output_plugin_label(display_name: &str, path: &str) -> String {
+    let clean = |text: &str| -> String {
+        text.chars()
+            .filter(|character| !character.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(48)
+            .collect()
+    };
+    let named = clean(display_name);
+    if !named.is_empty() {
+        return named;
+    }
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stemmed = clean(&stem);
+    if !stemmed.is_empty() {
+        return stemmed;
+    }
+    "Plugin".to_owned()
+}
+
+/// Plans ENABLE OUTPUTS over one probed manifest. Only exactly-stereo
+/// aux buses within the staged plane cap (`1..=4`) are usable this
+/// wave — non-stereo buses stage silence by design (protocol v15),
+/// and buses past the cap have no plane. Refusals are named codes,
+/// never guesses: an empty manifest is `output_buses_unknown` (the
+/// probe answered nothing), a manifest with no usable aux bus is
+/// `plugin_no_aux_outputs`.
+pub(crate) fn plan_aux_output_bindings(
+    manifest: &[crate::project_contracts::PluginOutputBusContract],
+    existing: &[crate::project_contracts::AuxOutputBinding],
+    plugin_label: &str,
+    dest_exists: &dyn Fn(u32) -> bool,
+) -> Result<Vec<AuxOutputPlan>, &'static str> {
+    use crate::project_contracts::MAX_AUX_ROUTE_BUS_INDEX;
+    if manifest.is_empty() {
+        return Err("output_buses_unknown");
+    }
+    let mut plans: Vec<AuxOutputPlan> = Vec::new();
+    for bus in manifest {
+        if bus.index == 0
+            || bus.index > MAX_AUX_ROUTE_BUS_INDEX
+            || bus.channels != 2
+            || plans.iter().any(|plan| plan.bus_index == bus.index)
+        {
+            continue;
+        }
+        let existing_destination = existing
+            .iter()
+            .find(|binding| {
+                binding.source_bus_index == bus.index
+                    && dest_exists(binding.destination_track_id)
+            })
+            .map(|binding| binding.destination_track_id);
+        plans.push(AuxOutputPlan {
+            bus_index: bus.index,
+            name: format!("{plugin_label} Out {}", bus.index + 1),
+            existing_destination,
+        });
+    }
+    if plans.is_empty() {
+        return Err("plugin_no_aux_outputs");
+    }
+    Ok(plans)
+}
+
 impl HirariCore {
     pub fn openutau_project_state_json(&self) -> String {
         self.openutau_vocals
@@ -133,10 +217,72 @@ impl HirariCore {
     /// Process-wide Plugin Manager registry + quarantine-store
     /// snapshot (blacklisted ids, failed scans, blocklist entries
     /// with reasons, and every quarantined binary hash including
-    /// orphans with no catalog row). Cheap in-memory reads only;
-    /// never rescans plugin folders.
+    /// orphans with no catalog row), extended with the fingerprint
+    /// scan-cache blacklist (`blacklist_entries`: one
+    /// `{path, reason, fingerprint}` object per record verbatim as
+    /// stored, `fingerprint` null on legacy lines). The registry
+    /// snapshot lives in the catalog module, which this wrapper
+    /// leaves untouched; the scan-cache listing is merged here.
+    /// Cheap in-memory reads only; never rescans plugin folders.
     pub fn registry_snapshot_json(&self) -> String {
-        crate::plugin_catalog::registry_snapshot_value().to_string()
+        let mut snapshot = crate::plugin_catalog::registry_snapshot_value();
+        let blacklist_entries: Vec<serde_json::Value> =
+            crate::plugin_blacklist::list_entries()
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "path": entry.path,
+                        "reason": entry.reason,
+                        "fingerprint": entry.fingerprint,
+                    })
+                })
+                .collect();
+        if let serde_json::Value::Object(map) = &mut snapshot {
+            map.insert(
+                "blacklist_entries".to_owned(),
+                serde_json::Value::Array(blacklist_entries),
+            );
+        }
+        snapshot.to_string()
+    }
+
+    /// Clear every fingerprint scan-cache blacklist record carrying
+    /// `fingerprint` (decimal, as stored in the blacklist file).
+    /// This is the only clear that reaches records whose binary is
+    /// gone — the path-based clear recomputes a binary identity and
+    /// refuses before it can touch the scan-cache store. Records
+    /// stored without a fingerprint cannot be reached by this
+    /// diagnostic; those clear by path through
+    /// `clear_blocklist_entry_diagnostic_json`.
+    pub fn clear_blacklist_fingerprint_diagnostic_json(&self, fingerprint: &str) -> String {
+        match fingerprint.trim().parse::<u64>() {
+            Ok(fingerprint) => {
+                match crate::plugin_blacklist::clear_by_fingerprint(fingerprint) {
+                    Ok(removed_count) => serde_json::json!({
+                        "ok": true,
+                        "operation": "clear_blacklist_fingerprint",
+                        "fingerprint": fingerprint,
+                        "cleared": removed_count > 0,
+                        "removed_count": removed_count,
+                    })
+                    .to_string(),
+                    Err(error) => serde_json::json!({
+                        "ok": false,
+                        "code": "plugin_blacklist_clear_failed",
+                        "fingerprint": fingerprint,
+                        "message": error.to_string(),
+                    })
+                    .to_string(),
+                }
+            }
+            Err(_) => serde_json::json!({
+                "ok": false,
+                "code": "plugin_blacklist_clear_failed",
+                "fingerprint": fingerprint,
+                "message": "invalid fingerprint",
+            })
+            .to_string(),
+        }
     }
 
     /// Clear one orphan quarantine entry by binary hash. The
@@ -276,6 +422,12 @@ impl HirariCore {
         } else {
             (self.probe_and_register_plugin_output_buses(&path), "probe")
         };
+        let bindings = self.aux_output_bindings_readback(track_id, plugin_index);
+        let routing = if bindings.is_empty() {
+            "not_yet_routed"
+        } else {
+            "aux_routed"
+        };
         serde_json::json!({
             "ok": true,
             "source": source,
@@ -283,15 +435,47 @@ impl HirariCore {
             "plugin_index": plugin_index,
             "path": path,
             "output_buses": buses,
-            "routing": "not_yet_routed",
+            "routing": routing,
+            "aux_bindings": bindings
+                .iter()
+                .map(|binding| {
+                    serde_json::json!({
+                        "bus_index": binding.source_bus_index,
+                        "destination_id": binding.destination_track_id,
+                        "gain": binding.gain,
+                    })
+                })
+                .collect::<Vec<_>>(),
         })
         .to_string()
     }
 
+    /// Live aux bindings for one sandbox slot on this core's engine
+    /// (empty when no engine is bound or none were ENABLEd).
+    fn aux_output_bindings_readback(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+    ) -> Vec<crate::project_contracts::AuxOutputBinding> {
+        let Some(engine_key) = self.engine_opt().map(|engine| engine.engine_block_state()) else {
+            return Vec::new();
+        };
+        if engine_key == 0 {
+            return Vec::new();
+        }
+        crate::project_contracts::aux_output_bindings_for_engine(engine_key)
+            .into_iter()
+            .filter(|binding| {
+                binding.source_track_id == track_id && binding.plugin_index == plugin_index
+            })
+            .collect()
+    }
+
     /// Output-bus manifest for one sandbox slot: the registered
     /// probe manifest for its binary, probing once on first read.
-    /// `routing` stays `not_yet_routed` until the aux-tap wave lands
-    /// — the manifest is display/persistence metadata in this wave.
+    /// `routing` reports the live binding readback: `aux_routed`
+    /// with `aux_bindings` once ENABLE OUTPUTS bound this slot,
+    /// otherwise `not_yet_routed`.
     pub fn plugin_output_buses_diagnostic_json(&self, track_id: u32, plugin_index: u32) -> String {
         self.plugin_output_buses_diagnostic(track_id, plugin_index, false)
     }
@@ -304,6 +488,168 @@ impl HirariCore {
         plugin_index: u32,
     ) -> String {
         self.plugin_output_buses_diagnostic(track_id, plugin_index, true)
+    }
+
+    /// ENABLE OUTPUTS (round-16 P1-1 remainder): creates one aux
+    /// track per usable manifest bus (`"{plugin} Out {index+1}"`)
+    /// and binds plug-in bus → aux track at unity gain in the live
+    /// binding registry the graph walk's aux tap reads. No kernel
+    /// route is created: kernel fanout carries only the source's
+    /// main pair, so a kernel edge would sum the wrong signal into
+    /// the aux track (see the `source_bus_index` contract doc). The
+    /// manifest is re-probed only when no registered manifest exists
+    /// (there is no staleness metadata to judge a cached one by; the
+    /// strip's RE-PROBE forces freshness explicitly). Refusals name
+    /// their code and create nothing: `sandbox_slot_unavailable`,
+    /// `output_buses_unknown`, `plugin_no_aux_outputs`,
+    /// `engine_unavailable`, `aux_track_creation_failed`. A second
+    /// run over the same slot is an idempotent no-op success that
+    /// reports the existing bindings.
+    pub fn plugin_enable_outputs_diagnostic_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+    ) -> String {
+        let refusal = |code: &str,
+                       path: Option<String>,
+                       buses: Vec<crate::project_contracts::PluginOutputBusContract>|
+         -> String {
+            let bindings = self.aux_output_bindings_readback(track_id, plugin_index);
+            serde_json::json!({
+                "ok": false,
+                "code": code,
+                "operation": "enable_plugin_outputs",
+                "track_id": track_id,
+                "plugin_index": plugin_index,
+                "path": path,
+                "output_buses": buses,
+                "routing": if bindings.is_empty() { "not_yet_routed" } else { "aux_routed" },
+                "aux_bindings": bindings
+                    .iter()
+                    .map(|binding| serde_json::json!({
+                        "bus_index": binding.source_bus_index,
+                        "destination_id": binding.destination_track_id,
+                        "gain": binding.gain,
+                    }))
+                    .collect::<Vec<_>>(),
+                "created": [],
+            })
+            .to_string()
+        };
+        let Some(path) = self.sandbox_slot_path(track_id, plugin_index) else {
+            return refusal("sandbox_slot_unavailable", None, Vec::new());
+        };
+        let mut manifest = crate::project_contracts::plugin_output_buses_for_path(&path);
+        if manifest.is_empty() {
+            manifest = self.probe_and_register_plugin_output_buses(&path);
+        }
+        if manifest.is_empty() {
+            return refusal("output_buses_unknown", Some(path), manifest);
+        }
+        let Some(engine) = self.engine_opt() else {
+            return refusal("engine_unavailable", Some(path), manifest);
+        };
+        let engine_key = engine.engine_block_state();
+        if engine_key == 0 {
+            return refusal("engine_unavailable", Some(path), manifest);
+        }
+        let existing: Vec<crate::project_contracts::AuxOutputBinding> =
+            crate::project_contracts::aux_output_bindings_for_engine(engine_key)
+                .into_iter()
+                .filter(|binding| {
+                    binding.source_track_id == track_id
+                        && binding.plugin_index == plugin_index
+                })
+                .collect();
+        let display_name = self
+            .sandbox_snapshots()
+            .into_iter()
+            .find(|snapshot| {
+                snapshot.track_id == track_id && snapshot.plugin_index == plugin_index
+            })
+            .map(|snapshot| snapshot.display_name)
+            .unwrap_or_default();
+        let label = aux_output_plugin_label(&display_name, &path);
+        // Binding destinations survive only while their track exists
+        // in the live layout (a removed aux track replans as a fresh
+        // creation instead of resurrecting a dead id).
+        let layout_track_ids: std::collections::HashSet<u32> =
+            serde_json::from_str::<serde_json::Value>(&self.get_project_layout_json())
+                .ok()
+                .and_then(|layout| layout.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|track| track.get("id").and_then(serde_json::Value::as_u64))
+                .filter_map(|id| u32::try_from(id).ok())
+                .collect();
+        let plans = match plan_aux_output_bindings(
+            &manifest,
+            &existing,
+            &label,
+            &move |dest: u32| layout_track_ids.contains(&dest),
+        ) {
+            Ok(plans) => plans,
+            Err(code) => return refusal(code, Some(path), manifest),
+        };
+        let mut created = Vec::new();
+        let mut created_ids: Vec<u32> = Vec::new();
+        let mut bound = Vec::new();
+        for plan in &plans {
+            let destination_id = if let Some(id) = plan.existing_destination {
+                id
+            } else {
+                let id = self.add_aux_track();
+                if id == 0 {
+                    for created_id in &created_ids {
+                        let _ = self.remove_track(*created_id);
+                    }
+                    return refusal("aux_track_creation_failed", Some(path), manifest);
+                }
+                created_ids.push(id);
+                let _ = self.set_track_name(id, &plan.name);
+                created.push(serde_json::json!({
+                    "bus_index": plan.bus_index,
+                    "track_id": id,
+                    "name": plan.name,
+                }));
+                id
+            };
+            let binding = crate::project_contracts::AuxOutputBinding {
+                engine_key,
+                source_track_id: track_id,
+                plugin_index,
+                source_bus_index: plan.bus_index,
+                destination_track_id: destination_id,
+                gain: 1.0,
+            };
+            if !crate::project_contracts::register_aux_output_binding(binding) {
+                for created_id in &created_ids {
+                    let _ = self.remove_track(*created_id);
+                }
+                return refusal("aux_binding_rejected", Some(path), manifest);
+            }
+            crate::plugin_sandbox_host::chain::preallocate_staged_aux_planes(
+                track_id,
+                plugin_index,
+            );
+            bound.push(serde_json::json!({
+                "bus_index": plan.bus_index,
+                "destination_id": destination_id,
+                "gain": 1.0,
+            }));
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "enable_plugin_outputs",
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "path": path,
+            "created": created,
+            "bindings": bound,
+            "output_buses": manifest,
+            "routing": "aux_routed",
+        })
+        .to_string()
     }
 
     pub fn clear_plugin_quarantine_diagnostic_json(&self, path: &str) -> String {
@@ -580,12 +926,135 @@ mod registry_snapshot_diagnostic_tests {
             "failed_scans",
             "blocklist",
             "quarantined_hashes",
+            "blacklist_entries",
         ] {
             assert!(value.get(key).is_some(), "snapshot must carry {key}: {value}");
         }
         assert!(value["blacklisted_ids"].is_array());
         assert!(value["blocklist"].is_array());
         assert!(value["quarantined_hashes"].is_array());
+        assert!(value["blacklist_entries"].is_array());
+    }
+
+    #[test]
+    fn blacklist_entries_list_in_snapshot_and_clear_by_fingerprint_removes_them() {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        // Seed the process-wide scan-cache blacklist through its
+        // record-failure export (the store's own admission path) with
+        // a uniquely-named fake binary, so the fingerprint — a hash
+        // of path + contents — cannot collide with any other entry
+        // the shared store may hold on this machine.
+        let directory = std::env::temp_dir().join(format!(
+            "hirari-blacklist-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&directory).expect("fixture directory");
+        let plugin = directory.join("ScanCacheFake.clap");
+        std::fs::write(&plugin, b"hirari fake scan-cache blacklist entry\n")
+            .expect("fake plugin must write");
+        let canonical = std::fs::canonicalize(&plugin).expect("fake plugin must canonicalize");
+        let path_text = canonical.to_string_lossy().into_owned();
+        let fingerprint = crate::plugin_fingerprint::fingerprint_path(&canonical)
+            .expect("fake plugin must fingerprint");
+        assert!(
+            unsafe {
+                crate::plugin_blacklist::hirari_plugin_scan_cache_record_failure(
+                    path_text.as_ptr(),
+                    path_text.len(),
+                    17,
+                )
+            },
+            "seeding the scan-cache blacklist must persist"
+        );
+
+        let seeded: serde_json::Value =
+            serde_json::from_str(&core.registry_snapshot_json()).expect("snapshot parses");
+        let entries = seeded["blacklist_entries"]
+            .as_array()
+            .expect("blacklist_entries array");
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry.get("fingerprint").and_then(serde_json::Value::as_u64)
+                    == Some(fingerprint)
+            })
+            .unwrap_or_else(|| panic!("seeded entry must list: {seeded}"));
+        assert_eq!(
+            entry.get("path").and_then(serde_json::Value::as_str),
+            Some(path_text.as_str()),
+            "the stored path lists verbatim: {entry}"
+        );
+        assert_eq!(
+            entry.get("reason").and_then(serde_json::Value::as_u64),
+            Some(17),
+            "the stored numeric reason lists verbatim: {entry}"
+        );
+
+        let cleared: serde_json::Value = serde_json::from_str(
+            &core.clear_blacklist_fingerprint_diagnostic_json(&fingerprint.to_string()),
+        )
+        .expect("diagnostic parses");
+        assert_eq!(cleared.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            cleared.get("cleared").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            cleared
+                .get("removed_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        let after: serde_json::Value =
+            serde_json::from_str(&core.registry_snapshot_json()).expect("snapshot parses");
+        let after_entries = after["blacklist_entries"]
+            .as_array()
+            .expect("blacklist_entries array");
+        assert!(
+            !after_entries.iter().any(|entry| {
+                entry.get("fingerprint").and_then(serde_json::Value::as_u64)
+                    == Some(fingerprint)
+            }),
+            "the cleared entry must leave the snapshot: {after}"
+        );
+
+        // Clearing again is a no-op success.
+        let again: serde_json::Value = serde_json::from_str(
+            &core.clear_blacklist_fingerprint_diagnostic_json(&fingerprint.to_string()),
+        )
+        .expect("diagnostic parses");
+        assert_eq!(again.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            again.get("cleared").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn clear_blacklist_fingerprint_diagnostic_rejects_junk() {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        for junk in ["", "nope", "-1", "1.5", "99999999999999999999999"] {
+            let response: serde_json::Value = serde_json::from_str(
+                &core.clear_blacklist_fingerprint_diagnostic_json(junk),
+            )
+            .expect("diagnostic parses");
+            assert_eq!(
+                response.get("ok").and_then(serde_json::Value::as_bool),
+                Some(false),
+                "junk fingerprint {junk:?} must refuse: {response}"
+            );
+            assert_eq!(
+                response.get("code").and_then(serde_json::Value::as_str),
+                Some("plugin_blacklist_clear_failed")
+            );
+        }
     }
 
     #[test]
@@ -663,6 +1132,134 @@ mod registry_snapshot_diagnostic_tests {
                 .get("cleared")
                 .and_then(serde_json::Value::as_bool),
             Some(false)
+        );
+    }
+
+    fn bus(index: u32, channels: u32) -> crate::project_contracts::PluginOutputBusContract {
+        crate::project_contracts::PluginOutputBusContract {
+            index,
+            name: String::new(),
+            channels,
+            layout: if channels == 2 {
+                "stereo".to_owned()
+            } else {
+                "custom".to_owned()
+            },
+            speaker_arrangement: 3,
+            bus_type: if index == 0 {
+                "main".to_owned()
+            } else {
+                "aux".to_owned()
+            },
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn enable_outputs_planner_selects_stereo_aux_buses_within_the_plane_cap() {
+        let manifest = vec![
+            bus(0, 2),
+            bus(1, 2),
+            bus(2, 6),
+            bus(3, 2),
+            bus(4, 2),
+            bus(5, 2),
+            bus(1, 2),
+        ];
+        let plans = crate::plan_aux_output_bindings(&manifest, &[], "Keys", &|_| false)
+            .expect("stereo aux buses plan");
+        let planned: Vec<(u32, &str)> = plans
+            .iter()
+            .map(|plan| (plan.bus_index, plan.name.as_str()))
+            .collect();
+        assert_eq!(
+            planned,
+            vec![
+                (1, "Keys Out 2"),
+                (3, "Keys Out 4"),
+                (4, "Keys Out 5"),
+            ],
+            "mono/multichannel, past-cap, and duplicate buses never plan: {plans:?}"
+        );
+        assert!(plans.iter().all(|plan| plan.existing_destination.is_none()));
+    }
+
+    #[test]
+    fn enable_outputs_planner_refuses_unknown_and_auxless_manifests() {
+        assert_eq!(
+            crate::plan_aux_output_bindings(&[], &[], "Keys", &|_| true),
+            Err("output_buses_unknown"),
+            "an empty probe answer is unknown, never guessed"
+        );
+        assert_eq!(
+            crate::plan_aux_output_bindings(&[bus(0, 2)], &[], "Keys", &|_| true),
+            Err("plugin_no_aux_outputs"),
+            "a main-only plug-in has nothing to enable"
+        );
+        assert_eq!(
+            crate::plan_aux_output_bindings(&[bus(0, 2), bus(1, 1)], &[], "Keys", &|_| true),
+            Err("plugin_no_aux_outputs"),
+            "a mono aux bus stages silence this wave and does not plan"
+        );
+    }
+
+    #[test]
+    fn enable_outputs_planner_reuses_live_bindings_and_replans_dead_ones() {
+        let manifest = vec![bus(0, 2), bus(1, 2), bus(2, 2)];
+        let existing = vec![
+            crate::project_contracts::AuxOutputBinding {
+                engine_key: 1,
+                source_track_id: 7,
+                plugin_index: 0,
+                source_bus_index: 1,
+                destination_track_id: 21,
+                gain: 1.0,
+            },
+            crate::project_contracts::AuxOutputBinding {
+                engine_key: 1,
+                source_track_id: 7,
+                plugin_index: 0,
+                source_bus_index: 2,
+                destination_track_id: 22,
+                gain: 1.0,
+            },
+        ];
+        // Track 22 was removed: its bus replans as a creation while
+        // the live binding is reused (second ENABLE run = no-op).
+        let plans = crate::plan_aux_output_bindings(
+            &manifest,
+            &existing,
+            "Keys",
+            &|dest: u32| dest == 21,
+        )
+        .expect("plans");
+        assert_eq!(plans[0].existing_destination, Some(21));
+        assert_eq!(plans[1].existing_destination, None);
+        assert_eq!(plans[1].name, "Keys Out 3");
+    }
+
+    #[test]
+    fn enable_outputs_without_a_sandbox_slot_refuses_by_name() {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        let value: serde_json::Value =
+            serde_json::from_str(&core.plugin_enable_outputs_diagnostic_json(1, 0))
+                .expect("diagnostic parses");
+        assert_eq!(value.get("ok").and_then(serde_json::Value::as_bool), Some(false));
+        assert_eq!(
+            value.get("code").and_then(serde_json::Value::as_str),
+            Some("sandbox_slot_unavailable")
+        );
+        assert_eq!(
+            value.get("routing").and_then(serde_json::Value::as_str),
+            Some("not_yet_routed"),
+            "a refusal must not claim routing: {value}"
+        );
+        assert_eq!(
+            value
+                .get("created")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0)
         );
     }
 }
