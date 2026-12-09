@@ -4,6 +4,20 @@ use crate::ameui::*;
 /// Parses the `ok` field of a Core JSON result. Substring checks on
 /// serialized JSON (`contains("\"ok\":true")`) are brittle against
 /// key ordering/spacing, so every success decision goes through here.
+/// DSP load as a CPU percentage. Core semantics (see
+/// `RuntimeHealthSnapshot::state`): `dsp_load` is a fraction of the
+/// audio budget — 1.0 is a full budget and already a Fault, >0.8 is
+/// Degraded — so percent is load × 100, clamped to the same 0..=4
+/// display range the snapshot publishes. Non-finite loads display 0
+/// rather than a fabricated percentage.
+fn dsp_cpu_percent(dsp_load: f32) -> f32 {
+    if dsp_load.is_finite() {
+        dsp_load.clamp(0.0, 4.0) * 100.0
+    } else {
+        0.0
+    }
+}
+
 fn json_result_ok(result: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(result)
         .ok()
@@ -84,7 +98,7 @@ impl HirariAmeApp {
                         ));
                     }
                 });
-            let cpu = health.dsp_load.clamp(0.0, 4.0) * 25.0;
+            let cpu = dsp_cpu_percent(health.dsp_load);
             let range_label = if health.audio_range_overflow {
                 "RANGE OVERFLOW"
             } else {
@@ -221,6 +235,23 @@ mod tests {
         assert!(!json_result_ok(r#"{"code":"no_slot"}"#));
         assert!(!json_result_ok("not json"));
         assert!(!json_result_ok(""));
+    }
+
+    #[test]
+    fn dsp_cpu_percent_matches_core_load_semantics() {
+        // 1.0 is a full audio budget (the health Fault threshold), so
+        // it must read 100% — the old x25 scaling showed overload as 25%.
+        assert_eq!(dsp_cpu_percent(0.0), 0.0);
+        assert_eq!(dsp_cpu_percent(0.5), 50.0);
+        assert_eq!(dsp_cpu_percent(0.8), 80.0);
+        assert_eq!(dsp_cpu_percent(1.0), 100.0);
+        assert_eq!(dsp_cpu_percent(1.25), 125.0, "overload stays audible");
+        // Display clamp and garbage guards.
+        assert_eq!(dsp_cpu_percent(4.0), 400.0);
+        assert_eq!(dsp_cpu_percent(99.0), 400.0);
+        assert_eq!(dsp_cpu_percent(-0.5), 0.0);
+        assert_eq!(dsp_cpu_percent(f32::NAN), 0.0);
+        assert_eq!(dsp_cpu_percent(f32::INFINITY), 0.0);
     }
 
     #[test]

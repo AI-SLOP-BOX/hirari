@@ -21,6 +21,22 @@ use std::sync::Arc;
 
 /// Matches `HirariUnifiedEngine::kMaxTracks`.
 pub(crate) const MAX_ACTIVE_TRACKS: usize = 256;
+
+/// Diagnostic code for a track add refused at the publication cap.
+/// Publication takes at most [`MAX_ACTIVE_TRACKS`] owners (see
+/// `publish`), so a track added beyond the cap would exist in the
+/// graph yet never sound; the bridge add boundary refuses it with
+/// this named code instead (see `HirariCore::add_track`).
+pub(crate) const TRACK_LIMIT_CODE: &str = "track_limit_exceeded";
+
+/// Whether one more track would exceed the publication cap. The
+/// bridge boundary asks this against the live track count before
+/// delegating to the engine; the table insert itself stays
+/// unconditional so project load and undo/redo re-insertion keep
+/// their existing contracts.
+pub(crate) fn track_add_would_exceed(live_count: usize) -> bool {
+    live_count >= MAX_ACTIVE_TRACKS
+}
 /// Matches `HirariUnifiedEngine::kMaxTrackMap`.
 const TRACK_MAP_LEN: usize = 2048;
 
@@ -101,6 +117,9 @@ impl TrackGraph {
         };
         let mut buffer = Box::new(Snapshot::new());
         buffer.generation = generation;
+        // The cap is enforced at the bridge add boundary
+        // (`track_add_would_exceed`); this `take` stays as the realtime
+        // allocation bound for graphs that arrive by project load.
         for (&track, owner) in self.raws.iter().zip(&self.owners).take(MAX_ACTIVE_TRACKS) {
             buffer.active[buffer.count as usize] = track;
             buffer.count += 1;

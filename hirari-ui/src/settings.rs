@@ -25,6 +25,12 @@ pub const BUFFER_SIZES: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
 /// Key inside `project-path.json` holding the audio block.
 const AUDIO_KEY: &str = "audio";
 
+/// Record count-in bars stored before this preference existed; matches
+/// the session default the transport recording start has always used.
+const fn default_precount_bars() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AudioSettings {
     pub sample_rate: u32,
@@ -37,6 +43,11 @@ pub struct AudioSettings {
     /// startup after the rate/buffer preferences.
     #[serde(default)]
     pub low_latency_mode: bool,
+    /// Bars of metronome count-in before a record start (0 disables it,
+    /// 1..=4). Documents written before this field existed load as 1,
+    /// the transport's long-standing session default.
+    #[serde(default = "default_precount_bars")]
+    pub precount_bars: u32,
 }
 
 impl AudioSettings {
@@ -47,6 +58,7 @@ impl AudioSettings {
         SAMPLE_RATES.contains(&self.sample_rate)
             && BUFFER_SIZES.contains(&self.buffer_size)
             && !self.device_uid.contains('\0')
+            && self.precount_bars <= 4
     }
 }
 
@@ -100,6 +112,28 @@ fn load_audio_at(path: &PathBuf) -> Option<AudioSettings> {
 /// live beside them.
 pub fn save_audio(settings: &AudioSettings) -> bool {
     save_audio_at(&settings_path(), settings)
+}
+
+/// Persists only the record count-in length, preserving every other
+/// stored audio preference (device, rate, buffer, low-latency). Bars are
+/// clamped to the selector's 0..=4 domain; with no valid stored block a
+/// defaults block (48 kHz / 256 spl, the engine startup defaults) is
+/// written so the preference still sticks.
+pub fn save_precount_bars(precount_bars: u32) -> bool {
+    save_precount_bars_at(&settings_path(), precount_bars)
+}
+
+fn save_precount_bars_at(path: &PathBuf, precount_bars: u32) -> bool {
+    let precount_bars = precount_bars.min(4);
+    let mut settings = load_audio_at(path).unwrap_or_else(|| AudioSettings {
+        sample_rate: 48_000,
+        buffer_size: 256,
+        device_uid: String::new(),
+        low_latency_mode: false,
+        precount_bars,
+    });
+    settings.precount_bars = precount_bars;
+    save_audio_at(path, &settings)
 }
 
 fn save_audio_at(path: &PathBuf, settings: &AudioSettings) -> bool {
@@ -159,6 +193,7 @@ mod tests {
             buffer_size: 512,
             device_uid: "coreaudio:0x12".to_owned(),
             low_latency_mode: true,
+            precount_bars: 3,
         };
         assert!(save_audio_at(&path, &settings));
         assert_eq!(load_audio_at(&path), Some(settings.clone()));
@@ -191,6 +226,45 @@ mod tests {
     }
 
     #[test]
+    fn precount_bars_round_trip_defaults_to_one_and_preserves_siblings() {
+        let root = sandbox("precount");
+        let path = root.join("hirari-ui").join("project-path.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A document written before precount_bars existed loads as the
+        // session default of one bar, not zero (which would silently
+        // disable a count-in the user never turned off).
+        std::fs::write(
+            &path,
+            br#"{"audio":{"sample_rate":48000,"buffer_size":256,"low_latency_mode":true}}"#,
+        )
+        .unwrap();
+        let legacy = load_audio_at(&path).expect("legacy document must load");
+        assert_eq!(legacy.precount_bars, 1);
+        assert!(legacy.low_latency_mode);
+
+        // The count-in-only save clamps to the 0..=4 domain and keeps
+        // the sibling preferences untouched.
+        assert!(save_precount_bars_at(&path, 9));
+        let stored = load_audio_at(&path).expect("stored settings must load");
+        assert_eq!(stored.precount_bars, 4);
+        assert_eq!(stored.sample_rate, 48_000);
+        assert!(stored.low_latency_mode);
+
+        assert!(save_precount_bars_at(&path, 0));
+        assert_eq!(load_audio_at(&path).unwrap().precount_bars, 0);
+
+        // Out-of-domain values poison the whole block, mirroring the
+        // sample-rate/buffer validation (never partially applied).
+        let bad = AudioSettings {
+            precount_bars: 5,
+            ..stored
+        };
+        assert!(!save_audio_at(&path, &bad));
+        assert_eq!(load_audio_at(&path).unwrap().precount_bars, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn save_refuses_invalid_values_instead_of_poisoning_the_file() {
         let root = sandbox("refuse");
         let path = root.join("hirari-ui").join("project-path.json");
@@ -200,6 +274,7 @@ mod tests {
             buffer_size: 3,
             device_uid: String::new(),
             low_latency_mode: false,
+            precount_bars: 1,
         };
         assert!(!save_audio_at(&path, &bad));
         assert!(

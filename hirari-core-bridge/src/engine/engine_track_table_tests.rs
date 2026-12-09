@@ -237,6 +237,15 @@
     }
 
     #[test]
+    fn track_add_would_exceed_only_at_the_publication_cap() {
+        assert!(!track_add_would_exceed(0));
+        assert!(!track_add_would_exceed(MAX_ACTIVE_TRACKS - 1));
+        assert!(track_add_would_exceed(MAX_ACTIVE_TRACKS));
+        assert!(track_add_would_exceed(MAX_ACTIVE_TRACKS + 1));
+        assert_eq!(TRACK_LIMIT_CODE, "track_limit_exceeded");
+    }
+
+    #[test]
     fn ids_beyond_the_map_capacity_are_published_but_not_mapped() {
         let table = Table::new();
         let id = TRACK_MAP_LEN as u32 + 5;

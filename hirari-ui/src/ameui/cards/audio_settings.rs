@@ -5,6 +5,18 @@ use crate::ameui::*;
 /// state only advances on an accepted (`ok:true`) response; rejections
 /// surface as transport feedback and the next poll re-mirrors the
 /// engine's unchanged state.
+/// The stored count-in length, for save constructions that rewrite the
+/// whole audio-settings block: those must preserve the persisted
+/// preference (like the low-latency flag beside them) instead of
+/// resetting it to the struct default. Falls back to the live
+/// session state when nothing valid is stored yet.
+fn preserved_precount_bars(precount_state: &ame_ui::app::State<u32>) -> u32 {
+    crate::settings::load_audio().map_or_else(
+        || precount_state.get().min(4),
+        |stored| stored.precount_bars.min(4),
+    )
+}
+
 fn apply_external_sync(
     core: &HirariCore,
     protocol: u32,
@@ -46,6 +58,7 @@ impl HirariAmeApp {
         let rate_state = self.audio_buffer.clone();
         let rate_sample_rate = self.sample_rate.clone();
         let rate_status = self.status.clone();
+        let rate_precount = self.precount_bars.clone();
         let jack_manages_device = cfg!(target_os = "linux") && audio_ready;
         let rate_button = ButtonView::new(format!("{:.1} kHz", sample_rate / 1000.0))
             .action_id("audio.sample_rate_cycle")
@@ -76,6 +89,7 @@ impl HirariAmeApp {
                         device_uid,
                         low_latency_mode: crate::settings::load_audio()
                             .is_some_and(|stored| stored.low_latency_mode),
+                        precount_bars: preserved_precount_bars(&rate_precount),
                     });
                 } else {
                     rate_status.set("AUDIO CONFIG FAILED".to_owned());
@@ -85,6 +99,7 @@ impl HirariAmeApp {
         let buffer_state = self.audio_buffer.clone();
         let buffer_sample_rate = self.sample_rate.clone();
         let buffer_status = self.status.clone();
+        let buffer_precount = self.precount_bars.clone();
         let buffer_feedback = self.transport_feedback.clone();
         let buffer_button = ButtonView::new(format!("{audio_buffer} spl"))
             .action_id("audio.buffer_cycle")
@@ -110,6 +125,7 @@ impl HirariAmeApp {
                         device_uid,
                         low_latency_mode: crate::settings::load_audio()
                             .is_some_and(|stored| stored.low_latency_mode),
+                        precount_bars: preserved_precount_bars(&buffer_precount),
                     });
                 } else {
                     buffer_status.set("AUDIO CONFIG FAILED".to_owned());
@@ -158,6 +174,7 @@ impl HirariAmeApp {
         let use_buffer = self.audio_buffer.clone();
         let use_sample_rate = self.sample_rate.clone();
         let use_status = self.status.clone();
+        let use_precount = self.precount_bars.clone();
         let use_button = ButtonView::new("USE")
             .action_id("audio.device_select")
             .secondary()
@@ -186,6 +203,7 @@ impl HirariAmeApp {
                         device_uid: device.uid.clone(),
                         low_latency_mode: crate::settings::load_audio()
                             .is_some_and(|stored| stored.low_latency_mode),
+                        precount_bars: preserved_precount_bars(&use_precount),
                     });
                 } else {
                     use_status.set("DEVICE SELECTION FAILED".to_owned());
@@ -212,12 +230,22 @@ impl HirariAmeApp {
             .on_change(move |value| {
                 let bars = value.parse::<u32>().unwrap_or(1).clamp(0, 4);
                 precount_state.set(bars);
+                // Persist alongside the other audio preferences so the
+                // choice survives a restart (the transport adopts the
+                // stored value at record start).
+                crate::settings::save_precount_bars(bars);
             });
+        // The selector is offered unconditionally, but clicks only
+        // sound with the metronome on: say so when a count-in is armed
+        // with the click off (the record start auto-enables it and
+        // names it in the transport feedback).
+        let click_auto_enable_note = bars > 0 && !self.metronome_enabled.get();
 
         let low_latency_core = self.core.clone();
         let low_latency_state = self.low_latency_mode.clone();
         let low_latency_sample_rate = self.sample_rate.clone();
         let low_latency_buffer = self.audio_buffer.clone();
+        let low_latency_precount = self.precount_bars.clone();
         let low_latency_on = self.low_latency_mode.get();
         let low_latency_button = ButtonView::new("LOW LATENCY")
             .action_id("audio.low_latency_toggle")
@@ -247,6 +275,7 @@ impl HirariAmeApp {
                         buffer_size,
                         device_uid,
                         low_latency_mode: next,
+                        precount_bars: preserved_precount_bars(&low_latency_precount),
                     });
                 }
             });
@@ -350,6 +379,16 @@ impl HirariAmeApp {
             sync_enable_button.secondary()
         };
 
+        let mut countin_row = vec![
+            View::Caption("RECORD COUNT-IN".to_owned()),
+            View::from(precount_selector).frame(Some(160), Some(32)),
+        ];
+        if click_auto_enable_note {
+            countin_row.push(View::Caption("CLICK AUTO-ENABLES".to_owned()));
+        }
+        countin_row.push(View::Caption("LOW LATENCY".to_owned()));
+        countin_row.push(low_latency_button.into());
+
         let audio_card = View::Card(vec![
             View::HStack(vec![
                 icon("audio"),
@@ -366,12 +405,7 @@ impl HirariAmeApp {
                     self.io_latency_ms.get()
                 )),
             ]),
-            View::HStack(vec![
-                View::Caption("RECORD COUNT-IN".to_owned()),
-                View::from(precount_selector).frame(Some(160), Some(32)),
-                View::Caption("LOW LATENCY".to_owned()),
-                low_latency_button.into(),
-            ]),
+            View::HStack(countin_row),
             View::HStack(vec![
                 View::Caption("EXTERNAL SYNC".to_owned()),
                 sync_protocol_button.into(),

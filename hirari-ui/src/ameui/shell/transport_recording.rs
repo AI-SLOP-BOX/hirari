@@ -1,5 +1,65 @@
 use crate::ameui::*;
 
+/// Meter-true count-in span: how many beats of clicks run before a
+/// record start, and whether the timeline start cut it short.
+///
+/// The span covers `bars` measure segments ending at the playhead,
+/// measured between real measure starts (the ruler's meter map), so a
+/// bar of 3/4 counts 3 beats and a bar of 6/8 counts 3 quarter-note
+/// beats — never the old flat `bars * 4`. When the playhead sits
+/// mid-bar the final segment is partial (the count-in starts at that
+/// bar's downbeat); when the playhead sits exactly on a barline the
+/// final segment is the whole bar ending there. `truncated` is set
+/// when fewer than `bars` segments exist before the playhead, i.e.
+/// the walk clamped at the first measure instead of silently
+/// shortening the count-in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PrecountSpan {
+    beats: f64,
+    truncated: bool,
+}
+
+fn precount_span(measure_start_beats: &[f32], playhead_beat: f64, bars: u32) -> PrecountSpan {
+    if bars == 0 || !playhead_beat.is_finite() || playhead_beat <= 0.0 {
+        return PrecountSpan {
+            beats: 0.0,
+            truncated: false,
+        };
+    }
+    if measure_start_beats.is_empty() {
+        // No meter map at all: the pre-meter-map fallback (4/4 bars).
+        return PrecountSpan {
+            beats: f64::from(bars) * 4.0,
+            truncated: false,
+        };
+    }
+    // The segment ending at the playhead: the last measure start
+    // strictly before it (or the first start, when the playhead is in
+    // the opening bar). A playhead exactly on a barline therefore
+    // counts the bar that ends there as its final segment.
+    const EPSILON: f64 = 1e-6;
+    let end_index = measure_start_beats
+        .iter()
+        .rposition(|start| f64::from(*start) < playhead_beat - EPSILON)
+        .unwrap_or(0);
+    let available_segments = (end_index + 1) as u32;
+    let start_index = end_index + 1 - available_segments.min(bars) as usize;
+    let start_beat = f64::from(measure_start_beats[start_index.min(measure_start_beats.len() - 1)]);
+    PrecountSpan {
+        beats: (playhead_beat - start_beat).max(0.0),
+        truncated: available_segments < bars,
+    }
+}
+
+/// Whether a record start with a count-in must switch the click on.
+/// The count-in selector is offered unconditionally, but clicks only
+/// sound with the metronome enabled (engine-owned, persisted in the
+/// project document), so bars > 0 with the click off auto-enables it
+/// instead of silently recording without a count-in.
+fn should_auto_enable_metronome(precount_bars: u32, metronome_enabled: bool) -> bool {
+    precount_bars > 0 && !metronome_enabled
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn set_transport_feedback(&self, message: String) {
         self.transport_feedback.set(Some(message));
@@ -136,13 +196,63 @@ impl HirariAmeApp {
         let punching =
             core.is_loop_enabled() && cycle_start < cycle_end && core.get_playhead() < cycle_start;
         let playhead = core.get_playhead();
-        let precount_bars = self.precount_bars.get().min(4);
-        let precount_frames = if core.is_metronome_enabled() && precount_bars > 0 {
-            core.beats_to_samples(f64::from(precount_bars * 4))
+        // Adopt the persisted count-in length over the untouched
+        // launch default (1): the session State resets each launch,
+        // so the stored preference (written by the audio-settings
+        // selector) wins over that default here, at the one site that
+        // consumes it. A selector change persists immediately and
+        // moves the state off the default, so within a session this
+        // is a no-op and an explicit choice is never overridden.
+        let mut precount_bars = self.precount_bars.get().min(4);
+        if precount_bars == 1 {
+            if let Some(stored) = crate::settings::load_audio() {
+                let stored_bars = stored.precount_bars.min(4);
+                if stored_bars != precount_bars {
+                    self.precount_bars.set(stored_bars);
+                    precount_bars = stored_bars;
+                }
+            }
+        }
+        // Count-in with the click off used to silently become zero
+        // frames. The metronome toggle is engine-owned (and persisted
+        // with the project), so enable it for the count-in and verify
+        // by re-reading — `set_metronome_enabled` is void, the same
+        // checked pattern the transport metronome button uses. The
+        // click stays on afterwards; the start feedback names it.
+        let mut metronome_auto_enabled = false;
+        if should_auto_enable_metronome(precount_bars, core.is_metronome_enabled()) {
+            core.set_metronome_enabled(true);
+            metronome_auto_enabled = core.is_metronome_enabled();
+            if metronome_auto_enabled {
+                self.metronome_enabled.set(true);
+            } else {
+                log::warn!("count-in requested but the metronome could not be enabled");
+            }
+        }
+        let click_available = precount_bars == 0 || core.is_metronome_enabled();
+        // Meter-true span from the engine's live meter map (the same
+        // events the ruler mirror is built from), regenerated through
+        // the playhead so a stale/short mirror cannot shorten it.
+        let playhead_beat = core.samples_to_beats(playhead);
+        let measure_starts = arrangement_measure_starts(
+            &core.get_time_signature_events(),
+            (playhead_beat + f64::from(precount_bars) * 8.0 + 8.0).max(0.0) as f32,
+        );
+        let start_beats: Vec<f32> = measure_starts.iter().map(|start| start.beat).collect();
+        let span = precount_span(&start_beats, playhead_beat, precount_bars);
+        let requested_frames = if click_available && precount_bars > 0 {
+            core.beats_to_samples(span.beats)
         } else {
             0
         };
-        let precount_frames = precount_frames.min(playhead);
+        // Near the timeline start the count-in is shortened to what
+        // fits before beat zero (kept, but surfaced in the feedback
+        // below instead of silently).
+        let precount_truncated = precount_bars > 0
+            && click_available
+            && !punching
+            && (span.truncated || requested_frames > playhead);
+        let precount_frames = requested_frames.min(playhead);
         let track_count = routes.len();
         if punching {
             // Cycle punch: the pre-roll until the cycle start is consumed as
@@ -208,11 +318,20 @@ impl HirariAmeApp {
             }
         }
 
-        self.set_transport_feedback(format!(
+        let mut feedback = format!(
             "Recording {} {}",
             track_count,
             if track_count == 1 { "track" } else { "tracks" },
-        ));
+        );
+        if metronome_auto_enabled {
+            feedback.push_str(" · count-in click on (metronome was off)");
+        } else if precount_bars > 0 && !click_available {
+            feedback.push_str(" · no count-in (metronome unavailable)");
+        }
+        if precount_truncated {
+            feedback.push_str(" · count-in shortened (playhead near start)");
+        }
+        self.set_transport_feedback(feedback);
         self.recording_routes = Some(routes);
         self.recording_active.set(true);
         Ok(())
@@ -401,6 +520,12 @@ mod tests {
         assert!(!core.recording_preview_active());
         assert!(harness.choose_select_option(input, "1").unwrap());
 
+        // This test pins take placement at the record position, so
+        // hold the count-in at zero here (its meter span, truncation
+        // and click auto-enable are covered by the unit tests above);
+        // an enabled count-in would rewind the transport first.
+        harness.app().precount_bars.set(0);
+
         core.set_playhead(core.beats_to_samples(4.0));
         harness
             .app_mut()
@@ -516,6 +641,75 @@ mod tests {
         restored.sort();
         assert_eq!(restored, vec![vec![0], vec![1]]);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn precount_span_is_meter_true_for_three_four_and_six_eight() {
+        // 4/4 unchanged: one bar at beat 12 spans 4 beats, two span 8.
+        let four_four = [0.0f32, 4.0, 8.0, 12.0, 16.0];
+        assert_eq!(
+            precount_span(&four_four, 12.0, 1),
+            PrecountSpan {
+                beats: 4.0,
+                truncated: false
+            }
+        );
+        assert_eq!(precount_span(&four_four, 12.0, 2).beats, 8.0);
+        // 3/4: a bar is 3 beats, so the old bars*4 overcounted by a third.
+        let three_four = [0.0f32, 3.0, 6.0, 9.0, 12.0, 15.0];
+        assert_eq!(precount_span(&three_four, 12.0, 1).beats, 3.0);
+        assert_eq!(
+            precount_span(&three_four, 12.0, 2),
+            PrecountSpan {
+                beats: 6.0,
+                truncated: false
+            }
+        );
+        // 6/8: six eighth-note beats are 3 quarter-note beats per bar.
+        let six_eight = [0.0f32, 3.0, 6.0, 9.0, 12.0];
+        assert_eq!(precount_span(&six_eight, 12.0, 1).beats, 3.0);
+        assert_eq!(precount_span(&six_eight, 12.0, 4).beats, 12.0);
+        // A meter change inside the span: 4/4 bars then 3/4 at beat 8;
+        // two bars ending at beat 14 span the two real 3-beat bars,
+        // and two bars ending at the change span 4 + 3.
+        let changed = [0.0f32, 4.0, 8.0, 11.0, 14.0];
+        assert_eq!(precount_span(&changed, 14.0, 2).beats, 6.0);
+        assert_eq!(precount_span(&changed, 11.0, 2).beats, 7.0);
+        // Mid-bar playhead: the count-in starts at that bar's downbeat.
+        assert_eq!(precount_span(&four_four, 10.0, 1).beats, 2.0);
+        assert_eq!(precount_span(&four_four, 10.0, 2).beats, 6.0);
+        // No count-in requested, at the origin, or without a meter map.
+        assert_eq!(precount_span(&four_four, 12.0, 0).beats, 0.0);
+        assert_eq!(precount_span(&four_four, 0.0, 2).beats, 0.0);
+        assert_eq!(precount_span(&[], 12.0, 2).beats, 8.0);
+    }
+
+    #[test]
+    fn precount_span_reports_truncation_at_the_timeline_start() {
+        let three_four = [0.0f32, 3.0, 6.0, 9.0];
+        // Two bars requested at the second barline: only one bar fits.
+        assert_eq!(
+            precount_span(&three_four, 3.0, 2),
+            PrecountSpan {
+                beats: 3.0,
+                truncated: true
+            }
+        );
+        // Exactly enough bars before the playhead is not truncated.
+        assert!(!precount_span(&three_four, 3.0, 1).truncated);
+        assert!(!precount_span(&three_four, 6.0, 2).truncated);
+    }
+
+    #[test]
+    fn count_in_auto_enables_the_click_only_when_bars_requested_and_off() {
+        assert!(should_auto_enable_metronome(1, false));
+        assert!(should_auto_enable_metronome(4, false));
+        assert!(
+            !should_auto_enable_metronome(0, false),
+            "no count-in, no click"
+        );
+        assert!(!should_auto_enable_metronome(2, true), "click already on");
+        assert!(!should_auto_enable_metronome(0, true));
     }
 
     #[test]

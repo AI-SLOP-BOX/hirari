@@ -1,9 +1,68 @@
+/// Named diagnostic for a track add refused at the publication cap
+/// (`MAX_ACTIVE_TRACKS`): tracks beyond the cap exist in the graph but
+/// publication never reaches them, so they would never sound. Pure in
+/// the live count so the refusal is unit-testable without seeding a
+/// full 256-track project.
+fn track_limit_diagnostic_json(live_count: usize, t_type: u32) -> Option<String> {
+    if !crate::engine_track_table::track_add_would_exceed(live_count) {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "ok": false,
+            "code": crate::engine_track_table::TRACK_LIMIT_CODE,
+            "track_type": t_type,
+            "live_tracks": live_count,
+            "max_tracks": crate::engine_track_table::MAX_ACTIVE_TRACKS,
+            "retryable": false,
+        })
+        .to_string(),
+    )
+}
+
 impl HirariCore {
+    /// Live graph size as the layout publishes it (top-level array, or
+    /// a `tracks` array object). `None` when no engine/layout is
+    /// available, in which case adds keep their existing failure path
+    /// (the engine call returns 0) instead of a cap refusal.
+    fn live_track_count(&self) -> Option<usize> {
+        let layout = self.get_project_layout_json();
+        let value: serde_json::Value = serde_json::from_str(&layout).ok()?;
+        match &value {
+            serde_json::Value::Array(tracks) => Some(tracks.len()),
+            serde_json::Value::Object(object) => object
+                .get("tracks")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            _ => None,
+        }
+    }
+
+    /// Whether one more track would exceed the publication cap,
+    /// checked against the live count at this bridge boundary.
+    fn track_add_at_cap(&self) -> bool {
+        self.live_track_count()
+            .is_some_and(crate::engine_track_table::track_add_would_exceed)
+    }
+
     /// Track type codes are part of the native bridge contract. Keep the
     /// legacy numeric entry point for ABI compatibility, but reject unknown
     /// values before they reach the engine and expose named helpers below.
     pub fn add_track(&self, t_type: u32) -> u32 {
         if t_type > 5 {
+            return 0;
+        }
+        // Refuse at the cap instead of creating a track publication
+        // can never reach (it would exist but never sound). The
+        // diagnostic variant reports the named `track_limit_exceeded`
+        // code; this plain path warns and returns the usual 0.
+        let live_count = self.live_track_count();
+        if live_count.is_some_and(crate::engine_track_table::track_add_would_exceed) {
+            log::warn!(
+                "track add refused at cap: {} live tracks (max {})",
+                live_count.unwrap_or_default(),
+                crate::engine_track_table::MAX_ACTIVE_TRACKS
+            );
             return 0;
         }
         let id = self.engine_opt().map_or(0, |e| e.add_track(t_type));
@@ -360,6 +419,11 @@ impl HirariCore {
                 .retryable(true),
             )
             .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned());
+        }
+        if let Some(live_count) = self.live_track_count() {
+            if let Some(diagnostic) = track_limit_diagnostic_json(live_count, t_type) {
+                return diagnostic;
+            }
         }
         let track_id = self.add_track(t_type);
         if track_id != 0 {
@@ -923,6 +987,15 @@ impl HirariCore {
         self.reset_markers();
     }
     pub fn duplicate_track(&self, id: u32) -> u32 {
+        // Duplication is a track add too: refuse at the cap rather
+        // than create a copy publication can never reach.
+        if self.track_add_at_cap() {
+            log::warn!(
+                "track duplication refused at cap: max {} live tracks",
+                crate::engine_track_table::MAX_ACTIVE_TRACKS
+            );
+            return 0;
+        }
         self.engine_opt().map_or(0, |e| e.duplicate_track(id))
     }
 
@@ -940,6 +1013,19 @@ impl HirariCore {
         let Some(engine) = self.engine_opt() else {
             return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
         };
+        if let Some(live_count) = self.live_track_count() {
+            if crate::engine_track_table::track_add_would_exceed(live_count) {
+                return serde_json::json!({
+                    "ok": false,
+                    "code": crate::engine_track_table::TRACK_LIMIT_CODE,
+                    "source_track_id": id,
+                    "live_tracks": live_count,
+                    "max_tracks": crate::engine_track_table::MAX_ACTIVE_TRACKS,
+                    "retryable": false,
+                })
+                .to_string();
+            }
+        }
         let new_id = engine.duplicate_track(id);
         if new_id != 0 {
             return format!("{{\"ok\":true,\"source_track_id\":{id},\"track_id\":{new_id}}}");
@@ -1076,6 +1162,56 @@ mod new_project_poison_recovery_tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn track_limit_diagnostic_names_the_cap_only_at_the_cap() {
+        use super::track_limit_diagnostic_json;
+        // Below the cap there is no refusal.
+        assert!(track_limit_diagnostic_json(0, 0).is_none());
+        assert!(track_limit_diagnostic_json(
+            crate::engine_track_table::MAX_ACTIVE_TRACKS - 1,
+            0
+        )
+        .is_none());
+        // At (and beyond) the cap the refusal is the named diagnostic,
+        // carrying the live/max counts — never a silent 0 or a track
+        // that exists but publication can never reach.
+        for live in [
+            crate::engine_track_table::MAX_ACTIVE_TRACKS,
+            crate::engine_track_table::MAX_ACTIVE_TRACKS + 1,
+        ] {
+            let diagnostic = track_limit_diagnostic_json(live, 1)
+                .expect("at-cap add must produce the named diagnostic");
+            let value: serde_json::Value =
+                serde_json::from_str(&diagnostic).expect("diagnostic must be JSON");
+            assert_eq!(value["ok"], false);
+            assert_eq!(
+                value["code"],
+                crate::engine_track_table::TRACK_LIMIT_CODE
+            );
+            assert_eq!(value["code"], "track_limit_exceeded");
+            assert_eq!(value["live_tracks"], live);
+            assert_eq!(
+                value["max_tracks"],
+                crate::engine_track_table::MAX_ACTIVE_TRACKS
+            );
+        }
+    }
+
+    #[test]
+    fn add_track_diagnostic_below_cap_still_creates() {
+        // Seeding a full 256-track graph to hit the refusal end-to-end
+        // is disproportionate; the at-cap refusal is covered by the
+        // pure diagnostic test above against the same predicate and
+        // code the boundary consumes. This pins the below-cap path.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let diagnostic = core.add_track_diagnostic_json(0);
+        let value: serde_json::Value =
+            serde_json::from_str(&diagnostic).expect("diagnostic must be JSON");
+        assert_eq!(value["ok"], true, "below-cap add must succeed: {diagnostic}");
+        assert_ne!(value["track_id"].as_u64(), Some(0));
     }
 
     #[test]
