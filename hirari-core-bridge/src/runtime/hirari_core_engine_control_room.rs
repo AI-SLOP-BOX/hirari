@@ -632,4 +632,584 @@ impl HirariCore {
         }
         serde_json::json!({"code":"plugin_preset_load_failed","retryable":false,"track_id":track_id,"plugin_index":plugin_index}).to_string()
     }
+
+    // ------------------------------------------------------------------
+    // Whole-track presets: save / list / apply a track's insert chain
+    // (built-in plugin types, bypass flags, normalized parameter values)
+    // plus strip settings (volume, pan, mute, solo) as a named JSON file
+    // in the track-presets directory. The file format and directory
+    // conventions live in `support::templates` next to `TrackDef`.
+    //
+    // Capture scope truth: sandbox (third-party) slots ride the document
+    // as `u32::MAX` plugin types with separate state paths, so they are
+    // recorded as-is but cannot be recreated by `add_plugin` — applying
+    // such a preset fails by code and rolls back (see below). Sends,
+    // automation, regions, and the track name are not captured; the
+    // target keeps its own name and routing.
+    // ------------------------------------------------------------------
+
+    /// Saves the current chain + strip settings of `track_id` as a named
+    /// track preset in the default track-presets directory. An empty
+    /// `name` defaults to the track's own name.
+    pub fn save_track_preset_json(&self, track_id: u32, name: &str) -> String {
+        match crate::templates::ensure_track_presets_dir() {
+            Some(dir) => self.save_track_preset_json_in_dir(track_id, name, &dir.to_string_lossy()),
+            None => "{\"code\":\"track_preset_dir_unavailable\",\"retryable\":true}".to_owned(),
+        }
+    }
+
+    /// Directory-explicit twin of [`Self::save_track_preset_json`] (the
+    /// test and embedding seam; the file format is identical).
+    pub fn save_track_preset_json_in_dir(&self, track_id: u32, name: &str, dir: &str) -> String {
+        if track_id == 0 || name.contains('\0') {
+            return serde_json::json!({"code":"invalid_track_preset_target","retryable":false})
+                .to_string();
+        }
+        if self.engine_none() {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        }
+        let document =
+            match self.project_document_snapshot_v2("Track Preset Capture", self.get_tempo()) {
+                Ok(document) => document,
+                Err(error) => {
+                    return serde_json::json!({
+                        "code": "track_preset_capture_failed",
+                        "retryable": true,
+                        "message": error.to_string(),
+                    })
+                    .to_string();
+                }
+            };
+        let Some(track) = document.tracks.iter().find(|track| track.id == track_id) else {
+            return serde_json::json!({
+                "code": "track_not_found",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string();
+        };
+        let preset_name = if name.trim().is_empty() {
+            track.name.trim().to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        if !crate::templates::track_preset_name_is_valid(&preset_name) {
+            return serde_json::json!({
+                "code": "invalid_track_preset_name",
+                "retryable": false,
+                "name": preset_name,
+            })
+            .to_string();
+        }
+        let preset = crate::templates::TrackPresetFile {
+            format: crate::templates::TRACK_PRESET_FORMAT.to_owned(),
+            version: crate::templates::TRACK_PRESET_VERSION,
+            name: preset_name,
+            source_track_name: track.name.clone(),
+            track_kind: crate::templates::normalize_track_preset_kind(&track.track_type),
+            volume: track.volume,
+            pan: track.pan,
+            muted: track.muted,
+            solo: track.solo,
+            plugins: track
+                .plugin_types
+                .iter()
+                .enumerate()
+                .map(|(index, plugin_type)| crate::templates::TrackPresetPlugin {
+                    plugin_type: *plugin_type,
+                    bypassed: track.plugin_bypasses.get(index).copied().unwrap_or(false),
+                    parameters: track
+                        .plugin_parameter_values
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        };
+        let kind = preset.track_kind.clone();
+        let plugin_count = preset.plugins.len();
+        let preset_name = preset.name.clone();
+        let source_track_name = preset.source_track_name.clone();
+        match crate::templates::save_track_preset_file(std::path::Path::new(dir), &preset) {
+            Ok(path) => serde_json::json!({
+                "ok": true,
+                "operation": "save_track_preset",
+                "track_id": track_id,
+                "name": preset_name,
+                "kind": kind,
+                "path": path.to_string_lossy(),
+                "plugin_count": plugin_count,
+                "source_track_name": source_track_name,
+            })
+            .to_string(),
+            Err(error) => serde_json::json!({
+                "code": "track_preset_save_failed",
+                "retryable": false,
+                "message": error.to_string(),
+            })
+            .to_string(),
+        }
+    }
+
+    /// Lists the loadable track presets in the default track-presets
+    /// directory (`name`, `kind`, `path`, `plugin_count`,
+    /// `source_track_name` per entry). A missing directory lists empty.
+    pub fn list_track_presets_json(&self) -> String {
+        match crate::templates::track_presets_dir() {
+            Some(dir) => self.list_track_presets_json_in_dir(&dir.to_string_lossy()),
+            None => "{\"ok\":false,\"code\":\"track_preset_dir_unavailable\",\"retryable\":true}"
+                .to_owned(),
+        }
+    }
+
+    /// Directory-explicit twin of [`Self::list_track_presets_json`].
+    pub fn list_track_presets_json_in_dir(&self, dir: &str) -> String {
+        let presets: Vec<serde_json::Value> =
+            crate::templates::list_track_preset_entries(std::path::Path::new(dir))
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "name": entry.name,
+                        "kind": entry.kind,
+                        "path": entry.path.to_string_lossy(),
+                        "plugin_count": entry.plugin_count,
+                        "source_track_name": entry.source_track_name,
+                    })
+                })
+                .collect();
+        serde_json::json!({
+            "ok": true,
+            "operation": "list_track_presets",
+            "dir": dir,
+            "presets": presets,
+        })
+        .to_string()
+    }
+
+    /// Applies the preset named by `name_or_path` (a preset file path, or
+    /// a preset name in the default track-presets directory) to
+    /// `track_id`: the target's chain is replaced by the preset's chain
+    /// and its strip settings are set from the preset, as ONE native undo
+    /// transaction (`Apply Track Preset`). A preset whose kind does not
+    /// match the target track's kind is refused by code before anything
+    /// is mutated.
+    pub fn apply_track_preset_json(&self, track_id: u32, name_or_path: &str) -> String {
+        self.apply_track_preset_in_dir(
+            track_id,
+            name_or_path,
+            crate::templates::track_presets_dir().as_deref(),
+        )
+    }
+
+    /// Directory-explicit twin of [`Self::apply_track_preset_json`].
+    pub fn apply_track_preset_json_in_dir(
+        &self,
+        track_id: u32,
+        name_or_path: &str,
+        dir: &str,
+    ) -> String {
+        self.apply_track_preset_in_dir(track_id, name_or_path, Some(std::path::Path::new(dir)))
+    }
+
+    fn apply_track_preset_in_dir(
+        &self,
+        track_id: u32,
+        name_or_path: &str,
+        dir: Option<&std::path::Path>,
+    ) -> String {
+        if track_id == 0 || name_or_path.trim().is_empty() || name_or_path.contains('\0') {
+            return serde_json::json!({"code":"invalid_track_preset_target","retryable":false})
+                .to_string();
+        }
+        // Resolve the preset file first: an existing path wins, a bare
+        // name resolves inside the presets directory.
+        let resolved = if std::path::Path::new(name_or_path.trim()).is_file() {
+            Some(std::path::PathBuf::from(name_or_path.trim()))
+        } else {
+            match dir {
+                Some(dir) => crate::templates::resolve_track_preset_path(dir, name_or_path),
+                None => None,
+            }
+        };
+        let Some(path) = resolved else {
+            return serde_json::json!({
+                "code": "track_preset_not_found",
+                "retryable": false,
+                "name_or_path": name_or_path,
+            })
+            .to_string();
+        };
+        let preset = match crate::templates::load_track_preset_file(&path) {
+            Ok(preset) => preset,
+            Err(error) => {
+                return serde_json::json!({
+                    "code": "track_preset_invalid",
+                    "retryable": false,
+                    "path": path.to_string_lossy(),
+                    "message": error.to_string(),
+                })
+                .to_string();
+            }
+        };
+        if self.engine_none() {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        }
+        let document =
+            match self.project_document_snapshot_v2("Track Preset Apply", self.get_tempo()) {
+                Ok(document) => document,
+                Err(error) => {
+                    return serde_json::json!({
+                        "code": "track_preset_capture_failed",
+                        "retryable": true,
+                        "message": error.to_string(),
+                    })
+                    .to_string();
+                }
+            };
+        let Some(target) = document.tracks.iter().find(|track| track.id == track_id) else {
+            return serde_json::json!({
+                "code": "track_not_found",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string();
+        };
+        let track_kind = crate::templates::normalize_track_preset_kind(&target.track_type);
+        let preset_kind = crate::templates::normalize_track_preset_kind(&preset.track_kind);
+        if !preset_kind.eq_ignore_ascii_case(&track_kind) {
+            return serde_json::json!({
+                "code": "track_preset_kind_mismatch",
+                "retryable": false,
+                "track_id": track_id,
+                "preset_kind": preset_kind,
+                "track_kind": track_kind,
+            })
+            .to_string();
+        }
+        let existing_count = target.plugin_types.len();
+        let plugin_count = preset.plugins.len();
+        // One native undo transaction around the whole replacement: the
+        // native manager groups every recorded op between begin/end into
+        // a single `Apply Track Preset` step (the dynamics-assistant
+        // precedent above), and abort rolls the chain back. Core-side
+        // mapping remaps from remove_plugin are not part of the native
+        // rollback; they follow the slots the remove actually performed.
+        self.begin_undo_transaction("Apply Track Preset");
+        let mut applied = true;
+        for _ in 0..existing_count {
+            if !self.remove_plugin(track_id, 0) {
+                applied = false;
+                break;
+            }
+        }
+        if applied {
+            for (index, plugin) in preset.plugins.iter().enumerate() {
+                let index = index as u32;
+                if !self.add_plugin(track_id, plugin.plugin_type) {
+                    applied = false;
+                    break;
+                }
+                let parameter_ids = self.get_plugin_parameter_ids(track_id, index);
+                for (position, value) in plugin.parameters.iter().enumerate() {
+                    let parameter_id = parameter_ids
+                        .get(position)
+                        .copied()
+                        .unwrap_or(position as u32);
+                    if !self.set_plugin_parameter(track_id, index, parameter_id, *value) {
+                        applied = false;
+                        break;
+                    }
+                }
+                if !applied {
+                    break;
+                }
+                if !self.set_plugin_bypass(track_id, index, plugin.bypassed) {
+                    applied = false;
+                    break;
+                }
+            }
+        }
+        if applied {
+            self.set_track_fader(track_id, preset.volume);
+            self.set_track_pan(track_id, preset.pan);
+            self.set_mute(track_id, preset.muted);
+            self.set_solo(track_id, preset.solo);
+        }
+        if !applied {
+            let _ = self.abort_undo_transaction();
+            return serde_json::json!({
+                "code": "track_preset_apply_failed",
+                "retryable": false,
+                "track_id": track_id,
+                "name": preset.name,
+            })
+            .to_string();
+        }
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return serde_json::json!({
+                "code": "track_preset_apply_failed",
+                "retryable": true,
+                "track_id": track_id,
+                "name": preset.name,
+                "message": "the apply undo transaction could not be committed; the change was rolled back",
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "apply_track_preset",
+            "track_id": track_id,
+            "name": preset.name,
+            "kind": preset_kind,
+            "path": path.to_string_lossy(),
+            "plugin_count": plugin_count,
+        })
+        .to_string()
+    }
+}
+
+#[cfg(test)]
+mod track_preset_tests {
+    use super::*;
+
+    fn preset_temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-track-preset-core-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("preset fixture dir");
+        dir
+    }
+
+    fn document_track(core: &crate::HirariCore, track_id: u32) -> crate::project::ProjectTrack {
+        let document = core
+            .project_document_snapshot_v2("Track Preset Test", core.get_tempo())
+            .expect("document snapshot must succeed");
+        document
+            .tracks
+            .into_iter()
+            .find(|track| track.id == track_id)
+            .expect("track must be in the document snapshot")
+    }
+
+    fn parse(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap_or_else(|error| panic!("{json} must parse: {error}"))
+    }
+
+    /// Seeds a source track (compressor with two non-default parameters,
+    /// a bypassed reverb, non-default strip) in `core` and saves it as
+    /// preset `VocalChain` into `dir`. Returns the source track id.
+    fn seed_and_save(core: &crate::HirariCore, dir: &std::path::Path) -> u32 {
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.set_track_name(source, "Source Vox"));
+        assert!(core.add_plugin(source, 1), "compressor must add");
+        assert!(core.add_plugin(source, 7), "reverb must add");
+        assert!(core.set_plugin_parameter(source, 0, 0, 0.25));
+        assert!(core.set_plugin_parameter(source, 0, 1, 0.6));
+        assert!(core.set_plugin_bypass(source, 1, true));
+        core.set_track_fader(source, 0.42);
+        core.set_track_pan(source, -0.3);
+        core.set_mute(source, true);
+
+        let saved = parse(&core.save_track_preset_json_in_dir(
+            source,
+            "VocalChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(saved["ok"], true, "save must succeed: {saved}");
+        assert_eq!(saved["name"], "VocalChain");
+        assert_eq!(saved["kind"], "Audio");
+        assert_eq!(saved["plugin_count"], 2);
+        assert!(
+            dir.join("VocalChain.trackpreset").is_file(),
+            "the preset file must be written"
+        );
+        source
+    }
+
+    #[test]
+    fn save_apply_roundtrip_replaces_chain_and_strip_as_one_undo_step() {
+        let dir = preset_temp_dir("roundtrip");
+        let source_core = crate::HirariCore::new_offline().expect("offline core");
+        seed_and_save(&source_core, &dir);
+
+        // A fresh core proves the preset file itself carries the chain:
+        // nothing is shared with the capturing core.
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let target = core.add_audio_track();
+        assert_ne!(target, 0);
+        assert!(core.set_track_name(target, "Target Vox"));
+        // Pre-existing chain the apply must replace, not append to.
+        assert!(core.add_plugin(target, 2), "gate must add as the old chain");
+
+        let depth_before = core.undo_depth();
+        let applied = parse(&core.apply_track_preset_json_in_dir(
+            target,
+            "VocalChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(applied["ok"], true, "apply must succeed: {applied}");
+        assert_eq!(applied["name"], "VocalChain");
+        assert_eq!(applied["plugin_count"], 2);
+
+        let after = document_track(&core, target);
+        assert_eq!(
+            after.plugin_types,
+            vec![1, 7],
+            "the preset chain must replace the old chain: {:?}",
+            after.plugin_types
+        );
+        assert_eq!(after.plugin_bypasses, vec![false, true]);
+        let parameters = after
+            .plugin_parameter_values
+            .first()
+            .expect("compressor parameters must persist");
+        assert!(
+            parameters
+                .first()
+                .is_some_and(|value| (value - 0.25).abs() < 1e-4),
+            "parameter 0 must round-trip: {parameters:?}"
+        );
+        assert!(
+            parameters
+                .get(1)
+                .is_some_and(|value| (value - 0.6).abs() < 1e-4),
+            "parameter 1 must round-trip: {parameters:?}"
+        );
+        assert!(
+            (after.volume - 0.42).abs() < 1e-4,
+            "fader must apply: {}",
+            after.volume
+        );
+        assert!(
+            (after.pan + 0.3).abs() < 1e-4,
+            "pan must apply: {}",
+            after.pan
+        );
+        assert!(after.muted, "mute is part of the captured strip settings");
+
+        // Exactly one undo step covers the whole replacement, and one
+        // undo restores the pre-apply chain.
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "apply must record exactly one undo step"
+        );
+        core.undo();
+        let undone = document_track(&core, target);
+        assert_eq!(
+            undone.plugin_types,
+            vec![2],
+            "one undo must restore the pre-apply chain: {:?}",
+            undone.plugin_types
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refuses_kind_mismatch_missing_and_corrupt_presets_by_code() {
+        let dir = preset_temp_dir("refusals");
+        let source_core = crate::HirariCore::new_offline().expect("offline core");
+        seed_and_save(&source_core, &dir);
+
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let instrument = core.add_instrument_track();
+        assert_ne!(instrument, 0);
+
+        let mismatch = parse(&core.apply_track_preset_json_in_dir(
+            instrument,
+            "VocalChain",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(mismatch["code"], "track_preset_kind_mismatch", "{mismatch}");
+        assert_eq!(mismatch["preset_kind"], "Audio");
+        assert_eq!(mismatch["track_kind"], "Instrument");
+        assert!(
+            document_track(&core, instrument).plugin_types.is_empty(),
+            "a refused apply must not touch the target chain"
+        );
+
+        let missing = parse(&core.apply_track_preset_json_in_dir(
+            instrument,
+            "NoSuchPreset",
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(missing["code"], "track_preset_not_found", "{missing}");
+
+        let corrupt = dir.join("Corrupt.trackpreset");
+        std::fs::write(&corrupt, b"not a preset").unwrap();
+        let invalid = parse(&core.apply_track_preset_json_in_dir(
+            instrument,
+            corrupt.to_str().unwrap(),
+            &dir.to_string_lossy(),
+        ));
+        assert_eq!(invalid["code"], "track_preset_invalid", "{invalid}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_unknown_tracks_and_bad_names_and_empty_name_defaults() {
+        let dir = preset_temp_dir("save-refusals");
+        let core = crate::HirariCore::new_offline().expect("offline core");
+
+        let unknown =
+            parse(&core.save_track_preset_json_in_dir(999_999, "X", &dir.to_string_lossy()));
+        assert_eq!(unknown["code"], "track_not_found", "{unknown}");
+
+        let zero = parse(&core.save_track_preset_json_in_dir(0, "X", &dir.to_string_lossy()));
+        assert_eq!(zero["code"], "invalid_track_preset_target", "{zero}");
+
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "Defaults"));
+        let traversal =
+            parse(&core.save_track_preset_json_in_dir(track, "../escape", &dir.to_string_lossy()));
+        assert_eq!(
+            traversal["code"], "invalid_track_preset_name",
+            "{traversal}"
+        );
+
+        // Empty name defaults to the track name.
+        let defaulted =
+            parse(&core.save_track_preset_json_in_dir(track, "", &dir.to_string_lossy()));
+        assert_eq!(defaulted["ok"], true, "{defaulted}");
+        assert_eq!(defaulted["name"], "Defaults");
+        assert!(dir.join("Defaults.trackpreset").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_parses_saved_presets_and_empty_dirs() {
+        let dir = preset_temp_dir("list");
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        seed_and_save(&core, &dir);
+
+        let listed = parse(&core.list_track_presets_json_in_dir(&dir.to_string_lossy()));
+        assert_eq!(listed["ok"], true, "{listed}");
+        let presets = listed["presets"].as_array().expect("presets array");
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0]["name"], "VocalChain");
+        assert_eq!(presets[0]["kind"], "Audio");
+        assert_eq!(presets[0]["plugin_count"], 2);
+        assert_eq!(presets[0]["source_track_name"], "Source Vox");
+        assert!(presets[0]["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("VocalChain.trackpreset")));
+
+        let empty =
+            parse(&core.list_track_presets_json_in_dir(&dir.join("missing").to_string_lossy()));
+        assert_eq!(empty["ok"], true, "{empty}");
+        assert_eq!(empty["presets"].as_array().expect("presets array").len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

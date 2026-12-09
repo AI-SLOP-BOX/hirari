@@ -30,6 +30,7 @@ mod step_seq_card;
 mod synth_card;
 mod tempo_card;
 mod timeline;
+mod track_presets_card;
 mod transport;
 mod video_card;
 
