@@ -30,6 +30,157 @@ fn export_queue_run_with<R>(f: impl FnOnce(&mut Option<ExportQueueRun>) -> R) ->
     EXPORT_QUEUE_RUN.with(|slot| f(&mut slot.borrow_mut()))
 }
 
+/// One encoder-format stems batch in its settle-encode phase: the
+/// batch itself rendered PCM16 WAV stems (format 0, which core names
+/// `.wav` regardless and validates as WAV), and each published WAV is
+/// encoded to the chosen codec one per poll tick once the batch
+/// completes. Armed at `stem_batch_prepare` time with the codec +
+/// lossy bitrate; seeded with the batch's WAV outputs at Complete.
+/// Same thread-local/keyed-by-core rationale as `ExportQueueRun`; no
+/// app-struct field (see `ameui/mod.rs`, untouched by this change).
+struct StemEncodeRun {
+    core_ptr: usize,
+    codec: &'static str,
+    extension: &'static str,
+    bitrate_kbps: u32,
+    /// WAV stems still to encode, front first.
+    pending: std::collections::VecDeque<std::path::PathBuf>,
+    total: usize,
+    encoded: usize,
+}
+
+thread_local! {
+    static STEM_ENCODE_RUN: std::cell::RefCell<Option<StemEncodeRun>> =
+        std::cell::RefCell::new(None);
+}
+
+fn stem_encode_run_with<R>(f: impl FnOnce(&mut Option<StemEncodeRun>) -> R) -> R {
+    STEM_ENCODE_RUN.with(|slot| f(&mut slot.borrow_mut()))
+}
+
+fn arm_stem_encode_run(
+    core_ptr: usize,
+    codec: &'static str,
+    extension: &'static str,
+    bitrate_kbps: u32,
+) {
+    stem_encode_run_with(|slot| {
+        *slot = Some(StemEncodeRun {
+            core_ptr,
+            codec,
+            extension,
+            bitrate_kbps,
+            pending: std::collections::VecDeque::new(),
+            total: 0,
+            encoded: 0,
+        });
+    });
+}
+
+/// Clears the encode run for `core_ptr` only, so a stale context from
+/// an abandoned app on the same thread can never drive a different
+/// core (and clearing for one core never drops another's run).
+fn clear_stem_encode_run(core_ptr: usize) {
+    stem_encode_run_with(|slot| {
+        if slot.as_ref().is_some_and(|run| run.core_ptr == core_ptr) {
+            *slot = None;
+        }
+    });
+}
+
+fn stem_encode_pending_for(core_ptr: usize) -> bool {
+    stem_encode_run_with(|slot| {
+        slot.as_ref()
+            .is_some_and(|run| run.core_ptr == core_ptr && !run.pending.is_empty())
+    })
+}
+
+/// Seeds an armed encode run with the completed batch's WAV outputs.
+/// Returns false when no run is armed for this core (WAV-family
+/// batch) or the batch published nothing.
+fn seed_stem_encode_run(core_ptr: usize, outputs: Vec<std::path::PathBuf>) -> bool {
+    if outputs.is_empty() {
+        return false;
+    }
+    stem_encode_run_with(|slot| {
+        let Some(run) = slot.as_mut() else {
+            return false;
+        };
+        if run.core_ptr != core_ptr {
+            return false;
+        }
+        run.total = outputs.len();
+        run.encoded = 0;
+        run.pending = outputs.into_iter().collect();
+        true
+    })
+}
+
+/// Display name for one stem WAV in encode captions (the track's
+/// file stem; the `.wav` extension is the batch's, not the stem's).
+fn stem_encode_name(wav: &std::path::Path) -> String {
+    wav.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| wav.display().to_string())
+}
+
+/// Codec destination for one stem WAV: extension swapped to the
+/// codec's, suffixing `_2`, `_3`, … (queue naming) while the path is
+/// taken — the encode wrapper writes the destination directly, so
+/// the collision choice happens here, before calling it. `exists`
+/// is the pure-helper seam for tests.
+fn stem_encode_destination_with(
+    wav: &std::path::Path,
+    extension: &str,
+    mut exists: impl FnMut(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    let stem = stem_encode_name(wav);
+    let parent = wav.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let mut candidate = parent.join(format!("{stem}.{extension}"));
+    let mut suffix = 2usize;
+    while exists(&candidate) {
+        candidate = parent.join(format!("{stem}_{suffix}.{extension}"));
+        suffix += 1;
+    }
+    candidate
+}
+
+fn stem_encode_destination(wav: &std::path::Path, extension: &str) -> std::path::PathBuf {
+    stem_encode_destination_with(wav, extension, |path| {
+        std::fs::symlink_metadata(path).is_ok()
+    })
+}
+
+fn stem_encode_progress_caption(index: usize, total: usize, wav: &std::path::Path) -> String {
+    format!("Encoding stem {index}/{total} · {}", stem_encode_name(wav))
+}
+
+fn stem_encode_failure_caption(wav: &std::path::Path, detail: &str) -> String {
+    format!("Stem encode failed for {}: {detail}", stem_encode_name(wav))
+}
+
+/// Pure ffmpeg-gate decision over one `export_ffmpeg_gate_json`
+/// document: `None` when the gate passes, else the failure detail
+/// (error, else code, else the ffmpeg-required fallback). Malformed
+/// documents fail as the fallback rather than passing silently.
+fn ffmpeg_gate_failure_detail(document: &str) -> Option<String> {
+    let gate: serde_json::Value = serde_json::from_str(document).unwrap_or_default();
+    if gate["ok"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    Some(
+        gate["error"]
+            .as_str()
+            .or_else(|| gate["code"].as_str())
+            .unwrap_or("ffmpeg is required for this export format")
+            .to_owned(),
+    )
+}
+
+fn ffmpeg_gate_failure(core: &HirariCore, codec: &str) -> Option<String> {
+    ffmpeg_gate_failure_detail(&core.export_ffmpeg_gate_json(codec))
+}
+
 /// Scratch WAV for one single (non-queue) FLAC/AIFF/MP3/AAC export:
 /// unique hidden file beside the chosen destination, mirroring the
 /// bridge queue's scratch naming. The bounce renders PCM16 here;
@@ -301,12 +452,119 @@ impl HirariAmeApp {
                 .set("The output folder must be valid UTF-8".to_owned());
             return;
         };
-        let prepared = core.stem_batch_prepare(directory, format, &[], tail, false, true);
+        let core_ptr = core as *const HirariCore as usize;
+        // A fresh batch supersedes any stale encode context for this
+        // core (keyed address reuse / an earlier aborted batch).
+        clear_stem_encode_run(core_ptr);
+        // Encoder formats (4-7) render the stem batch at PCM16 WAV
+        // (format 0: core names stems `.wav` regardless of the batch
+        // format and settle validates WAV), then each stem WAV is
+        // encoded to the chosen codec at batch Complete. ffmpeg gates
+        // BEFORE the batch so an absent ffmpeg fails explicitly
+        // instead of after a wasted render (queue / single parity);
+        // WAV-family codes 0-3 keep today's exact path.
+        let encoder = single_export_codec(format);
+        if let Some((codec, _)) = encoder {
+            if let Some(detail) = ffmpeg_gate_failure(core, codec) {
+                self.render_caption
+                    .set(format!("Stem export failed: {detail}"));
+                return;
+            }
+        }
+        let prepare_format = if encoder.is_some() { 0 } else { format };
+        let prepared = core.stem_batch_prepare(directory, prepare_format, &[], tail, false, true);
         if let Some(reason) = prepare_rejected(&prepared) {
             self.render_caption.set(reason);
         } else {
+            if let Some((codec, extension)) = encoder {
+                let bitrate = crate::ameui::cards::queue_lossy_bitrate(core_ptr, format);
+                arm_stem_encode_run(core_ptr, codec, extension, u32::from(bitrate));
+            }
             self.queue_next_stem(core, "Stem export started".to_owned());
         }
+    }
+
+    /// One settle-encode tick for an encoder-format stems batch:
+    /// encodes the front pending stem WAV to its codec destination
+    /// (consuming the WAV) and captions progress per stem. Returns
+    /// true when an encode-phase tick ran (the caller then skips the
+    /// bounce match for this poll — the batch itself is Complete, so
+    /// no bounce state may be settled again). Cancel stops the
+    /// queue: already-encoded stems stay, remaining WAV stems stay
+    /// as-is. An encode failure stops the queue the same way (the
+    /// failed stem's WAV is consumed by the encode wrapper and its
+    /// partial destination removed there), captioning stem + detail.
+    fn drive_stem_encode(&mut self, core: &HirariCore) -> bool {
+        let core_ptr = core as *const HirariCore as usize;
+        let Some((wav, codec, extension, bitrate, index, total)) = stem_encode_run_with(|slot| {
+            let run = slot.as_ref()?;
+            if run.core_ptr != core_ptr {
+                return None;
+            }
+            let wav = run.pending.front()?.clone();
+            Some((
+                wav,
+                run.codec,
+                run.extension,
+                run.bitrate_kbps,
+                run.encoded + 1,
+                run.total,
+            ))
+        }) else {
+            return false;
+        };
+        if self.audio_export_cancelling.get() {
+            clear_stem_encode_run(core_ptr);
+            self.stem_export_active.set(false);
+            self.audio_export_cancelling.set(false);
+            self.render_caption.set("Export cancelled".to_owned());
+            return true;
+        }
+        let destination = stem_encode_destination(&wav, extension);
+        self.render_caption
+            .set(stem_encode_progress_caption(index, total, &wav));
+        let response: serde_json::Value = serde_json::from_str(&core.encode_single_export_json(
+            codec,
+            bitrate,
+            &wav.to_string_lossy(),
+            &destination.to_string_lossy(),
+        ))
+        .unwrap_or_default();
+        if response["ok"].as_bool().unwrap_or(false) {
+            let mut finished_total = None;
+            stem_encode_run_with(|slot| {
+                if let Some(run) = slot.as_mut() {
+                    if run.core_ptr == core_ptr && run.pending.front() == Some(&wav) {
+                        run.pending.pop_front();
+                        run.encoded += 1;
+                        if run.pending.is_empty() {
+                            finished_total = Some(run.total);
+                        }
+                    }
+                }
+                if finished_total.is_some() {
+                    *slot = None;
+                }
+            });
+            if let Some(total) = finished_total {
+                self.stem_export_active.set(false);
+                self.audio_export_cancelling.set(false);
+                let message = format!("Exported {total} stems");
+                self.render_caption.set(message.clone());
+                self.set_transport_feedback(message);
+            }
+        } else {
+            let detail = response["error"]
+                .as_str()
+                .or_else(|| response["code"].as_str())
+                .unwrap_or("encoding failed");
+            clear_stem_encode_run(core_ptr);
+            self.stem_export_active.set(false);
+            self.audio_export_cancelling.set(false);
+            self.render_caption
+                .set(stem_encode_failure_caption(&wav, detail));
+        }
+        true
     }
 
     pub(in crate::ameui) fn queue_next_stem(&self, core: &HirariCore, caption: String) {
@@ -317,6 +575,7 @@ impl HirariAmeApp {
             }
             step => {
                 core.stem_batch_abort();
+                clear_stem_encode_run(core as *const HirariCore as usize);
                 self.stem_export_active.set(false);
                 let reason = match step {
                     StemStep::Failed(reason) => reason,
@@ -532,7 +791,12 @@ impl HirariAmeApp {
             return;
         }
         if self.audio_export_active.get() || stems {
+            // A pending stem-encode queue also accepts the cancel:
+            // the bounce is already Complete there, so `drive_stem_encode`
+            // observes `audio_export_cancelling` and stops encoding.
+            let stem_encoding = stem_encode_pending_for(std::rc::Rc::as_ptr(core) as usize);
             if core.cancel_render()
+                || stem_encoding
                 || (stems
                     && core
                         .get_bounce_status()
@@ -558,6 +822,14 @@ impl HirariAmeApp {
         let Some(core) = self.core.clone() else {
             return;
         };
+        let core_ptr = std::rc::Rc::as_ptr(&core) as usize;
+        // Encoder-format stems settle phase: the batch is Complete and
+        // pending WAV stems encode one per tick. This runs before the
+        // bounce match (which would try to settle the finished batch
+        // again) and needs no live bounce snapshot.
+        if self.drive_stem_encode(&core) {
+            return;
+        }
         let Some(snapshot) = core.bounce_snapshot() else {
             return;
         };
@@ -569,6 +841,7 @@ impl HirariAmeApp {
             3 if stems => match stem_step(&core.stem_batch_settle(true)) {
                 StemStep::StemDone { .. } if self.audio_export_cancelling.get() => {
                     core.stem_batch_abort();
+                    clear_stem_encode_run(core_ptr);
                     self.stem_export_active.set(false);
                     self.render_caption.set("Export cancelled".to_owned());
                 }
@@ -577,18 +850,36 @@ impl HirariAmeApp {
                     format!("Exported stem {rendered} of {total} · Next queued"),
                 ),
                 StemStep::Complete { outputs, .. } => {
-                    self.stem_export_active.set(false);
-                    // The batch has already settled, so a cancellation that
-                    // landed during the final stem only changes the caption.
-                    self.render_caption
-                        .set(if self.audio_export_cancelling.get() {
-                            "Export cancelled".to_owned()
-                        } else {
-                            format!("Exported {} stems", outputs.len())
-                        });
+                    if self.audio_export_cancelling.get() {
+                        // The batch has already settled, so a cancellation
+                        // that landed during the final stem only changes
+                        // the caption (encoder stems likewise stay WAV,
+                        // unencoded).
+                        clear_stem_encode_run(core_ptr);
+                        self.stem_export_active.set(false);
+                        self.render_caption.set("Export cancelled".to_owned());
+                    } else if seed_stem_encode_run(
+                        core_ptr,
+                        outputs
+                            .iter()
+                            .map(|output| std::path::PathBuf::from(output.as_str()))
+                            .collect(),
+                    ) {
+                        // Encoder-format batch: keep the stem-active
+                        // flag (busy/cancel surface) and encode one
+                        // stem per poll tick, starting with this tick.
+                        self.stem_export_active.set(true);
+                        self.drive_stem_encode(&core);
+                    } else {
+                        clear_stem_encode_run(core_ptr);
+                        self.stem_export_active.set(false);
+                        self.render_caption
+                            .set(format!("Exported {} stems", outputs.len()));
+                    }
                 }
                 step => {
                     core.stem_batch_abort();
+                    clear_stem_encode_run(core_ptr);
                     self.stem_export_active.set(false);
                     self.render_caption.set(match step {
                         StemStep::Failed(reason) => reason,
@@ -672,6 +963,9 @@ impl HirariAmeApp {
                 };
                 self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
+                if stems {
+                    clear_stem_encode_run(core_ptr);
+                }
                 // A failed single-codec bounce leaves its scratch WAV
                 // behind (queue scratches are bridge-owned and this
                 // cell is None for queue jobs, so this is a no-op
@@ -694,6 +988,7 @@ impl HirariAmeApp {
             5 => {
                 if stems {
                     core.stem_batch_abort();
+                    clear_stem_encode_run(core_ptr);
                 }
                 self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
@@ -1470,6 +1765,159 @@ mod tests {
         wait_for_render(&mut app);
         assert_eq!(app.render_caption.get(), "Export cancelled");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stem_encode_destination_swaps_extension_and_suffixes_collisions() {
+        let wav = PathBuf::from("/tmp/hirari-stems/Kick.wav");
+        // Free destination: straight extension swap (AAC publishes .m4a).
+        assert_eq!(
+            stem_encode_destination_with(&wav, "flac", |_| false),
+            PathBuf::from("/tmp/hirari-stems/Kick.flac")
+        );
+        assert_eq!(
+            stem_encode_destination_with(&wav, single_export_codec(7).unwrap().1, |_| false),
+            PathBuf::from("/tmp/hirari-stems/Kick.m4a")
+        );
+        // Taken paths suffix _2, _3, … like the queue's naming.
+        let taken = vec![
+            PathBuf::from("/tmp/hirari-stems/Kick.flac"),
+            PathBuf::from("/tmp/hirari-stems/Kick_2.flac"),
+        ];
+        assert_eq!(
+            stem_encode_destination_with(&wav, "flac", |path| taken.contains(&path.to_path_buf())),
+            PathBuf::from("/tmp/hirari-stems/Kick_3.flac")
+        );
+        // The filesystem wrapper suffixes a real pre-existing file.
+        let dir = destination();
+        std::fs::write(dir.join("Snare.flac"), b"already here").unwrap();
+        assert_eq!(
+            stem_encode_destination(&dir.join("Snare.wav"), "flac"),
+            dir.join("Snare_2.flac")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ffmpeg_gate_failure_detail_reuses_the_core_gate_document() {
+        assert_eq!(ffmpeg_gate_failure_detail(r#"{"ok":true}"#), None);
+        assert_eq!(
+            ffmpeg_gate_failure_detail(
+                r#"{"ok":false,"code":"ffmpeg_unavailable","error":"ffmpeg is required to encode FLAC"}"#
+            ),
+            Some("ffmpeg is required to encode FLAC".to_owned())
+        );
+        assert_eq!(
+            ffmpeg_gate_failure_detail(r#"{"ok":false,"code":"ffmpeg_unavailable"}"#),
+            Some("ffmpeg_unavailable".to_owned())
+        );
+        // A malformed document never passes the gate silently.
+        let detail = ffmpeg_gate_failure_detail("not json").expect("malformed gate must fail");
+        assert!(detail.contains("ffmpeg"), "detail: {detail}");
+    }
+
+    #[test]
+    fn stem_encode_captions_name_the_stem() {
+        assert_eq!(
+            stem_encode_progress_caption(1, 2, &PathBuf::from("Kick.wav")),
+            "Encoding stem 1/2 · Kick"
+        );
+        assert_eq!(
+            stem_encode_failure_caption(&PathBuf::from("Kick.wav"), "ffmpeg broke"),
+            "Stem encode failed for Kick: ffmpeg broke"
+        );
+    }
+
+    #[test]
+    fn stem_encode_run_seeds_pending_and_clears_by_core() {
+        let ptr = usize::MAX - 7;
+        arm_stem_encode_run(ptr, "FLAC", "flac", 0);
+        assert!(!stem_encode_pending_for(ptr));
+        assert!(seed_stem_encode_run(
+            ptr,
+            vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")]
+        ));
+        assert!(stem_encode_pending_for(ptr));
+        // A different core neither seeds nor clears this run.
+        assert!(!stem_encode_pending_for(ptr + 1));
+        assert!(!seed_stem_encode_run(ptr + 1, vec![PathBuf::from("c.wav")]));
+        clear_stem_encode_run(ptr + 1);
+        assert!(stem_encode_pending_for(ptr));
+        clear_stem_encode_run(ptr);
+        assert!(!stem_encode_pending_for(ptr));
+        assert!(!seed_stem_encode_run(ptr, vec![PathBuf::from("a.wav")]));
+    }
+
+    #[test]
+    fn flac_stems_encode_at_settle_and_consume_wavs() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        assert_ne!(core.add_audio_track(), 0);
+        assert_ne!(core.add_audio_track(), 0);
+        app.export_format.set(4);
+        app.export_tail_index.set(0);
+        let dir = destination();
+
+        // Without ffmpeg the gate must fail before any batch starts,
+        // naming ffmpeg and writing nothing (core gate parity).
+        let gate: serde_json::Value =
+            serde_json::from_str(&core.export_ffmpeg_gate_json("FLAC")).unwrap();
+        if gate["ok"].as_bool() != Some(true) {
+            ame_ui::platform::test_hooks::set_next_folder_dialog(&dir);
+            invoke(&mut app, "export.stems");
+            wait_for_dialog(&app, &core);
+            assert!(
+                app.render_caption.get().contains("ffmpeg"),
+                "caption: {}",
+                app.render_caption.get()
+            );
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        ame_ui::platform::test_hooks::set_next_folder_dialog(&dir);
+        invoke(&mut app, "export.stems");
+        wait_for_dialog(&app, &core);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.audio_export_busy() {
+            app.poll_render();
+            assert!(
+                Instant::now() < deadline,
+                "stem encode never finished; caption: {}",
+                app.render_caption.get()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut flacs = Vec::new();
+        let mut wavs = 0usize;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("flac") => flacs.push(path),
+                Some("wav") => wavs += 1,
+                other => panic!("unexpected stem output {path:?}: {other:?}"),
+            }
+        }
+        assert!(flacs.len() >= 2, "added tracks must stem out: {flacs:?}");
+        assert_eq!(wavs, 0, "encode must consume every stem WAV: {flacs:?}");
+        for flac in &flacs {
+            assert_eq!(
+                &std::fs::read(flac).unwrap()[..4],
+                b"fLaC",
+                "{} must be a FLAC file",
+                flac.display()
+            );
+        }
+        let expected = format!("Exported {} stems", flacs.len());
+        assert_eq!(app.render_caption.get(), expected);
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some(expected.as_str())
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -37,12 +37,9 @@ impl HirariAmeApp {
         });
         // FLAC/AIFF/MP3/AAC (codes 4-7): Mix/Cycle encode through the
         // bounce-scratch + settle-encode path (polling_render), the
-        // queue encodes natively, but Stems still publishes WAV-family
-        // files only (engine formats 0-3), so Stems alone disables
-        // while an encoder format is selected. The caption below
-        // says so instead of silently writing WAV stems.
-        let queue_only_format =
-            crate::ui_shared::render_ops::is_queue_only_render_format(format_code);
+        // queue encodes natively, and Stems renders the PCM16 WAV
+        // batch then encodes each stem at settle — Stems is enabled
+        // for every format.
         let lossy_format = crate::ui_shared::render_ops::is_lossy_render_format(format_code);
         let core_ptr = self
             .core
@@ -63,7 +60,7 @@ impl HirariAmeApp {
             .content(export_action("Stems…", "mixer"))
             .action_id("export.stems")
             .secondary()
-            .disabled(busy || queue_only_format);
+            .disabled(busy);
         let musicxml_pending = self.pending_musicxml.clone();
         let musicxml_busy = dialog_slot_pending(&musicxml_pending);
         let musicxml_save_dialog_open = self.save_dialog_open.clone();
@@ -280,11 +277,6 @@ impl HirariAmeApp {
             queue_run_button.into(),
             View::Caption(self.export_queue_readout.get()),
         ]));
-        if queue_only_format {
-            rows.push(View::Caption(
-                "Stems export WAV only — FLAC / AIFF / MP3 / AAC via Mix or the queue".to_owned(),
-            ));
-        }
         // Idle state has neither a render caption nor a destination:
         // omit both rows instead of spending two caption heights (and
         // their stack spacing) on empty text.
