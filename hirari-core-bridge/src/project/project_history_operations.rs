@@ -77,8 +77,24 @@ impl ProjectHistoryStore {
     }
 
     pub fn diff_commits(&self, from: &str, to: &str) -> Result<SnapshotDiff> {
-        let before = serde_json::to_value(self.load_commit(from)?)?;
-        let after = serde_json::to_value(self.load_commit(to)?)?;
+        let before = self.load_commit(from)?;
+        let after = self.load_commit(to)?;
+        Self::diff_documents(&before, &after, from, to)
+    }
+
+    /// Section/entity diff of two in-memory project documents — the
+    /// pure core of `diff_commits`, shared with callers that diff
+    /// document files directly (e.g. a backup generation against the
+    /// saved project file) instead of history commits. `from`/`to`
+    /// are caller labels carried into the result verbatim.
+    pub fn diff_documents(
+        before_doc: &ProjectDocument,
+        after_doc: &ProjectDocument,
+        from: &str,
+        to: &str,
+    ) -> Result<SnapshotDiff> {
+        let before = serde_json::to_value(before_doc)?;
+        let after = serde_json::to_value(after_doc)?;
         let mut changed_sections = Vec::new();
         let mut changes = Vec::new();
         // Every persisted section except identity fields (schema/contract

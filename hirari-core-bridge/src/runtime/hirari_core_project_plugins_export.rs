@@ -693,6 +693,126 @@ impl HirariCore {
         }
     }
 
+    /// Diff summary of one backup generation against the current
+    /// saved project file, for the backups card's confirm row: the
+    /// same `SnapshotDiff` machinery as `project_version_diff`
+    /// (`ProjectHistoryStore::diff_documents`) over the two files'
+    /// documents — the backup generation against the on-disk project
+    /// file, never unsaved editor state. The response shape mirrors
+    /// the versions diff (`changed_sections`, `change_count`,
+    /// lean `changes` entries) with `from` naming the generation
+    /// (`backup:{generation}`) and `to` the saved file. Read-only:
+    /// neither file is mutated. Generation resolution goes through
+    /// `PersistenceOrchestrator::recovery_candidates` — the same
+    /// `.bak.{n}` listing the restore path uses — so no path math is
+    /// duplicated here. Failures are codes: `current_project_missing`
+    /// / `current_project_corrupt` for the saved file,
+    /// `backup_generation_missing` / `backup_corrupt` for the
+    /// generation. Callers painting this per frame should cache by
+    /// (path, generation, current file mtime/len); each call loads
+    /// two documents.
+    pub fn backup_diff_diagnostic_json(&self, project_path: &str, generation: u32) -> String {
+        fn failure(code: &str, message: String) -> String {
+            serde_json::json!({
+                "ok": false,
+                "code": code,
+                "message": message,
+                "retryable": false,
+            })
+            .to_string()
+        }
+        if project_path.trim().is_empty() || project_path.contains('\0') {
+            return "{\"ok\":false,\"code\":\"invalid_project_path\",\"retryable\":false}"
+                .to_owned();
+        }
+        if generation == 0 {
+            return "{\"ok\":false,\"code\":\"invalid_generation\",\"retryable\":false}"
+                .to_owned();
+        }
+        let project_file = std::path::Path::new(project_path);
+        if !project_file.is_file() {
+            return failure(
+                "current_project_missing",
+                format!("saved project file does not exist: {project_path}"),
+            );
+        }
+        let candidates =
+            match crate::persistence::PersistenceOrchestrator::recovery_candidates(project_path)
+            {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    return failure(
+                        "backup_generation_missing",
+                        format!("no backup generations readable for this project: {error}"),
+                    );
+                }
+            };
+        let Some(candidate) = candidates
+            .into_iter()
+            .find(|candidate| candidate.generation == generation)
+        else {
+            return failure(
+                "backup_generation_missing",
+                format!("backup generation {generation} does not exist for this project"),
+            );
+        };
+        let current = match crate::project::ProjectDocument::load(project_path) {
+            Ok(document) => document,
+            Err(error) => {
+                return failure(
+                    "current_project_corrupt",
+                    format!("saved project file could not be read as a project: {error}"),
+                );
+            }
+        };
+        let backup_path = candidate.path.to_string_lossy().into_owned();
+        let backup = match crate::project::ProjectDocument::load(&backup_path) {
+            Ok(document) => document,
+            Err(error) => {
+                return failure(
+                    "backup_corrupt",
+                    format!("backup generation {generation} could not be read as a project: {error}"),
+                );
+            }
+        };
+        let from = format!("backup:{generation}");
+        match crate::project_history::ProjectHistoryStore::diff_documents(
+            &backup,
+            &current,
+            &from,
+            "saved_file",
+        ) {
+            Ok(diff) => {
+                let changes = diff
+                    .changes
+                    .iter()
+                    .map(|change| {
+                        serde_json::json!({
+                            "section": change.section,
+                            "operation": change.operation,
+                            "entity_id": change.entity_id,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "project_backup_diff",
+                    "from": diff.from,
+                    "to": diff.to,
+                    "generation": generation,
+                    "changed_sections": diff.changed_sections,
+                    "change_count": changes.len(),
+                    "changes": changes,
+                })
+                .to_string()
+            }
+            Err(error) => failure(
+                "backup_diff_failed",
+                format!("backup generation {generation} could not be diffed: {error}"),
+            ),
+        }
+    }
+
     /// Restores one saved version into the live project: the store's
     /// `revert_and_restore`, then an engine reload from the restored
     /// file. Store semantics the caller must surface honestly: the
@@ -1174,6 +1294,157 @@ mod versions_diagnostic_tests {
             "an empty path is rejected, not listed"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backup_diff_diagnostic_tests {
+    fn backup_fixture_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-backup-diff-core-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("backup-diff fixture dir");
+        dir
+    }
+
+    fn parse_document(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap_or_else(|error| panic!("{json} must parse: {error}"))
+    }
+
+    /// Two engine saves (track renamed between them) so generation 1
+    /// holds the first save. Returns (dir, project_file_text).
+    fn seed_two_saves(core: &crate::HirariCore, dir: &std::path::Path) -> String {
+        let project_file = dir.join("Song.hirari");
+        let path = project_file.to_str().unwrap().to_owned();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "backup-alpha-track"));
+        assert!(core.set_tempo(91.0));
+        assert!(core.save_project(&path), "first save must succeed");
+        assert!(core.set_track_name(track, "backup-beta-track"));
+        assert!(core.set_tempo(111.0));
+        assert!(core.save_project(&path), "second save must succeed");
+        assert!(
+            std::path::Path::new(&format!("{path}.bak.1")).is_file(),
+            "the second save must rotate generation 1 beside the project"
+        );
+        path
+    }
+
+    #[test]
+    fn backup_diff_names_changed_sections_and_mutates_neither_file() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = backup_fixture_dir();
+        let path = seed_two_saves(&core, &dir);
+        let current_before = std::fs::read(&path).expect("current file");
+        let backup_before = std::fs::read(format!("{path}.bak.1")).expect("backup file");
+
+        let diff = parse_document(&core.backup_diff_diagnostic_json(&path, 1));
+        assert_eq!(diff["ok"], true, "diff must succeed: {diff}");
+        assert_eq!(diff["operation"], "project_backup_diff");
+        assert_eq!(diff["from"], "backup:1");
+        assert_eq!(diff["to"], "saved_file");
+        assert_eq!(diff["generation"], 1);
+        let sections = diff["changed_sections"]
+            .as_array()
+            .expect("changed_sections array");
+        assert!(
+            sections.iter().any(|section| section == "tracks"),
+            "the track rename must report the tracks section: {sections:?}"
+        );
+        assert!(
+            diff["change_count"].as_u64().is_some_and(|count| count > 0),
+            "changed sections carry change entries: {diff}"
+        );
+        let changes = diff["changes"].as_array().expect("changes array");
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["section"] == "tracks"),
+            "lean change entries name the section too: {changes:?}"
+        );
+
+        assert_eq!(
+            std::fs::read(&path).expect("current file after diff"),
+            current_before,
+            "a diff must never mutate the saved file"
+        );
+        assert_eq!(
+            std::fs::read(format!("{path}.bak.1")).expect("backup file after diff"),
+            backup_before,
+            "a diff must never mutate the backup file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_diff_of_an_identical_generation_reports_zero_changes() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = backup_fixture_dir();
+        let path = seed_two_saves(&core, &dir);
+        // Make generation 1 byte-identical to the saved file.
+        std::fs::copy(&path, format!("{path}.bak.1")).expect("identical generation fixture");
+
+        let diff = parse_document(&core.backup_diff_diagnostic_json(&path, 1));
+        assert_eq!(diff["ok"], true, "identical diff must succeed: {diff}");
+        assert_eq!(
+            diff["changed_sections"].as_array().map(Vec::len),
+            Some(0),
+            "identical documents differ nowhere: {diff}"
+        );
+        assert_eq!(diff["change_count"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_diff_corrupt_backup_is_an_honest_code_not_an_empty_diff() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = backup_fixture_dir();
+        let path = seed_two_saves(&core, &dir);
+        std::fs::write(format!("{path}.bak.1"), b"not a project document")
+            .expect("corrupt generation fixture");
+
+        let diff = parse_document(&core.backup_diff_diagnostic_json(&path, 1));
+        assert_eq!(diff["ok"], false, "corrupt backup must refuse: {diff}");
+        assert_eq!(diff["code"], "backup_corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_diff_missing_generation_and_missing_current_are_codes() {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let dir = backup_fixture_dir();
+        let path = seed_two_saves(&core, &dir);
+
+        let missing = parse_document(&core.backup_diff_diagnostic_json(&path, 99));
+        assert_eq!(missing["ok"], false, "unknown generation must refuse: {missing}");
+        assert_eq!(missing["code"], "backup_generation_missing");
+
+        let gone = dir.join("gone.hirari");
+        let current_missing =
+            parse_document(&core.backup_diff_diagnostic_json(gone.to_str().unwrap(), 1));
+        assert_eq!(
+            current_missing["ok"], false,
+            "a missing saved file must refuse: {current_missing}"
+        );
+        assert_eq!(current_missing["code"], "current_project_missing");
+
+        assert_eq!(
+            parse_document(&core.backup_diff_diagnostic_json("", 1))["code"],
+            "invalid_project_path",
+            "an empty path is rejected like the versions diff"
+        );
+        assert_eq!(
+            parse_document(&core.backup_diff_diagnostic_json(&path, 0))["code"],
+            "invalid_generation",
+            "generation zero names no backup"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

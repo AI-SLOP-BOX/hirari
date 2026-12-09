@@ -44,6 +44,127 @@ fn backup_generation_size_label(bytes: u64) -> String {
     }
 }
 
+/// One armed generation's diff against the saved project file, as
+/// `HirariCore::backup_diff_diagnostic_json` reports it: the changed
+/// section names plus the change-entry count, verbatim. A failure
+/// keeps the diagnostic code so the caption can show it honestly
+/// instead of faking an empty diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BackupDiffOutcome {
+    Diff {
+        changed_sections: Vec<String>,
+        change_count: usize,
+    },
+    Failed(String),
+}
+
+/// Parses `HirariCore::backup_diff_diagnostic_json` (the versions
+/// diff's field shape: `changed_sections` / `change_count`).
+fn parse_backup_diff(json: &str) -> BackupDiffOutcome {
+    let value: serde_json::Value = match serde_json::from_str(json) {
+        Ok(value) => value,
+        Err(_) => return BackupDiffOutcome::Failed("backup_diff_failed".to_owned()),
+    };
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        let code = value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .filter(|code| !code.trim().is_empty())
+            .unwrap_or("backup_diff_failed");
+        return BackupDiffOutcome::Failed(code.to_owned());
+    }
+    let Some(changed_sections) = value
+        .get("changed_sections")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return BackupDiffOutcome::Failed("backup_diff_failed".to_owned());
+    };
+    let changed_sections = changed_sections
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let change_count = value
+        .get("change_count")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or_else(|| {
+            value
+                .get("changes")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len)
+        });
+    BackupDiffOutcome::Diff {
+        changed_sections,
+        change_count,
+    }
+}
+
+/// The confirm row's diff caption. Success names the sections as
+/// stored (`Diff vs saved file: … (N changes)` — the saved file,
+/// never unsaved editor state); failure shows the diagnostic code.
+fn backup_diff_caption(outcome: &BackupDiffOutcome) -> String {
+    match outcome {
+        BackupDiffOutcome::Diff {
+            changed_sections,
+            change_count,
+        } if !changed_sections.is_empty() => format!(
+            "Diff vs saved file: {} ({change_count} changes)",
+            changed_sections.join(", ")
+        ),
+        BackupDiffOutcome::Diff { change_count, .. } => {
+            format!("Diff vs saved file: no sections differ ({change_count} changes)")
+        }
+        BackupDiffOutcome::Failed(code) => {
+            format!("Diff vs saved file unavailable ({code})")
+        }
+    }
+}
+
+thread_local! {
+    /// One-entry backup-diff cache keyed by (project path, generation,
+    /// current file modified seconds, current file length) — the
+    /// versions card's one-entry idiom, with the saved file's stat as
+    /// the invalidation key: a diff loads two documents in the core,
+    /// so re-running it on every paint is wasteful, and the key moves
+    /// exactly when the saved file changes. Failures cache too, so a
+    /// corrupt generation does not re-read per paint.
+    static BACKUP_DIFF_CACHE: std::cell::RefCell<
+        Option<(String, u32, u64, u64, BackupDiffOutcome)>,
+    > = std::cell::RefCell::new(None);
+}
+
+fn cached_backup_diff(
+    core: &HirariCore,
+    project_path: &str,
+    generation: u32,
+    current_modified_unix_seconds: u64,
+    current_len: u64,
+) -> BackupDiffOutcome {
+    BACKUP_DIFF_CACHE.with(|slot| {
+        let fresh = matches!(&*slot.borrow(), Some((path, cached_generation, modified, len, _))
+            if path == project_path
+                && *cached_generation == generation
+                && *modified == current_modified_unix_seconds
+                && *len == current_len);
+        if !fresh {
+            let outcome =
+                parse_backup_diff(&core.backup_diff_diagnostic_json(project_path, generation));
+            *slot.borrow_mut() = Some((
+                project_path.to_owned(),
+                generation,
+                current_modified_unix_seconds,
+                current_len,
+                outcome,
+            ));
+        }
+        slot.borrow()
+            .as_ref()
+            .map(|(_, _, _, _, outcome)| outcome.clone())
+            .unwrap_or_else(|| BackupDiffOutcome::Failed("backup_diff_failed".to_owned()))
+    })
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn mark_project_clean(&self) {
         if let Some(core) = self.core.as_ref() {
@@ -675,10 +796,14 @@ impl HirariAmeApp {
             // then loads the generation in place of the open project;
             // the restored generation differs from the file on disk
             // until saved. `start_backup_restore` additionally
-            // refuses while the project is dirty. The only honest
-            // comparison the listing metadata supports is sizes and
-            // timestamps, shown as-is below; there is no content diff
-            // for backup files.
+            // refuses while the project is dirty. Alongside the
+            // size/timestamp text, the armed generation carries a
+            // read-only content diff of the generation against the
+            // saved project file (the core's backup-diff diagnostic,
+            // cached per paint key) — computed from the on-disk
+            // files regardless of dirty state, since a diff mutates
+            // nothing, and captioned as "vs saved file" for exactly
+            // that reason.
             if let Some(generation) = pending {
                 if let Some(&(_, bytes, modified)) =
                     generations.iter().find(|(g, _, _)| *g == generation)
@@ -720,6 +845,29 @@ impl HirariAmeApp {
                         );
                     }
                     rows.push(View::Caption(confirm_text));
+                    let (current_modified, current_len) = match &current_metadata {
+                        Some(metadata) => (
+                            metadata
+                                .modified()
+                                .ok()
+                                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|duration| duration.as_secs())
+                                .unwrap_or_default(),
+                            metadata.len(),
+                        ),
+                        None => (0, 0),
+                    };
+                    let diff_caption = match &self.core {
+                        Some(core) => backup_diff_caption(&cached_backup_diff(
+                            core,
+                            &path_key,
+                            generation,
+                            current_modified,
+                            current_len,
+                        )),
+                        None => "Diff vs saved file unavailable (engine_unavailable)".to_owned(),
+                    };
+                    rows.push(View::Caption(diff_caption));
                     let cancel_path = path_key.clone();
                     let cancel_button = ButtonView::new("Cancel")
                         .action_id("project.backup_restore_cancel")
@@ -951,6 +1099,57 @@ mod tests {
             action_id: action_id.to_owned(),
             value: None,
         });
+    }
+
+    /// Every painted text/caption in the harness tree (the view.rs
+    /// tests' collector idiom), so caption assertions read what the
+    /// user sees rather than the view-build inputs.
+    fn backup_harness_texts(harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>) -> Vec<String> {
+        fn collect(node: &ame_ui::view::ViewNode, out: &mut Vec<String>) {
+            match &node.kind {
+                ame_ui::view::ViewKind::Text(text)
+                | ame_ui::view::ViewKind::Caption(text)
+                | ame_ui::view::ViewKind::Title(text) => out.push(text.clone()),
+                ame_ui::view::ViewKind::TextSized { text, .. } => out.push(text.clone()),
+                ame_ui::view::ViewKind::Button { label, .. } => out.push(label.clone()),
+                _ => {}
+            }
+            for child in &node.children {
+                collect(child, out);
+            }
+        }
+        let tree = harness.tree();
+        let mut out = Vec::new();
+        collect(&tree.root, &mut out);
+        out
+    }
+
+    #[test]
+    fn backup_diff_parse_and_caption_name_sections_count_and_failure_code() {
+        let diff = parse_backup_diff(
+            "{\"ok\":true,\"operation\":\"project_backup_diff\",\"from\":\"backup:1\",\
+             \"to\":\"saved_file\",\"generation\":1,\"changed_sections\":[\"tracks\"],\
+             \"change_count\":2,\"changes\":[{\"section\":\"tracks\",\"operation\":\"changed\",\
+             \"entity_id\":\"1\"}]}",
+        );
+        assert_eq!(
+            backup_diff_caption(&diff),
+            "Diff vs saved file: tracks (2 changes)"
+        );
+
+        let empty = parse_backup_diff(
+            "{\"ok\":true,\"changed_sections\":[],\"change_count\":0,\"changes\":[]}",
+        );
+        assert_eq!(
+            backup_diff_caption(&empty),
+            "Diff vs saved file: no sections differ (0 changes)"
+        );
+
+        let failed = parse_backup_diff("{\"ok\":false,\"code\":\"backup_corrupt\"}");
+        assert_eq!(
+            backup_diff_caption(&failed),
+            "Diff vs saved file unavailable (backup_corrupt)"
+        );
     }
 
     #[test]
@@ -1589,6 +1788,20 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
         }
 
+        // Arming paints the diff caption for the armed generation:
+        // generation 1 holds the gen-two save, the saved file holds
+        // gen-three, and only the track name moved between them.
+        let _ = harness.refresh();
+        let armed_texts = backup_harness_texts(&harness);
+        let diff_caption = armed_texts
+            .iter()
+            .find(|text| text.starts_with("Diff vs saved file"))
+            .unwrap_or_else(|| panic!("armed row must paint a diff caption: {armed_texts:?}"));
+        assert!(
+            diff_caption.contains("tracks") && diff_caption.contains("changes"),
+            "the diff caption must name the changed section and count: {diff_caption}"
+        );
+
         // Cancel disarms and changes nothing.
         let _ = harness.refresh();
         assert!(
@@ -1600,6 +1813,13 @@ mod tests {
             .expect("confirm-row cancel button must paint while armed");
         let _ = harness.click_button(cancel_button);
         assert_eq!(backup_pending_restore(&path_text), None);
+        let _ = harness.refresh();
+        assert!(
+            !backup_harness_texts(&harness)
+                .iter()
+                .any(|text| text.starts_with("Diff vs saved file")),
+            "cancelling must disarm the diff caption with the confirm row"
+        );
         assert!(harness.app().backup_restore_request.get().is_none());
         assert!(core.get_project_layout_json().contains("gen-three"));
         assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
