@@ -1,3 +1,67 @@
+/// One effective scan root with the source that contributed it
+/// (`"default"`, `"env"`, or `"persisted"`; first source wins on
+/// duplicates). Surfaced read-only by the Plugin Manager so the user
+/// can see the full root list the scan actually walks, not only the
+/// persisted extras they can edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveScanRoot {
+    pub path: PathBuf,
+    pub source: String,
+}
+
+/// One scan failure from the most recent completed scan: a root or
+/// folder that could not be read, a directory entry that could not be
+/// read, or a plugin-shaped candidate whose binary identity could not
+/// be computed (unreadable or empty). Missing roots are *not*
+/// failures (the platform defaults normally do not all exist).
+/// `reason` is the `io::Error` display for filesystem errors, or a
+/// fixed description for identity failures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScanFailure {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Cap on recorded scan-failure entries: a pathological tree must not
+/// grow the snapshot without bound. The skipped count still counts
+/// every skipped candidate; only this listing is capped.
+const MAX_SCAN_FAILURE_ENTRIES: usize = 64;
+
+fn push_scan_failure(failures: &mut Vec<ScanFailure>, path: &std::path::Path, reason: &str) {
+    let failure = ScanFailure {
+        path: path.to_string_lossy().into_owned(),
+        reason: reason.to_owned(),
+    };
+    if failures.len() < MAX_SCAN_FAILURE_ENTRIES && !failures.contains(&failure) {
+        failures.push(failure);
+    }
+}
+
+/// Process-wide failures of the most recent completed scan, replaced
+/// wholesale by each scan (like the manager registry's per-scan
+/// recording). Read by [`registry_snapshot_value`] so diagnostics can
+/// surface why roots/candidates contributed nothing instead of
+/// silently swallowing traversal errors.
+fn last_scan_failures_store() -> &'static Mutex<Vec<ScanFailure>> {
+    static FAILURES: OnceLock<Mutex<Vec<ScanFailure>>> = OnceLock::new();
+    FAILURES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_last_scan_failures(failures: &[ScanFailure]) {
+    if let Ok(mut store) = last_scan_failures_store().lock() {
+        *store = failures.to_vec();
+    }
+}
+
+/// Failures recorded by the most recent completed scan in this
+/// process (empty until the first scan completes).
+pub fn last_scan_failures() -> Vec<ScanFailure> {
+    last_scan_failures_store()
+        .lock()
+        .map(|store| store.clone())
+        .unwrap_or_default()
+}
+
 /// Scan-root precedence, in order: platform defaults, then
 /// `HIRARI_PLUGIN_PATHS`, then the Plugin Manager's persisted extra
 /// folders. The env var has always *extended* the defaults (never
@@ -5,22 +69,189 @@
 /// env, so env-provided roots keep winning the catalog-id dedupe in
 /// [`scan_with_skipped_count`] on ties. Exact duplicates collapse to
 /// their first occurrence so a folder listed twice is walked once.
+fn effective_scan_roots_with(
+    defaults: Vec<PathBuf>,
+    env_paths: &[PathBuf],
+    persisted_paths: &[PathBuf],
+) -> Vec<EffectiveScanRoot> {
+    let mut result: Vec<EffectiveScanRoot> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let extend = |result: &mut Vec<EffectiveScanRoot>,
+                  seen: &mut Vec<PathBuf>,
+                  paths: Vec<PathBuf>,
+                  source: &str| {
+        for path in paths {
+            if !seen.contains(&path) {
+                seen.push(path.clone());
+                result.push(EffectiveScanRoot {
+                    path,
+                    source: source.to_owned(),
+                });
+            }
+        }
+    };
+    extend(&mut result, &mut seen, defaults, "default");
+    extend(
+        &mut result,
+        &mut seen,
+        env_paths.iter().cloned().collect(),
+        "env",
+    );
+    extend(
+        &mut result,
+        &mut seen,
+        persisted_paths.iter().cloned().collect(),
+        "persisted",
+    );
+    result
+}
+
 fn roots_with_extras(
     defaults: Vec<PathBuf>,
     env_paths: &[PathBuf],
     persisted_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let mut result: Vec<PathBuf> = Vec::new();
-    for root in defaults
+    effective_scan_roots_with(defaults, env_paths, persisted_paths)
         .into_iter()
-        .chain(env_paths.iter().cloned())
-        .chain(persisted_paths.iter().cloned())
-    {
-        if !result.contains(&root) {
-            result.push(root);
-        }
+        .map(|root| root.path)
+        .collect()
+}
+
+/// Which platform's default scan roots apply. Kept symbolic (rather
+/// than cfg-gating the composition itself) so the per-OS lists are
+/// pure-function testable on any host with injected directories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanRootPlatform {
+    MacOs,
+    Linux,
+    Windows,
+    Unsupported,
+}
+
+fn current_scan_root_platform() -> ScanRootPlatform {
+    if cfg!(target_os = "macos") {
+        ScanRootPlatform::MacOs
+    } else if cfg!(target_os = "windows") {
+        ScanRootPlatform::Windows
+    } else if cfg!(target_os = "linux") {
+        ScanRootPlatform::Linux
+    } else {
+        ScanRootPlatform::Unsupported
     }
-    result
+}
+
+/// Directories the platform defaults are built from, injected so the
+/// composition is a pure function of its inputs in tests.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScanRootDirs<'a> {
+    home: Option<&'a std::path::Path>,
+    program_files: Option<&'a std::path::Path>,
+    common_program_files: Option<&'a std::path::Path>,
+    appdata: Option<&'a std::path::Path>,
+}
+
+/// Platform default scan roots for `platform`, built only from the
+/// injected directories (a missing directory contributes no user
+/// roots; the absolute system roots always list, existing or not —
+/// missing roots are not scan failures).
+///
+/// - macOS (unchanged): `/Library/Audio/Plug-Ins/{CLAP,VST3,Components}`
+///   then `~/Library/Audio/Plug-Ins/{CLAP,VST3,Components}`.
+/// - Linux: `~/.vst3`, `~/.clap`, `/usr/lib/vst3`, `/usr/lib/clap`,
+///   `/usr/local/lib/vst3`, `/usr/local/lib/clap`.
+/// - Windows: `%ProgramFiles%\Steinberg\VST3`, `%CommonProgramFiles%\VST3`,
+///   `%CommonProgramFiles%\CLAP`, `%APPDATA%\VST3`.
+/// - Anything else: no defaults (env and persisted folders still apply).
+fn platform_default_scan_roots_for(
+    platform: ScanRootPlatform,
+    dirs: ScanRootDirs<'_>,
+) -> Vec<PathBuf> {
+    match platform {
+        ScanRootPlatform::MacOs => {
+            let mut defaults = vec![
+                PathBuf::from("/Library/Audio/Plug-Ins/CLAP"),
+                PathBuf::from("/Library/Audio/Plug-Ins/VST3"),
+                PathBuf::from("/Library/Audio/Plug-Ins/Components"),
+            ];
+            if let Some(home) = dirs.home {
+                defaults.extend([
+                    home.join("Library/Audio/Plug-Ins/CLAP"),
+                    home.join("Library/Audio/Plug-Ins/VST3"),
+                    home.join("Library/Audio/Plug-Ins/Components"),
+                ]);
+            }
+            defaults
+        }
+        ScanRootPlatform::Linux => {
+            let mut defaults = Vec::new();
+            if let Some(home) = dirs.home {
+                defaults.push(home.join(".vst3"));
+                defaults.push(home.join(".clap"));
+            }
+            defaults.extend([
+                PathBuf::from("/usr/lib/vst3"),
+                PathBuf::from("/usr/lib/clap"),
+                PathBuf::from("/usr/local/lib/vst3"),
+                PathBuf::from("/usr/local/lib/clap"),
+            ]);
+            defaults
+        }
+        ScanRootPlatform::Windows => {
+            let mut defaults = Vec::new();
+            if let Some(program_files) = dirs.program_files {
+                defaults.push(program_files.join("Steinberg").join("VST3"));
+            }
+            if let Some(common) = dirs.common_program_files {
+                defaults.push(common.join("VST3"));
+                defaults.push(common.join("CLAP"));
+            }
+            if let Some(appdata) = dirs.appdata {
+                defaults.push(appdata.join("VST3"));
+            }
+            defaults
+        }
+        ScanRootPlatform::Unsupported => Vec::new(),
+    }
+}
+
+fn platform_default_scan_roots() -> Vec<PathBuf> {
+    let dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let home = dir("HOME");
+    let program_files = dir("ProgramFiles");
+    let common_program_files = dir("CommonProgramFiles");
+    let appdata = dir("APPDATA");
+    platform_default_scan_roots_for(
+        current_scan_root_platform(),
+        ScanRootDirs {
+            home: home.as_deref(),
+            program_files: program_files.as_deref(),
+            common_program_files: common_program_files.as_deref(),
+            appdata: appdata.as_deref(),
+        },
+    )
+}
+
+fn hirari_plugin_paths_env() -> Vec<PathBuf> {
+    // Allow installations outside the platform defaults (portable plugin
+    // folders, per-project tools, CI fixtures, and user-managed bundles)
+    // without recompiling Hirari. `split_paths` uses the native path-list
+    // separator and therefore works on macOS, Linux, and Windows.
+    std::env::var_os("HIRARI_PLUGIN_PATHS")
+        .map(|extra| std::env::split_paths(&extra).collect::<Vec<_>>())
+        .unwrap_or_default()
+}
+
+/// The effective scan roots right now: platform defaults, then
+/// `HIRARI_PLUGIN_PATHS`, then the persisted Plugin Manager folders,
+/// deduplicated with the first source winning. Read fresh on every
+/// call (env + the small persisted preferences file), matching the
+/// Plugin Manager's paint-time persisted read.
+pub fn effective_scan_roots() -> Vec<EffectiveScanRoot> {
+    effective_scan_roots_with(
+        platform_default_scan_roots(),
+        &hirari_plugin_paths_env(),
+        &persisted_plugin_scan_paths(),
+    )
 }
 
 /// The settings document the UI persists scan folders into
@@ -99,28 +330,10 @@ fn persisted_plugin_scan_paths() -> Vec<PathBuf> {
 }
 
 fn roots() -> Vec<PathBuf> {
-    let mut defaults = vec![
-        PathBuf::from("/Library/Audio/Plug-Ins/CLAP"),
-        PathBuf::from("/Library/Audio/Plug-Ins/VST3"),
-        PathBuf::from("/Library/Audio/Plug-Ins/Components"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        defaults.extend([
-            home.join("Library/Audio/Plug-Ins/CLAP"),
-            home.join("Library/Audio/Plug-Ins/VST3"),
-            home.join("Library/Audio/Plug-Ins/Components"),
-        ]);
-    }
-    // Allow installations outside the platform defaults (portable plugin
-    // folders, per-project tools, CI fixtures, and user-managed bundles)
-    // without recompiling Hirari. `split_paths` uses the native path-list
-    // separator and therefore works on macOS, Linux, and Windows.
-    let env_paths = std::env::var_os("HIRARI_PLUGIN_PATHS")
-        .map(|extra| std::env::split_paths(&extra).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let persisted_paths = persisted_plugin_scan_paths();
-    roots_with_extras(defaults, &env_paths, &persisted_paths)
+    effective_scan_roots()
+        .into_iter()
+        .map(|root| root.path)
+        .collect()
 }
 
 fn format_for(path: &std::path::Path) -> Option<&'static str> {
@@ -136,12 +349,31 @@ fn canonical(path: PathBuf) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-fn collect_candidates(root: &std::path::Path, candidates: &mut Vec<PathBuf>) {
+fn collect_candidates(
+    root: &std::path::Path,
+    candidates: &mut Vec<PathBuf>,
+    failures: &mut Vec<ScanFailure>,
+) {
     if !crate::plugin_admission::safe_candidate(root, "") {
+        // Missing paths are not failures (platform defaults normally
+        // do not all exist); a present-but-uninspectable path is.
+        if root.symlink_metadata().is_err() {
+            if let Err(error) = std::fs::symlink_metadata(root) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    push_scan_failure(failures, root, &error.to_string());
+                }
+            }
+        }
         return;
     }
-    let Ok(metadata) = std::fs::symlink_metadata(root) else {
-        return;
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                push_scan_failure(failures, root, &error.to_string());
+            }
+            return;
+        }
     };
     if !metadata.is_dir() {
         if format_for(root).is_some() {
@@ -157,11 +389,20 @@ fn collect_candidates(root: &std::path::Path, candidates: &mut Vec<PathBuf>) {
         candidates.push(root.to_path_buf());
         return;
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                push_scan_failure(failures, root, &error.to_string());
+            }
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        collect_candidates(&entry.path(), candidates);
+    for entry in entries {
+        match entry {
+            Ok(entry) => collect_candidates(&entry.path(), candidates, failures),
+            Err(error) => push_scan_failure(failures, root, &error.to_string()),
+        }
     }
 }
 
@@ -806,7 +1047,9 @@ fn block_reason_text(reason: &PluginBlockReason) -> String {
 /// Diagnostic snapshot of the process-wide Plugin Manager registry
 /// plus the quarantine store: every recorded inspection, the
 /// blocklist subset (with human-readable reasons), the failed-scan
-/// entries, and all quarantined binary hashes (orphans included).
+/// entries, all quarantined binary hashes (orphans included), the
+/// effective scan roots (defaults/env/persisted with sources, read
+/// fresh), and the most recent scan's failure entries.
 /// The manager registry stores no failure counts, so
 /// `failed_scans` carries one `{plugin_id, reason}` row per
 /// scan/load-blocked inspection instead of invented counts. The
@@ -849,6 +1092,8 @@ pub fn registry_snapshot_value() -> serde_json::Value {
             })
         })
         .collect();
+    let scan_failures = last_scan_failures();
+    let scan_failure_count = scan_failures.len();
     serde_json::json!({
         "ok": true,
         "operation": "plugin_registry_snapshot",
@@ -861,6 +1106,15 @@ pub fn registry_snapshot_value() -> serde_json::Value {
         "failed_scans": failed_scans,
         "blocklist": blocklist,
         "quarantined_hashes": quarantined_hashes(),
+        "effective_scan_roots": effective_scan_roots()
+            .iter()
+            .map(|root| serde_json::json!({
+                "path": root.path.to_string_lossy(),
+                "source": root.source,
+            }))
+            .collect::<Vec<_>>(),
+        "scan_failures": scan_failures,
+        "scan_failure_count": scan_failure_count,
     })
 }
 
@@ -890,11 +1144,29 @@ pub fn scan_with_skipped_count_forced() -> (Vec<InstalledPlugin>, usize) {
 }
 
 pub fn scan_with_skipped_count_mode(force_rehash: bool) -> (Vec<InstalledPlugin>, usize) {
-    scan_roots_with_skipped_count(
+    let (plugins, skipped_count, _) = scan_with_failures_mode(force_rehash);
+    (plugins, skipped_count)
+}
+
+/// Full catalog scan plus the skipped count and the failure entries
+/// (unreadable roots/folders, unreadable directory entries, and
+/// candidates whose binary identity could not be computed). The
+/// failures are also recorded process-wide (see
+/// [`last_scan_failures`]) so snapshot diagnostics can surface them
+/// after the fact. This is the rescan diagnostic's future-facing
+/// shape; [`scan_with_skipped_count_forced`] keeps its historical
+/// tuple for existing callers and discards the listing.
+pub fn scan_with_failures_mode(force_rehash: bool) -> (Vec<InstalledPlugin>, usize, Vec<ScanFailure>) {
+    scan_roots_with_failures(
         roots(),
         plugin_identity_cache_file().as_deref(),
         force_rehash,
     )
+}
+
+/// Forced twin of [`scan_with_failures_mode`] (the rescan path).
+pub fn scan_with_failures_forced() -> (Vec<InstalledPlugin>, usize, Vec<ScanFailure>) {
+    scan_with_failures_mode(true)
 }
 
 fn scan_roots_with_skipped_count(
@@ -902,6 +1174,16 @@ fn scan_roots_with_skipped_count(
     cache_file: Option<&std::path::Path>,
     force_rehash: bool,
 ) -> (Vec<InstalledPlugin>, usize) {
+    let (plugins, skipped_count, _) =
+        scan_roots_with_failures(scan_roots, cache_file, force_rehash);
+    (plugins, skipped_count)
+}
+
+fn scan_roots_with_failures(
+    scan_roots: Vec<PathBuf>,
+    cache_file: Option<&std::path::Path>,
+    force_rehash: bool,
+) -> (Vec<InstalledPlugin>, usize, Vec<ScanFailure>) {
     // Keep one entry per concrete binary/format.  A previous implementation
     // keyed by the display name, which silently discarded e.g. Vital's VST3
     // when its CLAP was also installed.  The browser needs to show every
@@ -916,17 +1198,28 @@ fn scan_roots_with_skipped_count(
     let mut identity_cache = load_plugin_identity_cache(cache_file);
     let loaded_identity_cache = identity_cache.clone();
     let mut seen_candidate_paths: HashSet<String> = HashSet::new();
+    let mut failures: Vec<ScanFailure> = Vec::new();
     for root in &scan_roots {
         let mut candidates = Vec::new();
-        collect_candidates(&root, &mut candidates);
+        collect_candidates(root, &mut candidates, &mut failures);
         for path in candidates {
             let Some(format) = format_for(&path) else {
                 skipped_count = skipped_count.saturating_add(1);
                 continue;
             };
-            let Some(path) = canonical(path) else {
-                skipped_count = skipped_count.saturating_add(1);
-                continue;
+            let path = match canonical(path.clone()) {
+                Some(path) => path,
+                None => {
+                    skipped_count = skipped_count.saturating_add(1);
+                    // `canonical` discards the io error; re-derive it
+                    // only for the (rare) failure row.
+                    let reason = std::fs::canonicalize(&path)
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "unreadable path".to_owned());
+                    push_scan_failure(&mut failures, &path, &reason);
+                    continue;
+                }
             };
             let Some(file_name) = path.file_stem().and_then(|v| v.to_str()) else {
                 skipped_count = skipped_count.saturating_add(1);
@@ -940,6 +1233,11 @@ fn scan_roots_with_skipped_count(
             // later fail much deeper in the sandbox admission path.
             if binary_bytes == 0 || binary_hash.is_empty() {
                 skipped_count = skipped_count.saturating_add(1);
+                push_scan_failure(
+                    &mut failures,
+                    &path,
+                    "unreadable or empty binary identity",
+                );
                 continue;
             }
             let name = file_name.to_owned();
@@ -1000,13 +1298,14 @@ fn scan_roots_with_skipped_count(
     }
     let plugins: Vec<InstalledPlugin> = found.into_values().collect();
     record_catalog_scan(&plugins);
+    record_last_scan_failures(&failures);
     prune_plugin_identity_cache(&mut identity_cache, &seen_candidate_paths);
     if identity_cache != loaded_identity_cache {
         if let Some(cache_file) = cache_file {
             let _ = save_plugin_identity_cache_to(cache_file, &identity_cache);
         }
     }
-    (plugins, skipped_count)
+    (plugins, skipped_count, failures)
 }
 
 fn content_fingerprint(value: &str) -> String {
@@ -1326,6 +1625,237 @@ mod scan_path_discovery_tests {
                 PathBuf::from("/persisted/plugins"),
             ],
             "env extends defaults (never replaces) and persisted folders extend after env"
+        );
+    }
+
+    #[test]
+    fn platform_default_roots_are_per_os_with_injected_dirs() {
+        let home = PathBuf::from("/home/tester");
+        let pf = PathBuf::from(r"C:\Program Files");
+        let common = PathBuf::from(r"C:\Program Files\Common Files");
+        let appdata = PathBuf::from(r"C:\Users\tester\AppData\Roaming");
+        let dirs = ScanRootDirs {
+            home: Some(&home),
+            program_files: Some(pf.as_path()),
+            common_program_files: Some(common.as_path()),
+            appdata: Some(appdata.as_path()),
+        };
+        // macOS: unchanged system + user Audio/Plug-Ins, CLAP/VST3/Components.
+        assert_eq!(
+            platform_default_scan_roots_for(ScanRootPlatform::MacOs, dirs),
+            vec![
+                PathBuf::from("/Library/Audio/Plug-Ins/CLAP"),
+                PathBuf::from("/Library/Audio/Plug-Ins/VST3"),
+                PathBuf::from("/Library/Audio/Plug-Ins/Components"),
+                home.join("Library/Audio/Plug-Ins/CLAP"),
+                home.join("Library/Audio/Plug-Ins/VST3"),
+                home.join("Library/Audio/Plug-Ins/Components"),
+            ]
+        );
+        // Linux: user ~/.vst3 + ~/.clap, then /usr/lib and /usr/local/lib.
+        assert_eq!(
+            platform_default_scan_roots_for(ScanRootPlatform::Linux, dirs),
+            vec![
+                home.join(".vst3"),
+                home.join(".clap"),
+                PathBuf::from("/usr/lib/vst3"),
+                PathBuf::from("/usr/lib/clap"),
+                PathBuf::from("/usr/local/lib/vst3"),
+                PathBuf::from("/usr/local/lib/clap"),
+            ]
+        );
+        // Windows: ProgramFiles Steinberg VST3, CommonProgramFiles
+        // VST3 + CLAP, then APPDATA VST3.
+        assert_eq!(
+            platform_default_scan_roots_for(ScanRootPlatform::Windows, dirs),
+            vec![
+                pf.join("Steinberg").join("VST3"),
+                common.join("VST3"),
+                common.join("CLAP"),
+                appdata.join("VST3"),
+            ]
+        );
+        // Missing injected dirs contribute no user roots; absolute
+        // system roots still list on macOS/Linux. Unsupported: none.
+        let empty = ScanRootDirs::default();
+        assert_eq!(
+            platform_default_scan_roots_for(ScanRootPlatform::MacOs, empty).len(),
+            3
+        );
+        assert_eq!(
+            platform_default_scan_roots_for(ScanRootPlatform::Linux, empty),
+            vec![
+                PathBuf::from("/usr/lib/vst3"),
+                PathBuf::from("/usr/lib/clap"),
+                PathBuf::from("/usr/local/lib/vst3"),
+                PathBuf::from("/usr/local/lib/clap"),
+            ]
+        );
+        assert!(
+            platform_default_scan_roots_for(ScanRootPlatform::Windows, empty).is_empty()
+        );
+        assert!(
+            platform_default_scan_roots_for(ScanRootPlatform::Unsupported, dirs).is_empty()
+        );
+    }
+
+    #[test]
+    fn effective_roots_keep_first_source_on_duplicates() {
+        let composed = effective_scan_roots_with(
+            vec![PathBuf::from("/a"), PathBuf::from("/b")],
+            &[PathBuf::from("/b"), PathBuf::from("/c")],
+            &[
+                PathBuf::from("/c"),
+                PathBuf::from("/d"),
+                PathBuf::from("/a"),
+            ],
+        );
+        let summary: Vec<(&str, &str)> = composed
+            .iter()
+            .map(|root| (root.path.to_str().unwrap(), root.source.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("/a", "default"),
+                ("/b", "default"),
+                ("/c", "env"),
+                ("/d", "persisted"),
+            ],
+            "defaults then env then persisted, first source wins on duplicates"
+        );
+    }
+
+    #[test]
+    fn scan_failure_listing_names_empty_identity_and_never_missing_roots() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "hirari-scan-failures-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("GoodProbe.vst3"),
+            b"hirari readable fake plugin bytes\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("EmptyProbe.vst3"), b"").unwrap();
+
+        let (plugins, skipped, failures) =
+            scan_roots_with_failures(vec![root.clone()], None, false);
+        assert!(
+            plugins.iter().any(|plugin| plugin.name == "GoodProbe"),
+            "readable fixture must scan: {plugins:?}"
+        );
+        assert!(skipped >= 1, "empty fixture counts as skipped: {skipped}");
+        let failure = failures
+            .iter()
+            .find(|failure| failure.path.ends_with("EmptyProbe.vst3"))
+            .unwrap_or_else(|| panic!("empty identity must list as a failure: {failures:?}"));
+        assert!(
+            failure.reason.contains("identity"),
+            "identity failure names its reason: {failure:?}"
+        );
+
+        // A missing root is not a failure: defaults normally do not
+        // all exist, and listing them would be pure noise.
+        let missing = root.join("definitely-missing-root");
+        let (plugins, skipped, failures) =
+            scan_roots_with_failures(vec![missing.clone()], None, false);
+        assert!(plugins.is_empty());
+        assert_eq!(skipped, 0);
+        assert!(
+            failures
+                .iter()
+                .all(|failure| failure.path != missing.to_string_lossy()),
+            "missing roots never list as failures: {failures:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_failure_listing_names_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "hirari-scan-unreadable-{}-{nonce}",
+            std::process::id()
+        ));
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("HiddenProbe.vst3"), b"unreachable bytes\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root (or a CAP_DAC_OVERRIDE runner) ignores mode bits; the
+        // unreadable fixture is then meaningless, so restore and skip
+        // the assertion rather than flaking.
+        let still_readable = std::fs::read_dir(&locked).is_ok();
+        let (_, _, failures) = if still_readable {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        } else {
+            scan_roots_with_failures(vec![root.clone()], None, false)
+        };
+        let failure = failures
+            .iter()
+            .find(|failure| failure.path.ends_with("locked"))
+            .unwrap_or_else(|| panic!("unreadable dir must list as a failure: {failures:?}"));
+        assert!(
+            !failure.reason.is_empty(),
+            "the io reason rides with the path: {failure:?}"
+        );
+        assert!(
+            failures
+                .iter()
+                .all(|failure| !failure.path.ends_with("HiddenProbe.vst3")),
+            "the hidden candidate is never reached, so it cannot list: {failures:?}"
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn registry_snapshot_carries_effective_roots_and_scan_failures() {
+        let snapshot = registry_snapshot_value();
+        let roots = snapshot
+            .get("effective_scan_roots")
+            .and_then(serde_json::Value::as_array)
+            .expect("effective_scan_roots array");
+        for root in roots {
+            assert!(root.get("path").and_then(serde_json::Value::as_str).is_some());
+            assert!(
+                root.get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|source| ["default", "env", "persisted"].contains(&source)),
+                "source labels are default/env/persisted: {root}"
+            );
+        }
+        if matches!(
+            current_scan_root_platform(),
+            ScanRootPlatform::MacOs | ScanRootPlatform::Linux
+        ) {
+            assert!(
+                roots.iter().any(|root| root.get("source").and_then(serde_json::Value::as_str)
+                    == Some("default")),
+                "platform defaults always list on macOS/Linux: {snapshot}"
+            );
+        }
+        let failures = snapshot
+            .get("scan_failures")
+            .and_then(serde_json::Value::as_array)
+            .expect("scan_failures array");
+        assert_eq!(
+            snapshot.get("scan_failure_count").and_then(serde_json::Value::as_u64),
+            Some(failures.len() as u64),
+            "count matches the listing in the same snapshot: {snapshot}"
         );
     }
 

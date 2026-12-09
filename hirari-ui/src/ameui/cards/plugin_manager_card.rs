@@ -77,6 +77,24 @@ struct BlocklistRow {
     scan_cache_fingerprint: Option<u64>,
 }
 
+/// One effective scan root as the registry snapshot reports it: the
+/// folder the catalog scan actually walks plus which source
+/// contributed it (`default` / `env` / `persisted`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffectiveScanRootRow {
+    path: String,
+    source: String,
+}
+
+/// One scan failure as the registry snapshot reports it: the unreadable
+/// root/folder or unreadable-or-empty candidate, with the reason the
+/// scan recorded for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScanFailureRow {
+    path: String,
+    reason: String,
+}
+
 /// Parses `HirariCore::missing_plugins_json`. `None` is the
 /// unavailable/malformed response, kept distinct from an empty (but
 /// readable) list.
@@ -426,6 +444,76 @@ fn parse_blocklist_snapshot(
         }
     }
     Some(rows)
+}
+
+/// Parses the `effective_scan_roots` listing of
+/// `HirariCore::registry_snapshot_json` (`{path, source}` rows in scan
+/// order). Entries without a path are skipped (nothing to show); a
+/// missing/unknown source reads as `default` rather than inventing a
+/// label. `None` is the unavailable/malformed response, kept distinct
+/// from an empty (but readable) list.
+fn parse_effective_scan_roots(snapshot_json: &str) -> Option<Vec<EffectiveScanRootRow>> {
+    let value: serde_json::Value = serde_json::from_str(snapshot_json).ok()?;
+    if value.get("ok")?.as_bool()? != true {
+        return None;
+    }
+    let entries = value.get("effective_scan_roots")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let path = entry.get("path")?.as_str()?.trim();
+                if path.is_empty() {
+                    return None;
+                }
+                let source = entry
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|source| !source.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                Some(EffectiveScanRootRow {
+                    path: path.to_owned(),
+                    source,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Parses the `scan_failures` listing of the same snapshot (`{path,
+/// reason}` rows from the most recent completed scan). Entries
+/// without a path are skipped; a missing reason reads as
+/// `scan failed`. `None` mirrors [`parse_effective_scan_roots`].
+fn parse_scan_failures(snapshot_json: &str) -> Option<Vec<ScanFailureRow>> {
+    let value: serde_json::Value = serde_json::from_str(snapshot_json).ok()?;
+    if value.get("ok")?.as_bool()? != true {
+        return None;
+    }
+    let entries = value.get("scan_failures")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let path = entry.get("path")?.as_str()?.trim();
+                if path.is_empty() {
+                    return None;
+                }
+                let reason = entry
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or("scan failed")
+                    .to_owned();
+                Some(ScanFailureRow {
+                    path: path.to_owned(),
+                    reason,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Whether a bridge diagnostic response (`{"ok":true,...}`) accepted
@@ -857,10 +945,53 @@ struct RescanReport {
     status: String,
     feedback: Option<String>,
     quarantined: Vec<QuarantinedPluginRow>,
+    skipped_count: usize,
+    scan_failures: Vec<ScanFailureRow>,
+}
+
+/// RESCAN feedback line: the skipped count (historical wording,
+/// unchanged when no failure entries are known) plus, when the scan
+/// recorded failures, their count and the first failure's path and
+/// reason so an unreadable folder is visible without hunting.
+fn rescan_feedback_text(skipped_count: usize, failures: &[ScanFailureRow]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if skipped_count > 0 {
+        parts.push(format!(
+            "Plugin rescan skipped {skipped_count} unreadable or invalid entr{}",
+            if skipped_count == 1 { "y" } else { "ies" }
+        ));
+    }
+    if !failures.is_empty() {
+        let first = &failures[0];
+        let first_label = elide_plugin_label(
+            &format!(
+                "{}: {} — {}",
+                if skipped_count > 0 {
+                    "first scan failure"
+                } else {
+                    "Plugin rescan reported scan failures"
+                },
+                first.path,
+                first.reason
+            ),
+            120,
+        );
+        let count_label = format!(
+            "{count} scan failure{plural}",
+            count = failures.len(),
+            plural = if failures.len() == 1 { "" } else { "s" }
+        );
+        parts.push(if skipped_count > 0 {
+            format!("{count_label} ({first_label})")
+        } else {
+            first_label
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn format_rescan_report(response: &str) -> RescanReport {
-    let parsed = (|| -> Option<(usize, usize)> {
+    let parsed = (|| -> Option<(usize, usize, Vec<ScanFailureRow>)> {
         let value: serde_json::Value = serde_json::from_str(response).ok()?;
         if value.get("ok")?.as_bool()? != true {
             return None;
@@ -873,20 +1004,48 @@ fn format_rescan_report(response: &str) -> RescanReport {
                 .unwrap_or(0),
         )
         .ok()?;
-        Some((plugin_count, skipped_count))
+        // Forward-compatible: a rescan diagnostic that grows a
+        // `scan_failures` listing parses here; older responses simply
+        // carry none (the card merges the registry snapshot's listing).
+        let scan_failures = value
+            .get("scan_failures")
+            .and_then(serde_json::Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let path = entry.get("path")?.as_str()?.trim();
+                        if path.is_empty() {
+                            return None;
+                        }
+                        Some(ScanFailureRow {
+                            path: path.to_owned(),
+                            reason: entry
+                                .get("reason")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|reason| !reason.is_empty())
+                                .unwrap_or("scan failed")
+                                .to_owned(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((plugin_count, skipped_count, scan_failures))
     })();
     match parsed {
-        Some((plugin_count, skipped_count)) => RescanReport {
-            ok: true,
-            status: format!("PLUGINS RESCANNED · {plugin_count} found"),
-            feedback: (skipped_count > 0).then(|| {
-                format!(
-                    "Plugin rescan skipped {skipped_count} unreadable or invalid entr{}",
-                    if skipped_count == 1 { "y" } else { "ies" }
-                )
-            }),
-            quarantined: parse_quarantined_plugins(response),
-        },
+        Some((plugin_count, skipped_count, scan_failures)) => {
+            let feedback = rescan_feedback_text(skipped_count, &scan_failures);
+            RescanReport {
+                ok: true,
+                status: format!("PLUGINS RESCANNED · {plugin_count} found"),
+                feedback,
+                quarantined: parse_quarantined_plugins(response),
+                skipped_count,
+                scan_failures,
+            }
+        }
         None => RescanReport {
             ok: false,
             status: "PLUGIN RESCAN FAILED".to_owned(),
@@ -896,6 +1055,8 @@ fn format_rescan_report(response: &str) -> RescanReport {
                     .unwrap_or_else(|| "the engine refused the rescan".to_owned())
             )),
             quarantined: Vec::new(),
+            skipped_count: 0,
+            scan_failures: Vec::new(),
         },
     }
 }
@@ -990,6 +1151,68 @@ fn scan_path_row_label(path: &str) -> String {
     elide_plugin_label(path, 88)
 }
 
+/// Effective-root slots (defaults + env + persisted), fixed for the
+/// same reason as [`MISSING_VISIBLE_ROWS`]. Eight covers every
+/// platform's default list (macOS/Linux: six) plus a couple of
+/// env/persisted roots inline; the footer names any overflow.
+const EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS: usize = 8;
+
+/// Scan-failure slots from the most recent scan, fixed like
+/// [`MISSING_VISIBLE_ROWS`].
+const SCAN_FAILURE_VISIBLE_ROWS: usize = 4;
+
+/// Row label for one effective scan root: source, then path (elided
+/// to a caption-safe length; the source rides verbatim for the three
+/// known labels and unknown sources paint as reported).
+fn effective_root_row_label(row: &EffectiveScanRootRow) -> String {
+    elide_plugin_label(&format!("{} · {}", row.source, row.path), 88)
+}
+
+/// Row label for one scan failure: path, then the recorded reason.
+fn scan_failure_row_label(row: &ScanFailureRow) -> String {
+    let reason = if row.reason.trim().is_empty() {
+        "scan failed"
+    } else {
+        row.reason.trim()
+    };
+    elide_plugin_label(&format!("{} · {}", row.path, reason), 88)
+}
+
+fn effective_roots_footer(roots: &Option<Vec<EffectiveScanRootRow>>) -> String {
+    match roots {
+        None => "Effective scan roots unavailable — engine not ready.".to_owned(),
+        Some(rows) if rows.is_empty() => "No effective scan roots.".to_owned(),
+        Some(rows) if rows.len() > EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS => format!(
+            "Showing the first {EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS} of {} effective \
+             scan root(s) — defaults, then HIRARI_PLUGIN_PATHS, then persisted folders.",
+            rows.len()
+        ),
+        Some(rows) => format!(
+            "{} effective scan root(s) — defaults, then HIRARI_PLUGIN_PATHS, \
+             then persisted folders.",
+            rows.len()
+        ),
+    }
+}
+
+fn scan_failures_footer(failures: &Option<Vec<ScanFailureRow>>) -> String {
+    match failures {
+        None => "Scan failures unavailable — engine not ready.".to_owned(),
+        Some(rows) if rows.is_empty() => {
+            "No scan failures in the last scan — every root was readable.".to_owned()
+        }
+        Some(rows) if rows.len() > SCAN_FAILURE_VISIBLE_ROWS => format!(
+            "Showing the first {SCAN_FAILURE_VISIBLE_ROWS} of {} scan failure(s) \
+             from the last scan — path and reason.",
+            rows.len()
+        ),
+        Some(rows) => format!(
+            "{} scan failure(s) from the last scan — path and reason.",
+            rows.len()
+        ),
+    }
+}
+
 fn scan_paths_footer(paths: &[String]) -> String {
     match paths.len() {
         0 => "No extra scan folders — defaults and HIRARI_PLUGIN_PATHS only.".to_owned(),
@@ -1072,16 +1295,35 @@ impl HirariAmeApp {
         // quarantined catalog rows above, so it shares their
         // PLUGINS gating (off-page the catalog subset is empty and
         // every blocked row would otherwise look uncatalogued).
+        // One registry snapshot feeds the blocklist, the effective
+        // scan roots, and the last scan's failures. Fetched after
+        // the quarantined catalog read above so a just-completed
+        // catalog scan's failures are the ones that paint.
+        let snapshot_json: Option<String> = if self.workspace_screen.get() == "PLUGINS" {
+            self.core.as_ref().map(|core| core.registry_snapshot_json())
+        } else {
+            None
+        };
         let blocklisted: Option<Vec<BlocklistRow>> = if self.workspace_screen.get() == "PLUGINS" {
-            self.core
-                .as_ref()
-                .map(|core| {
-                    parse_blocklist_snapshot(
-                        &core.registry_snapshot_json(),
-                        quarantined.as_deref().unwrap_or(&[]),
-                    )
-                })
-                .unwrap_or(None)
+            snapshot_json.as_ref().and_then(|snapshot| {
+                parse_blocklist_snapshot(snapshot, quarantined.as_deref().unwrap_or(&[]))
+            })
+        } else {
+            self.core.as_ref().map(|_| Vec::new())
+        };
+        // Effective roots + last-scan failures share the snapshot's
+        // PLUGINS gating (off-page views are discarded here).
+        let effective_roots: Option<Vec<EffectiveScanRootRow>> =
+            if self.workspace_screen.get() == "PLUGINS" {
+                snapshot_json
+                    .as_deref()
+                    .and_then(parse_effective_scan_roots)
+            } else {
+                self.core.as_ref().map(|_| Vec::new())
+            };
+        let scan_failures: Option<Vec<ScanFailureRow>> = if self.workspace_screen.get() == "PLUGINS"
+        {
+            snapshot_json.as_deref().and_then(parse_scan_failures)
         } else {
             self.core.as_ref().map(|_| Vec::new())
         };
@@ -1149,7 +1391,19 @@ impl HirariAmeApp {
             .secondary()
             .on_press(move |_| {
                 let Some(core) = &rescan_core else { return };
-                let report = format_rescan_report(&core.rescan_plugins_diagnostic_json());
+                let mut report = format_rescan_report(&core.rescan_plugins_diagnostic_json());
+                // The rescan diagnostic carries counts only; the
+                // registry snapshot recorded this scan's failures, so
+                // merge them into the feedback when the diagnostic
+                // itself listed none.
+                if report.ok && report.scan_failures.is_empty() {
+                    if let Some(failures) = parse_scan_failures(&core.registry_snapshot_json()) {
+                        if !failures.is_empty() {
+                            report.feedback = rescan_feedback_text(report.skipped_count, &failures);
+                            report.scan_failures = failures;
+                        }
+                    }
+                }
                 if report.ok {
                     seed_plugin_manager_catalog(core, report.quarantined.clone());
                 } else {
@@ -1203,6 +1457,40 @@ impl HirariAmeApp {
             }
         }
         rows.push(View::Caption(scan_paths_footer(&scan_paths)));
+
+        // EFFECTIVE ROOTS: the full root list the scan walks
+        // (platform defaults, HIRARI_PLUGIN_PATHS, persisted extras),
+        // read-only — only the persisted subset above is editable.
+        rows.push(View::Caption("EFFECTIVE ROOTS".to_owned()));
+        let effective_root_rows: &[EffectiveScanRootRow] =
+            effective_roots.as_deref().unwrap_or(&[]);
+        for slot in 0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS {
+            let label = match effective_root_rows.get(slot) {
+                Some(entry) => effective_root_row_label(entry),
+                None => String::new(),
+            };
+            rows.push(
+                View::HStack(vec![View::Caption(label)])
+                    .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+            );
+        }
+        rows.push(View::Caption(effective_roots_footer(&effective_roots)));
+
+        // SCAN FAILURES: unreadable roots/folders and unreadable-or-
+        // empty candidates from the most recent scan, with reasons.
+        rows.push(View::Caption("SCAN FAILURES".to_owned()));
+        let scan_failure_rows: &[ScanFailureRow] = scan_failures.as_deref().unwrap_or(&[]);
+        for slot in 0..SCAN_FAILURE_VISIBLE_ROWS {
+            let label = match scan_failure_rows.get(slot) {
+                Some(entry) => scan_failure_row_label(entry),
+                None => String::new(),
+            };
+            rows.push(
+                View::HStack(vec![View::Caption(label)])
+                    .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+            );
+        }
+        rows.push(View::Caption(scan_failures_footer(&scan_failures)));
 
         rows.push(View::Caption("MISSING PLUGINS".to_owned()));
         let missing_rows: &[MissingPluginRow] = missing.as_deref().unwrap_or(&[]);
@@ -2355,6 +2643,147 @@ mod tests {
     }
 
     #[test]
+    fn parse_effective_roots_and_scan_failures_read_the_snapshot_listings() {
+        let snapshot = "{\"ok\":true,\"effective_scan_roots\":[\
+            {\"path\":\"/usr/lib/vst3\",\"source\":\"default\"},\
+            {\"path\":\"/env/plugins\",\"source\":\"env\"},\
+            {\"path\":\"/extra/plugins\",\"source\":\"persisted\"},\
+            {\"path\":\"\",\"source\":\"env\"},\
+            {\"path\":\"/no-source\"}],\
+            \"scan_failures\":[\
+            {\"path\":\"/locked\",\"reason\":\"Permission denied (os error 13)\"},\
+            {\"path\":\"/bin/Empty.vst3\"},\
+            {\"path\":\"\"}]}";
+        let roots = parse_effective_scan_roots(snapshot).expect("ok snapshot parses");
+        assert_eq!(
+            roots,
+            vec![
+                EffectiveScanRootRow {
+                    path: "/usr/lib/vst3".to_owned(),
+                    source: "default".to_owned(),
+                },
+                EffectiveScanRootRow {
+                    path: "/env/plugins".to_owned(),
+                    source: "env".to_owned(),
+                },
+                EffectiveScanRootRow {
+                    path: "/extra/plugins".to_owned(),
+                    source: "persisted".to_owned(),
+                },
+                EffectiveScanRootRow {
+                    path: "/no-source".to_owned(),
+                    source: "default".to_owned(),
+                },
+            ],
+            "empty paths skip; a missing source reads as default"
+        );
+        assert_eq!(effective_root_row_label(&roots[1]), "env · /env/plugins");
+
+        let failures = parse_scan_failures(snapshot).expect("ok snapshot parses");
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(failures[0].path, "/locked");
+        assert_eq!(failures[0].reason, "Permission denied (os error 13)");
+        assert_eq!(failures[1].reason, "scan failed");
+        let label = scan_failure_row_label(&failures[0]);
+        assert!(label.contains("/locked"), "{label}");
+        assert!(label.contains("Permission denied"), "{label}");
+
+        assert_eq!(parse_effective_scan_roots("{\"ok\":false}"), None);
+        assert_eq!(parse_scan_failures("not json"), None);
+        assert_eq!(
+            parse_effective_scan_roots("{\"ok\":true,\"effective_scan_roots\":[]}"),
+            Some(Vec::new()),
+            "an empty readable listing stays distinct from unavailable"
+        );
+        assert_eq!(
+            parse_scan_failures("{\"ok\":true,\"scan_failures\":[]}"),
+            Some(Vec::new())
+        );
+
+        assert_eq!(
+            effective_roots_footer(&None),
+            "Effective scan roots unavailable — engine not ready."
+        );
+        assert_eq!(
+            effective_roots_footer(&Some(Vec::new())),
+            "No effective scan roots."
+        );
+        let overflow = effective_roots_footer(&Some(
+            roots
+                .clone()
+                .into_iter()
+                .chain((0..EFFECTIVE_SCAN_ROOT_VISIBLE_ROWS + 1).map(|index| {
+                    EffectiveScanRootRow {
+                        path: format!("/extra-{index}"),
+                        source: "env".to_owned(),
+                    }
+                }))
+                .collect::<Vec<_>>(),
+        ));
+        assert!(overflow.contains("Showing the first"), "{overflow}");
+
+        assert_eq!(
+            scan_failures_footer(&None),
+            "Scan failures unavailable — engine not ready."
+        );
+        assert!(
+            scan_failures_footer(&Some(Vec::new())).contains("No scan failures"),
+            "empty failures read as a clean last scan"
+        );
+        let failure_overflow = scan_failures_footer(&Some(vec![
+            ScanFailureRow {
+                path: "/locked".to_owned(),
+                reason: "denied".to_owned(),
+            };
+            SCAN_FAILURE_VISIBLE_ROWS + 1
+        ]));
+        assert!(
+            failure_overflow.contains("Showing the first"),
+            "{failure_overflow}"
+        );
+    }
+
+    #[test]
+    fn rescan_report_surfaces_scan_failures_in_feedback() {
+        // A diagnostic that lists failures names the first one.
+        let report = format_rescan_report(
+            "{\"ok\":true,\"plugin_count\":2,\"skipped_count\":1,\"plugins\":[],\
+             \"scan_failures\":[{\"path\":\"/locked\",\"reason\":\"Permission denied\"}]}",
+        );
+        assert!(report.ok);
+        assert_eq!(report.scan_failures.len(), 1);
+        let feedback = report.feedback.expect("failures produce feedback");
+        assert!(feedback.contains("Plugin rescan skipped 1"), "{feedback}");
+        assert!(feedback.contains("1 scan failure"), "{feedback}");
+        assert!(feedback.contains("/locked"), "{feedback}");
+        assert!(feedback.contains("Permission denied"), "{feedback}");
+
+        // Failures with no skipped candidates still surface.
+        let only_failures = format_rescan_report(
+            "{\"ok\":true,\"plugin_count\":2,\"skipped_count\":0,\"plugins\":[],\
+             \"scan_failures\":[{\"path\":\"/locked\",\"reason\":\"Permission denied\"}]}",
+        );
+        let feedback = only_failures.feedback.expect("failures produce feedback");
+        assert!(feedback.contains("/locked"), "{feedback}");
+        assert_eq!(only_failures.skipped_count, 0);
+
+        // The snapshot-merge path rebuilds the same feedback shape.
+        let merged = rescan_feedback_text(
+            1,
+            &[ScanFailureRow {
+                path: "/bin/Empty.vst3".to_owned(),
+                reason: "unreadable or empty binary identity".to_owned(),
+            }],
+        )
+        .expect("failures produce feedback");
+        assert!(merged.contains("/bin/Empty.vst3"), "{merged}");
+        assert!(
+            merged.contains("unreadable or empty binary identity"),
+            "{merged}"
+        );
+    }
+
+    #[test]
     fn scan_path_editor_adds_and_removes_persisted_folders() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
@@ -2481,6 +2910,89 @@ mod tests {
                         .as_deref()
                         .is_some_and(|message| message.contains("skipped")),
                     "the empty fixture bundle must surface as skipped: {feedback:?}"
+                );
+
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                restore_env_var("HIRARI_CONFIG_DIR", previous_config);
+                let _ = std::fs::remove_dir_all(&directory);
+                let _ = std::fs::remove_dir_all(&config_dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn rescan_feedback_names_the_empty_fixture_as_a_scan_failure() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
+                let directory = unique_temp_dir("rescan-failure");
+                std::fs::write(directory.join("FailureEmpty.vst3"), b"")
+                    .expect("empty fixture must write");
+                let config_dir = unique_temp_dir("rescan-failure-config");
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                let previous_config = std::env::var_os("HIRARI_CONFIG_DIR");
+                std::env::set_var("HIRARI_PLUGIN_PATHS", directory.to_string_lossy().as_ref());
+                std::env::set_var("HIRARI_CONFIG_DIR", &config_dir);
+
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+
+                // The effective-roots + failure listings paint from
+                // the registry snapshot after the paint-time catalog
+                // scan recorded the empty fixture as a failure.
+                let snapshot = core.registry_snapshot_json();
+                let failures = parse_scan_failures(&snapshot).expect("snapshot parses");
+                assert!(
+                    failures
+                        .iter()
+                        .any(|failure| failure.path.ends_with("FailureEmpty.vst3")),
+                    "the empty fixture must list as a scan failure: {failures:?}"
+                );
+                let roots = parse_effective_scan_roots(&snapshot).expect("snapshot parses");
+                assert!(
+                    roots.iter().any(
+                        |root| root.source == "env" && root.path == directory.to_string_lossy()
+                    ),
+                    "the env root must list with its source: {roots:?}"
+                );
+
+                let rescan = harness
+                    .find_button_by_action("plugin_manager.rescan")
+                    .expect("RESCAN button must paint in the manager card");
+                let _ = harness.click_button(rescan);
+
+                let feedback = harness.app().transport_feedback.get();
+                assert!(
+                    feedback
+                        .as_deref()
+                        .is_some_and(|message| message.contains("scan failure")
+                            && message.contains("FailureEmpty.vst3")),
+                    "RESCAN feedback must name the failure: {feedback:?}"
+                );
+
+                // The new fixed sections paint and survive a refresh
+                // (stable node census).
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.rescan")
+                        .is_some(),
+                    "the card must still paint after the failure refresh"
                 );
 
                 restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
