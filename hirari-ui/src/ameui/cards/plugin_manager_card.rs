@@ -1758,6 +1758,7 @@ mod tests {
                     bundle_path: spec.path,
                     plugin_id: spec.plugin_id,
                     bus_layout: Vec::new(),
+                    output_buses: Vec::new(),
                     component_ids: Vec::new(),
                     input_channels: 0,
                     output_channels: 2,

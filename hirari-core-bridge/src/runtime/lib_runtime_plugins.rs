@@ -1,3 +1,70 @@
+/// Cap on manifest entries accepted from one probe document. Real
+/// plug-ins report a handful of output buses; anything past this is
+/// a malformed probe payload, not a wider instrument.
+const MAX_PROBE_OUTPUT_BUSES: usize = 64;
+
+/// Parses the `output_buses` manifest array out of one worker
+/// `--params` probe document (the probe consumer for the batch-281
+/// discovery field). Malformed entries are skipped, never guessed:
+/// a missing/non-array field, non-object entries, and over-long
+/// strings yield no buses for that entry. Buses keep probe order;
+/// an entry without a numeric `index` uses its array position.
+pub(crate) fn parse_plugin_output_buses(
+    probe_json: &str,
+) -> Vec<crate::project_contracts::PluginOutputBusContract> {
+    use crate::project_contracts::PluginOutputBusContract;
+    let clean_text = |value: &serde_json::Value, key: &str| -> String {
+        let text = value.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+        text.chars()
+            .filter(|character| *character != '\0')
+            .take(256)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(probe_json) else {
+        return Vec::new();
+    };
+    let Some(entries) = document.get("output_buses").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut buses = Vec::new();
+    for (position, entry) in entries.iter().enumerate() {
+        if buses.len() >= MAX_PROBE_OUTPUT_BUSES {
+            break;
+        }
+        if !entry.is_object() {
+            continue;
+        }
+        let index = entry
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(position as u32);
+        buses.push(PluginOutputBusContract {
+            index,
+            name: clean_text(entry, "name"),
+            channels: entry
+                .get("channels")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0),
+            layout: clean_text(entry, "layout"),
+            speaker_arrangement: entry
+                .get("speaker_arrangement")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            bus_type: clean_text(entry, "bus_type"),
+            flags: entry
+                .get("flags")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0),
+        });
+    }
+    buses
+}
+
 impl HirariCore {
     pub fn openutau_project_state_json(&self) -> String {
         self.openutau_vocals
@@ -158,6 +225,87 @@ impl HirariCore {
         }
     }
 
+    /// Runs the one-shot worker probe for `path`, parses its
+    /// output-bus manifest, and registers it for hydration. Returns
+    /// the manifest (empty when the probe is unavailable or the
+    /// format reports no buses — `[]` is the probe's unknown answer,
+    /// never a fabricated bus list).
+    fn probe_and_register_plugin_output_buses(
+        &self,
+        path: &str,
+    ) -> Vec<crate::project_contracts::PluginOutputBusContract> {
+        let buses = crate::plugin_catalog::probe_worker_parameters(path)
+            .map(|json| parse_plugin_output_buses(&json))
+            .unwrap_or_default();
+        crate::project_contracts::register_plugin_output_buses(path, buses.clone());
+        buses
+    }
+
+    /// Resolves the bundle path of sandbox slot `plugin_index`
+    /// (chain index) on `track_id` via the snapshot/path pairing
+    /// `sandbox_snapshots` itself uses: snapshots enumerate engine
+    /// statuses in the same order `sandbox_plugin_paths` returns
+    /// paths, so the snapshot position indexes the path vec.
+    fn sandbox_slot_path(&self, track_id: u32, plugin_index: u32) -> Option<String> {
+        let snapshots = self.sandbox_snapshots();
+        let position = snapshots
+            .iter()
+            .position(|snapshot| snapshot.track_id == track_id && snapshot.plugin_index == plugin_index)?;
+        self.sandbox_plugin_paths().into_iter().nth(position)
+    }
+
+    fn plugin_output_buses_diagnostic(&self, track_id: u32, plugin_index: u32, force_probe: bool) -> String {
+        let Some(path) = self.sandbox_slot_path(track_id, plugin_index) else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "sandbox_slot_unavailable",
+                "track_id": track_id,
+                "plugin_index": plugin_index,
+                "output_buses": [],
+                "routing": "not_yet_routed",
+            })
+            .to_string();
+        };
+        let (buses, source) = if !force_probe {
+            let registered = crate::project_contracts::plugin_output_buses_for_path(&path);
+            if !registered.is_empty() {
+                (registered, "cache")
+            } else {
+                (self.probe_and_register_plugin_output_buses(&path), "probe")
+            }
+        } else {
+            (self.probe_and_register_plugin_output_buses(&path), "probe")
+        };
+        serde_json::json!({
+            "ok": true,
+            "source": source,
+            "track_id": track_id,
+            "plugin_index": plugin_index,
+            "path": path,
+            "output_buses": buses,
+            "routing": "not_yet_routed",
+        })
+        .to_string()
+    }
+
+    /// Output-bus manifest for one sandbox slot: the registered
+    /// probe manifest for its binary, probing once on first read.
+    /// `routing` stays `not_yet_routed` until the aux-tap wave lands
+    /// — the manifest is display/persistence metadata in this wave.
+    pub fn plugin_output_buses_diagnostic_json(&self, track_id: u32, plugin_index: u32) -> String {
+        self.plugin_output_buses_diagnostic(track_id, plugin_index, false)
+    }
+
+    /// Forces a fresh probe for one sandbox slot's output-bus
+    /// manifest (the strip's RE-PROBE action) and re-registers it.
+    pub fn plugin_output_buses_reprobe_diagnostic_json(
+        &self,
+        track_id: u32,
+        plugin_index: u32,
+    ) -> String {
+        self.plugin_output_buses_diagnostic(track_id, plugin_index, true)
+    }
+
     pub fn clear_plugin_quarantine_diagnostic_json(&self, path: &str) -> String {
         match crate::plugin_catalog::clear_quarantine_path(path) {
             Ok(plugin) => serde_json::json!({
@@ -216,7 +364,16 @@ impl HirariCore {
             return serde_json::json!({"ok":false,"code":"plugin_format_not_ready","format":plugin.format,"path":plugin.path}).to_string();
         }
         let result = self.add_sandboxed_plugin_diagnostic_json(track_id, &plugin.path);
-        serde_json::json!({"plugin":plugin,"result":serde_json::from_str::<serde_json::Value>(&result).unwrap_or_else(|_| serde_json::json!({"ok":false,"code":"invalid_native_result"}))}).to_string()
+        let parsed = serde_json::from_str::<serde_json::Value>(&result)
+            .unwrap_or_else(|_| serde_json::json!({"ok":false,"code":"invalid_native_result"}));
+        if parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            // Probe at insert: capture the output-bus manifest for
+            // this binary so hydration stamps it onto the instance
+            // from the first save. Best-effort — a failed probe
+            // leaves the manifest unknown, never guessed.
+            let _ = self.probe_and_register_plugin_output_buses(&plugin.path);
+        }
+        serde_json::json!({"plugin":plugin,"result":parsed}).to_string()
     }
 
     pub fn openutau_status_json(&self) -> String {
@@ -429,6 +586,57 @@ mod registry_snapshot_diagnostic_tests {
         assert!(value["blacklisted_ids"].is_array());
         assert!(value["blocklist"].is_array());
         assert!(value["quarantined_hashes"].is_array());
+    }
+
+    #[test]
+    fn probe_output_bus_manifest_parses_and_rejects_malformed_entries() {
+        let probe = r#"{"parameters":[],"output_buses":[
+            {"index":0,"name":"Main","channels":2,"layout":"stereo","speaker_arrangement":3,"bus_type":"main","flags":1},
+            {"index":1,"name":"Surround","channels":2,"layout":"stereo","speaker_arrangement":3,"bus_type":"aux","flags":0},
+            "junk",
+            {"name":"NoIndex","channels":1,"layout":"mono","speaker_arrangement":4,"bus_type":"aux","flags":2}
+        ]}"#;
+        let buses = crate::parse_plugin_output_buses(probe);
+        assert_eq!(buses.len(), 3, "non-object entry is skipped, rest parse");
+        assert_eq!(buses[0].index, 0);
+        assert_eq!(buses[0].name, "Main");
+        assert_eq!(buses[0].layout, "stereo");
+        assert_eq!(buses[0].speaker_arrangement, 3);
+        assert_eq!(buses[0].bus_type, "main");
+        assert_eq!(buses[1].bus_type, "aux");
+        assert_eq!(buses[2].index, 3, "missing index falls back to array position");
+        assert_eq!(buses[2].channels, 1);
+        // Absent/empty/malformed probes report unknown, never buses.
+        assert!(crate::parse_plugin_output_buses(r#"{"parameters":[]}"#).is_empty());
+        assert!(crate::parse_plugin_output_buses(r#"{"output_buses":[]}"#).is_empty());
+        assert!(crate::parse_plugin_output_buses("not json").is_empty());
+        assert!(crate::parse_plugin_output_buses("").is_empty());
+    }
+
+    #[test]
+    fn output_bus_diagnostic_without_sandbox_slot_reports_unavailable() {
+        let core = crate::HirariCore::new().expect("core must initialize");
+        for response in [
+            core.plugin_output_buses_diagnostic_json(1, 0),
+            core.plugin_output_buses_reprobe_diagnostic_json(1, 0),
+        ] {
+            let value: serde_json::Value =
+                serde_json::from_str(&response).expect("diagnostic parses");
+            assert_eq!(value.get("ok").and_then(serde_json::Value::as_bool), Some(false));
+            assert_eq!(
+                value.get("code").and_then(serde_json::Value::as_str),
+                Some("sandbox_slot_unavailable")
+            );
+            assert_eq!(
+                value.get("output_buses").and_then(serde_json::Value::as_array).map(Vec::len),
+                Some(0)
+            );
+            assert_eq!(
+                value.get("routing").and_then(serde_json::Value::as_str),
+                Some("not_yet_routed"),
+                "manifest wave must not claim routing: {response}"
+            );
+        }
     }
 
     #[test]

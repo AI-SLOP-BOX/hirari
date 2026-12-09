@@ -318,6 +318,8 @@ impl ProjectDocument {
                     plugin_id = entry.plugin_id.clone();
                     binary_hash = entry.binary_hash.clone();
                 }
+                let output_buses =
+                    crate::project_contracts::plugin_output_buses_for_path(&bundle_path);
                 plugin_instances.push(PluginInstanceContract {
                     instance_id: format!("track:{}:slot:{}", track.id, slot_index),
                     track_id: track.id,
@@ -326,6 +328,13 @@ impl ProjectDocument {
                     bundle_path,
                     plugin_id,
                     bus_layout: Vec::new(),
+                    // Stamp the probe-reported output-bus manifest
+                    // registered for this binary (probe at insert /
+                    // strip display, or carried from the loaded
+                    // document): hydration rebuilds instances from
+                    // live tracks, so without this the manifest
+                    // would silently drop to unknown on save.
+                    output_buses,
                     component_ids: Vec::new(),
                     input_channels: 0,
                     output_channels: 2,

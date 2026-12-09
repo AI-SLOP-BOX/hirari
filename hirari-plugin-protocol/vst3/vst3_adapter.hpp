@@ -1703,6 +1703,39 @@ public:
                         frames,
                         shared.output[channel]);
         }
+        // Protocol v15: carry extra output buses beside the main
+        // stereo pair. Plane i maps to plug-in output bus i+1
+        // directly (identity, not compaction); only buses the live
+        // process buffers configure as exactly stereo are copied,
+        // every other plane stays zero-filled for this block, and
+        // the count publishes last with Release ordering so the host
+        // staging copy never reads a half-written block. All buses
+        // were activated in activateForRender(); the host chain
+        // still renders outputs[0] only until aux routing lands.
+        {
+            const int32_t auxSlots = std::max<int32_t>(
+                0, std::min<int32_t>(m_processData.numOutputs - 1,
+                                      static_cast<int32_t>(SandboxProtocol::kMaxAuxOutputBuses)));
+            for (uint32_t plane = 0; plane < SandboxProtocol::kMaxAuxOutputBuses; ++plane) {
+                for (uint32_t channel = 0; channel < SandboxProtocol::kMaxChannels; ++channel) {
+                    std::fill_n(shared.auxOutputs[plane][channel], frames, 0.0f);
+                }
+            }
+            for (int32_t bus = 1; bus <= auxSlots; ++bus) {
+                const Steinberg::Vst::AudioBusBuffers& buffers = m_processData.outputs[bus];
+                if (buffers.numChannels != 2 || !buffers.channelBuffers32 ||
+                    !buffers.channelBuffers32[0] || !buffers.channelBuffers32[1]) {
+                    continue;
+                }
+                const uint32_t plane = static_cast<uint32_t>(bus - 1);
+                std::copy_n(buffers.channelBuffers32[0], frames,
+                            shared.auxOutputs[plane][0]);
+                std::copy_n(buffers.channelBuffers32[1], frames,
+                            shared.auxOutputs[plane][1]);
+            }
+            shared.auxOutputBuses.store(static_cast<uint32_t>(auxSlots),
+                                        std::memory_order_release);
+        }
         const auto outputCount = std::min<Steinberg::int32>(
             m_outputEvents.getEventCount(),
             static_cast<Steinberg::int32>(SandboxProtocol::kMaxMidiEvents));

@@ -351,6 +351,95 @@ fn ara_harvest_and_apply_checked(
     parse_ara_diagnostic(&core.ara2_harvest_and_apply_json(track_id, plugin_index, region_id))
 }
 
+/// One `plugin_output_buses_diagnostic_json` envelope reduced to
+/// display rows: `(ok, labels)`. A label joins the non-empty parts
+/// of the manifest entry (`Out {index+1}`, name, layout, channel
+/// count, bus type) so a sparse probe entry still reads honestly.
+/// `ok:false` (no sandbox slot) yields no rows.
+fn parse_plugin_output_bus_rows(json: &str) -> (bool, Vec<String>) {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let ok = value
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let mut labels = Vec::new();
+    if let Some(buses) = value
+        .get("output_buses")
+        .and_then(serde_json::Value::as_array)
+    {
+        for bus in buses {
+            let index = bus
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(labels.len() as u64);
+            let mut parts = vec![format!("Out {}", index + 1)];
+            for key in ["name", "layout", "bus_type"] {
+                if let Some(text) = bus.get(key).and_then(serde_json::Value::as_str) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        parts.push(text.to_owned());
+                    }
+                }
+            }
+            let channels = bus
+                .get("channels")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if channels > 0 {
+                parts.push(format!("{channels}ch"));
+            }
+            labels.push(parts.join(" · "));
+        }
+    }
+    (ok, labels)
+}
+
+/// Manifest rows cached per (core, track, slot): the core
+/// diagnostic probes once per binary (worker spawn), so the strip
+/// must not re-ask per paint. Mirrors the favorite-catalog TTL
+/// idiom; the RE-PROBE button passes `force` to bypass the cache.
+const PLUGIN_OUTPUT_BUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+thread_local! {
+    static PLUGIN_OUTPUT_BUS_CACHE: std::cell::RefCell<
+        std::collections::HashMap<(usize, u32, u32), (std::time::Instant, Vec<String>)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn cached_plugin_output_buses(
+    core: &HirariCore,
+    track_id: u32,
+    slot: u32,
+    force: bool,
+) -> (bool, Vec<String>) {
+    let key = (core as *const HirariCore as usize, track_id, slot);
+    if !force {
+        let hit = PLUGIN_OUTPUT_BUS_CACHE.with(|cache| {
+            cache.borrow().get(&key).and_then(|(at, labels)| {
+                (std::time::Instant::now().duration_since(*at) < PLUGIN_OUTPUT_BUS_CACHE_TTL)
+                    .then(|| labels.clone())
+            })
+        });
+        if let Some(labels) = hit {
+            return (true, labels);
+        }
+    }
+    let json = if force {
+        core.plugin_output_buses_reprobe_diagnostic_json(track_id, slot)
+    } else {
+        core.plugin_output_buses_diagnostic_json(track_id, slot)
+    };
+    let (ok, labels) = parse_plugin_output_bus_rows(&json);
+    if ok {
+        PLUGIN_OUTPUT_BUS_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(key, (std::time::Instant::now(), labels.clone()));
+        });
+    }
+    (ok, labels)
+}
+
 impl HirariAmeApp {
     pub(crate) fn plugin_strip_view(&self) -> Option<View> {
         let tracks = self.tracks.get();
@@ -790,6 +879,67 @@ impl HirariAmeApp {
                         ]));
                     }
                 }
+                // Output-bus manifest: only for the selected sandbox
+                // slot on the PLUGINS page. Rows come from the cached
+                // diagnostic (one worker probe per binary, not per
+                // paint); RE-PROBE forces a fresh probe. This wave is
+                // manifest-only: buses beyond the main pair are
+                // listed, never routed — the caption says so instead
+                // of implying an ENABLE OUTPUTS action exists.
+                if self.workspace_screen.get() == "PLUGINS" {
+                    let selected = self.selected_plugin.get();
+                    let is_sandbox_slot = track
+                        .plugin_types
+                        .get(selected as usize)
+                        .is_some_and(|plugin_type| *plugin_type == u32::MAX);
+                    if is_sandbox_slot {
+                        if let Some(core) = self.core.as_deref() {
+                            let (ok, buses) = cached_plugin_output_buses(core, track_id, selected, false);
+                            if ok {
+                                let heading = if buses.is_empty() {
+                                    "OUTPUT BUSES · none probed".to_owned()
+                                } else {
+                                    format!("OUTPUT BUSES · {}", buses.len())
+                                };
+                                rows.push(View::HStack(vec![
+                                    icon("plugin"),
+                                    View::Caption(heading),
+                                ]));
+                                for label in &buses {
+                                    rows.push(View::Caption(label.clone()));
+                                }
+                                if buses.len() > 1 {
+                                    rows.push(View::Caption(
+                                        "Aux routing arrives in a later wave — extra buses are not yet audible on aux tracks."
+                                            .to_owned(),
+                                    ));
+                                }
+                                let reprobe_core = self.core.clone();
+                                let reprobe_status = self.status.clone();
+                                let reprobe_tracks = self.tracks.clone();
+                                let reprobe_button =
+                                    ButtonView::new("RE-PROBE OUTPUTS")
+                                        .tooltip("Re-run the plug-in probe and refresh its output-bus manifest")
+                                        .action_id(format!("plugin.output_buses_reprobe.{selected}"))
+                                        .secondary()
+                                        .on_press(move |_| {
+                                            if let Some(core) = &reprobe_core {
+                                                let (_, labels) =
+                                                    cached_plugin_output_buses(core, track_id, selected, true);
+                                                reprobe_status.set(format!(
+                                                    "OUTPUT BUSES RE-PROBED · {}",
+                                                    labels.len()
+                                                ));
+                                                reprobe_tracks.set(
+                                                    HirariAmeApp::read_arrange_tracks(&core),
+                                                );
+                                            }
+                                        });
+                                rows.push(View::HStack(vec![reprobe_button.into()]));
+                            }
+                        }
+                    }
+                }
                 View::Card(vec![View::VStack(rows)])
             });
 
@@ -976,6 +1126,70 @@ mod tests {
                     !parse_plugin_favorite_catalog(&core.installed_plugin_catalog_json())
                         .contains_key("Hirari/Gate"),
                     "gate must stay absent from the catalog JSON"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn output_bus_rows_parse_manifest_and_skip_unavailable_slots() {
+        let (ok, rows) = parse_plugin_output_bus_rows(
+            r#"{"ok":true,"routing":"not_yet_routed","output_buses":[
+                {"index":0,"name":"Main","channels":2,"layout":"stereo","speaker_arrangement":3,"bus_type":"main","flags":1},
+                {"index":1,"name":"","channels":2,"layout":"stereo","speaker_arrangement":3,"bus_type":"aux","flags":0},
+                {"index":2,"channels":6,"layout":"custom"}
+            ]}"#,
+        );
+        assert!(ok);
+        assert_eq!(
+            rows,
+            vec![
+                "Out 1 · Main · stereo · main · 2ch".to_owned(),
+                "Out 2 · stereo · aux · 2ch".to_owned(),
+                "Out 3 · custom · 6ch".to_owned(),
+            ]
+        );
+        let (ok, rows) = parse_plugin_output_bus_rows(
+            r#"{"ok":false,"code":"sandbox_slot_unavailable","output_buses":[]}"#,
+        );
+        assert!(!ok);
+        assert!(rows.is_empty());
+        let (ok, rows) = parse_plugin_output_bus_rows(r#"{"ok":true,"output_buses":[]}"#);
+        assert!(ok, "probed-but-unknown manifest is still a probe answer");
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn builtin_plugin_row_paints_no_output_bus_section() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                assert!(core.add_plugin(track, 0), "builtin limiter slot");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.piano_track.set(track);
+                app.selected_plugin.set(0);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                let harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1000,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin.output_buses_reprobe.0")
+                        .is_none(),
+                    "built-in inserts have no probe manifest to show or re-probe"
                 );
             })
             .unwrap()

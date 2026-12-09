@@ -158,6 +158,17 @@ impl HirariCore {
         // slot instead, which preserves blob/params verbatim on save.
         let mut changed_plugin_hashes: std::collections::HashMap<(u32, u32), (String, String)> =
             std::collections::HashMap::new();
+        // Carry each stored output-bus manifest into the path-keyed
+        // registry so hydration-from-engine stamps it back onto the
+        // next save instead of dropping it to unknown.
+        for plugin in &document.plugin_instances {
+            if !plugin.output_buses.is_empty() && !plugin.bundle_path.trim().is_empty() {
+                crate::project_contracts::register_plugin_output_buses(
+                    &plugin.bundle_path,
+                    plugin.output_buses.clone(),
+                );
+            }
+        }
         for plugin in &document.plugin_instances {
             if plugin.binary_hash.is_empty() || plugin.bundle_path.trim().is_empty() {
                 continue;

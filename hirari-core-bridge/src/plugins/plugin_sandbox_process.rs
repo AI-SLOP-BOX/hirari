@@ -309,6 +309,12 @@ impl SandboxHost {
                 }
             }
             audio.output_midi_count = kept;
+            // Stage the extra output-bus planes (protocol v15) at the
+            // same collection point as the main pair: once this call
+            // resubmits below, the worker may overwrite the mailbox
+            // planes with the next block, so readers must copy from
+            // host staging, never from the mailbox directly.
+            audio.aux_output_count = shared.copy_aux_outputs_into(&mut audio.aux_outputs);
             produced = true;
             audio.completed_sequence_had_overrun = audio.sequence_had_overrun;
             audio.sequence_had_overrun = false;
@@ -408,6 +414,44 @@ impl SandboxHost {
         } else {
             0
         }
+    }
+
+    /// Number of extra stereo output buses staged from the last
+    /// collected block (protocol v15): bus `i` (0-based here) is
+    /// plug-in output bus `i + 1`, capped at `MAX_AUX_OUTPUT_BUSES`.
+    pub(in crate::plugin_sandbox_host) fn aux_output_bus_count(&self) -> u32 {
+        let Some(_access) = self.acquire_audio_access() else {
+            return 0;
+        };
+        self.audio_state()
+            .aux_output_count
+            .min(MAX_AUX_OUTPUT_BUSES as u32)
+    }
+
+    /// Copies one staged extra output bus (protocol v15) into the
+    /// caller's stereo buffers. Returns false when `bus` is at or
+    /// past the staged count (or no audio access is held); the
+    /// buffers are then left untouched. Non-stereo plug-in buses are
+    /// staged as silence by the worker, so a true return can still
+    /// copy zeros — that is the bus's honest v1 signal.
+    pub(in crate::plugin_sandbox_host) fn copy_aux_output_bus(
+        &self,
+        bus: u32,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        let Some(_access) = self.acquire_audio_access() else {
+            return false;
+        };
+        let audio = self.audio_state();
+        if bus as usize >= MAX_AUX_OUTPUT_BUSES || bus >= audio.aux_output_count {
+            return false;
+        }
+        let frames = left.len().min(right.len()).min(MAX_FRAMES);
+        let plane = &audio.aux_outputs[bus as usize].samples;
+        left[..frames].copy_from_slice(&plane[0][..frames]);
+        right[..frames].copy_from_slice(&plane[1][..frames]);
+        true
     }
 
     pub(in crate::plugin_sandbox_host) fn output_midi_count(&self) -> u32 {
@@ -1124,6 +1168,38 @@ mod tests {
         assert_eq!(host.set_ara_editor_content_scale(16.0), None);
         let cache = lock_control(&host.ara_session);
         assert_eq!(cache.editor_content_scale_bits, 2.0f32.to_bits());
+    }
+
+    #[test]
+    fn aux_output_bus_accessor_copies_only_staged_buses() {
+        let host = new_sandbox_host("builtin://passthrough", 48_000.0, 512, 2, "auto");
+        // No audio access held: count reads zero, copies refuse.
+        let mut left = [7.0f32; 4];
+        let mut right = [8.0f32; 4];
+        assert_eq!(host.aux_output_bus_count(), 0);
+        assert!(!host.copy_aux_output_bus(0, &mut left, &mut right));
+        assert_eq!(left, [7.0; 4], "refused copy leaves buffers untouched");
+
+        host.process_alive.store(true, Ordering::SeqCst);
+        {
+            let audio = host.audio_state_mut();
+            audio.aux_outputs[0].samples[0][..4].copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+            audio.aux_outputs[0].samples[1][..4].copy_from_slice(&[-0.1, -0.2, -0.3, -0.4]);
+            audio.aux_output_count = 1;
+        }
+        assert_eq!(host.aux_output_bus_count(), 1);
+        assert!(host.copy_aux_output_bus(0, &mut left, &mut right), "staged bus copies");
+        assert_eq!(left, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(right, [-0.1, -0.2, -0.3, -0.4]);
+        // Bus 1 was never staged: refused, buffers untouched. Bus
+        // indices past the v15 cap refuse even if a corrupt count
+        // claims more.
+        assert!(!host.copy_aux_output_bus(1, &mut left, &mut right));
+        assert_eq!(left, [0.1, 0.2, 0.3, 0.4]);
+        host.audio_state_mut().aux_output_count = 99;
+        assert_eq!(host.aux_output_bus_count(), MAX_AUX_OUTPUT_BUSES as u32);
+        assert!(!host.copy_aux_output_bus(4, &mut left, &mut right));
+        host.process_alive.store(false, Ordering::SeqCst);
     }
 
     #[cfg(unix)]

@@ -56,7 +56,8 @@ pub const STATE_ERROR_TIMEOUT: u8 = 7;
 // The host and the isolated worker map the same shm object, so a second
 // definition here could drift silently and corrupt the protocol.
 pub use hirari_plugin_protocol::mailbox::{
-    AraNoteSegmentStaging, SharedAudioBlock, WireMidiEvent, WireParameterChange,
+    AraNoteSegmentStaging, SharedAudioBlock, StereoBlock, WireMidiEvent, WireParameterChange,
+    MAX_AUX_OUTPUT_BUSES,
 };
 
 #[derive(Clone, Copy)]
@@ -88,6 +89,12 @@ struct AudioState {
     completed_sequence_had_overrun: bool,
     output_midi: [WireMidiEvent; MAX_MIDI_EVENTS],
     output_midi_count: u32,
+    /// Staged extra output-bus planes (protocol v15) for the last
+    /// collected block, copied at the same collection point as the
+    /// main stereo output so the worker cannot overwrite them while
+    /// a later reader copies them out.
+    aux_outputs: [StereoBlock; MAX_AUX_OUTPUT_BUSES],
+    aux_output_count: u32,
 }
 
 /// Allocate and zero `T` directly in its final heap location. Passing a large
@@ -117,6 +124,7 @@ impl AudioState {
         self.sequence_had_overrun = false;
         self.completed_sequence_had_overrun = false;
         self.output_midi_count = 0;
+        self.aux_output_count = 0;
     }
 }
 

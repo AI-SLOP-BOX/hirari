@@ -140,6 +140,19 @@ impl SandboxNode {
         self.host.is_midi_instrument()
     }
 
+    /// Staged extra stereo output buses from the last collected
+    /// block (protocol v15); see `SandboxHost::aux_output_bus_count`.
+    /// No engine consumer reads these yet — aux routing is a later
+    /// wave — but the transport is complete and tested at the host
+    /// staging seam.
+    pub fn aux_output_bus_count(&self) -> u32 {
+        self.host.aux_output_bus_count()
+    }
+
+    pub fn copy_aux_output_bus(&self, bus: u32, left: &mut [f32], right: &mut [f32]) -> bool {
+        self.host.copy_aux_output_bus(bus, left, right)
+    }
+
     pub fn latency_samples(&self) -> u32 {
         self.host.latency_samples()
     }

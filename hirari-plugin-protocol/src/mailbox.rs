@@ -48,7 +48,12 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 14;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 15;
+/// Extra stereo output buses carried beside the main `output` block
+/// (protocol v15): plugin output buses 1..=4 map to planes 0..4 in
+/// order. Only stereo-configured buses are copied; a non-stereo bus
+/// leaves its plane zero-filled so no stale audio can leak.
+pub const MAX_AUX_OUTPUT_BUSES: usize = 4;
 
 /// Frames in one host-published ARA audio window (see
 /// [`SharedAudioBlock::publish_ara_audio_window`]).
@@ -226,6 +231,17 @@ pub struct SharedAudioBlock {
     pub ara_editor_requested_height: AtomicU32,
     pub ara_editor_resize_requested: AtomicU32,
     pub ara_editor_content_scale_bits: AtomicU32,
+    /// Extra stereo output-bus planes (protocol v15), appended after
+    /// v14: plane `i` holds plugin output bus `i + 1` for the block
+    /// the worker just completed. The worker zero-fills every plane,
+    /// copies only stereo-configured buses (two channels) up to the
+    /// cap, and publishes `aux_output_buses` last with Release
+    /// ordering; planes at or after the count are silence for this
+    /// block, never stale audio. Routing these planes into aux tracks
+    /// is host-side work in a later wave; this wave only transports
+    /// and stages them.
+    pub aux_outputs: [StereoBlock; MAX_AUX_OUTPUT_BUSES],
+    pub aux_output_buses: AtomicU32,
 }
 
 impl SharedAudioBlock {
@@ -333,6 +349,35 @@ impl SharedAudioBlock {
         (id_len as u32, copied as u32)
     }
 
+    /// Number of extra output-bus planes the worker published for
+    /// its last completed block (protocol v15), clamped to the cap.
+    pub fn aux_output_bus_count(&self) -> u32 {
+        self.aux_output_buses
+            .load(Ordering::Acquire)
+            .min(MAX_AUX_OUTPUT_BUSES as u32)
+    }
+
+    /// Copies the worker's extra output-bus planes into host staging
+    /// (protocol v15). Planes beyond the published count are
+    /// zero-filled so a bus that stopped being stereo (or a plugin
+    /// with fewer buses) can never replay stale samples. Returns the
+    /// published count actually staged.
+    pub fn copy_aux_outputs_into(&self, staging: &mut [StereoBlock; MAX_AUX_OUTPUT_BUSES]) -> u32 {
+        let count = self.aux_output_bus_count() as usize;
+        for (index, plane) in staging.iter_mut().enumerate() {
+            if index < count {
+                plane
+                    .samples
+                    .copy_from_slice(&self.aux_outputs[index].samples);
+            } else {
+                for channel in plane.samples.iter_mut() {
+                    channel.fill(0.0);
+                }
+            }
+        }
+        count as u32
+    }
+
     /// Host-published editor content scale (protocol v14), sanitized:
     /// `0.0` when unset, non-finite, or non-positive.
     pub fn ara_editor_content_scale(&self) -> f32 {
@@ -375,7 +420,7 @@ const _: () = assert!(core::mem::align_of::<WireParameterChange>() == 8);
 const _: () = assert!(core::mem::offset_of!(WireParameterChange, parameter_id) == 0);
 const _: () = assert!(core::mem::offset_of!(WireParameterChange, sample_offset) == 4);
 const _: () = assert!(core::mem::offset_of!(WireParameterChange, value) == 8);
-const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 13_470_336);
+const _: () = assert!(core::mem::size_of::<SharedAudioBlock>() == 13_732_544);
 const _: () = assert!(core::mem::align_of::<SharedAudioBlock>() == 64);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, protocol_version) == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, request_sequence) == 8);
@@ -451,9 +496,9 @@ const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_parent_handle) == 13_470_264);
 const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_view_attached) == 13_470_272);
-// Protocol v14 fields are appended inside the previous tail padding,
-// so `size_of` above is unchanged; the version bump is what rejects
-// mismatched peers.
+// Protocol v15 fields are appended after v14. Unlike v14 they cannot
+// hide in tail padding (four stereo planes), so `size_of` grows; the
+// version bump is what rejects mismatched peers.
 const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_preferred_width) == 13_470_276);
 const _: () =
@@ -466,6 +511,8 @@ const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_resize_requested) == 13_470_292);
 const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_content_scale_bits) == 13_470_296);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, aux_outputs) == 13_470_336);
+const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, aux_output_buses) == 13_732_480);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 
@@ -588,6 +635,48 @@ mod tests {
             .ara_editor_content_scale_bits
             .store(f32::NAN.to_bits(), Ordering::Relaxed);
         assert_eq!(block.ara_editor_content_scale(), 0.0);
-        assert_eq!(AUDIO_BLOCK_PROTOCOL_VERSION, 14);
+    }
+
+    #[test]
+    fn aux_output_planes_stage_published_buses_and_zero_the_rest() {
+        use core::sync::atomic::Ordering;
+        let mut block: Box<SharedAudioBlock> = unsafe { Box::new_zeroed().assume_init() };
+        assert_eq!(block.aux_output_bus_count(), 0);
+        // Worker publishes two extra buses (plugin outputs 1 and 2);
+        // plane 1 is deliberately left silent by the plugin.
+        block.aux_outputs[0].samples[0][0] = 0.25;
+        block.aux_outputs[0].samples[1][0] = -0.5;
+        block.aux_outputs[0].samples[0][1] = 0.75;
+        block.aux_output_buses.store(2, Ordering::Release);
+        assert_eq!(block.aux_output_bus_count(), 2);
+        let mut staging: [StereoBlock; MAX_AUX_OUTPUT_BUSES] =
+            unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
+        // Stale audio in every staging plane must not survive the copy:
+        // published planes are replaced, unpublished planes zero-filled.
+        for plane in staging.iter_mut() {
+            for channel in plane.samples.iter_mut() {
+                channel.fill(9.0);
+            }
+        }
+        assert_eq!(block.copy_aux_outputs_into(&mut staging), 2);
+        assert_eq!(staging[0].samples[0][0], 0.25);
+        assert_eq!(staging[0].samples[1][0], -0.5);
+        assert_eq!(staging[0].samples[0][1], 0.75);
+        assert_eq!(
+            staging[1].samples[0][0], 0.0,
+            "published silent bus stays silent"
+        );
+        assert_eq!(
+            staging[2].samples[0][0], 0.0,
+            "unpublished plane is zero-filled"
+        );
+        assert_eq!(
+            staging[3].samples[1][7], 0.0,
+            "unpublished plane is zero-filled"
+        );
+        // A garbage count past the cap clamps instead of overrunning.
+        block.aux_output_buses.store(99, Ordering::Relaxed);
+        assert_eq!(block.aux_output_bus_count(), MAX_AUX_OUTPUT_BUSES as u32);
+        assert_eq!(AUDIO_BLOCK_PROTOCOL_VERSION, 15);
     }
 }

@@ -50,6 +50,27 @@ pub struct BuiltinDataflow {
     pub links: Vec<BuiltinLink>,
 }
 
+/// One probe-reported plug-in audio output bus. Field-for-field the
+/// `--params` probe manifest entry; `layout` is the probe's layout
+/// guess string (`stereo`/`mono`/`custom`/`unknown`) and `bus_type`
+/// its bus-type name (`main`/`aux`/`unknown`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginOutputBusContract {
+    pub index: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub channels: u32,
+    #[serde(default)]
+    pub layout: String,
+    #[serde(default)]
+    pub speaker_arrangement: u64,
+    #[serde(default)]
+    pub bus_type: String,
+    #[serde(default)]
+    pub flags: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PluginInstanceContract {
     pub instance_id: String,
@@ -62,6 +83,15 @@ pub struct PluginInstanceContract {
     pub plugin_id: String,
     #[serde(default)]
     pub bus_layout: Vec<String>,
+    /// Probe-reported audio output buses for this plug-in binary
+    /// (the `--params` probe manifest: index/name/channels/layout/
+    /// speaker arrangement/bus type/flags), captured at insert or
+    /// first display and carried through save/load so the strip can
+    /// show the bus list offline. Empty means unknown — non-VST3
+    /// formats and failed probes report no buses, never a guess.
+    /// Advisory metadata only: no audio routing consumes it yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_buses: Vec<PluginOutputBusContract>,
     /// Component identifiers for multi-component formats.
     #[serde(default)]
     pub component_ids: Vec<String>,
@@ -106,6 +136,50 @@ pub struct PluginInstanceContract {
     /// third-party plug-ins; external plug-in state is opaque and untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<BuiltinDataflow>,
+}
+
+/// Process-wide output-bus manifest cache keyed by bundle path
+/// string. The manifest is a property of the plug-in binary (the
+/// probe answers per binary, not per instance), so one entry serves
+/// every instance of that binary on every track. Entries are
+/// populated by the probe consumer at insert/first display and by
+/// project load (from the stored instance manifests), and consumed
+/// by hydration-from-engine so a save re-emits the manifest the
+/// document already carried instead of dropping it to unknown.
+fn output_bus_manifest_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<PluginOutputBusContract>>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<PluginOutputBusContract>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Records (or, for an empty manifest, clears) the known output-bus
+/// manifest for `path`. Empty paths are ignored: an unknown binary
+/// location must never alias another plug-in's manifest.
+pub(crate) fn register_plugin_output_buses(path: &str, buses: Vec<PluginOutputBusContract>) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let mut registry = output_bus_manifest_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if buses.is_empty() {
+        registry.remove(path);
+    } else {
+        registry.insert(path.to_owned(), buses);
+    }
+}
+
+/// The registered output-bus manifest for `path`, or empty when the
+/// binary was never probed (or its probe reported no buses).
+pub(crate) fn plugin_output_buses_for_path(path: &str) -> Vec<PluginOutputBusContract> {
+    output_bus_manifest_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

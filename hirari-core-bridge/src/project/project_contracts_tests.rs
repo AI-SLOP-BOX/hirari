@@ -10,6 +10,7 @@ fn contracts_reject_duplicate_plugin_ids_and_bad_midi_ranges() {
         bundle_path: "plugin.clap".into(),
         plugin_id: "gain".into(),
         bus_layout: vec![],
+        output_buses: vec![],
         component_ids: vec![],
         input_channels: 0,
         output_channels: 2,
@@ -57,6 +58,7 @@ fn plugin_bus_layout_supports_components_and_sidechain() {
         bundle_path: "processor.vst3".into(),
         plugin_id: "vendor.processor".into(),
         bus_layout: vec!["stereo".into(), "sidechain".into()],
+        output_buses: vec![],
         component_ids: vec!["processor".into(), "editor".into()],
         input_channels: 2,
         output_channels: 2,
@@ -112,6 +114,7 @@ fn macro_mapping_requires_existing_plugin_and_round_trips() {
         bundle_path: "builtin://0".into(),
         plugin_id: "builtin:0".into(),
         bus_layout: vec![],
+        output_buses: vec![],
         component_ids: vec![],
         input_channels: 0,
         output_channels: 2,
@@ -169,8 +172,14 @@ fn legacy_automation_point_roundtrips_byte_identically() {
 #[test]
 fn shape_variants_roundtrip_stably() {
     let cases = [
-        (r#"{"time":1.0,"value":0.25,"curve":{"kind":"linear"}}"#, Curve::Shaped(Shape::Linear)),
-        (r#"{"time":1.0,"value":0.25,"curve":{"kind":"step"}}"#, Curve::Shaped(Shape::Step)),
+        (
+            r#"{"time":1.0,"value":0.25,"curve":{"kind":"linear"}}"#,
+            Curve::Shaped(Shape::Linear),
+        ),
+        (
+            r#"{"time":1.0,"value":0.25,"curve":{"kind":"step"}}"#,
+            Curve::Shaped(Shape::Step),
+        ),
         (
             r#"{"time":1.0,"value":0.25,"curve":{"kind":"bezier","p":[{"x":0.25,"y":0.1},{"x":0.75,"y":0.9}]}}"#,
             Curve::Shaped(Shape::Bezier {
@@ -220,6 +229,7 @@ fn builtin_branch_rejects_unknown_keys_at_load() {
         bundle_path: "builtin://1".into(),
         plugin_id: "gain".into(),
         bus_layout: vec![],
+        output_buses: vec![],
         component_ids: vec![],
         input_channels: 2,
         output_channels: 2,
@@ -264,6 +274,7 @@ fn builtin_branch_roundtrips_and_opaque_state_is_untouched() {
         bundle_path: "builtin://3".into(),
         plugin_id: "builtin:gain".into(),
         bus_layout: vec![],
+        output_buses: vec![],
         component_ids: vec![],
         input_channels: 2,
         output_channels: 2,
@@ -356,4 +367,84 @@ fn conformance_vector_diff_project_json_reports_one_leaf() {
     let after = serde_json::json!({"tracks":[{"id":1,"name":"a","volume":0.75}]});
     let diff = crate::project::diff_project_json(&before, &after);
     assert_eq!(diff, vec!["/tracks/0/volume".to_string()]);
+}
+
+#[test]
+fn plugin_output_bus_manifest_round_trips_and_registers_by_path() {
+    let buses = vec![
+        PluginOutputBusContract {
+            index: 0,
+            name: "Main".into(),
+            channels: 2,
+            layout: "stereo".into(),
+            speaker_arrangement: 0x3,
+            bus_type: "main".into(),
+            flags: 1,
+        },
+        PluginOutputBusContract {
+            index: 1,
+            name: "Surround".into(),
+            channels: 2,
+            layout: "stereo".into(),
+            speaker_arrangement: 0x3,
+            bus_type: "aux".into(),
+            flags: 0,
+        },
+    ];
+    // Serde: the manifest survives a document round trip verbatim,
+    // and an instance without one omits the key (legacy documents
+    // stay byte-identical).
+    let mut with_buses: PluginInstanceContract = serde_json::from_str(
+        r#"{"instance_id":"t","format":"Vst3","bundle_path":"/tmp/legacy.vst3","plugin_id":"legacy","output_buses":[]}"#,
+    )
+    .expect("legacy instance parses with defaulted manifest");
+    assert!(with_buses.output_buses.is_empty());
+    with_buses.output_buses = buses.clone();
+    let text = serde_json::to_string(&with_buses).expect("instance serializes");
+    assert!(text.contains("\"output_buses\":[{"), "manifest must serialize: {text}");
+    let reloaded: PluginInstanceContract =
+        serde_json::from_str(&text).expect("manifest instance reparses");
+    assert_eq!(reloaded.output_buses, buses);
+
+    // Registry: keyed by exact bundle path, empty clears, blank path
+    // never registers.
+    let path = "/tmp/hirari-output-bus-registry-test.vst3";
+    crate::project_contracts::register_plugin_output_buses(path, buses.clone());
+    assert_eq!(crate::project_contracts::plugin_output_buses_for_path(path), buses);
+    assert!(crate::project_contracts::plugin_output_buses_for_path("/tmp/unknown.vst3").is_empty());
+    crate::project_contracts::register_plugin_output_buses(path, vec![]);
+    assert!(crate::project_contracts::plugin_output_buses_for_path(path).is_empty());
+    crate::project_contracts::register_plugin_output_buses("  ", buses.clone());
+    assert!(crate::project_contracts::plugin_output_buses_for_path("  ").is_empty());
+}
+
+#[test]
+fn hydration_stamps_registered_manifest_onto_derived_instance() {
+    // Save-side persistence: hydration rebuilds plugin_instances
+    // from live tracks, so the registered manifest for the binary
+    // must land on the derived instance (and survive document
+    // serialization), not drop to unknown.
+    let path = "/tmp/hirari-manifest-hydration.vst3";
+    let buses = vec![PluginOutputBusContract {
+        index: 1,
+        name: "Surround".into(),
+        channels: 2,
+        layout: "stereo".into(),
+        speaker_arrangement: 0x3,
+        bus_type: "aux".into(),
+        flags: 0,
+    }];
+    crate::project_contracts::register_plugin_output_buses(path, buses.clone());
+    let layout = format!(
+        r#"[{{"id":1,"name":"Keys","plugin_types":[4294967295],"plugin_state_hex":["00a1ff"],"sandbox_plugin_paths":["{path}"],"sandbox_plugin_state_hex":["00a1ff"],"regions":[]}}]"#
+    );
+    let document = crate::project::ProjectDocument::from_layout_json("Keys", 120.0, 48_000.0, &layout)
+        .expect("layout with one sandbox slot hydrates");
+    assert_eq!(document.plugin_instances.len(), 1);
+    assert_eq!(document.plugin_instances[0].output_buses, buses);
+    let bytes = serde_json::to_vec(&document).expect("document serializes");
+    let reloaded = crate::project::ProjectDocument::from_json_bytes(&bytes)
+        .expect("saved document reparses");
+    assert_eq!(reloaded.plugin_instances[0].output_buses, buses);
+    crate::project_contracts::register_plugin_output_buses(path, vec![]);
 }
