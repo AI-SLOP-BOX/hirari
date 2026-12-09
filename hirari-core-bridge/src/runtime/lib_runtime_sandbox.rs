@@ -48,6 +48,257 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Plugins that could not be instantiated at load and are held as
+    /// bypassed passthrough placeholders. Each entry carries the stored
+    /// identity (`path`, `plugin_id`, `binary_hash`) a save re-emits and a
+    /// relink matches on, plus the failure `reason`. Empty when the loaded
+    /// project has no missing plugins (or no engine).
+    pub fn missing_plugins_json(&self) -> String {
+        let missing: Vec<serde_json::Value> =
+            self.engine_opt().map_or_else(Vec::new, |engine| {
+                let host = crate::audio_engine_delegate_ext::host(engine);
+                let slots = crate::plugin_sandbox_maintenance::sandbox_slots(host);
+                crate::project::active_missing_plugin_placeholders(host as usize)
+                    .into_iter()
+                    .filter(|entry| {
+                        slots.iter().any(|slot| {
+                            slot.track_id == entry.track_id
+                                && slot.plugin_index == entry.slot
+                                && slot.path == entry.placeholder_path
+                        })
+                    })
+                    .map(|entry| {
+                        serde_json::json!({
+                            "track_id": entry.track_id,
+                            "slot": entry.slot,
+                            "path": entry.stored_path,
+                            "plugin_id": entry.plugin_id,
+                            "binary_hash": entry.binary_hash,
+                            "reason": entry.reason,
+                        })
+                    })
+                    .collect()
+            });
+        serde_json::json!({ "ok": true, "missing_plugins": missing }).to_string()
+    }
+
+    /// Plugins whose binary exists at the stored path but no longer hashes
+    /// to the stored `binary_hash`. Their imported state was preserved and
+    /// offered to the new binary; `state_applied` reports whether it took.
+    pub fn changed_plugins_json(&self) -> String {
+        let changed: Vec<serde_json::Value> =
+            self.engine_opt().map_or_else(Vec::new, |engine| {
+                let host = crate::audio_engine_delegate_ext::host(engine);
+                let slots = crate::plugin_sandbox_maintenance::sandbox_slots(host);
+                crate::project::active_changed_plugins(host as usize)
+                    .into_iter()
+                    .filter(|entry| {
+                        slots.iter().any(|slot| {
+                            slot.track_id == entry.track_id
+                                && slot.plugin_index == entry.slot
+                                && (entry.stored_path.is_empty() || slot.path == entry.stored_path)
+                        })
+                    })
+                    .map(|entry| {
+                        serde_json::json!({
+                            "track_id": entry.track_id,
+                            "slot": entry.slot,
+                            "path": entry.stored_path,
+                            "stored_hash": entry.stored_hash,
+                            "current_hash": entry.current_hash,
+                            "state_applied": entry.state_applied,
+                        })
+                    })
+                    .collect()
+            });
+        serde_json::json!({ "ok": true, "changed_plugins": changed }).to_string()
+    }
+
+    /// Replaces one missing placeholder with the catalog binary whose
+    /// content hash equals the stored `binary_hash`, regardless of where
+    /// the bundle moved or what either side is named. Hash alignment: the
+    /// stored hash and every catalog candidate come from the same identity
+    /// function (`plugin_catalog::binary_identity` via `binary_hash_for_path`
+    /// / catalog scan), so equality means byte-identical bundle content.
+    /// The catalog id fingerprint (path-derived) is deliberately not used.
+    /// Zero or multiple matches refuse and leave the placeholder intact.
+    pub fn relink_missing_plugin_json(&self, track_id: u32, slot: u32) -> String {
+        let Ok(_project_transaction) = self.project_transaction.lock() else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "project_transaction_busy",
+                "retryable": true,
+                "track_id": track_id,
+                "slot": slot,
+            })
+            .to_string();
+        };
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "engine_unavailable",
+                "retryable": true,
+                "track_id": track_id,
+                "slot": slot,
+            })
+            .to_string();
+        };
+        let host = crate::audio_engine_delegate_ext::host(engine);
+        let engine_host = host as usize;
+        let Some(entry) = crate::project::active_missing_plugin_placeholders(engine_host)
+            .into_iter()
+            .find(|entry| entry.track_id == track_id && entry.slot == slot)
+        else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "plugin_not_missing",
+                "track_id": track_id,
+                "slot": slot,
+                "project_generation": self.project_generation(),
+                "audio_generation": self.audio_config_generation(),
+            })
+            .to_string();
+        };
+        let refuse = |code: &str, matches: usize, candidate_paths: &[String]| {
+            serde_json::json!({
+                "ok": false,
+                "code": code,
+                "track_id": track_id,
+                "slot": slot,
+                "path": entry.stored_path,
+                "plugin_id": entry.plugin_id,
+                "binary_hash": entry.binary_hash,
+                "matches": matches,
+                "candidate_paths": candidate_paths,
+                "project_generation": self.project_generation(),
+                "audio_generation": self.audio_config_generation(),
+            })
+            .to_string()
+        };
+        if entry.binary_hash.is_empty() {
+            return refuse("relink_no_stored_hash", 0, &[]);
+        }
+        // The placeholder must still occupy the slot; anything else means
+        // the graph moved under the diagnostic and swapping is unsafe.
+        let placeholder_present =
+            crate::plugin_sandbox_maintenance::sandbox_slots(host).iter().any(|existing| {
+                existing.track_id == track_id
+                    && existing.plugin_index == slot
+                    && existing.path == entry.placeholder_path
+            });
+        if !placeholder_present {
+            return refuse("relink_placeholder_not_at_slot", 0, &[]);
+        }
+        let mut candidates: Vec<String> = crate::plugin_catalog::scan()
+            .into_iter()
+            .filter(|plugin| plugin.binary_hash == entry.binary_hash && !plugin.quarantined)
+            .map(|plugin| plugin.path)
+            .collect();
+        if crate::plugin_catalog::binary_hash_for_path(&entry.stored_path).as_deref()
+            == Some(entry.binary_hash.as_str())
+            && !candidates.contains(&entry.stored_path)
+        {
+            candidates.push(entry.stored_path.clone());
+        }
+        candidates.sort();
+        candidates.dedup();
+        match candidates.len() {
+            0 => return refuse("relink_no_match", 0, &candidates),
+            1 => {}
+            count => return refuse("relink_ambiguous", count, &candidates),
+        }
+        let candidate = candidates[0].clone();
+        if !self.remove_plugin(track_id, slot) {
+            return refuse("relink_remove_failed", 1, &candidates);
+        }
+        if !self.add_sandboxed_plugin(track_id, &candidate) {
+            // Best effort: put the placeholder back where it was so a failed
+            // relink never costs the user the slot.
+            let restored = self.add_sandboxed_plugin_silent(track_id, &entry.placeholder_path);
+            if restored {
+                let back_index = plugin_chain_count(host, track_id);
+                if back_index > slot + 1 && self.move_plugin(track_id, back_index - 1, slot) {
+                    let _ = self.set_plugin_bypass(track_id, slot, true);
+                }
+            }
+            return serde_json::json!({
+                "ok": false,
+                "code": "relink_insert_failed",
+                "track_id": track_id,
+                "slot": slot,
+                "new_path": candidate,
+                "placeholder_restored": restored,
+            })
+            .to_string();
+        }
+        let new_index = plugin_chain_count(host, track_id).saturating_sub(1);
+        if new_index != slot && !self.move_plugin(track_id, new_index, slot) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "relink_move_failed",
+                "track_id": track_id,
+                "slot": slot,
+                "new_path": candidate,
+            })
+            .to_string();
+        }
+        let state_applied = if entry.state_blob.is_empty() {
+            true
+        } else {
+            let ordinal = crate::plugin_sandbox_maintenance::sandbox_slots(host)
+                .into_iter()
+                .find(|existing| existing.track_id == track_id && existing.plugin_index == slot)
+                .map(|existing| existing.slot);
+            match ordinal {
+                Some(ordinal) => unsafe {
+                    crate::plugin_sandbox_maintenance::set_sandbox_plugin_state(
+                        host,
+                        track_id,
+                        ordinal,
+                        &entry.state_blob,
+                    )
+                },
+                None => false,
+            }
+        };
+        let mut parameters_applied = 0u32;
+        if let Some(engine) = self.engine_opt() {
+            for (parameter_id, value) in entry.parameter_values.iter().copied().enumerate() {
+                if engine.set_plugin_parameter_without_undo(
+                    track_id,
+                    slot,
+                    parameter_id as u32,
+                    value,
+                ) {
+                    parameters_applied += 1;
+                }
+            }
+            // The editor blob rode the load stash; offer it to the real
+            // plugin now so its editor reopens where it left off.
+            if let Ok(stash) = self.plugin_gui_state_stash.lock() {
+                if let Some(gui_state) = stash.get(&(track_id, slot)) {
+                    let _ = engine.set_plugin_gui_state(track_id, slot, gui_state);
+                }
+            }
+        }
+        let _ = self.set_plugin_bypass(track_id, slot, entry.bypassed);
+        crate::project::remove_active_missing_plugin_placeholder(engine_host, track_id, slot);
+        serde_json::json!({
+            "ok": state_applied,
+            "code": if state_applied { "relinked" } else { "relink_state_rejected" },
+            "track_id": track_id,
+            "slot": slot,
+            "previous_path": entry.stored_path,
+            "new_path": candidate,
+            "binary_hash": entry.binary_hash,
+            "state_applied": state_applied,
+            "parameters_applied": parameters_applied,
+            "project_generation": self.project_generation(),
+            "audio_generation": self.audio_config_generation(),
+        })
+        .to_string()
+    }
+
     pub fn sandbox_plugin_paths(&self) -> Vec<String> {
         self.engine_opt().map_or_else(Vec::new, |engine| {
             crate::plugin_sandbox_maintenance::sandbox_plugin_paths(
@@ -353,4 +604,12 @@ impl HirariCore {
     pub fn runtime_health_status_text(&self) -> &'static str {
         self.runtime_health_snapshot().status_text()
     }
+}
+
+/// Live chain length of one track, for slot arithmetic after remove/append
+/// relink steps (the chain FFI is the only count the control plane has).
+fn plugin_chain_count(host: *mut std::ffi::c_void, track_id: u32) -> u32 {
+    crate::track_session::TrackSession::open(host, track_id).map_or(0, |session| unsafe {
+        crate::effect_chain_host::hirari_effect_chain_count(session.chain())
+    })
 }

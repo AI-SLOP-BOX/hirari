@@ -73,6 +73,32 @@ impl HirariCore {
         Ok(())
     }
 
+    /// Stable reason code for a sandbox slot that failed to instantiate.
+    /// Admission rejections keep their classifier string; engine failures
+    /// keep the chain's failure text; the rest is derived from the path.
+    fn missing_plugin_reason(path: &str, failure_text: &str) -> String {
+        let admission = Self::plugin_path_admission(path);
+        if matches!(
+            admission,
+            "missing-path"
+                | "invalid-path"
+                | "unsupported-extension"
+                | "quarantined"
+                | "unadmitted-plugin"
+        ) {
+            return admission.to_owned();
+        }
+        let text = failure_text.trim();
+        if !text.is_empty() {
+            return text.split_whitespace().next().unwrap_or(text).to_owned();
+        }
+        if !std::path::Path::new(path).exists() {
+            "plugin-path-missing".to_owned()
+        } else {
+            "plugin-load-failed".to_owned()
+        }
+    }
+
     pub(super) fn restore_project_track_index(
         &self,
         document: &ProjectDocument,
@@ -81,6 +107,7 @@ impl HirariCore {
         rollback_error: &dyn Fn(anyhow::Error) -> anyhow::Error,
         cancel: &std::sync::atomic::AtomicBool,
         progress: &super::LoadProgress,
+        changed_plugin_hashes: &std::collections::HashMap<(u32, u32), (String, String)>,
     ) -> anyhow::Result<std::collections::HashMap<u32, u32>> {
         let _ = sample_rate; // kept for signature stability
         // The silent built-in and sandboxed inserts below skip their
@@ -160,26 +187,134 @@ impl HirariCore {
                             track.id
                         )));
                     };
+                    let changed_hash = changed_plugin_hashes
+                        .get(&(track.id, plugin_index as u32))
+                        .cloned();
+                    let engine_host = crate::audio_engine_delegate_ext::host(engine) as usize;
                     if !self.add_sandboxed_plugin_silent(native_id, path) {
-                        let (_, admission) = crate::plugin_sandbox_maintenance::last_sandbox_failure(
-                            crate::audio_engine_delegate_ext::host(engine),
-                            native_id,
+                        // The binary vanished, moved, or will not start. Keep
+                        // the slot — order, state blob, params, bypass, GUI
+                        // and automation indexes — with a bypassed
+                        // passthrough placeholder instead of aborting the
+                        // whole project. The stored identity lives in the
+                        // load-diagnostics registry (project_hydration) and
+                        // is re-emitted verbatim on save, so a later machine
+                        // (or a relink by binary hash) restores the real
+                        // plugin with its state intact. The chain offers no
+                        // dead-node representation: `hirari_effect_chain_add_sandbox`
+                        // refuses missing paths and never pushes a node whose
+                        // worker failed to start, and a dead SandboxHost
+                        // refuses `set_state` outright, so a live bypassed
+                        // `builtin://` passthrough node plus the registry is
+                        // the representation that round-trips through save.
+                        let (_, failure_text) =
+                            crate::plugin_sandbox_maintenance::last_sandbox_failure(
+                                crate::audio_engine_delegate_ext::host(engine),
+                                native_id,
+                            );
+                        let reason = Self::missing_plugin_reason(path, &failure_text);
+                        let instance = document.plugin_instances.iter().find(|plugin| {
+                            plugin.track_id == track.id
+                                && plugin.slot_index == plugin_index as u32
+                        });
+                        let stored_plugin_id = instance
+                            .map(|plugin| plugin.plugin_id.clone())
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or_else(|| {
+                                std::path::Path::new(path)
+                                    .file_stem()
+                                    .and_then(|value| value.to_str())
+                                    .filter(|value| !value.is_empty())
+                                    .unwrap_or("external-plugin")
+                                    .to_owned()
+                            });
+                        let stored_hash = instance
+                            .map(|plugin| plugin.binary_hash.clone())
+                            .filter(|hash| !hash.is_empty())
+                            .unwrap_or_else(|| {
+                                crate::plugin_catalog::binary_hash_for_path(path)
+                                    .unwrap_or_default()
+                            });
+                        let placeholder_path = crate::project::register_missing_plugin_placeholder(
+                            crate::project::MissingPluginPlaceholder {
+                                engine_host,
+                                track_id: native_id,
+                                slot: plugin_index as u32,
+                                placeholder_path: String::new(),
+                                stored_path: path.to_owned(),
+                                plugin_id: stored_plugin_id,
+                                binary_hash: stored_hash,
+                                state_blob: track
+                                    .sandbox_plugin_states
+                                    .get(sandbox_index as usize)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                gui_state: track
+                                    .plugin_gui_states
+                                    .get(plugin_index)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                parameter_values: track
+                                    .plugin_parameter_values
+                                    .get(plugin_index)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                bypassed: track
+                                    .plugin_bypasses
+                                    .get(plugin_index)
+                                    .copied()
+                                    .unwrap_or(false),
+                                reason,
+                            },
                         );
-                        let admission = if admission.is_empty() {
-                            "track-not-found".to_owned()
-                        } else {
-                            admission
-                        };
-                        let admission =
-                            match crate::plugin_sandbox_status_text::sandbox_failure_hint(&admission) {
+                        if !self.add_sandboxed_plugin_silent(native_id, &placeholder_path) {
+                            crate::project::remove_pending_missing_plugin_placeholder(
+                                engine_host,
+                                native_id,
+                                plugin_index as u32,
+                            );
+                            let (_, admission) =
+                                crate::plugin_sandbox_maintenance::last_sandbox_failure(
+                                    crate::audio_engine_delegate_ext::host(engine),
+                                    native_id,
+                                );
+                            let admission = if admission.is_empty() {
+                                "track-not-found".to_owned()
+                            } else {
+                                admission
+                            };
+                            let admission = match crate::plugin_sandbox_status_text::sandbox_failure_hint(&admission) {
                                 Some(hint) => format!("{admission} ({hint})"),
                                 None => admission,
                             };
-                        return Err(rollback_error(anyhow::anyhow!(
-                            "native engine failed to restore sandbox plugin {plugin_index} on track {}: {}",
-                            track.id, admission
-                        )));
-                    }
+                            return Err(rollback_error(anyhow::anyhow!(
+                                "native engine failed to restore sandbox plugin {plugin_index} on track {}: {}",
+                                track.id, admission
+                            )));
+                        }
+                        // Audible-safe regardless of the stored bypass: the
+                        // processor is a passthrough and must never surprise
+                        // the user with dry signal the plugin would have
+                        // eaten. Save re-emits the stored bypass.
+                        if !engine.set_plugin_bypass(native_id, plugin_index as u32, true) {
+                            return Err(rollback_error(anyhow::anyhow!(
+                                "native engine failed to restore bypass state for sandbox plugin {plugin_index} on track {}",
+                                track.id
+                            )));
+                        }
+                        if let Some((stored_hash, current_hash)) = &changed_hash {
+                            crate::project::register_changed_plugin(crate::project::ChangedPlugin {
+                                engine_host,
+                                track_id: native_id,
+                                slot: plugin_index as u32,
+                                stored_path: path.to_owned(),
+                                stored_hash: stored_hash.clone(),
+                                current_hash: current_hash.clone(),
+                                state_applied: false,
+                            });
+                        }
+                        sandbox_index += 1;
+                    } else {
                     if track
                         .plugin_bypasses
                         .get(plugin_index)
@@ -192,6 +327,7 @@ impl HirariCore {
                             track.id
                         )));
                     }
+                    let mut state_applied = true;
                     if let Some(state) = track.sandbox_plugin_states.get(sandbox_index as usize) {
                         if !state.is_empty()
                             && !unsafe {
@@ -220,10 +356,19 @@ impl HirariCore {
                                 Some(hint) => format!("{state_error} ({hint})"),
                                 None => state_error,
                             };
-                            return Err(rollback_error(anyhow::anyhow!(
-                                "native engine failed to restore sandbox plugin state {plugin_index} on track {}: {}",
-                                track.id, state_error
-                            )));
+                            // A changed binary may legitimately refuse a
+                            // blob captured from its predecessor. The blob
+                            // is preserved in the document up to this point
+                            // and the refusal is reported via the
+                            // changed-plugins diagnostic instead of
+                            // rolling back the whole project.
+                            if changed_hash.is_none() {
+                                return Err(rollback_error(anyhow::anyhow!(
+                                    "native engine failed to restore sandbox plugin state {plugin_index} on track {}: {}",
+                                    track.id, state_error
+                                )));
+                            }
+                            state_applied = false;
                         }
                     }
                     sandbox_index += 1;
@@ -240,12 +385,25 @@ impl HirariCore {
                             plugin_index as u32,
                             parameter_id as u32,
                             value,
-                        ) {
+                        ) && changed_hash.is_none()
+                        {
                             return Err(rollback_error(anyhow::anyhow!(
                                 "native engine failed to restore parameter {parameter_id} for sandbox plugin {plugin_index} on track {}",
                                 track.id
                             )));
                         }
+                    }
+                    if let Some((stored_hash, current_hash)) = &changed_hash {
+                        crate::project::register_changed_plugin(crate::project::ChangedPlugin {
+                            engine_host,
+                            track_id: native_id,
+                            slot: plugin_index as u32,
+                            stored_path: path.to_owned(),
+                            stored_hash: stored_hash.clone(),
+                            current_hash: current_hash.clone(),
+                            state_applied,
+                        });
+                    }
                     }
                 } else {
                     if plugin_type

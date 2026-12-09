@@ -85,7 +85,7 @@ impl HirariCore {
             .unwrap_or_else(|| std::path::Path::new("."));
         let canonical_project_parent = std::fs::canonicalize(project_parent)
             .map_err(|error| anyhow::anyhow!("failed to resolve project directory: {error}"))?;
-        let mut document = document;
+        let document = document;
         // Hardware inserts require a live device graph and latency compensation
         // plan. The portable project hydrator has no such runtime, so accepting
         // one would silently discard audible external routing.
@@ -140,11 +140,25 @@ impl HirariCore {
                 ))
             }
         }
-        // A plugin binary is part of the cache identity.  Never hydrate a
-        // state blob captured from a different binary: keep the project
-        // editable, but let the plugin start from its defaults and acquire a
-        // fresh state through the normal admission path.
-        for plugin in &mut document.plugin_instances {
+        // A plugin binary is part of the cache identity, but a hash
+        // mismatch is not data loss: the state blob and parameter values
+        // were captured from the previous binary and may still apply (a
+        // plugin update that kept its state format, or a tampered hash on
+        // an unchanged binary). Track hydration therefore keeps them,
+        // tries to apply them, and records the mismatch in the
+        // changed-plugins diagnostic instead of silently clearing the
+        // user's preset. If the new binary refuses the blob, that slot's
+        // restore failure is downgraded and reported through the same
+        // diagnostic (`state_applied: false`) rather than rolling back
+        // the whole project; the blob is then NOT preserved across the
+        // next save (the live plugin's state wins) — that is the one
+        // scoped-down case, and it is visible in the diagnostic.
+        // A binary that cannot be reached at all (`None`) is not a changed
+        // plugin: track restoration records a missing placeholder for the
+        // slot instead, which preserves blob/params verbatim on save.
+        let mut changed_plugin_hashes: std::collections::HashMap<(u32, u32), (String, String)> =
+            std::collections::HashMap::new();
+        for plugin in &document.plugin_instances {
             if plugin.binary_hash.is_empty() || plugin.bundle_path.trim().is_empty() {
                 continue;
             }
@@ -157,46 +171,12 @@ impl HirariCore {
             let current_hash = crate::plugin_catalog::binary_hash_for_path(
                 resolved_path.to_string_lossy().as_ref(),
             );
-            if current_hash.as_deref() != Some(plugin.binary_hash.as_str()) {
-                plugin.state_blob.clear();
-                plugin.gui_state.clear();
-                // Parameter IDs are owned by the plugin binary too. Carrying
-                // values across a binary replacement can silently control a
-                // different parameter or fail the whole project transaction.
-                plugin.parameter_values.clear();
-                plugin.state_generation = plugin.state_generation.saturating_add(1);
-                if let Some(track) = document
-                    .tracks
-                    .iter_mut()
-                    .find(|track| track.id == plugin.track_id)
-                {
-                    let slot_index = plugin.slot_index as usize;
-                    if let Some(state) = track.plugin_states.get_mut(plugin.slot_index as usize) {
-                        state.clear();
-                    }
-                    // Sandbox state is stored by sandbox ordinal, not by the
-                    // track slot. Using `slot_index` here left a stale blob on
-                    // every sandbox that followed a builtin insert.
-                    if track.plugin_types.get(slot_index) == Some(&u32::MAX) {
-                        let sandbox_ordinal = track
-                            .plugin_types
-                            .iter()
-                            .take(slot_index)
-                            .filter(|plugin_type| **plugin_type == u32::MAX)
-                            .count();
-                        if let Some(state) = track
-                            .sandbox_plugin_states
-                            .get_mut(sandbox_ordinal)
-                        {
-                            state.clear();
-                        }
-                    }
-                    if let Some(values) = track.plugin_parameter_values.get_mut(slot_index) {
-                        values.clear();
-                    }
-                    if let Some(state) = track.plugin_gui_states.get_mut(slot_index) {
-                        state.clear();
-                    }
+            if let Some(current_hash) = current_hash {
+                if current_hash != plugin.binary_hash {
+                    changed_plugin_hashes.insert(
+                        (plugin.track_id, plugin.slot_index),
+                        (plugin.binary_hash.clone(), current_hash),
+                    );
                 }
             }
         }
@@ -226,6 +206,11 @@ impl HirariCore {
         let engine = self
             .engine_opt()
             .ok_or_else(|| anyhow::anyhow!("AudioEngine is unavailable"))?;
+        // Missing/changed plugin diagnostics are staged per load and only
+        // committed when the load succeeds (below), so a rolled-back
+        // candidate cannot displace the outgoing project's records.
+        let engine_host = crate::audio_engine_delegate_ext::host(engine) as usize;
+        crate::project::begin_plugin_load_diagnostics(engine_host);
 
         // The Rust ProjectDocument is JSON and is intentionally independent
         // from the legacy native binary serializer. Hydrate the native engine
@@ -447,7 +432,13 @@ impl HirariCore {
         }
 
         let native_track_ids = self.restore_project_track_index(
-            &document, engine, sample_rate, &rollback_error, cancel, &progress,
+            &document,
+            engine,
+            sample_rate,
+            &rollback_error,
+            cancel,
+            &progress,
+            &changed_plugin_hashes,
         )?;
 
         let mut native_aux_ids = Vec::with_capacity(document.aux_track_ids.len());
@@ -493,6 +484,7 @@ impl HirariCore {
             &progress,
         )?;
         self.release_unsaved_recordings();
+        crate::project::commit_plugin_load_diagnostics(engine_host);
         // Load succeeded: the pending GUI-state stash becomes active
         // (replacing any previous project's) for later snapshots.
         {

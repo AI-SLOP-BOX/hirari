@@ -176,11 +176,50 @@ impl ProjectDocument {
             }
         }
 
+        // Missing-plugin placeholders (see `register_missing_plugin_placeholder`):
+        // the live chain holds a bypassed passthrough node under a synthetic
+        // `builtin://` path, so re-emit the stored identity/state/params here,
+        // where the saved document is derived from layout. Without this the
+        // first save after a load on a machine without the plugin installed
+        // would silently rewrite the slot to the placeholder and lose the
+        // state blob it was meant to preserve.
+        for track in &mut tracks {
+            let mut sandbox_ordinal = 0usize;
+            for slot_index in 0..track.plugin_types.len() {
+                if track.plugin_types[slot_index] != u32::MAX {
+                    continue;
+                }
+                let placeholder_path = track
+                    .sandbox_plugin_paths
+                    .get(sandbox_ordinal)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(entry) = missing_plugin_placeholder_for_path(&placeholder_path) {
+                    if let Some(path) = track.sandbox_plugin_paths.get_mut(sandbox_ordinal) {
+                        *path = entry.stored_path.clone();
+                    }
+                    if let Some(state) = track.sandbox_plugin_states.get_mut(sandbox_ordinal) {
+                        *state = entry.state_blob.clone();
+                    }
+                    if let Some(values) = track.plugin_parameter_values.get_mut(slot_index) {
+                        *values = entry.parameter_values.clone();
+                    }
+                    if let Some(gui_state) = track.plugin_gui_states.get_mut(slot_index) {
+                        *gui_state = entry.gui_state.clone();
+                    }
+                    if let Some(bypassed) = track.plugin_bypasses.get_mut(slot_index) {
+                        *bypassed = entry.bypassed;
+                    }
+                }
+                sandbox_ordinal += 1;
+            }
+        }
+
         let mut plugin_instances = Vec::new();
         for track in &tracks {
             let mut sandbox_index = 0usize;
             for (slot_index, plugin_type) in track.plugin_types.iter().copied().enumerate() {
-                let (format, bundle_path, plugin_id, state_blob, capability, binary_hash) =
+                let (mut format, mut bundle_path, mut plugin_id, state_blob, capability, mut binary_hash) =
                     if plugin_type == u32::MAX {
                         let path = track
                             .sandbox_plugin_paths
@@ -223,6 +262,25 @@ impl ProjectDocument {
                             String::new(),
                         )
                     };
+                // A placeholder slot re-emits its stored identity verbatim:
+                // the file-stem plugin id and the freshly computed hash of a
+                // path that does not exist on this machine would both be
+                // wrong (empty hash, derived id) and would break relink.
+                if let Some(entry) = missing_plugin_placeholder_for_path(&bundle_path).or_else(|| {
+                    // The track overlay above already replaced the marker
+                    // path with the stored one, so match the record by its
+                    // (native track, slot, stored path) identity instead.
+                    missing_plugin_placeholder_for_stored_slot(
+                        track.id,
+                        slot_index as u32,
+                        &bundle_path,
+                    )
+                }) {
+                    format = plugin_format_for_path(&entry.stored_path);
+                    bundle_path = entry.stored_path.clone();
+                    plugin_id = entry.plugin_id.clone();
+                    binary_hash = entry.binary_hash.clone();
+                }
                 plugin_instances.push(PluginInstanceContract {
                     instance_id: format!("track:{}:slot:{}", track.id, slot_index),
                     track_id: track.id,
@@ -326,4 +384,213 @@ pub(super) fn canonical_media_path(path: &str) -> String {
     std::fs::canonicalize(path)
         .map(|resolved| resolved.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path.to_owned())
+}
+
+/// Synthetic worker path handed to the chain for a missing plugin slot. The
+/// worker treats every `builtin://` path as its passthrough body, and the
+/// suffix makes the path unique per slot (the chain rejects duplicate
+/// sandbox paths on one track) and recognizable at save time.
+pub(crate) const MISSING_PLUGIN_PLACEHOLDER_PREFIX: &str = "builtin://hirari-missing-plugin-";
+
+/// Stored identity of one sandbox slot whose binary could not be
+/// instantiated at load. The live slot is a bypassed passthrough placeholder
+/// node; this record is what a save re-emits (above) and what a relink
+/// matches against the catalog by `binary_hash`.
+#[derive(Clone, Debug)]
+pub(crate) struct MissingPluginPlaceholder {
+    pub engine_host: usize,
+    /// Native (engine) track id, the id every runtime API addresses.
+    pub track_id: u32,
+    /// Chain slot index (`plugin_types` position), not sandbox ordinal.
+    pub slot: u32,
+    pub placeholder_path: String,
+    pub stored_path: String,
+    pub plugin_id: String,
+    pub binary_hash: String,
+    pub state_blob: Vec<u8>,
+    pub gui_state: Vec<u8>,
+    pub parameter_values: Vec<f32>,
+    pub bypassed: bool,
+    pub reason: String,
+}
+
+/// One slot whose binary exists at the stored path but whose content hash
+/// no longer matches the hash captured when the project was saved.
+#[derive(Clone, Debug)]
+pub(crate) struct ChangedPlugin {
+    pub engine_host: usize,
+    pub track_id: u32,
+    pub slot: u32,
+    pub stored_path: String,
+    pub stored_hash: String,
+    pub current_hash: String,
+    /// Whether the preserved state blob was actually accepted by the new
+    /// binary during load. When false the blob could not be applied; it is
+    /// reported here instead of being silently dropped (see loading.rs).
+    pub state_applied: bool,
+}
+
+#[derive(Default)]
+struct PluginLoadDiagnostics {
+    missing: Vec<MissingPluginPlaceholder>,
+    changed: Vec<ChangedPlugin>,
+}
+
+fn pending_plugin_load_diagnostics() -> &'static std::sync::Mutex<PluginLoadDiagnostics> {
+    static PENDING: std::sync::OnceLock<std::sync::Mutex<PluginLoadDiagnostics>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(PluginLoadDiagnostics::default()))
+}
+
+fn active_plugin_load_diagnostics() -> &'static std::sync::Mutex<PluginLoadDiagnostics> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<PluginLoadDiagnostics>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(PluginLoadDiagnostics::default()))
+}
+
+fn lock_diagnostics(
+    diagnostics: &'static std::sync::Mutex<PluginLoadDiagnostics>,
+) -> std::sync::MutexGuard<'static, PluginLoadDiagnostics> {
+    diagnostics
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static PLACEHOLDER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts a load's diagnostics collection: only entries registered after
+/// this point can be committed, so a rolled-back load never displaces the
+/// diagnostics of the project it failed to replace.
+pub(crate) fn begin_plugin_load_diagnostics(engine_host: usize) {
+    let mut pending = lock_diagnostics(pending_plugin_load_diagnostics());
+    pending.missing.retain(|entry| entry.engine_host != engine_host);
+    pending.changed.retain(|entry| entry.engine_host != engine_host);
+}
+
+/// Promotes the pending diagnostics of a successful load to the active set
+/// consulted by save and by the diagnostic APIs.
+pub(crate) fn commit_plugin_load_diagnostics(engine_host: usize) {
+    let pending = lock_diagnostics(pending_plugin_load_diagnostics());
+    let mut active = lock_diagnostics(active_plugin_load_diagnostics());
+    active.missing.retain(|entry| entry.engine_host != engine_host);
+    active.changed.retain(|entry| entry.engine_host != engine_host);
+    let moved_missing: Vec<MissingPluginPlaceholder> = pending
+        .missing
+        .iter()
+        .filter(|entry| entry.engine_host == engine_host)
+        .cloned()
+        .collect();
+    active.missing.extend(moved_missing);
+    let moved_changed: Vec<ChangedPlugin> = pending
+        .changed
+        .iter()
+        .filter(|entry| entry.engine_host == engine_host)
+        .cloned()
+        .collect();
+    active.changed.extend(moved_changed);
+}
+
+/// Records one missing slot in the pending set and returns the synthetic
+/// placeholder path to insert into the chain.
+pub(crate) fn register_missing_plugin_placeholder(
+    mut entry: MissingPluginPlaceholder,
+) -> String {
+    let sequence = PLACEHOLDER_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    entry.placeholder_path = format!("{MISSING_PLUGIN_PLACEHOLDER_PREFIX}{sequence}");
+    let placeholder_path = entry.placeholder_path.clone();
+    let mut pending = lock_diagnostics(pending_plugin_load_diagnostics());
+    pending.missing.retain(|existing| {
+        !(existing.engine_host == entry.engine_host
+            && existing.track_id == entry.track_id
+            && existing.slot == entry.slot)
+    });
+    pending.missing.push(entry);
+    placeholder_path
+}
+
+pub(crate) fn remove_pending_missing_plugin_placeholder(
+    engine_host: usize,
+    track_id: u32,
+    slot: u32,
+) {
+    let mut pending = lock_diagnostics(pending_plugin_load_diagnostics());
+    pending.missing.retain(|entry| {
+        !(entry.engine_host == engine_host && entry.track_id == track_id && entry.slot == slot)
+    });
+}
+
+pub(crate) fn register_changed_plugin(entry: ChangedPlugin) {
+    let mut pending = lock_diagnostics(pending_plugin_load_diagnostics());
+    pending.changed.retain(|existing| {
+        !(existing.engine_host == entry.engine_host
+            && existing.track_id == entry.track_id
+            && existing.slot == entry.slot)
+    });
+    pending.changed.push(entry);
+}
+
+/// Active missing slots for one engine, in registration (slot) order.
+pub(crate) fn active_missing_plugin_placeholders(engine_host: usize) -> Vec<MissingPluginPlaceholder> {
+    lock_diagnostics(active_plugin_load_diagnostics())
+        .missing
+        .iter()
+        .filter(|entry| entry.engine_host == engine_host)
+        .cloned()
+        .collect()
+}
+
+/// Active changed plugins for one engine, in registration (slot) order.
+pub(crate) fn active_changed_plugins(engine_host: usize) -> Vec<ChangedPlugin> {
+    lock_diagnostics(active_plugin_load_diagnostics())
+        .changed
+        .iter()
+        .filter(|entry| entry.engine_host == engine_host)
+        .cloned()
+        .collect()
+}
+
+/// The active placeholder record for a live-chain path, if any. Keyed by
+/// the globally unique synthetic path, so save-time derivation needs no
+/// engine handle.
+pub(crate) fn missing_plugin_placeholder_for_path(
+    placeholder_path: &str,
+) -> Option<MissingPluginPlaceholder> {
+    if !placeholder_path.starts_with(MISSING_PLUGIN_PLACEHOLDER_PREFIX) {
+        return None;
+    }
+    lock_diagnostics(active_plugin_load_diagnostics())
+        .missing
+        .iter()
+        .find(|entry| entry.placeholder_path == placeholder_path)
+        .cloned()
+}
+
+/// The active placeholder record for a saved slot identity (native track,
+/// slot, stored path). Save derivation uses this after the track overlay
+/// has already replaced the synthetic marker path with the stored one.
+pub(crate) fn missing_plugin_placeholder_for_stored_slot(
+    track_id: u32,
+    slot: u32,
+    stored_path: &str,
+) -> Option<MissingPluginPlaceholder> {
+    lock_diagnostics(active_plugin_load_diagnostics())
+        .missing
+        .iter()
+        .find(|entry| {
+            entry.track_id == track_id && entry.slot == slot && entry.stored_path == stored_path
+        })
+        .cloned()
+}
+
+/// Drops one committed missing record (a successful relink consumed it).
+pub(crate) fn remove_active_missing_plugin_placeholder(
+    engine_host: usize,
+    track_id: u32,
+    slot: u32,
+) -> Option<MissingPluginPlaceholder> {
+    let mut active = lock_diagnostics(active_plugin_load_diagnostics());
+    let index = active.missing.iter().position(|entry| {
+        entry.engine_host == engine_host && entry.track_id == track_id && entry.slot == slot
+    })?;
+    Some(active.missing.remove(index))
 }
