@@ -46,6 +46,9 @@ pub mod mac_audio_driver;
 #[cfg(target_os = "macos")]
 #[path = "audio_io/mac_midi_host.rs"]
 pub mod mac_midi_host;
+#[cfg(target_os = "linux")]
+#[path = "audio_io/linux_midi_host.rs"]
+pub mod linux_midi_host;
 #[path = "audio_io/audio_input_queue.rs"]
 pub mod audio_input_queue;
 #[path = "audio_io/audio_note_curve.rs"]

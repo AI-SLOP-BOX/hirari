@@ -11,6 +11,19 @@ fn midi_host_take_string(raw: *mut std::ffi::c_char) -> String {
     value
 }
 
+#[cfg(target_os = "linux")]
+fn midi_host_take_string(raw: *mut std::ffi::c_char) -> String {
+    use crate::linux_midi_host as host;
+    if raw.is_null() {
+        return String::new();
+    }
+    let value = unsafe { std::ffi::CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { host::hirari_core_midi_string_free(raw) };
+    value
+}
+
 #[cfg(target_os = "macos")]
 fn midi_host_send_message(unique_id: u32, data: &[u8]) -> bool {
     unsafe { crate::mac_midi_host::hirari_core_midi_send_message(unique_id, data.as_ptr(), data.len()) }
@@ -26,7 +39,12 @@ fn midi_host_list_devices_json() -> String {
     midi_host_take_string(crate::mac_midi_host::hirari_core_midi_list_devices_json())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_list_devices_json() -> String {
+    midi_host_take_string(crate::linux_midi_host::hirari_core_midi_list_devices_json())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_list_devices_json() -> String {
     "[]".to_owned()
 }
@@ -36,7 +54,12 @@ fn midi_host_start_input() -> bool {
     crate::mac_midi_host::hirari_core_midi_start_input()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_start_input() -> bool {
+    crate::linux_midi_host::hirari_core_midi_start_input()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_start_input() -> bool {
     false
 }
@@ -46,7 +69,12 @@ fn midi_host_stop_input() {
     crate::mac_midi_host::hirari_core_midi_stop_input();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_stop_input() {
+    crate::linux_midi_host::hirari_core_midi_stop_input();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_stop_input() {}
 
 #[cfg(target_os = "macos")]
@@ -54,7 +82,12 @@ fn midi_host_poll_input_json() -> String {
     midi_host_take_string(crate::mac_midi_host::hirari_core_midi_poll_input_json())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_poll_input_json() -> String {
+    midi_host_take_string(crate::linux_midi_host::hirari_core_midi_poll_input_json())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_poll_input_json() -> String {
     "[]".to_owned()
 }
@@ -64,7 +97,12 @@ fn midi_host_time_now() -> u64 {
     crate::mac_midi_host::hirari_core_midi_host_time_now()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_time_now() -> u64 {
+    crate::linux_midi_host::hirari_core_midi_host_time_now()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_time_now() -> u64 {
     0
 }
@@ -74,7 +112,12 @@ fn midi_host_dropped_input_events() -> u64 {
     crate::mac_midi_host::hirari_core_midi_dropped_input_events()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_dropped_input_events() -> u64 {
+    crate::linux_midi_host::hirari_core_midi_dropped_input_events()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_dropped_input_events() -> u64 {
     0
 }
@@ -84,7 +127,12 @@ fn midi_host_time_delta_samples(start: u64, event: u64, sample_rate: f64) -> u64
     crate::mac_midi_host::hirari_core_midi_host_time_delta_samples(start, event, sample_rate)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_time_delta_samples(start: u64, event: u64, sample_rate: f64) -> u64 {
+    crate::linux_midi_host::hirari_core_midi_host_time_delta_samples(start, event, sample_rate)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_time_delta_samples(_start: u64, _event: u64, _sample_rate: f64) -> u64 {
     0
 }
