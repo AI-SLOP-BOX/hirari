@@ -351,7 +351,6 @@ fn safe_sample_offset(base: u64, offset: f64) -> u64 {
 #[path = "native_tempo_map_tests.rs"]
 mod native_tempo_map_tests;
 
-
 #[cfg(test)]
 #[path = "tempo_tests.rs"]
 mod tempo_tests;

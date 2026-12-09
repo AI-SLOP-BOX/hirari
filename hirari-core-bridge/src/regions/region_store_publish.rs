@@ -106,9 +106,11 @@ pub(crate) fn publish(track: &mut TrackRegions) {
         audio_view(entry.audio, &mut left, &mut right, &mut samples);
         let frozen_notes = &*notes[index];
         let mut range_count = 0usize;
-        let note_ranges = unsafe { hirari_region_vari_audio_frozen_ranges(frozen_notes, &mut range_count) };
+        let note_ranges =
+            unsafe { hirari_region_vari_audio_frozen_ranges(frozen_notes, &mut range_count) };
         let mut curve_count = 0usize;
-        let note_curves = unsafe { hirari_region_vari_audio_frozen_curves(frozen_notes, &mut curve_count) };
+        let note_curves =
+            unsafe { hirari_region_vari_audio_frozen_curves(frozen_notes, &mut curve_count) };
         sources.push(HirariRegionRenderSource {
             state: entry.state,
             id: entry.id,
@@ -122,7 +124,10 @@ pub(crate) fn publish(track: &mut TrackRegions) {
             note_curves,
             note_curve_count: curve_count,
             note_cache_segments: ptr::from_ref(&*notes[index]) as usize,
-            stretch_handle: entry.stretch.as_ref().map_or(ptr::null_mut(), |handle| handle.0),
+            stretch_handle: entry
+                .stretch
+                .as_ref()
+                .map_or(ptr::null_mut(), |handle| handle.0),
             crossfade_in: 0,
             crossfade_out: 0,
         });

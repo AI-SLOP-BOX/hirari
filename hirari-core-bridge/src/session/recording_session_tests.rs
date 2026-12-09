@@ -79,7 +79,9 @@ fn punch_discards_preroll_and_stops_at_punch_out() {
     assert_eq!(session.state(), RecordingSessionState::Recording);
     // Punch-out at 6 admits only three more frames; the rest is dropped
     // and the session requests an automatic stop.
-    session.append_interleaved(&[3.0, 4.0, 5.0, 6.0, 7.0]).unwrap();
+    session
+        .append_interleaved(&[3.0, 4.0, 5.0, 6.0, 7.0])
+        .unwrap();
     assert!(session.auto_stop_requested());
     let region = session.stop().unwrap();
     assert_eq!(region.start_sample, 3);
@@ -94,7 +96,9 @@ fn punch_starting_inside_the_window_records_the_remainder() {
     // Playhead already past the punch-in point.
     session.start_with_punch(4, 3, 8).unwrap();
     assert_eq!(session.state(), RecordingSessionState::Recording);
-    session.append_interleaved(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    session
+        .append_interleaved(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        .unwrap();
     assert!(session.auto_stop_requested());
     let region = session.stop().unwrap();
     assert_eq!(region.start_sample, 4);

@@ -123,8 +123,7 @@ pub fn detect_tempo(mono: &[f32], sample_rate: f64) -> Option<TempoDetection> {
 
     let frames_per_second = sample_rate / hop as f64;
     let min_lag = (frames_per_second * 60.0 / MAX_BPM).floor().max(1.0) as usize;
-    let max_lag = ((frames_per_second * 60.0 / MIN_BPM).floor() as usize)
-        .min(envelope.len() - 1);
+    let max_lag = ((frames_per_second * 60.0 / MIN_BPM).floor() as usize).min(envelope.len() - 1);
     if max_lag <= min_lag {
         return None;
     }
@@ -223,7 +222,10 @@ mod tests {
                 detected.bpm,
                 detected.confidence
             );
-            assert!(detected.confidence > 0.5, "confidence too low: {detected:?}");
+            assert!(
+                detected.confidence > 0.5,
+                "confidence too low: {detected:?}"
+            );
         }
     }
 

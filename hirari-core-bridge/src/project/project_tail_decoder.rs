@@ -1,6 +1,9 @@
 //! Native-project routing and arrangement tail codec.
 
-use crate::ffi::{NativeArrangerPartState, NativeMarkerState, NativeRouteState, NativeSidechainState, NativeTempoEventState, };
+use crate::ffi::{
+    NativeArrangerPartState, NativeMarkerState, NativeRouteState, NativeSidechainState,
+    NativeTempoEventState,
+};
 use std::collections::HashSet;
 
 struct Cursor<'a> {

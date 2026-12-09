@@ -70,7 +70,8 @@ pub extern "C" fn hirari_audio_import_buffer_storage(audio: *mut c_void) -> *mut
 
 #[no_mangle]
 pub extern "C" fn hirari_audio_import_buffer_weak(audio: *mut c_void) -> *mut c_void {
-    strong(audio).map(|handle| Box::into_raw(Box::new(Arc::downgrade(handle))).cast() as *mut c_void)
+    strong(audio)
+        .map(|handle| Box::into_raw(Box::new(Arc::downgrade(handle))).cast() as *mut c_void)
         .unwrap_or(std::ptr::null_mut())
 }
 
@@ -124,7 +125,9 @@ pub unsafe extern "C" fn hirari_storage_handle_view(
     capacity: usize,
     samples: *mut u64,
 ) -> u32 {
-    let Some(storage) = strong(audio).map(|handle| handle.0).filter(|buffer| !buffer.is_null())
+    let Some(storage) = strong(audio)
+        .map(|handle| handle.0)
+        .filter(|buffer| !buffer.is_null())
     else {
         return 0;
     };
@@ -135,7 +138,8 @@ pub unsafe extern "C" fn hirari_storage_handle_view(
     if !out.is_null() && capacity >= channels as usize {
         let planes = unsafe { slice::from_raw_parts_mut(out, channels as usize) };
         for (channel, plane) in planes.iter_mut().enumerate() {
-            *plane = unsafe { hirari_audio_buffer_storage_read_pointer(storage, channel as u32, 0) };
+            *plane =
+                unsafe { hirari_audio_buffer_storage_read_pointer(storage, channel as u32, 0) };
         }
     }
     channels

@@ -36,12 +36,13 @@ impl MasterLimiter {
     }
 
     fn prepare(&mut self, sample_rate: f64) {
-        self.sample_rate =
-            if sample_rate.is_finite() && crate::dsp_limits::is_supported_sample_rate(sample_rate) {
-                sample_rate
-            } else {
-                44_100.0
-            };
+        self.sample_rate = if sample_rate.is_finite()
+            && crate::dsp_limits::is_supported_sample_rate(sample_rate)
+        {
+            sample_rate
+        } else {
+            44_100.0
+        };
         self.reset();
     }
 
@@ -185,8 +186,7 @@ impl MasterLimiter {
         };
         (30.0 * self.sample_rate).min(release_ms as f64 * 0.001 * self.sample_rate * 8.0) as u32
     }
-
-            }
+}
 
 #[no_mangle]
 pub extern "C" fn hirari_master_limiter_create(sample_rate: f64) -> *mut c_void {

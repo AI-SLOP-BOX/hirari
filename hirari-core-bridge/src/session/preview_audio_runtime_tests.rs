@@ -281,10 +281,8 @@ fn library_scan_skips_corrupt_and_empty_wavs() {
 
 #[test]
 fn background_scan_queue_returns_index_entries_and_applies_them() {
-    let directory = std::env::temp_dir().join(format!(
-        "hirari-preview-scan-queue-{}",
-        std::process::id()
-    ));
+    let directory =
+        std::env::temp_dir().join(format!("hirari-preview-scan-queue-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"RIFF");
@@ -357,7 +355,9 @@ fn background_scan_results_are_not_visible_to_other_runtimes() {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     assert!(
-        completed.expect("owner must receive its scan result").is_err(),
+        completed
+            .expect("owner must receive its scan result")
+            .is_err(),
         "a missing scan root must complete as an error"
     );
     assert!(

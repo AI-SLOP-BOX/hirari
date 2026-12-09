@@ -20,9 +20,8 @@ fn store(engine: &crate::AudioEngine) -> *mut c_void {
 }
 
 fn unpack_notes(packed: &[u64]) -> Result<Vec<ScheduledMidiNoteFfi>, ()> {
-    let count = unsafe {
-        hirari_midi_notes_unpack(packed.as_ptr(), packed.len(), std::ptr::null_mut(), 0)
-    };
+    let count =
+        unsafe { hirari_midi_notes_unpack(packed.as_ptr(), packed.len(), std::ptr::null_mut(), 0) };
     if count == usize::MAX {
         return Err(());
     }
@@ -174,7 +173,8 @@ impl MidiNoteEngineExt for crate::AudioEngine {
     }
 
     fn replace_midi_notes(&self, packed: Vec<u64>, record_undo: bool) -> bool {
-        self.replace_midi_notes_with_entry_id(packed, record_undo).is_ok()
+        self.replace_midi_notes_with_entry_id(packed, record_undo)
+            .is_ok()
     }
 
     fn replace_midi_notes_with_entry_id(
@@ -202,7 +202,8 @@ impl MidiNoteEngineExt for crate::AudioEngine {
     }
 
     fn replace_midi_notes_force_undo(&self, packed: Vec<u64>) -> bool {
-        self.replace_midi_notes_force_undo_with_entry_id(packed).is_ok()
+        self.replace_midi_notes_force_undo_with_entry_id(packed)
+            .is_ok()
     }
 
     fn replace_midi_notes_force_undo_with_entry_id(

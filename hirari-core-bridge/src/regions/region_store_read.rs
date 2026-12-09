@@ -9,7 +9,11 @@ pub(crate) fn region_audio_revisions(key: *mut c_void) -> Vec<(u32, u64)> {
     let Some(track) = tracks.iter().find(|stored| stored.host == key) else {
         return Vec::new();
     };
-    track.entries.iter().map(|entry| (entry.id, entry.audio_revision)).collect()
+    track
+        .entries
+        .iter()
+        .map(|entry| (entry.id, entry.audio_revision))
+        .collect()
 }
 
 /// Copies a region's published clip-edit table into `out`, reporting the total
@@ -241,7 +245,10 @@ pub(crate) unsafe extern "C" fn hirari_region_store_track_token(
         unsafe {
             ptr::write(
                 snapshot,
-                track.current.as_ref().map_or(0, |generation| Arc::as_ptr(generation) as usize),
+                track
+                    .current
+                    .as_ref()
+                    .map_or(0, |generation| Arc::as_ptr(generation) as usize),
             )
         };
     }
@@ -271,10 +278,13 @@ pub(crate) unsafe extern "C" fn hirari_region_store_list_sync_group(
         tracks
             .iter()
             .flat_map(|track| {
-                track.entries.iter().filter(move |entry| {
-                    entry.state.sync_group == group && entry.state.sync_group != 0
-                })
-                .map(move |entry| (track.host, track.track_id, entry.id, entry.state))
+                track
+                    .entries
+                    .iter()
+                    .filter(move |entry| {
+                        entry.state.sync_group == group && entry.state.sync_group != 0
+                    })
+                    .map(move |entry| (track.host, track.track_id, entry.id, entry.state))
             })
             .collect::<Vec<_>>()
     };

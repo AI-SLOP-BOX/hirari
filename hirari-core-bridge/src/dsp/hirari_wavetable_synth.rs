@@ -186,4 +186,3 @@ pub struct HirariWavetableMidiEvent {
     pub(crate) _padding: [u8; 3],
 }
 const _: () = assert!(std::mem::size_of::<HirariWavetableMidiEvent>() == 272);
-

@@ -146,7 +146,8 @@ impl AudioBackend for CoreAudioBackend {
         // refuses the rate keeps its own and the aggregate still composes. If
         // composition fails, undo the change so merely attempting to start
         // cannot leave the machine at a different hardware rate.
-        let previous_output_rate = self.align_nominal_sample_rate(output_device, request.sample_rate);
+        let previous_output_rate =
+            self.align_nominal_sample_rate(output_device, request.sample_rate);
         let previous_input_rate = self.align_nominal_sample_rate(input_device, request.sample_rate);
 
         match unsafe { create_private_aggregate(&composition) } {

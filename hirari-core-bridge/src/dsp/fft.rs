@@ -1,4 +1,3 @@
-
 const MAX_FFT_SIZE: usize = 1 << 20;
 
 pub(crate) struct FftPlan {
@@ -89,4 +88,3 @@ impl FftPlan {
         }
     }
 }
-

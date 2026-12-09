@@ -603,4 +603,3 @@ impl DeterministicRandom {
 #[cfg(test)]
 #[path = "midi_logical_editor_pro_tests.rs"]
 mod pro_tests;
-

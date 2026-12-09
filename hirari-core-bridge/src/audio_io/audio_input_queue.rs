@@ -189,4 +189,3 @@ impl AudioInputBlockQueue {
         self.dropped_blocks.store(0, Ordering::Relaxed);
     }
 }
-

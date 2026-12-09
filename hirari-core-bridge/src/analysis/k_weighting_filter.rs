@@ -1,4 +1,3 @@
-
 // Compatibility implementation for the historic C++ filter. Keep its exact
 // coefficients and state equations while moving ownership and processing to Rust.
 pub(crate) struct LegacyChannelState {
@@ -68,7 +67,6 @@ impl LegacyKWeightingFilter {
             self.right.process(right, self.hp_a, self.shelf_a),
         )
     }
-
 }
 
 pub struct KWeightingFilterEngine {

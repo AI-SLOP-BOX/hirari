@@ -126,7 +126,9 @@ impl OwnedEdit {
     }
 
     fn replay(&self, ops: &HirariRegionHostOps, host: *mut c_void) {
-        let Some(apply) = ops.apply_edit else { return; };
+        let Some(apply) = ops.apply_edit else {
+            return;
+        };
         let mut payload = self.payload;
         if !self.note_store.is_null() {
             payload.blob = self.note_store.cast();
@@ -217,7 +219,9 @@ pub(crate) fn record_owned(
     coalesce: bool,
     perform: bool,
 ) -> bool {
-    let Some(read_state) = ops.undo_state else { return false; };
+    let Some(read_state) = ops.undo_state else {
+        return false;
+    };
     let state = unsafe { read_state(host) };
     if state.is_null() {
         return false;

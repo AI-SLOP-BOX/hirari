@@ -33,7 +33,11 @@ impl SandboxSlotStore {
             if value == plugin_index {
                 continue;
             }
-            self.indices[kept] = if value > plugin_index { value - 1 } else { value };
+            self.indices[kept] = if value > plugin_index {
+                value - 1
+            } else {
+                value
+            };
             self.paths.swap(kept, position);
             kept += 1;
         }
@@ -79,7 +83,10 @@ impl SandboxSlotStore {
             .collect();
         moved.sort_unstable_by_key(|entry| entry.0);
         let paths = &self.paths;
-        let reordered: Vec<String> = moved.iter().map(|&(_, position)| paths[position].clone()).collect();
+        let reordered: Vec<String> = moved
+            .iter()
+            .map(|&(_, position)| paths[position].clone())
+            .collect();
         let indices: Vec<u32> = moved.iter().map(|&(index, _)| index).collect();
         self.indices = indices;
         self.paths = reordered;
@@ -184,7 +191,10 @@ pub unsafe extern "C" fn hirari_sandbox_slots_contains_path(
     let Ok(path) = std::str::from_utf8(bytes) else {
         return false;
     };
-    unsafe { &*store }.paths.iter().any(|existing| existing == path)
+    unsafe { &*store }
+        .paths
+        .iter()
+        .any(|existing| existing == path)
 }
 
 #[no_mangle]

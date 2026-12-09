@@ -436,7 +436,10 @@ mod owned_state_tests {
             unsafe { hirari_midi_buffer_add(state, index as u64, note_on.as_ptr(), 3, 0) };
         }
         assert!(unsafe { hirari_midi_buffer_overflowed(state) });
-        assert_eq!(unsafe { hirari_midi_buffer_event_count(state) }, MIDI_EVENT_CAPACITY);
+        assert_eq!(
+            unsafe { hirari_midi_buffer_event_count(state) },
+            MIDI_EVENT_CAPACITY
+        );
         assert_ne!(unsafe { hirari_midi_buffer_dropped_count(state) }, 0);
         assert_ne!(unsafe { hirari_midi_buffer_take_dropped(state) }, 0);
         assert_eq!(unsafe { hirari_midi_buffer_dropped_count(state) }, 0);
@@ -448,7 +451,6 @@ mod owned_state_tests {
         assert_eq!(unsafe { hirari_midi_buffer_take_extended(state) }, 0);
         unsafe { hirari_midi_buffer_destroy(state) };
     }
-
 }
 
 unsafe fn event_storage_mut(
@@ -644,4 +646,3 @@ impl MidiView {
         }
     }
 }
-

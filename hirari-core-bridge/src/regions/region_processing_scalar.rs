@@ -162,14 +162,9 @@ pub unsafe extern "C" fn hirari_region_fade_samples(fade_norm: f32, region_len: 
 #[path = "region_scalar_edit_policy_tests.rs"]
 mod scalar_edit_policy_tests;
 
-
-
-
-
 #[cfg(test)]
 #[path = "region_overlap_tests.rs"]
 mod overlap_tests;
-
 
 /// Computes the non-destructive clip/range/comp gain for one bounded audio
 /// block. The caller provides stack- or prepare-time storage so the realtime
@@ -681,5 +676,3 @@ pub unsafe extern "C" fn hirari_region_render_chunks(
 #[cfg(test)]
 #[path = "region_chunk_render_tests.rs"]
 mod chunk_render_tests;
-
-

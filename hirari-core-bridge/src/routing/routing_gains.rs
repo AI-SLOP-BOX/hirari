@@ -234,8 +234,8 @@ pub unsafe extern "C" fn hirari_routing_should_process_node(
         for candidate in 0..MAX_ROUTING_NODES {
             let index = candidate as usize;
             let routes = state.route_gain(current, candidate) > 0.0;
-            let sends = state.has_send(current, candidate)
-                && state.send_gain(current, candidate) > 0.0;
+            let sends =
+                state.has_send(current, candidate) && state.send_gain(current, candidate) > 0.0;
             if (!routes && !sends) || visited[index] {
                 continue;
             }
@@ -415,7 +415,9 @@ mod tests {
             // Graph: 1 -route-> 2 (bus), 1 -send-> 3 (verb return),
             // 5 -route-> 3, 4 isolated.
             assert!(super::hirari_routing_gains_set_route(handle, 1, 2, 0.8));
-            assert!(super::hirari_routing_gains_set_send(handle, 1, 3, 0.5, false));
+            assert!(super::hirari_routing_gains_set_send(
+                handle, 1, 3, 0.5, false
+            ));
             assert!(super::hirari_routing_gains_set_route(handle, 5, 3, 0.7));
             let eligible = |source: u32, solo: &[u32]| {
                 super::hirari_routing_solo_eligible(handle, source, solo.as_ptr(), solo.len())

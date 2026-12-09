@@ -99,9 +99,10 @@ fn join_audio_callbacks(core: &HirariUnifiedEngine) {
 
 /// Reclaims retired audio only after blocking both device and offline reads.
 fn reclaim_audio_after_stop(host: *mut c_void, block: *mut c_void) {
-    let bounce = crate::engine_session::handle_of_host(host, crate::engine_session::H_BOUNCE_SESSION);
-    let reservation = crate::bounce_driver::bounce_session(bounce)
-        .and_then(|session| session.reserve_freeze());
+    let bounce =
+        crate::engine_session::handle_of_host(host, crate::engine_session::H_BOUNCE_SESSION);
+    let reservation =
+        crate::bounce_driver::bounce_session(bounce).and_then(|session| session.reserve_freeze());
     unsafe { engine_block_host::hirari_engine_block_join_callbacks(block) };
     // Recording or render ownership can keep reading retired audio. A
     // subsequent stop or freeze operation can safely collect those buffers.
@@ -132,7 +133,8 @@ fn reclaim_audio_after_stop(host: *mut c_void, block: *mut c_void) {
             region_store::hirari_region_store_trim_retired(track);
             unsafe {
                 let frozen = crate::engine_track::hirari_track_storage(
-                    track, crate::engine_track::STORAGE_FROZEN,
+                    track,
+                    crate::engine_track::STORAGE_FROZEN,
                 );
                 crate::track_frozen_store::hirari_track_frozen_store_retire(frozen);
             }

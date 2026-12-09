@@ -234,7 +234,6 @@ impl SidechainCompressorEngine {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::SidechainCompressorEngine;

@@ -6,7 +6,10 @@
 //! the native engine, while `project inspect` must not reject a real `.hirari`
 //! file with a JSON parser error.
 
-use crate::ffi::{NativeArrangerPartState, NativeMarkerState, NativeProjectState, NativeRouteState, NativeSidechainState, NativeTrackState, };
+use crate::ffi::{
+    NativeArrangerPartState, NativeMarkerState, NativeProjectState, NativeRouteState,
+    NativeSidechainState, NativeTrackState,
+};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -38,10 +41,7 @@ pub(crate) fn read_payload(path: &str) -> Option<(Vec<u8>, NativeProjectHeader)>
     // Reject oversized inputs from their metadata, before the whole file is
     // pulled into memory. The old native loader did the same, and a sparse
     // multi-hundred-megabyte file must not cost an allocation to reject.
-    if !metadata.is_file()
-        || metadata.len() < 8
-        || metadata.len() > MAX_PROJECT_BYTES as u64
-    {
+    if !metadata.is_file() || metadata.len() < 8 || metadata.len() > MAX_PROJECT_BYTES as u64 {
         return None;
     }
     let mut bytes = std::fs::read(path).ok()?;
@@ -75,8 +75,7 @@ pub(crate) fn read_payload(path: &str) -> Option<(Vec<u8>, NativeProjectHeader)>
     {
         return None;
     }
-    let track_count =
-        u32::from_ne_bytes(bytes.get(header_size..header_size + 4)?.try_into().ok()?);
+    let track_count = u32::from_ne_bytes(bytes.get(header_size..header_size + 4)?.try_into().ok()?);
     if track_count > 100_000 {
         return None;
     }
@@ -135,7 +134,11 @@ fn effective_plugin_count(track: &NativeTrackState) -> usize {
         .iter()
         .filter(|kind| **kind == u32::MAX)
         .count();
-    track.pluginTypes.len() + track.sandboxedPluginPaths.len().saturating_sub(sandbox_markers)
+    track.pluginTypes.len()
+        + track
+            .sandboxedPluginPaths
+            .len()
+            .saturating_sub(sandbox_markers)
 }
 
 /// Resolves a stored media path against the project directory and removes
@@ -228,8 +231,7 @@ fn validate_decoded(
     }
 
     for sidechain in sidechains {
-        if !track_ids.contains(&sidechain.sourceId)
-            || !track_ids.contains(&sidechain.destinationId)
+        if !track_ids.contains(&sidechain.sourceId) || !track_ids.contains(&sidechain.destinationId)
         {
             return false;
         }
@@ -673,4 +675,3 @@ pub fn native_project_save_with_arrangement(
 #[cfg(test)]
 #[path = "native_project_tests.rs"]
 mod tests;
-

@@ -150,4 +150,3 @@ impl AtomicParameterState {
         self.dirty.store(false, Ordering::Release);
     }
 }
-

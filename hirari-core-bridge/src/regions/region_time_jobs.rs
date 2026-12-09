@@ -266,19 +266,13 @@ pub unsafe extern "C" fn hirari_region_quantize_sync_group_hitpoints(
     if hitpoint_count == 0 || hitpoints.is_null() {
         return false;
     }
-    let points: Vec<u64> = unsafe { std::slice::from_raw_parts(hitpoints, hitpoint_count) }.to_vec();
+    let points: Vec<u64> =
+        unsafe { std::slice::from_raw_parts(hitpoints, hitpoint_count) }.to_vec();
     let Some(ops) = host_ops() else {
         return false;
     };
     quantize_with_hitpoints(
-        &ops,
-        host,
-        track_id,
-        region_id,
-        strength,
-        grid_beats,
-        swing,
-        points,
+        &ops, host, track_id, region_id, strength, grid_beats, swing, points,
     )
 }
 
@@ -307,8 +301,6 @@ pub unsafe extern "C" fn hirari_region_finalize_quantize(
     quantize_finalize(&ops, host, track_id, region_id)
 }
 
-
 #[cfg(test)]
 #[path = "region_time_jobs_tests.rs"]
 mod region_time_jobs_tests;
-

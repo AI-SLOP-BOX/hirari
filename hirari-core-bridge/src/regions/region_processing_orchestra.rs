@@ -215,7 +215,10 @@ pub unsafe extern "C" fn hirari_region_range_edits_apply(
             }
         }
         OP_UPSERT => {
-            if start >= end || end > region_length || !gain_is_valid(gain) || fade_in > end - start
+            if start >= end
+                || end > region_length
+                || !gain_is_valid(gain)
+                || fade_in > end - start
                 || fade_out > end - start
             {
                 return std::ptr::null_mut();
@@ -254,10 +257,7 @@ pub unsafe extern "C" fn hirari_region_range_edits_apply(
             let mut next: Vec<NativeRangeEdit> = source.to_vec();
             let mut rejected = false;
             for edit in next.iter_mut() {
-                if edit.start >= edit.end
-                    || edit.end > region_length
-                    || !gain_is_valid(edit.gain)
-                {
+                if edit.start >= edit.end || edit.end > region_length || !gain_is_valid(edit.gain) {
                     rejected = true;
                     break;
                 }

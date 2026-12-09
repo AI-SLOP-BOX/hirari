@@ -77,9 +77,7 @@ unsafe fn migrate(input: &mut HirariRegionLegacyMigration) -> bool {
     if !source_per_timeline.is_finite() || source_per_timeline <= 0.0 {
         return false;
     }
-    let source_trim = input
-        .source_offset
-        .saturating_sub(input.base_source_offset);
+    let source_trim = input.source_offset.saturating_sub(input.base_source_offset);
     let migrated_trim = (source_trim as f64 / source_per_timeline).ceil();
     let migrated_length = (input.source_length as f64 / source_per_timeline).ceil();
     if !migrated_trim.is_finite() || !migrated_length.is_finite() {
@@ -452,8 +450,8 @@ pub fn native_project_hydrate_regions(
         };
         // An empty or unreadable media path is a terminal decode rejection, so
         // the region stays visible as an unloaded region for Relink.
-        let (audio, source_rate, frames) =
-            crate::audio_import_cache::import_audio_file(&path).map_or(
+        let (audio, source_rate, frames) = crate::audio_import_cache::import_audio_file(&path)
+            .map_or(
                 (ptr::null_mut(), 0.0f64, 0u64),
                 |(handle, rate, _channels, decoded_frames)| (handle, rate, decoded_frames),
             );
@@ -697,9 +695,8 @@ mod tests {
             edit(0, 100, 1.0, 0, 101),
             edit(10, 50, 0.5, 10, 10),
         ];
-        let kept = unsafe {
-            hirari_region_range_edits_sanitize(edits.as_mut_ptr(), edits.len(), 100)
-        };
+        let kept =
+            unsafe { hirari_region_range_edits_sanitize(edits.as_mut_ptr(), edits.len(), 100) };
         assert_eq!(kept, 2);
         assert_eq!((edits[0].start, edits[0].end), (0, 100));
         assert_eq!((edits[1].start, edits[1].end), (10, 50));
@@ -708,19 +705,20 @@ mod tests {
     #[test]
     fn sanitize_caps_entries_and_handles_empty_input() {
         let mut edits = vec![edit(0, 10, 1.0, 0, 0); 4_100];
-        let kept = unsafe {
-            hirari_region_range_edits_sanitize(edits.as_mut_ptr(), edits.len(), 10)
-        };
+        let kept =
+            unsafe { hirari_region_range_edits_sanitize(edits.as_mut_ptr(), edits.len(), 10) };
         assert_eq!(kept, 4096);
-        assert_eq!(unsafe { hirari_region_range_edits_sanitize(std::ptr::null_mut(), 4, 10) }, 0);
+        assert_eq!(
+            unsafe { hirari_region_range_edits_sanitize(std::ptr::null_mut(), 4, 10) },
+            0
+        );
     }
 
     #[test]
     fn sanitize_drops_edits_beyond_a_shrunk_region() {
         let mut edits = [edit(0, 90, 1.0, 0, 0), edit(0, 400, 1.0, 0, 0)];
-        let kept = unsafe {
-            hirari_region_range_edits_sanitize(edits.as_mut_ptr(), edits.len(), 100)
-        };
+        let kept =
+            unsafe { hirari_region_range_edits_sanitize(edits.as_mut_ptr(), edits.len(), 100) };
         assert_eq!(kept, 1);
         assert_eq!(edits[0].end, 90);
     }

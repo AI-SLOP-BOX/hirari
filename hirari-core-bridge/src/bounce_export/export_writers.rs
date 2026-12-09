@@ -112,8 +112,11 @@ pub(crate) fn write_stereo_float32_stream(
     left: &[f32],
     right: &[f32],
 ) -> bool {
-    if path.is_null() || path_size == 0 || path_size > 1024 * 1024
-        || left.is_empty() || left.len() != right.len()
+    if path.is_null()
+        || path_size == 0
+        || path_size > 1024 * 1024
+        || left.is_empty()
+        || left.len() != right.len()
     {
         return false;
     }

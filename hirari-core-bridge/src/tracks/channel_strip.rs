@@ -235,10 +235,7 @@ pub unsafe extern "C" fn hirari_channel_strip_set_record_armed(
     let Some(state) = state.cast::<NativeChannelStrip>().as_ref() else {
         return false;
     };
-    state
-        .record_armed
-        .swap(armed, Ordering::AcqRel)
-        != armed
+    state.record_armed.swap(armed, Ordering::AcqRel) != armed
 }
 
 /// Only one pitch-analysis request per track may be in flight; the claim is the

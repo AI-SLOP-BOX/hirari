@@ -225,8 +225,9 @@ pub unsafe extern "C" fn hirari_region_set_slip_geometry(
     if region.source_offset < region.base_source_offset {
         return false;
     }
-    let base_length = region.base_length.max(region.source_offset - region.base_source_offset
-        + region.source_length.max(1));
+    let base_length = region
+        .base_length
+        .max(region.source_offset - region.base_source_offset + region.source_length.max(1));
     if base_length == 0 {
         return false;
     }

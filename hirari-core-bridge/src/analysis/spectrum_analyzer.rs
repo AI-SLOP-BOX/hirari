@@ -162,4 +162,3 @@ impl SpectrumState {
         f32::from_bits(self.bands[band].load(Ordering::Relaxed))
     }
 }
-

@@ -290,7 +290,9 @@ impl ProjectArchive {
             let member = archive.by_index(index)?;
             // zip 9.x returns the member name as a fallible iterator entry:
             // unreadable local headers surface as errors, not empty names.
-            let name = member.name().map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            let name = member
+                .name()
+                .map_err(|error| anyhow::Error::msg(error.to_string()))?;
             if !names.insert(name.into_owned()) {
                 bail!("project package contains a duplicate ZIP member");
             }
@@ -335,8 +337,8 @@ impl ProjectArchive {
         let mut bounded = project_member.take(MAX_PROJECT_JSON_BYTES + 1);
         let mut project_bytes = Vec::new();
         bounded.read_to_end(&mut project_bytes)?;
-        let project: serde_json::Value = serde_json::from_slice(&project_bytes)
-            .context("archive project.json is invalid")?;
+        let project: serde_json::Value =
+            serde_json::from_slice(&project_bytes).context("archive project.json is invalid")?;
         verify_packaged_project_member_paths(&project, &manifest, &mut errors);
         errors.sort();
         errors.dedup();

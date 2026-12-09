@@ -588,7 +588,11 @@ impl ClipControllerEventContract {
                     bail!("controller number {number} is outside 0..=127");
                 }
                 if !(0..=127).contains(&self.value) {
-                    bail!("controller {} value {} is outside 0..=127", number, self.value);
+                    bail!(
+                        "controller {} value {} is outside 0..=127",
+                        number,
+                        self.value
+                    );
                 }
             }
         }
@@ -708,7 +712,10 @@ impl VcaGroupContract {
             || !self.gain.is_finite()
             || !(0.0..=8.0).contains(&self.gain)
             || self.track_ids.contains(&0)
-            || !self.track_ids.iter().all(|track_id| members.insert(*track_id))
+            || !self
+                .track_ids
+                .iter()
+                .all(|track_id| members.insert(*track_id))
         {
             bail!("invalid VCA group");
         }
@@ -769,9 +776,7 @@ pub struct TrackVisualContract {
 
 impl TrackVisualContract {
     pub fn validate(&self) -> Result<()> {
-        if self.track_id == 0
-            || self.color.is_some_and(|color| color > MAX_TRACK_COLOR)
-        {
+        if self.track_id == 0 || self.color.is_some_and(|color| color > MAX_TRACK_COLOR) {
             bail!("invalid track visual");
         }
         Ok(())
@@ -926,7 +931,10 @@ impl GrooveMapContract {
                 bail!("invalid groove point in template {}", self.id);
             }
             if index > 0 && point.source_tick <= self.points[index - 1].source_tick {
-                bail!("groove template {} points are not strictly increasing", self.id);
+                bail!(
+                    "groove template {} points are not strictly increasing",
+                    self.id
+                );
             }
         }
         if self.length_ticks != 0
@@ -935,7 +943,10 @@ impl GrooveMapContract {
                 .last()
                 .is_some_and(|last| self.length_ticks <= last.source_tick)
         {
-            bail!("groove template {} length does not exceed its last point", self.id);
+            bail!(
+                "groove template {} length does not exceed its last point",
+                self.id
+            );
         }
         Ok(())
     }

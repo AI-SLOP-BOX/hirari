@@ -93,11 +93,7 @@ pub struct StemPlanes {
 pub fn split_stems(input: &[Vec<f32>], sample_rate: f64) -> Option<StemPlanes> {
     let channels = input.len();
     let samples = input.first()?.len();
-    if channels > MAX_CHANNELS
-        || samples == 0
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
-    {
+    if channels > MAX_CHANNELS || samples == 0 || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return None;
     }
     if input.iter().any(|plane| plane.len() != samples) {

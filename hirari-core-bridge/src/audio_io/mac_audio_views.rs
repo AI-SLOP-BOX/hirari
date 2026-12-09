@@ -42,13 +42,11 @@ pub fn view_dropped_input_blocks(handle: usize) -> u64 {
 /// An absent host answers with the empty catalog the deleted `!m_driver` branch
 /// returned, which is not what a live host with no selected device reports.
 pub fn view_list_devices_json(handle: usize) -> String {
-    host_ref(handle as *mut c_void)
-        .map_or_else(|| "[]".to_owned(), MacAudioHost::list_devices_json)
+    host_ref(handle as *mut c_void).map_or_else(|| "[]".to_owned(), MacAudioHost::list_devices_json)
 }
 
 pub fn view_selected_device_uid(handle: usize) -> String {
-    host_ref(handle as *mut c_void)
-        .map_or_else(String::new, MacAudioHost::selected_device_uid)
+    host_ref(handle as *mut c_void).map_or_else(String::new, MacAudioHost::selected_device_uid)
 }
 
 #[no_mangle]

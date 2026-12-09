@@ -77,8 +77,15 @@ pub unsafe extern "C" fn hirari_midi_playback_prepare_block(
 ) -> u8 {
     unsafe {
         prepare_block_with_track_chase(
-            clock, store, playhead, frames, playback_active, context, panic_callback,
-            note_callback, &[],
+            clock,
+            store,
+            playhead,
+            frames,
+            playback_active,
+            context,
+            panic_callback,
+            note_callback,
+            &[],
         )
     }
 }
@@ -132,7 +139,11 @@ pub(crate) unsafe fn prepare_block_with_track_chase(
         if active {
             snapshot.schedule(
                 playhead..block_end,
-                if reconcile { MidiChase::All } else { MidiChase::Tracks(tracks_to_chase) },
+                if reconcile {
+                    MidiChase::All
+                } else {
+                    MidiChase::Tracks(tracks_to_chase)
+                },
                 clock.playback_pass,
                 |note, offset, off| {
                     unsafe { note_callback(context, note, offset, u8::from(off)) };

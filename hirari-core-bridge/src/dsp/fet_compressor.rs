@@ -232,4 +232,3 @@ impl FetCompressorEngine {
         self.process(&mut channels, frames);
     }
 }
-

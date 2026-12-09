@@ -57,8 +57,7 @@ impl MacroMappingState {
 /// Cheap mutation token for native Macro targets. It participates in Core's
 /// project revision so autosave and rollback fences observe controller edits.
 pub(crate) unsafe fn hirari_macro_control_revision(state: *const c_void) -> u64 {
-    unsafe { state.cast::<MacroMappingState>().as_ref() }
-        .map_or(0, MacroMappingState::revision)
+    unsafe { state.cast::<MacroMappingState>().as_ref() }.map_or(0, MacroMappingState::revision)
 }
 
 /// Captures every native macro target. The array length is part of the

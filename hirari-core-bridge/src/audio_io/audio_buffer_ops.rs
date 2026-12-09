@@ -86,7 +86,6 @@ fn audio_storage_layout(capacity: usize) -> Option<Layout> {
 mod ffi;
 pub use ffi::*;
 
-
 #[cfg(test)]
 mod builtin_gain_tests {
     use super::hirari_builtin_gain_process;
@@ -188,7 +187,10 @@ mod storage_contract_tests {
 
         fn owned(channels: u32, samples: u32) -> Self {
             let storage = Self::empty();
-            assert_eq!(unsafe { hirari_audio_buffer_storage_reserve_buffer(storage.0, channels, samples) }, 0);
+            assert_eq!(
+                unsafe { hirari_audio_buffer_storage_reserve_buffer(storage.0, channels, samples) },
+                0
+            );
             assert!(unsafe { hirari_audio_buffer_storage_resize(storage.0, channels, samples) });
             storage
         }
@@ -283,7 +285,10 @@ mod storage_contract_tests {
         assert_eq!(offset, unsafe { stereo.read(0).add(4) });
 
         let array_write = unsafe { hirari_audio_buffer_storage_array_write(stereo.0) };
-        assert_eq!(unsafe { *array_write.add(1) } as usize, stereo.write(1) as usize);
+        assert_eq!(
+            unsafe { *array_write.add(1) } as usize,
+            stereo.write(1) as usize
+        );
         let array_read = unsafe { hirari_audio_buffer_storage_array_read(stereo.0) };
         assert_eq!(unsafe { *array_read } as usize, stereo.read(0) as usize);
 
@@ -309,12 +314,16 @@ mod storage_contract_tests {
         let mut external_right = [-1.0_f32, 0.0, 0.0, 0.0];
         let mut planes = [external_left.as_mut_ptr(), external_right.as_mut_ptr()];
         let wrapped = Storage::empty();
-        assert!(unsafe { hirari_audio_buffer_storage_wrap_channels(wrapped.0, planes.as_mut_ptr(), 2, 4) });
+        assert!(unsafe {
+            hirari_audio_buffer_storage_wrap_channels(wrapped.0, planes.as_mut_ptr(), 2, 4)
+        });
         assert_eq!(wrapped.dimensions().0, 2);
         assert_eq!(wrapped.write(0), external_left.as_mut_ptr());
 
         // An invalid wrap releases the owned block and leaves an empty view.
-        assert!(!unsafe { hirari_audio_buffer_storage_wrap_channels(wrapped.0, ptr::null_mut(), 0, 0) });
+        assert!(!unsafe {
+            hirari_audio_buffer_storage_wrap_channels(wrapped.0, ptr::null_mut(), 0, 0)
+        });
         assert_eq!(wrapped.dimensions(), (0, 0));
     }
 
@@ -346,11 +355,9 @@ mod storage_contract_tests {
         let wide = Storage::owned(1, 512);
         let attempts = { hirari_audio_buffer_realtime_resize_attempts() };
         hirari_audio_buffer_set_realtime_guard(true);
-        let sample_status =
-            unsafe { hirari_audio_buffer_storage_reserve_buffer(stereo.0, 2, 128) };
+        let sample_status = unsafe { hirari_audio_buffer_storage_reserve_buffer(stereo.0, 2, 128) };
         let sample_capacity = { hirari_audio_buffer_last_realtime_requested_capacity() };
-        let pointer_status =
-            unsafe { hirari_audio_buffer_storage_reserve_buffer(wide.0, 18, 16) };
+        let pointer_status = unsafe { hirari_audio_buffer_storage_reserve_buffer(wide.0, 18, 16) };
         hirari_audio_buffer_set_realtime_guard(false);
 
         // Both growth plans are declined without touching the block, so the
@@ -379,18 +386,26 @@ mod storage_contract_tests {
                 .unwrap_or(message.text.len());
             *reason = String::from_utf8_lossy(&message.text[..end]).into_owned();
         }
-        assert!(reasons.iter().any(|text| text == "AUDIO_BUFFER_RESIZE_ATTEMPTED"));
+        assert!(reasons
+            .iter()
+            .any(|text| text == "AUDIO_BUFFER_RESIZE_ATTEMPTED"));
         assert!(reasons
             .iter()
             .any(|text| text == "AUDIO_BUFFER_POINTER_RESIZE_ATTEMPTED"));
 
         // Off the realtime thread the same growth is admitted, and a table
         // beyond the inline channels is allocated then.
-        assert_eq!(unsafe { hirari_audio_buffer_storage_reserve_buffer(stereo.0, 2, 128) }, 0);
+        assert_eq!(
+            unsafe { hirari_audio_buffer_storage_reserve_buffer(stereo.0, 2, 128) },
+            0
+        );
         assert!(unsafe { hirari_audio_buffer_storage_resize(stereo.0, 2, 128) });
         assert_eq!(stereo.dimensions(), (2, 128));
         assert!({ AUDIO_BUFFER_INLINE_CHANNELS < 18 });
-        assert_eq!(unsafe { hirari_audio_buffer_storage_reserve_buffer(wide.0, 18, 16) }, 0);
+        assert_eq!(
+            unsafe { hirari_audio_buffer_storage_reserve_buffer(wide.0, 18, 16) },
+            0
+        );
         assert!(unsafe { hirari_audio_buffer_storage_resize(wide.0, 18, 16) });
         assert_eq!(wide.dimensions(), (18, 16));
     }

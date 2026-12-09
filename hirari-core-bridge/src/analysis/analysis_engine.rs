@@ -114,10 +114,8 @@ impl AnalysisCore {
             }
         }
         if self.st_frames > 0 {
-            let st_mean = self.st_energy_sum.max(0.0)
-                / (2.0 * self.st_frames as f64 + 1.0e-10);
-            self.stats[1] =
-                ((-0.691 + 10.0 * (st_mean + 1.0e-12).log10()) as f32).max(-70.0);
+            let st_mean = self.st_energy_sum.max(0.0) / (2.0 * self.st_frames as f64 + 1.0e-10);
+            self.stats[1] = ((-0.691 + 10.0 * (st_mean + 1.0e-12).log10()) as f32).max(-70.0);
         }
 
         if momentary_lufs > -70.0 {
@@ -325,12 +323,18 @@ mod tests {
     #[test]
     fn track_spectrogram_rejects_empty_input() {
         let mut out = [0.0_f32; 4];
-        assert_eq!(unsafe {
-            hirari_track_analysis_spectrogram(std::ptr::null(), 8, out.as_mut_ptr(), out.len())
-        }, 0);
-        assert_eq!(unsafe {
-            hirari_track_analysis_spectrogram(out.as_ptr(), 0, out.as_mut_ptr(), out.len())
-        }, 0);
+        assert_eq!(
+            unsafe {
+                hirari_track_analysis_spectrogram(std::ptr::null(), 8, out.as_mut_ptr(), out.len())
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                hirari_track_analysis_spectrogram(out.as_ptr(), 0, out.as_mut_ptr(), out.len())
+            },
+            0
+        );
     }
 
     struct StatsHandle(*mut c_void);
@@ -352,8 +356,7 @@ mod tests {
             let total = 48_000 * seconds;
             let samples: Vec<f32> = (0..total)
                 .map(|i| {
-                    amplitude
-                        * ((2.0 * std::f32::consts::PI * 1_000.0 * i as f32) / 48_000.0).sin()
+                    amplitude * ((2.0 * std::f32::consts::PI * 1_000.0 * i as f32) / 48_000.0).sin()
                 })
                 .collect();
             for chunk in samples.chunks(512) {
@@ -382,7 +385,10 @@ mod tests {
         assert_eq!(handle.stats()[1], -70.0, "no audio yet: floored short-term");
         handle.feed(0.5, 1);
         let loud = handle.stats()[1];
-        assert!(loud > -40.0, "1s of loud audio must fill short-term: {loud}");
+        assert!(
+            loud > -40.0,
+            "1s of loud audio must fill short-term: {loud}"
+        );
         // Four seconds of silence evict every loud block from the 3s
         // window; short-term falls back to the -70 floor.
         handle.feed(0.0, 4);
@@ -399,7 +405,10 @@ mod tests {
         handle.feed(0.5, 1);
         let before = handle.stats();
         assert!(before[2] > -70.0, "integrated must be gated in: {before:?}");
-        assert!(before[1] > -70.0, "short-term must be published: {before:?}");
+        assert!(
+            before[1] > -70.0,
+            "short-term must be published: {before:?}"
+        );
         unsafe { hirari_analysis_engine_reset(handle.0) };
         assert_eq!(
             handle.stats(),

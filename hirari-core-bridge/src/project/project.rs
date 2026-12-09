@@ -8,8 +8,8 @@ use crate::project_contracts::{
     GrooveMapContract, HitpointContract, MacroMappingContract, MarkerContract,
     MidiLearnMappingContract, MidiNoteContract, OpenUtauVocalContract, PluginFormat,
     PluginInstanceContract, RenderTargetContract, SidechainRouteContract, TempoEventContract,
-    TimeSignatureEventContract, TrackStackBaseVolumeContract, TrackStackContract,
-    VcaGroupContract, WarpMarkerContract, PROJECT_CONTRACT_VERSION,
+    TimeSignatureEventContract, TrackStackBaseVolumeContract, TrackStackContract, VcaGroupContract,
+    WarpMarkerContract, PROJECT_CONTRACT_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -260,10 +260,7 @@ pub struct ProjectTrack {
     /// this document field is its persisted form (skip-if-Auto keeps
     /// legacy documents byte-identical), overlaid from the engine /
     /// core mirror at save and pushed back into the engine at load.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::project_contracts::is_zero_u8"
-    )]
+    #[serde(default, skip_serializing_if = "crate::project_contracts::is_zero_u8")]
     pub input_monitor_mode: u8,
     /// Cubase-style deactivation (CPU offload): while set, the track
     /// produces no audio and runs no DSP/plugins — frozen playback
@@ -333,8 +330,13 @@ pub struct TrackAudioInputAssignment {
 impl TrackAudioInputAssignment {
     /// An explicit route only applies to the original endpoint and channel layout.
     pub fn is_available(&self, device_uid: &str, input_channels: u16) -> bool {
-        self.device_uid.as_deref().is_none_or(|uid| uid == device_uid)
-            && self.channels.iter().all(|channel| *channel < input_channels)
+        self.device_uid
+            .as_deref()
+            .is_none_or(|uid| uid == device_uid)
+            && self
+                .channels
+                .iter()
+                .all(|channel| *channel < input_channels)
     }
 }
 
@@ -361,7 +363,8 @@ fn default_step_sequencer_resolution() -> u8 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProjectRegion {
     pub id: u32,
-    pub track_id: u32,    pub name: String,
+    pub track_id: u32,
+    pub name: String,
     pub path: String,
     pub start: u64,
     pub length: u64,

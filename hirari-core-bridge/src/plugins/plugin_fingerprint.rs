@@ -139,7 +139,8 @@ mod tests {
 
     #[test]
     fn directory_fingerprints_ignore_iterator_order() {
-        let root = std::env::temp_dir().join(format!("hirari-fingerprint-dir-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("hirari-fingerprint-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("nested")).expect("scratch dir");
         std::fs::write(root.join("z.bin"), b"z").expect("write");

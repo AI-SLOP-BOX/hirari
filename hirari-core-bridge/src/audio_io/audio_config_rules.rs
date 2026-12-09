@@ -18,7 +18,9 @@ pub(crate) fn sample_format_valid(sample_rate: f64, block_size: u32) -> bool {
 }
 
 pub(crate) fn apply_config_valid(tempo: f32, sample_rate: f64, block_size: u32) -> bool {
-    tempo.is_finite() && tempo > 0.0 && tempo <= MAX_TEMPO
+    tempo.is_finite()
+        && tempo > 0.0
+        && tempo <= MAX_TEMPO
         && sample_format_valid(sample_rate, block_size)
 }
 

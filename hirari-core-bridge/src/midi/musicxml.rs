@@ -485,19 +485,20 @@ fn extract_mxl_xml(bytes: &[u8]) -> Result<String, String> {
     use std::io::Read as _;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|error| format!("invalid compressed MusicXML (.mxl): {error}"))?;
-    let container_rootfile = archive
-        .by_name("META-INF/container.xml")
-        .ok()
-        .and_then(|mut entry| {
-            let mut text = String::new();
-            entry.read_to_string(&mut text).ok()?;
-            let document = Document::parse(&text).ok()?;
-            document
-                .descendants()
-                .find(|node| node.is_element() && node.tag_name().name() == "rootfile")
-                .and_then(|node| node.attribute("full-path"))
-                .map(str::to_owned)
-        });
+    let container_rootfile =
+        archive
+            .by_name("META-INF/container.xml")
+            .ok()
+            .and_then(|mut entry| {
+                let mut text = String::new();
+                entry.read_to_string(&mut text).ok()?;
+                let document = Document::parse(&text).ok()?;
+                document
+                    .descendants()
+                    .find(|node| node.is_element() && node.tag_name().name() == "rootfile")
+                    .and_then(|node| node.attribute("full-path"))
+                    .map(str::to_owned)
+            });
     let entry_name = container_rootfile
         .filter(|name| archive.by_name(name).is_ok())
         .or_else(|| {
@@ -535,8 +536,8 @@ pub fn parse_musicxml_bytes(bytes: &[u8]) -> Result<MusicXmlScore, String> {
         let xml = extract_mxl_xml(bytes)?;
         parse_musicxml(&xml)
     } else {
-        let xml = std::str::from_utf8(bytes)
-            .map_err(|_| "MusicXML is not valid UTF-8".to_owned())?;
+        let xml =
+            std::str::from_utf8(bytes).map_err(|_| "MusicXML is not valid UTF-8".to_owned())?;
         parse_musicxml(xml)
     }
 }
@@ -986,10 +987,8 @@ mod tests {
         let score = parse_musicxml_bytes(&bytes).unwrap();
         assert_round_tripped(&score);
 
-        let path = std::env::temp_dir().join(format!(
-            "hirari-musicxml-test-{}.mxl",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hirari-musicxml-test-{}.mxl", std::process::id()));
         fs::write(&path, &bytes).unwrap();
         let from_file = read_musicxml(&path).unwrap();
         assert_round_tripped(&from_file);

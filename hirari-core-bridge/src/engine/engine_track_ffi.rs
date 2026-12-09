@@ -188,7 +188,9 @@ pub unsafe extern "C" fn hirari_track_prepare(
     let Some(track) = track_ref(track) else {
         return 0;
     };
-    unsafe { hirari_track_runtime_prepare(track.runtime, track.object(), sample_rate, block_frames) }
+    unsafe {
+        hirari_track_runtime_prepare(track.runtime, track.object(), sample_rate, block_frames)
+    }
 }
 
 /// Whether the track's work block can carry a block of this length. The graph
@@ -199,9 +201,8 @@ pub unsafe extern "C" fn hirari_track_prepare(
 /// `track` is null or a live track object.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_can_process(track: *mut c_void, frames: u32) -> bool {
-    track_ref(track).is_some_and(|track| unsafe {
-        hirari_audio_buffer_storage_samples(track.work) >= frames
-    })
+    track_ref(track)
+        .is_some_and(|track| unsafe { hirari_audio_buffer_storage_samples(track.work) >= frames })
 }
 
 /// # Safety
@@ -356,7 +357,9 @@ pub unsafe extern "C" fn hirari_track_set_spatial(track: *mut c_void, x: f32, y:
         }
     };
     track.begin_edit();
-    unsafe { hirari_track_runtime_set_spatial(track.runtime, sanitize(x), sanitize(y), sanitize(z)) };
+    unsafe {
+        hirari_track_runtime_set_spatial(track.runtime, sanitize(x), sanitize(y), sanitize(z))
+    };
     track.mark_layout();
 }
 
@@ -377,7 +380,8 @@ pub unsafe extern "C" fn hirari_track_set_hrtf_kernel(
         return false;
     }
     track.begin_edit();
-    let changed = unsafe { hirari_track_holographic_panner_set_kernel(track.panner, left, right, taps) };
+    let changed =
+        unsafe { hirari_track_holographic_panner_set_kernel(track.panner, left, right, taps) };
     if changed {
         track.mark_layout();
     }
@@ -424,7 +428,9 @@ pub unsafe extern "C" fn hirari_track_record_state(track: *mut c_void, playhead:
     };
     if recorded {
         if let Some(revision) = &track.revision {
-            revision.realtime_automation_dirty.store(true, Ordering::Release);
+            revision
+                .realtime_automation_dirty
+                .store(true, Ordering::Release);
         }
     }
 }
@@ -467,9 +473,8 @@ pub unsafe extern "C" fn install_regions(
 /// `track` is null or a live track object.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_pitch_begin(track: *mut c_void) -> bool {
-    track_ref(track).is_some_and(|track| unsafe {
-        hirari_channel_strip_begin_pitch_analysis(track.strip)
-    })
+    track_ref(track)
+        .is_some_and(|track| unsafe { hirari_channel_strip_begin_pitch_analysis(track.strip) })
 }
 
 /// # Safety
@@ -485,9 +490,8 @@ pub unsafe extern "C" fn hirari_track_pitch_finish(track: *mut c_void) {
 /// `track` is null or a live track object.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_pitch_running(track: *mut c_void) -> bool {
-    track_ref(track).is_some_and(|track| unsafe {
-        hirari_channel_strip_is_pitch_analysis_running(track.strip)
-    })
+    track_ref(track)
+        .is_some_and(|track| unsafe { hirari_channel_strip_is_pitch_analysis_running(track.strip) })
 }
 
 /// Installs one expression map, then marks the layout so the editor and the

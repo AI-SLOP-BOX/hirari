@@ -79,4 +79,3 @@ mod harmonic_tests;
 #[path = "harmonic_pads.rs"]
 mod harmonic_pads;
 pub use harmonic_pads::*;
-

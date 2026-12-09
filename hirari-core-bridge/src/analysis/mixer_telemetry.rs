@@ -337,8 +337,7 @@ impl RealtimeTelemetrySlot {
             target.store(value.to_bits(), Ordering::Relaxed);
         }
     }
-
-    }
+}
 
 struct RealtimeTelemetryHub {
     tracks: Box<[RealtimeTelemetrySlot]>,
@@ -455,4 +454,3 @@ pub unsafe extern "C" fn hirari_mixer_telemetry_destroy(state: *mut c_void) {
         drop(unsafe { Box::from_raw(state.cast::<RealtimeTelemetryHub>()) });
     }
 }
-

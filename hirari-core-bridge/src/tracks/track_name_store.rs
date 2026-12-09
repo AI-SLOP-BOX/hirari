@@ -30,7 +30,9 @@ fn store(state: *const c_void) -> Option<&'static Mutex<NameStore>> {
 }
 
 fn lock(state: &Mutex<NameStore>) -> std::sync::MutexGuard<'_, NameStore> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// A name a track can actually carry: bounded and free of NUL bytes.
@@ -192,8 +194,7 @@ mod tests {
         let store = Store::new();
         assert!(store.set(b"Synth Pad"));
         let mut buffer = [0xAA_u8; 4];
-        let length =
-            unsafe { get(store.0 as *const c_void, buffer.as_mut_ptr(), buffer.len()) };
+        let length = unsafe { get(store.0 as *const c_void, buffer.as_mut_ptr(), buffer.len()) };
         assert_eq!(length, b"Synth Pad".len());
         assert_eq!(buffer, [0xAA_u8; 4]);
     }
