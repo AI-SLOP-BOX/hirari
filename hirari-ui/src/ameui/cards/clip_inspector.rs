@@ -8,6 +8,21 @@ fn recording_input_id(channels: &[u16]) -> String {
         .join(",")
 }
 
+/// The monitor mode the inspector shows for `track_id`: the engine
+/// runtime's stored tri-state (0=Auto, 1=In, 2=Off) whenever a core is
+/// attached, so switching tracks shows each track's real mode instead
+/// of resetting the display to Auto. The session tuple in `mod.rs` is
+/// only a mirror written by successful inspector writes; it is read
+/// solely as the no-core fallback (an offline preview has no engine
+/// mode to show).
+fn inspector_monitor_mode(core: Option<&HirariCore>, stored: (u32, u32), track_id: u32) -> u32 {
+    match core {
+        Some(core) => core.track_input_monitor_mode(track_id).unwrap_or(0),
+        None if stored.0 == track_id => stored.1,
+        None => 0,
+    }
+}
+
 /// Formats one track's plugin-delay-compensation readout. Non-finite or
 /// negative engine values render as zero rather than nonsense.
 fn pdc_readout(latency_ms: f32, compensation_ms: f32) -> String {
@@ -288,7 +303,6 @@ impl HirariAmeApp {
             None if recordable => "default".to_owned(),
             None => "none".to_owned(),
         };
-        let monitor = self.monitor_mode.clone();
         let select = SelectView::new(selected, choices)
             .action_id(format!("inspector.recording_input.{track_id}"))
             .searchable(true)
@@ -325,16 +339,23 @@ impl HirariAmeApp {
                     return;
                 }
                 assignments.set(core.audio_input_assignments());
-                if monitor.get() == (track_id, 1) {
+                // Re-point the monitor focus at the new pair under the
+                // track's stored mode (read live from the engine, not
+                // the session tuple): Auto/In keep the new pair staged
+                // so the gate hears the chosen input; Off stays silent.
+                if let Some(mode) = core
+                    .track_input_monitor_mode(track_id)
+                    .filter(|mode| *mode != 2)
+                {
                     let count = core.get_audio_input_channel_count();
                     let left = route.map_or(0, |route| route[0]);
                     let right = route.map_or(u16::from(count > 1), |route| {
                         *route.get(1).unwrap_or(&route[0])
                     });
                     engine_checked(
-                        core.set_track_input_monitor_channels(
+                        core.set_track_input_monitor_mode_channels(
                             track_id,
-                            count > 0,
+                            mode,
                             u32::from(left),
                             u32::from(right),
                         ),
@@ -590,12 +611,11 @@ impl HirariAmeApp {
         let monitor_track = track.id;
         let monitor_inputs = self.recording_inputs.clone();
         let monitor_feedback = self.transport_feedback.clone();
-        let (stored_track, stored_mode) = monitor_state.get();
-        let mode = if stored_track == monitor_track {
-            stored_mode
-        } else {
-            0
-        };
+        // Display reads the engine's stored mode for this track on
+        // every build (see `inspector_monitor_mode`); the session tuple
+        // is only the no-core fallback and the write mirror below.
+        let mode =
+            inspector_monitor_mode(monitor_core.as_deref(), monitor_state.get(), monitor_track);
         let monitor_button = |label: &'static str, next_mode: u32| {
             let state = monitor_state.clone();
             let core = monitor_core.clone();
@@ -613,8 +633,18 @@ impl HirariAmeApp {
                         .get()
                         .into_iter()
                         .find(|input| input.track_id == monitor_track);
+                    let pair = assignment.as_ref().map(|input| input.channels.as_slice());
+                    let left = pair.map_or(0, |channels| channels[0]);
+                    let right = pair.map_or(u16::from(count > 1), |channels| {
+                        *channels.get(1).unwrap_or(&channels[0])
+                    });
+                    // In promises an audible input now, so it still needs
+                    // an available, distinct channel pair; Auto is a
+                    // stored preference that takes effect when the track
+                    // arms, and Off needs no input at all.
                     if next_mode == 1
                         && (count == 0
+                            || left == right
                             || assignment.as_ref().is_some_and(|input| {
                                 !input.is_available(&core.audio_input_device_uid(), count)
                             }))
@@ -622,20 +652,18 @@ impl HirariAmeApp {
                         feedback.set(Some("Monitoring needs an available audio input".to_owned()));
                         return;
                     }
-                    let pair = assignment.as_ref().map(|input| input.channels.as_slice());
-                    let left = pair.map_or(0, |channels| channels[0]);
-                    let right = pair.map_or(u16::from(count > 1), |channels| {
-                        *channels.get(1).unwrap_or(&channels[0])
-                    });
-                    if core.set_track_input_monitor_channels(
-                        monitor_track,
-                        next_mode == 1,
-                        u32::from(left),
-                        u32::from(right),
+                    let report = feedback.clone();
+                    if engine_checked(
+                        diagnostic_ok(&core.set_track_input_monitor_mode_diagnostic_json(
+                            monitor_track,
+                            next_mode,
+                            u32::from(left),
+                            u32::from(right),
+                        )),
+                        "Monitor mode",
+                        move |msg| report.set(Some(msg)),
                     ) {
                         state.set((monitor_track, next_mode));
-                    } else {
-                        feedback.set(Some("Monitor mode FAILED".to_owned()));
                     }
                 });
             if selected {
@@ -1566,6 +1594,89 @@ mod tests {
             harness.app().transport_feedback.get().as_deref(),
             Some(format!("TRACK RENAMED: {renamed}").as_str())
         );
+    }
+
+    #[test]
+    fn inspector_monitor_mode_reads_the_engine_not_the_session_tuple() {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let first = core.add_audio_track();
+        let second = core.add_audio_track();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert!(core.set_track_input_monitor_mode_channels(first, 2, 0, 1));
+        assert!(core.set_track_input_monitor_mode_channels(second, 1, 0, 1));
+
+        // A stale session tuple claiming Auto for `first` must not win:
+        // switching to `second` shows its stored In, switching back
+        // shows `first`'s stored Off — neither resets to Auto.
+        let stale = (first, 0);
+        assert_eq!(inspector_monitor_mode(app.core.as_deref(), stale, first), 2);
+        assert_eq!(
+            inspector_monitor_mode(app.core.as_deref(), stale, second),
+            1
+        );
+        // Without a core the tuple is the only store left to show.
+        assert_eq!(inspector_monitor_mode(None, (first, 2), first), 2);
+        assert_eq!(inspector_monitor_mode(None, (first, 2), second), 0);
+    }
+
+    #[test]
+    fn monitor_buttons_write_real_engine_modes_across_track_switches() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let first = core.add_audio_track();
+        let second = core.add_audio_track();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        app.piano_track.set(first);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 2000,
+            },
+        )
+        .unwrap();
+
+        macro_rules! click_mode {
+            ($track:expr, $mode:expr) => {{
+                let action = format!("inspector.monitor.{}.{}", $track, $mode);
+                let button = harness
+                    .find_button_by_action(&action)
+                    .unwrap_or_else(|| panic!("monitor button {action} must paint"));
+                let _ = harness.click_button(button);
+            }};
+        }
+
+        // Off writes mode 2 into the engine (and the session mirror).
+        click_mode!(first, 2);
+        assert_eq!(core.track_input_monitor_mode(first), Some(2));
+        assert_eq!(harness.app().monitor_mode.get(), (first, 2));
+
+        // Switching tracks writes the other track's own mode button and
+        // leaves the first track's stored mode untouched.
+        harness.app().piano_track.set(second);
+        let _ = harness.refresh();
+        click_mode!(second, 2);
+        assert_eq!(core.track_input_monitor_mode(second), Some(2));
+        assert_eq!(core.track_input_monitor_mode(first), Some(2));
+
+        // Back on the first track, Auto writes mode 0 — a real engine
+        // write, distinguishable from the old display-only reset.
+        harness.app().piano_track.set(first);
+        let _ = harness.refresh();
+        click_mode!(first, 0);
+        assert_eq!(core.track_input_monitor_mode(first), Some(0));
+        assert_eq!(core.track_input_monitor_mode(second), Some(2));
+        assert_eq!(harness.app().monitor_mode.get(), (first, 0));
     }
 
     #[test]

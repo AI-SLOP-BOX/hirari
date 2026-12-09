@@ -112,6 +112,245 @@ fn set_plugin_favorite_checked(core: &HirariCore, id: &str, favorite: bool) -> b
     ok
 }
 
+/// Parsed `ara2_editor_view_state_json` for one slot: the same
+/// signal the diagnostics card paints. `available` is the worker's
+/// editor-role bit, set only after a live ARA session binds, so it
+/// is the only UI-reachable proof a slot is ARA-capable without
+/// spawning the `--params` probe worker on the paint path (the
+/// installed-plugin catalog JSON carries no `ara_factory_id`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AraEditorState {
+    ok: bool,
+    available: bool,
+}
+
+fn parse_ara_editor_state(json: &str) -> AraEditorState {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    AraEditorState {
+        ok: value
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        available: value
+            .get("available")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn ara_editor_state_is_capable(state: &AraEditorState) -> bool {
+    state.ok && state.available
+}
+
+/// The first ARA-capable sandbox slot on `track`: the selected slot
+/// when it is capable, else the first capable slot in chain order.
+/// Only sandbox slots (`u32::MAX`, the loader marker) can be
+/// ARA-capable; built-in inserts have no worker session to query.
+fn ara_capable_plugin_slot(core: &HirariCore, track: &ArrangeTrack, selected: u32) -> Option<u32> {
+    let mut candidates: Vec<u32> = Vec::new();
+    if track
+        .plugin_types
+        .get(selected as usize)
+        .is_some_and(|plugin_type| *plugin_type == u32::MAX)
+    {
+        candidates.push(selected);
+    }
+    for (index, plugin_type) in track.plugin_types.iter().enumerate() {
+        let index = index as u32;
+        if *plugin_type == u32::MAX && !candidates.contains(&index) {
+            candidates.push(index);
+        }
+    }
+    candidates.into_iter().find(|slot| {
+        ara_editor_state_is_capable(&parse_ara_editor_state(
+            &core.ara2_editor_view_state_json(track.id, *slot),
+        ))
+    })
+}
+
+/// Audio regions of a track as `(region_id, label)` in clip order:
+/// audio clips only (MIDI clips carry negative synthetic ids and
+/// are never engine regions), de-duplicated by id. Unnamed clips
+/// label as `Region {id}`.
+fn ara_audio_regions(track: &ArrangeTrack) -> Vec<(u32, String)> {
+    let mut regions: Vec<(u32, String)> = Vec::new();
+    for clip in &track.clips {
+        if clip.midi || clip.id <= 0 {
+            continue;
+        }
+        let region_id = clip.id as u32;
+        if regions.iter().any(|(id, _)| *id == region_id) {
+            continue;
+        }
+        let label = if clip.name.trim().is_empty() {
+            format!("Region {region_id}")
+        } else {
+            clip.name.clone()
+        };
+        regions.push((region_id, label));
+    }
+    regions
+}
+
+/// The region the core's bound ARA document belongs to on
+/// `track_id`, parsed from `ara2_document_snapshot_json`
+/// (`document.region_id` is `track:{track}:region:{region}`).
+/// `None` when no document is bound or it belongs elsewhere.
+fn ara_bound_document_region(json: &str, track_id: u32) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let region_key = value.get("document")?.get("region_id")?.as_str()?;
+    region_key
+        .strip_prefix(&format!("track:{track_id}:region:"))?
+        .parse::<u32>()
+        .ok()
+        .filter(|region_id| *region_id > 0)
+}
+
+// Picker state lives in a thread-local (the favorite-catalog idiom
+// above) because the app struct cannot grow a field from this
+// file: the last region the user cycled to, per (core, track,
+// slot). A stale entry (region deleted, track changed) simply
+// stops resolving and the bound/first region takes over.
+thread_local! {
+    static ARA_REGION_PICK: std::cell::RefCell<Option<(usize, u32, u32, u32)>> =
+        std::cell::RefCell::new(None);
+}
+
+fn ara_picked_region(core_key: usize, track_id: u32, slot: u32) -> Option<u32> {
+    ARA_REGION_PICK.with(|pick| match *pick.borrow() {
+        Some((key, track, picked_slot, region))
+            if key == core_key && track == track_id && picked_slot == slot =>
+        {
+            Some(region)
+        }
+        _ => None,
+    })
+}
+
+fn note_ara_region_picked(core_key: usize, track_id: u32, slot: u32, region_id: u32) {
+    ARA_REGION_PICK.with(|pick| {
+        *pick.borrow_mut() = Some((core_key, track_id, slot, region_id));
+    });
+}
+
+/// Resolves the picker region: the user's pick when it still
+/// exists, else the bound document's region when it is on this
+/// track, else the first audio region.
+fn resolve_ara_region(
+    regions: &[(u32, String)],
+    picked: Option<u32>,
+    bound: Option<u32>,
+) -> Option<(u32, String)> {
+    for wanted in [picked, bound] {
+        if let Some(region) =
+            wanted.and_then(|wanted| regions.iter().find(|(id, _)| *id == wanted).cloned())
+        {
+            return Some(region);
+        }
+    }
+    regions.first().cloned()
+}
+
+/// The next region id when the picker cycles (wrapping; an unknown
+/// or missing current region starts from the first).
+fn next_ara_region(regions: &[(u32, String)], current: Option<u32>) -> Option<u32> {
+    let first = regions.first()?;
+    let Some(current) = current else {
+        return Some(first.0);
+    };
+    match regions.iter().position(|(id, _)| *id == current) {
+        Some(index) => Some(regions[(index + 1) % regions.len()].0),
+        None => Some(first.0),
+    }
+}
+
+/// One checked ARA diagnostic envelope, reduced to the fields the
+/// strip reports: success, failure code/message, the harvested
+/// segment count, and the echoed region id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AraDiagnostic {
+    ok: bool,
+    code: Option<String>,
+    message: Option<String>,
+    segments: Option<u64>,
+    region_id: Option<u32>,
+}
+
+fn parse_ara_diagnostic(json: &str) -> AraDiagnostic {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .filter(|text| !text.trim().is_empty())
+    };
+    AraDiagnostic {
+        ok: value
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        code: text("code"),
+        message: text("message"),
+        segments: value.get("segments").and_then(serde_json::Value::as_u64),
+        region_id: value
+            .get("region_id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|region| u32::try_from(region).ok()),
+    }
+}
+
+/// The ` · {code}` / ` · {message}` tail appended to a failure
+/// label so the engine-checked feedback carries the diagnostic
+/// code/message as-is. Empty when the envelope carries neither.
+fn ara_diagnostic_suffix(diagnostic: &AraDiagnostic) -> String {
+    match (&diagnostic.code, &diagnostic.message) {
+        (Some(code), Some(message)) => format!(" · {code} · {message}"),
+        (Some(code), None) => format!(" · {code}"),
+        (None, Some(message)) => format!(" · {message}"),
+        (None, None) => String::new(),
+    }
+}
+
+/// Binds the ARA2 endpoint document to a live engine region
+/// (`ara2_bind_region_document_json`): the endpoint takes the
+/// region's channels/sample rate/frame count from the engine, so
+/// `plugin_id` is only the label stored on the bound document.
+fn ara_bind_region_checked(
+    core: &HirariCore,
+    plugin_id: &str,
+    track_id: u32,
+    region_id: u32,
+) -> AraDiagnostic {
+    parse_ara_diagnostic(&core.ara2_bind_region_document_json(plugin_id, track_id, region_id))
+}
+
+/// Disables the worker live-session request for one slot/region
+/// (`ara2_unbind_session_json`, the separate unbind counterpart of
+/// `ara2_bind_session_json`); it takes effect on the next worker
+/// restart, per the core envelope's `binds_on`.
+fn ara_unbind_session_checked(
+    core: &HirariCore,
+    track_id: u32,
+    plugin_index: u32,
+    region_id: u32,
+) -> AraDiagnostic {
+    parse_ara_diagnostic(&core.ara2_unbind_session_json(track_id, plugin_index, region_id))
+}
+
+/// Requests a harvest of the plug-in's analyzed notes and applies
+/// them into the region's VariAudio store
+/// (`ara2_harvest_and_apply_json`). The apply replaces the region
+/// segment table as one undo step; region audio is not rewritten.
+fn ara_harvest_and_apply_checked(
+    core: &HirariCore,
+    track_id: u32,
+    plugin_index: u32,
+    region_id: u32,
+) -> AraDiagnostic {
+    parse_ara_diagnostic(&core.ara2_harvest_and_apply_json(track_id, plugin_index, region_id))
+}
+
 impl HirariAmeApp {
     pub(crate) fn plugin_strip_view(&self) -> Option<View> {
         let tracks = self.tracks.get();
@@ -367,6 +606,190 @@ impl HirariAmeApp {
                         );
                     });
                 rows.push(View::HStack(vec![cycle_button.into(), add_button.into()]));
+                // ARA section: only for an ARA-capable sandbox slot
+                // on this track (editor-view availability, the
+                // diagnostics signal), else the strip paints no ARA
+                // rows at all. Like the favorite catalog above, the
+                // core queries run only on the PLUGINS page, the
+                // only place this strip is shown.
+                if self.workspace_screen.get() == "PLUGINS" {
+                    if let (Some(core), Some(slot)) = (
+                        self.core.as_deref(),
+                        self.core
+                            .as_deref()
+                            .and_then(|core| ara_capable_plugin_slot(core, track, self.selected_plugin.get())),
+                    ) {
+                        let regions = ara_audio_regions(track);
+                        let core_key = core as *const HirariCore as usize;
+                        let bound_region =
+                            ara_bound_document_region(&core.ara2_document_snapshot_json(), track_id);
+                        let resolved = resolve_ara_region(
+                            &regions,
+                            ara_picked_region(core_key, track_id, slot),
+                            bound_region,
+                        );
+                        let resolved_id = resolved.as_ref().map(|(id, _)| *id);
+                        let resolved_label = resolved
+                            .map(|(_, label)| label)
+                            .unwrap_or_else(|| "—".to_owned());
+                        let plugin_id = core
+                            .sandbox_snapshots()
+                            .into_iter()
+                            .find(|snapshot| snapshot.track_id == track_id && snapshot.plugin_index == slot)
+                            .map(|snapshot| snapshot.display_name)
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                plugin_name(
+                                    *track.plugin_types.get(slot as usize).unwrap_or(&u32::MAX),
+                                    slot as usize,
+                                )
+                            });
+                        let no_region = resolved_id.is_none();
+                        let picker_core_key = core_key;
+                        let picker_track = track_id;
+                        let picker_regions = regions.clone();
+                        let picker_button =
+                            ButtonView::new(format!("ARA REGION: {resolved_label}"))
+                                .content(icon("audio"))
+                                .tooltip("Cycle ARA region")
+                                .action_id("plugin.ara_region")
+                                .secondary()
+                                .disabled(no_region)
+                                .on_press(move |_| {
+                                    if let Some(next) =
+                                        next_ara_region(&picker_regions, resolved_id)
+                                    {
+                                        note_ara_region_picked(
+                                            picker_core_key,
+                                            picker_track,
+                                            slot,
+                                            next,
+                                        );
+                                    }
+                                });
+                        rows.push(View::HStack(vec![
+                            icon("audio"),
+                            picker_button.into(),
+                            View::Caption(format!("ARA · {plugin_id}")),
+                        ]));
+                        let bind_core = self.core.clone();
+                        let bind_status = self.status.clone();
+                        let bind_feedback = self.transport_feedback.clone();
+                        let bind_plugin_id = plugin_id.clone();
+                        let bind_label = resolved_label.clone();
+                        let bind_locked = self.arrange_locked.get();
+                        let bind_button = ButtonView::new("BIND")
+                            .tooltip("Bind ARA document to the selected region")
+                            .action_id("plugin.ara_bind")
+                            .secondary()
+                            .disabled(no_region)
+                            .on_press(move |_| {
+                                if bind_locked {
+                                    bind_status.set("ARA BIND REJECTED".to_owned());
+                                    return;
+                                }
+                                let (Some(core), Some(region_id)) = (&bind_core, resolved_id)
+                                else {
+                                    return;
+                                };
+                                let diagnostic = ara_bind_region_checked(
+                                    core,
+                                    &bind_plugin_id,
+                                    track_id,
+                                    region_id,
+                                );
+                                let report = bind_feedback.clone();
+                                let what = format!("ARA bind{}", ara_diagnostic_suffix(&diagnostic));
+                                if engine_checked(diagnostic.ok, &what, move |msg| {
+                                    report.set(Some(msg))
+                                }) {
+                                    note_ara_region_picked(core_key, track_id, slot, region_id);
+                                    bind_status.set(format!("ARA BOUND · {bind_label}"));
+                                }
+                            });
+                        let unbind_core = self.core.clone();
+                        let unbind_status = self.status.clone();
+                        let unbind_feedback = self.transport_feedback.clone();
+                        let unbind_label = resolved_label.clone();
+                        let unbind_locked = self.arrange_locked.get();
+                        let unbind_button = ButtonView::new("UNBIND")
+                            .tooltip("Disable the ARA worker session for the selected region")
+                            .action_id("plugin.ara_unbind")
+                            .secondary()
+                            .disabled(no_region)
+                            .on_press(move |_| {
+                                if unbind_locked {
+                                    unbind_status.set("ARA UNBIND REJECTED".to_owned());
+                                    return;
+                                }
+                                let (Some(core), Some(region_id)) = (&unbind_core, resolved_id)
+                                else {
+                                    return;
+                                };
+                                let diagnostic = ara_unbind_session_checked(
+                                    core,
+                                    track_id,
+                                    slot,
+                                    region_id,
+                                );
+                                let report = unbind_feedback.clone();
+                                let what =
+                                    format!("ARA unbind{}", ara_diagnostic_suffix(&diagnostic));
+                                if engine_checked(diagnostic.ok, &what, move |msg| {
+                                    report.set(Some(msg))
+                                }) {
+                                    unbind_status.set(format!("ARA UNBOUND · {unbind_label}"));
+                                }
+                            });
+                        let harvest_core = self.core.clone();
+                        let harvest_status = self.status.clone();
+                        let harvest_feedback = self.transport_feedback.clone();
+                        let harvest_label = resolved_label.clone();
+                        let harvest_locked = self.arrange_locked.get();
+                        let harvest_busy = self.audio_export_busy();
+                        let harvest_button = ButtonView::new("HARVEST")
+                            .tooltip("Apply the plug-in's analyzed notes to the selected region")
+                            .action_id("plugin.ara_harvest")
+                            .secondary()
+                            .disabled(no_region || harvest_busy)
+                            .on_press(move |_| {
+                                if harvest_locked {
+                                    harvest_status.set("ARA HARVEST REJECTED".to_owned());
+                                    return;
+                                }
+                                if harvest_busy {
+                                    harvest_status.set("ARA HARVEST BUSY".to_owned());
+                                    return;
+                                }
+                                let (Some(core), Some(region_id)) = (&harvest_core, resolved_id)
+                                else {
+                                    return;
+                                };
+                                let diagnostic = ara_harvest_and_apply_checked(
+                                    core,
+                                    track_id,
+                                    slot,
+                                    region_id,
+                                );
+                                let report = harvest_feedback.clone();
+                                let what =
+                                    format!("ARA harvest{}", ara_diagnostic_suffix(&diagnostic));
+                                if engine_checked(diagnostic.ok, &what, move |msg| {
+                                    report.set(Some(msg))
+                                }) {
+                                    let segments = diagnostic.segments.unwrap_or(0);
+                                    harvest_feedback.set(Some(format!(
+                                        "ARA HARVEST · {segments} SEGMENTS · {harvest_label}"
+                                    )));
+                                }
+                            });
+                        rows.push(View::HStack(vec![
+                            bind_button.into(),
+                            unbind_button.into(),
+                            harvest_button.into(),
+                        ]));
+                    }
+                }
                 View::Card(vec![View::VStack(rows)])
             });
 
@@ -554,6 +977,358 @@ mod tests {
                         .contains_key("Hirari/Gate"),
                     "gate must stay absent from the catalog JSON"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    // --- ARA section -------------------------------------------------
+    //
+    // No ARA-capable sandbox fixture exists in the hirari-ui tests
+    // (the only `ara2` uses here read region audio), and planting
+    // one would need a real ARA plug-in binary, so the painted
+    // picker/BIND path is covered by the pure gating, parsing,
+    // resolution, and cycling helpers below plus the thread-local
+    // pick store the picker button writes. The checked wrappers
+    // the buttons call are exercised against a real headless core,
+    // and the harness test pins that a non-ARA track paints no
+    // ARA section at all.
+
+    fn write_constant_wav(path: &std::path::Path, frames: u32, sample: i16) {
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, &wav).expect("fixture wav must be writable");
+    }
+
+    fn ara_fixture_directory(label: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "hirari-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("fixture directory must be writable");
+        directory
+    }
+
+    fn seed_audio_regions(core: &HirariCore, directory: &std::path::Path) -> (u32, Vec<u32>) {
+        assert!(
+            core.apply_audio_config(48_000, 512),
+            "offline engine must accept the fixture sample rate"
+        );
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        for (index, at_beat) in [(1u32, 0.0f64), (2u32, 4.0f64)] {
+            let wav = directory.join(format!("ara-strip-take-{index}.wav"));
+            write_constant_wav(&wav, 4_800, 8192);
+            assert!(
+                core.add_region(track, wav.to_str().expect("wav path"), at_beat),
+                "fixture region {index} must import"
+            );
+        }
+        let regions = HirariAmeApp::read_arrange_tracks(core)
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .map(ara_audio_regions)
+            .unwrap_or_default();
+        assert_eq!(regions.len(), 2, "mirror must carry both audio regions");
+        (track, regions.into_iter().map(|(id, _)| id).collect())
+    }
+
+    #[test]
+    fn ara_editor_state_gate_requires_available_sandbox_slot() {
+        let capable = parse_ara_editor_state(
+            r#"{"ok":true,"available":true,"created":true,"selection_notified":true,"attached":false}"#,
+        );
+        assert!(ara_editor_state_is_capable(&capable));
+        // A sandbox slot without a bound ARA session reports ok
+        // with available false: present, but not ARA-capable.
+        let unbound = parse_ara_editor_state(r#"{"ok":true,"available":false}"#);
+        assert!(!ara_editor_state_is_capable(&unbound));
+        // A built-in insert has no sandbox slot at all.
+        let missing =
+            parse_ara_editor_state(r#"{"ok":false,"code":"ara2_sandbox_slot_unavailable"}"#);
+        assert!(!ara_editor_state_is_capable(&missing));
+        assert!(!ara_editor_state_is_capable(&parse_ara_editor_state(
+            "not json"
+        )));
+        assert!(!ara_editor_state_is_capable(&parse_ara_editor_state("")));
+    }
+
+    #[test]
+    fn ara_bound_document_region_parses_track_scoped_region() {
+        let bound =
+            r#"{"ok":true,"document":{"plugin_id":"Melodyne","region_id":"track:3:region:7"}}"#;
+        assert_eq!(ara_bound_document_region(bound, 3), Some(7));
+        assert_eq!(ara_bound_document_region(bound, 4), None);
+        assert_eq!(
+            ara_bound_document_region(r#"{"ok":true,"document":null}"#, 3),
+            None
+        );
+        assert_eq!(
+            ara_bound_document_region(
+                r#"{"ok":true,"document":{"region_id":"track:3:region:0"}}"#,
+                3
+            ),
+            None
+        );
+        assert_eq!(ara_bound_document_region("not json", 3), None);
+    }
+
+    fn ara_clip(id: i32, name: &str, midi: bool) -> crate::ui_shared::arrange_model::ArrangeClip {
+        crate::ui_shared::arrange_model::ArrangeClip {
+            id,
+            name: name.to_owned(),
+            start_beat: 0.0,
+            length_beats: 4.0,
+            midi,
+            midi_onsets: None,
+            sync_group: 0,
+            trim_start: 0.0,
+            trim_end: 1.0,
+            reverse: false,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            gain: 1.0,
+            pitch_semitones: 0.0,
+            loop_count: 1,
+            muted: false,
+            locked: false,
+            warp_markers: Vec::new(),
+            source_length: 4_800,
+            hitpoints: Vec::new(),
+            source_offset: 0,
+            source_sample_rate: 0.0,
+            comp_takes: Vec::new(),
+        }
+    }
+
+    fn ara_track(clips: Vec<crate::ui_shared::arrange_model::ArrangeClip>) -> ArrangeTrack {
+        ArrangeTrack {
+            id: 5,
+            name: "Vox".to_owned(),
+            kind: "Audio".to_owned(),
+            color: [120, 130, 140],
+            clips,
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            record_armed: false,
+            phase_inverted: false,
+            delay_samples: 0,
+            expression_map: Vec::new(),
+            plugin_types: vec![u32::MAX],
+            plugin_bypass: vec![false],
+            volume_automation: Vec::new(),
+            pan_automation: Vec::new(),
+            plugin_automation: Vec::new(),
+            visual_color: None,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn ara_audio_regions_skip_midi_and_label_unnamed_clips() {
+        let track = ara_track(vec![
+            ara_clip(7, "Lead Vocal", false),
+            ara_clip(-1, "", true),
+            ara_clip(9, "", false),
+            ara_clip(7, "Lead Vocal (dup)", false),
+            ara_clip(0, "Zero", false),
+        ]);
+        assert_eq!(
+            ara_audio_regions(&track),
+            vec![(7, "Lead Vocal".to_owned()), (9, "Region 9".to_owned())]
+        );
+        assert!(ara_audio_regions(&ara_track(vec![ara_clip(-2, "", true)])).is_empty());
+    }
+
+    #[test]
+    fn ara_region_resolution_prefers_pick_then_bound_then_first_and_cycles() {
+        let regions = vec![
+            (7, "A".to_owned()),
+            (9, "B".to_owned()),
+            (11, "C".to_owned()),
+        ];
+        assert_eq!(resolve_ara_region(&regions, None, Some(9)).unwrap().0, 9);
+        assert_eq!(
+            resolve_ara_region(&regions, Some(11), Some(9)).unwrap().0,
+            11
+        );
+        // A stale pick (region deleted) falls back to the bound
+        // region, then to the first region.
+        assert_eq!(
+            resolve_ara_region(&regions, Some(99), Some(9)).unwrap().0,
+            9
+        );
+        assert_eq!(resolve_ara_region(&regions, Some(99), None).unwrap().0, 7);
+        assert_eq!(resolve_ara_region(&regions, None, None).unwrap().0, 7);
+        assert_eq!(resolve_ara_region(&[], Some(7), Some(7)), None);
+        assert_eq!(next_ara_region(&regions, Some(7)), Some(9));
+        assert_eq!(next_ara_region(&regions, Some(9)), Some(11));
+        assert_eq!(next_ara_region(&regions, Some(11)), Some(7), "picker wraps");
+        assert_eq!(next_ara_region(&regions, Some(99)), Some(7));
+        assert_eq!(next_ara_region(&regions, None), Some(7));
+        assert_eq!(next_ara_region(&[], Some(7)), None);
+        // The thread-local store the picker button writes survives
+        // a repaint resolution and is scoped per (core, track, slot).
+        note_ara_region_picked(4242, 5, 0, 11);
+        assert_eq!(ara_picked_region(4242, 5, 0), Some(11));
+        assert_eq!(ara_picked_region(4242, 5, 1), None);
+        assert_eq!(ara_picked_region(7, 5, 0), None);
+        assert_eq!(
+            resolve_ara_region(&regions, ara_picked_region(4242, 5, 0), Some(9))
+                .unwrap()
+                .0,
+            11
+        );
+    }
+
+    #[test]
+    fn ara_diagnostic_parse_carries_counts_codes_and_messages() {
+        let bound = parse_ara_diagnostic(
+            r#"{"ok":true,"operation":"ara2_bind_region_document","track_id":3,"region_id":7,"sample_count":4800}"#,
+        );
+        assert!(bound.ok);
+        assert_eq!(bound.region_id, Some(7));
+        assert_eq!(ara_diagnostic_suffix(&bound), "");
+        let harvested = parse_ara_diagnostic(
+            r#"{"ok":true,"operation":"ara2_harvest_and_apply","region_id":7,"segments":12}"#,
+        );
+        assert!(harvested.ok);
+        assert_eq!(harvested.segments, Some(12));
+        let refused = parse_ara_diagnostic(
+            r#"{"ok":false,"code":"ara2_source_unavailable","message":"no frames"}"#,
+        );
+        assert!(!refused.ok);
+        assert_eq!(
+            ara_diagnostic_suffix(&refused),
+            " · ara2_source_unavailable · no frames"
+        );
+        let garbage = parse_ara_diagnostic("not json");
+        assert!(!garbage.ok);
+        assert_eq!(ara_diagnostic_suffix(&garbage), "");
+    }
+
+    #[test]
+    fn ara_checked_calls_reach_core_diagnostics() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = ara_fixture_directory("ara-strip-checked");
+                let (track, region_ids) = seed_audio_regions(&core, &directory);
+                let (first, second) = (region_ids[0], region_ids[1]);
+                // BIND reaches the real endpoint bind for either
+                // region, and the bound document is then the
+                // picker's default source.
+                let bound = ara_bind_region_checked(&core, "Test ARA", track, first);
+                assert!(bound.ok, "bind must succeed: {bound:?}");
+                assert_eq!(bound.region_id, Some(first));
+                assert_eq!(
+                    ara_bound_document_region(&core.ara2_document_snapshot_json(), track),
+                    Some(first)
+                );
+                let rebound = ara_bind_region_checked(&core, "Test ARA", track, second);
+                assert!(rebound.ok, "rebind to the second region must succeed");
+                assert_eq!(
+                    ara_bound_document_region(&core.ara2_document_snapshot_json(), track),
+                    Some(second)
+                );
+                let unknown = ara_bind_region_checked(&core, "Test ARA", track, 999);
+                assert!(!unknown.ok);
+                assert_eq!(unknown.code.as_deref(), Some("ara2_source_unavailable"));
+                // With the document bound but no sandbox slot, the
+                // harvest and session-unbind calls report the
+                // missing slot instead of inventing success.
+                let harvest = ara_harvest_and_apply_checked(&core, track, 0, second);
+                assert!(!harvest.ok);
+                assert_eq!(
+                    harvest.code.as_deref(),
+                    Some("ara2_sandbox_slot_unavailable")
+                );
+                let unbind = ara_unbind_session_checked(&core, track, 0, second);
+                assert!(!unbind.ok);
+                assert_eq!(
+                    unbind.code.as_deref(),
+                    Some("ara2_sandbox_slot_unavailable")
+                );
+                // And the gating signal agrees: no sandbox slot on
+                // this track is editor-capable.
+                let editor_state =
+                    parse_ara_editor_state(&core.ara2_editor_view_state_json(track, 0));
+                assert!(!ara_editor_state_is_capable(&editor_state));
+                let _ = std::fs::remove_dir_all(&directory);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn ara_section_absent_for_non_ara_track() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = ara_fixture_directory("ara-strip-absent");
+                let (track, _) = seed_audio_regions(&core, &directory);
+                assert!(core.add_plugin(track, 0), "built-in limiter slot");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.piano_track.set(track);
+                app.selected_plugin.set(0);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                let harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1000,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    harness.find_button_by_action("plugin.add").is_some(),
+                    "the plugin strip itself must paint"
+                );
+                for action in [
+                    "plugin.ara_region",
+                    "plugin.ara_bind",
+                    "plugin.ara_unbind",
+                    "plugin.ara_harvest",
+                ] {
+                    assert!(
+                        harness.find_button_by_action(action).is_none(),
+                        "non-ARA track must paint no {action} control"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&directory);
             })
             .unwrap()
             .join()

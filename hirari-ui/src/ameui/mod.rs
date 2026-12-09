@@ -928,10 +928,13 @@ pub struct HirariAmeApp {
     recording_inputs: State<Vec<hirari_core_bridge::project::TrackAudioInputAssignment>>,
     recording_active: State<bool>,
     recording_processing: State<bool>,
+    /// Pending audio placement plus the MIDI notes already committed
+    /// alongside it (mixed armed takes; 0 for audio-only takes).
     pending_recording: Option<(
         hirari_core_bridge::PendingRecordingBatch,
         usize,
         Option<String>,
+        usize,
     )>,
     transport_feedback: State<Option<String>>,
     /// Last poll-mirror parse error per source, so a repeated failure is
@@ -1136,7 +1139,12 @@ pub struct HirariAmeApp {
     /// ruler so its zoom and left indent match the canvas after first layout.
     arrange_canvas_width: State<u32>,
     arrange_header_width: State<u32>,
-    /// Monitor mode shown in the selected track inspector (track id, mode).
+    /// Write mirror of the selected track's monitor mode (track id,
+    /// mode), updated only by successful inspector writes. Display
+    /// truth is the engine runtime's stored mode, read live on every
+    /// inspector build (`inspector_monitor_mode` in clip_inspector.rs);
+    /// this tuple is only the no-core fallback, never the source when
+    /// an engine is attached.
     monitor_mode: State<(u32, u32)>,
     focus_mode: State<bool>,
     /// Mixer visibility override (persisted in preferences): when true

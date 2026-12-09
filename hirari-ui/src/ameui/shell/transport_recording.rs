@@ -60,6 +60,68 @@ fn should_auto_enable_metronome(precount_bars: u32, metronome_enabled: bool) -> 
     precount_bars > 0 && !metronome_enabled
 }
 
+/// Whether any MIDI/Instrument track is record-armed. Used to let a
+/// MIDI-only record start through without an audio input device: the
+/// MIDI capture is host-time based and rides the shared CoreMIDI
+/// stream, not the audio driver queue.
+fn has_armed_midi_track(core: &HirariCore) -> bool {
+    parse_arrange_tracks(&core.get_project_layout_json(), |sample| {
+        core.samples_to_beats(sample)
+    })
+    .iter()
+    .any(|track| {
+        track.record_armed && matches!(track.kind.as_str(), "Midi" | "MIDI" | "Instrument")
+    })
+}
+
+/// Punch window for a MIDI take, mirroring the audio derivation in
+/// `start_transport_recording`: independent punch points first (when
+/// enabled with a complete ordered pair), then the cycle range while
+/// the loop is on. V1 is single-pass: the take ends at punch-out
+/// instead of wrapping into further cycle passes.
+fn midi_transport_punch(core: &HirariCore, playhead: u64) -> (Option<u64>, Option<u64>) {
+    if core.is_punch_enabled() {
+        if let (Some(start), Some(end)) = (core.punch_start_sample(), core.punch_end_sample()) {
+            if start < end && playhead < end {
+                return (Some(playhead.max(start)), Some(end));
+            }
+        }
+    }
+    if core.is_loop_enabled() {
+        let cycle_start = core.cycle_start_sample();
+        let cycle_end = core.cycle_end_sample();
+        if cycle_start < cycle_end && playhead < cycle_end {
+            return (Some(playhead.max(cycle_start)), Some(cycle_end));
+        }
+    }
+    (None, None)
+}
+
+/// Parses a core MIDI-recording diagnostic envelope into
+/// `(ok, committed_notes, message)`. A malformed envelope is a failed
+/// start/commit carrying the raw text as its message.
+fn parse_midi_recording_diagnostic(json: &str) -> (bool, usize, String) {
+    let value: serde_json::Value = match serde_json::from_str(json) {
+        Ok(value) => value,
+        Err(_) => return (false, 0, json.to_owned()),
+    };
+    let ok = value
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let committed_notes = value
+        .get("committed_notes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let message = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("code").and_then(serde_json::Value::as_str))
+        .unwrap_or("MIDI recording failed")
+        .to_owned();
+    (ok, committed_notes, message)
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn set_transport_feedback(&self, message: String) {
         self.transport_feedback.set(Some(message));
@@ -104,7 +166,9 @@ impl HirariAmeApp {
                         );
                     }
                 }
-                TransportCommand::ToggleRecord if self.recording_routes.is_some() => {
+                TransportCommand::ToggleRecord
+                    if self.recording_routes.is_some() || core.midi_recording_active() =>
+                {
                     self.finish_transport_recording(core, None);
                 }
                 TransportCommand::ToggleRecord if self.recording_processing.get() => {
@@ -117,7 +181,12 @@ impl HirariAmeApp {
                 }
                 TransportCommand::ToggleRecord => {
                     let channels = core.get_audio_input_channel_count();
-                    if !core.is_audio_device_ready() || channels == 0 {
+                    // A MIDI-only take needs no audio input; the start
+                    // path below refuses when neither audio nor MIDI
+                    // tracks are armed.
+                    if (!core.is_audio_device_ready() || channels == 0)
+                        && !has_armed_midi_track(core)
+                    {
                         self.set_transport_feedback(
                             "Recording needs an active audio input".to_owned(),
                         );
@@ -125,8 +194,16 @@ impl HirariAmeApp {
                     }
                     if let Err(error) = self.start_transport_recording(core, channels) {
                         self.set_transport_feedback(format!("Recording could not start: {error}"));
-                    } else if !core.is_playing() && !core.try_set_playing(true) {
+                    } else if self.recording_routes.is_some()
+                        && !core.is_playing()
+                        && !core.try_set_playing(true)
+                    {
                         self.finish_transport_recording(core, Some("Playback could not start"));
+                    } else if self.recording_routes.is_none() && !core.is_playing() {
+                        // MIDI-only capture progresses on host time even
+                        // when the audio transport cannot roll; start
+                        // playback best-effort for punch/cycle context.
+                        let _ = core.try_set_playing(true);
                     }
                 }
             }
@@ -147,7 +224,48 @@ impl HirariAmeApp {
                 self.finish_transport_recording(core, None);
             }
         }
+        if core.midi_recording_active() {
+            // Owns the destructive CoreMIDI drain while recording:
+            // this poll runs before the MIDI LEARN poll in
+            // `poll_engine`, so the learn panel sees no packets in
+            // recording ticks and cannot double-consume them.
+            core.poll_midi_recording();
+            if core.midi_recording_auto_stop_requested() {
+                self.finish_transport_recording(core, None);
+            }
+        }
         self.playing.set(core.is_playing());
+    }
+
+    /// MIDI-only record start (no audio routes): opens the core MIDI
+    /// recording session on the armed MIDI/Instrument tracks. The
+    /// count-in rewind is an audio-transport path and is skipped here
+    /// in v1; punch (independent points, then cycle) still applies.
+    fn start_midi_only_transport_recording(
+        &mut self,
+        core: &HirariCore,
+        midi_tracks: &[u32],
+    ) -> Result<(), String> {
+        let playhead = core.get_playhead();
+        let (punch_in, punch_out) = midi_transport_punch(core, playhead);
+        let diagnostic = core.start_midi_recording_tracks_diagnostic_json(
+            midi_tracks,
+            playhead,
+            punch_in,
+            punch_out,
+        );
+        let (ok, _, message) = parse_midi_recording_diagnostic(&diagnostic);
+        if !ok {
+            return Err(format!("MIDI recording could not start: {message}"));
+        }
+        let track_count = midi_tracks.len();
+        self.set_transport_feedback(format!(
+            "Recording MIDI on {} {}",
+            track_count,
+            if track_count == 1 { "track" } else { "tracks" },
+        ));
+        self.recording_active.set(true);
+        Ok(())
     }
 
     fn start_transport_recording(
@@ -158,6 +276,13 @@ impl HirariAmeApp {
         let tracks = parse_arrange_tracks(&core.get_project_layout_json(), |sample| {
             core.samples_to_beats(sample)
         });
+        let midi_tracks: Vec<u32> = tracks
+            .iter()
+            .filter(|track| {
+                track.record_armed && matches!(track.kind.as_str(), "Midi" | "MIDI" | "Instrument")
+            })
+            .map(|track| track.id)
+            .collect();
         let uid = core.audio_input_device_uid();
         let assignments = core.audio_input_assignments();
         let mut routes = Vec::new();
@@ -182,7 +307,10 @@ impl HirariAmeApp {
             routes.push((track.id, route));
         }
         if routes.is_empty() {
-            return Err("Arm an audio track in the arrangement or mixer".to_owned());
+            if midi_tracks.is_empty() {
+                return Err("Arm an audio track in the arrangement or mixer".to_owned());
+            }
+            return self.start_midi_only_transport_recording(core, &midi_tracks);
         }
         if routes.len() > 32 {
             return Err("Arm up to 32 audio tracks".to_owned());
@@ -193,9 +321,36 @@ impl HirariAmeApp {
         const PREVIEW_FRAMES: usize = 16_384;
         let cycle_start = core.cycle_start_sample();
         let cycle_end = core.cycle_end_sample();
-        let punching =
-            core.is_loop_enabled() && cycle_start < cycle_end && core.get_playhead() < cycle_start;
         let playhead = core.get_playhead();
+        // Independent punch locators: when punch is enabled with a complete
+        // ordered pair, the punch window comes from the punch points and
+        // never from the cycle range. A playhead at/past punch-out cannot
+        // punch (the session rejects the window as expired), so refuse
+        // instead of silently recording outside the window. When punch is
+        // disabled, the cycle punch derivation below is the legacy behavior,
+        // unchanged.
+        let punch_range = match (core.punch_start_sample(), core.punch_end_sample()) {
+            (Some(start), Some(end)) if start < end => Some((start, end)),
+            _ => None,
+        };
+        let independent_punch = if core.is_punch_enabled() {
+            match punch_range {
+                Some((punch_in, punch_out)) if playhead < punch_out => Some((punch_in, punch_out)),
+                Some((_, punch_out)) => {
+                    return Err(format!(
+                        "Playhead is at or past punch-out ({punch_out}); move before punch-out or disable punch"
+                    ));
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let cycle_punching = independent_punch.is_none()
+            && core.is_loop_enabled()
+            && cycle_start < cycle_end
+            && playhead < cycle_start;
+        let punching = independent_punch.is_some() || cycle_punching;
         // Adopt the persisted count-in length over the untouched
         // launch default (1): the session State resets each launch,
         // so the stored preference (written by the audio-settings
@@ -254,9 +409,23 @@ impl HirariAmeApp {
             && (span.truncated || requested_frames > playhead);
         let precount_frames = requested_frames.min(playhead);
         let track_count = routes.len();
-        if punching {
-            // Cycle punch: the pre-roll until the cycle start is consumed as
-            // count-in and nothing outside the range lands in the take.
+        if let Some((punch_in, punch_out)) = independent_punch {
+            // Independent punch: the pre-roll until punch-in is consumed as
+            // count-in and nothing outside the punch window lands in the
+            // take. The cycle range and loop state play no part here.
+            core.start_recording_capture_with_punch(
+                core.get_sample_rate() as f32,
+                channels,
+                PREVIEW_FRAMES,
+                playhead,
+                punch_in,
+                punch_out,
+            )
+            .map_err(|error| error.to_string())?;
+        } else if cycle_punching {
+            // Cycle punch (legacy path, punch disabled): the pre-roll until
+            // the cycle start is consumed as count-in and nothing outside
+            // the range lands in the take.
             core.start_recording_capture_with_punch(
                 core.get_sample_rate() as f32,
                 channels,
@@ -270,17 +439,18 @@ impl HirariAmeApp {
             // Metronome count-in: rewind the transport so the click bars run
             // before the record position, then open the take exactly at the
             // requested position and keep recording until the user stops.
+            // This uses the count-in host path directly; it used to abuse
+            // the punch API with a `u64::MAX` punch-out sentinel.
             core.set_playhead(playhead - precount_frames);
             if core.get_playhead() != playhead - precount_frames {
                 return Err("Transport could not move to the count-in position".to_owned());
             }
-            if let Err(error) = core.start_recording_capture_with_punch(
+            if let Err(error) = core.start_recording_capture_with_count_in(
                 core.get_sample_rate() as f32,
                 channels,
                 PREVIEW_FRAMES,
-                playhead - precount_frames,
                 playhead,
-                u64::MAX,
+                precount_frames,
             ) {
                 // Roll the transport back so a failed count-in does not
                 // strand the user at the rewound position.
@@ -318,6 +488,49 @@ impl HirariAmeApp {
             }
         }
 
+        // Mixed armed takes run both hosts: the audio capture above
+        // and a MIDI session on the armed MIDI/Instrument tracks,
+        // with the same punch window the audio take just opened.
+        // Count-in notes are dropped by the punch-in at the record
+        // position while the session origin sits at the rewound
+        // transport position, matching the audio count-in spool.
+        let mut midi_track_count = 0usize;
+        if !midi_tracks.is_empty() {
+            let (punch_in, punch_out) = if let Some((window_in, window_out)) = independent_punch {
+                (Some(playhead.max(window_in)), Some(window_out))
+            } else if cycle_punching {
+                (Some(cycle_start), Some(cycle_end))
+            } else if core.is_loop_enabled() && cycle_start < cycle_end && playhead < cycle_end {
+                (Some(playhead), Some(cycle_end))
+            } else if precount_frames > 0 {
+                (Some(playhead), None)
+            } else {
+                (None, None)
+            };
+            let session_start = if !punching && precount_frames > 0 {
+                playhead - precount_frames
+            } else {
+                playhead
+            };
+            let diagnostic = core.start_midi_recording_tracks_diagnostic_json(
+                &midi_tracks,
+                session_start,
+                punch_in,
+                punch_out,
+            );
+            let (ok, _, message) = parse_midi_recording_diagnostic(&diagnostic);
+            if !ok {
+                // Roll the audio take into its finish path (routes are
+                // registered first, as in the cycle-range failure
+                // above) so no capture is left running behind the UI.
+                self.recording_routes = Some(routes);
+                self.recording_active.set(true);
+                self.finish_transport_recording(core, Some("MIDI recording could not start"));
+                return Err(format!("MIDI recording could not start: {message}"));
+            }
+            midi_track_count = midi_tracks.len();
+        }
+
         let mut feedback = format!(
             "Recording {} {}",
             track_count,
@@ -331,6 +544,20 @@ impl HirariAmeApp {
         if precount_truncated {
             feedback.push_str(" · count-in shortened (playhead near start)");
         }
+        if let Some((punch_in, punch_out)) = independent_punch {
+            feedback.push_str(&format!(" · punch {punch_in}..{punch_out}"));
+        }
+        if midi_track_count > 0 {
+            feedback.push_str(&format!(
+                " · MIDI on {} {}",
+                midi_track_count,
+                if midi_track_count == 1 {
+                    "track"
+                } else {
+                    "tracks"
+                },
+            ));
+        }
         self.set_transport_feedback(feedback);
         self.recording_routes = Some(routes);
         self.recording_active.set(true);
@@ -342,26 +569,90 @@ impl HirariAmeApp {
         if core.is_playing() {
             log::warn!("transport stop after recording finish did not land");
         }
-        let Some(routes) = self.recording_routes.take() else {
+        let routes = self.recording_routes.take();
+        let midi_active = core.midi_recording_active();
+        if routes.is_none() && !midi_active {
+            return;
+        }
+        // MIDI commit is synchronous (one undo step in core): land it
+        // before queueing the audio batch so the notes are published
+        // even while audio placement prepares on its worker. Final
+        // queued packets are drained first so the last played notes
+        // are not stranded in the host queue.
+        let midi_outcome = if midi_active {
+            core.poll_midi_recording();
+            let midi_track_count = core.midi_recording_track_ids().len();
+            let diagnostic = core.stop_midi_recording_diagnostic_json(true);
+            let (ok, committed, message) = parse_midi_recording_diagnostic(&diagnostic);
+            Some((ok, committed, message, midi_track_count))
+        } else {
+            None
+        };
+        if let Some((true, committed, _, _)) = midi_outcome {
+            if committed > 0 {
+                self.refresh_arrange_state(core);
+            }
+        }
+        self.recording_active.set(false);
+        let Some(routes) = routes else {
+            // MIDI-only finish: report the commit like an audio take.
+            match midi_outcome {
+                Some((true, committed, _, track_count)) => {
+                    self.set_transport_feedback(match interruption {
+                        Some(reason) => format!("{reason} · kept {committed} MIDI notes"),
+                        None => format!(
+                            "Recorded {committed} MIDI {} on {} {}",
+                            if committed == 1 { "note" } else { "notes" },
+                            track_count,
+                            if track_count == 1 { "track" } else { "tracks" },
+                        ),
+                    });
+                }
+                Some((false, _, message, _)) => {
+                    self.set_transport_feedback(match interruption {
+                        Some(reason) => {
+                            format!("{reason} · MIDI recording could not be placed: {message}")
+                        }
+                        None => format!("MIDI recording could not be placed: {message}"),
+                    });
+                }
+                None => {}
+            }
             return;
         };
         let input_error = core
             .poll_recording_capture()
             .err()
             .map(|error| error.to_string());
-        let interruption = interruption.map(str::to_owned).or(input_error);
-        self.recording_active.set(false);
+        let midi_notes = match &midi_outcome {
+            Some((true, committed, _, _)) => *committed,
+            _ => 0,
+        };
+        let interruption =
+            interruption
+                .map(str::to_owned)
+                .or(input_error)
+                .or_else(|| match &midi_outcome {
+                    Some((false, _, message, _)) => {
+                        Some(format!("MIDI recording could not be placed: {message}"))
+                    }
+                    _ => None,
+                });
         let project = self.project_path.borrow().clone();
         let track_count = routes.len();
         match core.queue_recording_batch(routes, project) {
             Ok(batch) => {
                 self.recording_processing.set(true);
-                self.pending_recording = Some((batch, track_count, interruption));
+                self.pending_recording = Some((batch, track_count, interruption, midi_notes));
                 self.set_transport_feedback("Preparing recorded audio…".to_owned());
             }
-            Err(error) => {
-                self.report_recording_placement(core, Err(error), track_count, interruption)
-            }
+            Err(error) => self.report_recording_placement(
+                core,
+                Err(error),
+                track_count,
+                interruption,
+                midi_notes,
+            ),
         }
     }
 
@@ -369,15 +660,15 @@ impl HirariAmeApp {
         let Some(result) = self
             .pending_recording
             .as_ref()
-            .and_then(|(batch, _, _)| core.poll_recording_batch(batch))
+            .and_then(|(batch, _, _, _)| core.poll_recording_batch(batch))
         else {
             return;
         };
-        let Some((_, track_count, interruption)) = self.pending_recording.take() else {
+        let Some((_, track_count, interruption, midi_notes)) = self.pending_recording.take() else {
             return;
         };
         self.recording_processing.set(false);
-        self.report_recording_placement(core, result, track_count, interruption);
+        self.report_recording_placement(core, result, track_count, interruption, midi_notes);
     }
 
     fn report_recording_placement(
@@ -386,24 +677,38 @@ impl HirariAmeApp {
         result: anyhow::Result<usize>,
         track_count: usize,
         interruption: Option<String>,
+        midi_notes: usize,
     ) {
         match result {
             Ok(frames) => {
                 self.refresh_arrange_state(core);
-                self.set_transport_feedback(match interruption {
+                let mut message = match interruption {
                     Some(reason) => format!("{reason} · kept {frames} frames"),
                     None => format!(
                         "Recorded {} {}",
                         track_count,
                         if track_count == 1 { "track" } else { "tracks" }
                     ),
-                });
+                };
+                if midi_notes > 0 {
+                    message.push_str(&format!(
+                        " · recorded {midi_notes} MIDI {}",
+                        if midi_notes == 1 { "note" } else { "notes" }
+                    ));
+                }
+                self.set_transport_feedback(message);
             }
             Err(error) => {
                 let mut status = match interruption {
                     Some(reason) => format!("{reason} · {error}"),
                     None => format!("Recording could not be placed: {error}"),
                 };
+                if midi_notes > 0 {
+                    status.push_str(&format!(
+                        " · recorded {midi_notes} MIDI {}",
+                        if midi_notes == 1 { "note" } else { "notes" }
+                    ));
+                }
                 if let Some(path) = core.recording_capture_spool_path() {
                     status.push_str(&format!(" · Take saved at {path}"));
                 }
@@ -644,6 +949,63 @@ mod tests {
     }
 
     #[test]
+    fn midi_armed_transport_recording_starts_and_commits_without_audio() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let midi = core.add_midi_track();
+        assert_ne!(midi, 0);
+        assert!(core.set_track_armed(midi, true));
+        app.show_genesis.set(false);
+        app.refresh_arrange_state(&core);
+        app.precount_bars.set(0);
+        let start = core.beats_to_samples(2.0);
+        core.set_playhead(start);
+
+        // Zero audio channels: a MIDI-armed start must not fall into
+        // the audio routes or its "Arm an audio track" refusal.
+        app.start_transport_recording(&core, 0)
+            .expect("MIDI-armed transport recording must start");
+        assert!(core.midi_recording_active());
+        assert!(app.recording_active.get());
+        assert!(app.recording_routes.is_none());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Recording MIDI on 1 track")
+        );
+
+        // Feed one quarter-second note through the core seam (the
+        // same packet shape the CoreMIDI drain produces), then finish
+        // through the transport stop path.
+        let packets = serde_json::json!([
+            {"source_unique_id": 7, "host_time": 1_000_000_000_u64, "data_hex": "903c5a"},
+            {"source_unique_id": 7, "host_time": 1_250_000_000_u64, "data_hex": "803c00"},
+        ])
+        .to_string();
+        assert_eq!(core.append_midi_recording_input_json(&packets), 2);
+        app.finish_transport_recording(&core, None);
+        assert!(!core.midi_recording_active());
+        assert!(!app.recording_active.get());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Recorded 1 MIDI note on 1 track")
+        );
+
+        let notes: Vec<hirari_core_bridge::project_contracts::MidiNoteContract> =
+            serde_json::from_str(&core.midi_notes_json()).expect("notes JSON must parse");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].track_id, midi);
+        assert_eq!(notes[0].pitch, 60);
+        assert_eq!(notes[0].velocity, 90);
+        assert_eq!(notes[0].start_sample, start);
+
+        // With nothing armed the audio refusal still fires verbatim.
+        assert!(core.set_track_armed(midi, false));
+        let error = app.start_transport_recording(&core, 0).unwrap_err();
+        assert_eq!(error, "Arm an audio track in the arrangement or mixer");
+    }
+
+    #[test]
     fn precount_span_is_meter_true_for_three_four_and_six_eight() {
         // 4/4 unchanged: one bar at beat 12 spans 4 beats, two span 8.
         let four_four = [0.0f32, 4.0, 8.0, 12.0, 16.0];
@@ -740,5 +1102,132 @@ mod tests {
             .transport_feedback
             .get()
             .is_some_and(|msg| msg.contains("bang")));
+    }
+
+    /// Headless app + core with one armed audio track and no count-in, for
+    /// driving `start_transport_recording`/`finish_transport_recording`
+    /// directly (button wiring is covered in `cards/transport.rs`).
+    fn punch_recording_app() -> (HirariAmeApp, std::rc::Rc<HirariCore>, u32) {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_armed(track, true));
+        app.precount_bars.set(0);
+        (app, core, track)
+    }
+
+    /// Finishes the active recording and waits for placement, returning the
+    /// placed clip's start beat and the published media frame count.
+    fn finish_and_place(app: &mut HirariAmeApp, core: &HirariCore, track_id: u32) -> (f32, usize) {
+        app.finish_transport_recording(core, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.recording_processing.get() && std::time::Instant::now() < deadline {
+            app.poll_transport_recording(core);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            !app.recording_processing.get(),
+            "recording placement timed out"
+        );
+        app.refresh_arrange_state(core);
+        let tracks = app.tracks.get();
+        let track = tracks.iter().find(|track| track.id == track_id).unwrap();
+        assert_eq!(track.clips.len(), 1, "expected one placed take");
+        let start_beat = track.clips[0].start_beat;
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).unwrap();
+        let track_json = layout
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|track| track["id"] == track_id)
+            .unwrap();
+        let media = std::fs::read(track_json["regions"][0]["path"].as_str().unwrap()).unwrap();
+        // Recording spools use a fixed RF64 header with Float32 data at 80.
+        // The single default-routed track publishes a stereo file, so one
+        // frame is two Float32 samples (8 bytes).
+        let frames = media[80..].chunks_exact(8).count();
+        (start_beat, frames)
+    }
+
+    #[test]
+    fn punch_enabled_recording_uses_punch_points_not_cycle() {
+        let (mut app, core, track) = punch_recording_app();
+        // A looping cycle elsewhere: the legacy derivation would punch at
+        // beat 12. The independent punch points at beats 4..8 must win.
+        assert!(core.set_cycle_range(
+            core.beats_to_samples(12.0),
+            core.beats_to_samples(16.0),
+            true
+        ));
+        core.set_loop(true);
+        let punch_in = core.beats_to_samples(4.0);
+        let punch_out = core.beats_to_samples(8.0);
+        assert!(core.set_punch_points(Some(punch_in), Some(punch_out), true));
+        core.set_playhead(core.beats_to_samples(3.0));
+
+        app.start_transport_recording(&core, 2).unwrap();
+        assert!(core.recording_preview_active());
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains(&format!("punch {punch_in}..{punch_out}")),
+            "feedback must name the punch window: {feedback}"
+        );
+        // One beat of pre-roll, the whole 4-beat window, then excess past
+        // punch-out that must never land in the take.
+        let playhead = core.beats_to_samples(3.0);
+        let total_frames = (punch_out - playhead) as usize + 4096;
+        core.append_recording_preview(&vec![0.5f32; total_frames * 2])
+            .unwrap();
+
+        let (start_beat, frames) = finish_and_place(&mut app, &core, track);
+        assert_eq!(start_beat, 4.0, "take must open at punch-in, not the cycle");
+        assert_eq!(frames, (punch_out - punch_in) as usize);
+    }
+
+    #[test]
+    fn punch_disabled_recording_falls_back_to_cycle_punch() {
+        let (mut app, core, track) = punch_recording_app();
+        assert!(core.set_cycle_range(core.beats_to_samples(4.0), core.beats_to_samples(8.0), true));
+        core.set_loop(true);
+        // Punch points exist but punch is disabled: they are ignored and
+        // the legacy cycle punch derivation behaves exactly as before.
+        assert!(core.set_punch_points(
+            Some(core.beats_to_samples(12.0)),
+            Some(core.beats_to_samples(16.0)),
+            false
+        ));
+        core.set_playhead(core.beats_to_samples(2.0));
+
+        app.start_transport_recording(&core, 2).unwrap();
+        assert!(core.recording_preview_active());
+        let playhead = core.beats_to_samples(2.0);
+        let cycle_start = core.beats_to_samples(4.0);
+        let total_frames = (cycle_start - playhead) as usize + 4096;
+        core.append_recording_preview(&vec![0.5f32; total_frames * 2])
+            .unwrap();
+
+        let (start_beat, frames) = finish_and_place(&mut app, &core, track);
+        assert_eq!(start_beat, 4.0, "disabled punch must keep the cycle punch");
+        assert_eq!(frames, 4096);
+    }
+
+    #[test]
+    fn punch_enabled_past_punch_out_refuses_to_record() {
+        let (mut app, core, _track) = punch_recording_app();
+        assert!(core.set_punch_points(
+            Some(core.beats_to_samples(4.0)),
+            Some(core.beats_to_samples(8.0)),
+            true
+        ));
+        core.set_playhead(core.beats_to_samples(8.0));
+        let error = app.start_transport_recording(&core, 2).unwrap_err();
+        assert!(
+            error.contains("punch-out"),
+            "refusal must name punch-out: {error}"
+        );
+        assert!(!core.recording_preview_active());
     }
 }

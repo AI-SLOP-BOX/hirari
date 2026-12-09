@@ -1,5 +1,10 @@
 //! View cards for the AmeUI shell.
 use crate::ameui::*;
+
+/// One punch locator point for status text, or an em dash when unset.
+fn punch_point_label(point: Option<u64>) -> String {
+    point.map_or_else(|| "—".to_owned(), |sample| sample.to_string())
+}
 impl HirariAmeApp {
     pub(crate) fn transport_view(&self, surface_width: u32) -> (View, View) {
         let content_width = surface_width.saturating_sub(20);
@@ -213,6 +218,132 @@ impl HirariAmeApp {
                 button.secondary()
             }
         };
+        // Independent punch locators, next to the Cycle/loop toggle: the
+        // toggle arms punch recording on the punch points (never the
+        // cycle range), and Set In/Set Out stamp the points at the
+        // playhead. There is no punch brace on the ruler yet, so the
+        // points are named in the transport feedback text only.
+        let punch_core = self.core.clone();
+        let punch_feedback = self.transport_feedback.clone();
+        let punch_on = self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.is_punch_enabled());
+        let punch_disabled = self.core.is_none() || recording;
+        let punch_button = {
+            let toggle_core = punch_core.clone();
+            let toggle_feedback = punch_feedback.clone();
+            let button = ButtonView::new("Punch")
+                .small()
+                .tooltip(if punch_on {
+                    "Disable punch recording (independent of cycle)"
+                } else {
+                    "Enable punch recording (independent of cycle)"
+                })
+                .action_id("transport.punch")
+                .disabled(punch_disabled)
+                .on_press(move |_| {
+                    let Some(core) = &toggle_core else {
+                        return;
+                    };
+                    let target = !core.is_punch_enabled();
+                    let report = toggle_feedback.clone();
+                    if core.set_punch_points(
+                        core.punch_start_sample(),
+                        core.punch_end_sample(),
+                        target,
+                    ) {
+                        report.set(Some(format!(
+                            "Punch {} · in {} · out {}",
+                            if target { "on" } else { "off" },
+                            punch_point_label(core.punch_start_sample()),
+                            punch_point_label(core.punch_end_sample())
+                        )));
+                    } else {
+                        report.set(Some(
+                            "Punch could not be enabled: set punch in and out first".to_owned(),
+                        ));
+                    }
+                });
+            if punch_on {
+                button.primary()
+            } else {
+                button.secondary()
+            }
+        };
+        let punch_in_button = {
+            let set_core = punch_core.clone();
+            let set_feedback = punch_feedback.clone();
+            ButtonView::new("Set In")
+                .small()
+                .tooltip("Set punch-in at the playhead")
+                .action_id("transport.punch_in")
+                .disabled(punch_disabled)
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &set_core else {
+                        return;
+                    };
+                    let playhead = core.get_playhead();
+                    // A punch-out at/before the new in-point would invert
+                    // the pair; clear it (the setter refuses an inverted
+                    // pair) and say so in the feedback.
+                    let out = core.punch_end_sample().filter(|end| *end > playhead);
+                    let cleared = out.is_none() && core.punch_end_sample().is_some();
+                    let report = set_feedback.clone();
+                    if core.set_punch_points(Some(playhead), out, core.is_punch_enabled()) {
+                        let mut message = format!(
+                            "Punch in {playhead} · out {}",
+                            punch_point_label(core.punch_end_sample())
+                        );
+                        if cleared {
+                            message.push_str(" · punch out cleared");
+                        }
+                        report.set(Some(message));
+                    } else {
+                        report.set(Some(
+                            "Punch in not set: move the playhead before punch-out, or disable punch first"
+                                .to_owned(),
+                        ));
+                    }
+                })
+        };
+        let punch_out_button = {
+            let set_core = punch_core.clone();
+            let set_feedback = punch_feedback.clone();
+            ButtonView::new("Set Out")
+                .small()
+                .tooltip("Set punch-out at the playhead")
+                .action_id("transport.punch_out")
+                .disabled(punch_disabled)
+                .secondary()
+                .on_press(move |_| {
+                    let Some(core) = &set_core else {
+                        return;
+                    };
+                    let playhead = core.get_playhead();
+                    // Mirror of Set In: an in-point at/after the new
+                    // out-point would invert the pair, so clear it.
+                    let start = core.punch_start_sample().filter(|start| *start < playhead);
+                    let cleared = start.is_none() && core.punch_start_sample().is_some();
+                    let report = set_feedback.clone();
+                    if core.set_punch_points(start, Some(playhead), core.is_punch_enabled()) {
+                        let mut message = format!(
+                            "Punch out {playhead} · in {}",
+                            punch_point_label(core.punch_start_sample())
+                        );
+                        if cleared {
+                            message.push_str(" · punch in cleared");
+                        }
+                        report.set(Some(message));
+                    } else {
+                        report.set(Some(
+                            "Punch out not set: move the playhead after punch-in, or disable punch first"
+                                .to_owned(),
+                        ));
+                    }
+                })
+        };
         let settings_page = self.workspace_screen.clone();
         let settings_button = ButtonView::new("Audio settings")
             .content(icons::centered_button_icon("settings", 36, 40))
@@ -367,10 +498,13 @@ impl HirariAmeApp {
             spacing: 4,
             children: vec![
                 View::from(metro_button).frame(Some(30), Some(40)),
+                View::from(punch_button).frame(Some(54), Some(40)),
+                View::from(punch_in_button).frame(Some(48), Some(40)),
+                View::from(punch_out_button).frame(Some(54), Some(40)),
                 View::from(settings_button).frame(Some(36), Some(40)),
             ],
         }
-        .frame(Some(70), Some(44));
+        .frame(Some(238), Some(44));
         (transport, transport_accessories)
     }
 }
@@ -450,5 +584,87 @@ mod tests {
         assert!(harness.app().metronome_enabled.get());
         assert!(core.is_metronome_enabled());
         assert_eq!(harness.app().transport_feedback.get(), None);
+    }
+
+    #[test]
+    fn punch_buttons_stamp_points_at_playhead_and_toggle() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        app.show_genesis.set(false);
+        // Fresh core: punch off, no points — the toggle must refuse until
+        // both points exist.
+        assert!(!core.is_punch_enabled());
+        assert_eq!(core.punch_start_sample(), None);
+
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 992,
+            },
+        )
+        .unwrap();
+
+        let punch = harness
+            .find_button("Punch")
+            .expect("punch toggle must paint");
+        assert!(harness.click_button(punch).unwrap());
+        assert!(!core.is_punch_enabled());
+        assert!(harness
+            .app()
+            .transport_feedback
+            .get()
+            .unwrap_or_default()
+            .contains("set punch in and out first"));
+        harness.refresh().unwrap();
+
+        // Set Out first (at beat 8), then Set In (at beat 4): each stamps
+        // the playhead sample and names both points in the feedback.
+        let out_sample = core.beats_to_samples(8.0);
+        core.set_playhead(out_sample);
+        let set_out = harness
+            .find_button("Set Out")
+            .expect("set punch-out button must paint");
+        assert!(harness.click_button(set_out).unwrap());
+        assert_eq!(core.punch_end_sample(), Some(out_sample));
+        assert!(harness
+            .app()
+            .transport_feedback
+            .get()
+            .unwrap_or_default()
+            .contains(&format!("Punch out {out_sample}")));
+        harness.refresh().unwrap();
+
+        let in_sample = core.beats_to_samples(4.0);
+        core.set_playhead(in_sample);
+        let set_in = harness
+            .find_button("Set In")
+            .expect("set punch-in button must paint");
+        assert!(harness.click_button(set_in).unwrap());
+        assert_eq!(core.punch_start_sample(), Some(in_sample));
+        assert_eq!(core.punch_end_sample(), Some(out_sample));
+        harness.refresh().unwrap();
+
+        let punch = harness
+            .find_button("Punch")
+            .expect("punch toggle must paint");
+        assert!(harness.click_button(punch).unwrap());
+        assert!(core.is_punch_enabled());
+        assert!(harness
+            .app()
+            .transport_feedback
+            .get()
+            .unwrap_or_default()
+            .contains("Punch on"));
+        harness.refresh().unwrap();
+
+        let punch = harness
+            .find_button("Punch")
+            .expect("punch toggle must paint");
+        assert!(harness.click_button(punch).unwrap());
+        assert!(!core.is_punch_enabled());
+        assert_eq!(core.punch_start_sample(), Some(in_sample));
+        assert_eq!(core.punch_end_sample(), Some(out_sample));
     }
 }
