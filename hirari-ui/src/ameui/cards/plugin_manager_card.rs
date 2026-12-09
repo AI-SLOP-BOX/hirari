@@ -1023,12 +1023,16 @@ mod tests {
     }
 
     /// Points `HIRARI_PLUGIN_HOST_BIN` at the sandbox worker the
-    /// missing-placeholder load path needs (mirrors `main.rs`'s
-    /// candidate walk: the integration gate builds the worker into
-    /// `build-tools/` before running the UI suite, but a plain
-    /// `cargo test` invocation has no `main()` to do it). Returns
-    /// false when no worker exists anywhere, in which case the
-    /// fixture test skips like the core fixture-gated tests.
+    /// missing-placeholder load path needs. Search order matters:
+    /// a fresh `target/debug` worker (built by the worker-runtime
+    /// gate) wins over `build-tools/`, whose copy can be arbitrarily
+    /// stale in a long-lived checkout — a stale binary fails the
+    /// spawn handshake (`spawn-failed` at load) even though a
+    /// current worker sits in target. `build-tools/` remains the
+    /// fallback for plain `cargo test` invocations with no target
+    /// build. Returns false when no worker exists anywhere, in
+    /// which case the fixture test skips like the core
+    /// fixture-gated tests.
     fn ensure_plugin_worker_env() -> bool {
         if std::env::var_os("HIRARI_PLUGIN_HOST_BIN")
             .is_some_and(|value| std::path::Path::new(&value).is_file())
@@ -1041,6 +1045,13 @@ mod tests {
         }
         if let Ok(cwd) = std::env::current_dir() {
             roots.extend(cwd.ancestors().map(std::path::Path::to_path_buf));
+        }
+        for root in &roots {
+            let candidate = root.join("debug/hirari-plugin-host-worker");
+            if candidate.is_file() {
+                std::env::set_var("HIRARI_PLUGIN_HOST_BIN", &candidate);
+                return true;
+            }
         }
         for root in roots {
             let candidate = root.join("build-tools/hirari-plugin-host-worker");
