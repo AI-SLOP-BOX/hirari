@@ -17,6 +17,48 @@ fn preserved_precount_bars(precount_state: &ame_ui::app::State<u32>) -> u32 {
     )
 }
 
+/// Next undo-depth cycler preset above `current` (round-15 P3-12),
+/// wrapping to the smallest preset. Presets stay inside the persisted
+/// preference's clamped range (8..=1024); a hand-edited in-between
+/// value simply cycles to the next preset above it.
+fn next_undo_depth_preset(current: usize) -> usize {
+    const PRESETS: [usize; 7] = [16, 32, 64, 128, 256, 512, 1024];
+    PRESETS
+        .iter()
+        .copied()
+        .find(|preset| *preset > current)
+        .unwrap_or(PRESETS[0])
+}
+
+/// Next autosave-interval cycler preset above `current` seconds
+/// (round-15 P3-12): 0 (off) → 1m → 5m → 15m → 30m → 1h → off. Only
+/// preset values are offered by the cycler; the persisted clamp
+/// (0 = off, else 15..=3600) still guards hand-edited values.
+fn next_autosave_preset(current: u64) -> u64 {
+    const PRESETS: [u64; 6] = [0, 60, 300, 900, 1800, 3600];
+    PRESETS
+        .iter()
+        .copied()
+        .find(|preset| *preset > current)
+        .unwrap_or(PRESETS[0])
+}
+
+/// Compact label for the autosave cycler button (round-15 P3-12):
+/// presets read as durations, a hand-edited off-preset value reads as
+/// whole minutes/seconds instead of pretending to be a preset.
+fn autosave_interval_label(secs: u64) -> String {
+    match secs {
+        0 => "OFF".to_owned(),
+        60 => "1m".to_owned(),
+        300 => "5m".to_owned(),
+        900 => "15m".to_owned(),
+        1800 => "30m".to_owned(),
+        3600 => "1h".to_owned(),
+        value if value % 60 == 0 => format!("{}m", value / 60),
+        value => format!("{value}s"),
+    }
+}
+
 fn apply_external_sync(
     core: &HirariCore,
     protocol: u32,
@@ -379,6 +421,86 @@ impl HirariAmeApp {
             sync_enable_button.secondary()
         };
 
+        // Undo depth + timed-autosave interval (round-15 P3-12),
+        // persist-first like the focus/mixer toggles: the preference
+        // store runs first and the State mirrors (and, for undo, the
+        // live engine apply) move only on a successful store, so a
+        // failed write leaves the painted values untouched and the
+        // next restart still reads exactly what the card shows.
+        let undo_depth_now = self.undo_max_depth.get();
+        let undo_depth_core = self.core.clone();
+        let undo_depth_state = self.undo_max_depth.clone();
+        let undo_depth_status = self.status.clone();
+        let undo_depth_feedback = self.transport_feedback.clone();
+        let undo_depth_button = ButtonView::new(format!("{undo_depth_now} STEPS"))
+            .action_id("audio.undo_depth_cycle")
+            .tooltip(
+                "Cycle undo history depth (applies immediately; shrinking trims the oldest steps)",
+            )
+            .secondary()
+            .on_press(move |_| {
+                let next = next_undo_depth_preset(undo_depth_state.get());
+                match crate::ui_shared::preferences::store_undo_max_depth(next) {
+                    Ok(clamped) => {
+                        undo_depth_state.set(clamped);
+                        let applied = undo_depth_core
+                            .as_ref()
+                            .is_some_and(|core| core.set_undo_max_depth(clamped));
+                        undo_depth_status.set(if applied {
+                            format!("UNDO DEPTH {clamped}")
+                        } else {
+                            format!("UNDO DEPTH {clamped} (APPLIES ON RESTART)")
+                        });
+                    }
+                    Err(_) => {
+                        undo_depth_status.set("UNDO DEPTH SAVE FAILED".to_owned());
+                        undo_depth_feedback.set(Some("Undo depth could not be saved".to_owned()));
+                    }
+                }
+            });
+        let autosave_secs_now = self.autosave_interval_secs.get();
+        let autosave_state = self.autosave_interval_secs.clone();
+        let autosave_status = self.status.clone();
+        let autosave_feedback = self.transport_feedback.clone();
+        let autosave_button =
+            ButtonView::new(format!("AUTOSAVE {}", autosave_interval_label(autosave_secs_now)))
+                .action_id("audio.autosave_interval_cycle")
+                .tooltip("Cycle timed autosave interval. Off stops crash-recovery writes for edits made while off.")
+                .secondary()
+                .on_press(move |_| {
+                    let next = next_autosave_preset(autosave_state.get());
+                    match crate::ui_shared::preferences::store_autosave_interval_secs(next) {
+                        Ok(clamped) => {
+                            autosave_state.set(clamped);
+                            autosave_status.set(if clamped == 0 {
+                                "AUTOSAVE OFF — NO CRASH RECOVERY FOR NEW EDITS".to_owned()
+                            } else {
+                                format!(
+                                    "AUTOSAVE EVERY {}",
+                                    autosave_interval_label(clamped)
+                                )
+                            });
+                        }
+                        Err(_) => {
+                            autosave_status.set("AUTOSAVE INTERVAL SAVE FAILED".to_owned());
+                            autosave_feedback
+                                .set(Some("Autosave interval could not be saved".to_owned()));
+                        }
+                    }
+                });
+        let mut history_row = vec![
+            View::Caption("UNDO DEPTH".to_owned()),
+            undo_depth_button.into(),
+            autosave_button.into(),
+        ];
+        if autosave_secs_now == 0 {
+            // Honest disabled semantics beside the cycler: with the
+            // timed write off, edits have no crash recovery (an older
+            // autosave file from an enabled session still recovers at
+            // startup, but nothing new is written while off).
+            history_row.push(View::Caption("NO CRASH RECOVERY".to_owned()));
+        }
+
         let mut countin_row = vec![
             View::Caption("RECORD COUNT-IN".to_owned()),
             View::from(precount_selector).frame(Some(160), Some(32)),
@@ -406,6 +528,7 @@ impl HirariAmeApp {
                 )),
             ]),
             View::HStack(countin_row),
+            View::HStack(history_row),
             View::HStack(vec![
                 View::Caption("EXTERNAL SYNC".to_owned()),
                 sync_protocol_button.into(),

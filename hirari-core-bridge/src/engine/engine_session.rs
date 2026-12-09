@@ -20,6 +20,7 @@ use crate::engine_block_host::{
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
@@ -30,9 +31,66 @@ const MAX_BLOCK_FRAMES: usize = 16_384;
 /// The default device format the stores are created against before the first
 /// `prepareToPlay`.
 const DEFAULT_SAMPLE_RATE: f64 = 44_100.0;
-/// The undo history depth and its coalescing window, in milliseconds.
-const UNDO_MAX_DEPTH: usize = 128;
+/// The undo history depth applied when the persisted preference
+/// (`undo_max_depth` in `hirari-ui/project-path.json`, round-15 P3-12)
+/// is missing or unparsable, and its coalescing window in milliseconds.
+/// The [8, 1024] clamp bounds are mirrored from
+/// `hirari-ui`'s `ui_shared::preferences` (the bridge must not depend
+/// on the UI crate — the same mirror `plugin_catalog_discovery` keeps
+/// for the settings-file path): the floor keeps a hand-edited 0/1 from
+/// gutting undo, the ceiling bounds the native callback contexts the
+/// history retains per entry.
+const UNDO_MAX_DEPTH_DEFAULT: usize = 128;
+const UNDO_MAX_DEPTH_MIN: usize = 8;
+const UNDO_MAX_DEPTH_MAX: usize = 1024;
 const UNDO_COALESCE_MS: u64 = 300;
+
+/// The applied undo depth for a raw persisted value: missing → the
+/// historical 128, anything else clamped into [8, 1024].
+fn clamp_persisted_undo_max_depth(value: Option<u64>) -> usize {
+    value.map_or(UNDO_MAX_DEPTH_DEFAULT, |value| {
+        value.clamp(UNDO_MAX_DEPTH_MIN as u64, UNDO_MAX_DEPTH_MAX as u64) as usize
+    })
+}
+
+/// The settings document the UI persists preferences into
+/// (`ui_shared::preferences`): `$HIRARI_CONFIG_DIR`, then
+/// `$XDG_CONFIG_HOME`, then `$APPDATA`, then `$HOME/.config`, each with
+/// `hirari-ui/project-path.json` appended. Mirrored EXACTLY from
+/// `plugin_catalog_discovery::persisted_scan_paths_file` (which reads
+/// the same file for `plugin_scan_paths`) because the core bridge must
+/// not depend on the UI crate; read fresh at every engine creation so
+/// a settings edit takes effect on the next engine start.
+fn persisted_settings_file() -> Option<PathBuf> {
+    let config = std::env::var_os("HIRARI_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+            })
+        })?;
+    Some(config.join("hirari-ui").join("project-path.json"))
+}
+
+fn undo_max_depth_from_json(text: &str) -> usize {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return UNDO_MAX_DEPTH_DEFAULT;
+    };
+    clamp_persisted_undo_max_depth(value.get("undo_max_depth").and_then(serde_json::Value::as_u64))
+}
+
+/// The persisted undo depth for a new engine, or the historical
+/// default when the settings file/key is absent or unparsable.
+fn persisted_undo_max_depth() -> usize {
+    let Some(file) = persisted_settings_file() else {
+        return UNDO_MAX_DEPTH_DEFAULT;
+    };
+    match std::fs::read_to_string(file) {
+        Ok(text) => undo_max_depth_from_json(&text),
+        Err(_) => UNDO_MAX_DEPTH_DEFAULT,
+    }
+}
 
 pub const H_TRACK_TABLE: u32 = 0;
 pub const H_INPUT_BLOCKS: u32 = 1;
@@ -92,7 +150,9 @@ fn bind_host(host: *mut c_void, session: *mut EngineSession) {
     if host.is_null() || session.is_null() {
         return;
     }
-    let Ok(mut table) = hosts().lock() else { return };
+    let Ok(mut table) = hosts().lock() else {
+        return;
+    };
     table.insert(host as usize, session as usize);
 }
 
@@ -102,7 +162,9 @@ fn unbind_host(host: *mut c_void, session: *const EngineSession) {
     }
     // Only drop the binding this bag owns: an engine released after a later one
     // took over the same address must not retire the newcomer.
-    let Ok(mut table) = hosts().lock() else { return };
+    let Ok(mut table) = hosts().lock() else {
+        return;
+    };
     if table.get(&(host as usize)) == Some(&(session as usize)) {
         table.remove(&(host as usize));
     }
@@ -219,8 +281,9 @@ impl EngineSession {
         // Binding is advisory: an engine that cannot claim the control thread
         // still renders, exactly as the ignored C++ status did.
         let _ = unsafe { hirari_native_pdc_bind_control_thread(handles[H_PDC as usize]) };
-        handles[H_UNDO as usize] =
-            unsafe { hirari_undo_manager_create(UNDO_MAX_DEPTH, UNDO_COALESCE_MS) };
+        handles[H_UNDO as usize] = unsafe {
+            hirari_undo_manager_create(persisted_undo_max_depth(), UNDO_COALESCE_MS)
+        };
         handles[H_TEMPO as usize] = unsafe { hirari_tempo_map_create() };
         handles[H_MPE_MANAGER as usize] = unsafe { hirari_mpe_manager_create() };
         handles[H_ROUTING as usize] = unsafe { hirari_routing_engine_create() };
@@ -343,7 +406,10 @@ fn session(state: *mut c_void) -> Option<&'static mut EngineSession> {
 /// without asking the engine to translate the request. `tracks_mutex` is the
 /// address of the engine's own graph lock, or null for a bag with no engine.
 #[no_mangle]
-pub extern "C" fn hirari_engine_session_create(host: *mut c_void, tracks_mutex: *mut c_void) -> *mut c_void {
+pub extern "C" fn hirari_engine_session_create(
+    host: *mut c_void,
+    tracks_mutex: *mut c_void,
+) -> *mut c_void {
     let mut session = Box::new(EngineSession::new(tracks_mutex));
     session.host = host;
     let pointer = Box::into_raw(session);
@@ -384,4 +450,67 @@ pub extern "C" fn hirari_engine_session_destroy(state: *mut c_void) {
     let host = unsafe { (*session).host };
     unbind_host(host, session);
     drop(unsafe { Box::from_raw(session) });
+}
+
+impl crate::HirariCore {
+    /// Applies a new undo history depth to the live engine
+    /// (round-15 P3-12), mirroring sibling preference setters like
+    /// `set_low_latency_mode`: the value is clamped to the persisted
+    /// preference range [8, 1024] and pushed into the undo manager,
+    /// whose trim consults the replaced field on the next record —
+    /// shrinking below the current undo count evicts the oldest
+    /// entries immediately. Returns false when no engine exists
+    /// (`undo_state == 0`); the persisted value still applies at the
+    /// next engine creation via [`persisted_undo_max_depth`].
+    pub fn set_undo_max_depth(&self, depth: usize) -> bool {
+        if self.undo_state == 0 {
+            return false;
+        }
+        let clamped = clamp_persisted_undo_max_depth(Some(depth as u64));
+        unsafe {
+            crate::undo_transaction::hirari_undo_manager_set_max_depth(
+                self.undo_state as *const c_void,
+                clamped,
+            )
+        }
+    }
+
+    /// The undo depth the live engine's history currently trims to,
+    /// or the historical default when no engine exists.
+    pub fn undo_max_depth(&self) -> usize {
+        if self.undo_state == 0 {
+            return UNDO_MAX_DEPTH_DEFAULT;
+        }
+        match unsafe {
+            crate::undo_transaction::hirari_undo_manager_max_depth(
+                self.undo_state as *const c_void,
+            )
+        } {
+            0 => UNDO_MAX_DEPTH_DEFAULT,
+            depth => depth,
+        }
+    }
+}
+
+#[cfg(test)]
+mod undo_depth_preference_tests {
+    use super::{clamp_persisted_undo_max_depth, undo_max_depth_from_json};
+
+    #[test]
+    fn persisted_depth_defaults_and_clamps() {
+        // Missing key / unparsable document keep the historical 128
+        // (the value every engine created before P3-12 used).
+        assert_eq!(undo_max_depth_from_json("{}"), 128);
+        assert_eq!(undo_max_depth_from_json("not json"), 128);
+        assert_eq!(undo_max_depth_from_json("{\"undo_max_depth\":\"deep\"}"), 128);
+        assert_eq!(undo_max_depth_from_json("{\"undo_max_depth\":-5}"), 128);
+        // In-range values pass through; out-of-range saturate.
+        assert_eq!(undo_max_depth_from_json("{\"undo_max_depth\":64}"), 64);
+        assert_eq!(undo_max_depth_from_json("{\"undo_max_depth\":0}"), 8);
+        assert_eq!(undo_max_depth_from_json("{\"undo_max_depth\":1}"), 8);
+        assert_eq!(undo_max_depth_from_json("{\"undo_max_depth\":99999}"), 1024);
+        assert_eq!(clamp_persisted_undo_max_depth(None), 128);
+        assert_eq!(clamp_persisted_undo_max_depth(Some(8)), 8);
+        assert_eq!(clamp_persisted_undo_max_depth(Some(1024)), 1024);
+    }
 }

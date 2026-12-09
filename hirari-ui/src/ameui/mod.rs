@@ -1554,6 +1554,18 @@ pub struct HirariAmeApp {
     tick: u64,
     /// Next wall-clock instant the poll should write the session autosave.
     autosave_due: Cell<std::time::Instant>,
+    /// Persisted timed-autosave interval in seconds (0 = off), mirrored
+    /// from `ui_shared::preferences` at startup like `focus_mode` /
+    /// `mixer_show_hidden` and moved only by the settings card after a
+    /// successful persist-first store (round-15 P3-12). The poll reads
+    /// this mirror instead of touching the settings file per tick.
+    autosave_interval_secs: State<u64>,
+    /// Persisted undo history depth (entries), mirrored from
+    /// `ui_shared::preferences` at startup and moved only by the
+    /// settings card after a successful persist-first store plus live
+    /// engine apply (round-15 P3-12). The engine also reads the same
+    /// key at creation, so the mirror and a fresh engine agree.
+    undo_max_depth: State<usize>,
     /// Path surfaced once when a previous session's autosave was preserved.
     recovery_notice: Option<std::path::PathBuf>,
     /// Newest crash report from previous sessions, surfaced once at startup.
@@ -1569,10 +1581,13 @@ pub struct HirariAmeApp {
     about_open: State<bool>,
 }
 
-/// Session autosave cadence. The autosave is atomic (`save_project` writes
-/// through the same transactional path as a manual save) and cheap compared
-/// to playback, so the poll can afford it on the UI thread.
-const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+// Session autosave cadence (round-15 P3-12) is the persisted
+// `autosave_interval_secs` preference (`ui_shared::preferences`,
+// default 300s, 0 = off), mirrored into `autosave_interval_secs` state
+// at startup and read by `poll_autosave`. The autosave is atomic
+// (`save_project` writes through the same transactional path as a
+// manual save) and cheap compared to playback, so the poll can afford
+// it on the UI thread.
 
 // Tests must never race the machine's physical audio device; the bridge
 // honors cfg!(test) the same way for its own unit tests.
@@ -1641,6 +1656,13 @@ pub fn create_app(
             None
         }
     });
+    // Round-15 P3-12 persisted mirrors: the engine already read the
+    // undo depth from the same file at creation; the autosave due
+    // instant starts one interval out (immediately past-due when off,
+    // where the poll's interval gate keeps it inert until re-enabled).
+    let initial_autosave_interval_secs =
+        crate::ui_shared::preferences::load_autosave_interval_secs();
+    let initial_undo_max_depth = crate::ui_shared::preferences::load_undo_max_depth();
     let app = HirariAmeApp {
         core,
         plots: PlotFrameStore::default(),
@@ -2008,7 +2030,12 @@ pub fn create_app(
         midi_retrospective: Rc::new(std::cell::RefCell::new(VecDeque::new())),
         midi_insert_pending: Rc::new(std::cell::RefCell::new(None)),
         tick: 0,
-        autosave_due: Cell::new(std::time::Instant::now() + AUTOSAVE_INTERVAL),
+        autosave_due: Cell::new(
+            std::time::Instant::now()
+                + std::time::Duration::from_secs(initial_autosave_interval_secs),
+        ),
+        autosave_interval_secs: context.state(initial_autosave_interval_secs),
+        undo_max_depth: context.state(initial_undo_max_depth),
         recovery_notice,
         crash_notice,
         recovery_seen: Cell::new(false),

@@ -271,6 +271,20 @@ impl UndoHistoryState {
         }
     }
 
+    /// Applies a new depth live (round-15 P3-12): the field `trim_undo`
+    /// consults on every record, so replacing it takes effect on the
+    /// next recorded entry without rebuilding the manager. Shrinking
+    /// trims immediately; growing only raises the ceiling. The floor
+    /// stays the manager's own `.max(1)` — the persisted-preference
+    /// range (8..=1024) is enforced by the callers that clamp user
+    /// input, not here, so internal/tests depths below 8 keep working.
+    /// Note the redo stack is intentionally not trimmed, matching the
+    /// record-time policy (only fresh undo entries evict).
+    fn set_max_depth(&mut self, max_depth: usize) {
+        self.max_depth = max_depth.max(1);
+        self.trim_undo();
+    }
+
     fn begin_transaction(&mut self, name: String) {
         self.transaction = Some((
             if name.is_empty() { "transaction".to_owned() } else { name },
@@ -819,6 +833,37 @@ pub unsafe extern "C" fn hirari_undo_manager_undo_count(
     state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).undo.len()
 }
 
+/// Applies a new undo depth to a live manager (round-15 P3-12):
+/// replaces the field `trim_undo` consults and trims immediately when
+/// shrinking, then releases the native callback contexts of evicted
+/// entries (pending callbacks stay retained, as after recording).
+/// Returns false only for a null handle; the `.max(1)` floor inside
+/// keeps a 0 from disabling history entirely.
+///
+/// # Safety
+/// `state` must be a live undo-manager handle.
+pub(crate) unsafe fn hirari_undo_manager_set_max_depth(
+    state: *const std::ffi::c_void,
+    max_depth: usize,
+) -> bool {
+    let Some(state) = (unsafe { undo_state(state) }) else { return false; };
+    let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.set_max_depth(max_depth);
+    state.cleanup_native_callbacks();
+    true
+}
+
+/// The depth a live manager currently trims to, or 0 for a null handle
+/// (callers substitute their own default; a live manager is always ≥ 1
+/// by construction).
+///
+/// # Safety
+/// `state` must be a live undo-manager handle.
+pub(crate) unsafe fn hirari_undo_manager_max_depth(state: *const std::ffi::c_void) -> usize {
+    let Some(state) = (unsafe { undo_state(state) }) else { return 0; };
+    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).max_depth
+}
+
 /// Stable identity of the next undo/redo entry, or zero for an empty stack.
 /// Unlike depth, this does not repeat after redo invalidation or ring eviction.
 #[no_mangle]
@@ -1077,8 +1122,10 @@ mod tests {
         hirari_undo_manager_invoke_native_callback,
         hirari_undo_manager_live_callback_count, hirari_undo_manager_live_entry_ids_copy, hirari_undo_manager_record,
         hirari_undo_manager_record_with_entry_id, hirari_undo_manager_register_native_callback,
-        hirari_undo_manager_restore, hirari_undo_manager_snapshot, hirari_undo_manager_top_entry_id,
-        hirari_undo_manager_transaction_active, hirari_undo_manager_undo_count,
+        hirari_undo_manager_max_depth, hirari_undo_manager_restore,
+        hirari_undo_manager_set_max_depth, hirari_undo_manager_snapshot,
+        hirari_undo_manager_top_entry_id, hirari_undo_manager_transaction_active,
+        hirari_undo_manager_undo_count,
     };
 
     unsafe extern "C" fn count_callback(context: *mut std::ffi::c_void) {
@@ -1342,6 +1389,71 @@ mod tests {
             record(state, "two", 7, 8, 30, false);
             assert_eq!(hirari_undo_manager_undo_count(state), 1);
             assert_eq!(hirari_undo_manager_live_callback_count(state), 2);
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn creation_depth_trims_oldest_when_exceeded() {
+        // Round-15 P3-12: a manager created at a small depth keeps only
+        // the newest N entries; the oldest is evicted first.
+        unsafe {
+            let state = hirari_undo_manager_create(3, 300);
+            record(state, "one", 1, 2, 10, false);
+            record(state, "two", 3, 4, 20, false);
+            record(state, "three", 5, 6, 30, false);
+            record(state, "four", 7, 8, 40, false);
+            assert_eq!(hirari_undo_manager_undo_count(state), 3);
+            let listing = hirari_undo_manager_history_listing(state).expect("live manager");
+            assert_eq!(
+                listing.entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+                vec!["two", "three", "four"],
+                "the oldest entry (one) is the one trimmed"
+            );
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn live_set_max_depth_shrinks_grows_and_floors() {
+        // Round-15 P3-12: the persisted-preference setter applies to a
+        // live manager — shrinking trims immediately, growing raises
+        // the ceiling for later records, and 0 floors to 1 rather than
+        // disabling history.
+        unsafe {
+            let state = hirari_undo_manager_create(128, 300);
+            record(state, "one", 1, 2, 10, false);
+            record(state, "two", 3, 4, 20, false);
+            record(state, "three", 5, 6, 30, false);
+            record(state, "four", 7, 8, 40, false);
+            assert_eq!(hirari_undo_manager_max_depth(state), 128);
+
+            assert!(hirari_undo_manager_set_max_depth(state, 2));
+            assert_eq!(hirari_undo_manager_max_depth(state), 2);
+            assert_eq!(hirari_undo_manager_undo_count(state), 2);
+            let listing = hirari_undo_manager_history_listing(state).expect("live manager");
+            assert_eq!(
+                listing.entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+                vec!["three", "four"]
+            );
+
+            // Growing does not resurrect evicted entries, but later
+            // records may now accumulate past the old ceiling.
+            assert!(hirari_undo_manager_set_max_depth(state, 4));
+            record(state, "five", 9, 10, 50, false);
+            record(state, "six", 11, 12, 60, false);
+            assert_eq!(hirari_undo_manager_undo_count(state), 4);
+
+            // The manager floor: 0 becomes 1, keeping the newest entry.
+            assert!(hirari_undo_manager_set_max_depth(state, 0));
+            assert_eq!(hirari_undo_manager_max_depth(state), 1);
+            assert_eq!(hirari_undo_manager_undo_count(state), 1);
+            let listing = hirari_undo_manager_history_listing(state).expect("live manager");
+            assert_eq!(listing.entries[0].name, "six");
+
+            // A null handle reports failure / 0 instead of applying.
+            assert!(!hirari_undo_manager_set_max_depth(std::ptr::null(), 8));
+            assert_eq!(hirari_undo_manager_max_depth(std::ptr::null()), 0);
             hirari_undo_manager_destroy(state);
         }
     }

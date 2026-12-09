@@ -1040,6 +1040,15 @@ impl HirariAmeApp {
     }
 }
 
+/// Whether a poll tick may attempt the timed autosave (round-15
+/// P3-12): always false while the persisted interval is `0` (off),
+/// otherwise true once `now` reaches the scheduled due instant.
+/// Extracted as a pure function so the gating — including the
+/// disabled case — is testable without an app or a clock race.
+fn autosave_poll_due(interval_secs: u64, now: std::time::Instant, due: std::time::Instant) -> bool {
+    interval_secs > 0 && now >= due
+}
+
 impl HirariAmeApp {
     /// Timed session autosave. The autosave targets a fixed file next
     /// to the crash/log directory, so after a crash the user has one
@@ -1048,9 +1057,23 @@ impl HirariAmeApp {
     /// The due instant only advances when a write is actually
     /// attempted; while an export is busy it is reset to now so the
     /// next tick retries instead of waiting a full interval.
+    ///
+    /// Round-15 P3-12: the interval is the persisted preference
+    /// (`autosave_interval_secs`, mirrored into `autosave_interval`
+    /// state at startup and by the settings card), replacing the
+    /// hardcoded 300s. `0` disables the timed write entirely — no
+    /// new autosave is produced, so edits made while disabled have
+    /// no crash recovery (the card says so); an autosave file left
+    /// by an earlier enabled session is still rotated/recovered at
+    /// the next startup, untouched by this switch. A changed
+    /// interval takes effect at the next scheduling point: the
+    /// already-scheduled due instant stands, and the write after it
+    /// schedules with the new interval (enabling from off writes on
+    /// the next poll when dirty, since the due instant is past).
     fn poll_autosave(&self, core: &HirariCore) {
+        let interval_secs = self.autosave_interval_secs.get();
         let now = std::time::Instant::now();
-        if now < self.autosave_due.get() {
+        if !autosave_poll_due(interval_secs, now, self.autosave_due.get()) {
             return;
         }
         if self.audio_export_busy() {
@@ -1847,6 +1870,43 @@ mod peak_hold_tests {
             parse_audio_routes(r#"[{"send":true,"gain":0.5}]"#).expect("fixture must parse");
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0]["send"], true);
+    }
+}
+
+#[cfg(test)]
+mod autosave_gating_tests {
+    use super::autosave_poll_due;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn disabled_interval_never_due_even_when_past_due() {
+        // Round-15 P3-12: interval 0 (off) gates every poll tick,
+        // regardless of how far past the due instant we are.
+        let now = Instant::now();
+        let past_due = now - Duration::from_secs(3600);
+        assert!(!autosave_poll_due(0, now, past_due));
+        assert!(!autosave_poll_due(0, now, now));
+    }
+
+    #[test]
+    fn enabled_interval_is_due_only_at_or_after_due_instant() {
+        let now = Instant::now();
+        // Any enabled interval (floor 15s through the 3600s ceiling)
+        // behaves identically at the gate; the value only schedules
+        // the NEXT due after a write.
+        for interval_secs in [15u64, 300, 3600] {
+            assert!(autosave_poll_due(
+                interval_secs,
+                now,
+                now - Duration::from_secs(1)
+            ));
+            assert!(autosave_poll_due(interval_secs, now, now));
+            assert!(!autosave_poll_due(
+                interval_secs,
+                now,
+                now + Duration::from_secs(1)
+            ));
+        }
     }
 }
 

@@ -23,6 +23,20 @@ struct Preferences {
     /// `HIRARI_PLUGIN_PATHS` (`plugin_catalog_discovery::roots`).
     #[serde(default)]
     plugin_scan_paths: Vec<String>,
+    /// Undo history depth (entries retained on the undo stack). Kept as
+    /// raw `Option<u64>` so a missing key stays distinguishable from a
+    /// stored 0; every read goes through [`clamp_undo_max_depth`]. The
+    /// engine reads the same key core-side at engine creation
+    /// (`engine_session::persisted_undo_max_depth`), mirroring the
+    /// plugin-scan-paths precedent; the settings card also applies it
+    /// live through `HirariCore::set_undo_max_depth`.
+    #[serde(default)]
+    undo_max_depth: Option<u64>,
+    /// Timed-autosave interval in seconds; `0` means the timed autosave
+    /// is off. `Option` for the same missing-vs-zero reason as above —
+    /// a missing key means the 300s default, a stored `0` means off.
+    #[serde(default)]
+    autosave_interval_secs: Option<u64>,
 }
 
 impl Default for Preferences {
@@ -31,7 +45,50 @@ impl Default for Preferences {
             focus_mode: false,
             mixer_show_hidden: false,
             plugin_scan_paths: Vec::new(),
+            undo_max_depth: None,
+            autosave_interval_secs: None,
         }
+    }
+}
+
+/// Undo-depth bounds (round-15 P3-12). The default keeps the historical
+/// `UNDO_MAX_DEPTH = 128`. The floor of 8 stops a hand-edited or corrupt
+/// `0`/`1` from silently gutting undo (the undo manager itself still
+/// accepts any depth ≥ 1 for its internal callers/tests); the ceiling of
+/// 1024 bounds the native callback contexts the history retains (two per
+/// entry, more per transaction) — memory the trim tracks by count only,
+/// never by bytes, so an unbounded count is the one unbounded resource.
+/// Mirrored core-side in `engine_session` (the bridge must not depend on
+/// this crate, same as the scan-path file resolution mirror).
+pub(crate) const UNDO_MAX_DEPTH_DEFAULT: usize = 128;
+pub(crate) const UNDO_MAX_DEPTH_MIN: usize = 8;
+pub(crate) const UNDO_MAX_DEPTH_MAX: usize = 1024;
+
+/// Autosave-interval bounds (round-15 P3-12). Default 300s keeps the
+/// historical `AUTOSAVE_INTERVAL`. `0` disables the timed autosave. The
+/// enabled floor of 15s keeps a hand-edited tiny value from making the
+/// poll write the whole project file several times a minute; the ceiling
+/// of 3600s (1h) keeps "enabled" meaningfully crash-protective.
+pub(crate) const AUTOSAVE_INTERVAL_SECS_DEFAULT: u64 = 300;
+pub(crate) const AUTOSAVE_INTERVAL_SECS_MIN: u64 = 15;
+pub(crate) const AUTOSAVE_INTERVAL_SECS_MAX: u64 = 3600;
+
+/// The applied undo depth for a raw stored value: missing → default,
+/// anything else clamped into `8..=1024` (in the `u64` domain first, so
+/// an absurd hand-edited value saturates instead of wrapping `usize`).
+pub(crate) fn clamp_undo_max_depth(value: Option<u64>) -> usize {
+    value.map_or(UNDO_MAX_DEPTH_DEFAULT, |value| {
+        value.clamp(UNDO_MAX_DEPTH_MIN as u64, UNDO_MAX_DEPTH_MAX as u64) as usize
+    })
+}
+
+/// The applied autosave interval seconds for a raw stored value:
+/// missing → 300, stored `0` → off, otherwise clamped into `15..=3600`.
+pub(crate) fn clamp_autosave_interval_secs(value: Option<u64>) -> u64 {
+    match value {
+        None => AUTOSAVE_INTERVAL_SECS_DEFAULT,
+        Some(0) => 0,
+        Some(value) => value.clamp(AUTOSAVE_INTERVAL_SECS_MIN, AUTOSAVE_INTERVAL_SECS_MAX),
     }
 }
 
@@ -135,6 +192,21 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
         path,
         "plugin_scan_paths",
         &serde_json::json!(normalize_plugin_scan_paths(&preferences.plugin_scan_paths)),
+    )?;
+    // The depth/interval keys are always written normalized (clamped),
+    // so a hand-edited out-of-range value the user last stored through
+    // any toggle lands back in range instead of round-tripping raw.
+    merge_key(
+        path,
+        "undo_max_depth",
+        &serde_json::json!(clamp_undo_max_depth(preferences.undo_max_depth) as u64),
+    )?;
+    merge_key(
+        path,
+        "autosave_interval_secs",
+        &serde_json::json!(clamp_autosave_interval_secs(
+            preferences.autosave_interval_secs
+        )),
     )
 }
 
@@ -205,6 +277,37 @@ pub(crate) fn store_plugin_scan_paths(paths: &[String]) -> std::io::Result<()> {
     store(&preferences)
 }
 
+pub(crate) fn load_undo_max_depth() -> usize {
+    clamp_undo_max_depth(load().undo_max_depth)
+}
+
+/// Timed-autosave interval in seconds (`0` = off); see
+/// [`clamp_autosave_interval_secs`] for the missing/clamp rules.
+pub(crate) fn load_autosave_interval_secs() -> u64 {
+    clamp_autosave_interval_secs(load().autosave_interval_secs)
+}
+
+/// Persist-first like the toggles above, but reports the clamped value
+/// actually stored so the settings card mirrors (and applies live to
+/// the engine) exactly what a restart would read back.
+pub(crate) fn store_undo_max_depth(depth: usize) -> std::io::Result<usize> {
+    let clamped = clamp_undo_max_depth(Some(depth as u64));
+    let mut preferences = load();
+    preferences.undo_max_depth = Some(clamped as u64);
+    store(&preferences)?;
+    Ok(clamped)
+}
+
+/// Persist-first twin of [`store_undo_max_depth`] for the autosave
+/// interval (`0` = off); reports the clamped value actually stored.
+pub(crate) fn store_autosave_interval_secs(secs: u64) -> std::io::Result<u64> {
+    let clamped = clamp_autosave_interval_secs(Some(secs));
+    let mut preferences = load();
+    preferences.autosave_interval_secs = Some(clamped);
+    store(&preferences)?;
+    Ok(clamped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +346,8 @@ mod tests {
                 focus_mode: true,
                 mixer_show_hidden: true,
                 plugin_scan_paths: vec!["/extra/plugins".to_owned()],
+                undo_max_depth: None,
+                autosave_interval_secs: None,
             },
         )
         .unwrap();
@@ -258,6 +363,10 @@ mod tests {
         assert_eq!(stored["recent_project_paths"][0], "/tmp/example.hirari");
         assert_eq!(stored["audio_library_path"], "/tmp/audio");
         assert_eq!(stored["custom"]["keep"], true);
+        // The depth/interval keys land normalized even from a
+        // `Preferences` that never set them (missing → defaults).
+        assert_eq!(stored["undo_max_depth"], 128);
+        assert_eq!(stored["autosave_interval_secs"], 300);
         assert!(!fs::read_dir(path.parent().unwrap())
             .unwrap()
             .any(|entry| entry
@@ -281,6 +390,8 @@ mod tests {
                 focus_mode: true,
                 mixer_show_hidden: false,
                 plugin_scan_paths: Vec::new(),
+                undo_max_depth: None,
+                autosave_interval_secs: None,
             },
         )
         .unwrap_err();
@@ -302,17 +413,22 @@ mod tests {
                 focus_mode: false,
                 mixer_show_hidden: false,
                 plugin_scan_paths: Vec::new(),
+                undo_max_depth: None,
+                autosave_interval_secs: None,
             }
         );
 
         // Storing one key preserves the other, in both directions (the
         // persist-first toggles load-then-store around exactly this).
+        // The depth/interval keys persist normalized defaults alongside.
         store_at(
             &path,
             &Preferences {
                 focus_mode: true,
                 mixer_show_hidden: false,
                 plugin_scan_paths: Vec::new(),
+                undo_max_depth: None,
+                autosave_interval_secs: None,
             },
         )
         .unwrap();
@@ -325,6 +441,8 @@ mod tests {
                 focus_mode: true,
                 mixer_show_hidden: true,
                 plugin_scan_paths: Vec::new(),
+                undo_max_depth: Some(128),
+                autosave_interval_secs: Some(300),
             }
         );
 
@@ -337,6 +455,8 @@ mod tests {
                 focus_mode: false,
                 mixer_show_hidden: true,
                 plugin_scan_paths: Vec::new(),
+                undo_max_depth: Some(128),
+                autosave_interval_secs: Some(300),
             }
         );
         fs::remove_dir_all(root).unwrap();
@@ -390,6 +510,90 @@ mod tests {
             ]),
             vec!["/a".to_owned()]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn undo_and_autosave_clamps_cover_missing_off_and_out_of_range() {
+        // Missing keys keep the historical defaults (128 / 300s).
+        assert_eq!(clamp_undo_max_depth(None), 128);
+        assert_eq!(clamp_autosave_interval_secs(None), 300);
+        // Undo: below the floor saturates up, above the ceiling down.
+        assert_eq!(clamp_undo_max_depth(Some(0)), 8);
+        assert_eq!(clamp_undo_max_depth(Some(7)), 8);
+        assert_eq!(clamp_undo_max_depth(Some(8)), 8);
+        assert_eq!(clamp_undo_max_depth(Some(128)), 128);
+        assert_eq!(clamp_undo_max_depth(Some(1024)), 1024);
+        assert_eq!(clamp_undo_max_depth(Some(1025)), 1024);
+        assert_eq!(clamp_undo_max_depth(Some(u64::MAX)), 1024);
+        // Autosave: stored 0 is the meaningful "off", other small values
+        // saturate to the enabled floor, huge ones to the ceiling.
+        assert_eq!(clamp_autosave_interval_secs(Some(0)), 0);
+        assert_eq!(clamp_autosave_interval_secs(Some(1)), 15);
+        assert_eq!(clamp_autosave_interval_secs(Some(14)), 15);
+        assert_eq!(clamp_autosave_interval_secs(Some(15)), 15);
+        assert_eq!(clamp_autosave_interval_secs(Some(300)), 300);
+        assert_eq!(clamp_autosave_interval_secs(Some(3600)), 3600);
+        assert_eq!(clamp_autosave_interval_secs(Some(3601)), 3600);
+        assert_eq!(clamp_autosave_interval_secs(Some(u64::MAX)), 3600);
+    }
+
+    #[test]
+    fn undo_and_autosave_round_trip_clamped_without_clobbering_other_keys() {
+        let root = test_directory("undo-autosave");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::json!({
+                "focus_mode": true,
+                "recent_project_paths": ["/tmp/example.hirari"],
+                "undo_max_depth": 4,
+                "autosave_interval_secs": 5
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Hand-edited out-of-range values read back clamped.
+        let loaded = load_at(&path);
+        assert_eq!(clamp_undo_max_depth(loaded.undo_max_depth), 8);
+        assert_eq!(
+            clamp_autosave_interval_secs(loaded.autosave_interval_secs),
+            15
+        );
+
+        // Persist-first store of in-range values preserves unrelated
+        // keys, and a stored 0 autosave survives as "off" (not the
+        // 300s default a missing key would give).
+        let mut preferences = load_at(&path);
+        preferences.undo_max_depth = Some(256);
+        preferences.autosave_interval_secs = Some(0);
+        store_at(&path, &preferences).unwrap();
+        let loaded = load_at(&path);
+        assert_eq!(loaded.undo_max_depth, Some(256));
+        assert_eq!(loaded.autosave_interval_secs, Some(0));
+        assert_eq!(clamp_undo_max_depth(loaded.undo_max_depth), 256);
+        assert_eq!(
+            clamp_autosave_interval_secs(loaded.autosave_interval_secs),
+            0
+        );
+        assert!(loaded.focus_mode);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["recent_project_paths"][0], "/tmp/example.hirari");
+        assert_eq!(stored["undo_max_depth"], 256);
+        assert_eq!(stored["autosave_interval_secs"], 0);
+
+        // Storing an out-of-range depth through `store_at` normalizes
+        // it in the document rather than round-tripping the raw value.
+        preferences.undo_max_depth = Some(1_000_000);
+        preferences.autosave_interval_secs = Some(9_999);
+        store_at(&path, &preferences).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["undo_max_depth"], 1024);
+        assert_eq!(stored["autosave_interval_secs"], 3600);
         fs::remove_dir_all(root).unwrap();
     }
 }
