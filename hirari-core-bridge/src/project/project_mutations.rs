@@ -227,6 +227,7 @@ impl ProjectDocument {
             follow_chord_track: false,
             color: None,
             hidden: false,
+            input_monitor_mode: 0,
             track_delay_samples: 0, volume_automation: Vec::new(), pan_automation: Vec::new(),
             track_delay_automation: Vec::new(), plugin_automation: Vec::new(),
             plugin_types: Vec::new(), plugin_bypasses: Vec::new(),

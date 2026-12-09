@@ -57,6 +57,14 @@ impl HirariCore {
         } else {
             engine.set_loop(false);
         }
+        // Punch points restore unconditionally (including unset/disabled,
+        // which clears a previous project's points), mirroring the cycle
+        // range restore above; samples need no native-id remap.
+        self.restore_punch_points(
+            document.punch_start_sample,
+            document.punch_end_sample,
+            document.punch_enabled,
+        );
         engine.set_metronome_enabled(document.metronome_enabled);
         if !crate::master_edit_host::admit_master_gain(document.master_gain)
             || !engine.set_master_gain(document.master_gain)
@@ -247,6 +255,38 @@ impl HirariCore {
                 )));
             }
         }
+        {
+            // Monitor modes restore into the mirror here; the engine
+            // push happens after the audio-input assignments below so
+            // each track's focus pair can follow its assignment.
+            let mut modes: Vec<crate::project_contracts::TrackInputMonitorContract> =
+                Vec::new();
+            for track in &document.tracks {
+                if track.input_monitor_mode
+                    != crate::project_contracts::INPUT_MONITOR_MODE_AUTO
+                {
+                    let native_id = *native_track_ids.get(&track.id).ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!(
+                            "input monitor mode references an unknown track"
+                        ))
+                    })?;
+                    modes.push(crate::project_contracts::TrackInputMonitorContract {
+                        track_id: native_id,
+                        input_monitor_mode: track.input_monitor_mode,
+                    });
+                }
+            }
+            let modes_json = serde_json::to_string(&modes).map_err(|error| {
+                rollback_error(anyhow::anyhow!(
+                    "input monitor mode snapshot serialization failed: {error}"
+                ))
+            })?;
+            if !self.restore_input_monitor_modes_json(&modes_json) {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded project contains invalid input monitor mode state"
+                )));
+            }
+        }
         *self
             .midi_events
             .lock()
@@ -314,6 +354,7 @@ impl HirariCore {
                 "loaded project contains invalid audio input assignments"
             )));
         }
+        self.push_input_monitor_modes_to_engine();
 
         let mut loaded_stacks = document.track_stacks.clone();
         for stack in &mut loaded_stacks {

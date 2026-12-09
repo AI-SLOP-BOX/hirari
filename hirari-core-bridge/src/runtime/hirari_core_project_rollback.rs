@@ -334,6 +334,14 @@ impl HirariCore {
             anyhow::bail!("failed to restore cycle range during project rollback");
         }
         engine.set_loop(state.document.cycle_enabled);
+        // The rollback document was built through the save overlay, so it
+        // carries the outgoing punch points; restore them verbatim next
+        // to the cycle range above.
+        self.restore_punch_points(
+            state.document.punch_start_sample,
+            state.document.punch_end_sample,
+            state.document.punch_enabled,
+        );
         engine.set_metronome_enabled(state.document.metronome_enabled);
         if !crate::master_edit_host::admit_master_gain(state.document.master_gain)
             || !engine.set_master_gain(state.document.master_gain)
@@ -432,6 +440,31 @@ impl HirariCore {
                 anyhow::bail!("failed to restore track visual state during project rollback");
             }
         }
+        {
+            // Same verbatim restore as visuals above (no remap): the
+            // capture document's monitor modes become the mirror rows;
+            // the engine push happens after the assignments restore.
+            let modes: Vec<crate::project_contracts::TrackInputMonitorContract> = state
+                .document
+                .tracks
+                .iter()
+                .filter(|track| {
+                    track.input_monitor_mode
+                        != crate::project_contracts::INPUT_MONITOR_MODE_AUTO
+                })
+                .map(|track| crate::project_contracts::TrackInputMonitorContract {
+                    track_id: track.id,
+                    input_monitor_mode: track.input_monitor_mode,
+                })
+                .collect();
+            let modes_json = serde_json::to_string(&modes)
+                .map_err(|_| anyhow::anyhow!("input monitor mode rollback state is malformed"))?;
+            if !self.restore_input_monitor_modes_json(&modes_json) {
+                anyhow::bail!(
+                    "failed to restore input monitor mode state during project rollback"
+                );
+            }
+        }
         *self
             .chord_history
             .lock()
@@ -457,6 +490,7 @@ impl HirariCore {
         ) {
             anyhow::bail!("failed to restore audio input assignments during project rollback");
         }
+        self.push_input_monitor_modes_to_engine();
         let patterns_json = serde_json::to_string(&state.document.step_sequencer_patterns)
             .map_err(|_| anyhow::anyhow!("step-sequencer rollback state is malformed"))?;
         if !self.set_step_sequencer_patterns_json(&patterns_json) {

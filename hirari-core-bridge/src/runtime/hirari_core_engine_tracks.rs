@@ -483,6 +483,9 @@ impl HirariCore {
         if let Ok(mut visuals) = self.track_visuals.lock() {
             visuals.retain(|row| row.track_id != id);
         }
+        if let Ok(mut modes) = self.input_monitor_modes.lock() {
+            modes.retain(|row| row.track_id != id);
+        }
         let mut detached_cues = Vec::new();
         let mut restore_main_monitor = false;
         if let Ok(mut control_room) = self.control_room.lock() {
@@ -886,6 +889,9 @@ impl HirariCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *session = None;
+        // Punch locators are project-scoped like the cycle range the
+        // native reset clears; a new project must not inherit them.
+        self.restore_punch_points(None, None, false);
         let mut chords = self.chord_track.lock_recover();
         chords.clear();
         let mut history = self
@@ -984,6 +990,8 @@ impl HirariCore {
         followers.clear();
         let mut visuals = self.track_visuals.lock_recover();
         visuals.clear();
+        let mut modes = self.input_monitor_modes.lock_recover();
+        modes.clear();
         self.reset_markers();
     }
     pub fn duplicate_track(&self, id: u32) -> u32 {

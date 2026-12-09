@@ -162,6 +162,23 @@ impl ProjectDocument {
         {
             bail!("project cycle range is invalid");
         }
+        // Punch points are independent locators: either point may be unset
+        // (a draft locator while punch is off), but a set pair must be
+        // ordered and non-empty — the recording session's punch window
+        // rejects an empty or inverted pair — and an enabled punch needs
+        // both points.
+        if let (Some(punch_start), Some(punch_end)) =
+            (self.punch_start_sample, self.punch_end_sample)
+        {
+            if punch_end <= punch_start {
+                bail!("project punch range is invalid");
+            }
+        }
+        if self.punch_enabled
+            && (self.punch_start_sample.is_none() || self.punch_end_sample.is_none())
+        {
+            bail!("project punch range is invalid");
+        }
         for vocal in &self.openutau_vocals {
             crate::openutau::validate_source(&vocal.source_path)
                 .map_err(|error| anyhow::anyhow!(error))?;
@@ -678,6 +695,12 @@ impl ProjectDocument {
                 .is_some_and(|color| color > crate::project_contracts::MAX_TRACK_COLOR)
             {
                 bail!("track {} contains an invalid color", track.id);
+            }
+            // Same fail-closed bound at admission: the setter and the
+            // mirror restore refuse modes above Off, so a document
+            // carrying one must not save and then fail to reload.
+            if track.input_monitor_mode > crate::project_contracts::INPUT_MONITOR_MODE_OFF {
+                bail!("track {} contains an invalid input monitor mode", track.id);
             }
             Self::native_track_type_code(&track.track_type)?;
         }

@@ -17,6 +17,10 @@ use crate::engine_input_block::{hirari_input_blocks_clear_focus, hirari_input_bl
 use crate::engine_session::{handle_of_host, H_INPUT_BLOCKS, H_MACRO_CONTROL, H_MIDI_LEARN, H_UNDO};
 use crate::plugin_edit_host::commit_closures;
 use crate::track_name_store::MAX_TRACK_NAME_BYTES;
+use crate::track_runtime::{
+    hirari_track_runtime_input_monitor_mode, hirari_track_runtime_set_input_monitor_mode,
+    INPUT_MONITOR_IN, INPUT_MONITOR_OFF,
+};
 use crate::track_session::{self, TrackSession};
 
 /// Matches the engine's per-input channel addressing limit.
@@ -132,8 +136,44 @@ fn replay_name(host: *mut c_void, track_id: u32, name: &[u8]) {
     }
 }
 
+/// The stored tri-state mode of one track, read under the tracks lock from
+/// its realtime runtime (`None` when the engine has no such track). Each
+/// call locks separately; no track pointer escapes the lock.
+fn stored_input_monitor_mode(host: *mut c_void, track_id: u32) -> Option<u32> {
+    let guard = track_session::GraphLock::acquire(host)?;
+    let track = unsafe { track_session::find(guard.host(), track_id) };
+    if track.is_null() {
+        return None;
+    }
+    let runtime = unsafe { track_session::storage(track, track_session::STORAGE_RUNTIME) };
+    if runtime.is_null() {
+        return None;
+    }
+    Some(unsafe { hirari_track_runtime_input_monitor_mode(runtime) })
+}
+
+/// Stores one track's tri-state mode in its realtime runtime under the
+/// tracks lock. False when the track (or its runtime) is not there.
+fn store_input_monitor_mode(host: *mut c_void, track_id: u32, mode: u32) -> bool {
+    let Some(guard) = track_session::GraphLock::acquire(host) else {
+        return false;
+    };
+    let track = unsafe { track_session::find(guard.host(), track_id) };
+    if track.is_null() {
+        return false;
+    }
+    let runtime = unsafe { track_session::storage(track, track_session::STORAGE_RUNTIME) };
+    !runtime.is_null() && unsafe { hirari_track_runtime_set_input_monitor_mode(runtime, mode) }
+}
+
 /// Moves the single-input-monitor focus. Enabling requires the track to exist;
 /// disabling is always accepted, matching the engine's previous contract.
+///
+/// The bool form is the legacy twin of the tri-state setter below: enabling
+/// stores mode In (1), disabling stores Off (2) on the track when it exists,
+/// so the engine getter stays truthful for legacy callers too. Enabling
+/// still requires a distinct channel pair (the focus store refuses one
+/// channel twice), and a refused enable leaves the stored mode untouched.
 ///
 /// # Safety
 /// `host` must be an engine host pointer whose session bag is still live.
@@ -151,24 +191,93 @@ pub unsafe extern "C" fn hirari_control_edit_set_input_monitor(
     let blocks = input_blocks(host);
     if !enabled {
         unsafe { hirari_input_blocks_clear_focus(blocks, track_id) };
+        // Best effort: a gone track has no runtime to remember Off in, and
+        // disabling was always accepted regardless.
+        let _ = store_input_monitor_mode(host, track_id, INPUT_MONITOR_OFF);
         return true;
     }
     // Enabling another track moves the focus without touching record-arm state,
     // but only once the track is there to receive it.
-    let found = {
-        let guard = match track_session::GraphLock::acquire(host) {
-            Some(guard) => guard,
-            None => return false,
-        };
-        let found = !unsafe { track_session::find(guard.host(), track_id) }.is_null();
-        drop(guard);
-        found
-    };
-    if !found {
+    if stored_input_monitor_mode(host, track_id).is_none() {
         return false;
     }
-    unsafe { hirari_input_blocks_set_focus(blocks, track_id, left_channel, right_channel) }
+    if !unsafe { hirari_input_blocks_set_focus(blocks, track_id, left_channel, right_channel) } {
+        return false;
+    }
+    store_input_monitor_mode(host, track_id, INPUT_MONITOR_IN)
 }
+
+/// Stores one track's input-monitor mode (0=Auto, 1=In, 2=Off) in its
+/// realtime runtime and moves the single-input-monitor focus to match:
+/// Off clears the focus (only when this track holds it), Auto/In point
+/// the focus at the track's channel pair. The track must exist for
+/// every mode — unlike the legacy bool setter, whose disable-always-
+/// accepted contract is preserved above. A mono pair (`left == right`)
+/// still stores the mode but cannot take the focus, matching the focus
+/// store's stereo-pair requirement.
+///
+/// # Safety
+/// `host` must be an engine host pointer whose session bag is still live.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_control_edit_set_input_monitor_mode(
+    host: *mut c_void,
+    track_id: u32,
+    mode: u32,
+    left_channel: u32,
+    right_channel: u32,
+) -> bool {
+    if mode > INPUT_MONITOR_OFF
+        || !valid_monitor_channels(left_channel, right_channel)
+        || !track_session::is_live(host)
+    {
+        return false;
+    }
+    let Some(previous) = stored_input_monitor_mode(host, track_id) else {
+        return false;
+    };
+    if !store_input_monitor_mode(host, track_id, mode) {
+        return false;
+    }
+    let blocks = input_blocks(host);
+    if mode == INPUT_MONITOR_OFF {
+        unsafe { hirari_input_blocks_clear_focus(blocks, track_id) };
+        return true;
+    }
+    if left_channel == right_channel {
+        return true;
+    }
+    if unsafe { hirari_input_blocks_set_focus(blocks, track_id, left_channel, right_channel) } {
+        return true;
+    }
+    // The focus refused the pair: put the previous mode back so a failed
+    // write never half-applies.
+    let _ = store_input_monitor_mode(host, track_id, previous);
+    false
+}
+
+/// Reads one track's stored input-monitor mode into `mode_out`. False
+/// (and `mode_out` untouched) when the track is missing, so callers can
+/// tell "no such track" apart from a stored Auto (0).
+///
+/// # Safety
+/// `host` must be an engine host pointer whose session bag is still live
+/// and `mode_out` must be writable or null.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_control_edit_get_input_monitor_mode(
+    host: *mut c_void,
+    track_id: u32,
+    mode_out: *mut u32,
+) -> bool {
+    if mode_out.is_null() || !track_session::is_live(host) {
+        return false;
+    }
+    let Some(mode) = stored_input_monitor_mode(host, track_id) else {
+        return false;
+    };
+    unsafe { *mode_out = mode };
+    true
+}
+
 
 /// Sets a macro value. Non-finite values are ignored without touching the
 /// engine, as before.

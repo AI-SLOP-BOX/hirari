@@ -55,15 +55,270 @@ impl HirariCore {
     }
 
     pub fn set_track_input_monitor(&self, tid: u32, enabled: bool) -> bool {
-        self.engine_opt()
-            .is_some_and(|e| e.set_track_input_monitor(tid, enabled))
+        let applied = self
+            .engine_opt()
+            .is_some_and(|e| e.set_track_input_monitor(tid, enabled));
+        if applied {
+            self.sync_input_monitor_mirror(
+                tid,
+                if enabled {
+                    crate::project_contracts::INPUT_MONITOR_MODE_IN
+                } else {
+                    crate::project_contracts::INPUT_MONITOR_MODE_OFF
+                },
+            );
+        }
+        applied
     }
 
     pub fn set_track_input_monitor_channels(
         &self, tid: u32, enabled: bool, left: u32, right: u32,
     ) -> bool {
-        left < 32 && right < 32 && self.engine_opt()
-            .is_some_and(|e| e.set_track_input_monitor_channels(tid, enabled, left, right))
+        let applied = left < 32
+            && right < 32
+            && self
+                .engine_opt()
+                .is_some_and(|e| e.set_track_input_monitor_channels(tid, enabled, left, right));
+        if applied {
+            self.sync_input_monitor_mirror(
+                tid,
+                if enabled {
+                    crate::project_contracts::INPUT_MONITOR_MODE_IN
+                } else {
+                    crate::project_contracts::INPUT_MONITOR_MODE_OFF
+                },
+            );
+        }
+        applied
+    }
+
+    // --- Input-monitor tri-state (Auto/In/Off) ---
+    //
+    // The engine runtime (`TrackRuntime::input_monitor_mode`) is the
+    // live truth: `track_input_monitor_mode` reads it and the inspector
+    // displays it, so switching tracks can never reset the display to
+    // Auto. The sorted mirror table below carries the same modes for
+    // document persistence (mirroring `TrackVisualContract`): save
+    // overlays it onto document tracks, load/rollback restore it with
+    // native-id remapping and push it back into the engine. Only
+    // non-Auto modes get a row; no row means Auto. The legacy bool
+    // setters above sync here too (enable = In, disable = Off) so every
+    // bridge write path keeps the mirror truthful.
+
+    fn input_monitor_track_exists(&self, track_id: u32) -> bool {
+        if track_id == 0 {
+            return false;
+        }
+        let Ok(layout) =
+            serde_json::from_str::<serde_json::Value>(&self.get_project_layout_json())
+        else {
+            return false;
+        };
+        layout.as_array().is_some_and(|tracks| {
+            tracks.iter().any(|track| {
+                track.get("id").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(track_id))
+            })
+        })
+    }
+
+    fn sync_input_monitor_mirror(&self, track_id: u32, mode: u8) {
+        if track_id == 0 || mode > crate::project_contracts::INPUT_MONITOR_MODE_OFF {
+            return;
+        }
+        let Ok(mut rows) = self.input_monitor_modes.lock() else {
+            return;
+        };
+        rows.retain(|row| row.track_id != track_id);
+        if mode != crate::project_contracts::INPUT_MONITOR_MODE_AUTO {
+            rows.push(crate::project_contracts::TrackInputMonitorContract {
+                track_id,
+                input_monitor_mode: mode,
+            });
+            rows.sort_by_key(|row| row.track_id);
+        }
+    }
+
+    pub fn input_monitor_modes_json(&self) -> String {
+        self.input_monitor_modes
+            .lock()
+            .ok()
+            .and_then(|rows| serde_json::to_string(&*rows).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    /// Restores the monitor-mode table from document tracks at
+    /// load/rollback time. Rows are canonicalized to sorted, unique,
+    /// non-Auto rows.
+    pub fn restore_input_monitor_modes_json(&self, snapshot: &str) -> bool {
+        let Ok(mut rows) =
+            serde_json::from_str::<Vec<crate::project_contracts::TrackInputMonitorContract>>(
+                snapshot,
+            )
+        else {
+            return false;
+        };
+        if rows.len() > 4096 {
+            return false;
+        }
+        let mut ids = HashSet::new();
+        if rows
+            .iter()
+            .any(|row| row.validate().is_err() || !ids.insert(row.track_id))
+        {
+            return false;
+        }
+        rows.retain(|row| {
+            row.input_monitor_mode != crate::project_contracts::INPUT_MONITOR_MODE_AUTO
+        });
+        rows.sort_by_key(|row| row.track_id);
+        let Ok(mut current) = self.input_monitor_modes.lock() else {
+            return false;
+        };
+        *current = rows;
+        true
+    }
+
+    /// Pushes the restored mirror modes into the engine runtimes,
+    /// deriving each track's focus pair from its restored audio-input
+    /// assignment (defaulting to channels 0/1). Used at load and
+    /// rollback, after the mirror and the assignments are restored.
+    /// A track whose engine write is refused keeps its mirror row;
+    /// the next save still records the intended mode.
+    pub(crate) fn push_input_monitor_modes_to_engine(&self) {
+        let Some(engine) = self.engine_opt() else {
+            return;
+        };
+        let Ok(rows) = self.input_monitor_modes.lock() else {
+            return;
+        };
+        let assignments = self.audio_input_assignments();
+        for row in rows.iter() {
+            let channels = assignments
+                .iter()
+                .find(|assignment| assignment.track_id == row.track_id)
+                .map(|assignment| assignment.channels.as_slice());
+            let left = channels.map_or(0, |channels| u32::from(channels[0]));
+            let right = channels.map_or(1, |channels| {
+                u32::from(*channels.get(1).unwrap_or(&channels[0]))
+            });
+            let _ = engine.set_track_input_monitor_mode_channels(
+                row.track_id,
+                u32::from(row.input_monitor_mode),
+                left,
+                right,
+            );
+        }
+    }
+
+    /// The track's live input-monitor mode from the engine runtime
+    /// (0=Auto, 1=In, 2=Off), or `None` when there is no engine/track —
+    /// never a guessed Auto. Falls back to the persistence mirror only
+    /// when no engine answers, so a mode restored at load still reads
+    /// back before the engine push lands.
+    pub fn track_input_monitor_mode(&self, track_id: u32) -> Option<u32> {
+        if let Some(engine) = self.engine_opt() {
+            if let Some(mode) = engine.track_input_monitor_mode(track_id) {
+                return Some(mode);
+            }
+        }
+        if self.engine_opt().is_some() {
+            return None;
+        }
+        self.input_monitor_modes.lock().ok().and_then(|rows| {
+            rows.iter()
+                .find(|row| row.track_id == track_id)
+                .map(|row| u32::from(row.input_monitor_mode))
+        })
+    }
+
+    fn set_track_input_monitor_mode_checked(
+        &self,
+        track_id: u32,
+        mode: u32,
+        left: u32,
+        right: u32,
+    ) -> Result<(), &'static str> {
+        if track_id == 0 {
+            return Err("invalid_track_id");
+        }
+        if mode > crate::project_contracts::INPUT_MONITOR_MODE_OFF as u32 {
+            return Err("invalid_input_monitor_mode");
+        }
+        if left >= 32 || right >= 32 {
+            return Err("invalid_input_monitor_channels");
+        }
+        if !self.input_monitor_track_exists(track_id) {
+            return Err("track_not_found");
+        }
+        let Some(engine) = self.engine_opt() else {
+            return Err("engine_unavailable");
+        };
+        if !engine.set_track_input_monitor_mode_channels(track_id, mode, left, right) {
+            return Err("track_not_found_or_rejected");
+        }
+        self.sync_input_monitor_mirror(track_id, mode as u8);
+        Ok(())
+    }
+
+    pub fn set_track_input_monitor_mode_channels(
+        &self, tid: u32, mode: u32, left: u32, right: u32,
+    ) -> bool {
+        self.set_track_input_monitor_mode_checked(tid, mode, left, right)
+            .is_ok()
+    }
+
+    pub fn set_track_input_monitor_mode(&self, tid: u32, mode: u32) -> bool {
+        self.set_track_input_monitor_mode_channels(tid, mode, 0, 1)
+    }
+
+    pub fn set_track_input_monitor_mode_diagnostic_json(
+        &self, tid: u32, mode: u32, left: u32, right: u32,
+    ) -> String {
+        match self.set_track_input_monitor_mode_checked(tid, mode, left, right) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "set_track_input_monitor_mode",
+                "track_id": tid,
+                "input_monitor_mode": mode,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+            })
+            .to_string(),
+        }
+    }
+
+    pub fn track_input_monitor_mode_diagnostic_json(&self, track_id: u32) -> String {
+        if track_id == 0 {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_track_id",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string();
+        }
+        match self.track_input_monitor_mode(track_id) {
+            Some(mode) => serde_json::json!({
+                "ok": true,
+                "operation": "track_input_monitor_mode",
+                "track_id": track_id,
+                "input_monitor_mode": mode,
+            })
+            .to_string(),
+            None => serde_json::json!({
+                "ok": false,
+                "code": "track_not_found",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string(),
+        }
     }
 
     pub fn set_mute(&self, tid: u32, m: bool) {

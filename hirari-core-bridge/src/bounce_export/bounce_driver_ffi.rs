@@ -225,6 +225,14 @@ pub extern "C" fn hirari_bounce_offline_active(handle: *mut c_void) -> u8 {
     }))
 }
 
+/// Whether a recording capture currently holds this session's recording
+/// reservation. The engine block reads it for Auto input monitoring:
+/// a track in Auto is audible while armed or while this flag is set.
+#[no_mangle]
+pub extern "C" fn hirari_bounce_recording_reserved(handle: *mut c_void) -> u8 {
+    u8::from(bounce_session(handle).is_some_and(|s| s.recording_reserved()))
+}
+
 #[no_mangle]
 pub extern "C" fn hirari_bounce_offline_engaged(handle: *mut c_void) -> u8 {
     u8::from(bounce_session(handle).is_some_and(BounceSession::engaged))

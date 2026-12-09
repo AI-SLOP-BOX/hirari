@@ -16,6 +16,43 @@ impl TrackRuntime {
         self.pending_midi_chase.swap(false, Ordering::AcqRel)
     }
 
+    /// This track's stored input-monitor mode (`INPUT_MONITOR_*`).
+    pub(crate) fn input_monitor_mode(&self) -> u32 {
+        self.input_monitor_mode.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_input_monitor_mode(&self, mode: u32) -> bool {
+        if mode > INPUT_MONITOR_OFF {
+            return false;
+        }
+        self.input_monitor_mode.store(mode, Ordering::Release);
+        true
+    }
+
+    /// The monitor-audibility decision for one mode: In is always
+    /// audible, Off never, and Auto is audible only while the track is
+    /// record-armed or a recording is running. An out-of-range mode
+    /// (only reachable through a corrupted atomic) reads as Auto via
+    /// the catch-all, never as always-on.
+    pub(crate) const fn input_monitor_audible_at(
+        mode: u32,
+        armed: bool,
+        recording: bool,
+    ) -> bool {
+        match mode {
+            INPUT_MONITOR_IN => true,
+            INPUT_MONITOR_OFF => false,
+            _ => armed || recording,
+        }
+    }
+
+    /// Whether this track's monitored input may be fed into its work
+    /// buffer this block, given the track's live record-arm flag and
+    /// the session-wide recording reservation.
+    pub(crate) fn input_monitor_audible(&self, armed: bool, recording: bool) -> bool {
+        Self::input_monitor_audible_at(self.input_monitor_mode(), armed, recording)
+    }
+
     /// Refreshes the sidechain engine handle used for sandbox delivery in
     /// the next track pass. Null disables sidechain input.
     pub(crate) fn set_sidechain_gate(&self, gate: *mut c_void) {

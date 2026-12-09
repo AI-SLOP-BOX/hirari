@@ -70,6 +70,29 @@ impl<T> Drop for RevisionedGuard<'_, T> {
         }
     }
 }
+/// Independent punch-in/out points, in samples on the project timeline.
+/// Either point may be unset while punch is disabled (a draft locator);
+/// an enabled punch always carries an ordered, non-empty pair, matching
+/// the recording session's punch-window admission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PunchPoints {
+    pub(crate) start_sample: Option<u64>,
+    pub(crate) end_sample: Option<u64>,
+    pub(crate) enabled: bool,
+}
+
+impl PunchPoints {
+    /// Whether a candidate state is representable: a set pair must be
+    /// ordered and non-empty (the session rejects `end <= start`), and
+    /// an enabled punch needs both points.
+    pub(crate) fn accepts(start_sample: Option<u64>, end_sample: Option<u64>, enabled: bool) -> bool {
+        match (start_sample, end_sample) {
+            (Some(start), Some(end)) => end > start,
+            _ => !enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LoudnessData {
     pub integrated: f32,
@@ -153,6 +176,20 @@ pub struct HirariCore {
     preview_audio: std::sync::Mutex<preview_audio_runtime::PreviewAudioRuntime>,
     recording_session:
         std::sync::Arc<std::sync::Mutex<Option<recording_session::RecordingSession>>>,
+    /// Transport MIDI recording session (round-14 P1-2). Independent of
+    /// the audio capture session above so mixed audio+MIDI armed takes
+    /// can run both hosts at once; the session type and all capture
+    /// logic live in `hirari_core_recording_preview.rs`.
+    midi_recording_session:
+        std::sync::Mutex<Option<preview_methods::MidiRecordingSession>>,
+    /// Independent punch-in/out locator points. Unlike the cycle range
+    /// (which lives in the native engine), the punch points are pure
+    /// control-plane locator state: the native engine has no punch
+    /// register, and the recording session only consumes the window at
+    /// record start. This mirror is authoritative across save/load,
+    /// project rollback, and `new_project` resets, mirroring the cycle
+    /// range's document lifecycle.
+    punch_points: RevisionedMutex<PunchPoints>,
     /// Dedicated recording poll worker (started on first record): pulling
     /// the driver queue off the UI timer keeps takes from dropping blocks
     /// while the UI is busy. The worker owns the input queue while it runs.
@@ -195,6 +232,14 @@ pub struct HirariCore {
     /// onto document tracks, load restores them with native-id
     /// remapping, like the chord-follow table. No row = defaults.
     track_visuals: RevisionedMutex<Vec<crate::project_contracts::TrackVisualContract>>,
+    /// Per-track input-monitor modes (In/Off rows; no row = Auto).
+    /// Sorted rows mirroring `ProjectTrack::input_monitor_mode` like the
+    /// visual table: save overlays them onto document tracks (the
+    /// engine runtime is authoritative when it answers), load restores
+    /// them with native-id remapping and pushes them back into the
+    /// engine, whose per-track runtime holds the live value.
+    input_monitor_modes:
+        RevisionedMutex<Vec<crate::project_contracts::TrackInputMonitorContract>>,
     /// Metadata snapshots keyed by native undo depth for lyric-only changes.
     midi_lyric_history: std::sync::Mutex<Vec<MidiLyricHistoryEntry>>,
     chord_history: std::sync::Mutex<Vec<ChordHistoryEntry>>,

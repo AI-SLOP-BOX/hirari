@@ -582,6 +582,81 @@ fn input_monitor_focus_needs_a_track_that_exists() {
     assert!(monitor(u32::MAX, false, 0, 1), "even for a track that is gone");
 }
 
+/// The tri-state mode round-trips through the engine runtime: a fresh
+/// track reads Auto, In and Off store verbatim, the legacy bool setter
+/// maps enable->In / disable->Off, an out-of-range mode is refused
+/// without touching the stored value, and a missing track reads None
+/// (never a guessed Auto).
+#[test]
+fn input_monitor_mode_round_trips_through_the_engine_runtime() {
+    let fixture = PluginEditEngine::new();
+    let track = fixture.audio_track;
+    let engine = fixture.engine();
+
+    assert_eq!(engine.track_input_monitor_mode(track), Some(0));
+    assert!(engine.set_track_input_monitor_mode_channels(track, 1, 0, 1));
+    assert_eq!(engine.track_input_monitor_mode(track), Some(1));
+    assert!(engine.set_track_input_monitor_mode_channels(track, 2, 0, 1));
+    assert_eq!(engine.track_input_monitor_mode(track), Some(2));
+    assert!(engine.set_track_input_monitor_mode_channels(track, 0, 0, 1));
+    assert_eq!(engine.track_input_monitor_mode(track), Some(0));
+
+    // Legacy bool writes land on the same stored mode.
+    assert!(engine.set_track_input_monitor_channels(track, true, 0, 1));
+    assert_eq!(engine.track_input_monitor_mode(track), Some(1));
+    assert!(engine.set_track_input_monitor(track, false));
+    assert_eq!(engine.track_input_monitor_mode(track), Some(2));
+
+    // Refusals leave the stored mode alone.
+    assert!(!engine.set_track_input_monitor_mode_channels(track, 3, 0, 1));
+    assert_eq!(engine.track_input_monitor_mode(track), Some(2));
+    assert!(!engine.set_track_input_monitor_mode_channels(track, 1, 0, 32));
+    assert_eq!(engine.track_input_monitor_mode(track), Some(2));
+    assert_eq!(engine.track_input_monitor_mode(999_999), None);
+    assert!(!engine.set_track_input_monitor_mode_channels(999_999, 1, 0, 1));
+    assert!(!engine.set_track_input_monitor_mode_channels(999_999, 2, 0, 1));
+}
+
+/// Auto audibility at the engine seam: with the track's own runtime
+/// mode and its channel strip's record-arm flag, Auto is audible only
+/// while armed (or recording), In always, Off never — the same inputs
+/// `feed_monitor_input` feeds the gate each block.
+#[test]
+fn auto_input_monitoring_follows_the_track_arm_state() {
+    let fixture = PluginEditEngine::new();
+    let track = fixture.audio_track;
+    let engine = fixture.engine();
+    let host = fixture.host();
+
+    let audible = |armed_hint: bool| {
+        let guard = crate::track_session::GraphLock::acquire(host).expect("live graph");
+        let track_ptr = unsafe { crate::track_session::find(guard.host(), track) };
+        assert!(!track_ptr.is_null());
+        let strip = unsafe { crate::track_session::storage(track_ptr, 0) };
+        let runtime_ptr = unsafe { crate::track_session::storage(track_ptr, 4) };
+        let armed = unsafe { crate::channel_strip::hirari_channel_strip_is_record_armed(strip) };
+        let runtime = crate::track_runtime::runtime(runtime_ptr).expect("track runtime");
+        let audible = runtime.input_monitor_audible(armed, false);
+        drop(guard);
+        assert_eq!(armed, armed_hint);
+        audible
+    };
+
+    assert!(engine.set_track_armed(track, false));
+    assert!(engine.set_track_input_monitor_mode_channels(track, 0, 0, 1));
+    assert!(!audible(false), "Auto and unarmed must stay silent");
+    assert!(engine.set_track_armed(track, true));
+    assert!(audible(true), "Auto and armed must be audible");
+
+    assert!(engine.set_track_input_monitor_mode_channels(track, 1, 0, 1));
+    assert!(engine.set_track_armed(track, false));
+    assert!(audible(false), "In is audible even unarmed");
+
+    assert!(engine.set_track_input_monitor_mode_channels(track, 2, 0, 1));
+    assert!(engine.set_track_armed(track, true));
+    assert!(!audible(true), "Off is silent even armed");
+}
+
 
 // Hydration uses this path for sandboxed plugins. A `builtin://` URI is a real
 // worker-backed node that needs no third-party bundle, so the insert can be

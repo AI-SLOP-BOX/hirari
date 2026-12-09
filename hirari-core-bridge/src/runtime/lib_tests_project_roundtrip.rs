@@ -2212,6 +2212,84 @@ fn a_disabled_cycle_range_survives_a_reload() {
     assert_eq!(resaved.cycle_end_sample, 9_600);
 }
 
+// Punch points are independent of the cycle range: they persist on the
+// document, hydrate back into the Core mirror, and resave verbatim.
+#[test]
+fn punch_points_survive_a_reload() {
+    let fixture = CoreProjectLoadFixture::new("punch-points");
+    let mut document = fixture.document();
+    document.punch_start_sample = Some(4_800);
+    document.punch_end_sample = Some(9_600);
+    document.punch_enabled = true;
+    document.save_atomic(&fixture.path).unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the project must hydrate");
+    assert!(fixture.core.is_punch_enabled());
+    assert_eq!(fixture.core.punch_start_sample(), Some(4_800));
+    assert_eq!(fixture.core.punch_end_sample(), Some(9_600));
+    let resaved = fixture.document();
+    assert_eq!(resaved.punch_start_sample, Some(4_800));
+    assert_eq!(resaved.punch_end_sample, Some(9_600));
+    assert!(resaved.punch_enabled);
+}
+
+// A document written before punch points existed carries no punch keys:
+// it loads with unset/disabled defaults and resaves without the keys, so
+// legacy files stay byte-identical.
+#[test]
+fn legacy_document_without_punch_fields_loads_punch_defaults() {
+    let fixture = CoreProjectLoadFixture::new("legacy-punch");
+    let mut document = fixture.document();
+    document.punch_start_sample = Some(4_800);
+    document.punch_end_sample = Some(9_600);
+    document.punch_enabled = true;
+    let mut legacy = serde_json::to_value(&document).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| !key.starts_with("punch_"));
+    std::fs::write(
+        &fixture.path,
+        serde_json::to_vec_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("the legacy project must hydrate");
+    assert_eq!(fixture.core.punch_start_sample(), None);
+    assert_eq!(fixture.core.punch_end_sample(), None);
+    assert!(!fixture.core.is_punch_enabled());
+    let resaved = serde_json::to_value(fixture.document()).unwrap();
+    let keys = resaved.as_object().unwrap();
+    assert!(
+        !keys.contains_key("punch_start_sample")
+            && !keys.contains_key("punch_end_sample")
+            && !keys.contains_key("punch_enabled"),
+        "unset punch state must not be serialized: {keys:?}"
+    );
+}
+
+// An inverted punch pair is refused while saving, before any file lands.
+#[test]
+fn inverted_punch_points_are_refused_at_save() {
+    let fixture = CoreProjectLoadFixture::new("inverted-punch");
+    let mut document = fixture.document();
+    document.punch_start_sample = Some(9_600);
+    document.punch_end_sample = Some(4_800);
+    document.punch_enabled = true;
+    let error = document
+        .save_atomic(&fixture.path)
+        .expect_err("an inverted punch pair must be refused");
+    assert!(
+        error.to_string().contains("punch"),
+        "the refusal must name the punch range: {error}"
+    );
+    assert!(!std::path::Path::new(&fixture.path).exists());
+}
+
 // Audio connections and sidechain dependencies share one PDC graph. A cycle
 // that only appears when both lists are combined used to fail during hydration.
 #[test]
@@ -10910,6 +10988,150 @@ fn track_visuals_follow_track_lifetime() {
     assert_eq!(fixture.core.track_visuals_json(), "[]");
     assert_eq!(fixture.core.track_color(survivor), None);
     assert!(!fixture.core.track_hidden(survivor));
+}
+
+// Input-monitor tri-state (Auto/In/Off): the engine runtime is the
+// live truth, the core mirror + document track field persist it. Non-
+// Auto modes serialize on the track; legacy documents stay key-free.
+#[test]
+fn input_monitor_modes_survive_project_round_trip_and_legacy_documents_stay_default() {
+    let fixture = CoreProjectLoadFixture::new("input-monitor-roundtrip");
+    let off_track = fixture.core.add_audio_track();
+    let in_track = fixture.core.add_audio_track();
+    let auto_track = fixture.core.add_midi_track();
+    assert_ne!(off_track, 0);
+    assert_ne!(in_track, 0);
+    assert_ne!(auto_track, 0);
+    assert!(fixture.core.set_track_name(off_track, "Monitor Off"));
+    assert!(fixture.core.set_track_name(in_track, "Monitor In"));
+    assert!(fixture.core.set_track_name(auto_track, "Monitor Auto"));
+
+    // Fresh tracks read Auto from the engine, never a guessed default.
+    assert_eq!(fixture.core.track_input_monitor_mode(off_track), Some(0));
+
+    // Diagnostic twin accepts Off and reports the stored mode back.
+    let accepted: serde_json::Value = serde_json::from_str(
+        &fixture
+            .core
+            .set_track_input_monitor_mode_diagnostic_json(off_track, 2, 0, 1),
+    )
+    .unwrap();
+    assert_eq!(accepted["ok"], true, "diagnostic must accept: {accepted}");
+    assert_eq!(accepted["input_monitor_mode"], 2);
+    let read_back: serde_json::Value =
+        serde_json::from_str(&fixture.core.track_input_monitor_mode_diagnostic_json(off_track))
+            .unwrap();
+    assert_eq!(read_back["ok"], true);
+    assert_eq!(read_back["input_monitor_mode"], 2);
+
+    assert!(fixture.core.set_track_input_monitor_mode_channels(in_track, 1, 0, 1));
+    assert_eq!(fixture.core.track_input_monitor_mode(off_track), Some(2));
+    assert_eq!(fixture.core.track_input_monitor_mode(in_track), Some(1));
+    assert_eq!(fixture.core.track_input_monitor_mode(auto_track), Some(0));
+
+    // Invalid mode / unknown track are refused by setter and diagnostic.
+    assert!(!fixture.core.set_track_input_monitor_mode_channels(in_track, 3, 0, 1));
+    assert_eq!(fixture.core.track_input_monitor_mode(in_track), Some(1));
+    let invalid_mode: serde_json::Value = serde_json::from_str(
+        &fixture
+            .core
+            .set_track_input_monitor_mode_diagnostic_json(in_track, 3, 0, 1),
+    )
+    .unwrap();
+    assert_eq!(invalid_mode["ok"], false);
+    assert_eq!(invalid_mode["code"], "invalid_input_monitor_mode");
+    assert!(!fixture.core.set_track_input_monitor_mode_channels(999_999, 1, 0, 1));
+    let unknown: serde_json::Value = serde_json::from_str(
+        &fixture
+            .core
+            .set_track_input_monitor_mode_diagnostic_json(999_999, 1, 0, 1),
+    )
+    .unwrap();
+    assert_eq!(unknown["code"], "track_not_found");
+    assert_eq!(fixture.core.track_input_monitor_mode(999_999), None);
+
+    // The saved document carries the modes on exactly the non-Auto tracks.
+    let document = fixture.document();
+    let saved_off = document
+        .tracks
+        .iter()
+        .find(|track| track.id == off_track)
+        .expect("the Off track must be in the document");
+    assert_eq!(saved_off.input_monitor_mode, 2);
+    let saved_in = document
+        .tracks
+        .iter()
+        .find(|track| track.id == in_track)
+        .expect("the In track must be in the document");
+    assert_eq!(saved_in.input_monitor_mode, 1);
+    let saved_auto = document
+        .tracks
+        .iter()
+        .find(|track| track.id == auto_track)
+        .expect("the Auto track must be in the document");
+    assert_eq!(saved_auto.input_monitor_mode, 0);
+    document.save_atomic(&fixture.path).unwrap();
+    let raw = String::from_utf8(std::fs::read(&fixture.path).unwrap()).unwrap();
+    assert!(
+        raw.contains("\"input_monitor_mode\": 2"),
+        "Off mode must serialize: {raw}"
+    );
+
+    // Reload remaps native ids; mirror and engine both follow the remap.
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("project with monitor modes must hydrate");
+    let reloaded_off = fixture.track_id("Monitor Off");
+    let reloaded_in = fixture.track_id("Monitor In");
+    let reloaded_auto = fixture.track_id("Monitor Auto");
+    assert_eq!(fixture.core.track_input_monitor_mode(reloaded_off), Some(2));
+    assert_eq!(fixture.core.track_input_monitor_mode(reloaded_in), Some(1));
+    assert_eq!(fixture.core.track_input_monitor_mode(reloaded_auto), Some(0));
+    let mirror: Vec<crate::project_contracts::TrackInputMonitorContract> =
+        serde_json::from_str(&fixture.core.input_monitor_modes_json()).unwrap();
+    assert_eq!(mirror.len(), 2, "exactly the two non-Auto tracks: {mirror:?}");
+    assert!(mirror
+        .iter()
+        .any(|row| row.track_id == reloaded_off && row.input_monitor_mode == 2));
+    assert!(mirror
+        .iter()
+        .any(|row| row.track_id == reloaded_in && row.input_monitor_mode == 1));
+
+    // Removal purges the mirror row; new_project clears the table.
+    assert!(fixture.core.remove_track(reloaded_off));
+    let mirror: Vec<crate::project_contracts::TrackInputMonitorContract> =
+        serde_json::from_str(&fixture.core.input_monitor_modes_json()).unwrap();
+    assert_eq!(mirror.len(), 1, "removal must purge the mirror row: {mirror:?}");
+    assert_eq!(mirror[0].track_id, reloaded_in);
+    fixture.core.new_project();
+    assert_eq!(fixture.core.input_monitor_modes_json(), "[]");
+
+    // Legacy document: no mode key, loads as Auto, resaves key-free.
+    let legacy = crate::project::ProjectDocument::from_layout_json(
+        "Legacy",
+        120.0,
+        48_000.0,
+        r#"[{"id":1,"name":"Keys","type":"Midi","volume":1.0,"pan":0.0,"regions":[]}]"#,
+    )
+    .expect("legacy layout must load");
+    assert_eq!(legacy.tracks[0].input_monitor_mode, 0);
+    let reserialized = serde_json::to_string(&legacy).unwrap();
+    assert!(
+        !reserialized.contains("input_monitor_mode"),
+        "legacy document must stay byte-stable: {reserialized}"
+    );
+
+    // The document validator refuses an out-of-range mode fail-closed.
+    let mut invalid = legacy.clone();
+    invalid.tracks[0].input_monitor_mode = 3;
+    let error = invalid
+        .save_atomic(&fixture.path)
+        .expect_err("an out-of-range monitor mode must be refused");
+    assert!(
+        error.to_string().contains("input monitor"),
+        "the refusal must name the mode: {error}"
+    );
 }
 
 // --- Missing / changed plugin placeholders (round-14 P1-1) ---

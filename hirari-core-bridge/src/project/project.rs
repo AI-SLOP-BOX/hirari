@@ -95,6 +95,18 @@ pub struct ProjectDocument {
     pub cycle_end_sample: u64,
     #[serde(default)]
     pub cycle_enabled: bool,
+    /// Independent punch-in point, in samples. `None` until the user sets
+    /// one; skipped when unset so legacy documents stay byte-identical
+    /// (the cycle fields above predate that convention and always emit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punch_start_sample: Option<u64>,
+    /// Independent punch-out point, in samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punch_end_sample: Option<u64>,
+    /// Whether recording punches in/out at the punch points instead of
+    /// deriving the window from the cycle range.
+    #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
+    pub punch_enabled: bool,
     #[serde(default)]
     pub metronome_enabled: bool,
     pub tracks: Vec<ProjectTrack>,
@@ -242,6 +254,17 @@ pub struct ProjectTrack {
     /// documents byte-identical, like `follow_chord_track` above.
     #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
     pub hidden: bool,
+    /// Input-monitor tri-state (0=Auto, 1=In, 2=Off; see
+    /// [`crate::project_contracts::INPUT_MONITOR_MODE_AUTO`]). The
+    /// engine stores the live value in each track's realtime runtime;
+    /// this document field is its persisted form (skip-if-Auto keeps
+    /// legacy documents byte-identical), overlaid from the engine /
+    /// core mirror at save and pushed back into the engine at load.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::project_contracts::is_zero_u8"
+    )]
+    pub input_monitor_mode: u8,
     #[serde(default)]
     pub track_delay_samples: u32,
     #[serde(default)]
@@ -488,6 +511,8 @@ struct LayoutTrack {
     color: Option<u32>,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    input_monitor_mode: u8,
     #[serde(default, alias = "trackDelaySamples")]
     track_delay_samples: u32,
     #[serde(default)]

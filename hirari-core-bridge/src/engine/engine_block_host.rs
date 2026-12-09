@@ -30,15 +30,16 @@ use crate::audio_test_tone::hirari_audio_test_tone_render;
 use crate::bounce_driver::{
     hirari_bounce_offline_active, hirari_bounce_offline_blocks,
     hirari_bounce_offline_thread, hirari_bounce_include_inserts, hirari_bounce_pre_fader,
-    hirari_bounce_target_active, hirari_bounce_target_id, hirari_callback_thread_token,
+    hirari_bounce_recording_reserved, hirari_bounce_target_active, hirari_bounce_target_id,
+    hirari_callback_thread_token,
 };
 use crate::bus_audio::{
     hirari_bus_audio_accumulate, hirari_bus_audio_read, hirari_bus_audio_replace_post,
     hirari_bus_system_clear,
 };
 use crate::channel_strip::{
-    hirari_channel_strip_is_solo, hirari_channel_strip_set_gain, hirari_channel_strip_set_pan,
-    hirari_channel_strip_set_solo,
+    hirari_channel_strip_is_record_armed, hirari_channel_strip_is_solo,
+    hirari_channel_strip_set_gain, hirari_channel_strip_set_pan, hirari_channel_strip_set_solo,
 };
 use crate::command_host::{
     hirari_engine_audio_command, AUDIO_COMMAND_MUTE, AUDIO_COMMAND_PAN, AUDIO_COMMAND_SOLO,

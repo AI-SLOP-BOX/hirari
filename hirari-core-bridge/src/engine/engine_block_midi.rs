@@ -331,6 +331,14 @@ impl EngineBlockState {
     /// Feeds the live driver input into the selected monitor track before graph
     /// processing. The staged planes were copied by the driver callback, so this
     /// path performs no allocation or locking.
+    ///
+    /// This is the monitoring predicate: the track's stored tri-state
+    /// (`TrackRuntime::input_monitor_mode`, Auto/In/Off — Off never,
+    /// In always, Auto only while armed/recording) gates the feed here.
+    /// Armed is the channel strip's record-arm flag; recording is this
+    /// session's recording reservation on the bounce session. The single
+    /// focus in the input store still selects which one track's pair is
+    /// staged, exactly as before this gate existed.
     pub(in crate::engine_block_host) unsafe fn feed_monitor_input(&self, frames: u32, monitor_offset: u32, view: View) {
         let monitor =
             unsafe { hirari_input_blocks_take_monitor(self.input_blocks, monitor_offset, frames) };
@@ -341,6 +349,13 @@ impl EngineBlockState {
             return;
         };
         if let Some(runtime) = self.runtime(track) {
+            let armed = unsafe {
+                hirari_channel_strip_is_record_armed(self.storage(track, STORAGE_STRIP))
+            };
+            let recording = hirari_bounce_recording_reserved(self.bounce) != 0;
+            if !runtime.input_monitor_audible(armed, recording) {
+                return;
+            }
             runtime.add_input(monitor.left.cast_const(), monitor.right.cast_const(), frames);
         }
     }

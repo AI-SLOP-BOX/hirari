@@ -69,6 +69,15 @@ const MIDI_EVENTS_PER_BLOCK: usize = 1024;
 const TRACK_TYPE_MIDI: u32 = 1;
 const TRACK_TYPE_INSTRUMENT: u32 = 2;
 
+/// Input-monitor modes (the inspector's Auto/In/Off), stored per track
+/// here in the realtime runtime. Auto follows the track's record-arm /
+/// recording state at the render gate, In is always audible, Off never;
+/// see `input_monitor_audible_at` in the runtime impl. The values match
+/// `crate::project_contracts::INPUT_MONITOR_MODE_*`, which persist them.
+pub const INPUT_MONITOR_AUTO: u32 = 0;
+pub const INPUT_MONITOR_IN: u32 = 1;
+pub const INPUT_MONITOR_OFF: u32 = 2;
+
 pub struct TrackRuntime {
     track_id: u32,
     track_type: u32,
@@ -91,6 +100,9 @@ pub struct TrackRuntime {
     muted: AtomicBool,
     pending_midi_chase: AtomicBool,
     phase_invert: AtomicBool,
+    /// This track's input-monitor mode (`INPUT_MONITOR_*`), read by the
+    /// render gate that feeds live driver input into the track.
+    input_monitor_mode: AtomicU32,
     transport_playing: AtomicBool,
     transport_bpm: AtomicU64,
     pdc_requested: AtomicU32,
@@ -211,6 +223,7 @@ pub unsafe extern "C" fn hirari_track_runtime_create(
         muted: AtomicBool::new(false),
         pending_midi_chase: AtomicBool::new(false),
         phase_invert: AtomicBool::new(false),
+        input_monitor_mode: AtomicU32::new(INPUT_MONITOR_AUTO),
         transport_playing: AtomicBool::new(false),
         transport_bpm: AtomicU64::new(120.0f64.to_bits()),
         pdc_requested: AtomicU32::new(0),
@@ -299,6 +312,43 @@ macro_rules! is_flag {
 
 is_flag!(hirari_track_runtime_is_muted, muted);
 is_flag!(hirari_track_runtime_is_phase_inverted, phase_invert);
+
+/// Stores this track's input-monitor mode. A mode outside
+/// `INPUT_MONITOR_AUTO..=INPUT_MONITOR_OFF` is refused without touching
+/// the stored value, so a bad write can never alias a real mode.
+///
+/// # Safety
+/// `state` is a live runtime.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_runtime_set_input_monitor_mode(
+    state: *mut c_void,
+    mode: u32,
+) -> bool {
+    if mode > INPUT_MONITOR_OFF {
+        return false;
+    }
+    match runtime(state) {
+        Some(runtime) => {
+            runtime
+                .input_monitor_mode
+                .store(mode, Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The track's stored input-monitor mode; a missing runtime reads as
+/// Auto, the mode every fresh track starts in.
+///
+/// # Safety
+/// `state` is null or a live runtime.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_runtime_input_monitor_mode(state: *mut c_void) -> u32 {
+    runtime(state).map_or(INPUT_MONITOR_AUTO, |runtime| {
+        runtime.input_monitor_mode.load(Ordering::Acquire)
+    })
+}
 
 /// # Safety
 /// `state` is a live runtime.

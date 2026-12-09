@@ -126,6 +126,44 @@ impl crate::AudioEngine {
         self.set_track_input_monitor_channels(tid, enabled, 0, 1)
     }
 
+    /// Stores one track's input-monitor tri-state (0=Auto, 1=In, 2=Off)
+    /// in the engine and points the monitor focus at its channel pair.
+    pub fn set_track_input_monitor_mode_channels(
+        &self,
+        tid: u32,
+        mode: u32,
+        left: u32,
+        right: u32,
+    ) -> bool {
+        unsafe {
+            control_edit_host::hirari_control_edit_set_input_monitor_mode(
+                host(self),
+                tid,
+                mode,
+                left,
+                right,
+            )
+        }
+    }
+
+    pub fn set_track_input_monitor_mode(&self, tid: u32, mode: u32) -> bool {
+        self.set_track_input_monitor_mode_channels(tid, mode, 0, 1)
+    }
+
+    /// The track's stored input-monitor mode, or `None` when the engine
+    /// has no such track — distinct from a stored Auto (0).
+    pub fn track_input_monitor_mode(&self, tid: u32) -> Option<u32> {
+        let mut mode = 0u32;
+        let found = unsafe {
+            control_edit_host::hirari_control_edit_get_input_monitor_mode(
+                host(self),
+                tid,
+                &mut mode,
+            )
+        };
+        found.then_some(mode)
+    }
+
     pub fn move_plugin(&self, tid: u32, from_index: u32, to_index: u32) -> bool {
         if !unsafe {
             plugin_edit_host::hirari_plugin_edit_move(host(self), tid, from_index, to_index)

@@ -426,6 +426,111 @@ impl HirariCore {
             .unwrap_or(0)
     }
 
+    /// Snapshot of the independent punch points. Either point may be
+    /// unset while punch is disabled.
+    pub(crate) fn punch_points_snapshot(&self) -> PunchPoints {
+        *self.punch_points.lock_recover()
+    }
+
+    /// Installs punch points without the live-setter guards. Used by
+    /// project load finalization and load rollback, which restore the
+    /// document's exact state (the document was validated on admission,
+    /// so an enabled pair is ordered and complete).
+    pub(crate) fn restore_punch_points(
+        &self,
+        start_sample: Option<u64>,
+        end_sample: Option<u64>,
+        enabled: bool,
+    ) {
+        let mut points = self.punch_points.lock_recover();
+        *points = PunchPoints {
+            start_sample,
+            end_sample,
+            enabled,
+        };
+    }
+
+    pub fn punch_start_sample(&self) -> Option<u64> {
+        self.punch_points_snapshot().start_sample
+    }
+
+    pub fn punch_end_sample(&self) -> Option<u64> {
+        self.punch_points_snapshot().end_sample
+    }
+
+    pub fn is_punch_enabled(&self) -> bool {
+        self.punch_points_snapshot().enabled
+    }
+
+    /// Sets the independent punch-in/out points, mirroring
+    /// `set_cycle_range`: refused while a recording capture is active,
+    /// and an enabled punch requires an ordered, non-empty pair. A
+    /// refused call leaves the previous points untouched. Either point
+    /// may be unset while punch is disabled (draft locators).
+    pub fn set_punch_points(
+        &self,
+        start_sample: Option<u64>,
+        end_sample: Option<u64>,
+        enabled: bool,
+    ) -> bool {
+        if self.recording_preview_active()
+            || !PunchPoints::accepts(start_sample, end_sample, enabled)
+        {
+            return false;
+        }
+        self.restore_punch_points(start_sample, end_sample, enabled);
+        if let Some(engine) = self.engine_opt() {
+            engine.mark_project_state_changed();
+        }
+        true
+    }
+
+    /// Plain-sample twin of `set_punch_points`, mirroring the
+    /// `set_cycle_range(start, end, enabled)` shape.
+    pub fn set_punch_range(&self, start_sample: u64, end_sample: u64, enabled: bool) -> bool {
+        self.set_punch_points(Some(start_sample), Some(end_sample), enabled)
+    }
+
+    pub fn set_punch_points_diagnostic_json(
+        &self,
+        start_sample: Option<u64>,
+        end_sample: Option<u64>,
+        enabled: bool,
+    ) -> String {
+        if self.recording_preview_active() {
+            return serde_json::json!({
+                "ok": false,
+                "code": "recording_active",
+                "retryable": true,
+                "start_sample": start_sample,
+                "end_sample": end_sample,
+                "enabled": enabled,
+            })
+            .to_string();
+        }
+        if !PunchPoints::accepts(start_sample, end_sample, enabled)
+            || !self.set_punch_points(start_sample, end_sample, enabled)
+        {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_punch_range",
+                "retryable": false,
+                "start_sample": start_sample,
+                "end_sample": end_sample,
+                "enabled": enabled,
+            })
+            .to_string();
+        }
+        serde_json::json!({
+            "ok": true,
+            "operation": "set_punch_points",
+            "enabled": enabled,
+            "start_sample": start_sample,
+            "end_sample": end_sample,
+        })
+        .to_string()
+    }
+
     pub fn recording_lifecycle(&self) -> recording_session::RecordingLifecycle {
         self.recording_session
             .lock()
@@ -495,6 +600,770 @@ impl HirariCore {
     }
 }
 
+/// One decoded note message from the shared CoreMIDI input stream.
+#[derive(Clone, Copy)]
+enum MidiRecordingMessage {
+    NoteOn {
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+    },
+    NoteOff {
+        channel: u8,
+        pitch: u8,
+    },
+}
+
+/// One packet of the `poll_midi_input_json` wire shape. The recording
+/// session and the UI's MIDI LEARN retrospective buffer consume this
+/// same shape; neither owns a separate CoreMIDI consumer.
+#[derive(Clone, serde::Deserialize)]
+struct MidiRecordingPacket {
+    source_unique_id: i32,
+    #[serde(default)]
+    host_time: u64,
+    data_hex: String,
+}
+
+#[derive(Clone, Copy)]
+struct MidiRecordingOpenNote {
+    start_sample: u64,
+    start_elapsed_samples: u64,
+    velocity: u8,
+}
+
+/// Transport MIDI recording session (round-14 P1-2, v1).
+///
+/// Stream arbitration: the CoreMIDI host queue behind
+/// `poll_midi_input_json` is a destructive single-consumer drain
+/// (`pop_front` in `mac_midi_host`). While this session is active it
+/// owns that drain through [`HirariCore::poll_midi_recording`]; the UI
+/// transport poll runs before the MIDI LEARN poll each tick, so the
+/// learn panel (and its retrospective insert, which can only replay
+/// events buffered before recording started) never double-consumes a
+/// packet. When no MIDI recording is active `poll_midi_recording`
+/// drains nothing and the learn panel owns the stream as before.
+///
+/// Commit semantics: notes are captured against the host-timestamp
+/// origin taken at start (the retrospective buffer's machinery) and
+/// landed on the armed track(s) as [`MidiNoteContract`] rows in one
+/// undo transaction at stop. An empty capture commits nothing and
+/// records no undo entry. Punch mirrors the audio capture session:
+/// note-ons before `punch_in` are dropped, capture auto-stops at
+/// `punch_out`, and note lengths clamp at `punch_out`. Cycle looping
+/// is single-pass in v1 — with a cycle punch-out the take ends at the
+/// cycle end instead of wrapping into further passes (the audio
+/// path's per-pass take lanes are a future MIDI note).
+pub(crate) struct MidiRecordingSession {
+    track_ids: Vec<u32>,
+    start_sample: u64,
+    start_host_time: u64,
+    /// Host times are not mach-clock readable (synthetic/test feed on
+    /// non-mac hosts, whose `midi_host_time_now` is 0): elapsed samples
+    /// then use nanosecond arithmetic on the packet timestamps, and
+    /// the first fed packet adopts the origin.
+    synthetic_host_time: bool,
+    last_host_time: u64,
+    punch_in: Option<u64>,
+    punch_out: Option<u64>,
+    active: bool,
+    auto_stop_requested: bool,
+    running_status: HashMap<i32, Option<u8>>,
+    open_notes: HashMap<(i32, u8, u8), std::collections::VecDeque<MidiRecordingOpenNote>>,
+    notes: Vec<MidiNoteContract>,
+    last_committed_notes: usize,
+}
+
+impl MidiRecordingSession {
+    fn elapsed_samples(&self, core: &HirariCore, host_time: u64) -> u64 {
+        if host_time <= self.start_host_time {
+            return 0;
+        }
+        let sample_rate = core.get_sample_rate();
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return 0;
+        }
+        let nanosecond_elapsed = (((host_time - self.start_host_time) as f64 * sample_rate)
+            / 1_000_000_000.0)
+            .round()
+            .max(0.0) as u64;
+        if self.synthetic_host_time {
+            return nanosecond_elapsed;
+        }
+        let delta = core.midi_host_time_delta_samples(
+            self.start_host_time,
+            host_time,
+            sample_rate,
+        );
+        if delta > 0 {
+            return delta;
+        }
+        // The delta helper returns 0 for every pair when the host
+        // clock is unavailable (non-mac); sub-sample deltas on a live
+        // mach clock stay 0 rather than being read as nanoseconds.
+        if core.midi_host_time_now() == 0 {
+            nanosecond_elapsed
+        } else {
+            0
+        }
+    }
+
+    fn end_note(&mut self, source_id: i32, channel: u8, pitch: u8, end_elapsed_samples: u64) {
+        let key = (source_id, channel, pitch);
+        let Some(note) = self.open_notes.get_mut(&key).and_then(|queue| queue.pop_front())
+        else {
+            return;
+        };
+        if self.open_notes.get(&key).is_some_and(|queue| queue.is_empty()) {
+            self.open_notes.remove(&key);
+        }
+        let end_elapsed = match self.punch_out {
+            Some(punch_out) if punch_out > self.start_sample => {
+                end_elapsed_samples.min(punch_out - self.start_sample)
+            }
+            _ => end_elapsed_samples,
+        };
+        let length_samples = end_elapsed
+            .saturating_sub(note.start_elapsed_samples)
+            .max(1);
+        self.push_completed(channel, pitch, note, length_samples);
+    }
+
+    fn finish_open_notes(&mut self, stop_elapsed_samples: u64) {
+        let open = std::mem::take(&mut self.open_notes);
+        for ((_, channel, pitch), queue) in open {
+            for note in queue {
+                let end_elapsed = match self.punch_out {
+                    Some(punch_out) if punch_out > self.start_sample => {
+                        stop_elapsed_samples.min(punch_out - self.start_sample)
+                    }
+                    _ => stop_elapsed_samples,
+                };
+                let length_samples = end_elapsed
+                    .saturating_sub(note.start_elapsed_samples)
+                    .max(1);
+                self.push_completed(channel, pitch, note, length_samples);
+            }
+        }
+    }
+
+    fn push_completed(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        note: MidiRecordingOpenNote,
+        length_samples: u64,
+    ) {
+        for track_id in &self.track_ids {
+            self.notes.push(MidiNoteContract {
+                track_id: *track_id,
+                region_id: 0,
+                pitch,
+                midi_channel: channel,
+                articulation: 0,
+                velocity: note.velocity.clamp(1, 127),
+                start_sample: note.start_sample,
+                length_samples: length_samples.max(1),
+                lyric: String::new(),
+                phoneme: String::new(),
+                pitch_curve_cents: Vec::new(),
+                vibrato_depth_cents: 0,
+                vibrato_rate_millihz: 5_000,
+                portamento_samples: 0,
+                probability: 100,
+                repeat_count: 1,
+            });
+        }
+    }
+}
+
+/// Decode note messages from one packet, mirroring the UI learn
+/// poll's running-status handling. Other messages only advance the
+/// running-status state; they are not recording material.
+fn decode_midi_recording_messages(
+    data_hex: &str,
+    running_status: &mut Option<u8>,
+) -> Vec<MidiRecordingMessage> {
+    let bytes = data_hex
+        .as_bytes()
+        .chunks_exact(2)
+        .filter_map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some(((high << 4) | low) as u8)
+        })
+        .collect::<Vec<_>>();
+    let mut events = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte >= 0xf8 {
+            index += 1;
+            continue;
+        }
+        if byte >= 0x80 {
+            if byte >= 0xf0 {
+                *running_status = None;
+                index += 1;
+                while index < bytes.len() && bytes[index] < 0x80 {
+                    index += 1;
+                }
+                continue;
+            }
+            *running_status = Some(byte);
+            index += 1;
+            continue;
+        }
+        let Some(status) = *running_status else {
+            index += 1;
+            continue;
+        };
+        let kind = status & 0xf0;
+        let data_len = if matches!(kind, 0xc0 | 0xd0) { 1 } else { 2 };
+        if index + data_len > bytes.len() {
+            break;
+        }
+        let data1 = bytes[index];
+        let data2 = if data_len == 2 { bytes[index + 1] } else { 0 };
+        if data1 < 128 && data2 < 128 {
+            let channel = status & 0x0f;
+            match kind {
+                0x80 => events.push(MidiRecordingMessage::NoteOff {
+                    channel,
+                    pitch: data1,
+                }),
+                0x90 if data2 > 0 => events.push(MidiRecordingMessage::NoteOn {
+                    channel,
+                    pitch: data1,
+                    velocity: data2,
+                }),
+                0x90 => events.push(MidiRecordingMessage::NoteOff {
+                    channel,
+                    pitch: data1,
+                }),
+                _ => {}
+            }
+        }
+        index += data_len;
+    }
+    events
+}
+
+fn midi_recording_error_json(code: &str, message: &str, track_id: u32) -> String {
+    serde_json::json!({
+        "ok": false,
+        "code": code,
+        "message": message,
+        "retryable": false,
+        "track_id": track_id,
+    })
+    .to_string()
+}
+
+impl HirariCore {
+    /// `(type, locked, frozen)` for one track from the live layout, or
+    /// `None` when the track does not exist. There is no track-level
+    /// locked flag in the layout today; `frozen` is the track edit
+    /// lock, and a future `locked` layout field is honored if present.
+    fn midi_recording_layout_track(&self, track_id: u32) -> Option<(String, bool, bool)> {
+        let layout: serde_json::Value =
+            serde_json::from_str(&self.get_project_layout_json()).ok()?;
+        let tracks = match &layout {
+            serde_json::Value::Array(tracks) => tracks.as_slice(),
+            serde_json::Value::Object(object) => {
+                object.get("tracks").and_then(|tracks| tracks.as_array())?
+            }
+            _ => return None,
+        };
+        let track = tracks.iter().find(|track| {
+            track.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(track_id))
+        })?;
+        Some((
+            track
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            track
+                .get("locked")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            track
+                .get("frozen")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        ))
+    }
+
+    fn start_midi_recording_inner(
+        &self,
+        track_ids: &[u32],
+        start_sample: u64,
+        punch_in: Option<u64>,
+        punch_out: Option<u64>,
+    ) -> Result<(), (&'static str, String)> {
+        if track_ids.is_empty()
+            || track_ids.len() > 32
+            || track_ids.contains(&0)
+            || track_ids
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != track_ids.len()
+        {
+            return Err((
+                "midi_recording_track_count_invalid",
+                "MIDI recording needs 1 to 32 distinct armed MIDI tracks".to_owned(),
+            ));
+        }
+        if let (Some(punch_in), Some(punch_out)) = (punch_in, punch_out) {
+            if punch_out <= punch_in {
+                return Err((
+                    "midi_recording_punch_range_invalid",
+                    "MIDI punch-out must be after punch-in".to_owned(),
+                ));
+            }
+        }
+        if punch_out.is_some_and(|punch_out| punch_out <= start_sample) {
+            return Err((
+                "midi_recording_punch_expired",
+                "MIDI punch-out is at or before the record start".to_owned(),
+            ));
+        }
+        for &track_id in track_ids {
+            let Some((track_type, locked, frozen)) =
+                self.midi_recording_layout_track(track_id)
+            else {
+                return Err((
+                    "midi_recording_track_not_found",
+                    format!("MIDI recording track {track_id} does not exist"),
+                ));
+            };
+            if !matches!(track_type.as_str(), "Midi" | "MIDI" | "Instrument") {
+                return Err((
+                    "midi_recording_track_not_midi",
+                    format!("Track {track_id} is not a MIDI or Instrument track"),
+                ));
+            }
+            if locked {
+                return Err((
+                    "midi_recording_track_locked",
+                    format!("Track {track_id} is locked"),
+                ));
+            }
+            if frozen {
+                return Err((
+                    "midi_recording_track_frozen",
+                    format!("Track {track_id} is frozen"),
+                ));
+            }
+        }
+        {
+            let slot = self
+                .midi_recording_session
+                .lock()
+                .map_err(|_| {
+                    (
+                        "midi_recording_unavailable",
+                        "MIDI recording session lock is poisoned".to_owned(),
+                    )
+                })?;
+            if slot.as_ref().is_some_and(|session| session.active) {
+                return Err((
+                    "midi_recording_already_active",
+                    "A MIDI recording is already active".to_owned(),
+                ));
+            }
+        }
+        let sample_rate = self.get_sample_rate();
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return Err((
+                "midi_recording_invalid_sample_rate",
+                "MIDI recording needs a valid project sample rate".to_owned(),
+            ));
+        }
+        // Packets queued before this start belong to no capture: drain
+        // and discard them so a note played before record cannot land
+        // in the take. The learn panel's retrospective buffer keeps
+        // only what it already consumed on earlier ticks.
+        let _ = self.poll_midi_input_json();
+        #[cfg(target_os = "macos")]
+        if !self.start_midi_input() {
+            return Err((
+                "midi_input_unavailable",
+                "CoreMIDI input could not be started".to_owned(),
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = self.start_midi_input();
+        let origin = self.midi_host_time_now();
+        let session = MidiRecordingSession {
+            track_ids: track_ids.to_vec(),
+            start_sample,
+            start_host_time: origin,
+            synthetic_host_time: origin == 0,
+            last_host_time: origin,
+            punch_in,
+            punch_out,
+            active: true,
+            auto_stop_requested: false,
+            running_status: HashMap::new(),
+            open_notes: HashMap::new(),
+            notes: Vec::new(),
+            last_committed_notes: 0,
+        };
+        let mut slot = self
+            .midi_recording_session
+            .lock()
+            .map_err(|_| {
+                (
+                    "midi_recording_unavailable",
+                    "MIDI recording session lock is poisoned".to_owned(),
+                )
+            })?;
+        if slot.as_ref().is_some_and(|session| session.active) {
+            return Err((
+                "midi_recording_already_active",
+                "A MIDI recording is already active".to_owned(),
+            ));
+        }
+        *slot = Some(session);
+        Ok(())
+    }
+
+    /// Starts transport MIDI recording on one track at the current
+    /// playhead. Returns false (and starts nothing) for a missing,
+    /// non-MIDI, locked, or frozen track; see the diagnostic twin for
+    /// the refusal code.
+    pub fn start_midi_recording(&self, track_id: u32) -> bool {
+        self.start_midi_recording_inner(&[track_id], self.get_playhead(), None, None)
+            .is_ok()
+    }
+
+    pub fn start_midi_recording_diagnostic_json(&self, track_id: u32) -> String {
+        let start_sample = self.get_playhead();
+        match self.start_midi_recording_inner(&[track_id], start_sample, None, None) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "start_midi_recording",
+                "track_ids": [track_id],
+                "start_sample": start_sample,
+            })
+            .to_string(),
+            Err((code, message)) => midi_recording_error_json(code, &message, track_id),
+        }
+    }
+
+    /// Multi-track start with the transport's punch range (samples),
+    /// mirroring `start_recording_capture_with_punch` for audio.
+    pub fn start_midi_recording_tracks_diagnostic_json(
+        &self,
+        track_ids: &[u32],
+        start_sample: u64,
+        punch_in: Option<u64>,
+        punch_out: Option<u64>,
+    ) -> String {
+        match self.start_midi_recording_inner(track_ids, start_sample, punch_in, punch_out) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "start_midi_recording",
+                "track_ids": track_ids,
+                "start_sample": start_sample,
+                "punch_in": punch_in,
+                "punch_out": punch_out,
+            })
+            .to_string(),
+            Err((code, message)) => midi_recording_error_json(
+                code,
+                &message,
+                track_ids.first().copied().unwrap_or(0),
+            ),
+        }
+    }
+
+    /// Feed seam shared by the real input drain and tests: packets in
+    /// the `poll_midi_input_json` shape become session events. Returns
+    /// the number of decoded note messages; 0 while no recording is
+    /// active (the stream then belongs to the learn panel).
+    pub fn append_midi_recording_input_json(&self, packets_json: &str) -> usize {
+        let packets = serde_json::from_str::<Vec<MidiRecordingPacket>>(packets_json)
+            .unwrap_or_default();
+        self.feed_midi_recording_packets(packets)
+    }
+
+    fn feed_midi_recording_packets(&self, packets: Vec<MidiRecordingPacket>) -> usize {
+        let mut slot = match self.midi_recording_session.lock() {
+            Ok(slot) => slot,
+            Err(_) => return 0,
+        };
+        let Some(session) = slot.as_mut().filter(|session| session.active) else {
+            return 0;
+        };
+        let mut decoded = 0usize;
+        for packet in packets {
+            let mut host_time = packet.host_time;
+            if host_time == 0 {
+                host_time = self.midi_host_time_now();
+                if host_time == 0 {
+                    host_time = session.start_host_time;
+                }
+            }
+            // A zero origin (no live host clock) or a timestamp before
+            // the origin can only be the synthetic/test feed: adopt it
+            // as the origin and use nanosecond elapsed math.
+            if session.start_host_time == 0 || host_time < session.start_host_time {
+                session.start_host_time = host_time;
+                session.synthetic_host_time = true;
+            }
+            session.last_host_time = session.last_host_time.max(host_time);
+            let elapsed = session.elapsed_samples(self, host_time);
+            let sample = session.start_sample.saturating_add(elapsed);
+            if session.punch_out.is_some_and(|punch_out| sample >= punch_out) {
+                session.auto_stop_requested = true;
+            }
+            let messages = {
+                let running_status = session
+                    .running_status
+                    .entry(packet.source_unique_id)
+                    .or_default();
+                decode_midi_recording_messages(&packet.data_hex, running_status)
+            };
+            for message in messages {
+                decoded += 1;
+                match message {
+                    MidiRecordingMessage::NoteOn {
+                        channel,
+                        pitch,
+                        velocity,
+                    } => {
+                        if session.punch_in.is_some_and(|punch_in| sample < punch_in)
+                            || session.punch_out.is_some_and(|punch_out| sample >= punch_out)
+                        {
+                            continue;
+                        }
+                        if velocity == 0 {
+                            session.end_note(
+                                packet.source_unique_id,
+                                channel,
+                                pitch,
+                                elapsed,
+                            );
+                            continue;
+                        }
+                        let queue = session
+                            .open_notes
+                            .entry((packet.source_unique_id, channel, pitch))
+                            .or_default();
+                        if queue.len() < 64 {
+                            queue.push_back(MidiRecordingOpenNote {
+                                start_sample: sample,
+                                start_elapsed_samples: elapsed,
+                                velocity,
+                            });
+                        }
+                    }
+                    MidiRecordingMessage::NoteOff { channel, pitch } => {
+                        session.end_note(packet.source_unique_id, channel, pitch, elapsed);
+                    }
+                }
+            }
+        }
+        decoded
+    }
+
+    /// Drains the shared CoreMIDI input queue into the active MIDI
+    /// recording session and returns the decoded note count. While a
+    /// recording is active this owns the drain (see the session type
+    /// docs); while inactive it drains nothing.
+    pub fn poll_midi_recording(&self) -> usize {
+        if !self.midi_recording_active() {
+            return 0;
+        }
+        let packets_json = self.poll_midi_input_json();
+        self.append_midi_recording_input_json(&packets_json)
+    }
+
+    pub fn midi_recording_active(&self) -> bool {
+        self.midi_recording_session
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|session| session.active))
+            .unwrap_or(false)
+    }
+
+    pub fn midi_recording_auto_stop_requested(&self) -> bool {
+        self.midi_recording_session
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|session| session.auto_stop_requested))
+            .unwrap_or(false)
+    }
+
+    pub fn midi_recording_track_ids(&self) -> Vec<u32> {
+        self.midi_recording_session
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .map(|session| session.track_ids.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Notes committed by the most recent stopped MIDI recording
+    /// (0 after a discard or an empty capture).
+    pub fn midi_recording_last_committed_notes(&self) -> usize {
+        self.midi_recording_session
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .map(|session| session.last_committed_notes)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Completed notes captured so far in the active (or last) session.
+    pub fn midi_recording_captured_notes(&self) -> usize {
+        self.midi_recording_session
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|session| session.notes.len()))
+            .unwrap_or(0)
+    }
+}
+
+impl HirariCore {
+    fn stop_midi_recording_inner(
+        &self,
+        commit: bool,
+    ) -> Result<(usize, Vec<u32>), (&'static str, String)> {
+        // Capture whatever is still queued so the final notes played
+        // before stop are not stranded in the host queue.
+        self.poll_midi_recording();
+        let (notes, track_ids) = {
+            let mut slot = self.midi_recording_session.lock().map_err(|_| {
+                (
+                    "midi_recording_unavailable",
+                    "MIDI recording session lock is poisoned".to_owned(),
+                )
+            })?;
+            let Some(session) = slot.as_mut() else {
+                return Err((
+                    "midi_recording_inactive",
+                    "No MIDI recording is active".to_owned(),
+                ));
+            };
+            if !session.active {
+                return Err((
+                    "midi_recording_inactive",
+                    "No MIDI recording is active".to_owned(),
+                ));
+            }
+            session.active = false;
+            session.auto_stop_requested = false;
+            let stop_host_time = if session.synthetic_host_time {
+                session.last_host_time
+            } else {
+                let now = self.midi_host_time_now();
+                if now > 0 {
+                    now
+                } else {
+                    session.last_host_time
+                }
+            };
+            let stop_elapsed = session.elapsed_samples(self, stop_host_time);
+            session.finish_open_notes(stop_elapsed);
+            session.last_committed_notes = 0;
+            (std::mem::take(&mut session.notes), session.track_ids.clone())
+        };
+        if !commit || notes.is_empty() {
+            return Ok((0, track_ids));
+        }
+        if notes.iter().any(|note| note.validate().is_err()) {
+            return Err((
+                "midi_recording_notes_invalid",
+                "Captured MIDI notes failed validation".to_owned(),
+            ));
+        }
+        for &track_id in &track_ids {
+            let Some((track_type, locked, frozen)) =
+                self.midi_recording_layout_track(track_id)
+            else {
+                return Err((
+                    "midi_recording_track_changed",
+                    format!("MIDI recording track {track_id} no longer exists"),
+                ));
+            };
+            if !matches!(track_type.as_str(), "Midi" | "MIDI" | "Instrument") || locked || frozen
+            {
+                return Err((
+                    "midi_recording_track_changed",
+                    format!("MIDI recording track {track_id} changed during recording"),
+                ));
+            }
+        }
+        let committed = notes.len();
+        // One undo step for the whole take, mirroring the
+        // retrospective-insert commit: explicit transaction around a
+        // single contract mutation.
+        self.begin_undo_transaction("Record MIDI");
+        let applied = self.mutate_midi_note_contracts(true, |existing| {
+            existing.extend(notes.iter().cloned());
+            true
+        });
+        if !applied {
+            let _ = self.abort_undo_transaction();
+            return Err((
+                "midi_recording_commit_rejected",
+                "MIDI recording notes were rejected".to_owned(),
+            ));
+        }
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return Err((
+                "midi_recording_commit_rejected",
+                "MIDI recording undo commit failed".to_owned(),
+            ));
+        }
+        if let Ok(mut slot) = self.midi_recording_session.lock() {
+            if let Some(session) = slot.as_mut() {
+                session.last_committed_notes = committed;
+            }
+        }
+        Ok((committed, track_ids))
+    }
+
+    /// Stops the active MIDI recording. With `commit` the captured
+    /// notes land on the armed track(s) as one undo step; an empty
+    /// capture is a no-op success with no undo entry. Without
+    /// `commit` the capture is discarded.
+    pub fn stop_midi_recording(&self, commit: bool) -> bool {
+        self.stop_midi_recording_inner(commit).is_ok()
+    }
+
+    pub fn stop_midi_recording_diagnostic_json(&self, commit: bool) -> String {
+        match self.stop_midi_recording_inner(commit) {
+            Ok((committed_notes, track_ids)) => serde_json::json!({
+                "ok": true,
+                "operation": "stop_midi_recording",
+                "committed_notes": committed_notes,
+                "discarded": !commit,
+                "track_ids": track_ids,
+            })
+            .to_string(),
+            Err((code, message)) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "message": message,
+                "retryable": false,
+                "committed_notes": 0,
+            })
+            .to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod recording_prepared_import_tests {
     use super::*;
@@ -506,6 +1375,65 @@ mod recording_prepared_import_tests {
     // consumed state directly is the minimal fixture for that branch (the
     // native import-ticket path to status 1 is covered by the integration
     // recording workflow tests).
+    #[test]
+    fn punch_point_setter_validates_pair_and_diagnostic_reports() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        // A fresh core carries no punch points (legacy defaults).
+        assert_eq!(core.punch_start_sample(), None);
+        assert_eq!(core.punch_end_sample(), None);
+        assert!(!core.is_punch_enabled());
+
+        // An inverted or empty pair is refused without mutating state,
+        // whether or not punch is being enabled.
+        assert!(!core.set_punch_points(Some(9_600), Some(4_800), true));
+        assert!(!core.set_punch_points(Some(4_800), Some(4_800), false));
+        assert_eq!(core.punch_start_sample(), None);
+        // An enabled punch needs both points.
+        assert!(!core.set_punch_points(Some(4_800), None, true));
+        assert!(!core.set_punch_points(None, Some(9_600), true));
+        assert!(!core.is_punch_enabled());
+
+        // A disabled punch may carry one draft point.
+        assert!(core.set_punch_points(Some(4_800), None, false));
+        assert_eq!(core.punch_start_sample(), Some(4_800));
+        assert!(!core.is_punch_enabled());
+
+        // The diagnostic twin reports the accepted state like the cycle one.
+        let accepted: serde_json::Value = serde_json::from_str(
+            &core.set_punch_points_diagnostic_json(Some(4_800), Some(9_600), true),
+        )
+        .unwrap();
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["operation"], "set_punch_points");
+        assert_eq!(accepted["enabled"], true);
+        assert_eq!(accepted["start_sample"], 4_800);
+        assert_eq!(accepted["end_sample"], 9_600);
+        assert!(core.is_punch_enabled());
+
+        let refused: serde_json::Value = serde_json::from_str(
+            &core.set_punch_points_diagnostic_json(Some(9_600), Some(4_800), true),
+        )
+        .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["code"], "invalid_punch_range");
+        // The refusal left the accepted pair untouched.
+        assert_eq!(core.punch_start_sample(), Some(4_800));
+        assert_eq!(core.punch_end_sample(), Some(9_600));
+
+        // The plain-sample twin mirrors `set_cycle_range`.
+        assert!(core.set_punch_range(100, 200, false));
+        assert_eq!(core.punch_start_sample(), Some(100));
+        assert_eq!(core.punch_end_sample(), Some(200));
+        assert!(!core.is_punch_enabled());
+
+        // A new project clears the locators like the cycle range.
+        core.new_project();
+        assert_eq!(core.punch_start_sample(), None);
+        assert_eq!(core.punch_end_sample(), None);
+        assert!(!core.is_punch_enabled());
+    }
+
     #[test]
     fn recording_import_prepared_without_file_returns_err_not_panic() {
         let _guard = crate::tests::native_engine_test_guard();
@@ -521,6 +1449,212 @@ mod recording_prepared_import_tests {
         assert!(
             error.to_string().contains("prepared recording has no file (already imported?)"),
             "unexpected error: {error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod midi_recording_tests {
+    use super::*;
+
+    const BASE_HOST_TIME: u64 = 1_000_000_000;
+    const QUARTER_SECOND_NS: u64 = 250_000_000;
+
+    fn packet(host_time: u64, data_hex: &str) -> serde_json::Value {
+        serde_json::json!({
+            "source_unique_id": 7,
+            "host_time": host_time,
+            "data_hex": data_hex,
+        })
+    }
+
+    fn feed(core: &HirariCore, packets: Vec<serde_json::Value>) -> usize {
+        core.append_midi_recording_input_json(&serde_json::Value::Array(packets).to_string())
+    }
+
+    fn notes_on(core: &HirariCore, track_id: u32) -> Vec<MidiNoteContract> {
+        serde_json::from_str::<Vec<MidiNoteContract>>(&core.midi_notes_json())
+            .expect("MIDI notes JSON must parse")
+            .into_iter()
+            .filter(|note| note.track_id == track_id)
+            .collect()
+    }
+
+    #[test]
+    fn midi_recording_commits_notes_as_one_undo_step() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(4.0);
+        core.set_playhead(start);
+        let sample_rate = core.get_sample_rate();
+        assert!(sample_rate > 0.0);
+        let depth_before = core.undo_depth();
+
+        assert!(core.start_midi_recording(track));
+        assert!(core.midi_recording_active());
+        // A second start while active is refused, not a re-origin.
+        assert!(!core.start_midi_recording(track));
+
+        // Note 60 (velocity 90) for a quarter second, then note 64
+        // (velocity 70) left open to be closed at stop.
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "903c5a"),
+                    packet(BASE_HOST_TIME + QUARTER_SECOND_NS, "803c00"),
+                    packet(BASE_HOST_TIME + 2 * QUARTER_SECOND_NS, "904046"),
+                ],
+            ),
+            3
+        );
+        assert_eq!(core.midi_recording_captured_notes(), 1);
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["committed_notes"], 2);
+        assert!(!core.midi_recording_active());
+        assert_eq!(core.midi_recording_last_committed_notes(), 2);
+        assert_eq!(core.undo_depth(), depth_before + 1);
+
+        let expected_quarter = (sample_rate * 0.25).round() as u64;
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 2);
+        assert_eq!(landed[0].pitch, 60);
+        assert_eq!(landed[0].velocity, 90);
+        assert_eq!(landed[0].start_sample, start);
+        assert_eq!(landed[0].length_samples, expected_quarter);
+        assert_eq!(landed[1].pitch, 64);
+        assert_eq!(landed[1].velocity, 70);
+        assert_eq!(landed[1].start_sample, start + 2 * expected_quarter);
+        assert_eq!(landed[1].length_samples, 1);
+
+        core.undo();
+        assert!(notes_on(&core, track).is_empty(), "one undo removes the take");
+        assert_eq!(core.midi_notes_json(), "[]");
+    }
+
+    #[test]
+    fn midi_recording_empty_capture_is_noop_without_undo() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let depth_before = core.undo_depth();
+
+        assert!(core.start_midi_recording(track));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["committed_notes"], 0);
+        assert_eq!(core.undo_depth(), depth_before);
+        assert_eq!(core.midi_notes_json(), "[]");
+
+        // Discard path: fed notes never land and record no undo entry.
+        assert!(core.start_midi_recording(track));
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "903c5a"),
+                    packet(BASE_HOST_TIME + QUARTER_SECOND_NS, "803c00"),
+                ],
+            ),
+            2
+        );
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(false))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["discarded"], true);
+        assert_eq!(diagnostic["committed_notes"], 0);
+        assert_eq!(core.undo_depth(), depth_before);
+        assert_eq!(core.midi_notes_json(), "[]");
+
+        // Stopping with nothing active is a named refusal, not a panic.
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["code"], "midi_recording_inactive");
+    }
+
+    #[test]
+    fn midi_recording_refuses_wrong_kind_missing_and_frozen_tracks() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let audio = core.add_audio_track();
+        assert_ne!(audio, 0);
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.start_midi_recording_diagnostic_json(audio))
+                .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], false);
+        assert_eq!(diagnostic["code"], "midi_recording_track_not_midi");
+        assert!(!core.midi_recording_active());
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.start_midi_recording_diagnostic_json(999_999))
+                .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["code"], "midi_recording_track_not_found");
+
+        // Frozen is the track edit-lock the layout carries: recording
+        // onto a frozen MIDI track is refused by name.
+        let frozen = core.add_midi_track();
+        assert_ne!(frozen, 0);
+        assert!(core.freeze_track_to_project_end(frozen));
+        assert!(core.is_track_frozen(frozen));
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.start_midi_recording_diagnostic_json(frozen))
+                .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["code"], "midi_recording_track_frozen");
+        assert!(!core.midi_recording_active());
+    }
+
+    #[test]
+    fn midi_recording_punch_drops_pre_punch_notes() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let start = core.beats_to_samples(4.0);
+        let sample_rate = core.get_sample_rate();
+        let punch_in = start + (sample_rate * 0.5).round() as u64;
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_diagnostic_json(
+                &[track],
+                start,
+                Some(punch_in),
+                None,
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+
+        // Note 60 entirely before the punch: dropped. Note 62 after
+        // the punch: kept at its played position.
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "903c5a"),
+                    packet(BASE_HOST_TIME + QUARTER_SECOND_NS, "803c00"),
+                    packet(BASE_HOST_TIME + 3 * QUARTER_SECOND_NS, "903e46"),
+                    packet(BASE_HOST_TIME + 4 * QUARTER_SECOND_NS, "803e00"),
+                ],
+            ),
+            4
+        );
+        assert!(core.stop_midi_recording(true));
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].pitch, 62);
+        assert_eq!(
+            landed[0].start_sample,
+            start + (sample_rate * 0.75).round() as u64
         );
     }
 }

@@ -778,8 +778,44 @@ impl TrackVisualContract {
     }
 }
 
+/// Input-monitor mode codes persisted on each document track. Auto (0)
+/// is the default every fresh track starts in, so the document field
+/// skips serialization at zero and legacy documents stay byte-identical;
+/// the engine stores the same codes in its per-track realtime runtime
+/// (`crate::track_runtime::INPUT_MONITOR_*`).
+pub const INPUT_MONITOR_MODE_AUTO: u8 = 0;
+pub const INPUT_MONITOR_MODE_IN: u8 = 1;
+pub const INPUT_MONITOR_MODE_OFF: u8 = 2;
+
+/// One track's input-monitor mode. This is the control-plane mirror
+/// element for [`crate::project::ProjectTrack::input_monitor_mode`],
+/// mirroring [`TrackVisualContract`]: the document carries the mode on
+/// the track itself (skip-if-Auto), while the running core keeps the
+/// non-default modes in one sorted table that save overlays onto the
+/// document tracks and load restores with native-id remapping before
+/// pushing each mode back into the engine runtime. No row means Auto.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackInputMonitorContract {
+    pub track_id: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub input_monitor_mode: u8,
+}
+
+impl TrackInputMonitorContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.track_id == 0 || self.input_monitor_mode > INPUT_MONITOR_MODE_OFF {
+            bail!("invalid track input monitor mode");
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
+}
+
+pub(crate) fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

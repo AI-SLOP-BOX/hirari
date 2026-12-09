@@ -240,6 +240,13 @@ impl HirariCore {
         document.cycle_end_sample = engine.cycle_end();
         document.cycle_enabled =
             engine.is_loop_enabled() && document.cycle_end_sample > document.cycle_start_sample;
+        // Punch points have no native register; the Core mirror is
+        // authoritative, exactly as the cycle range is engine-authoritative
+        // above. Both ride the document so load/rollback restore them.
+        let punch_points = self.punch_points_snapshot();
+        document.punch_start_sample = punch_points.start_sample;
+        document.punch_end_sample = punch_points.end_sample;
+        document.punch_enabled = punch_points.enabled;
         document.metronome_enabled = engine.is_metronome_enabled();
         document.master_gain = engine.get_master_gain();
         // Root and scale are control-plane state, not engine state. This
@@ -547,6 +554,32 @@ impl HirariCore {
                         track.hidden = false;
                     }
                 }
+            }
+        }
+        // Input-monitor modes ride on the document tracks the same way.
+        // Unlike the pure-mirror attributes above, the engine runtime
+        // holds the live mode, so it is authoritative when it answers;
+        // the core mirror is the fallback for a track the engine no
+        // longer resolves. No engine answer and no row means Auto, so
+        // legacy-loaded documents resave without the field.
+        {
+            let modes = self
+                .input_monitor_modes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("input monitor lock poisoned"))?
+                .clone();
+            for track in &mut document.tracks {
+                let mode = self
+                    .track_input_monitor_mode(track.id)
+                    .and_then(|mode| u8::try_from(mode).ok())
+                    .or_else(|| {
+                        modes
+                            .iter()
+                            .find(|row| row.track_id == track.id)
+                            .map(|row| row.input_monitor_mode)
+                    })
+                    .unwrap_or(crate::project_contracts::INPUT_MONITOR_MODE_AUTO);
+                track.input_monitor_mode = mode;
             }
         }
         document.midi_events = self

@@ -228,6 +228,7 @@ fn late_project_load_failure_restores_the_complete_editable_session() {
     let cycle: serde_json::Value =
         serde_json::from_str(&core.set_cycle_range_diagnostic_json(4_800, 9_600, true)).unwrap();
     assert_eq!(cycle["ok"], true);
+    assert!(core.set_punch_points(Some(4_800), Some(9_600), true));
     core.set_metronome_enabled(true);
     assert!(core.set_master_gain(0.73));
     // Create the redo branch last: any later committed edit would invalidate it.
@@ -250,6 +251,9 @@ fn late_project_load_failure_restores_the_complete_editable_session() {
     candidate.metadata.bpm = 99.0;
     candidate.master_gain = 0.25;
     candidate.cycle_enabled = false;
+    candidate.punch_start_sample = Some(19_200);
+    candidate.punch_end_sample = Some(28_800);
+    candidate.punch_enabled = false;
     candidate.metronome_enabled = false;
     let candidate_note = candidate.midi_notes.iter_mut().find(|note| note.track_id == midi).unwrap();
     candidate_note.pitch = 64;
@@ -290,6 +294,11 @@ fn late_project_load_failure_restores_the_complete_editable_session() {
     );
     let after = rollback_snapshot(&fixture);
     assert_eq!(after, before, "late load failure must restore every session layer");
+    // The snapshot's document equality already covers the punch points;
+    // name them behaviorally too (the candidate carried a different pair).
+    assert!(core.is_punch_enabled());
+    assert_eq!(core.punch_start_sample(), Some(4_800));
+    assert_eq!(core.punch_end_sample(), Some(9_600));
 
     // Verify the native and Core pickup latches behaviorally; their snapshot
     // types intentionally do not expose private mapping internals for equality.
