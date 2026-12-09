@@ -87,6 +87,38 @@ fn cycle_freeze_tail_for(core_key: usize) -> u32 {
     next
 }
 
+/// Freeze wet/dry choice, keyed by core like the freeze tail. Default
+/// `false` (DRY): the historical pre-strip capture, byte-identical to
+/// freezes made before this cycler existed. Session-only: the choice
+/// applies to the next freeze start; the snapshot's wet-ness itself is
+/// carried by the frozen store and its on-disk artifact marker.
+/// Freeze naming differs from RIP naming (see `track_freeze_host`):
+/// freeze DRY captures pre-fader (live strip applies on playback),
+/// freeze WET captures post-fader baked audio (strip bypassed on
+/// playback).
+thread_local! {
+    static FREEZE_WET: std::cell::RefCell<Option<(usize, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn freeze_wet_for(core_key: usize) -> bool {
+    FREEZE_WET.with(|slot| match slot.borrow().as_ref() {
+        Some((key, wet)) if *key == core_key => *wet,
+        _ => false,
+    })
+}
+
+fn cycle_freeze_wet_for(core_key: usize) -> bool {
+    let next = !freeze_wet_for(core_key);
+    FREEZE_WET.with(|slot| *slot.borrow_mut() = Some((core_key, next)));
+    next
+}
+
+#[cfg(test)]
+fn clear_freeze_wet() {
+    FREEZE_WET.with(|slot| *slot.borrow_mut() = None);
+}
+
 fn rip_options_for(core_key: usize) -> RenderInPlaceOptions {
     let hit = RIP_OPTIONS.with(|slot| match slot.borrow().as_ref() {
         Some((key, options)) if *key == core_key => Some(*options),
@@ -155,10 +187,15 @@ fn rip_variant_text(options: RenderInPlaceOptions) -> String {
 }
 
 impl HirariAmeApp {
-    /// Freeze-tail cycler (inspector heading, beside the freeze
-    /// button): cycles the tail captured beyond the project end.
+    /// Freeze-tail and freeze wet/dry cyclers (render row, beside the
+    /// freeze button): the tail cycles the capture beyond the project
+    /// end; the wet cycler chooses the next capture's tap point.
     /// Thread-local per-core like the RIP options; the freeze start
-    /// reads the same selection.
+    /// reads the same selections. Both live in this one view because
+    /// the row that mounts it (`cards/clip_inspector.rs`, outside this
+    /// change's ownership) pushes `freeze_tail_view()` as a single
+    /// child — composing the wet cycler here places it beside the tail
+    /// without touching that row.
     pub(in crate::ameui) fn freeze_tail_view(&self) -> View {
         let core_key = self.render_in_place_core_key();
         let index = freeze_tail_index_for(core_key);
@@ -168,7 +205,7 @@ impl HirariAmeApp {
             || self.recording_active.get()
             || self.recording_processing.get();
         let feedback = self.transport_feedback.clone();
-        ButtonView::new(format!("Tail {}", rip_tail_label(index)))
+        let tail = ButtonView::new(format!("Tail {}", rip_tail_label(index)))
             .small()
             .secondary()
             .tooltip(
@@ -182,6 +219,37 @@ impl HirariAmeApp {
                     "Freeze tail: {}",
                     rip_tail_label(next)
                 )));
+            });
+        View::HStack(vec![View::from(tail), self.freeze_wet_view()])
+    }
+
+    /// Freeze capture cycler: DRY captures pre-fader (live strip applies
+    /// on playback); WET captures post-fader baked audio (strip bypassed
+    /// on playback). Default DRY keeps the historical capture semantics.
+    pub(in crate::ameui) fn freeze_wet_view(&self) -> View {
+        let core_key = self.render_in_place_core_key();
+        let wet = freeze_wet_for(core_key);
+        let disabled = self.core.is_none()
+            || self.playing.get()
+            || self.audio_export_busy()
+            || self.recording_active.get()
+            || self.recording_processing.get();
+        let feedback = self.transport_feedback.clone();
+        ButtonView::new(format!("Freeze {}", if wet { "WET" } else { "DRY" }))
+            .small()
+            .secondary()
+            .tooltip(
+                "Freeze capture: DRY captures pre-fader (live strip applies on playback) or WET captures post-fader baked (strip bypassed on playback) — click to cycle",
+            )
+            .action_id("inspector.freeze_wet")
+            .disabled(disabled)
+            .on_press(move |_| {
+                let next = cycle_freeze_wet_for(core_key);
+                feedback.set(Some(if next {
+                    "Freeze capture: WET (post-fader baked)".to_owned()
+                } else {
+                    "Freeze capture: DRY (pre-fader, live strip applies)".to_owned()
+                }));
             })
             .into()
     }
@@ -230,6 +298,7 @@ impl HirariAmeApp {
             track_id,
             self.project_path.borrow().clone(),
             freeze_tail_seconds_for(self.render_in_place_core_key()),
+            freeze_wet_for(self.render_in_place_core_key()),
         ) {
             Ok(()) => {
                 self.freeze_progress.set(0);
@@ -875,6 +944,24 @@ mod tests {
         assert_eq!(freeze_tail_seconds_for(key), 0);
         // Leave no residue for later tests on this thread.
         FREEZE_TAIL_INDEX.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    fn freeze_wet_defaults_to_dry_and_cycles() {
+        let key = 977_002usize;
+        clear_freeze_wet();
+        // Default is DRY: the historical pre-strip capture semantics.
+        assert!(!freeze_wet_for(key));
+        FREEZE_WET.with(|slot| *slot.borrow_mut() = Some((key, false)));
+        assert!(!freeze_wet_for(key));
+        assert!(cycle_freeze_wet_for(key));
+        assert!(freeze_wet_for(key));
+        assert!(!cycle_freeze_wet_for(key));
+        assert!(!freeze_wet_for(key));
+        // A different core key does not inherit this selection.
+        assert!(!freeze_wet_for(key.wrapping_add(1)));
+        // Leave no residue for later tests on this thread.
+        clear_freeze_wet();
     }
 
     #[test]

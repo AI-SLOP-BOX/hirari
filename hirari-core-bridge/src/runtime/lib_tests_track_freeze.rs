@@ -139,7 +139,7 @@ fn freeze_and_unfreeze_history_replay_the_original_audio_after_retirement() {
     let project = parent.join("Session.hirari").to_string_lossy().into_owned();
     let engine = core.engine_opt().unwrap().get_core();
     let depth = core.undo_depth();
-    core.start_track_freeze(track, Some(project), 2).unwrap();
+    core.start_track_freeze(track, Some(project), 2, false).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         if let Some(result) = core.poll_track_freeze() {
@@ -234,9 +234,9 @@ fn background_freeze_can_be_cancelled_before_it_publishes() {
     let project = parent.join("Session.hirari").to_string_lossy().into_owned();
     let engine = core.engine_opt().unwrap().get_core();
     let format = engine.freeze_format.lock();
-    core.start_track_freeze(track, Some(project.clone()), 2).unwrap();
+    core.start_track_freeze(track, Some(project.clone()), 2, false).unwrap();
     assert_eq!(core.track_freeze_progress(), Some(0));
-    assert!(core.start_track_freeze(track, Some(project), 2).is_err());
+    assert!(core.start_track_freeze(track, Some(project), 2, false).is_err());
     assert!(core.cancel_track_freeze());
     drop(format);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -950,7 +950,7 @@ fn freeze_tail_parameter_controls_snapshot_length() {
         }
     };
     let freeze_and_poll = |tail_seconds: u64| {
-        core.start_track_freeze(track, Some(project.clone()), tail_seconds)
+        core.start_track_freeze(track, Some(project.clone()), tail_seconds, false)
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -973,4 +973,148 @@ fn freeze_tail_parameter_controls_snapshot_length() {
     assert_eq!(freeze_and_poll(3), 44_100 + 3 * rate);
     assert!(core.unfreeze_track(track));
     std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn wet_freeze_bakes_the_strip_and_playback_does_not_reapply_it() {
+    // Freeze DRY is the historical pre-strip capture (live strip applies
+    // on playback); freeze WET captures post-strip and playback skips
+    // the strip. See `track_freeze_host` for the exact tap points.
+    let fixture = TrackFreezeEngine::new();
+    // Finalize applies the process-global VCA manager keyed by track id,
+    // and earlier tests leave assignments behind for reused ids. Clear
+    // it so the baked ratio below is exactly the strip's; the fixture
+    // holds the engine guard, so no guarded test can interleave.
+    crate::realtime_vca_manager::hirari_vca_clear();
+    let source = fixture.artifact("wet-take");
+    write_test_tone_wav(&source, 48_000, 4_800);
+    assert!(fixture
+        .engine()
+        .add_region(fixture.track, source.to_str().unwrap(), 0.0));
+    let (runtime, strip) = {
+        let session = fixture.session();
+        (
+            crate::track_runtime::runtime(session.runtime()).unwrap(),
+            session.strip(),
+        )
+    };
+    let is_wet = || unsafe {
+        crate::track_frozen_store::hirari_track_frozen_store_is_wet(fixture.frozen())
+    };
+    let snapshot_peak = |range: std::ops::Range<u32>| {
+        range.fold(0.0f32, |peak, index| {
+            peak.max(fixture.current_sample(0, index).abs())
+                .max(fixture.current_sample(1, index).abs())
+        })
+    };
+    let freeze_to_file = |name: &str, wet: bool| {
+        let artifact = fixture.artifact(name);
+        let path = artifact.to_string_lossy().into_owned();
+        assert!(unsafe {
+            crate::track_freeze_host::freeze_project_end_to_file(
+                fixture.host(),
+                fixture.track,
+                48_000,
+                0,
+                &path,
+                wet,
+                None,
+            )
+        });
+        artifact
+    };
+
+    // Dry baseline at unity: pre-strip capture, unmarked store, and an
+    // artifact of exactly the writer's historical bytes.
+    assert!(fixture.engine().set_track_volume(fixture.track, 1.0));
+    unsafe { crate::channel_strip::hirari_channel_strip_reset(strip) };
+    let dry_artifact = freeze_to_file("wet-dry", false);
+    assert!(fixture.is_frozen());
+    assert!(!is_wet(), "dry snapshot must not be marked wet");
+    // The region end is measured at the engine rate (44.1 kHz here), so
+    // the snapshot length is whatever the dry project-end freeze chose;
+    // the wet freeze must choose exactly the same length.
+    let total = fixture.total_samples();
+    assert!(total > 384, "snapshot must cover the playback segment");
+    let dry_peak = snapshot_peak(0..total as u32);
+    assert!(dry_peak > 0.01, "dry capture must be audible (peak {dry_peak})");
+    assert!(!crate::track_freeze_host::freeze_artifact_is_wet(
+        dry_artifact.to_string_lossy().as_bytes()
+    ));
+    let dry_bytes = std::fs::read(&dry_artifact).unwrap();
+    assert!(unsafe { crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), fixture.track) });
+
+    // Wet capture at fader 0.25: the strip (0.25 gain, constant-power
+    // centre pan sqrt(2)/2 per channel, unity EQ) is baked in, so the
+    // snapshot peak drops by exactly that factor versus the dry unity
+    // capture. Length is unchanged; the artifact gains only the wet
+    // marker chunk.
+    assert!(fixture.engine().set_track_volume(fixture.track, 0.25));
+    unsafe { crate::channel_strip::hirari_channel_strip_reset(strip) };
+    let wet_artifact = freeze_to_file("wet-wet", true);
+    assert!(fixture.is_frozen());
+    assert!(is_wet(), "wet snapshot must be marked wet in the store");
+    assert_eq!(fixture.total_samples(), total);
+    let wet_peak = snapshot_peak(0..total as u32);
+    let expected = dry_peak * 0.25 * std::f32::consts::SQRT_2 / 2.0;
+    assert!(
+        (wet_peak / expected - 1.0).abs() < 0.05,
+        "wet peak {wet_peak} must be the dry peak with the 0.25 strip baked in (expected ~{expected})"
+    );
+    assert!(crate::track_freeze_host::freeze_artifact_is_wet(
+        wet_artifact.to_string_lossy().as_bytes()
+    ));
+    let wet_bytes = std::fs::read(&wet_artifact).unwrap();
+    assert_eq!(
+        wet_bytes.len(),
+        dry_bytes.len() + 10,
+        "wet artifact is the dry artifact plus the 10-byte marker chunk"
+    );
+
+    // Playback with the fader restored to unity must NOT re-apply the
+    // strip: the work buffer carries the baked snapshot segment exactly,
+    // and the send taps carry the same baked segment (not stale audio,
+    // not a re-stripped copy). A re-applied centre pan alone would scale
+    // the segment peak by sqrt(2)/2.
+    assert!(fixture.engine().set_track_volume(fixture.track, 1.0));
+    unsafe { crate::channel_strip::hirari_channel_strip_reset(strip) };
+    let segment_peak = snapshot_peak(256..384);
+    let tap_peak = |tap: crate::track_runtime::Tap| {
+        let left = unsafe { std::slice::from_raw_parts(tap.left, 128) };
+        let right = unsafe { std::slice::from_raw_parts(tap.right, 128) };
+        left.iter()
+            .chain(right.iter())
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+    };
+    runtime.stage(128, 120.0, true);
+    let routed = [0.05; 128];
+    assert!(runtime.add_input(routed.as_ptr(), routed.as_ptr(), 128));
+    runtime.process_accumulated(128, 256, false);
+    let work_peak = tap_peak(runtime.work(128).unwrap());
+    assert!(
+        (work_peak - segment_peak).abs() < 1e-6,
+        "wet playback must replay the baked segment verbatim (work {work_peak} vs snapshot {segment_peak})"
+    );
+    assert!((tap_peak(runtime.send_post(128).unwrap()) - segment_peak).abs() < 1e-6);
+    assert!((tap_peak(runtime.send_pre(128).unwrap()) - segment_peak).abs() < 1e-6);
+
+    // The marker survives the disk round trip the project load uses:
+    // restoring the wet artifact republishes it as wet with identical
+    // audio.
+    assert!(unsafe { crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), fixture.track) });
+    assert!(!is_wet());
+    let wet_path = wet_artifact.to_string_lossy().into_owned();
+    assert!(unsafe {
+        crate::track_freeze_host::hirari_track_restore_freeze(
+            fixture.host(),
+            fixture.track,
+            wet_path.as_ptr(),
+            wet_path.len(),
+            total,
+            48_000,
+        )
+    });
+    assert!(is_wet(), "restored wet artifact must republish as wet");
+    assert_eq!(fixture.total_samples(), total);
+    assert_eq!(snapshot_peak(0..total as u32), wet_peak);
 }

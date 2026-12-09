@@ -10,6 +10,21 @@
 //! Every entry point runs on the control thread. The render never holds the
 //! engine's tracks lock: the handles it works through belong to a track the pin
 //! keeps alive, and that lock is taken only for one `TrackSession` at a time.
+//!
+//! Freeze capture variants (UI labels `DRY`/`WET`, named after the Render in
+//! Place cycler but with freeze-specific tap points — do not conflate):
+//! DRY (default) captures `process` output before the finalise stage, so
+//! fader/pan/automation/EQ/VCA/PDC apply live on frozen playback; this is
+//! the historical behaviour and every legacy entry point keeps it. WET
+//! applies the same `finalize` the live graph runs to the capture block
+//! (chunked through the work buffer; see `render_block`), baking the strip
+//! into the snapshot, and marks the store wet so playback skips the strip
+//! (see `track_runtime_impl`). RIP's DRY is the post-EQ pre-fader tap and
+//! RIP's WET the post-fader work buffer; freeze DRY is pre-EQ (pre-finalise)
+//! and freeze WET is exactly the live work buffer after finalize. Mute
+//! gate: both captures run with `freeze_capture`, bypassing the live mute
+//! gate exactly as dry capture always has; live playback of either kind
+//! still honours mute, and a deactivated track captures silence in both.
 
 use std::ffi::{c_void, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -29,8 +44,8 @@ use crate::engine_block_host::FreezePlayback;
 use crate::region_store::hirari_region_store_project_end;
 use crate::track_frozen_store::{
     capture_history_render, hirari_track_frozen_store_clear, hirari_track_frozen_store_is_frozen,
-    hirari_track_frozen_store_publish, hirari_track_frozen_store_retire,
-    hirari_track_frozen_store_set_path, republish_history_audio, FrozenHistoryRender,
+    hirari_track_frozen_store_retire, hirari_track_frozen_store_set_path,
+    publish_frozen_wet_snapshot, republish_history_audio, FrozenHistoryRender,
 };
 use crate::track_process::hirari_track_freeze_render;
 use crate::track_runtime::{hirari_track_runtime_reset_for_offline_render, runtime};
@@ -247,6 +262,75 @@ struct OfflineRender<'a, 'engine> {
     playback: &'a FreezePlayback<'engine>,
     total_samples: u64,
     progress: Option<&'a FreezeProgress>,
+    wet: bool,
+}
+
+/// Applies the live finalise (strip) stage to one captured block for a
+/// wet freeze. The capture block is not the runtime work buffer, and the
+/// offline render block (1024 frames) can exceed the work buffer's
+/// device-block capacity, so driving `process` with live-output semantics
+/// would be rejected by the block-capacity gate. Instead the block is
+/// staged through the work buffer in work-capacity chunks and the real
+/// `TrackRuntime::finalize` runs per chunk at its playhead offset; the
+/// strip stages are per-sample stateful (smoothing, EQ shelf state, PDC
+/// delay line, automation hints evaluated by sample time), so chunked
+/// application is the same signal the live graph produces. A work buffer
+/// that cannot address a stereo chunk fails the freeze rather than
+/// silently publishing a mislabelled dry snapshot as wet.
+fn apply_wet_strip(
+    runtime: &crate::track_runtime::TrackRuntime,
+    source_left: *mut f32,
+    source_right: *mut f32,
+    frames: u32,
+    playhead: u64,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let work = runtime.work_storage();
+        if work.is_null()
+            || unsafe { hirari_audio_buffer_storage_channels(work) } < 2
+        {
+            return false;
+        }
+        let capacity = unsafe { hirari_audio_buffer_storage_samples(work) };
+        if capacity == 0 {
+            return false;
+        }
+        let mut offset = 0u32;
+        while offset < frames {
+            let chunk = capacity.min(frames - offset);
+            let Some(tap) = runtime.work(chunk) else {
+                return false;
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    source_left.add(offset as usize),
+                    tap.left,
+                    chunk as usize,
+                );
+                std::ptr::copy_nonoverlapping(
+                    source_right.add(offset as usize),
+                    tap.right,
+                    chunk as usize,
+                );
+            }
+            runtime.finalize(chunk, playhead + u64::from(offset));
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tap.left,
+                    source_left.add(offset as usize),
+                    chunk as usize,
+                );
+                std::ptr::copy_nonoverlapping(
+                    tap.right,
+                    source_right.add(offset as usize),
+                    chunk as usize,
+                );
+            }
+            offset += chunk;
+        }
+        true
+    }))
+    .unwrap_or(false)
 }
 
 unsafe extern "C" fn reset_offline(context: *mut c_void) -> bool {
@@ -288,7 +372,10 @@ unsafe extern "C" fn render_block(
     unsafe {
         hirari_audio_buffer_storage_clear(block, 0, hirari_audio_buffer_storage_samples(block));
         // Capture the signal before the mixer gates and strip. The live
-        // mixer will apply those controls when playing the frozen audio.
+        // mixer will apply those controls when playing the frozen audio,
+        // unless this is a wet capture, which applies the strip to the
+        // block below (see `apply_wet_strip`) and marks the snapshot wet
+        // so playback skips the strip.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             context.playback.stage(context.runtime, playhead, frames);
             runtime.process(block, frames, playhead, true, true, false);
@@ -300,6 +387,17 @@ unsafe extern "C" fn render_block(
         let source_left = hirari_audio_buffer_storage_read_pointer(block, 0, 0);
         let source_right = hirari_audio_buffer_storage_read_pointer(block, 1, 0);
         if source_left.is_null() || source_right.is_null() {
+            return false;
+        }
+        if context.wet
+            && !apply_wet_strip(
+                runtime,
+                source_left.cast_mut(),
+                source_right.cast_mut(),
+                frames,
+                playhead,
+            )
+        {
             return false;
         }
         std::ptr::copy_nonoverlapping(source_left, left, frames as usize);
@@ -316,6 +414,7 @@ fn render_offline(
     total_samples: u64,
     playback: &FreezePlayback<'_>,
     progress: Option<&FreezeProgress>,
+    wet: bool,
 ) -> Option<RenderStorage> {
     if runtime.is_null()
         || total_samples == 0
@@ -332,6 +431,7 @@ fn render_offline(
         playback,
         total_samples,
         progress,
+        wet,
     };
     let complete = unsafe {
         hirari_track_freeze_render(
@@ -360,6 +460,7 @@ fn publish(
     total_samples: u64,
     sample_rate: u32,
     cache_path: &[u8],
+    wet: bool,
     expected_track: Option<*mut c_void>,
     expected_layout: Option<u64>,
 ) -> bool {
@@ -373,7 +474,14 @@ fn publish(
     {
         return false;
     }
-    if !publish_audio(&session, rendered, total_samples, sample_rate, cache_path) {
+    if !publish_audio(
+        &session,
+        rendered,
+        total_samples,
+        sample_rate,
+        cache_path,
+        wet,
+    ) {
         return false;
     }
     // All publishers hold a freeze pin that has drained the callback.
@@ -388,20 +496,23 @@ fn publish_audio(
     total_samples: u64,
     sample_rate: u32,
     cache_path: &[u8],
+    wet: bool,
 ) -> bool {
     let frames = rendered.frames() as u64;
     let channels = rendered.channel_count();
     let audio = rendered.into_handle();
+    // The store's publish generations stay 0/0 exactly as the dry FFI
+    // publication always passed them; wet rides the store's own flag
+    // (see `track_frozen_store`), not a generation slot.
     let accepted = unsafe {
-        hirari_track_frozen_store_publish(
+        publish_frozen_wet_snapshot(
             session.frozen(),
             audio,
             channels,
             frames,
             total_samples,
             sample_rate,
-            0,
-            0,
+            wet,
             cache_path.as_ptr(),
             cache_path.len(),
         )
@@ -445,6 +556,7 @@ fn freeze_impl(
         FreezeLength::Samples(total_samples),
         sample_rate,
         artifact,
+        false,
         None,
     )
 }
@@ -460,6 +572,7 @@ fn render_and_publish(
     length: FreezeLength,
     sample_rate: u32,
     artifact: Option<Vec<u8>>,
+    wet: bool,
     progress: Option<&FreezeProgress>,
 ) -> bool {
     let Some(session) = TrackSession::open(host, track_id) else {
@@ -494,7 +607,8 @@ fn render_and_publish(
             }
         }
     };
-    let Some(rendered) = render_offline(runtime, total_samples, &playback, progress) else {
+    let Some(rendered) = render_offline(runtime, total_samples, &playback, progress, wet)
+    else {
         return false;
     };
     if let Some(path) = &artifact {
@@ -519,6 +633,10 @@ fn render_and_publish(
         if !streamed {
             return false;
         }
+        if wet && !append_wet_marker(path) {
+            let _ = std::fs::remove_file(Path::new(OsStr::from_bytes(path)));
+            return false;
+        }
     }
     // Serialize publication with MIDI edits, without holding their gate
     // during the render or disk write.
@@ -534,6 +652,7 @@ fn render_and_publish(
                 total_samples,
                 sample_rate,
                 cache_path,
+                wet,
                 Some(track),
                 expected_layout,
             )
@@ -557,6 +676,109 @@ fn absolute_path(path: &[u8]) -> Option<Vec<u8>> {
     Some(resolved.into_os_string().into_vec())
 }
 
+/// Chunk id marking a wet freeze artifact on disk. The project document
+/// model (outside this host's ownership) carries frozen path/length/rate
+/// but no wet flag, so the artifact itself carries it: `restore_from_file`
+/// — the path project load, rollback and the restore edit all funnel
+/// through — reads the marker back by walking RIFF chunks past `data`.
+/// Dry artifacts are byte-identical to the historical writer output; only
+/// wet artifacts gain this chunk (and the RIFF size to match).
+const FREEZE_WET_CHUNK_ID: &[u8; 4] = b"hirw";
+
+fn append_wet_marker(path: &[u8]) -> bool {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(Path::new(OsStr::from_bytes(path)))
+    else {
+        return false;
+    };
+    let mut riff = [0u8; 4];
+    let mut riff_size = [0u8; 4];
+    if file.read_exact(&mut riff).is_err()
+        || &riff != b"RIFF"
+        || file.read_exact(&mut riff_size).is_err()
+    {
+        return false;
+    }
+    let declared = u64::from(u32::from_le_bytes(riff_size));
+    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    // One payload byte (the wet flag) plus its even-alignment pad byte.
+    const MARKER_TOTAL: u64 = 8 + 1 + 1;
+    if file_len != declared + 8 {
+        return false;
+    }
+    let Ok(new_riff_size) = u32::try_from(declared + MARKER_TOTAL) else {
+        return false;
+    };
+    if file.seek(SeekFrom::End(0)).is_err()
+        || file.write_all(FREEZE_WET_CHUNK_ID).is_err()
+        || file.write_all(&1u32.to_le_bytes()).is_err()
+        || file.write_all(&[1u8, 0]).is_err()
+        || file.seek(SeekFrom::Start(4)).is_err()
+        || file.write_all(&new_riff_size.to_le_bytes()).is_err()
+    {
+        return false;
+    }
+    file.flush().is_ok()
+}
+
+/// Whether a freeze artifact carries the wet marker chunk. Walks chunk
+/// headers only (payloads are seeked over), so a 512 MiB cache costs a
+/// handful of reads. Any malformed header reads as dry — the historical
+/// meaning — never as wet.
+pub(crate) fn freeze_artifact_is_wet(path: &[u8]) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(Path::new(OsStr::from_bytes(path))) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    if file.read_exact(&mut header).is_err()
+        || &header[0..4] != b"RIFF"
+        || &header[8..12] != b"WAVE"
+    {
+        return false;
+    }
+    let riff_size = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap()));
+    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    let bound = file_len.min(if riff_size == u32::MAX as u64 {
+        file_len
+    } else {
+        riff_size + 8
+    });
+    let mut offset = 12u64;
+    while offset + 8 <= bound {
+        let mut chunk = [0u8; 8];
+        if file.seek(SeekFrom::Start(offset)).is_err()
+            || file.read_exact(&mut chunk).is_err()
+        {
+            return false;
+        }
+        let size = u64::from(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
+        if &chunk[0..4] == FREEZE_WET_CHUNK_ID {
+            if size == 0 {
+                return false;
+            }
+            let mut flag = [0u8; 1];
+            return file.read_exact(&mut flag).is_ok() && flag[0] == 1;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|end| end.checked_add(size))
+            .and_then(|end| end.checked_add(size & 1))
+        else {
+            return false;
+        };
+        offset = next;
+    }
+    false
+}
+
 fn freeze_to_project_end_impl(
     ops: &HirariTrackFreezeHostOps,
     host: *mut c_void,
@@ -564,6 +786,7 @@ fn freeze_to_project_end_impl(
     sample_rate: u32,
     tail_seconds: u64,
     artifact: Option<Vec<u8>>,
+    wet: bool,
     progress: Option<&FreezeProgress>,
 ) -> bool {
     if sample_rate == 0 {
@@ -585,6 +808,7 @@ fn freeze_to_project_end_impl(
         },
         sample_rate,
         artifact,
+        wet,
         progress,
     )
 }
@@ -596,6 +820,7 @@ pub(crate) unsafe fn freeze_project_end_to_file(
     sample_rate: u32,
     tail_seconds: u64,
     path: &str,
+    wet: bool,
     progress: Option<&FreezeProgress>,
 ) -> bool {
     let Some(artifact) = absolute_path(path.as_bytes()).filter(|_| !path.is_empty()) else {
@@ -609,6 +834,7 @@ pub(crate) unsafe fn freeze_project_end_to_file(
             sample_rate,
             tail_seconds,
             Some(artifact),
+            wet,
             progress,
         )
     })
@@ -654,6 +880,7 @@ fn restore_from_file_impl(
             total_samples,
             sample_rate,
             path,
+            freeze_artifact_is_wet(path),
             None,
             None,
         )
@@ -770,6 +997,7 @@ fn apply_freeze_history(
                 render.total_samples,
                 render.sample_rate,
                 &render.path,
+                render.wet,
             )
         })
     };
@@ -969,6 +1197,7 @@ pub unsafe extern "C" fn hirari_track_freeze_to_project_end(
             sample_rate,
             FREEZE_TAIL_SECONDS,
             None,
+            false,
             None,
         ),
         None => false,

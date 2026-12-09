@@ -35,6 +35,11 @@ pub(crate) struct FrozenHistoryRender {
     pub(crate) path: Vec<u8>,
     pub(crate) total_samples: u64,
     pub(crate) sample_rate: u32,
+    /// A wet freeze captures post-strip audio (the finalise stage was
+    /// applied during capture), so playback must skip the strip stage
+    /// for this snapshot (see `FrozenStore::wet`). Dry renders carry
+    /// `false` and keep the historical live-strip playback.
+    pub(crate) wet: bool,
 }
 
 impl FrozenHistoryRender {
@@ -51,6 +56,18 @@ pub struct FrozenStore {
     path: Mutex<Vec<u8>>,
     current: AtomicPtr<c_void>,
     frozen: AtomicBool,
+    /// Wet-freeze snapshot flag: the published audio already carries
+    /// the finalise/strip stage (fader, pan, automation, EQ, VCA, PDC),
+    /// so live playback of this snapshot skips `finalize` instead of
+    /// applying the strip a second time. The publish FFI's trailing
+    /// `project_generation`/`audio_generation` parameters are generation
+    /// stamps (the freeze host passes 0/0), not flag slots, and are left
+    /// untouched; wet travels on this field through the crate-internal
+    /// publish variant (`publish_snapshot`), with the FFI publishing dry.
+    /// Stored before `frozen` flips true (Release), read after it
+    /// (Acquire), so a realtime reader never sees a wet snapshot with a
+    /// stale dry flag.
+    wet: AtomicBool,
     total_samples: AtomicU64,
     sample_rate: AtomicU32,
     project_generation: AtomicU64,
@@ -61,6 +78,7 @@ impl FrozenStore {
     fn reset_publication(&self) {
         self.frozen.store(false, Ordering::Release);
         self.current.store(std::ptr::null_mut(), Ordering::Release);
+        self.wet.store(false, Ordering::Release);
         self.total_samples.store(0, Ordering::Relaxed);
         self.sample_rate.store(0, Ordering::Relaxed);
         self.project_generation.store(0, Ordering::Relaxed);
@@ -81,6 +99,7 @@ impl FrozenStore {
         sample_rate: u32,
         project_generation: u64,
         audio_generation: u64,
+        wet: bool,
         path: &[u8],
     ) {
         let handle = audio.0;
@@ -91,8 +110,13 @@ impl FrozenStore {
         *self.path.lock().unwrap_or_else(|e| e.into_inner()) = path.to_vec();
         self.total_samples.store(total_samples, Ordering::Relaxed);
         self.sample_rate.store(sample_rate, Ordering::Relaxed);
-        self.project_generation.store(project_generation, Ordering::Relaxed);
-        self.audio_generation.store(audio_generation, Ordering::Relaxed);
+        self.project_generation
+            .store(project_generation, Ordering::Relaxed);
+        self.audio_generation
+            .store(audio_generation, Ordering::Relaxed);
+        // Wet is published ahead of `frozen` so the Acquire load of
+        // `frozen` in the realtime reader orders the wet load after it.
+        self.wet.store(wet, Ordering::Release);
         self.current.store(handle, Ordering::Release);
         self.frozen.store(true, Ordering::Release);
     }
@@ -109,6 +133,7 @@ pub extern "C" fn hirari_track_frozen_store_create() -> *mut c_void {
         path: Mutex::new(Vec::new()),
         current: AtomicPtr::new(std::ptr::null_mut()),
         frozen: AtomicBool::new(false),
+        wet: AtomicBool::new(false),
         total_samples: AtomicU64::new(0),
         sample_rate: AtomicU32::new(0),
         project_generation: AtomicU64::new(0),
@@ -125,10 +150,10 @@ pub unsafe extern "C" fn hirari_track_frozen_store_destroy(state: *mut c_void) {
     drop(Box::from_raw(state.cast::<FrozenStore>()));
 }
 
-/// Takes ownership of `audio` on success. A rejected publication leaves the
-/// storage with the caller so it can release it itself.
-#[no_mangle]
-pub unsafe extern "C" fn hirari_track_frozen_store_publish(
+/// Shared publication body for the FFI entry and the crate-internal wet
+/// variant. Takes ownership of `audio` on success; a rejected publication
+/// leaves the storage with the caller so it can release it itself.
+unsafe fn publish_snapshot(
     state: *const c_void,
     audio: *mut c_void,
     channels: u32,
@@ -137,6 +162,7 @@ pub unsafe extern "C" fn hirari_track_frozen_store_publish(
     sample_rate: u32,
     project_generation: u64,
     audio_generation: u64,
+    wet: bool,
     path: *const u8,
     path_len: usize,
 ) -> bool {
@@ -159,8 +185,79 @@ pub unsafe extern "C" fn hirari_track_frozen_store_publish(
     } else {
         std::slice::from_raw_parts(path, path_len)
     };
-    store.publish(Arc::new(FrozenAudio(audio)), total_samples, sample_rate, project_generation, audio_generation, slice);
+    store.publish(
+        Arc::new(FrozenAudio(audio)),
+        total_samples,
+        sample_rate,
+        project_generation,
+        audio_generation,
+        wet,
+        slice,
+    );
     true
+}
+
+/// Takes ownership of `audio` on success. A rejected publication leaves the
+/// storage with the caller so it can release it itself. The FFI publication
+/// is always dry (pre-strip capture, live strip applies on playback); the
+/// signature is unchanged — wet snapshots publish through
+/// [`publish_frozen_wet_snapshot`] with the generation stamps at 0/0,
+/// exactly as the freeze host's dry publications already pass them.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_frozen_store_publish(
+    state: *const c_void,
+    audio: *mut c_void,
+    channels: u32,
+    frames: u64,
+    total_samples: u64,
+    sample_rate: u32,
+    project_generation: u64,
+    audio_generation: u64,
+    path: *const u8,
+    path_len: usize,
+) -> bool {
+    publish_snapshot(
+        state,
+        audio,
+        channels,
+        frames,
+        total_samples,
+        sample_rate,
+        project_generation,
+        audio_generation,
+        false,
+        path,
+        path_len,
+    )
+}
+
+/// Crate-internal wet counterpart of `hirari_track_frozen_store_publish`:
+/// the snapshot was captured post-strip, so playback bypasses the strip
+/// stage (`hirari_track_frozen_store_is_wet`). Same ownership contract.
+pub(crate) unsafe fn publish_frozen_wet_snapshot(
+    state: *const c_void,
+    audio: *mut c_void,
+    channels: u32,
+    frames: u64,
+    total_samples: u64,
+    sample_rate: u32,
+    wet: bool,
+    path: *const u8,
+    path_len: usize,
+) -> bool {
+    publish_snapshot(
+        state,
+        audio,
+        channels,
+        frames,
+        total_samples,
+        sample_rate,
+        0,
+        0,
+        wet,
+        path,
+        path_len,
+    )
 }
 
 /// Capture under the track lock. Cache-backed history does not keep old audio
@@ -181,6 +278,7 @@ pub(crate) unsafe fn capture_history_render(state: *const c_void) -> Option<Froz
         path,
         total_samples: store.total_samples.load(Ordering::Relaxed),
         sample_rate: store.sample_rate.load(Ordering::Relaxed),
+        wet: store.frozen.load(Ordering::Acquire) && store.wet.load(Ordering::Acquire),
     })
 }
 
@@ -192,7 +290,15 @@ pub(crate) unsafe fn republish_history_audio(
     let Some(store) = store(state) else {
         return false;
     };
-    store.publish(audio, render.total_samples, render.sample_rate, 0, 0, &render.path);
+    store.publish(
+        audio,
+        render.total_samples,
+        render.sample_rate,
+        0,
+        0,
+        render.wet,
+        &render.path,
+    );
     true
 }
 
@@ -216,7 +322,11 @@ pub unsafe extern "C" fn hirari_track_frozen_store_retire(state: *const c_void) 
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_frozen_store_retained_count(state: *const c_void) -> usize {
     store(state).map_or(0, |store| {
-        store.retained.lock().unwrap_or_else(|e| e.into_inner()).len()
+        store
+            .retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     })
 }
 
@@ -235,6 +345,16 @@ pub unsafe extern "C" fn hirari_track_frozen_store_is_frozen(state: *const c_voi
     store(state).is_some_and(|store| store.frozen.load(Ordering::Acquire))
 }
 
+/// Whether the current publication is wet (post-strip capture; playback
+/// skips the strip). False for dry snapshots and when nothing is frozen,
+/// so a stale flag can never read wet on an unpublished store.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_track_frozen_store_is_wet(state: *const c_void) -> bool {
+    store(state).is_some_and(|store| {
+        store.frozen.load(Ordering::Acquire) && store.wet.load(Ordering::Acquire)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_track_frozen_store_total_samples(state: *const c_void) -> u64 {
     store(state).map_or(0, |store| store.total_samples.load(Ordering::Relaxed))
@@ -246,12 +366,8 @@ pub unsafe extern "C" fn hirari_track_frozen_store_sample_rate(state: *const c_v
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hirari_track_frozen_store_project_generation(
-    state: *const c_void,
-) -> u64 {
-    store(state).map_or(0, |store| {
-        store.project_generation.load(Ordering::Relaxed)
-    })
+pub unsafe extern "C" fn hirari_track_frozen_store_project_generation(state: *const c_void) -> u64 {
+    store(state).map_or(0, |store| store.project_generation.load(Ordering::Relaxed))
 }
 
 #[no_mangle]
@@ -316,7 +432,10 @@ mod tests {
 
     fn storage(channels: u32, samples: u32) -> *mut c_void {
         let handle = { hirari_audio_buffer_storage_create() };
-        assert_eq!(unsafe { hirari_audio_buffer_storage_reserve_buffer(handle, channels, samples) }, 0);
+        assert_eq!(
+            unsafe { hirari_audio_buffer_storage_reserve_buffer(handle, channels, samples) },
+            0
+        );
         assert!(unsafe { hirari_audio_buffer_storage_resize(handle, channels, samples) });
         handle
     }
@@ -347,7 +466,16 @@ mod tests {
             let first = storage(2, 960);
             fill(first, 0, 1.5);
             assert!(hirari_track_frozen_store_publish(
-                handle, first, 2, 960, 960, 48000, 3, 4, b"/tmp/a.wav".as_ptr(), 10,
+                handle,
+                first,
+                2,
+                960,
+                960,
+                48000,
+                3,
+                4,
+                b"/tmp/a.wav".as_ptr(),
+                10,
             ));
             assert!(hirari_track_frozen_store_is_frozen(handle));
             assert_eq!(hirari_track_frozen_store_current(handle), first);
@@ -357,13 +485,25 @@ mod tests {
             assert_eq!(hirari_track_frozen_store_audio_generation(handle), 4);
             assert_eq!(hirari_track_frozen_store_path_len(handle), 10);
             let mut path = [0u8; 10];
-            assert_eq!(hirari_track_frozen_store_path_copy(handle, path.as_mut_ptr(), path.len()), 10);
+            assert_eq!(
+                hirari_track_frozen_store_path_copy(handle, path.as_mut_ptr(), path.len()),
+                10
+            );
             assert_eq!(&path, b"/tmp/a.wav");
 
             let second = storage(2, 480);
             fill(second, 0, 2.5);
             assert!(hirari_track_frozen_store_publish(
-                handle, second, 2, 480, 480, 44100, 5, 6, std::ptr::null(), 0,
+                handle,
+                second,
+                2,
+                480,
+                480,
+                44100,
+                5,
+                6,
+                std::ptr::null(),
+                0,
             ));
             assert_eq!(hirari_track_frozen_store_current(handle), second);
             assert_eq!(hirari_track_frozen_store_path_len(handle), 0);
@@ -375,13 +515,21 @@ mod tests {
             assert_eq!(hirari_track_frozen_store_retained_count(handle), 1);
             assert_eq!(sample(second, 0, 0), 2.5);
 
-            assert!(hirari_track_frozen_store_set_path(handle, b"/cache.wav".as_ptr(), 10));
+            assert!(hirari_track_frozen_store_set_path(
+                handle,
+                b"/cache.wav".as_ptr(),
+                10
+            ));
             assert_eq!(hirari_track_frozen_store_path_len(handle), 10);
             hirari_track_frozen_store_clear(handle);
             assert!(!hirari_track_frozen_store_is_frozen(handle));
             assert!(hirari_track_frozen_store_current(handle).is_null());
             assert_eq!(hirari_track_frozen_store_total_samples(handle), 0);
-            assert!(!hirari_track_frozen_store_set_path(handle, b"x".as_ptr(), 1));
+            assert!(!hirari_track_frozen_store_set_path(
+                handle,
+                b"x".as_ptr(),
+                1
+            ));
             hirari_track_frozen_store_retire(handle);
             assert_eq!(hirari_track_frozen_store_retained_count(handle), 0);
             hirari_track_frozen_store_destroy(handle);
@@ -395,8 +543,16 @@ mod tests {
             for frames in [64u32, 128] {
                 let audio = storage(2, frames);
                 assert!(hirari_track_frozen_store_publish(
-                    handle, audio, 2, frames as u64, frames as u64, 48_000, 0, 0,
-                    std::ptr::null(), 0,
+                    handle,
+                    audio,
+                    2,
+                    frames as u64,
+                    frames as u64,
+                    48_000,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
                 ));
             }
             assert_eq!(hirari_track_frozen_store_retained_count(handle), 2);
@@ -408,24 +564,55 @@ mod tests {
     fn rejects_missing_store_and_empty_publication() {
         unsafe {
             assert!(!hirari_track_frozen_store_publish(
-                std::ptr::null(), std::ptr::null_mut(), 2, 1, 1, 48000, 0, 0,
-                std::ptr::null(), 0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                2,
+                1,
+                1,
+                48000,
+                0,
+                0,
+                std::ptr::null(),
+                0,
             ));
-            assert_eq!(hirari_track_frozen_store_retained_count(std::ptr::null()), 0);
+            assert_eq!(
+                hirari_track_frozen_store_retained_count(std::ptr::null()),
+                0
+            );
             let handle = store();
             let audio = storage(2, 8);
-            for (channels, frames, total, rate) in
-                [(0u32, 8u64, 8u64, 48_000u32), (2, 100, 101, 48_000), (2, 8, 8, 0)]
-            {
+            for (channels, frames, total, rate) in [
+                (0u32, 8u64, 8u64, 48_000u32),
+                (2, 100, 101, 48_000),
+                (2, 8, 8, 0),
+            ] {
                 assert!(!hirari_track_frozen_store_publish(
-                    handle, audio, channels, frames, total, rate, 0, 0, std::ptr::null(), 0,
+                    handle,
+                    audio,
+                    channels,
+                    frames,
+                    total,
+                    rate,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
                 ));
             }
             // A rejected publication leaves the render with the caller.
             assert_eq!(hirari_track_frozen_store_retained_count(handle), 0);
             assert!(!hirari_track_frozen_store_is_frozen(handle));
             assert!(!hirari_track_frozen_store_publish(
-                handle, std::ptr::null_mut(), 2, 8, 8, 48_000, 0, 0, std::ptr::null(), 0,
+                handle,
+                std::ptr::null_mut(),
+                2,
+                8,
+                8,
+                48_000,
+                0,
+                0,
+                std::ptr::null(),
+                0,
             ));
             hirari_audio_buffer_storage_destroy(audio);
             hirari_track_frozen_store_destroy(handle);

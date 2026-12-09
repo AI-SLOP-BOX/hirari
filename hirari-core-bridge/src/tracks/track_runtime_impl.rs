@@ -34,11 +34,7 @@ impl TrackRuntime {
     /// record-armed or a recording is running. An out-of-range mode
     /// (only reachable through a corrupted atomic) reads as Auto via
     /// the catch-all, never as always-on.
-    pub(crate) const fn input_monitor_audible_at(
-        mode: u32,
-        armed: bool,
-        recording: bool,
-    ) -> bool {
+    pub(crate) const fn input_monitor_audible_at(mode: u32, armed: bool, recording: bool) -> bool {
         match mode {
             INPUT_MONITOR_IN => true,
             INPUT_MONITOR_OFF => false,
@@ -121,7 +117,11 @@ impl TrackRuntime {
         if frames == 0 || channel_count == 0 {
             return;
         }
-        clear_planes(channels, channel_count, (frames as usize).min(capacity as usize));
+        clear_planes(
+            channels,
+            channel_count,
+            (frames as usize).min(capacity as usize),
+        );
     }
 
     /// Sums the live driver input into the track the monitor is routed to.
@@ -137,7 +137,12 @@ impl TrackRuntime {
             return false;
         }
         unsafe {
-            hirari_audio_buffer_storage_add_channels_from(self.work.cast_const(), left, right, frames)
+            hirari_audio_buffer_storage_add_channels_from(
+                self.work.cast_const(),
+                left,
+                right,
+                frames,
+            )
         };
         true
     }
@@ -145,7 +150,10 @@ impl TrackRuntime {
     /// Runs the insert chain and output stage over the block that upstream
     /// tracks already accumulated, without clearing it first.
     pub(crate) fn process_accumulated(
-        &self, frames: u32, playhead: u64, export_pre_insert: bool,
+        &self,
+        frames: u32,
+        playhead: u64,
+        export_pre_insert: bool,
     ) -> bool {
         let (channels, channel_count, capacity) = channels_of(self.work);
         if channels.is_null() || frames == 0 || channel_count < 2 || capacity < frames {
@@ -156,7 +164,12 @@ impl TrackRuntime {
 
     /// Retunes the track for a new device format and returns why a block growth
     /// could not happen; see [`hirari_track_runtime_prepare`].
-    pub(crate) fn prepare(&self, region_key: *mut c_void, sample_rate: f64, block_frames: u32) -> u8 {
+    pub(crate) fn prepare(
+        &self,
+        region_key: *mut c_void,
+        sample_rate: f64,
+        block_frames: u32,
+    ) -> u8 {
         if !sample_rate.is_finite() || sample_rate <= 0.0 || block_frames == 0 {
             return TrackPrepare::Ready.status();
         }
@@ -274,13 +287,22 @@ impl TrackRuntime {
             return false;
         }
         if frames == 0 || frames > MAX_TRACK_BLOCK_FRAMES || frames > capacity {
-            clear_planes(channels, channel_count, (frames as usize).min(capacity as usize));
+            clear_planes(
+                channels,
+                channel_count,
+                (frames as usize).min(capacity as usize),
+            );
             return false;
         }
         if self.is_deactivated() {
             clear_planes(channels, channel_count, frames as usize);
             if audio == self.work {
-                for storage in [self.pre_insert, self.pre_fader, self.send_pre, self.send_post] {
+                for storage in [
+                    self.pre_insert,
+                    self.pre_fader,
+                    self.send_pre,
+                    self.send_post,
+                ] {
                     Self::clear_tap(storage, frames);
                 }
             }
@@ -289,7 +311,12 @@ impl TrackRuntime {
         if !freeze_capture && self.muted.load(Ordering::Relaxed) {
             clear_planes(channels, channel_count, frames as usize);
             if audio == self.work {
-                for storage in [self.pre_insert, self.pre_fader, self.send_pre, self.send_post] {
+                for storage in [
+                    self.pre_insert,
+                    self.pre_fader,
+                    self.send_pre,
+                    self.send_post,
+                ] {
                     Self::clear_tap(storage, frames);
                 }
             }
@@ -308,10 +335,11 @@ impl TrackRuntime {
                 // still receive the original input. Rebuild that tap before
                 // replacing the work buffer, keeping incoming routed audio.
                 let gate = self.sidechain_gate.load(Ordering::Acquire);
-                if export_pre_insert || unsafe {
-                    crate::sidechain_manager::needs_pre_fx_source(gate, self.track_id)
-                } {
-                    if let Some(tap) = self.work(frames)
+                if export_pre_insert
+                    || unsafe { crate::sidechain_manager::needs_pre_fx_source(gate, self.track_id) }
+                {
+                    if let Some(tap) = self
+                        .work(frames)
                         .and_then(|work| self.copy_to_pre_insert(&work, frames))
                     {
                         self.render_regions(&tap, frames, playhead);
@@ -336,7 +364,46 @@ impl TrackRuntime {
                 );
             }
             if live_output {
-                self.finalize(frames, playhead);
+                if unsafe {
+                    crate::track_frozen_store::hirari_track_frozen_store_is_wet(
+                        self.frozen_store,
+                    )
+                } {
+                    // Wet freeze: the snapshot was captured post-strip
+                    // (finalize applied during capture), so re-running
+                    // finalize here would apply fader/pan/VCA/PDC twice.
+                    // Skip the strip, but refresh the pre-fader/send taps
+                    // from the baked audio: the graph reads those taps
+                    // every block for sends and sidechain sources, and
+                    // leaving them stale would replay the previous
+                    // block's taps indefinitely. The pre-fader
+                    // distinction is unrecoverable from a baked snapshot,
+                    // so all three taps carry the baked signal.
+                    if let Some(work) = self.work(frames) {
+                        for tap in [
+                            self.pre_fader(frames),
+                            self.send_pre(frames),
+                            self.send_post(frames),
+                        ] {
+                            if let Some(tap) = tap {
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        work.left,
+                                        tap.left,
+                                        frames as usize,
+                                    );
+                                    ptr::copy_nonoverlapping(
+                                        work.right,
+                                        tap.right,
+                                        frames as usize,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.finalize(frames, playhead);
+                }
             }
             return false;
         }
@@ -351,7 +418,10 @@ impl TrackRuntime {
         if self.transport_playing.load(Ordering::Relaxed) {
             let mut lane_count = 0usize;
             let lanes = unsafe {
-                hirari_track_automation_store_plugin_lane_views(self.automation_store, &mut lane_count)
+                hirari_track_automation_store_plugin_lane_views(
+                    self.automation_store,
+                    &mut lane_count,
+                )
             };
             event_count = unsafe {
                 hirari_plugin_automation_render_block(
@@ -374,7 +444,9 @@ impl TrackRuntime {
         unsafe {
             hirari_effect_chain_parameter_automation(
                 self.chain,
-                self.plugin_events.cast::<TimedParameterEvent>().cast_const(),
+                self.plugin_events
+                    .cast::<TimedParameterEvent>()
+                    .cast_const(),
                 event_count,
             );
             hirari_effect_chain_process(
@@ -407,7 +479,12 @@ impl TrackRuntime {
         }
         unsafe {
             hirari_track_render_regions(
-                inputs, count, playhead, frames, tap.left, tap.right,
+                inputs,
+                count,
+                playhead,
+                frames,
+                tap.left,
+                tap.right,
                 u8::from(self.phase_invert.load(Ordering::Relaxed)),
             );
         }
@@ -430,9 +507,8 @@ impl TrackRuntime {
 
     fn update_delay_automation(&self, playhead: u64) {
         let mut count = 0usize;
-        let points = unsafe {
-            hirari_track_automation_store_points(self.automation_store, 2, &mut count)
-        };
+        let points =
+            unsafe { hirari_track_automation_store_points(self.automation_store, 2, &mut count) };
         let hint = unsafe { hirari_track_automation_store_hint(self.automation_store, 2) };
         if !points.is_null() && count != 0 && !hint.is_null() {
             let normalized = unsafe {
@@ -449,7 +525,13 @@ impl TrackRuntime {
     /// note-offs are queued, the generated events are put in chronological
     /// order, and a track without an instrument gets its built-in voice. The
     /// scratch is bound at creation, so the audio thread never allocates.
-    pub(crate) fn prepare_midi_block(&self, playhead: u64, frames: u32, left: *mut f32, right: *mut f32) {
+    pub(crate) fn prepare_midi_block(
+        &self,
+        playhead: u64,
+        frames: u32,
+        left: *mut f32,
+        right: *mut f32,
+    ) {
         let capacity =
             unsafe { hirari_midi_buffer_remaining_capacity(self.midi) }.min(MIDI_EVENTS_PER_BLOCK);
         let count = unsafe {
@@ -502,8 +584,7 @@ impl TrackRuntime {
         let mut volume_count = 0usize;
         let mut pan_count = 0usize;
         let volume_points = unsafe {
-            hirari_track_automation_store_points(self.automation_store, 0, &mut volume_count)
-                .cast()
+            hirari_track_automation_store_points(self.automation_store, 0, &mut volume_count).cast()
         };
         let pan_points = unsafe {
             hirari_track_automation_store_points(self.automation_store, 1, &mut pan_count).cast()

@@ -322,6 +322,7 @@ impl HirariCore {
                     engine.get_sample_rate().round() as u32,
                     crate::track_freeze_host::FREEZE_TAIL_SECONDS,
                     path,
+                    false,
                     None,
                 )
             })

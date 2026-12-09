@@ -11,6 +11,7 @@ impl HirariCore {
         track_id: u32,
         project_path: Option<String>,
         tail_seconds: u64,
+        wet: bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.is_playing(), "Stop playback before freezing a track");
         anyhow::ensure!(
@@ -71,6 +72,7 @@ impl HirariCore {
                                 engine.get_sample_rate().round() as u32,
                                 tail_seconds,
                                 path,
+                                wet,
                                 Some(&worker_progress),
                             )
                         },
