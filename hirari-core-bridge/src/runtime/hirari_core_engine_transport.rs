@@ -142,6 +142,85 @@ impl HirariCore {
         })
         .to_string()
     }
+    /// The project key signature derived from the tonal root/scale —
+    /// the single persisted key state (see
+    /// `KeySignatureContract::from_tonal_scale`). No separate signature
+    /// storage exists, so legacy documents need no migration.
+    pub fn key_signature(&self) -> crate::project_contracts::KeySignatureContract {
+        crate::project_contracts::KeySignatureContract::from_tonal_scale(
+            self.tonal_root(),
+            self.tonal_scale_type(),
+        )
+        .unwrap_or_default()
+    }
+
+    /// Sets the project key by signature (fifths `-7..=7`: positive is
+    /// sharps, negative flats) and major/minor family. This writes the
+    /// same tonal root/scale `set_tonal_scale` writes — the Core copy
+    /// first, then the native engine scale when an engine is present,
+    /// rolling the Core copy back on engine rejection, mirroring
+    /// project loading. Enharmonic signatures sharing a pitch class
+    /// (Db major vs C# major) collapse to the canonical spelling the
+    /// KEY root names use; see `KeySignatureContract`.
+    pub fn set_key_signature(&self, fifths: i8, minor: bool) -> bool {
+        let Some(signature) = crate::project_contracts::KeySignatureContract::from_fifths(
+            fifths,
+            if minor {
+                crate::project_contracts::KeySignatureMode::Minor
+            } else {
+                crate::project_contracts::KeySignatureMode::Major
+            },
+        ) else {
+            return false;
+        };
+        let (root_pc, scale_type) = signature.to_tonal_scale();
+        let previous_root = self.tonal_root();
+        let previous_scale = self.tonal_scale_type();
+        if !self.set_tonal_scale(i32::from(root_pc), scale_type) {
+            return false;
+        }
+        if let Some(engine) = self.engine_opt() {
+            if !engine.set_project_scale(i32::from(root_pc), scale_type as i32) {
+                self.set_tonal_scale(previous_root, previous_scale);
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn set_key_signature_diagnostic_json(&self, fifths: i32, minor: bool) -> String {
+        let Ok(fifths_i8) = i8::try_from(fifths) else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_key_signature",
+                "retryable": false,
+                "fifths": fifths,
+                "minor": minor,
+            })
+            .to_string();
+        };
+        if !self.set_key_signature(fifths_i8, minor) {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_key_signature",
+                "retryable": false,
+                "fifths": fifths,
+                "minor": minor,
+            })
+            .to_string();
+        }
+        let signature = self.key_signature();
+        serde_json::json!({
+            "ok": true,
+            "operation": "set_key_signature",
+            "fifths": signature.fifths,
+            "mode": signature.mode.as_str(),
+            "minor": signature.mode.is_minor(),
+            "tonic_pc": signature.tonic_pitch_class(),
+        })
+        .to_string()
+    }
+
     pub fn is_playing(&self) -> bool {
         self.engine_opt().is_some_and(|e| e.is_playing())
     }
@@ -421,5 +500,90 @@ impl HirariCore {
             .at_generation(self.project_generation()),
         )
         .unwrap_or_else(|_| "{\"code\":\"diagnostic_serialization_failed\"}".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod key_signature_accessor_tests {
+    use crate::{HirariCore, project_contracts::KeySignatureMode};
+
+    #[test]
+    fn key_signature_round_trips_through_the_tonal_state() {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        // Default core tonal state is C major: no sharps or flats.
+        assert_eq!(core.key_signature().fifths, 0);
+        assert_eq!(core.key_signature().mode, KeySignatureMode::Major);
+
+        // Eb major (-3) is root pc 3 + Major in the persisted tonal
+        // state, and reads back as the same signature.
+        assert!(core.set_key_signature(-3, false));
+        assert_eq!(core.tonal_root(), 3);
+        assert_eq!(core.tonal_scale_type(), 0);
+        let signature = core.key_signature();
+        assert_eq!(signature.fifths, -3);
+        assert_eq!(signature.mode, KeySignatureMode::Major);
+        assert_eq!(signature.tonic_pitch_class(), 3);
+
+        // C minor shares the Eb signature with the minor family.
+        assert!(core.set_key_signature(-3, true));
+        assert_eq!(core.tonal_root(), 0);
+        assert_eq!(core.tonal_scale_type(), 1);
+        assert_eq!(core.key_signature().fifths, -3);
+        assert_eq!(core.key_signature().mode, KeySignatureMode::Minor);
+
+        // Enharmonic collapse is explicit: the root is a pitch class,
+        // so Db major (-5, pc 1) reads back under the canonical C#
+        // spelling (7 sharps) the KEY root names use.
+        assert!(core.set_key_signature(-5, false));
+        assert_eq!(core.tonal_root(), 1);
+        assert_eq!(core.key_signature().fifths, 7);
+    }
+
+    #[test]
+    fn key_signature_setter_rejects_out_of_range_fifths() {
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.set_tonal_scale(5, 0));
+        assert!(!core.set_key_signature(8, false));
+        assert!(!core.set_key_signature(-8, true));
+        // A rejected set leaves the previous, persisted key untouched.
+        assert_eq!(core.tonal_root(), 5);
+        assert_eq!(core.key_signature().fifths, -1);
+
+        let rejected: serde_json::Value =
+            serde_json::from_str(&core.set_key_signature_diagnostic_json(9, false)).unwrap();
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["code"], "invalid_key_signature");
+        assert_eq!(rejected["fifths"], 9);
+
+        let accepted: serde_json::Value =
+            serde_json::from_str(&core.set_key_signature_diagnostic_json(2, false)).unwrap();
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["operation"], "set_key_signature");
+        assert_eq!(accepted["fifths"], 2);
+        assert_eq!(accepted["mode"], "major");
+        assert_eq!(accepted["tonic_pc"], 2);
+        assert_eq!(core.key_signature().fifths, 2);
+    }
+
+    #[test]
+    fn key_signature_persistence_is_the_existing_metadata_round_trip() {
+        // No new document field: the signature survives exactly as the
+        // tonal root/scale already do, through metadata JSON. A legacy
+        // metadata object without the (defaulted) tonal fields reads
+        // back as C major with no signature bytes added on save.
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        assert!(core.set_key_signature(-4, false));
+        let legacy: crate::persistence::ProjectMetadata =
+            serde_json::from_str(r#"{"name":"t","version":1,"bpm":120.0,"tracks_count":0}"#)
+                .expect("legacy metadata without tonal fields must load");
+        assert_eq!(legacy.key_root, 0);
+        assert_eq!(legacy.scale_type, 0);
+        let restored = crate::project_contracts::KeySignatureContract::from_tonal_scale(
+            core.tonal_root(),
+            core.tonal_scale_type(),
+        )
+        .unwrap();
+        assert_eq!(restored.fifths, -4);
+        assert_eq!(restored.mode, KeySignatureMode::Major);
     }
 }

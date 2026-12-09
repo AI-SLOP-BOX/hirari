@@ -303,6 +303,23 @@ const KEY_SCALE_NAMES: [&str; 11] = [
     "Pentatonic Maj",
 ];
 
+/// Derived key-signature label for the KEY row (`3b`, `2#`, or `none`
+/// for C major / A minor), computed from the same tonal root/scale the
+/// cyclers below write — the signature itself is never stored apart
+/// from that state.
+fn key_signature_label(root: i32, scale_type: u32) -> String {
+    match hirari_core_bridge::project_contracts::KeySignatureContract::from_tonal_scale(
+        root, scale_type,
+    ) {
+        Some(signature) if signature.fifths > 0 => {
+            format!("{}#", signature.sharp_count())
+        }
+        Some(signature) if signature.fifths < 0 => format!("{}b", signature.flat_count()),
+        Some(_) => "none".to_owned(),
+        None => "?".to_owned(),
+    }
+}
+
 /// Applies a project key change to both scale mirrors, exactly like
 /// project loading does: the Core tonal copy (what piano ghosting, the
 /// transport KEY readout and save persistence read) and the native
@@ -322,9 +339,10 @@ fn apply_tonal_scale(
     let accepted: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
     if accepted["ok"].as_bool().unwrap_or(false) {
         status.set(format!(
-            "KEY {} {}",
+            "KEY {} {} SIG {}",
             KEY_ROOT_NAMES[root.rem_euclid(12) as usize],
-            KEY_SCALE_NAMES[scale_type as usize]
+            KEY_SCALE_NAMES[scale_type as usize],
+            key_signature_label(root, scale_type)
         ));
         true
     } else {
@@ -754,8 +772,10 @@ impl HirariAmeApp {
         card_children.extend([
             View::HStack(vec![
                 View::Caption(format!(
-                    "KEY {} {}",
-                    KEY_ROOT_NAMES[key_root as usize], KEY_SCALE_NAMES[key_scale as usize]
+                    "KEY {} {} SIG {}",
+                    KEY_ROOT_NAMES[key_root as usize],
+                    KEY_SCALE_NAMES[key_scale as usize],
+                    key_signature_label(key_root, key_scale)
                 )),
                 key_root_button.into(),
                 key_scale_button.into(),
@@ -1236,6 +1256,16 @@ mod tests {
         let applied: serde_json::Value =
             serde_json::from_str(&core.set_project_scale_diagnostic_json(1, 1)).unwrap();
         assert_eq!(applied["ok"], true);
+    }
+
+    #[test]
+    fn key_signature_label_derives_from_the_cycler_state() {
+        assert_eq!(key_signature_label(0, 0), "none");
+        assert_eq!(key_signature_label(9, 1), "none");
+        assert_eq!(key_signature_label(3, 0), "3b");
+        assert_eq!(key_signature_label(0, 1), "3b");
+        assert_eq!(key_signature_label(2, 0), "2#");
+        assert_eq!(key_signature_label(1, 1), "4#");
     }
 
     #[test]

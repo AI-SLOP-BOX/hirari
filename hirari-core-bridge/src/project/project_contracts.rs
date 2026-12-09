@@ -477,6 +477,357 @@ impl TempoEventContract {
     }
 }
 
+/// A single accidental as painted on the notation staff. Display-only:
+/// stored pitches stay chromatic MIDI numbers; this is the spelling the
+/// pitch receives under a key signature.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum NotationAccidental {
+    Sharp,
+    Flat,
+    Natural,
+}
+
+impl NotationAccidental {
+    /// ASCII glyph following the notation file's text idiom: `#` for a
+    /// sharp, `b` for a flat, and the natural sign for a cancellation.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Sharp => "#",
+            Self::Flat => "b",
+            Self::Natural => "\u{266e}",
+        }
+    }
+}
+
+/// Spelling of one chromatic pitch under a key signature: the staff
+/// letter it sits on, that letter's alteration from its natural pitch
+/// (`-1`, `0`, or `1` — never a double, for fifths in `-7..=7`), the
+/// accidental glyph to paint (`None` when the pitch is diatonic to the
+/// signature), and the diatonic staff step on the same scale
+/// `draw_notation` uses (C4 == 0, seven steps per octave), so a flat
+/// spelled pitch paints on its own letter's row, not the row below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PitchSpelling {
+    pub letter: char,
+    /// Index into C D E F G A B (0 == C).
+    pub letter_index: u8,
+    pub alter: i8,
+    pub accidental: Option<NotationAccidental>,
+    pub diatonic_step: i32,
+}
+
+/// Major/minor family of a key signature. For a modal project scale the
+/// signature is still named by its relative major/minor pair, so this
+/// is the signature's family, not necessarily the tonal scale's mode.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySignatureMode {
+    Major,
+    Minor,
+}
+
+impl KeySignatureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Major => "major",
+            Self::Minor => "minor",
+        }
+    }
+
+    pub fn is_minor(self) -> bool {
+        matches!(self, Self::Minor)
+    }
+}
+
+/// The project key signature: a count of fifths plus a major/minor
+/// family. Positive `fifths` is that many sharps, negative that many
+/// flats (`-7..=7` covers every standard signature, Cb major through
+/// C# major and their natural minors).
+///
+/// This is a *derived* value, not a second stored key: the project
+/// document already persists the single source of truth
+/// (`metadata.key_root` + `metadata.scale_type`, validated in
+/// `project_validation.rs` and overlaid/restored with the tonal state),
+/// so the signature is computed from it by
+/// [`KeySignatureContract::from_tonal_scale`] and legacy documents stay
+/// byte-identical. Because the stored root is a pitch class, enharmonic
+/// signature spellings that share that class collapse to the canonical
+/// one the existing KEY root names use (C#, Eb, F#, Ab, Bb): setting Db
+/// major (`-5`) reads back as C# major (`7`). The pure fifths table
+/// itself covers all fifteen signatures without loss.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct KeySignatureContract {
+    pub fifths: i8,
+    pub mode: KeySignatureMode,
+}
+
+impl Default for KeySignatureContract {
+    fn default() -> Self {
+        Self::from_fifths(0, KeySignatureMode::Major)
+            .expect("zero fifths is a valid signature")
+    }
+}
+
+/// Staff letters in diatonic order; index 0 is C.
+const KEY_LETTERS: [char; 7] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+/// Natural pitch class of each staff letter, same order as [`KEY_LETTERS`].
+const KEY_NATURAL_PCS: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+/// Sharps in signature order (F#, C#, G#, D#, A#, E#, B#) as letter
+/// indices, and flats in signature order (Bb, Eb, Ab, Db, Gb, Cb, Fb).
+const KEY_SHARP_ORDER: [usize; 7] = [3, 0, 4, 1, 5, 2, 6];
+const KEY_FLAT_ORDER: [usize; 7] = [6, 2, 5, 1, 4, 0, 3];
+/// Canonical spelling of each root pitch class, matching the KEY root
+/// cycler names (`C, C#, D, Eb, E, F, F#, G, Ab, A, Bb, B`) so a derived
+/// signature never disagrees with the transport KEY readout.
+const KEY_ROOT_SPELLINGS: [(char, i8); 12] = [
+    ('C', 0),
+    ('C', 1),
+    ('D', 0),
+    ('E', -1),
+    ('E', 0),
+    ('F', 0),
+    ('F', 1),
+    ('G', 0),
+    ('A', -1),
+    ('A', 0),
+    ('B', -1),
+    ('B', 0),
+];
+
+fn key_alter_diff(pc: i32, natural_pc: i32) -> i8 {
+    match (pc - natural_pc).rem_euclid(12) {
+        0 => 0,
+        1 => 1,
+        11 => -1,
+        // Unreachable for the fifths/tonic combinations this module
+        // constructs (every one lands within a semitone of a natural
+        // letter); the tests assert the full table.
+        _ => 0,
+    }
+}
+
+fn key_tonic_spelling(fifths: i8, mode: KeySignatureMode) -> (char, i8) {
+    let fifths = i32::from(fifths);
+    let major_letter = (4 * fifths).rem_euclid(7) as usize;
+    let major_pc = (7 * fifths).rem_euclid(12);
+    match mode {
+        KeySignatureMode::Major => (
+            KEY_LETTERS[major_letter],
+            key_alter_diff(major_pc, KEY_NATURAL_PCS[major_letter]),
+        ),
+        KeySignatureMode::Minor => {
+            let minor_letter = (major_letter + 5) % 7;
+            let minor_pc = (major_pc + 9).rem_euclid(12);
+            (
+                KEY_LETTERS[minor_letter],
+                key_alter_diff(minor_pc, KEY_NATURAL_PCS[minor_letter]),
+            )
+        }
+    }
+}
+
+impl KeySignatureContract {
+    pub fn from_fifths(fifths: i8, mode: KeySignatureMode) -> Option<Self> {
+        (-7..=7).contains(&fifths).then_some(Self { fifths, mode })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !(-7..=7).contains(&self.fifths) {
+            bail!("invalid key signature");
+        }
+        Ok(())
+    }
+
+    pub fn sharp_count(&self) -> u8 {
+        self.fifths.max(0) as u8
+    }
+
+    pub fn flat_count(&self) -> u8 {
+        (-i32::from(self.fifths)).max(0) as u8
+    }
+
+    /// Pitch class of the signature's tonic: the major tonic of the
+    /// fifths count, or its relative minor tonic for a minor signature.
+    pub fn tonic_pitch_class(&self) -> u8 {
+        let major = (7 * i32::from(self.fifths)).rem_euclid(12);
+        let tonic = match self.mode {
+            KeySignatureMode::Major => major,
+            KeySignatureMode::Minor => (major + 9).rem_euclid(12),
+        };
+        tonic as u8
+    }
+
+    /// `(letter, alter)` of the signature tonic, e.g. `('E', -1)` for
+    /// Eb major / C minor's relative major is `('E', -1)` too — the
+    /// mode selects which tonic of the pair is returned.
+    pub fn tonic_spelling(&self) -> (char, i8) {
+        key_tonic_spelling(self.fifths, self.mode)
+    }
+
+    /// Display name such as `"Eb major"` or `"C# minor"`.
+    pub fn tonic_name(&self) -> String {
+        let (letter, alter) = self.tonic_spelling();
+        let suffix = match alter {
+            -1 => "b",
+            1 => "#",
+            _ => "",
+        };
+        format!("{letter}{suffix} {}", self.mode.as_str())
+    }
+
+    /// The signature's altered letters in signature order, as
+    /// `(letter, alter)` pairs — sharps first-to-last for positive
+    /// fifths, flats for negative, empty for C major / A minor.
+    pub fn signature_alterations(&self) -> Vec<(char, i8)> {
+        if self.fifths > 0 {
+            KEY_SHARP_ORDER[..self.fifths as usize]
+                .iter()
+                .map(|&index| (KEY_LETTERS[index], 1))
+                .collect()
+        } else if self.fifths < 0 {
+            KEY_FLAT_ORDER[..(-i32::from(self.fifths)) as usize]
+                .iter()
+                .map(|&index| (KEY_LETTERS[index], -1))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn key_alteration_index(&self, letter_index: usize) -> i8 {
+        if self.fifths > 0 && KEY_SHARP_ORDER[..self.fifths as usize].contains(&letter_index) {
+            1
+        } else if self.fifths < 0
+            && KEY_FLAT_ORDER[..(-i32::from(self.fifths)) as usize].contains(&letter_index)
+        {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// This signature's alteration for a staff letter (`'C'`..='B'`);
+    /// unknown letters are unaltered.
+    pub fn key_alteration(&self, letter: char) -> i8 {
+        KEY_LETTERS
+            .iter()
+            .position(|&candidate| candidate == letter)
+            .map_or(0, |index| self.key_alteration_index(index))
+    }
+
+    fn from_tonic_spelling(tonic: (char, i8), mode: KeySignatureMode) -> Option<Self> {
+        (-7..=7).find_map(|fifths| {
+            (key_tonic_spelling(fifths, mode) == tonic)
+                .then_some(Self { fifths, mode })
+        })
+    }
+
+    /// Signature for a tonic pitch class under the canonical root
+    /// spellings (see [`KEY_ROOT_SPELLINGS`]).
+    pub fn from_tonic_pitch_class(tonic_pc: u8, mode: KeySignatureMode) -> Option<Self> {
+        let tonic = *KEY_ROOT_SPELLINGS.get(usize::from(tonic_pc))?;
+        Self::from_tonic_spelling(tonic, mode)
+    }
+
+    /// Derives the signature from the persisted tonal state
+    /// (`key_root` pitch class + `set_tonal_scale` scale index
+    /// `0..=10`, plus the declared-but-unreachable 11). Modal scales
+    /// project onto the signature of their relative major/minor pair:
+    /// Dorian on the major a step below, Lydian a fourth below,
+    /// Mixolydian a fifth below, Phrygian/Locrian likewise, and the
+    /// harmonic/melodic minor signatures are the natural-minor ones
+    /// (their raised degrees paint as accidentals).
+    pub fn from_tonal_scale(root_pc: i32, scale_type: u32) -> Option<Self> {
+        // (letter steps down to the relative-major tonic, semitones to
+        // add to the root to reach it, signature family)
+        let (letter_offset, semitone_delta, mode) = match scale_type {
+            0 | 10 => (0usize, 0i32, KeySignatureMode::Major),
+            1 | 2 | 3 | 8 | 11 => (5, 3, KeySignatureMode::Minor),
+            4 => (1, 10, KeySignatureMode::Minor),
+            5 => (2, 8, KeySignatureMode::Minor),
+            6 => (3, 7, KeySignatureMode::Major),
+            7 => (4, 5, KeySignatureMode::Major),
+            9 => (6, 1, KeySignatureMode::Minor),
+            _ => return None,
+        };
+        let root_pc = root_pc.rem_euclid(12);
+        let (root_letter, _) = KEY_ROOT_SPELLINGS[root_pc as usize];
+        let root_letter_index = KEY_LETTERS
+            .iter()
+            .position(|&letter| letter == root_letter)?;
+        let relative_letter =
+            KEY_LETTERS[(root_letter_index + 7 - letter_offset) % 7];
+        let relative_index = KEY_LETTERS
+            .iter()
+            .position(|&letter| letter == relative_letter)?;
+        let relative_pc = (root_pc + semitone_delta).rem_euclid(12);
+        let relative_alter =
+            key_alter_diff(relative_pc, KEY_NATURAL_PCS[relative_index]);
+        Self::from_tonic_spelling((relative_letter, relative_alter), KeySignatureMode::Major)
+            .map(|signature| Self {
+                mode,
+                ..signature
+            })
+    }
+
+    /// The major/minor tonal state this signature sets: tonic pitch
+    /// class plus the `set_tonal_scale` index (0 major, 1 minor).
+    pub fn to_tonal_scale(&self) -> (u8, u32) {
+        (
+            self.tonic_pitch_class(),
+            match self.mode {
+                KeySignatureMode::Major => 0,
+                KeySignatureMode::Minor => 1,
+            },
+        )
+    }
+
+    fn spelling_for(&self, pitch: u8, letter_index: usize, alter: i8, accidental: Option<NotationAccidental>) -> PitchSpelling {
+        let natural_midi = i32::from(pitch) - i32::from(alter);
+        PitchSpelling {
+            letter: KEY_LETTERS[letter_index],
+            letter_index: letter_index as u8,
+            alter,
+            accidental,
+            diatonic_step: (natural_midi.div_euclid(12) - 5) * 7 + letter_index as i32,
+        }
+    }
+
+    /// Correct notation spelling of `pitch` under this signature.
+    /// Diatonic pitches take their signature letter with no accidental;
+    /// a pitch on a natural letter outside the signature takes a
+    /// natural sign; any other black-key pitch takes a sharp on the
+    /// letter below in sharp keys (fifths >= 0) or a flat on the letter
+    /// above in flat keys. Display-only: callers keep the chromatic
+    /// pitch and paint this spelling's step and accidental.
+    pub fn spelling(&self, pitch: u8) -> PitchSpelling {
+        let pc = i32::from(pitch % 12);
+        for letter_index in 0..7 {
+            let alter = self.key_alteration_index(letter_index);
+            if (KEY_NATURAL_PCS[letter_index] + i32::from(alter)).rem_euclid(12) == pc {
+                return self.spelling_for(pitch, letter_index, alter, None);
+            }
+        }
+        if let Some(letter_index) = KEY_NATURAL_PCS.iter().position(|&natural| natural == pc) {
+            return self.spelling_for(pitch, letter_index, 0, Some(NotationAccidental::Natural));
+        }
+        if self.fifths >= 0 {
+            let letter_index = KEY_NATURAL_PCS
+                .iter()
+                .position(|&natural| natural == pc - 1)
+                .expect("every black pitch class sits above a natural letter");
+            self.spelling_for(pitch, letter_index, 1, Some(NotationAccidental::Sharp))
+        } else {
+            let letter_index = KEY_NATURAL_PCS
+                .iter()
+                .position(|&natural| natural == pc + 1)
+                .expect("every black pitch class sits below a natural letter");
+            self.spelling_for(pitch, letter_index, -1, Some(NotationAccidental::Flat))
+        }
+    }
+}
+
 impl AutomationPointContract {
     pub fn validate(&self) -> Result<()> {
         if !self.time.is_finite()
@@ -1085,3 +1436,245 @@ include!("project_contracts_validation.rs");
 #[cfg(test)]
 #[path = "project_contracts_tests.rs"]
 mod project_contracts_tests;
+
+#[cfg(test)]
+mod key_signature_tests {
+    use super::*;
+
+    fn tonic_text(signature: KeySignatureContract) -> String {
+        let (letter, alter) = signature.tonic_spelling();
+        let suffix = match alter {
+            -1 => "b",
+            1 => "#",
+            _ => "",
+        };
+        format!("{letter}{suffix}")
+    }
+
+    #[test]
+    fn all_fifteen_major_and_natural_minor_signatures_derive() {
+        // The full fifths table: Cb..C# major and their relative
+        // natural minors (signature alterations are shared per pair).
+        let major_names = [
+            "Cb", "Gb", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#",
+        ];
+        let minor_names = [
+            "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#", "G#", "D#", "A#",
+        ];
+        for (index, fifths) in (-7..=7).enumerate() {
+            for mode in [KeySignatureMode::Major, KeySignatureMode::Minor] {
+                let signature =
+                    KeySignatureContract::from_fifths(fifths, mode).expect("fifths in range");
+                signature.validate().expect("constructed signature validates");
+                let expected_pc = (7 * i32::from(fifths)).rem_euclid(12);
+                let expected_pc = match mode {
+                    KeySignatureMode::Major => expected_pc,
+                    KeySignatureMode::Minor => (expected_pc + 9).rem_euclid(12),
+                };
+                assert_eq!(signature.tonic_pitch_class() as i32, expected_pc, "{signature:?}");
+                assert_eq!(
+                    signature.sharp_count() + signature.flat_count(),
+                    fifths.unsigned_abs() as u8,
+                    "{signature:?} signature count"
+                );
+                assert_eq!(
+                    signature.signature_alterations().len(),
+                    fifths.unsigned_abs() as usize,
+                    "{signature:?} altered letters"
+                );
+                let expected_name = match mode {
+                    KeySignatureMode::Major => major_names[index],
+                    KeySignatureMode::Minor => minor_names[index],
+                };
+                assert_eq!(tonic_text(signature), expected_name, "{signature:?}");
+                assert_eq!(
+                    signature.to_tonal_scale().0,
+                    signature.tonic_pitch_class(),
+                    "{signature:?} tonal round trip"
+                );
+            }
+        }
+        // Endpoints and canonical signature orders.
+        let eb = KeySignatureContract::from_fifths(-3, KeySignatureMode::Major).unwrap();
+        assert_eq!(eb.signature_alterations(), vec![('B', -1), ('E', -1), ('A', -1)]);
+        assert_eq!(eb.tonic_name(), "Eb major");
+        let a_sharp_major =
+            KeySignatureContract::from_fifths(7, KeySignatureMode::Major).unwrap();
+        assert_eq!(
+            a_sharp_major.signature_alterations(),
+            vec![
+                ('F', 1),
+                ('C', 1),
+                ('G', 1),
+                ('D', 1),
+                ('A', 1),
+                ('E', 1),
+                ('B', 1)
+            ]
+        );
+        assert_eq!(a_sharp_major.tonic_name(), "C# major");
+        let c_minor = KeySignatureContract::from_fifths(-3, KeySignatureMode::Minor).unwrap();
+        assert_eq!(c_minor.tonic_name(), "C minor");
+        assert!(KeySignatureContract::from_fifths(8, KeySignatureMode::Major).is_none());
+        assert!(KeySignatureContract::from_fifths(-8, KeySignatureMode::Minor).is_none());
+        let invalid = KeySignatureContract {
+            fifths: 8,
+            mode: KeySignatureMode::Major,
+        };
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn spelling_is_in_key_then_natural_then_key_directed() {
+        // Every pitch class under every major signature: the spelling
+        // reproduces the pitch class, exactly seven pitch classes are
+        // diatonic (no accidental), and out-of-key accidentals follow
+        // the key direction.
+        for fifths in -7..=7 {
+            let signature =
+                KeySignatureContract::from_fifths(fifths, KeySignatureMode::Major).unwrap();
+            let mut diatonic = 0;
+            for pc in 0..12u8 {
+                let spelling = signature.spelling(72 + pc);
+                let spelled_pc = (KEY_NATURAL_PCS[spelling.letter_index as usize]
+                    + i32::from(spelling.alter))
+                .rem_euclid(12);
+                assert_eq!(spelled_pc, i32::from(pc), "fifths {fifths} pc {pc}");
+                if spelling.accidental.is_none() {
+                    diatonic += 1;
+                } else if KEY_NATURAL_PCS.contains(&i32::from(pc)) {
+                    assert_eq!(
+                        spelling.accidental,
+                        Some(NotationAccidental::Natural),
+                        "fifths {fifths} white pc {pc}"
+                    );
+                    assert_eq!(spelling.alter, 0, "fifths {fifths} pc {pc}");
+                } else if fifths >= 0 {
+                    assert_eq!(
+                        spelling.accidental,
+                        Some(NotationAccidental::Sharp),
+                        "fifths {fifths} black pc {pc}"
+                    );
+                } else {
+                    assert_eq!(
+                        spelling.accidental,
+                        Some(NotationAccidental::Flat),
+                        "fifths {fifths} black pc {pc}"
+                    );
+                }
+            }
+            assert_eq!(diatonic, 7, "fifths {fifths} must have seven diatonic pcs");
+        }
+
+        // Flat key (Eb major): Eb is in key on the E row, Db/Gb are
+        // flats on their own letters, E natural cancels the signature.
+        let eb = KeySignatureContract::from_fifths(-3, KeySignatureMode::Major).unwrap();
+        let spelled_eb = eb.spelling(63);
+        assert_eq!(spelled_eb.letter, 'E');
+        assert_eq!(spelled_eb.alter, -1);
+        assert_eq!(spelled_eb.accidental, None);
+        assert_eq!(spelled_eb.diatonic_step, 2, "Eb4 paints on the E4 row");
+        assert_eq!(eb.spelling(61).letter, 'D');
+        assert_eq!(eb.spelling(61).accidental, Some(NotationAccidental::Flat));
+        assert_eq!(eb.spelling(61).diatonic_step, 1, "Db4 paints on the D4 row");
+        assert_eq!(eb.spelling(66).letter, 'G');
+        assert_eq!(eb.spelling(66).accidental, Some(NotationAccidental::Flat));
+        assert_eq!(eb.spelling(64).letter, 'E');
+        assert_eq!(
+            eb.spelling(64).accidental,
+            Some(NotationAccidental::Natural)
+        );
+        // Sharp key (G major): F# is in key with no glyph, F natural
+        // cancels, other black keys sharpen.
+        let g = KeySignatureContract::from_fifths(1, KeySignatureMode::Major).unwrap();
+        assert_eq!(g.spelling(66).letter, 'F');
+        assert_eq!(g.spelling(66).accidental, None);
+        assert_eq!(
+            g.spelling(65).accidental,
+            Some(NotationAccidental::Natural)
+        );
+        assert_eq!(g.spelling(61).accidental, Some(NotationAccidental::Sharp));
+        // Extreme signatures: Fb/E# are diatonic letters, not naturals
+        // on the neighbouring row.
+        let cb = KeySignatureContract::from_fifths(-7, KeySignatureMode::Major).unwrap();
+        assert_eq!(cb.spelling(64).letter, 'F');
+        assert_eq!(cb.spelling(64).alter, -1);
+        assert_eq!(cb.spelling(64).accidental, None);
+        let c_sharp = KeySignatureContract::from_fifths(7, KeySignatureMode::Major).unwrap();
+        assert_eq!(c_sharp.spelling(65).letter, 'E');
+        assert_eq!(c_sharp.spelling(65).alter, 1);
+        assert_eq!(c_sharp.spelling(65).accidental, None);
+        // ASCII glyphs.
+        assert_eq!(NotationAccidental::Sharp.symbol(), "#");
+        assert_eq!(NotationAccidental::Flat.symbol(), "b");
+    }
+
+    #[test]
+    fn derivation_from_the_persisted_tonal_state() {
+        // Major/minor tonics round-trip through the pitch-class root
+        // under the canonical KEY spellings.
+        for pc in 0..12u8 {
+            for mode in [KeySignatureMode::Major, KeySignatureMode::Minor] {
+                let signature = KeySignatureContract::from_tonic_pitch_class(pc, mode)
+                    .expect("every pitch class has a canonical signature");
+                let (root, scale_type) = signature.to_tonal_scale();
+                assert_eq!(root, pc, "pc {pc} mode {mode:?}");
+                assert_eq!(
+                    KeySignatureContract::from_tonal_scale(i32::from(root), scale_type),
+                    Some(signature),
+                    "pc {pc} mode {mode:?}"
+                );
+            }
+        }
+        // Eb minor is the six-flat signature, not six sharps, even
+        // though both share the pitch classes of the relative pair.
+        let eb_minor = KeySignatureContract::from_tonal_scale(3, 1).unwrap();
+        assert_eq!(eb_minor.fifths, -6);
+        assert_eq!(eb_minor.mode, KeySignatureMode::Minor);
+        // C# major follows the KEY cycler's C# spelling (seven sharps).
+        assert_eq!(KeySignatureContract::from_tonal_scale(1, 0).unwrap().fifths, 7);
+        // Modal projections onto their relative major/minor signatures.
+        for (root, scale_type, fifths) in [
+            (2, 4, 0),  // D Dorian -> C major signature
+            (4, 5, 0),  // E Phrygian -> C major signature
+            (5, 6, 0),  // F Lydian -> C major signature
+            (7, 7, 0),  // G Mixolydian -> C major signature
+            (11, 9, 0), // B Locrian -> C major signature
+            (9, 2, 0),  // A harmonic minor -> C major signature
+            (9, 3, 0),  // A melodic minor -> C major signature
+            (9, 10, 3), // A pentatonic major is its own relative major below
+        ] {
+            let signature = KeySignatureContract::from_tonal_scale(root, scale_type)
+                .expect("supported scale type");
+            if scale_type == 10 {
+                // Pentatonic major on A: A major signature (3 sharps).
+                assert_eq!(signature.fifths, 3);
+            } else {
+                assert_eq!(signature.fifths, fifths, "root {root} scale {scale_type}");
+            }
+        }
+        // Negative roots fold like the tonal state itself.
+        assert_eq!(
+            KeySignatureContract::from_tonal_scale(-1, 0),
+            KeySignatureContract::from_tonal_scale(11, 0)
+        );
+        assert!(KeySignatureContract::from_tonal_scale(0, 12).is_none());
+        assert!(KeySignatureContract::from_tonic_pitch_class(12, KeySignatureMode::Major).is_none());
+    }
+
+    #[test]
+    fn contract_serde_round_trips_and_defaults_to_c_major() {
+        let signature = KeySignatureContract::from_fifths(-3, KeySignatureMode::Minor).unwrap();
+        let json = serde_json::to_string(&signature).unwrap();
+        assert_eq!(json, r#"{"fifths":-3,"mode":"minor"}"#);
+        let parsed: KeySignatureContract = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, signature);
+        assert_eq!(
+            KeySignatureContract::default(),
+            KeySignatureContract {
+                fifths: 0,
+                mode: KeySignatureMode::Major
+            }
+        );
+    }
+}

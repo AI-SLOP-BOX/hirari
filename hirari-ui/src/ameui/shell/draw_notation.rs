@@ -1,5 +1,6 @@
 //! Engine-bound shell methods for the AmeUI app, split out of ameui/mod.rs.
 use crate::ameui::*;
+use hirari_core_bridge::project_contracts::{KeySignatureContract, NotationAccidental};
 
 /// Visible span of the notation canvas, in beats. The window start is
 /// not fixed at beat 0 any more: [`notation_window_start`] follows the
@@ -149,6 +150,72 @@ fn natural_pitch_for_steps(steps: i32) -> u8 {
     (60 + octave * 12 + NATURAL_OFFSETS[index]) as u8
 }
 
+/// One key-signature glyph as painted after the clef label: the
+/// diatonic staff step its accidental sits on and the ASCII symbol
+/// (`#` sharp, `b` flat, following this file's text idiom).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NotationSignatureGlyph {
+    steps: i32,
+    symbol: &'static str,
+}
+
+/// Signature glyphs for one staff, in signature order. Placement is
+/// the standard engraving: each next accidental a fifth below the
+/// previous (sharps) resp. a fourth above (flats), wrapped by an
+/// octave to stay inside the staff, which lands on these fixed steps
+/// per staff (treble steps run 2..=10, bass -10..=-2 — see
+/// `NotationGeometry::y_for_steps`).
+fn notation_signature_glyphs(
+    signature: KeySignatureContract,
+    treble: bool,
+) -> Vec<NotationSignatureGlyph> {
+    const TREBLE_SHARP_STEPS: [i32; 7] = [10, 7, 4, 8, 5, 2, 6];
+    const TREBLE_FLAT_STEPS: [i32; 7] = [6, 9, 5, 8, 4, 7, 10];
+    const BASS_SHARP_STEPS: [i32; 7] = [-4, -7, -10, -6, -9, -5, -8];
+    const BASS_FLAT_STEPS: [i32; 7] = [-8, -5, -2, -6, -3, -7, -4];
+    let (sharp_steps, flat_steps) = if treble {
+        (&TREBLE_SHARP_STEPS, &TREBLE_FLAT_STEPS)
+    } else {
+        (&BASS_SHARP_STEPS, &BASS_FLAT_STEPS)
+    };
+    if signature.fifths > 0 {
+        sharp_steps[..signature.sharp_count() as usize]
+            .iter()
+            .map(|&steps| NotationSignatureGlyph {
+                steps,
+                symbol: NotationAccidental::Sharp.symbol(),
+            })
+            .collect()
+    } else {
+        flat_steps[..signature.flat_count() as usize]
+            .iter()
+            .map(|&steps| NotationSignatureGlyph {
+                steps,
+                symbol: NotationAccidental::Flat.symbol(),
+            })
+            .collect()
+    }
+}
+
+/// How one note paints under a key signature: the staff row of its
+/// spelled letter and the accidental glyph for it (`None` when the
+/// pitch is diatonic to the signature, so in-key notes show no
+/// accidental). Pure builder shared by the painter so tests can pin
+/// the spelling without a scene.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NotationNoteSpelling {
+    steps: i32,
+    accidental: Option<&'static str>,
+}
+
+fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> NotationNoteSpelling {
+    let spelling = signature.spelling(pitch);
+    NotationNoteSpelling {
+        steps: spelling.diatonic_step,
+        accidental: spelling.accidental.map(NotationAccidental::symbol),
+    }
+}
+
 /// Painted geometry of one notation canvas, shared by the painter and
 /// the pointer hit-test so the two cannot drift. Scene coordinates are
 /// absolute window pixels (offset by the canvas `bounds` origin);
@@ -252,10 +319,11 @@ impl NotationGeometry {
     }
 
     /// Pitch a click on an empty staff position adds: the natural pitch
-    /// of the clicked step. Clicking a staff line/space cannot spell a
-    /// sharp (accidentals are display-only `#` glyphs here), so black
-    /// keys are added by dragging an existing note or in the piano roll,
-    /// not from empty notation clicks — that is the shipped v1 scope.
+    /// of the clicked step. Clicking a staff line/space cannot spell an
+    /// accidental (accidentals are display-only glyphs here, spelled
+    /// under the key signature at paint time), so black keys are added
+    /// by dragging an existing note or in the piano roll, not from
+    /// empty notation clicks — that is the shipped v1 scope.
     fn pitch_at_local_y(&self, y: f64) -> u8 {
         natural_pitch_for_steps(self.steps_at_local_y(y))
     }
@@ -284,8 +352,9 @@ fn notation_geometry_snapshot() -> Option<NotationGeometry> {
 /// active track inside the geometry's 64-beat window starting at
 /// `window_start` (the notes the paint shows).
 ///
-/// A note hits when the click resolves to its diatonic step (the
-/// pitch-row mapping exactly as painted, so C# hits on C's row) and
+/// A note hits when the click resolves to its spelled diatonic step
+/// under `key_signature` (the pitch-row mapping exactly as painted, so
+/// C# hits on C's row and Eb on E's row) and
 /// either lands within half a beat of its painted head — the head is
 /// drawn at the note start only, minimum 6px like the piano roll's other
 /// tolerances — or inside its `[start, start + length)` span, the same
@@ -293,6 +362,7 @@ fn notation_geometry_snapshot() -> Option<NotationGeometry> {
 /// rows/notes overlap.
 fn notation_note_at(
     geometry: &NotationGeometry,
+    key_signature: KeySignatureContract,
     visible: &[(usize, PianoNote)],
     x: f64,
     y: f64,
@@ -306,7 +376,7 @@ fn notation_note_at(
     let head_half_width = (geometry.px_per_beat * 0.5).max(6.0);
     let mut best: Option<(f64, usize)> = None;
     for (index, note) in visible {
-        if diatonic_steps(note.pitch) != click_step {
+        if notation_note_spelling(note.pitch, key_signature).steps != click_step {
             continue;
         }
         let head_x = geometry.x_for_beat(f64::from(note.start_beat.max(0.0)));
@@ -323,7 +393,8 @@ fn notation_note_at(
 }
 
 /// Paints one notation notehead (ledger lines, filled/hollow head, stem
-/// by the middle-line rule, `#` for black keys) at the given pitch and
+/// by the middle-line rule, and the accidental spelled under
+/// `key_signature` — none for in-key pitches) at the given pitch and
 /// start, exactly as the original inline loop did. `selected` adds the
 /// piano roll's bright selection frame around the head.
 #[allow(clippy::too_many_arguments)]
@@ -332,6 +403,7 @@ fn paint_notation_note(
     context: &CanvasContext,
     bounds: &CanvasBounds,
     geometry: &NotationGeometry,
+    key_signature: KeySignatureContract,
     pitch: u8,
     start_beat: f64,
     length_beats: f64,
@@ -341,7 +413,8 @@ fn paint_notation_note(
     let treble_top = geometry.treble_top;
     let bass_top = geometry.bass_top;
     let x = geometry.x_for_beat(start_beat);
-    let steps = diatonic_steps(pitch);
+    let spelling = notation_note_spelling(pitch, key_signature);
+    let steps = spelling.steps;
     let on_treble = steps >= 2;
     let y = geometry.y_for_steps(steps);
     let staff_color = themed(context.theme().surface_border, 200);
@@ -432,13 +505,14 @@ fn paint_notation_note(
             );
         }
     }
-    // Accidental marker for black keys (ASCII #). Display-only: the
-    // stored pitch was already chromatic before paint.
-    if matches!(pitch % 12, 1 | 3 | 6 | 8 | 10) {
+    // Accidental spelled under the key signature (`#`/`b`/natural, or
+    // nothing for an in-key pitch). Display-only: the stored pitch was
+    // already chromatic before paint.
+    if let Some(symbol) = spelling.accidental {
         context.draw_text(
             scene,
             bounds,
-            "#",
+            symbol,
             x - 12.0,
             y - 4.0,
             11.0,
@@ -461,8 +535,9 @@ impl HirariAmeApp {
     /// Grand-staff renderer for the selected MIDI/Instrument track. Two
     /// staves with 4/4 barlines (from the engine's measure-starts list),
     /// diatonic noteheads with ledger lines and stem direction per rule,
-    /// hollow heads for half+ notes, accidentals as ASCII `#`. Fontless
-    /// glyphs only — no music font is required.
+    /// hollow heads for half+ notes, accidentals spelled under the
+    /// project key signature. Fontless glyphs only — no music font is
+    /// required.
     /// Scene coordinates are absolute window pixels, offset by `bounds`.
     ///
     /// Editing (round-13 F6 score half, bounded v1): notes are the
@@ -474,9 +549,11 @@ impl HirariAmeApp {
     /// through both staves when inside the window. Tempo events inside
     /// the window paint as small ASCII marks above the treble staff
     /// (plain BPM number, ` RAMP` appended for ramp events, with a
-    /// tick at the event beat). No key signatures are painted: there
-    /// is no key-event model to read (meter changes come only through
-    /// `measure_starts`). Clicking a notehead selects it (the shared
+    /// tick at the event beat). The project key signature — derived
+    /// from the persisted tonal root/scale the TEMPO card's KEY row
+    /// edits (`HirariCore::key_signature`) — paints its sharp/flat
+    /// glyphs after each clef label, and note rows/accidentals spell
+    /// under it (in-key pitches show no accidental). Clicking a notehead selects it (the shared
     /// `selected_note`/`selected_notes` mirrors, so the piano roll's
     /// Delete/Transpose keyboard paths act on it) and dragging moves it
     /// in pitch and time; clicking empty staff space adds a note at the
@@ -486,6 +563,34 @@ impl HirariAmeApp {
     /// ties, beams, voices, lyrics/note resizing, marquee selection and
     /// manual window scrolling/scales; empty clicks always add the natural
     /// pitch of the clicked staff step.
+    ///
+    /// Score PNG export (round-16 P3) is BLOCKED on an AmeUI API gap,
+    /// not on this painter: `draw_notation` already paints into any
+    /// `vello::Scene` at any `CanvasBounds`, so an offscreen 2x render
+    /// of the current follow-playhead window needs only a scene-to-
+    /// image host call. AmeUI exposes the primitives
+    /// (`CanvasContext::new` for custom renderers,
+    /// `core::engine::Engine::render_to_texture`, `App::on_gpu_ready`)
+    /// but keeps the composed path crate-private:
+    /// `widgets::render_scene_offscreen` (widgets/offscreen_readback.rs)
+    /// and `testing::read_snapshot_texture` (testing/snapshot.rs) are
+    /// `pub(crate)`, and `testing::save_snapshot_png` takes an
+    /// `image::RgbaImage` that downstream crates cannot name (AmeUI
+    /// does not re-export `image`; hirari-ui has no direct `image`
+    /// dependency). `UiTestHarness::render_frame_png` cannot fill the
+    /// gap from a button action: the harness owns its app
+    /// (`UiTestHarness::new(app: A)`, testing/harness_core.rs) while
+    /// actions receive `&mut HirariAmeApp` borrowed by the window
+    /// runtime, and it renders the full viewport rather than this
+    /// canvas cropped at 2x. AmeUI must expose any one of: a public
+    /// `render_scene_offscreen(device, queue, engine, scene, w, h,
+    /// bg) -> Result<RgbaImage, String>` plus an `image` re-export
+    /// (or a raw-RGBA PNG writer taking `&[u8]`), or a composed
+    /// offscreen canvas render (`canvas_id`/closure, size, scale) ->
+    /// `Result<RgbaImage, String>`. Until then there is deliberately
+    /// no EXPORT SCORE PNG button (no fake export); the blocker test
+    /// `score_png_export_geometry_is_pinned_behind_the_ameui_api_gap`
+    /// below pins the intended export geometry.
     pub(in crate::ameui) fn draw_notation(
         &mut self,
         scene: &mut vello::Scene,
@@ -595,6 +700,30 @@ impl HirariAmeApp {
             context.theme().secondary_text,
             None,
         );
+        // Key signature glyphs after each clef label, derived from the
+        // tonal root/scale the TEMPO card's KEY row edits (empty for
+        // C major / A minor).
+        let key_signature = self
+            .core
+            .as_ref()
+            .map_or_else(KeySignatureContract::default, |core| core.key_signature());
+        for treble in [true, false] {
+            for (index, glyph) in notation_signature_glyphs(key_signature, treble)
+                .iter()
+                .enumerate()
+            {
+                context.draw_text(
+                    scene,
+                    &bounds,
+                    glyph.symbol,
+                    x0 + 40.0 + index as f64 * 8.0,
+                    geometry.y_for_steps(glyph.steps) - 4.0,
+                    11.0,
+                    context.theme().text,
+                    None,
+                );
+            }
+        }
         let step = 4.0 / self.arrange_snap_division.get().max(1.0);
         let selected_primary = self.selected_note.get();
         let selected_extras = self.selected_notes.get();
@@ -633,6 +762,7 @@ impl HirariAmeApp {
                             context,
                             &bounds,
                             &geometry,
+                            key_signature,
                             edit.orig_pitch,
                             f64::from(edit.orig_start.max(0.0)),
                             f64::from(length_beats),
@@ -652,6 +782,7 @@ impl HirariAmeApp {
                                 context,
                                 &bounds,
                                 &geometry,
+                                key_signature,
                                 other_pitch,
                                 f64::from(other_start.max(0.0)),
                                 f64::from(length_beats),
@@ -670,6 +801,7 @@ impl HirariAmeApp {
                 context,
                 &bounds,
                 &geometry,
+                key_signature,
                 pitch,
                 f64::from(start_beat.max(0.0)),
                 f64::from(length_beats),
@@ -686,6 +818,7 @@ impl HirariAmeApp {
                     context,
                     &bounds,
                     &geometry,
+                    key_signature,
                     edit.orig_pitch,
                     f64::from(start.max(0.0)),
                     f64::from(edit.delta_beats.max(step)),
@@ -763,7 +896,11 @@ impl HirariAmeApp {
                     })
                     .map(|(index, note)| (index, note.clone()))
                     .collect();
-                match notation_note_at(&geometry, &visible, event.x, event.y) {
+                let key_signature = self
+                    .core
+                    .as_ref()
+                    .map_or_else(KeySignatureContract::default, |core| core.key_signature());
+                match notation_note_at(&geometry, key_signature, &visible, event.x, event.y) {
                     Some(global_index) => {
                         let Some(note) = notes.get(global_index).cloned() else {
                             return false;
@@ -1022,26 +1159,59 @@ mod tests {
             geometry.y_for_pitch(64) - geometry.y0,
         );
         assert_eq!(
-            notation_note_at(&geometry, &visible, head.0, head.1),
+            notation_note_at(
+                &geometry,
+                KeySignatureContract::default(),
+                &visible,
+                head.0,
+                head.1
+            ),
             Some(7)
         );
         // Just left of the head still grabs it (painted-head tolerance).
         assert_eq!(
-            notation_note_at(&geometry, &visible, head.0 - 5.0, head.1),
+            notation_note_at(
+                &geometry,
+                KeySignatureContract::default(),
+                &visible,
+                head.0 - 5.0,
+                head.1
+            ),
             Some(7)
         );
         // Inside the body's span on the same row.
         assert_eq!(
-            notation_note_at(&geometry, &visible, head.0 + 5.0, head.1),
+            notation_note_at(
+                &geometry,
+                KeySignatureContract::default(),
+                &visible,
+                head.0 + 5.0,
+                head.1
+            ),
             Some(7)
         );
         // The next staff step up at the same beat is empty staff space
         // (a chord tone can be added there), not this note.
         let f_row = geometry.y_for_pitch(65) - geometry.y0;
-        assert_eq!(notation_note_at(&geometry, &visible, head.0, f_row), None);
+        assert_eq!(
+            notation_note_at(
+                &geometry,
+                KeySignatureContract::default(),
+                &visible,
+                head.0,
+                f_row
+            ),
+            None
+        );
         // Same row, well past the note and its head: empty.
         assert_eq!(
-            notation_note_at(&geometry, &visible, head.0 + 100.0, head.1),
+            notation_note_at(
+                &geometry,
+                KeySignatureContract::default(),
+                &visible,
+                head.0 + 100.0,
+                head.1
+            ),
             None
         );
     }
@@ -1425,10 +1595,22 @@ mod tests {
 
         let visible = vec![(7usize, test_note(64, 68.0, 1.0))];
         let (hx, hy) = head_at(&geometry, 64, 68.0);
-        assert_eq!(notation_note_at(&geometry, &visible, hx, hy), Some(7));
+        assert_eq!(
+            notation_note_at(&geometry, KeySignatureContract::default(), &visible, hx, hy),
+            Some(7)
+        );
         // A click at the window's left edge is beat 64, not beat 0:
         // the beat-68 note does not hit there.
-        assert_eq!(notation_note_at(&geometry, &visible, 0.0, hy), None);
+        assert_eq!(
+            notation_note_at(
+                &geometry,
+                KeySignatureContract::default(),
+                &visible,
+                0.0,
+                hy
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1451,5 +1633,136 @@ mod tests {
             (added.start_beat - 68.0).abs() < 0.001,
             "the add lands at the windowed beat, not beat 4: {added:?}"
         );
+    }
+
+    #[test]
+    fn score_png_export_geometry_is_pinned_behind_the_ameui_api_gap() {
+        // BLOCKER (round-16 P3): no production offscreen scene-to-image
+        // API is callable from the app (see the `draw_notation` docs),
+        // so there is deliberately no EXPORT SCORE PNG button yet.
+        // This pins the geometry the export must use when AmeUI
+        // exposes one: the same follow-playhead 64-beat window at 2x
+        // the 640x260 test canvas — 1280x520, 20px per beat — whose
+        // staves are well-defined even for an empty score (staff
+        // paper still exports, honestly labelled as such).
+        let geometry = NotationGeometry::new(0.0, 0.0, 1280.0, 520.0).with_window_start(64.0);
+        assert_eq!(NOTATION_WINDOW_BEATS, 64.0);
+        assert_eq!(geometry.px_per_beat, 20.0);
+        assert_eq!(geometry.x_for_beat(64.0), geometry.x0);
+        assert_eq!(geometry.beat_at_local_x(1280.0), 128.0);
+        assert!(geometry.treble_bottom() > geometry.treble_top);
+        assert!(geometry.bass_top + 4.0 * geometry.line_w > geometry.bass_top);
+    }
+
+    #[test]
+    fn signature_glyphs_count_and_steps_follow_the_fifths() {
+        use hirari_core_bridge::project_contracts::KeySignatureMode;
+        // Every signature: glyph count equals |fifths| on both staves,
+        // symbols follow the key direction, and every glyph sits
+        // inside its staff's step range.
+        for fifths in -7..=7i8 {
+            let signature = KeySignatureContract::from_fifths(fifths, KeySignatureMode::Major)
+                .expect("fifths in range");
+            for treble in [true, false] {
+                let glyphs = notation_signature_glyphs(signature, treble);
+                assert_eq!(
+                    glyphs.len(),
+                    fifths.unsigned_abs() as usize,
+                    "fifths {fifths} treble {treble}"
+                );
+                let expected_symbol = if fifths >= 0 { "#" } else { "b" };
+                for glyph in &glyphs {
+                    assert_eq!(glyph.symbol, expected_symbol, "fifths {fifths}");
+                    if treble {
+                        assert!(
+                            (2..=10).contains(&glyph.steps),
+                            "treble glyph step {} for fifths {fifths}",
+                            glyph.steps
+                        );
+                    } else {
+                        assert!(
+                            (-10..=-2).contains(&glyph.steps),
+                            "bass glyph step {} for fifths {fifths}",
+                            glyph.steps
+                        );
+                    }
+                }
+            }
+        }
+        // Spot placements: Eb major flats and D major sharps.
+        let eb = KeySignatureContract::from_fifths(-3, KeySignatureMode::Major).unwrap();
+        assert_eq!(
+            notation_signature_glyphs(eb, true)
+                .iter()
+                .map(|glyph| glyph.steps)
+                .collect::<Vec<_>>(),
+            vec![6, 9, 5]
+        );
+        assert_eq!(
+            notation_signature_glyphs(eb, false)
+                .iter()
+                .map(|glyph| glyph.steps)
+                .collect::<Vec<_>>(),
+            vec![-8, -5, -2]
+        );
+        let d = KeySignatureContract::from_fifths(2, KeySignatureMode::Major).unwrap();
+        assert_eq!(
+            notation_signature_glyphs(d, true)
+                .iter()
+                .map(|glyph| glyph.steps)
+                .collect::<Vec<_>>(),
+            vec![10, 7]
+        );
+        assert!(notation_signature_glyphs(KeySignatureContract::default(), true).is_empty());
+    }
+
+    #[test]
+    fn flat_key_notes_spell_on_their_flat_letter_row() {
+        use hirari_core_bridge::project_contracts::KeySignatureMode;
+        let eb = KeySignatureContract::from_fifths(-3, KeySignatureMode::Major).unwrap();
+
+        // Eb4 (63) is diatonic in Eb major: E row, no accidental —
+        // under the old black-key rule it painted on the D row with `#`.
+        let spelled = notation_note_spelling(63, eb);
+        assert_eq!(spelled.steps, diatonic_steps(64));
+        assert_eq!(spelled.accidental, None);
+        // Db4 (61) is a flat on the D row; Gb4 (66) a flat on G.
+        let db = notation_note_spelling(61, eb);
+        assert_eq!(db.steps, diatonic_steps(62));
+        assert_eq!(db.accidental, Some("b"));
+        let gb = notation_note_spelling(66, eb);
+        assert_eq!(gb.steps, diatonic_steps(67));
+        assert_eq!(gb.accidental, Some("b"));
+        // E natural (64) cancels the signature's Eb on the E row.
+        let e_natural = notation_note_spelling(64, eb);
+        assert_eq!(e_natural.steps, diatonic_steps(64));
+        assert_eq!(
+            e_natural.accidental,
+            Some(NotationAccidental::Natural.symbol())
+        );
+
+        // The hit test follows the spelled row: an Eb4 note is hit on
+        // the E row and missed on the D row it used to share with D#.
+        let geometry = test_geometry();
+        let visible = vec![(3usize, test_note(63, 4.0, 1.0))];
+        let (hx, hy) = head_at(&geometry, 64, 4.0);
+        assert_eq!(notation_note_at(&geometry, eb, &visible, hx, hy), Some(3));
+        let (dx, dy) = head_at(&geometry, 62, 4.0);
+        assert_eq!(notation_note_at(&geometry, eb, &visible, dx, dy), None);
+
+        // Sharp-key contrast (G major): F# is in key on the F row with
+        // no glyph; F natural cancels with a natural sign.
+        let g = KeySignatureContract::from_fifths(1, KeySignatureMode::Major).unwrap();
+        let f_sharp = notation_note_spelling(66, g);
+        assert_eq!(f_sharp.steps, diatonic_steps(65));
+        assert_eq!(f_sharp.accidental, None);
+        assert_eq!(
+            notation_note_spelling(65, g).accidental,
+            Some(NotationAccidental::Natural.symbol())
+        );
+        // C major keeps the shipped sharp spelling.
+        let c_sharp = notation_note_spelling(61, KeySignatureContract::default());
+        assert_eq!(c_sharp.steps, diatonic_steps(60));
+        assert_eq!(c_sharp.accidental, Some("#"));
     }
 }
