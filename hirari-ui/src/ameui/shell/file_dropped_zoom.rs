@@ -3,12 +3,14 @@ use crate::ameui::*;
 
 /// Which importer a dropped file routes to, by extension alone (the
 /// same filters the File-menu import dialogs offer). Everything not
-/// recognized as a note file keeps the historical audio-region path.
+/// recognized as a note or video file keeps the historical
+/// audio-region path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ameui) enum DropImportKind {
     Audio,
     Midi,
     MusicXml,
+    Video,
 }
 
 /// Pure extension dispatch for [`HirariAmeApp::on_file_dropped`].
@@ -24,6 +26,13 @@ pub(in crate::ameui) fn drop_import_kind(path: &str) -> DropImportKind {
         || extension.eq_ignore_ascii_case("xml")
     {
         DropImportKind::MusicXml
+    } else if extension.eq_ignore_ascii_case("mp4")
+        || extension.eq_ignore_ascii_case("mov")
+        || extension.eq_ignore_ascii_case("mkv")
+        || extension.eq_ignore_ascii_case("webm")
+        || extension.eq_ignore_ascii_case("avi")
+    {
+        DropImportKind::Video
     } else {
         DropImportKind::Audio
     }
@@ -35,7 +44,12 @@ impl HirariAmeApp {
     /// engine's queued import, like the audio import. Dropped note
     /// files (.mid/.midi/.musicxml/.xml/.mxl) instead route to the
     /// matching note importer, which creates its own tracks at face
-    /// beats — the drop lane/beat does not offset them.
+    /// beats — the drop lane/beat does not offset them. Dropped video
+    /// files (.mp4/.mov/.mkv/.webm/.avi) place a clip at the drop
+    /// beat (playhead when no coordinates ride along) on the Video
+    /// lane under the point when there is one, else the
+    /// selected/first Video track (created when none exists) — the
+    /// same placement as the VIDEO card's PLACE AT PLAYHEAD.
     pub(in crate::ameui) fn on_file_dropped(&mut self, path: &str, x: Option<f64>, y: Option<f64>) {
         let Some(core) = self.core.clone() else {
             return;
@@ -57,6 +71,37 @@ impl HirariAmeApp {
                 }
                 let diagnostic = core.import_musicxml_file_diagnostic_json(path);
                 self.report_note_import_result(&core, &diagnostic, "MusicXML");
+                return;
+            }
+            DropImportKind::Video => {
+                if self.arrange_locked.get() {
+                    self.set_transport_feedback("Arrange is locked".to_owned());
+                    return;
+                }
+                let (bounds_x, bounds_y, _, _) = self.arrange_bounds;
+                let geometry = self.arrange_geometry;
+                let tracks = visible_arrange_tracks(self.tracks.get());
+                let (preferred_track, beat) = match (x, y) {
+                    (Some(drop_x), Some(drop_y)) => {
+                        let local_x = drop_x as f32 - bounds_x;
+                        let local_y = drop_y as f32 - bounds_y;
+                        if geometry.lane_height <= 0.0 || local_y < geometry.ruler_height {
+                            return;
+                        }
+                        let lane =
+                            ((local_y - geometry.ruler_height) / geometry.lane_height) as usize;
+                        let Some(track) = tracks.get(lane) else {
+                            return;
+                        };
+                        let preferred = (track.kind == "Video").then_some(track.id);
+                        (preferred, f64::from(geometry.beat_for_x(local_x)))
+                    }
+                    _ => (None, self.playhead_beats.get()),
+                };
+                self.video_asset.set(Some(path.to_owned()));
+                let start_seconds =
+                    core.beats_to_samples(beat) as f64 / core.get_sample_rate().max(1.0);
+                self.place_video_file_at(path, start_seconds, preferred_track);
                 return;
             }
             DropImportKind::Audio => {}
@@ -115,5 +160,187 @@ impl HirariAmeApp {
         let scroll_new = beat - (x - geometry.header_width) / px_new;
         self.arrange_zoom.set(zoom_new);
         self.arrange_scroll_beats.set(scroll_new.max(0.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal synthetic mp4 (moov/mvhd timescale 1000, duration
+    /// 4000 => 4.0s); mirrors the video_card probe fixture.
+    fn synthetic_mp4_bytes() -> Vec<u8> {
+        let mut mvhd_payload = vec![0u8; 100];
+        mvhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_payload[16..20].copy_from_slice(&4000u32.to_be_bytes());
+        let mvhd_len = 8 + mvhd_payload.len();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((mvhd_len + 8) as u32).to_be_bytes());
+        bytes.extend_from_slice(b"moov");
+        bytes.extend_from_slice(&(mvhd_len as u32).to_be_bytes());
+        bytes.extend_from_slice(b"mvhd");
+        bytes.extend_from_slice(&mvhd_payload);
+        bytes
+    }
+
+    fn fixture_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "hirari-video-drop-{}-{}.mp4",
+            tag,
+            std::process::id()
+        ))
+    }
+
+    fn video_regions(core: &HirariCore) -> Vec<serde_json::Value> {
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout parses");
+        layout
+            .as_array()
+            .expect("layout is a track array")
+            .iter()
+            .filter(|track| track.get("type").and_then(serde_json::Value::as_str) == Some("Video"))
+            .flat_map(|track| {
+                track
+                    .get("regions")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    fn drop_app() -> (HirariAmeApp, std::rc::Rc<HirariCore>) {
+        let context = ame_ui::app::StateContext::default();
+        let app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("headless core must exist");
+        (app, core)
+    }
+
+    #[test]
+    fn drop_import_kind_routes_video_extensions_to_video() {
+        for path in [
+            "clip.mp4",
+            "clip.MP4",
+            "clip.mov",
+            "clip.MOV",
+            "clip.mkv",
+            "clip.webm",
+            "clip.avi",
+            "clip.Avi",
+            "/some/dir/clip.mp4",
+        ] {
+            assert_eq!(drop_import_kind(path), DropImportKind::Video, "{path}");
+        }
+        // The historical kinds are untouched.
+        assert_eq!(drop_import_kind("take.wav"), DropImportKind::Audio);
+        assert_eq!(drop_import_kind("take.mp3"), DropImportKind::Audio);
+        assert_eq!(drop_import_kind("noext"), DropImportKind::Audio);
+        assert_eq!(drop_import_kind("song.mid"), DropImportKind::Midi);
+        assert_eq!(drop_import_kind("song.midi"), DropImportKind::Midi);
+        assert_eq!(drop_import_kind("score.musicxml"), DropImportKind::MusicXml);
+        assert_eq!(drop_import_kind("score.mxl"), DropImportKind::MusicXml);
+        assert_eq!(drop_import_kind("score.xml"), DropImportKind::MusicXml);
+    }
+
+    #[test]
+    fn dropped_video_places_at_playhead_and_creates_track_without_coords() {
+        let clip = fixture_path("playhead");
+        std::fs::write(&clip, synthetic_mp4_bytes()).expect("fixture must write");
+        let (mut app, core) = drop_app();
+        assert_ne!(core.add_audio_track(), 0);
+        app.refresh_arrange_state(&core);
+        app.playhead_beats.set(4.0);
+
+        app.on_file_dropped(&clip.to_string_lossy(), None, None);
+
+        let regions = video_regions(&core);
+        assert_eq!(regions.len(), 1, "drop must place one video region");
+        let rate = core.get_sample_rate();
+        let start = regions[0]
+            .get("start")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap();
+        let expected = core.beats_to_samples(4.0) as f64;
+        assert!(
+            (start - expected).abs() <= 2.0,
+            "start {start} must sit at playhead beat 4 ({expected} samples)"
+        );
+        let len = regions[0]
+            .get("len")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap();
+        assert!(
+            (len - 4.0 * rate).abs() <= 2.0,
+            "len {len} is the probed 4s"
+        );
+        assert_eq!(
+            app.video_asset.get().as_deref(),
+            Some(clip.to_string_lossy().as_ref())
+        );
+        assert!(
+            app.pending_import.is_none(),
+            "video drop must not queue audio import"
+        );
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("4.0s"),
+            "feedback names duration: {feedback}"
+        );
+        let _ = std::fs::remove_file(&clip);
+    }
+
+    #[test]
+    fn dropped_video_on_video_lane_uses_drop_beat_and_lane() {
+        let clip = fixture_path("lane");
+        std::fs::write(&clip, synthetic_mp4_bytes()).expect("fixture must write");
+        let (mut app, core) = drop_app();
+        assert_ne!(core.add_audio_track(), 0);
+        let video = core.add_video_track();
+        assert_ne!(video, 0);
+        app.refresh_arrange_state(&core);
+
+        let tracks = visible_arrange_tracks(app.tracks.get());
+        let lane = tracks
+            .iter()
+            .position(|track| track.id == video)
+            .expect("video lane must be visible");
+        let geometry = arrange_canvas_geometry(1100.0, 400.0, 32.0, tracks.len(), 1.0, 0.0);
+        app.arrange_geometry = geometry;
+        app.arrange_bounds = (0.0, 0.0, 1100.0, 400.0);
+        let x = f64::from(geometry.x_for_beat(8.0));
+        let y = f64::from(geometry.y_for_lane(lane) + geometry.lane_height / 2.0);
+
+        app.on_file_dropped(&clip.to_string_lossy(), Some(x), Some(y));
+
+        let regions = video_regions(&core);
+        assert_eq!(regions.len(), 1);
+        let start = regions[0]
+            .get("start")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap();
+        let expected = core.beats_to_samples(8.0) as f64;
+        assert!(
+            (start - expected).abs() <= 2.0,
+            "start {start} must sit at drop beat 8 ({expected} samples)"
+        );
+        let _ = std::fs::remove_file(&clip);
+    }
+
+    #[test]
+    fn dropped_video_refuses_while_arrange_is_locked() {
+        let clip = fixture_path("locked");
+        std::fs::write(&clip, synthetic_mp4_bytes()).expect("fixture must write");
+        let (mut app, core) = drop_app();
+        app.arrange_locked.set(true);
+
+        app.on_file_dropped(&clip.to_string_lossy(), None, None);
+
+        assert!(video_regions(&core).is_empty());
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        let _ = std::fs::remove_file(&clip);
     }
 }

@@ -53,6 +53,13 @@ impl HirariAmeApp {
         for outcome in drain_dialog_outcomes(&self.pending_video_load) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
+                    // Round-15 P3-14: remember the pick as the placeable
+                    // asset even when the preview decoder rejects it
+                    // (no decoder on Linux), so PLACE AT PLAYHEAD can
+                    // use it. This drain is the only site that knows
+                    // the picked path.
+                    self.video_asset
+                        .set(Some(path.to_string_lossy().into_owned()));
                     if core.load_video(&path.to_string_lossy()) {
                         self.status.set(format!(
                             "VIDEO LOADED: {}",
@@ -1081,7 +1088,8 @@ impl HirariAmeApp {
             return;
         }
         if self.project_dirty() {
-            self.autosave_due.set(now + AUTOSAVE_INTERVAL);
+            self.autosave_due
+                .set(now + std::time::Duration::from_secs(interval_secs));
             self.write_autosave(core, &crate::diagnostics::autosave_path());
         }
     }

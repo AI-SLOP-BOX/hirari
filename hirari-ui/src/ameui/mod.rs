@@ -1199,6 +1199,16 @@ pub struct HirariAmeApp {
     /// Pending video load; set by the LOAD VIDEO dialog, drained by the
     /// poll via `core.load_video`.
     pending_video_load: DialogSlot,
+    /// Path picked via LOAD VIDEO (or a dropped video file), kept
+    /// regardless of whether the preview decoder accepted it: clip
+    /// placement needs only the file plus a container-probed
+    /// duration, and platforms without a decoder (Linux) fail the
+    /// preview load while placement still works. Set by the dialog
+    /// drain in `poll_engine` and the video drop route; consumed by
+    /// the VIDEO card's PLACE AT PLAYHEAD button. (Round-15 P3-14
+    /// deviation: no existing state retained the picked path — the
+    /// core service tracks only successful preview decodes.)
+    video_asset: State<Option<String>>,
     moufu_has_outbound: std::sync::atomic::AtomicBool,
     ticker_started: std::sync::atomic::AtomicBool,
     /// Moufu card toggle.
@@ -1831,6 +1841,7 @@ pub fn create_app(
         moufu_last_revision: std::sync::Mutex::new(None),
         moufu_remote_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
         pending_video_load: new_dialog_slot(),
+        video_asset: context.state(None),
         moufu_has_outbound: std::sync::atomic::AtomicBool::new(false),
         ticker_started: std::sync::atomic::AtomicBool::new(false),
         show_moufu: context.state(false),
