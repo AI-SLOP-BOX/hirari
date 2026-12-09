@@ -100,7 +100,10 @@ pub fn master_meter_data(core: &HirariUnifiedEngine) -> BridgeLoudness {
     unsafe { master_meter::hirari_master_meter_analysis_stats(state, stats.as_mut_ptr()) };
     BridgeLoudness {
         integrated: stats[2],
-        short_term: stats[0],
+        // stats[1] is the true 3-second short-term window; stats[0]
+        // is the per-block momentary value (kept for the meter's
+        // internal LRA energy recovery, not a short-term loudness).
+        short_term: stats[1],
         true_peak_l: unsafe { master_meter::hirari_master_meter_get(state, 2) },
         true_peak_r: unsafe { master_meter::hirari_master_meter_get(state, 3) },
         correlation: 0.0,

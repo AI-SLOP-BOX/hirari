@@ -17,6 +17,15 @@ struct AnalysisCore {
     energy_write: usize,
     energy_count: usize,
     energy_sum: f64,
+    /// Sliding 3-second short-term window (EBU R128): per-block
+    /// (summed squared K-weighted samples over both channels,
+    /// frames) contributions, evicted once older than the window.
+    /// `stats[1]` is the loudness of this window; `stats[0]` remains
+    /// the per-block momentary value the master meter's LRA ring
+    /// inverts, so its semantics are unchanged.
+    st_blocks: std::collections::VecDeque<(f64, u64)>,
+    st_energy_sum: f64,
+    st_frames: u64,
 }
 
 impl AnalysisCore {
@@ -34,7 +43,29 @@ impl AnalysisCore {
             energy_write: 0,
             energy_count: 0,
             energy_sum: 0.0,
+            st_blocks: std::collections::VecDeque::new(),
+            st_energy_sum: 0.0,
+            st_frames: 0,
         }
+    }
+
+    fn reset(&mut self) {
+        // Mirror the constructor exactly (44.1 kHz legacy filter rate,
+        // fresh spectrum state), then clear every loudness accumulator
+        // so integrated/short-term/peak describe only post-reset audio.
+        self.filter = LegacyKWeightingFilter::new(44_100.0);
+        self.spectrum_left = SpectrumState::new();
+        self.spectrum_right = SpectrumState::new();
+        self.stats = [-70.0, -70.0, -70.0, -100.0];
+        self.total_energy = 0.0;
+        self.measurements_count = 0;
+        self.energy_history.fill(0.0);
+        self.energy_write = 0;
+        self.energy_count = 0;
+        self.energy_sum = 0.0;
+        self.st_blocks.clear();
+        self.st_energy_sum = 0.0;
+        self.st_frames = 0;
     }
 
     fn update_loudness(&mut self, left: &[f32], right: &[f32], sample_rate: f64) {
@@ -61,6 +92,33 @@ impl AnalysisCore {
         let mean_energy = (current_energy_sum / denominator) as f32;
         let momentary_lufs = -0.691_f32 + 10.0_f32 * (mean_energy + 1.0e-12_f32).log10();
         self.stats[0] = momentary_lufs;
+
+        // True 3s short-term: every block contributes its summed
+        // squared energy (silence included, unlike the gated
+        // integrated history below), evicted once the window exceeds
+        // 3 seconds at the current rate. Floored at -70 LUFS like the
+        // offline analyzer's short-term.
+        let st_contrib = if current_energy_sum.is_finite() {
+            current_energy_sum.max(0.0)
+        } else {
+            0.0
+        };
+        self.st_blocks.push_back((st_contrib, left.len() as u64));
+        self.st_energy_sum += st_contrib;
+        self.st_frames += left.len() as u64;
+        let st_window_frames = (sample_rate * 3.0).round().max(1.0) as u64;
+        while self.st_frames > st_window_frames && self.st_blocks.len() > 1 {
+            if let Some((energy, frames)) = self.st_blocks.pop_front() {
+                self.st_energy_sum -= energy;
+                self.st_frames -= frames;
+            }
+        }
+        if self.st_frames > 0 {
+            let st_mean = self.st_energy_sum.max(0.0)
+                / (2.0 * self.st_frames as f64 + 1.0e-10);
+            self.stats[1] =
+                ((-0.691 + 10.0 * (st_mean + 1.0e-12).log10()) as f32).max(-70.0);
+        }
 
         if momentary_lufs > -70.0 {
             let energy = if mean_energy.is_finite() {
@@ -165,6 +223,24 @@ pub unsafe extern "C" fn hirari_analysis_engine_get_stats(state: *const c_void, 
     }
 }
 
+/// Clears the analysis core (stats, gated integrated history, the
+/// 3-second short-term window, spectrum state) back to its freshly
+/// created values, atomics included. The master meter reset calls
+/// this so integrated loudness does not survive a seek/stop into a
+/// new programme.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_analysis_engine_reset(state: *mut c_void) {
+    if state.is_null() {
+        return;
+    }
+    let handle = &*state.cast::<AnalysisHandle>();
+    let core = &mut *handle.core.get();
+    core.reset();
+    for (target, value) in handle.stats.iter().zip(core.stats) {
+        target.store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// Per-track spectrogram features for `Track::getAnalysisEngine()`.
 ///
 /// The first channel is split into `bins` equal sample ranges (the caller
@@ -255,6 +331,81 @@ mod tests {
         assert_eq!(unsafe {
             hirari_track_analysis_spectrogram(out.as_ptr(), 0, out.as_mut_ptr(), out.len())
         }, 0);
+    }
+
+    struct StatsHandle(*mut c_void);
+
+    impl StatsHandle {
+        fn new() -> Self {
+            let state = hirari_analysis_engine_create(48_000.0);
+            assert!(!state.is_null());
+            Self(state)
+        }
+
+        fn stats(&self) -> [f32; 4] {
+            let mut out = [0.0f32; 4];
+            unsafe { hirari_analysis_engine_get_stats(self.0, out.as_mut_ptr()) };
+            out
+        }
+
+        fn feed(&self, amplitude: f32, seconds: usize) {
+            let total = 48_000 * seconds;
+            let samples: Vec<f32> = (0..total)
+                .map(|i| {
+                    amplitude
+                        * ((2.0 * std::f32::consts::PI * 1_000.0 * i as f32) / 48_000.0).sin()
+                })
+                .collect();
+            for chunk in samples.chunks(512) {
+                unsafe {
+                    hirari_analysis_engine_update(
+                        self.0,
+                        chunk.as_ptr(),
+                        chunk.as_ptr(),
+                        chunk.len() as u32,
+                        48_000.0,
+                    )
+                };
+            }
+        }
+    }
+
+    impl Drop for StatsHandle {
+        fn drop(&mut self) {
+            unsafe { hirari_analysis_engine_destroy(self.0) };
+        }
+    }
+
+    #[test]
+    fn short_term_is_a_true_three_second_window() {
+        let handle = StatsHandle::new();
+        assert_eq!(handle.stats()[1], -70.0, "no audio yet: floored short-term");
+        handle.feed(0.5, 1);
+        let loud = handle.stats()[1];
+        assert!(loud > -40.0, "1s of loud audio must fill short-term: {loud}");
+        // Four seconds of silence evict every loud block from the 3s
+        // window; short-term falls back to the -70 floor.
+        handle.feed(0.0, 4);
+        let quiet = handle.stats()[1];
+        assert!(
+            quiet <= -69.9 && quiet < loud - 20.0,
+            "silence must evict the window: loud {loud} -> quiet {quiet}"
+        );
+    }
+
+    #[test]
+    fn engine_reset_clears_integrated_and_short_term() {
+        let handle = StatsHandle::new();
+        handle.feed(0.5, 1);
+        let before = handle.stats();
+        assert!(before[2] > -70.0, "integrated must be gated in: {before:?}");
+        assert!(before[1] > -70.0, "short-term must be published: {before:?}");
+        unsafe { hirari_analysis_engine_reset(handle.0) };
+        assert_eq!(
+            handle.stats(),
+            [-70.0, -70.0, -70.0, -100.0],
+            "reset must restore freshly-created stats"
+        );
     }
 
     #[test]

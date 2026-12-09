@@ -264,12 +264,14 @@ pub unsafe extern "C" fn hirari_master_meter_reset(state: *mut c_void) {
     // The LRA ring follows the same lifecycle as the rest of the meter
     // reset (prepare re-runs this): a new programme starts with no
     // published range until enough new windows accumulate. The
-    // analysis engine's own cumulative stats are not reset here —
-    // that pre-existing behavior is unchanged.
+    // analysis engine's cumulative stats (integrated/short-term/peak)
+    // reset with it, so a seek/stop into a new programme does not
+    // inherit the previous programme's integrated loudness.
     core.lra_history
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+    unsafe { crate::analysis_engine::hirari_analysis_engine_reset(core.analysis) };
     core.peak_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
     core.peak_r.store(0.0_f32.to_bits(), Ordering::Relaxed);
     core.true_peak_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -484,9 +486,16 @@ mod loudness_range_tests {
 
         // The meter reset lifecycle (also run by prepare) clears the
         // history: the range goes back to unpublished, then rebuilds
-        // from new audio only.
+        // from new audio only. The analysis engine's cumulative
+        // integrated/short-term stats reset with it (no inheriting a
+        // previous programme's loudness across a seek/stop).
+        let mut stats = [0.0f32; 4];
+        unsafe { hirari_master_meter_analysis_stats(meter.0, stats.as_mut_ptr()) };
+        assert!(stats[2] > -70.0 && stats[1] > -70.0, "stats before reset: {stats:?}");
         unsafe { hirari_master_meter_reset(meter.0) };
         assert_eq!(meter.range(), None);
+        unsafe { hirari_master_meter_analysis_stats(meter.0, stats.as_mut_ptr()) };
+        assert_eq!(stats, [-70.0, -70.0, -70.0, -100.0], "analysis stats after reset");
         meter.feed_programme();
         assert!(meter.range().is_some_and(|r| r > 4.0), "got {:?}", meter.range());
     }
