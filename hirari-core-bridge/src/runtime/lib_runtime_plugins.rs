@@ -11,6 +11,24 @@ impl HirariCore {
         crate::plugin_catalog::json()
     }
 
+    /// Forced rescan twin of the catalog entry above: runs the scan
+    /// entry point (`scan_with_skipped_count`, which also records the
+    /// Plugin Manager registry) and reports the found count plus how
+    /// many plugin-shaped candidates were skipped as unreadable or
+    /// invalid — the plain catalog JSON carries neither count.
+    pub fn rescan_plugins_diagnostic_json(&self) -> String {
+        let (plugins, skipped_count) = crate::plugin_catalog::scan_with_skipped_count();
+        let plugin_count = plugins.len();
+        serde_json::json!({
+            "ok": true,
+            "operation": "rescan_plugins",
+            "plugin_count": plugin_count,
+            "skipped_count": skipped_count,
+            "plugins": plugins,
+        })
+        .to_string()
+    }
+
     pub fn set_plugin_favorite_diagnostic_json(&self, id: &str, favorite: bool) -> String {
         match crate::plugin_catalog::set_favorite(id, favorite) {
             Ok(changed) => serde_json::json!({
@@ -79,7 +97,8 @@ impl HirariCore {
             .to_string();
         }
         if plugin.format == "internal" {
-            let Some(plugin_type) = crate::internal_plugin_catalog::internal_plugin_type(&plugin.path)
+            let Some(plugin_type) =
+                crate::internal_plugin_catalog::internal_plugin_type(&plugin.path)
             else {
                 return serde_json::json!({
                     "ok": false,

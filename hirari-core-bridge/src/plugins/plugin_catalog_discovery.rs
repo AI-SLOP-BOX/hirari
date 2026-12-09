@@ -1,12 +1,92 @@
+/// Scan-root precedence, in order: platform defaults, then
+/// `HIRARI_PLUGIN_PATHS`, then the Plugin Manager's persisted extra
+/// folders. The env var has always *extended* the defaults (never
+/// replaced them) via `split_paths`; persisted folders extend after
+/// env, so env-provided roots keep winning the catalog-id dedupe in
+/// [`scan_with_skipped_count`] on ties. Exact duplicates collapse to
+/// their first occurrence so a folder listed twice is walked once.
+fn roots_with_extras(
+    defaults: Vec<PathBuf>,
+    env_paths: &[PathBuf],
+    persisted_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut result: Vec<PathBuf> = Vec::new();
+    for root in defaults
+        .into_iter()
+        .chain(env_paths.iter().cloned())
+        .chain(persisted_paths.iter().cloned())
+    {
+        if !result.contains(&root) {
+            result.push(root);
+        }
+    }
+    result
+}
+
+/// The settings document the UI persists scan folders into
+/// (`ui_shared::preferences`): `$HIRARI_CONFIG_DIR`, then
+/// `$XDG_CONFIG_HOME`, then `$APPDATA`, then `$HOME/.config`, each with
+/// `hirari-ui/project-path.json` appended. Mirrored here because the
+/// core bridge must not depend on the UI crate; read fresh on every
+/// scan so an editor add/remove takes effect on the next rescan.
+fn persisted_scan_paths_file() -> Option<PathBuf> {
+    let config = std::env::var_os("HIRARI_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+            })
+        })?;
+    Some(config.join("hirari-ui").join("project-path.json"))
+}
+
+fn persisted_plugin_scan_paths_from_json(text: &str) -> Vec<PathBuf> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(entries) = value
+        .get("plugin_scan_paths")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let Some(entry) = entry.as_str() else {
+            continue;
+        };
+        let entry = entry.trim();
+        if entry.is_empty() || entry.len() > 4096 || entry.contains('\0') {
+            continue;
+        }
+        let path = PathBuf::from(entry);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn persisted_plugin_scan_paths() -> Vec<PathBuf> {
+    let Some(file) = persisted_scan_paths_file() else {
+        return Vec::new();
+    };
+    match std::fs::read_to_string(file) {
+        Ok(text) => persisted_plugin_scan_paths_from_json(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn roots() -> Vec<PathBuf> {
-    let mut result = vec![
+    let mut defaults = vec![
         PathBuf::from("/Library/Audio/Plug-Ins/CLAP"),
         PathBuf::from("/Library/Audio/Plug-Ins/VST3"),
         PathBuf::from("/Library/Audio/Plug-Ins/Components"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        result.extend([
+        defaults.extend([
             home.join("Library/Audio/Plug-Ins/CLAP"),
             home.join("Library/Audio/Plug-Ins/VST3"),
             home.join("Library/Audio/Plug-Ins/Components"),
@@ -16,10 +96,11 @@ fn roots() -> Vec<PathBuf> {
     // folders, per-project tools, CI fixtures, and user-managed bundles)
     // without recompiling Hirari. `split_paths` uses the native path-list
     // separator and therefore works on macOS, Linux, and Windows.
-    if let Some(extra) = std::env::var_os("HIRARI_PLUGIN_PATHS") {
-        result.extend(std::env::split_paths(&extra));
-    }
-    result
+    let env_paths = std::env::var_os("HIRARI_PLUGIN_PATHS")
+        .map(|extra| std::env::split_paths(&extra).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let persisted_paths = persisted_plugin_scan_paths();
+    roots_with_extras(defaults, &env_paths, &persisted_paths)
 }
 
 fn format_for(path: &std::path::Path) -> Option<&'static str> {
@@ -230,24 +311,97 @@ fn normalized(value: &str) -> String {
         .collect()
 }
 
+/// Process-wide Plugin Manager registry. Every completed catalog scan
+/// records its findings here via `record_scan` (the production caller
+/// the collections API previously lacked); the in-memory store mirrors
+/// the favorites/quarantine `OnceLock` idiom in the scan module.
+fn manager_registry() -> &'static Mutex<PluginManagerRegistry> {
+    static REGISTRY: OnceLock<Mutex<PluginManagerRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(PluginManagerRegistry::default()))
+}
+
+/// Snapshot of the recorded inspections (empty until the first scan
+/// completes in this process).
+pub fn manager_registry_snapshot() -> PluginManagerRegistry {
+    manager_registry()
+        .lock()
+        .map(|registry| registry.clone())
+        .unwrap_or_default()
+}
+
+/// Records one completed scan into the registry. The catalog scan is
+/// filesystem-only: neither it nor the worker `--params` probe
+/// (parameters/ARA fields only) reports vendor, version, category,
+/// or plugin bitness today, so those inspection fields carry the
+/// explicit `unknown` sentinel / the format classifier / the host
+/// pointer width instead of invented values, and no UI surface reads
+/// them back as facts. A quarantined binary is recorded blocked with
+/// its accurate reason preserved (a failed scan keeps a preset
+/// `block_reason` in `record_scan`).
+fn record_catalog_scan(plugins: &[InstalledPlugin]) {
+    let host_bitness: u8 = if std::mem::size_of::<usize>() >= 8 {
+        64
+    } else {
+        32
+    };
+    let Ok(mut registry) = manager_registry().lock() else {
+        return;
+    };
+    for plugin in plugins {
+        let inspection = PluginInspection {
+            id: plugin.id.clone(),
+            name: plugin.name.clone(),
+            vendor: "unknown".to_owned(),
+            category: plugin.format.clone(),
+            format: plugin.format.clone(),
+            version: "unknown".to_owned(),
+            path: plugin.path.clone(),
+            bitness: host_bitness,
+            supports_f64: false,
+            asio_guard: false,
+            sidechain_inputs: 0,
+            latency_samples: 0,
+            hidden: false,
+            block_reason: plugin
+                .quarantined
+                .then(|| PluginBlockReason::LoadFailure("quarantined".to_owned())),
+        };
+        let _ = registry.record_scan(inspection, !plugin.quarantined);
+    }
+}
+
 pub fn scan() -> Vec<InstalledPlugin> {
+    scan_with_skipped_count().0
+}
+
+/// Full catalog scan plus the count of plugin-shaped candidates that
+/// were skipped (unreadable/empty binary identity, uncanonicalizable
+/// path, missing file stem, empty normalized name). Missing scan
+/// roots and duplicate ids are not failures and never count. The
+/// rescan diagnostic surfaces this count; the plain [`scan`] entry
+/// keeps its historical signature for existing callers.
+pub fn scan_with_skipped_count() -> (Vec<InstalledPlugin>, usize) {
     // Keep one entry per concrete binary/format.  A previous implementation
     // keyed by the display name, which silently discarded e.g. Vital's VST3
     // when its CLAP was also installed.  The browser needs to show every
     // available format so future plugins require no UI special case.
     let capabilities = worker_capabilities();
     let mut found = BTreeMap::<String, InstalledPlugin>::new();
+    let mut skipped_count: usize = 0;
     for root in roots() {
         let mut candidates = Vec::new();
         collect_candidates(&root, &mut candidates);
         for path in candidates {
             let Some(format) = format_for(&path) else {
+                skipped_count = skipped_count.saturating_add(1);
                 continue;
             };
             let Some(path) = canonical(path) else {
+                skipped_count = skipped_count.saturating_add(1);
                 continue;
             };
             let Some(file_name) = path.file_stem().and_then(|v| v.to_str()) else {
+                skipped_count = skipped_count.saturating_add(1);
                 continue;
             };
             let (binary_hash, binary_bytes, modified_unix_seconds) = binary_identity(&path);
@@ -256,11 +410,13 @@ pub fn scan() -> Vec<InstalledPlugin> {
             // makes a permission error look like a valid cache entry and can
             // later fail much deeper in the sandbox admission path.
             if binary_bytes == 0 || binary_hash.is_empty() {
+                skipped_count = skipped_count.saturating_add(1);
                 continue;
             }
             let name = file_name.to_owned();
             let key = normalized(&name);
             if key.is_empty() {
+                skipped_count = skipped_count.saturating_add(1);
                 continue;
             }
             // Keep every concrete format visible.  Whether it can be
@@ -301,7 +457,9 @@ pub fn scan() -> Vec<InstalledPlugin> {
             found.entry(id).or_insert(candidate);
         }
     }
-    found.into_values().collect()
+    let plugins: Vec<InstalledPlugin> = found.into_values().collect();
+    record_catalog_scan(&plugins);
+    (plugins, skipped_count)
 }
 
 fn content_fingerprint(value: &str) -> String {
@@ -548,4 +706,111 @@ pub fn is_admitted_path(path: &str) -> bool {
             && !plugin.quarantined
             && std::fs::canonicalize(&plugin.path).is_ok_and(|candidate| candidate == requested)
     })
+}
+
+#[cfg(test)]
+mod scan_path_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn roots_compose_defaults_then_env_then_persisted_without_duplicates() {
+        let composed = roots_with_extras(
+            vec![PathBuf::from("/sys/clap"), PathBuf::from("/sys/vst3")],
+            &[PathBuf::from("/env/plugins"), PathBuf::from("/sys/clap")],
+            &[
+                PathBuf::from("/persisted/plugins"),
+                PathBuf::from("/env/plugins"),
+            ],
+        );
+        assert_eq!(
+            composed,
+            vec![
+                PathBuf::from("/sys/clap"),
+                PathBuf::from("/sys/vst3"),
+                PathBuf::from("/env/plugins"),
+                PathBuf::from("/persisted/plugins"),
+            ],
+            "env extends defaults (never replaces) and persisted folders extend after env"
+        );
+    }
+
+    #[test]
+    fn persisted_paths_parse_trims_filters_and_dedupes() {
+        let parsed = persisted_plugin_scan_paths_from_json(
+            "{\"plugin_scan_paths\":[\" /a \",\"/a\",\"\",7,\"/b\",\"/bad\\u0000x\"]}",
+        );
+        assert_eq!(parsed, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert!(persisted_plugin_scan_paths_from_json("not json").is_empty());
+        assert!(persisted_plugin_scan_paths_from_json("{}").is_empty());
+    }
+
+    #[test]
+    fn completed_scan_records_inspections_into_the_registry() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "hirari-scan-registry-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("RegistryProbeFake.vst3"),
+            b"hirari fake plugin bytes for the registry scan test\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("RegistryProbeEmpty.vst3"), b"").unwrap();
+
+        let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+        // `HIRARI_PLUGIN_PATHS` is process-global and other tests set
+        // it too; retry a few scans so a parallel overwrite mid-scan
+        // cannot make this assertion flake on another fixture's roots.
+        let mut plugins = Vec::new();
+        let mut skipped = 0usize;
+        for _ in 0..5 {
+            std::env::set_var("HIRARI_PLUGIN_PATHS", root.to_string_lossy().as_ref());
+            let attempt = scan_with_skipped_count();
+            if attempt
+                .0
+                .iter()
+                .any(|plugin| plugin.name == "RegistryProbeFake")
+            {
+                plugins = attempt.0;
+                skipped = attempt.1;
+                break;
+            }
+            plugins = attempt.0;
+            skipped = attempt.1;
+        }
+        match &previous_paths {
+            Some(value) => std::env::set_var("HIRARI_PLUGIN_PATHS", value),
+            None => std::env::remove_var("HIRARI_PLUGIN_PATHS"),
+        }
+
+        assert!(
+            plugins
+                .iter()
+                .any(|plugin| plugin.name == "RegistryProbeFake"),
+            "the fixture plugin must be found: {plugins:?}"
+        );
+        assert!(
+            skipped >= 1,
+            "the empty fixture bundle must count as skipped, got {skipped}"
+        );
+        let registry = manager_registry_snapshot();
+        let recorded = registry
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "RegistryProbeFake")
+            .expect("a completed scan must record its inspections");
+        assert_eq!(recorded.format, "vst3");
+        assert!(recorded.path.ends_with("RegistryProbeFake.vst3"));
+        assert_eq!(
+            recorded.block_reason, None,
+            "a readable non-quarantined plugin records unblocked"
+        );
+        assert!(registry.validate(), "recorded inspections must validate");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

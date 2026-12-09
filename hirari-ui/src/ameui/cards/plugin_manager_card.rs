@@ -468,6 +468,183 @@ fn note_quarantine_cleared(core: &HirariCore, path: &str) {
     });
 }
 
+/// Drops the cached catalog entry for `core` so the next paint rescans
+/// instead of serving the TTL-stale quarantined subset.
+fn invalidate_plugin_manager_catalog(core: &HirariCore) {
+    let key = core as *const HirariCore as usize;
+    PLUGIN_MANAGER_CATALOG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if matches!(&*slot, Some((k, _, _)) if *k == key) {
+            *slot = None;
+        }
+    });
+}
+
+/// Seeds the cache from a rescan the card just paid for, so the fresh
+/// quarantined subset paints immediately without a second scan.
+fn seed_plugin_manager_catalog(core: &HirariCore, entries: Vec<QuarantinedPluginRow>) {
+    let key = core as *const HirariCore as usize;
+    PLUGIN_MANAGER_CATALOG.with(|slot| {
+        *slot.borrow_mut() = Some((key, std::time::Instant::now(), entries));
+    });
+}
+
+/// Interpreted outcome of one `rescan_plugins_diagnostic_json` call:
+/// the found/skipped counts the status line names, plus the fresh
+/// quarantined subset parsed from the same response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RescanReport {
+    ok: bool,
+    status: String,
+    feedback: Option<String>,
+    quarantined: Vec<QuarantinedPluginRow>,
+}
+
+fn format_rescan_report(response: &str) -> RescanReport {
+    let parsed = (|| -> Option<(usize, usize)> {
+        let value: serde_json::Value = serde_json::from_str(response).ok()?;
+        if value.get("ok")?.as_bool()? != true {
+            return None;
+        }
+        let plugin_count = usize::try_from(value.get("plugin_count")?.as_u64()?).ok()?;
+        let skipped_count = usize::try_from(
+            value
+                .get("skipped_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        )
+        .ok()?;
+        Some((plugin_count, skipped_count))
+    })();
+    match parsed {
+        Some((plugin_count, skipped_count)) => RescanReport {
+            ok: true,
+            status: format!("PLUGINS RESCANNED · {plugin_count} found"),
+            feedback: (skipped_count > 0).then(|| {
+                format!(
+                    "Plugin rescan skipped {skipped_count} unreadable or invalid entr{}",
+                    if skipped_count == 1 { "y" } else { "ies" }
+                )
+            }),
+            quarantined: parse_quarantined_plugins(response),
+        },
+        None => RescanReport {
+            ok: false,
+            status: "PLUGIN RESCAN FAILED".to_owned(),
+            feedback: Some(format!(
+                "Plugin rescan failed: {}",
+                diagnostic_message(response)
+                    .unwrap_or_else(|| "the engine refused the rescan".to_owned())
+            )),
+            quarantined: Vec::new(),
+        },
+    }
+}
+
+/// Extra scan-folder rows the panel always paints (see
+/// [`MISSING_VISIBLE_ROWS`]).
+const SCAN_PATH_VISIBLE_ROWS: usize = 4;
+
+// In-progress scan-path editor text. The card has no app-owned state
+// slot, so the draft lives in a thread-local side table (the
+// inspector track-name field precedent) and survives view rebuilds;
+// a successful ADD clears it.
+thread_local! {
+    static PLUGIN_SCAN_PATH_DRAFT: std::cell::RefCell<String> =
+        std::cell::RefCell::new(String::new());
+}
+
+fn scan_path_draft() -> String {
+    PLUGIN_SCAN_PATH_DRAFT.with(|draft| draft.borrow().clone())
+}
+
+fn set_scan_path_draft(text: String) {
+    PLUGIN_SCAN_PATH_DRAFT.with(|draft| *draft.borrow_mut() = text);
+}
+
+fn clear_scan_path_draft() {
+    PLUGIN_SCAN_PATH_DRAFT.with(|draft| draft.borrow_mut().clear());
+}
+
+/// ADD (and field-submit) commit: validates the draft against the
+/// persisted list, stores persist-first, and only then clears the
+/// draft and reports success. The painted list re-reads preferences,
+/// so a refused store never moves it.
+fn add_scan_path_from_draft(status: &State<String>, feedback: &State<Option<String>>) -> bool {
+    let candidate = scan_path_draft();
+    let candidate = candidate.trim().to_owned();
+    if candidate.is_empty() {
+        feedback.set(Some("Plugin scan path rejected: path is empty".to_owned()));
+        return false;
+    }
+    let current = crate::ui_shared::preferences::load_plugin_scan_paths();
+    let Some(next) = crate::ui_shared::preferences::append_plugin_scan_path(&current, &candidate)
+    else {
+        feedback.set(Some(format!(
+            "Plugin scan path rejected: invalid or already added: {candidate}"
+        )));
+        return false;
+    };
+    match crate::ui_shared::preferences::store_plugin_scan_paths(&next) {
+        Ok(()) => {
+            clear_scan_path_draft();
+            status.set(format!("PLUGIN SCAN PATH ADDED · {candidate}"));
+            feedback.set(None);
+            true
+        }
+        Err(error) => {
+            status.set("PLUGIN SCAN PATH FAILED".to_owned());
+            feedback.set(Some(format!("Add plugin scan path failed: {error}")));
+            false
+        }
+    }
+}
+
+/// REMOVE commit for one persisted folder: stores the list without it
+/// and reports success only after the store accepts.
+fn remove_scan_path(path: &str, status: &State<String>, feedback: &State<Option<String>>) -> bool {
+    let current = crate::ui_shared::preferences::load_plugin_scan_paths();
+    let next: Vec<String> = current
+        .iter()
+        .filter(|entry| entry.as_str() != path)
+        .cloned()
+        .collect();
+    if next.len() == current.len() {
+        feedback.set(Some(format!("Plugin scan path not found: {path}")));
+        return false;
+    }
+    match crate::ui_shared::preferences::store_plugin_scan_paths(&next) {
+        Ok(()) => {
+            status.set(format!("PLUGIN SCAN PATH REMOVED · {path}"));
+            feedback.set(None);
+            true
+        }
+        Err(error) => {
+            status.set("PLUGIN SCAN PATH FAILED".to_owned());
+            feedback.set(Some(format!("Remove plugin scan path failed: {error}")));
+            false
+        }
+    }
+}
+
+fn scan_path_row_label(path: &str) -> String {
+    elide_plugin_label(path, 88)
+}
+
+fn scan_paths_footer(paths: &[String]) -> String {
+    match paths.len() {
+        0 => "No extra scan folders — defaults and HIRARI_PLUGIN_PATHS only.".to_owned(),
+        count if count > SCAN_PATH_VISIBLE_ROWS => format!(
+            "Showing the first {SCAN_PATH_VISIBLE_ROWS} of {count} extra scan \
+             folder(s) — appended after HIRARI_PLUGIN_PATHS; RESCAN applies changes."
+        ),
+        count => format!(
+            "{count} extra scan folder(s) — appended after HIRARI_PLUGIN_PATHS; \
+             RESCAN applies changes."
+        ),
+    }
+}
+
 /// Missing-plugin slots the panel always paints, whether or not that
 /// many placeholders exist yet. Fixed like the history/versions cards:
 /// counts change between frames (a relink removes a row, a load adds
@@ -527,6 +704,15 @@ impl HirariAmeApp {
             } else {
                 self.core.as_ref().map(|_| Vec::new())
             };
+        // Persisted extra scan folders, read at paint like the cheap
+        // diagnostics (a small JSON read) and gated to PLUGINS with
+        // the catalog above: off-page views are discarded here, and
+        // the file only needs re-reading where the editor paints.
+        let scan_paths: Vec<String> = if self.workspace_screen.get() == "PLUGINS" {
+            crate::ui_shared::preferences::load_plugin_scan_paths()
+        } else {
+            Vec::new()
+        };
 
         let missing_count = missing.as_ref().map_or(0, Vec::len);
         let changed_count = changed.as_ref().map_or(0, Vec::len);
@@ -541,6 +727,100 @@ impl HirariAmeApp {
                  {quarantined_count} quarantined"
             )),
         ]));
+
+        // Scan-path editor + RESCAN: extra folders persist in
+        // preferences and extend the catalog roots after defaults and
+        // HIRARI_PLUGIN_PATHS (core `roots_with_extras`); RESCAN forces
+        // the catalog entry point now and busts/seeds the TTL cache
+        // above from that same response, so the sections below repaint
+        // from the fresh scan instead of the stale subset.
+        rows.push(View::Caption("SCAN PATHS".to_owned()));
+        let draft_state = scan_path_draft();
+        let add_status = self.status.clone();
+        let add_feedback = self.transport_feedback.clone();
+        let submit_status = self.status.clone();
+        let submit_feedback = self.transport_feedback.clone();
+        let path_field = TextFieldView::new(draft_state, "plugin scan folder path")
+            .change_action_id("plugin_manager.scan_path.text")
+            .submit_action_id("plugin_manager.scan_path_add")
+            .on_change(move |value| set_scan_path_draft(value))
+            .on_submit(move || {
+                add_scan_path_from_draft(&submit_status, &submit_feedback);
+            });
+        let add_button = ButtonView::new("ADD")
+            .action_id("plugin_manager.scan_path_add")
+            .tooltip("Add this folder to the persisted plugin scan paths")
+            .secondary()
+            .on_press(move |_| {
+                add_scan_path_from_draft(&add_status, &add_feedback);
+            });
+        rows.push(
+            View::HStack(vec![View::from(path_field).grow(1), add_button.into()])
+                .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+        );
+        let rescan_core = self.core.clone();
+        let rescan_status = self.status.clone();
+        let rescan_feedback = self.transport_feedback.clone();
+        let rescan_button = ButtonView::new("RESCAN")
+            .action_id("plugin_manager.rescan")
+            .tooltip("Rescan plugin folders now and refresh this card")
+            .secondary()
+            .on_press(move |_| {
+                let Some(core) = &rescan_core else { return };
+                let report = format_rescan_report(&core.rescan_plugins_diagnostic_json());
+                if report.ok {
+                    seed_plugin_manager_catalog(core, report.quarantined.clone());
+                } else {
+                    invalidate_plugin_manager_catalog(core);
+                }
+                rescan_status.set(report.status);
+                rescan_feedback.set(report.feedback);
+            });
+        rows.push(
+            View::HStack(vec![
+                View::Caption(
+                    "Extra folders extend the defaults and HIRARI_PLUGIN_PATHS.".to_owned(),
+                ),
+                View::Spacer,
+                rescan_button.into(),
+            ])
+            .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+        );
+        for slot in 0..SCAN_PATH_VISIBLE_ROWS {
+            match scan_paths.get(slot) {
+                Some(path) => {
+                    let remove_status = self.status.clone();
+                    let remove_feedback = self.transport_feedback.clone();
+                    let remove_path = path.clone();
+                    let remove_button = ButtonView::new("REMOVE")
+                        .action_id(format!("plugin_manager.scan_path_remove.{slot}"))
+                        .tooltip(format!("Remove scan folder {path}"))
+                        .secondary()
+                        .on_press(move |_| {
+                            remove_scan_path(&remove_path, &remove_status, &remove_feedback);
+                        });
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(scan_path_row_label(path)),
+                            View::Spacer,
+                            remove_button.into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+                None => {
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(String::new()),
+                            View::Spacer,
+                            ButtonView::new("").ghost().disabled(true).into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+            }
+        }
+        rows.push(View::Caption(scan_paths_footer(&scan_paths)));
 
         rows.push(View::Caption("MISSING PLUGINS".to_owned()));
         let missing_rows: &[MissingPluginRow] = missing.as_deref().unwrap_or(&[]);
@@ -1177,11 +1457,25 @@ mod tests {
             .unwrap();
     }
 
+    /// Serializes the tests in this module that mutate the
+    /// process-global `HIRARI_PLUGIN_PATHS` / `HIRARI_CONFIG_DIR`
+    /// env vars: without it, a parallel quarantine test can replace
+    /// the rescan fixture's scan root mid-scan and the found/skipped
+    /// counts assert on another test's fixture.
+    static PLUGIN_MANAGER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn plugin_manager_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        PLUGIN_MANAGER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn quarantine_clear_removes_the_seeded_catalog_entry() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
                 let context = ame_ui::app::StateContext::default();
                 let app = create_app(&context, None, None);
                 let core = app.core.clone().expect("headless core must exist");
@@ -1309,6 +1603,186 @@ mod tests {
                 // only assert the missing side here: a quarantined
                 // entry installed on the test machine would paint a
                 // legitimate CLEAR row.
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn rescan_report_names_counts_and_seeds_the_quarantined_subset() {
+        let report = format_rescan_report(
+            "{\"ok\":true,\"plugin_count\":3,\"skipped_count\":1,\"plugins\":[\
+             {\"name\":\"Bad\",\"format\":\"vst3\",\"path\":\"/bin/Bad.vst3\",\
+             \"quarantined\":true}]}",
+        );
+        assert!(report.ok);
+        assert_eq!(report.status, "PLUGINS RESCANNED · 3 found");
+        assert_eq!(
+            report.feedback.as_deref(),
+            Some("Plugin rescan skipped 1 unreadable or invalid entry")
+        );
+        assert_eq!(report.quarantined.len(), 1);
+        assert_eq!(report.quarantined[0].path, "/bin/Bad.vst3");
+
+        let clean = format_rescan_report(
+            "{\"ok\":true,\"plugin_count\":0,\"skipped_count\":0,\"plugins\":[]}",
+        );
+        assert!(clean.ok);
+        assert_eq!(clean.status, "PLUGINS RESCANNED · 0 found");
+        assert_eq!(clean.feedback, None);
+
+        let refused = format_rescan_report("{\"ok\":false,\"code\":\"rescan_failed\"}");
+        assert!(!refused.ok);
+        assert_eq!(refused.status, "PLUGIN RESCAN FAILED");
+        assert_eq!(
+            refused.feedback.as_deref(),
+            Some("Plugin rescan failed: rescan_failed")
+        );
+        assert_eq!(
+            format_rescan_report("not json").status,
+            "PLUGIN RESCAN FAILED"
+        );
+
+        assert!(scan_paths_footer(&[]).starts_with("No extra scan folders"));
+        assert!(scan_paths_footer(&["/a".to_owned()]).contains("1 extra scan folder"));
+        let overflow = scan_paths_footer(&vec!["/a".to_owned(); SCAN_PATH_VISIBLE_ROWS + 1]);
+        assert!(overflow.contains("Showing the first"), "{overflow}");
+    }
+
+    #[test]
+    fn scan_path_editor_adds_and_removes_persisted_folders() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
+                let config_dir = unique_temp_dir("scanpath-config");
+                let target_dir = unique_temp_dir("scanpath-target");
+                let target = target_dir.to_string_lossy().into_owned();
+                let previous_config = std::env::var_os("HIRARI_CONFIG_DIR");
+                std::env::set_var("HIRARI_CONFIG_DIR", &config_dir);
+                set_scan_path_draft(String::new());
+
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let _ = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+
+                assert!(
+                    harness.find_text_field("plugin scan folder path").is_some(),
+                    "the scan-path editor field must paint"
+                );
+                assert!(harness
+                    .type_text_in_field("plugin scan folder path", &target)
+                    .unwrap());
+                let add = harness
+                    .find_button_by_action("plugin_manager.scan_path_add")
+                    .expect("ADD button must paint beside the scan-path field");
+                let _ = harness.click_button(add);
+
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!("PLUGIN SCAN PATH ADDED · {target}")
+                );
+                assert_eq!(
+                    crate::ui_shared::preferences::load_plugin_scan_paths(),
+                    vec![target.clone()],
+                    "the added folder must persist in preferences"
+                );
+
+                let _ = harness.refresh();
+                let remove = harness
+                    .find_button_by_action("plugin_manager.scan_path_remove.0")
+                    .expect("REMOVE must paint on the persisted folder row");
+                let _ = harness.click_button(remove);
+                assert_eq!(
+                    harness.app().status.get(),
+                    format!("PLUGIN SCAN PATH REMOVED · {target}")
+                );
+                assert!(
+                    crate::ui_shared::preferences::load_plugin_scan_paths().is_empty(),
+                    "REMOVE must persist the empty list"
+                );
+
+                restore_env_var("HIRARI_CONFIG_DIR", previous_config);
+                let _ = std::fs::remove_dir_all(&config_dir);
+                let _ = std::fs::remove_dir_all(&target_dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn rescan_button_invokes_the_catalog_scan_and_reports_counts() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _env_guard = plugin_manager_env_lock();
+                let directory = unique_temp_dir("rescan");
+                std::fs::write(
+                    directory.join("RescanFake.vst3"),
+                    b"hirari fake plugin bytes for the rescan test\n",
+                )
+                .expect("fake plugin must write");
+                std::fs::write(directory.join("RescanEmpty.vst3"), b"")
+                    .expect("empty fixture must write");
+                let config_dir = unique_temp_dir("rescan-config");
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                let previous_config = std::env::var_os("HIRARI_CONFIG_DIR");
+                std::env::set_var("HIRARI_PLUGIN_PATHS", directory.to_string_lossy().as_ref());
+                std::env::set_var("HIRARI_CONFIG_DIR", &config_dir);
+
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let _ = app.core.clone().expect("headless core must exist");
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+
+                let rescan = harness
+                    .find_button_by_action("plugin_manager.rescan")
+                    .expect("RESCAN button must paint in the manager card");
+                let _ = harness.click_button(rescan);
+
+                let status = harness.app().status.get();
+                assert!(
+                    status.starts_with("PLUGINS RESCANNED · ") && status.ends_with(" found"),
+                    "RESCAN must name the found count: {status}"
+                );
+                assert!(
+                    !status.ends_with("· 0 found"),
+                    "the fixture plugin must be found: {status}"
+                );
+                let feedback = harness.app().transport_feedback.get();
+                assert!(
+                    feedback
+                        .as_deref()
+                        .is_some_and(|message| message.contains("skipped")),
+                    "the empty fixture bundle must surface as skipped: {feedback:?}"
+                );
+
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                restore_env_var("HIRARI_CONFIG_DIR", previous_config);
+                let _ = std::fs::remove_dir_all(&directory);
+                let _ = std::fs::remove_dir_all(&config_dir);
             })
             .unwrap()
             .join()

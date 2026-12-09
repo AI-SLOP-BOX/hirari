@@ -18,6 +18,11 @@ struct Preferences {
     /// hidden tracks are excluded from the mixer by default.
     #[serde(default)]
     mixer_show_hidden: bool,
+    /// Extra plugin scan folders from the Plugin Manager card. The core
+    /// catalog appends these after its platform defaults and after
+    /// `HIRARI_PLUGIN_PATHS` (`plugin_catalog_discovery::roots`).
+    #[serde(default)]
+    plugin_scan_paths: Vec<String>,
 }
 
 impl Default for Preferences {
@@ -25,6 +30,7 @@ impl Default for Preferences {
         Self {
             focus_mode: false,
             mixer_show_hidden: false,
+            plugin_scan_paths: Vec::new(),
         }
     }
 }
@@ -124,7 +130,43 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
         path,
         "mixer_show_hidden",
         &serde_json::Value::Bool(preferences.mixer_show_hidden),
+    )?;
+    merge_key(
+        path,
+        "plugin_scan_paths",
+        &serde_json::json!(normalize_plugin_scan_paths(&preferences.plugin_scan_paths)),
     )
+}
+
+/// Trims, drops empty/oversized/NUL-bearing entries, and de-duplicates
+/// while preserving first-seen order — the one normalization both the
+/// store and the Plugin Manager card's add/remove edits share.
+pub(crate) fn normalize_plugin_scan_paths(paths: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for path in paths {
+        let path = path.trim();
+        if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+            continue;
+        }
+        if !normalized.iter().any(|seen| seen == path) {
+            normalized.push(path.to_owned());
+        }
+    }
+    normalized
+}
+
+/// Appends one candidate folder, returning `None` when it is invalid or
+/// already listed (the card surfaces that as a rejection, never a
+/// duplicate row).
+pub(crate) fn append_plugin_scan_path(paths: &[String], candidate: &str) -> Option<Vec<String>> {
+    let normalized = normalize_plugin_scan_paths(&[candidate.to_owned()]);
+    let candidate = normalized.into_iter().next()?;
+    if paths.iter().any(|seen| seen.trim() == candidate) {
+        return None;
+    }
+    let mut next = normalize_plugin_scan_paths(paths);
+    next.push(candidate);
+    Some(next)
 }
 
 pub(crate) fn load_focus_mode() -> bool {
@@ -147,6 +189,19 @@ pub(crate) fn store_focus_mode(focus_mode: bool) -> std::io::Result<()> {
 pub(crate) fn store_mixer_show_hidden(mixer_show_hidden: bool) -> std::io::Result<()> {
     let mut preferences = load();
     preferences.mixer_show_hidden = mixer_show_hidden;
+    store(&preferences)
+}
+
+pub(crate) fn load_plugin_scan_paths() -> Vec<String> {
+    normalize_plugin_scan_paths(&load().plugin_scan_paths)
+}
+
+/// Persist-first like the toggles above: loads the current document,
+/// replaces only the scan-path list, and reports failure so the card
+/// can keep its painted list untouched.
+pub(crate) fn store_plugin_scan_paths(paths: &[String]) -> std::io::Result<()> {
+    let mut preferences = load();
+    preferences.plugin_scan_paths = normalize_plugin_scan_paths(paths);
     store(&preferences)
 }
 
@@ -187,6 +242,7 @@ mod tests {
             &Preferences {
                 focus_mode: true,
                 mixer_show_hidden: true,
+                plugin_scan_paths: vec!["/extra/plugins".to_owned()],
             },
         )
         .unwrap();
@@ -195,6 +251,10 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["focus_mode"], true);
         assert_eq!(stored["mixer_show_hidden"], true);
+        assert_eq!(
+            stored["plugin_scan_paths"],
+            serde_json::json!(["/extra/plugins"])
+        );
         assert_eq!(stored["recent_project_paths"][0], "/tmp/example.hirari");
         assert_eq!(stored["audio_library_path"], "/tmp/audio");
         assert_eq!(stored["custom"]["keep"], true);
@@ -220,6 +280,7 @@ mod tests {
             &Preferences {
                 focus_mode: true,
                 mixer_show_hidden: false,
+                plugin_scan_paths: Vec::new(),
             },
         )
         .unwrap_err();
@@ -240,6 +301,7 @@ mod tests {
             Preferences {
                 focus_mode: false,
                 mixer_show_hidden: false,
+                plugin_scan_paths: Vec::new(),
             }
         );
 
@@ -250,6 +312,7 @@ mod tests {
             &Preferences {
                 focus_mode: true,
                 mixer_show_hidden: false,
+                plugin_scan_paths: Vec::new(),
             },
         )
         .unwrap();
@@ -261,6 +324,7 @@ mod tests {
             Preferences {
                 focus_mode: true,
                 mixer_show_hidden: true,
+                plugin_scan_paths: Vec::new(),
             }
         );
 
@@ -272,7 +336,59 @@ mod tests {
             Preferences {
                 focus_mode: false,
                 mixer_show_hidden: true,
+                plugin_scan_paths: Vec::new(),
             }
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plugin_scan_paths_round_trip_normalize_and_preserve_other_keys() {
+        let root = test_directory("plugin-scan-paths");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::json!({
+                "focus_mode": true,
+                "recent_project_paths": ["/tmp/example.hirari"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Append helper: trims, rejects duplicates and empties.
+        let current = load_at(&path).plugin_scan_paths;
+        let added =
+            append_plugin_scan_path(&current, "  /extra/plugins  ").expect("a fresh path appends");
+        assert_eq!(added, vec!["/extra/plugins".to_owned()]);
+        assert_eq!(append_plugin_scan_path(&added, "/extra/plugins"), None);
+        assert_eq!(append_plugin_scan_path(&added, "   "), None);
+        assert_eq!(append_plugin_scan_path(&added, "/bad\u{0}path"), None);
+
+        // Persist-first store of the list preserves unrelated keys.
+        let mut preferences = load_at(&path);
+        preferences.plugin_scan_paths = added.clone();
+        store_at(&path, &preferences).unwrap();
+        assert_eq!(load_at(&path).plugin_scan_paths, added);
+        assert_eq!(load_at(&path).focus_mode, true);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["recent_project_paths"][0], "/tmp/example.hirari");
+
+        // Removal persists an empty list (not a missing key), and
+        // normalization drops junk already sitting in the document.
+        preferences.plugin_scan_paths = Vec::new();
+        store_at(&path, &preferences).unwrap();
+        assert!(load_at(&path).plugin_scan_paths.is_empty());
+        assert_eq!(
+            normalize_plugin_scan_paths(&[
+                " /a ".to_owned(),
+                "/a".to_owned(),
+                String::new(),
+                "x".repeat(4097),
+            ]),
+            vec!["/a".to_owned()]
         );
         fs::remove_dir_all(root).unwrap();
     }
