@@ -1,3 +1,30 @@
+//! Comp registry: takes with optional native-region links, plus one
+//! sorted, non-overlapping segment list over absolute sample ranges.
+//!
+//! MIDI comp-lane blocker map (investigated, intentionally not faked):
+//! a cycle-recorded MIDI pass lives on the track-scoped lane
+//! (`MidiNoteContract.region_id == 0`), and this registry cannot
+//! represent that lane today:
+//! * [`CompingOrchestrator::add_take`] and `audit_comping` refuse any
+//!   `TakeRegion` with `region_id == 0`, so a lane take cannot be
+//!   registered, restored (`restore_comping_snapshot_json` audits), or
+//!   saved through the comping sidecar. Regionless takes audit clean
+//!   and segments resolve, but they carry no playable source.
+//! * The only playback consumer of segments is the audio mask path
+//!   (`apply_comping_audio_masks` -> per-region `NativeCompRange`
+//!   buffer masks). Scheduled-note playback never consults comp
+//!   state: the packed snapshot carries `region_id` for identity and
+//!   the probability hash only, and every published note is emitted
+//!   regardless of take or segment. Registering MIDI takes here
+//!   would therefore record segments that playback ignores — a fake
+//!   comp. The folded single-lane commit in the MIDI recording
+//!   session remains the behavior until all of these land together:
+//!   (1) a lane-take form in this registry (region 0 permitted for
+//!   note takes, audited as such), (2) a note filter at snapshot
+//!   schedule/publish time that follows the active segment's take
+//!   (including the undo/redo/load restore funnels), and (3) the
+//!   arrange-canvas lane attach for MIDI clips.
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -587,7 +614,7 @@ impl CompingOrchestrator {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompSegment, CompingOrchestrator, ScoredTake, Take};
+    use super::{CompSegment, CompingOrchestrator, ScoredTake, Take, TakeRegion};
 
     fn orchestrator() -> CompingOrchestrator {
         let mut comp = CompingOrchestrator::new();
@@ -726,6 +753,78 @@ mod tests {
 
     fn scored(take_id: u32, score: f32) -> ScoredTake {
         ScoredTake { take_id, score }
+    }
+
+    #[test]
+    fn lane_take_with_zero_region_id_is_refused_by_add_take_and_audit() {
+        // `region_id == 0` is the track-scoped MIDI lane sentinel, not
+        // a native region: `add_take` refuses to insert such a take,
+        // and a directly-built one fails the audit every restore and
+        // save path gates on. This pins the registry half of the MIDI
+        // comp blocker map (see the module docs).
+        let mut comp = CompingOrchestrator::new();
+        comp.add_take(Take {
+            id: 1,
+            name: "MIDI Lane Pass".into(),
+            start_sample: 0,
+            end_sample: 1000,
+            regions: vec![TakeRegion {
+                track_id: 7,
+                region_id: 0,
+            }],
+        });
+        assert!(comp.takes.is_empty(), "lane take must not be inserted");
+
+        let unaudited = CompingOrchestrator {
+            takes: vec![Take {
+                id: 1,
+                name: "MIDI Lane Pass".into(),
+                start_sample: 0,
+                end_sample: 1000,
+                regions: vec![TakeRegion {
+                    track_id: 7,
+                    region_id: 0,
+                }],
+            }],
+            current_comp: Vec::new(),
+        };
+        assert!(!unaudited.audit_comping());
+    }
+
+    #[test]
+    fn regionless_takes_audit_clean_and_segments_resolve() {
+        // The segment half of the registry is take-source agnostic:
+        // regionless takes with full-range segments audit clean and
+        // swipe/resolve work. What is missing for MIDI is a playback
+        // consumer for `resolve_active_take_at` over notes (and a
+        // lane-take form above), not segment storage.
+        let mut comp = CompingOrchestrator::new();
+        comp.add_take(Take {
+            id: 1,
+            name: "Pass 1".into(),
+            start_sample: 0,
+            end_sample: 1000,
+            regions: Vec::new(),
+        });
+        comp.add_take(Take {
+            id: 2,
+            name: "Pass 2".into(),
+            start_sample: 0,
+            end_sample: 1000,
+            regions: Vec::new(),
+        });
+        comp.set_segments(vec![CompSegment {
+            take_id: 1,
+            start: 0,
+            len: 1000,
+            crossfade_samples: 0,
+        }]);
+        assert!(comp.audit_comping());
+        assert_eq!(comp.resolve_active_take_at(999), (1, 0));
+        assert!(comp.swipe_take_region(2, 400, 600, 0));
+        assert_eq!(comp.resolve_active_take_at(500), (2, 0));
+        assert_eq!(comp.resolve_active_take_at(100), (1, 0));
+        assert!(comp.audit_comping());
     }
 
     #[test]

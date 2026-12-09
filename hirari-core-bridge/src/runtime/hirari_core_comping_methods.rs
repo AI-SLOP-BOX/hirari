@@ -353,6 +353,20 @@ impl HirariCore {
         true
     }
 
+    /// Audio-only by construction — the MIDI comp blocker lives here:
+    /// every take region must resolve in the live layout or the whole
+    /// apply fails (so a synthetic pass `region_id` breaks restore,
+    /// swipe, and select alike), the lane sentinel `region_id == 0`
+    /// never audits (see `regions::comping` module docs), and the
+    /// ranges written here are `NativeCompRange` buffer masks consumed
+    /// by region audio rendering only. Scheduled-note playback does
+    /// not read comp state at all — the note snapshot schedule emits
+    /// every published note filtered only by track and probability —
+    /// so there is no existing path a MIDI segment could take to
+    /// silence another pass's notes. A real MIDI comp needs a
+    /// note-level filter at schedule/publish time plus the
+    /// lane-take registry form; until then cycle-recorded MIDI passes
+    /// stay folded on the track lane and no take is registered.
     fn apply_comping_audio_masks(&self, state: &comping::CompingOrchestrator) -> bool {
         type Range = (u64, u64, u64, u64);
         let Ok(layout) =
@@ -1158,6 +1172,39 @@ mod comp_flatten_tests {
         );
 
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn midi_lane_take_registration_is_refused_without_fake_comp() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let before = core.comping_snapshot_json();
+        let depth_before = core.undo_depth();
+
+        // A cycle pass on the track lane (`region_id == 0`) cannot be
+        // registered: the registry refuses lane takes, so no segment
+        // is recorded for playback to ignore. Pinning this keeps the
+        // folded MIDI commit honest until note-level comp filtering
+        // exists (see `apply_comping_audio_masks`).
+        assert!(!core.register_comp_take_with_regions(
+            1,
+            "MIDI Cycle Pass",
+            0,
+            4_800,
+            vec![comping::TakeRegion {
+                track_id: track,
+                region_id: 0,
+            }],
+        ));
+        assert_eq!(core.comping_snapshot_json(), before);
+        assert_eq!(core.resolve_comp_at(100), (0, 0));
+        assert_eq!(core.undo_depth(), depth_before);
+        assert!(
+            core.comping_history.lock().expect("history lock").is_empty(),
+            "a refused lane take records no comping history"
+        );
     }
 
     #[test]

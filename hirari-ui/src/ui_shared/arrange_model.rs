@@ -600,6 +600,12 @@ pub fn attach_comp_takes(tracks: &mut [ArrangeTrack], takes: &[CompTake]) {
             })
             .collect();
         for clip in track.clips.iter_mut() {
+            // MIDI clips stay comp-free until the Core filters note
+            // playback by active comp take (today every published
+            // note sounds; see the blocker map in the Core's
+            // `regions::comping` module docs). Attaching lane takes
+            // here before that filter exists would draw swipe lanes
+            // that change nothing audible, so the clear stays.
             if clip.midi || clip.id <= 0 {
                 clip.comp_takes.clear();
                 continue;

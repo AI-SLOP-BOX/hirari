@@ -671,12 +671,31 @@ struct MidiRecordingOpenNote {
 /// before.
 ///
 /// All passes land in the single track-scoped lane (`region_id` 0) in
-/// the one commit transaction. Limitation: the comp registry is
-/// audio-region based (`apply_comping_audio_masks` requires layout
-/// audio regions, and the arrange canvas excludes MIDI clips from comp
-/// lanes), so MIDI passes overlap on the cycle span instead of becoming
-/// comp takes; per-pass separation is the folded note groups plus the
-/// reported pass count, and one undo removes every pass.
+/// the one commit transaction. Limitation (investigated blocker map —
+/// do not register fake MIDI comp takes until every item lands):
+/// * Registry: `add_take`/`audit_comping` refuse `region_id == 0`
+///   lane takes, and `apply_comping_audio_masks` requires every take
+///   region to resolve in the layout, so segmented lane takes cannot
+///   round-trip restore/save (see the `regions::comping` module docs).
+/// * Playback: scheduled-note scheduling emits every published note
+///   filtered only by track/probability; the packed snapshot's
+///   `region_id` is identity/hash input only, and audio comp ranges
+///   are region-buffer masks. No consumer filters notes by the active
+///   comp segment's take, so registered segments would be inaudible
+///   bookkeeping. A publish-layer filter would also have to cover
+///   the undo/redo/load restore funnels, which re-derive state
+///   outside this session — that plumbing is not in this file.
+/// * Save: a non-zero note `region_id` must name a real document
+///   region on the same track, so synthetic per-pass region ids
+///   cannot be persisted without creating media regions.
+/// * UI: `attach_comp_takes` clears MIDI clips, and the canvas
+///   lane/swipe surface is audio-clip based (follow-up).
+/// Until then MIDI passes overlap on the cycle span; per-pass
+/// separation is the folded note groups plus the reported pass
+/// count, and one undo removes every pass. The retained per-note
+/// pass indices (`note_passes`/`last_committed_note_passes`) are the
+/// commit-time partition a future comp registration will consume
+/// before folding.
 ///
 /// Live audition (hearing external notes through a track's instrument
 /// while not recording) is wired since round-15 P1-1: the engine
@@ -714,7 +733,16 @@ pub(crate) struct MidiRecordingSession {
     running_status: HashMap<i32, Option<u8>>,
     open_notes: HashMap<(i32, u8, u8), std::collections::VecDeque<MidiRecordingOpenNote>>,
     notes: Vec<MidiNoteContract>,
+    /// Unwrapped pass index per entry in `notes` (index-aligned,
+    /// pushed in `push_completed`): the per-pass partition of the
+    /// captured take before folding. Retained at commit in
+    /// `last_committed_note_passes` for the future comp registration
+    /// point; the folded commit does not consume it yet.
+    note_passes: Vec<u64>,
     last_committed_notes: usize,
+    /// Pass index per committed note from the most recent stopped
+    /// session, index-aligned with that commit's note order.
+    last_committed_note_passes: Vec<u64>,
 }
 
 impl MidiRecordingSession {
@@ -843,6 +871,7 @@ impl MidiRecordingSession {
         length_samples: u64,
     ) {
         for track_id in &self.track_ids {
+            self.note_passes.push(note.pass_index);
             self.notes.push(MidiNoteContract {
                 track_id: *track_id,
                 region_id: 0,
@@ -1222,7 +1251,9 @@ impl HirariCore {
             running_status: HashMap::new(),
             open_notes: HashMap::new(),
             notes: Vec::new(),
+            note_passes: Vec::new(),
             last_committed_notes: 0,
+            last_committed_note_passes: Vec::new(),
         };
         let mut slot = self
             .midi_recording_session
@@ -1506,6 +1537,22 @@ impl HirariCore {
             .unwrap_or(0)
     }
 
+    /// Unwrapped pass index per note of the most recent committed
+    /// MIDI recording, in captured (completion) order — the per-pass
+    /// partition of the folded take, retained for the future MIDI
+    /// comp registration point. Empty after a discard, an empty
+    /// capture, or before any commit.
+    pub(crate) fn midi_recording_last_committed_note_passes(&self) -> Vec<u64> {
+        self.midi_recording_session
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .map(|session| session.last_committed_note_passes.clone())
+            })
+            .unwrap_or_default()
+    }
+
     /// Completed notes captured so far in the active (or last) session.
     pub fn midi_recording_captured_notes(&self) -> usize {
         self.midi_recording_session
@@ -1694,7 +1741,7 @@ impl HirariCore {
         // Capture whatever is still queued so the final notes played
         // before stop are not stranded in the host queue.
         self.poll_midi_recording();
-        let (mut notes, track_ids, passes) = {
+        let (mut notes, note_passes, track_ids, passes) = {
             let mut slot = self.midi_recording_session.lock().map_err(|_| {
                 (
                     "midi_recording_unavailable",
@@ -1739,8 +1786,10 @@ impl HirariCore {
             let passes = session.passes_elapsed_at(stop_absolute);
             session.finish_open_notes(stop_absolute);
             session.last_committed_notes = 0;
+            session.last_committed_note_passes.clear();
             (
                 std::mem::take(&mut session.notes),
+                std::mem::take(&mut session.note_passes),
                 session.track_ids.clone(),
                 passes,
             )
@@ -1787,6 +1836,11 @@ impl HirariCore {
             }
         }
         let committed = notes.len();
+        // Index-aligned by construction (`push_completed` pushes both
+        // vecs together; quantize above only moves starts). This is
+        // the per-pass partition a future MIDI comp registration
+        // consumes here, before the folded publish below.
+        debug_assert_eq!(notes.len(), note_passes.len());
         // One undo step for the whole take, mirroring the
         // retrospective-insert commit: explicit transaction around a
         // single contract mutation.
@@ -1812,6 +1866,7 @@ impl HirariCore {
         if let Ok(mut slot) = self.midi_recording_session.lock() {
             if let Some(session) = slot.as_mut() {
                 session.last_committed_notes = committed;
+                session.last_committed_note_passes = note_passes;
             }
         }
         Ok((committed, track_ids, quantized, passes))
@@ -2400,6 +2455,139 @@ mod midi_recording_tests {
             notes_on(&core, track).is_empty(),
             "one undo removes every pass"
         );
+    }
+
+    #[test]
+    fn midi_cycle_pass_buckets_partition_completed_notes() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, beat) = cycle_fixture(&core);
+        let span = cycle_end - cycle_start;
+        let depth_before = core.undo_depth();
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                None,
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+
+        // Pass 0: note 60. Pass 1: note 62, then note 60 at another
+        // velocity (the existing two-pass fixture's shape).
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "b00100"),
+                    packet(host_at(&core, beat), "903c5a"),
+                    packet(host_at(&core, 2 * beat), "803c00"),
+                    packet(host_at(&core, span + beat), "903e46"),
+                    packet(host_at(&core, span + 2 * beat), "803e00"),
+                    packet(host_at(&core, span + beat), "903c64"),
+                    packet(host_at(&core, span + 2 * beat), "803c00"),
+                ],
+            ),
+            6
+        );
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["committed_notes"], 3);
+        assert_eq!(diagnostic["passes"], 2);
+        assert_eq!(core.undo_depth(), depth_before + 1);
+
+        // The retained buckets partition the folded commit by pass in
+        // completion order, index-aligned with the committed notes.
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 3);
+        let note_passes = core.midi_recording_last_committed_note_passes();
+        assert_eq!(note_passes, vec![0, 1, 1]);
+        assert_eq!(note_passes.len(), core.midi_recording_last_committed_notes());
+
+        core.undo();
+        assert!(notes_on(&core, track).is_empty(), "one undo removes every pass");
+    }
+
+    #[test]
+    fn midi_cycle_two_passes_register_no_fake_comp_take() {
+        // Blocker-map pin (see the session docs): until note-level
+        // comp filtering exists, a two-pass MIDI cycle commit must
+        // leave the comp registry untouched — no take, no segment
+        // playback would ignore — and the folded lane stays the one
+        // undo step it is today.
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let (cycle_start, cycle_end, beat) = cycle_fixture(&core);
+        let span = cycle_end - cycle_start;
+        let depth_before = core.undo_depth();
+        let comping_before: crate::comping::CompingOrchestrator =
+            serde_json::from_str(&core.comping_snapshot_json()).expect("comping snapshot");
+
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            &core.start_midi_recording_tracks_with_cycle_diagnostic_json(
+                &[track],
+                cycle_start,
+                None,
+                None,
+                Some((cycle_start, cycle_end)),
+            ),
+        )
+        .expect("start diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+
+        assert_eq!(
+            feed(
+                &core,
+                vec![
+                    packet(BASE_HOST_TIME, "b00100"),
+                    packet(host_at(&core, beat), "903c5a"),
+                    packet(host_at(&core, 2 * beat), "803c00"),
+                    packet(host_at(&core, span + beat), "903e46"),
+                    packet(host_at(&core, span + 2 * beat), "803e00"),
+                ],
+            ),
+            4
+        );
+
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(&core.stop_midi_recording_diagnostic_json(true))
+                .expect("stop diagnostic must be JSON");
+        assert_eq!(diagnostic["ok"], true, "diagnostic: {diagnostic}");
+        assert_eq!(diagnostic["committed_notes"], 2);
+        assert_eq!(diagnostic["passes"], 2);
+        assert_eq!(core.undo_depth(), depth_before + 1);
+
+        // Folded lane unchanged, registry untouched, no active take
+        // resolves anywhere in the cycle span.
+        let landed = notes_on(&core, track);
+        assert_eq!(landed.len(), 2);
+        for note in &landed {
+            assert_eq!(note.region_id, 0, "folded lane stays track-scoped");
+            assert_eq!(note.start_sample, cycle_start + beat);
+        }
+        let comping_after: crate::comping::CompingOrchestrator =
+            serde_json::from_str(&core.comping_snapshot_json()).expect("comping snapshot");
+        assert_eq!(comping_after, comping_before);
+        assert!(comping_after.takes.is_empty());
+        assert!(comping_after.current_comp.is_empty());
+        assert_eq!(core.resolve_comp_at(cycle_start + beat), (0, 0));
+
+        core.undo();
+        assert!(notes_on(&core, track).is_empty(), "one undo removes every pass");
+        let comping_undone: crate::comping::CompingOrchestrator =
+            serde_json::from_str(&core.comping_snapshot_json()).expect("comping snapshot");
+        assert_eq!(comping_undone, comping_before);
     }
 
     #[test]
