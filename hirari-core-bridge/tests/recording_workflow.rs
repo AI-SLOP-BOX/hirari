@@ -427,6 +427,222 @@ fn async_cycle_recording_places_passes_as_one_undo_step() {
     assert!(comping["takes"].as_array().unwrap().is_empty());
 }
 
+fn comping_snapshot(core: &HirariCore) -> serde_json::Value {
+    serde_json::from_str(&core.comping_snapshot_json()).unwrap()
+}
+
+/// `(take_id, start, len, crossfade)` per current comp segment, in order.
+fn comp_tuples(comping: &serde_json::Value) -> Vec<(u64, u64, u64, u64)> {
+    comping["current_comp"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|segment| {
+            (
+                segment["take_id"].as_u64().unwrap(),
+                segment["start"].as_u64().unwrap(),
+                segment["len"].as_u64().unwrap(),
+                segment["crossfade_samples"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn layout_track_regions(core: &HirariCore, track_id: u32) -> Vec<serde_json::Value> {
+    let layout: serde_json::Value = serde_json::from_str(&core.get_project_layout_json()).unwrap();
+    layout
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|track| track["id"].as_u64() == Some(u64::from(track_id)))
+        .and_then(|track| track["regions"].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn cycle_recording_auto_comp_picks_louder_pass_per_half_and_undoes_together() {
+    let _guard = native_engine_test_guard();
+    let core = HirariCore::new().unwrap();
+    assert!(core.apply_audio_config(48_000, 256));
+    let track = core.add_audio_track();
+    core.start_recording_capture(48_000.0, 1, 32, 0).unwrap();
+    assert!(core.set_recording_capture_cycle_range(Some((0, 8192))));
+    // Pass 1 is loud (+0.4) in the first half and silent in the second;
+    // pass 2 is the inverse (its loud half is -0.4 so flatten output can
+    // tell the passes apart). Halves align with the 4096-frame scoring
+    // windows used at finalize.
+    let mut audio = vec![0.4f32; 4096];
+    audio.extend([0.0f32; 4096]);
+    audio.extend([0.0f32; 4096]);
+    audio.extend([-0.4f32; 4096]);
+    core.append_recording_preview(&audio).unwrap();
+    let batch = core
+        .queue_recording_batch(vec![(track, vec![0])], None)
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(result) = core.poll_recording_batch(&batch) {
+            assert_eq!(result.unwrap(), 16384);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cycle placement timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    let comping = comping_snapshot(&core);
+    let takes = comping["takes"].as_array().unwrap();
+    assert_eq!(takes.len(), 2);
+    let (first_take, second_take) = (
+        takes[0]["id"].as_u64().unwrap(),
+        takes[1]["id"].as_u64().unwrap(),
+    );
+    assert_eq!(takes[0]["start_sample"], 0);
+    assert_eq!(takes[0]["end_sample"], 8192);
+    assert_eq!(takes[1]["start_sample"], 0);
+    assert_eq!(takes[1]["end_sample"], 8192);
+    // RMS scoring picks pass 1's loud first half and pass 2's loud second
+    // half, coalesced into exactly two segments.
+    assert_eq!(
+        comp_tuples(&comping),
+        vec![(first_take, 0, 4096, 0), (second_take, 4096, 4096, 0),]
+    );
+
+    let pass_regions = layout_track_regions(&core, track);
+    assert_eq!(pass_regions.len(), 2);
+    let pass_region_ids: Vec<u64> = pass_regions
+        .iter()
+        .map(|region| region["id"].as_u64().unwrap())
+        .collect();
+
+    // Flattened audio must follow the auto-comp picks.
+    assert_eq!(core.flatten_comp_to_region(0, None), Some(8192));
+    let regions = layout_track_regions(&core, track);
+    assert_eq!(regions.len(), 3, "flatten must add exactly one region");
+    let flattened = regions
+        .iter()
+        .find(|region| !pass_region_ids.contains(&region["id"].as_u64().unwrap()))
+        .expect("flattened region must be present");
+    assert_eq!(flattened["start"], 0);
+    assert_eq!(flattened["len"], 8192);
+    let flattened_id = flattened["id"].as_u64().unwrap() as u32;
+    for (frame, expected) in [(0u64, 0.4f32), (4095, 0.4), (4096, -0.4), (8191, -0.4)] {
+        let response = core.ara2_read_region_audio_json(track, flattened_id, frame, 1, 1);
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let sample = value["samples"][0].as_f64().unwrap_or(f64::NAN) as f32;
+        assert!(
+            (sample - expected).abs() < 0.01,
+            "frame {frame} must render {expected}, got {sample} ({response})"
+        );
+    }
+
+    // Undo #1 removes only the flattened region (its own transaction);
+    // undo #2 removes the recording — both pass regions, both takes, and
+    // the auto-comp segments together, because finalize registered them
+    // in one native transaction with one comping-history entry.
+    core.undo();
+    assert_eq!(layout_track_regions(&core, track).len(), 2);
+    assert_eq!(
+        comping_snapshot(&core)["takes"].as_array().unwrap().len(),
+        2
+    );
+
+    core.undo();
+    assert!(layout_track_regions(&core, track).is_empty());
+    let comping = comping_snapshot(&core);
+    assert!(comping["takes"].as_array().unwrap().is_empty());
+    assert!(comping["current_comp"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn silent_cycle_auto_comp_tie_keeps_last_take_in_cycle_range() {
+    let _guard = native_engine_test_guard();
+    let core = HirariCore::new().unwrap();
+    assert!(core.apply_audio_config(48_000, 256));
+    let track = core.add_audio_track();
+    core.start_recording_capture(48_000.0, 1, 32, 0).unwrap();
+    assert!(core.set_recording_capture_cycle_range(Some((256, 512))));
+    core.append_recording_preview(&[0.0; 768]).unwrap();
+    let batch = core
+        .queue_recording_batch(vec![(track, vec![0])], None)
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(result) = core.poll_recording_batch(&batch) {
+            assert_eq!(result.unwrap(), 768);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cycle placement timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let comping = comping_snapshot(&core);
+    let takes = comping["takes"].as_array().unwrap();
+    assert_eq!(takes.len(), 2);
+    let (first_take, second_take) = (
+        takes[0]["id"].as_u64().unwrap(),
+        takes[1]["id"].as_u64().unwrap(),
+    );
+    // All-zero scores tie everywhere. The pre-cycle pickup window is only
+    // covered by pass 1; inside the cycle range the pass-ordered tie
+    // resolves to the last pass, matching legacy last-take selection.
+    assert_eq!(
+        comp_tuples(&comping),
+        vec![(first_take, 0, 256, 0), (second_take, 256, 256, 0)]
+    );
+
+    core.undo();
+    assert!(layout_track_regions(&core, track).is_empty());
+    let comping = comping_snapshot(&core);
+    assert!(comping["takes"].as_array().unwrap().is_empty());
+    assert!(comping["current_comp"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn single_pass_recording_keeps_legacy_one_segment_comp() {
+    let _guard = native_engine_test_guard();
+    let core = HirariCore::new().unwrap();
+    assert!(core.apply_audio_config(48_000, 256));
+    let track = core.add_audio_track();
+    core.start_recording_capture(48_000.0, 1, 32, 0).unwrap();
+    core.append_recording_preview(&[0.3; 512]).unwrap();
+    let batch = core
+        .queue_recording_batch(vec![(track, vec![0])], None)
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(result) = core.poll_recording_batch(&batch) {
+            assert_eq!(result.unwrap(), 512);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "single-pass placement timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let comping = comping_snapshot(&core);
+    let takes = comping["takes"].as_array().unwrap();
+    assert_eq!(takes.len(), 1);
+    let take_id = takes[0]["id"].as_u64().unwrap();
+    assert_eq!(takes[0]["start_sample"], 0);
+    assert_eq!(takes[0]["end_sample"], 512);
+    // No cycle, no scoring, no comp lane change: exactly the legacy
+    // single segment over the only pass.
+    assert_eq!(comp_tuples(&comping), vec![(take_id, 0, 512, 0)]);
+
+    core.undo();
+    assert!(layout_track_regions(&core, track).is_empty());
+    let comping = comping_snapshot(&core);
+    assert!(comping["takes"].as_array().unwrap().is_empty());
+    assert!(comping["current_comp"].as_array().unwrap().is_empty());
+}
+
 #[test]
 fn finalized_take_remains_recoverable_until_an_explicit_save() {
     let _guard = native_engine_test_guard();

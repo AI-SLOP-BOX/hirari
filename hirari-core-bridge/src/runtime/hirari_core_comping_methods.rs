@@ -77,9 +77,18 @@ impl HirariCore {
     /// Applies every audio-cycle pass to the comp registry while the caller's
     /// native region undo transaction is still open. The caller records one
     /// sidecar snapshot after that transaction commits.
+    ///
+    /// When `window_scores` scores more than one pass (see
+    /// `cycle_auto_comp_window_scores`), the best-scoring take per window is
+    /// swiped into the comp in place of the legacy blanket last-take
+    /// retake, preserving comp material outside the new takes' range. Any
+    /// failure to build or apply that auto-comp falls back to the legacy
+    /// last-take selection below (which is also the exact single-pass
+    /// behavior, unchanged), so scoring can never fail a recording.
     pub(crate) fn register_recording_cycle_takes(
         &self,
         takes: &[comping::Take],
+        window_scores: &[(u64, u64, Vec<comping::ScoredTake>)],
     ) -> bool {
         if takes.is_empty() || takes.iter().any(|take| {
             take.id == 0 || take.start_sample >= take.end_sample || take.name.trim().is_empty()
@@ -101,29 +110,62 @@ impl HirariCore {
         let Some(selected) = takes.last().and_then(|take| {
             candidate.takes.iter().find(|candidate| candidate.id == take.id)
         }).cloned() else { return false };
-        if candidate.current_comp.is_empty() {
-            candidate.current_comp.push(comping::CompSegment {
-                take_id: selected.id,
-                start: selected.start_sample,
-                len: selected.end_sample - selected.start_sample,
-                crossfade_samples: 0,
-            });
+        // Auto-comp attempt: per-window winners (coalesced by
+        // `auto_comp_window_picks` through `auto_select_take`) swiped over
+        // the range they cover, leaving any prior comp segments outside
+        // that range — and their split fragments at its edges — intact.
+        let auto_candidate = if takes.len() > 1 && !window_scores.is_empty() {
+            candidate
+                .auto_comp_window_picks(window_scores, 0)
+                .and_then(|picks| {
+                    let mut attempt = candidate.clone();
+                    for segment in &picks {
+                        let end = segment.start.checked_add(segment.len)?;
+                        if !attempt.swipe_take_region(segment.take_id, segment.start, end, 0) {
+                            return None;
+                        }
+                    }
+                    attempt.audit_comping().then_some(attempt)
+                })
         } else {
-            for segment in &mut candidate.current_comp {
-                segment.take_id = selected.id;
+            None
+        };
+        let mut auto_applied = false;
+        if let Some(auto) = auto_candidate {
+            if self.apply_comping_audio_masks(&auto) {
+                candidate = auto;
+                auto_applied = true;
+            } else {
+                // Roll the masks back to the pre-recording comp, then let
+                // the legacy path below rebuild and re-apply its own.
+                let _ = self.apply_comping_audio_masks(&before);
             }
-            if !candidate.audit_comping() {
-                candidate.current_comp = vec![comping::CompSegment {
+        }
+        if !auto_applied {
+            if candidate.current_comp.is_empty() {
+                candidate.current_comp.push(comping::CompSegment {
                     take_id: selected.id,
                     start: selected.start_sample,
                     len: selected.end_sample - selected.start_sample,
                     crossfade_samples: 0,
-                }];
+                });
+            } else {
+                for segment in &mut candidate.current_comp {
+                    segment.take_id = selected.id;
+                }
+                if !candidate.audit_comping() {
+                    candidate.current_comp = vec![comping::CompSegment {
+                        take_id: selected.id,
+                        start: selected.start_sample,
+                        len: selected.end_sample - selected.start_sample,
+                        crossfade_samples: 0,
+                    }];
+                }
             }
-        }
-        if !candidate.audit_comping() || !self.apply_comping_audio_masks(&candidate) {
-            let _ = self.apply_comping_audio_masks(&before);
-            return false;
+            if !candidate.audit_comping() || !self.apply_comping_audio_masks(&candidate) {
+                let _ = self.apply_comping_audio_masks(&before);
+                return false;
+            }
         }
         let Ok(mut current) = self.comping.lock() else {
             let _ = self.apply_comping_audio_masks(&before);

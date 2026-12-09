@@ -225,6 +225,48 @@ impl CompingOrchestrator {
         !self.current_comp.is_empty()
     }
 
+    /// Picks a take for each supplied scored window with the same selection
+    /// rule as [`Self::auto_comp`] (`auto_select_take`: highest finite score
+    /// among takes covering the window, last-listed winning a tie), then
+    /// coalesces adjacent windows that picked the same take into one
+    /// segment. `auto_comp` itself takes a single score per take, so it can
+    /// only choose one winner for a whole range; cycle finalize instead
+    /// scores every pass per window and needs one winner per window. This
+    /// helper only changes the shape of the inputs, not the metric or the
+    /// selection rule, and it never mutates `self`: it returns `None`
+    /// (atomically, no partial picks) when any window has no covering
+    /// scored take or an invalid crossfade.
+    pub fn auto_comp_window_picks(
+        &self,
+        windows: &[(u64, u64, Vec<ScoredTake>)],
+        crossfade_samples: u32,
+    ) -> Option<Vec<CompSegment>> {
+        if windows.is_empty() {
+            return None;
+        }
+        let mut segments: Vec<CompSegment> = Vec::new();
+        for (start, end, scores) in windows {
+            if end <= start || u64::from(crossfade_samples) > end - start {
+                return None;
+            }
+            let take_id = self.auto_select_take(*start, *end, scores)?;
+            if let Some(last) = segments.last_mut() {
+                let last: &mut CompSegment = last;
+                if last.take_id == take_id && last.start.saturating_add(last.len) == *start {
+                    last.len = end - last.start;
+                    continue;
+                }
+            }
+            segments.push(CompSegment {
+                take_id,
+                start: *start,
+                len: end - start,
+                crossfade_samples,
+            });
+        }
+        Some(segments)
+    }
+
     /// INDUSTRIAL: Adds a new take with memory-safe Rust collections and absolute arrangement sovereignty.
     pub fn add_take(&mut self, take: Take) {
         // INDUSTRIAL: Implementation of high-performance take storage.
@@ -545,7 +587,7 @@ impl CompingOrchestrator {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompSegment, CompingOrchestrator, Take};
+    use super::{CompSegment, CompingOrchestrator, ScoredTake, Take};
 
     fn orchestrator() -> CompingOrchestrator {
         let mut comp = CompingOrchestrator::new();
@@ -680,6 +722,112 @@ mod tests {
         assert!(!comp.swipe_take_region(99, 700, 800, 8));
         assert!(!comp.swipe_take_region(2, 900, 1100, 8));
         assert_eq!(comp.current_comp[1].take_id, 2);
+    }
+
+    fn scored(take_id: u32, score: f32) -> ScoredTake {
+        ScoredTake { take_id, score }
+    }
+
+    #[test]
+    fn auto_comp_picks_highest_score_and_tie_returns_last_listed() {
+        let mut comp = orchestrator();
+        // One scalar score per take: the same winner owns every window.
+        assert!(comp.auto_comp(0, 1000, 500, &[scored(1, 2.0), scored(2, 1.0)], 0));
+        assert_eq!(
+            comp.current_comp,
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 500,
+                    crossfade_samples: 0,
+                },
+                CompSegment {
+                    take_id: 1,
+                    start: 500,
+                    len: 500,
+                    crossfade_samples: 0,
+                },
+            ]
+        );
+        // Equal scores: max_by returns the last maximal entry in the slice,
+        // so slice order decides ties (finalize passes pass order, hence a
+        // tie picks the last pass, matching the legacy last-take choice).
+        assert!(comp.auto_comp(0, 1000, 1000, &[scored(1, 1.0), scored(2, 1.0)], 0));
+        assert_eq!(comp.current_comp[0].take_id, 2);
+        assert!(comp.auto_comp(0, 1000, 1000, &[scored(2, 1.0), scored(1, 1.0)], 0));
+        assert_eq!(comp.current_comp[0].take_id, 1);
+    }
+
+    #[test]
+    fn auto_comp_window_picks_score_each_window_and_coalesce() {
+        let comp = orchestrator();
+        let picks = comp
+            .auto_comp_window_picks(
+                &[
+                    (0, 400, vec![scored(1, 3.0), scored(2, 1.0)]),
+                    (400, 700, vec![scored(1, 3.0), scored(2, 1.0)]),
+                    (700, 1000, vec![scored(1, 0.0), scored(2, 2.0)]),
+                ],
+                0,
+            )
+            .expect("every window has a covering scored take");
+        assert_eq!(
+            picks,
+            vec![
+                CompSegment {
+                    take_id: 1,
+                    start: 0,
+                    len: 700,
+                    crossfade_samples: 0,
+                },
+                CompSegment {
+                    take_id: 2,
+                    start: 700,
+                    len: 300,
+                    crossfade_samples: 0,
+                },
+            ]
+        );
+        // The helper is pure: it never installs the picks by itself.
+        assert!(comp.current_comp.is_empty());
+    }
+
+    #[test]
+    fn auto_comp_failures_are_atomic_and_keep_the_existing_comp() {
+        let mut comp = orchestrator();
+        comp.set_segments(vec![CompSegment {
+            take_id: 1,
+            start: 0,
+            len: 500,
+            crossfade_samples: 0,
+        }]);
+        let before = comp.current_comp.clone();
+        // Window extends past every take's end: no covering candidate.
+        assert!(!comp.auto_comp(0, 1100, 1000, &[scored(1, 1.0), scored(2, 2.0)], 0));
+        assert_eq!(comp.current_comp, before);
+        // More scores than registered takes is rejected by auto_select_take.
+        assert!(!comp.auto_comp(
+            0,
+            1000,
+            1000,
+            &[scored(1, 1.0), scored(2, 2.0), scored(1, 3.0)],
+            0
+        ));
+        assert_eq!(comp.current_comp, before);
+        // Crossfade larger than the window, empty window lists, and windows
+        // without any finite covering score all refuse without mutation.
+        assert!(!comp.auto_comp(0, 100, 100, &[scored(1, 1.0)], 101));
+        assert_eq!(comp.auto_comp_window_picks(&[], 0), None);
+        assert_eq!(
+            comp.auto_comp_window_picks(&[(0, 100, vec![scored(1, f32::NAN)])], 0),
+            None
+        );
+        assert_eq!(
+            comp.auto_comp_window_picks(&[(0, 100, vec![scored(1, 1.0)])], 101),
+            None
+        );
+        assert_eq!(comp.current_comp, before);
     }
 }
 

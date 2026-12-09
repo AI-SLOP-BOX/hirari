@@ -4,6 +4,20 @@ use crate::region_jobs::PreparedRegionAudio;
 
 type Routes = Vec<(u32, Vec<u16>)>;
 type BatchResult = anyhow::Result<PreparedRecordingBatch>;
+
+/// One scored window per entry: `(start_sample, end_sample, scores)` with
+/// scores in cycle-pass order. Fed to `CompingOrchestrator::auto_select_take`
+/// per window inside the same undo transaction that places the takes.
+type AutoCompWindowScores = Vec<(u64, u64, Vec<comping::ScoredTake>)>;
+
+/// Auto-comp scoring window at cycle finalize (~85 ms at 48 kHz). Adjacent
+/// windows that pick the same take are coalesced into one comp segment, so
+/// this bounds pick resolution, not segment count growth in steady picks.
+const AUTO_COMP_WINDOW_FRAMES: u64 = 4096;
+/// Scoring refuses (and finalize falls back to the legacy last-take comp)
+/// beyond this many windows rather than holding unbounded score tables for
+/// multi-hour cycles.
+const AUTO_COMP_MAX_WINDOWS: usize = 65_536;
 type RecordingSessionSlot = std::sync::Mutex<Option<recording_session::RecordingSession>>;
 
 pub struct PendingRecordingBatch {
@@ -459,7 +473,12 @@ impl HirariCore {
                 });
             }
             let recorded_takes = self.place_recording_cycle_takes(&batch, &initial_regions)?;
-            if !self.register_recording_cycle_takes(&recorded_takes) {
+            // Score the passes from their committed regions before the comp
+            // is registered, still inside this undo transaction. An empty
+            // result (single pass, or any audio/layout inconsistency) keeps
+            // registration on the legacy last-take path unchanged.
+            let window_scores = self.cycle_auto_comp_window_scores(engine, &recorded_takes);
+            if !self.register_recording_cycle_takes(&recorded_takes, &window_scores) {
                 anyhow::bail!("recorded cycle takes could not be registered atomically");
             }
             if !self.end_undo_transaction() {
@@ -505,6 +524,183 @@ impl HirariCore {
             );
         }
         Ok(batch.frames.min(usize::MAX as u64) as usize)
+    }
+
+    /// Per-window RMS scores for the cycle passes, read back from the take
+    /// regions that were just committed and split (the same
+    /// `get_region_audio_interleaved_range` mapping flatten uses). Windows
+    /// tile the union of the new takes, split first at every take boundary
+    /// (so a pre-cycle pickup stays its own window) and then every
+    /// `AUTO_COMP_WINDOW_FRAMES`. A take's window score pools every sample
+    /// of every one of its regions overlapping the window across its
+    /// tracks/channels: louder audio scores higher, silence scores 0.
+    /// Scores are emitted in pass order, so an all-equal window (e.g. all
+    /// silence) resolves through `auto_select_take`'s last-maximal rule to
+    /// the last pass — the same take legacy finalize selected.
+    ///
+    /// Returns an empty vec on any inconsistency (unreadable region audio,
+    /// missing layout entry, non-finite energy, too many windows); the
+    /// caller then keeps the legacy last-take comp instead of failing the
+    /// recording. Single-pass batches never reach the audio reads.
+    fn cycle_auto_comp_window_scores(
+        &self,
+        engine: &crate::AudioEngine,
+        takes: &[comping::Take],
+    ) -> AutoCompWindowScores {
+        if takes.len() < 2 {
+            return Vec::new();
+        }
+        let union_start = takes.iter().map(|take| take.start_sample).min().unwrap_or(0);
+        let union_end = takes.iter().map(|take| take.end_sample).max().unwrap_or(0);
+        if union_end <= union_start {
+            return Vec::new();
+        }
+        let mut boundaries = vec![union_start, union_end];
+        for take in takes {
+            boundaries.push(take.start_sample.clamp(union_start, union_end));
+            boundaries.push(take.end_sample.clamp(union_start, union_end));
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let mut windows: Vec<(u64, u64)> = Vec::new();
+        for pair in boundaries.windows(2) {
+            let (mut start, end) = (pair[0], pair[1]);
+            while start < end {
+                let window_end = start.saturating_add(AUTO_COMP_WINDOW_FRAMES).min(end);
+                windows.push((start, window_end));
+                if windows.len() > AUTO_COMP_MAX_WINDOWS {
+                    return Vec::new();
+                }
+                start = window_end;
+            }
+        }
+        if windows.is_empty() {
+            return Vec::new();
+        }
+        let window_starts: Vec<u64> = windows.iter().map(|window| window.0).collect();
+
+        let layout: Vec<serde_json::Value> =
+            match serde_json::from_str(&self.get_project_layout_json()) {
+                Ok(layout) => layout,
+                Err(_) => return Vec::new(),
+            };
+        let layout_region =
+            |track_id: u32, region_id: u32| -> Option<(u64, u64, u64)> {
+                let track = layout
+                    .iter()
+                    .find(|track| track["id"].as_u64() == Some(u64::from(track_id)))?;
+                let region = track["regions"].as_array()?.iter().find(|region| {
+                    region["id"].as_u64() == Some(u64::from(region_id))
+                })?;
+                Some((
+                    region["start"].as_u64()?,
+                    region["len"].as_u64().unwrap_or(0),
+                    region["source_offset"].as_u64().unwrap_or(0),
+                ))
+            };
+
+        let mut energy = vec![vec![0f64; takes.len()]; windows.len()];
+        let mut counts = vec![vec![0u64; takes.len()]; windows.len()];
+        const READ_CHUNK_FRAMES: u64 = 8192;
+        for (take_index, take) in takes.iter().enumerate() {
+            if take.regions.is_empty() {
+                return Vec::new();
+            }
+            for take_region in &take.regions {
+                let Some((region_start, region_len, source_offset)) =
+                    layout_region(take_region.track_id, take_region.region_id)
+                else {
+                    return Vec::new();
+                };
+                let channels =
+                    engine.get_region_channel_count(take_region.track_id, take_region.region_id);
+                if channels == 0 || channels > 32 {
+                    return Vec::new();
+                }
+                let Some(region_end) = region_start.checked_add(region_len) else {
+                    return Vec::new();
+                };
+                let overlap_start = region_start.max(take.start_sample);
+                let overlap_end = region_end.min(take.end_sample);
+                if overlap_start >= overlap_end {
+                    continue;
+                }
+                let mut source_frame = match source_offset
+                    .checked_add(overlap_start - region_start)
+                {
+                    Some(frame) => frame,
+                    None => return Vec::new(),
+                };
+                let mut timeline = overlap_start;
+                while timeline < overlap_end {
+                    let frames = (overlap_end - timeline).min(READ_CHUNK_FRAMES);
+                    let audio = engine.get_region_audio_interleaved_range(
+                        take_region.track_id,
+                        take_region.region_id,
+                        source_frame,
+                        frames as u32,
+                        channels,
+                    );
+                    let channels_usize = channels as usize;
+                    if audio.len() != frames as usize * channels_usize {
+                        return Vec::new();
+                    }
+                    let mut done = 0usize;
+                    while done < frames as usize {
+                        let pos = timeline + done as u64;
+                        let window_index = window_starts.partition_point(|&start| start <= pos);
+                        if window_index == 0 || window_index > windows.len() {
+                            return Vec::new();
+                        }
+                        let window_index = window_index - 1;
+                        let slice_frames = ((windows[window_index].1 - pos) as usize)
+                            .min(frames as usize - done);
+                        if slice_frames == 0 {
+                            return Vec::new();
+                        }
+                        let slice_start = done * channels_usize;
+                        let slice = &audio[slice_start..slice_start + slice_frames * channels_usize];
+                        energy[window_index][take_index] += slice
+                            .iter()
+                            .filter(|sample| sample.is_finite())
+                            .map(|sample| f64::from(*sample) * f64::from(*sample))
+                            .sum::<f64>();
+                        if !energy[window_index][take_index].is_finite() {
+                            return Vec::new();
+                        }
+                        counts[window_index][take_index] += slice.len() as u64;
+                        done += slice_frames;
+                    }
+                    timeline += frames;
+                    source_frame += frames;
+                }
+            }
+        }
+
+        windows
+            .iter()
+            .enumerate()
+            .map(|(window_index, &(start, end))| {
+                let scores = takes
+                    .iter()
+                    .enumerate()
+                    .map(|(take_index, take)| {
+                        let score = if counts[window_index][take_index] > 0 {
+                            (energy[window_index][take_index]
+                                / counts[window_index][take_index] as f64)
+                                .sqrt() as f32
+                        } else {
+                            0.0
+                        };
+                        comping::ScoredTake {
+                            take_id: take.id,
+                            score,
+                        }
+                    })
+                    .collect();
+                (start, end, scores)
+            })
+            .collect()
     }
 
     fn place_recording_cycle_takes(
