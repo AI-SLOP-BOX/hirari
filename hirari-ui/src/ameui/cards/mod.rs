@@ -18,6 +18,7 @@ pub(crate) mod mixer_strips;
 mod moufu_card;
 mod openutau_card;
 mod piano_selector;
+mod plugin_manager_card;
 mod plugin_strip;
 mod pool_card;
 mod project_bar;

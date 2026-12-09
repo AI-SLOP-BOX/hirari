@@ -1,0 +1,1306 @@
+//! View cards for the AmeUI shell.
+use crate::ameui::*;
+
+/// One missing-plugin placeholder as `missing_plugins_json` reports it:
+/// the stored identity a save re-emits and a relink matches on, plus the
+/// load failure `reason`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MissingPluginRow {
+    track_id: u32,
+    slot: u32,
+    path: String,
+    plugin_id: String,
+    binary_hash: String,
+    reason: String,
+}
+
+/// One hash-changed plugin as `changed_plugins_json` reports it: the
+/// binary exists at the stored path but no longer hashes to the stored
+/// hash. `state_applied` says whether the preserved state was accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangedPluginRow {
+    track_id: u32,
+    slot: u32,
+    path: String,
+    stored_hash: String,
+    current_hash: String,
+    state_applied: bool,
+}
+
+/// One quarantined entry of the installed-plugin catalog. There is no
+/// dedicated quarantine-list core API; the listing is the existing
+/// `installed_plugin_catalog_json` filtered on its per-plugin
+/// `quarantined` flag, and clearing goes through
+/// `clear_plugin_quarantine_diagnostic_json(path)`. Orphan quarantine
+/// hashes whose binary is no longer installed have no catalog row and
+/// therefore no reachable clear path in the core either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuarantinedPluginRow {
+    name: String,
+    format: String,
+    path: String,
+}
+
+/// Parses `HirariCore::missing_plugins_json`. `None` is the
+/// unavailable/malformed response, kept distinct from an empty (but
+/// readable) list.
+fn parse_missing_plugins(json: &str) -> Option<Vec<MissingPluginRow>> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if value.get("ok")?.as_bool()? != true {
+        return None;
+    }
+    let entries = value.get("missing_plugins")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                Some(MissingPluginRow {
+                    track_id: u32::try_from(entry.get("track_id")?.as_u64()?).ok()?,
+                    slot: u32::try_from(entry.get("slot")?.as_u64()?).ok()?,
+                    path: entry
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    plugin_id: entry
+                        .get("plugin_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    binary_hash: entry
+                        .get("binary_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    reason: entry
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Parses `HirariCore::changed_plugins_json`; `None` mirrors
+/// [`parse_missing_plugins`].
+fn parse_changed_plugins(json: &str) -> Option<Vec<ChangedPluginRow>> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if value.get("ok")?.as_bool()? != true {
+        return None;
+    }
+    let entries = value.get("changed_plugins")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                Some(ChangedPluginRow {
+                    track_id: u32::try_from(entry.get("track_id")?.as_u64()?).ok()?,
+                    slot: u32::try_from(entry.get("slot")?.as_u64()?).ok()?,
+                    path: entry
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    stored_hash: entry
+                        .get("stored_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    current_hash: entry
+                        .get("current_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    state_applied: entry
+                        .get("state_applied")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Parses the quarantined subset of `installed_plugin_catalog_json`,
+/// preserving catalog order. Entries without a path cannot be cleared
+/// (the core clear API is path-keyed), so they are skipped rather than
+/// painted as dead rows.
+fn parse_quarantined_plugins(catalog_json: &str) -> Vec<QuarantinedPluginRow> {
+    let Ok(catalog) = serde_json::from_str::<serde_json::Value>(catalog_json) else {
+        return Vec::new();
+    };
+    let Some(plugins) = catalog.get("plugins").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    plugins
+        .iter()
+        .filter(|plugin| {
+            plugin
+                .get("quarantined")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .filter_map(|plugin| {
+            let path = plugin.get("path")?.as_str()?.to_owned();
+            if path.trim().is_empty() {
+                return None;
+            }
+            Some(QuarantinedPluginRow {
+                name: plugin
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                format: plugin
+                    .get("format")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                path,
+            })
+        })
+        .collect()
+}
+
+/// Whether a bridge diagnostic response (`{"ok":true,...}`) accepted
+/// the call. Mirrors the synth/history cards' helper.
+fn diagnostic_ok(response: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(response)
+        .ok()
+        .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// The human message of a refused diagnostic (`message`, else `code`),
+/// for the feedback line after a failed quarantine clear.
+fn diagnostic_message(response: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(response).ok()?;
+    value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|message| !message.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+}
+
+/// The interpreted outcome of one `relink_missing_plugin_json` call.
+/// The core reports `ok` as "state applied" on the success path, so a
+/// relink whose plugin swapped in but whose state blob was rejected
+/// (`relink_state_rejected`, with a `new_path`) is a relinked slot with
+/// a feedback note, never a refusal — the placeholder is gone either
+/// way. Every other non-`relinked` code refused and left the
+/// placeholder intact, even `relink_insert_failed`, which also carries
+/// a `new_path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RelinkOutcome {
+    relinked: bool,
+    status: String,
+    feedback: Option<String>,
+}
+
+fn format_relink_outcome(response: &str) -> RelinkOutcome {
+    let value: serde_json::Value = match serde_json::from_str(response) {
+        Ok(value) => value,
+        Err(_) => {
+            return RelinkOutcome {
+                relinked: false,
+                status: "PLUGIN RELINK FAILED".to_owned(),
+                feedback: Some("Plugin relink failed: invalid engine response".to_owned()),
+            }
+        }
+    };
+    let code = value
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let new_path = value
+        .get("new_path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if code == "relinked" {
+        let status = match &new_path {
+            Some(path) => format!("PLUGIN RELINKED · {path}"),
+            None => "PLUGIN RELINKED".to_owned(),
+        };
+        return RelinkOutcome {
+            relinked: true,
+            status,
+            feedback: None,
+        };
+    }
+    if code == "relink_state_rejected" {
+        if let Some(path) = &new_path {
+            return RelinkOutcome {
+                relinked: true,
+                status: format!("PLUGIN RELINKED · {path}"),
+                feedback: Some(
+                    "Plugin relinked, but its preserved state was rejected \
+                     by the new binary"
+                        .to_owned(),
+                ),
+            };
+        }
+    }
+    let mut feedback = format!(
+        "Plugin relink failed: {}",
+        if code.is_empty() {
+            "engine refused the relink"
+        } else {
+            code.as_str()
+        }
+    );
+    if let Some(matches) = value.get("matches").and_then(serde_json::Value::as_u64) {
+        feedback.push_str(&format!(" · {matches} match(es)"));
+    }
+    RelinkOutcome {
+        relinked: false,
+        status: "PLUGIN RELINK FAILED".to_owned(),
+        feedback: Some(feedback),
+    }
+}
+
+fn elide_plugin_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        return label.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let kept: String = label.chars().take(max_chars - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
+/// Leading characters of a binary hash for row labels (full hashes stay
+/// in the tooltip/status, never invented shortenings beyond truncation).
+fn short_binary_hash(hash: &str) -> String {
+    const SHORT_LEN: usize = 8;
+    if hash.chars().count() <= SHORT_LEN {
+        return hash.to_owned();
+    }
+    let shortened: String = hash.chars().take(SHORT_LEN).collect();
+    format!("{shortened}…")
+}
+
+/// Track display name for one diagnostic row: the tracks mirror name
+/// when the mirror still holds the track, else a plain `Track <id>`
+/// fallback (the mirror refreshes on poll/open, so a stale id can only
+/// be a just-loaded project whose mirror has not caught up yet).
+fn plugin_track_label(tracks: &[ArrangeTrack], track_id: u32) -> String {
+    tracks
+        .iter()
+        .find(|track| track.id == track_id)
+        .map(|track| track.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("Track {track_id}"))
+}
+
+/// Row label for one missing plugin: track, slot, stored path (or the
+/// stored plugin id when the path is empty), and the failure reason as
+/// stored. The stored path is elided to a caption-safe length; the full
+/// identity rides in the RELINK tooltip.
+fn missing_row_label(row: &MissingPluginRow, track_name: &str) -> String {
+    let identity = if row.path.trim().is_empty() {
+        if row.plugin_id.trim().is_empty() {
+            "(unknown plugin)".to_owned()
+        } else {
+            row.plugin_id.clone()
+        }
+    } else {
+        row.path.clone()
+    };
+    let reason = if row.reason.trim().is_empty() {
+        "missing"
+    } else {
+        row.reason.trim()
+    };
+    elide_plugin_label(
+        &format!("{track_name} · slot {} · {} · {reason}", row.slot, identity),
+        88,
+    )
+}
+
+/// Row label for one changed-hash plugin: track, slot, path, and
+/// whether the preserved state was applied, with both hashes shortened
+/// to their leading characters.
+fn changed_row_label(row: &ChangedPluginRow, track_name: &str) -> String {
+    let path = if row.path.trim().is_empty() {
+        "(unknown path)"
+    } else {
+        row.path.as_str()
+    };
+    let state = if row.state_applied {
+        "state applied"
+    } else {
+        "state NOT applied"
+    };
+    elide_plugin_label(
+        &format!(
+            "{track_name} · slot {} · {path} · {state} · {}→{}",
+            row.slot,
+            short_binary_hash(&row.stored_hash),
+            short_binary_hash(&row.current_hash)
+        ),
+        88,
+    )
+}
+
+/// Row label for one quarantined catalog plugin.
+fn quarantine_row_label(row: &QuarantinedPluginRow) -> String {
+    let name = if row.name.trim().is_empty() {
+        std::path::Path::new(&row.path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("plugin")
+            .to_owned()
+    } else {
+        row.name.clone()
+    };
+    let format = if row.format.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", row.format)
+    };
+    elide_plugin_label(&format!("{name}{format} · {}", row.path), 88)
+}
+
+fn missing_footer(missing: &Option<Vec<MissingPluginRow>>) -> String {
+    match missing {
+        None => "Missing plugins unavailable — engine not ready.".to_owned(),
+        Some(rows) if rows.is_empty() => "No missing plugins.".to_owned(),
+        Some(rows) if rows.len() > MISSING_VISIBLE_ROWS => format!(
+            "Showing the first {MISSING_VISIBLE_ROWS} of {} missing plugin(s) — \
+             RELINK searches the installed catalog by stored binary hash.",
+            rows.len()
+        ),
+        Some(rows) => format!(
+            "{} missing plugin(s) — RELINK searches the installed catalog \
+             by stored binary hash.",
+            rows.len()
+        ),
+    }
+}
+
+fn changed_footer(changed: &Option<Vec<ChangedPluginRow>>) -> String {
+    match changed {
+        None => "Changed plugins unavailable — engine not ready.".to_owned(),
+        Some(rows) if rows.is_empty() => "No changed plugins.".to_owned(),
+        Some(rows) if rows.len() > CHANGED_VISIBLE_ROWS => format!(
+            "Showing the first {CHANGED_VISIBLE_ROWS} of {} changed plugin(s) — \
+             informational only; no reset action is offered yet.",
+            rows.len()
+        ),
+        Some(rows) => format!(
+            "{} changed plugin(s) — informational only; no reset action \
+             is offered yet.",
+            rows.len()
+        ),
+    }
+}
+
+fn quarantine_footer(quarantined: &Option<Vec<QuarantinedPluginRow>>) -> String {
+    match quarantined {
+        None => "Quarantined plugins unavailable — engine not ready.".to_owned(),
+        Some(rows) if rows.is_empty() => "No quarantined plugins.".to_owned(),
+        Some(rows) if rows.len() > QUARANTINE_VISIBLE_ROWS => format!(
+            "Showing the first {QUARANTINE_VISIBLE_ROWS} of {} quarantined \
+             plugin(s) — CLEAR re-admits the installed binary.",
+            rows.len()
+        ),
+        Some(rows) => format!(
+            "{} quarantined plugin(s) — CLEAR re-admits the installed binary.",
+            rows.len()
+        ),
+    }
+}
+
+/// The catalog JSON rescans plugin roots and probes the sandbox
+/// worker, so it cannot be re-read on every paint. Cache the parsed
+/// quarantined subset keyed by core address with a short TTL (the
+/// plugin-strip favorites idiom), and update the cached entry in place
+/// only after the core accepts a clear. The missing/changed
+/// diagnostics are cheap in-memory reads and are re-read at paint time
+/// like the MIDI-learn bindings, so they carry no cache.
+const PLUGIN_MANAGER_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    static PLUGIN_MANAGER_CATALOG: std::cell::RefCell<
+        Option<(usize, std::time::Instant, Vec<QuarantinedPluginRow>)>,
+    > = std::cell::RefCell::new(None);
+}
+
+fn cached_quarantined_plugins(core: &HirariCore) -> Vec<QuarantinedPluginRow> {
+    let key = core as *const HirariCore as usize;
+    PLUGIN_MANAGER_CATALOG.with(|slot| {
+        let now = std::time::Instant::now();
+        let mut slot = slot.borrow_mut();
+        let fresh = matches!(&*slot, Some((k, at, _))
+            if *k == key && now.duration_since(*at) < PLUGIN_MANAGER_CATALOG_TTL);
+        if !fresh {
+            let parsed = parse_quarantined_plugins(&core.installed_plugin_catalog_json());
+            *slot = Some((key, now, parsed));
+        }
+        slot.as_ref()
+            .map(|(_, _, entries)| entries.clone())
+            .unwrap_or_default()
+    })
+}
+
+fn note_quarantine_cleared(core: &HirariCore, path: &str) {
+    let key = core as *const HirariCore as usize;
+    PLUGIN_MANAGER_CATALOG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((k, _, entries)) = slot.as_mut() {
+            if *k == key {
+                entries.retain(|entry| entry.path != path);
+            }
+        }
+    });
+}
+
+/// Missing-plugin slots the panel always paints, whether or not that
+/// many placeholders exist yet. Fixed like the history/versions cards:
+/// counts change between frames (a relink removes a row, a load adds
+/// one), and a mid-rebuild insertion is exactly what the retained
+/// layout cannot absorb — with fixed slots a change only alters slot
+/// contents, never the node census.
+const MISSING_VISIBLE_ROWS: usize = 4;
+
+/// Changed-hash slots, fixed for the same reason as
+/// [`MISSING_VISIBLE_ROWS`].
+const CHANGED_VISIBLE_ROWS: usize = 4;
+
+/// Quarantined-plugin slots, fixed for the same reason as
+/// [`MISSING_VISIBLE_ROWS`].
+const QUARANTINE_VISIBLE_ROWS: usize = 4;
+
+/// Fixed slot-row height, identical for entry and pad slots (see the
+/// slot-count note on [`MISSING_VISIBLE_ROWS`]).
+const PLUGIN_MANAGER_ROW_HEIGHT: u32 = 28;
+
+impl HirariAmeApp {
+    pub(crate) fn plugin_manager_card_view(&self) -> View {
+        // PLUGIN MANAGER card (PLUGINS page, trailing after the plugin
+        // strip): missing placeholders with RELINK by stored binary
+        // hash, hash-changed plugins as informational captions (their
+        // reset action needs a core API decision first), and the
+        // catalog's quarantined plugins with CLEAR. Diagnostics are
+        // re-read at paint (the MIDI-learn/history pattern, no mirrored
+        // app state); only the expensive catalog scan is TTL-cached.
+        // The plugin strip's own rows are deliberately unchanged: its
+        // per-selected-track rows would need a second gated diagnostics
+        // read in a view that paints on every page, and this card
+        // already names every missing track/slot.
+        let tracks = self.tracks.get();
+        let missing: Option<Vec<MissingPluginRow>> = self
+            .core
+            .as_ref()
+            .map(|core| parse_missing_plugins(&core.missing_plugins_json()))
+            .unwrap_or(None);
+        let changed: Option<Vec<ChangedPluginRow>> = self
+            .core
+            .as_ref()
+            .map(|core| parse_changed_plugins(&core.changed_plugins_json()))
+            .unwrap_or(None);
+        // The catalog scan is the expensive read, so it is gated to
+        // the PLUGINS page (the plugin-strip favorites precedent):
+        // describe() builds every card on every page, and an ungated
+        // TTL cache would still rescan on pages where this card never
+        // paints. Off-page the section reads as an empty (discarded)
+        // list; the missing/changed diagnostics above are cheap
+        // in-memory reads and stay ungated like the MIDI-learn list.
+        let quarantined: Option<Vec<QuarantinedPluginRow>> =
+            if self.workspace_screen.get() == "PLUGINS" {
+                self.core
+                    .as_ref()
+                    .map(|core| cached_quarantined_plugins(core))
+            } else {
+                self.core.as_ref().map(|_| Vec::new())
+            };
+
+        let missing_count = missing.as_ref().map_or(0, Vec::len);
+        let changed_count = changed.as_ref().map_or(0, Vec::len);
+        let quarantined_count = quarantined.as_ref().map_or(0, Vec::len);
+
+        let mut rows: Vec<View> = Vec::new();
+        rows.push(View::HStack(vec![
+            icon("effects"),
+            View::Text("PLUGIN MANAGER".to_owned()),
+            View::Caption(format!(
+                "{missing_count} missing · {changed_count} changed · \
+                 {quarantined_count} quarantined"
+            )),
+        ]));
+
+        rows.push(View::Caption("MISSING PLUGINS".to_owned()));
+        let missing_rows: &[MissingPluginRow] = missing.as_deref().unwrap_or(&[]);
+        for slot in 0..MISSING_VISIBLE_ROWS {
+            match missing_rows.get(slot) {
+                Some(entry) => {
+                    let track_name = plugin_track_label(&tracks, entry.track_id);
+                    let label = missing_row_label(entry, &track_name);
+                    let tooltip_identity = if entry.path.trim().is_empty() {
+                        entry.plugin_id.clone()
+                    } else {
+                        entry.path.clone()
+                    };
+                    let relink_core = self.core.clone();
+                    let relink_tracks = self.tracks.clone();
+                    let relink_status = self.status.clone();
+                    let relink_feedback = self.transport_feedback.clone();
+                    let track_id = entry.track_id;
+                    let plugin_slot = entry.slot;
+                    let relink_button = ButtonView::new("RELINK")
+                        .action_id(format!("plugin_manager.relink.{track_id}.{plugin_slot}"))
+                        .tooltip(format!(
+                            "Relink {tooltip_identity} ({}) by stored binary hash{}",
+                            entry.plugin_id,
+                            if entry.reason.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" — {}", entry.reason)
+                            }
+                        ))
+                        .secondary()
+                        .on_press(move |_| {
+                            let Some(core) = &relink_core else { return };
+                            let outcome = format_relink_outcome(
+                                &core.relink_missing_plugin_json(track_id, plugin_slot),
+                            );
+                            if outcome.relinked {
+                                relink_tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                                relink_status.set(outcome.status);
+                                relink_feedback.set(outcome.feedback);
+                            } else {
+                                relink_status.set(outcome.status);
+                                if let Some(feedback) = outcome.feedback {
+                                    relink_feedback.set(Some(feedback));
+                                }
+                            }
+                        });
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(label),
+                            View::Spacer,
+                            relink_button.into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+                None => {
+                    // Same node kinds and height as a missing slot.
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(String::new()),
+                            View::Spacer,
+                            ButtonView::new("").ghost().disabled(true).into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+            }
+        }
+        rows.push(View::Caption(missing_footer(&missing)));
+
+        rows.push(View::Caption("CHANGED PLUGINS".to_owned()));
+        let changed_rows: &[ChangedPluginRow] = changed.as_deref().unwrap_or(&[]);
+        for slot in 0..CHANGED_VISIBLE_ROWS {
+            let label = match changed_rows.get(slot) {
+                Some(entry) => {
+                    let track_name = plugin_track_label(&tracks, entry.track_id);
+                    changed_row_label(entry, &track_name)
+                }
+                None => String::new(),
+            };
+            rows.push(
+                View::HStack(vec![View::Caption(label)])
+                    .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+            );
+        }
+        rows.push(View::Caption(changed_footer(&changed)));
+
+        rows.push(View::Caption("QUARANTINED PLUGINS".to_owned()));
+        let quarantined_rows: &[QuarantinedPluginRow] = quarantined.as_deref().unwrap_or(&[]);
+        for slot in 0..QUARANTINE_VISIBLE_ROWS {
+            match quarantined_rows.get(slot) {
+                Some(entry) => {
+                    let label = quarantine_row_label(entry);
+                    let clear_core = self.core.clone();
+                    let clear_status = self.status.clone();
+                    let clear_feedback = self.transport_feedback.clone();
+                    let clear_path = entry.path.clone();
+                    let clear_name = if entry.name.trim().is_empty() {
+                        entry.path.clone()
+                    } else {
+                        entry.name.clone()
+                    };
+                    // Single click, no confirm row: clearing only
+                    // re-admits the installed binary (the versions
+                    // card's destructive confirm is for file-replacing
+                    // restores); a mistaken clear is undone by
+                    // quarantining again, and the status line names
+                    // what was cleared.
+                    let clear_button = ButtonView::new("CLEAR")
+                        .action_id(format!("plugin_manager.quarantine_clear.{slot}"))
+                        .tooltip(format!("Clear quarantine for {}", entry.path))
+                        .secondary()
+                        .on_press(move |_| {
+                            let Some(core) = &clear_core else { return };
+                            let response =
+                                core.clear_plugin_quarantine_diagnostic_json(&clear_path);
+                            if diagnostic_ok(&response) {
+                                note_quarantine_cleared(core, &clear_path);
+                                clear_status
+                                    .set(format!("PLUGIN QUARANTINE CLEARED · {clear_name}"));
+                                clear_feedback.set(None);
+                            } else {
+                                let message = diagnostic_message(&response)
+                                    .unwrap_or_else(|| "the engine clear was refused".to_owned());
+                                clear_status.set("PLUGIN QUARANTINE CLEAR FAILED".to_owned());
+                                clear_feedback.set(Some(format!(
+                                    "Clear plugin quarantine failed: {message}"
+                                )));
+                            }
+                        });
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(label),
+                            View::Spacer,
+                            clear_button.into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+                None => {
+                    rows.push(
+                        View::HStack(vec![
+                            View::Caption(String::new()),
+                            View::Spacer,
+                            ButtonView::new("").ghost().disabled(true).into(),
+                        ])
+                        .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+                    );
+                }
+            }
+        }
+        rows.push(View::Caption(quarantine_footer(&quarantined)));
+
+        View::Card(vec![View::VStack(rows)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_missing_plugins_reads_stored_identity_and_rejects_unavailable() {
+        let parsed = parse_missing_plugins(
+            "{\"ok\":true,\"missing_plugins\":[{\"track_id\":7,\"slot\":2,\
+             \"path\":\"/gone/Old.vst3\",\"plugin_id\":\"old\",\"binary_hash\":\"abcd\",\
+             \"reason\":\"sandbox load failed\"}]}",
+        )
+        .expect("ok document parses");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].track_id, 7);
+        assert_eq!(parsed[0].slot, 2);
+        assert_eq!(parsed[0].path, "/gone/Old.vst3");
+        assert_eq!(parsed[0].plugin_id, "old");
+        assert_eq!(parsed[0].reason, "sandbox load failed");
+
+        assert_eq!(
+            parse_missing_plugins("{\"ok\":false,\"code\":\"engine_unavailable\"}"),
+            None
+        );
+        assert_eq!(parse_missing_plugins("not json"), None);
+        assert_eq!(
+            parse_missing_plugins("{\"ok\":true,\"missing_plugins\":[]}"),
+            Some(Vec::new()),
+            "an empty readable list stays distinct from unavailable"
+        );
+    }
+
+    #[test]
+    fn parse_changed_and_quarantined_read_their_diagnostic_shapes() {
+        let changed = parse_changed_plugins(
+            "{\"ok\":true,\"changed_plugins\":[{\"track_id\":3,\"slot\":0,\
+             \"path\":\"/bin/Gain.clap\",\"stored_hash\":\"aaaa\",\"current_hash\":\"bbbb\",\
+             \"state_applied\":false}]}",
+        )
+        .expect("ok document parses");
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].stored_hash, "aaaa");
+        assert_eq!(changed[0].current_hash, "bbbb");
+        assert!(!changed[0].state_applied);
+        assert_eq!(
+            parse_changed_plugins("{\"ok\":false}"),
+            None,
+            "a refused changed diagnostic is unavailable, not empty"
+        );
+
+        let quarantined = parse_quarantined_plugins(
+            "{\"ok\":true,\"plugins\":[\
+             {\"id\":\"a\",\"name\":\"Good\",\"format\":\"clap\",\"path\":\"/bin/Good.clap\",\
+             \"quarantined\":false},\
+             {\"id\":\"b\",\"name\":\"Bad\",\"format\":\"vst3\",\"path\":\"/bin/Bad.vst3\",\
+             \"quarantined\":true},\
+             {\"id\":\"c\",\"name\":\"NoPath\",\"format\":\"clap\",\"path\":\"\",\
+             \"quarantined\":true}]}",
+        );
+        assert_eq!(
+            quarantined,
+            vec![QuarantinedPluginRow {
+                name: "Bad".to_owned(),
+                format: "vst3".to_owned(),
+                path: "/bin/Bad.vst3".to_owned(),
+            }],
+            "only quarantined catalog entries with a clearable path list"
+        );
+        assert!(parse_quarantined_plugins("not json").is_empty());
+    }
+
+    #[test]
+    fn row_labels_name_track_slot_identity_and_state() {
+        let missing = MissingPluginRow {
+            track_id: 5,
+            slot: 1,
+            path: "/gone/Old.vst3".to_owned(),
+            plugin_id: "old".to_owned(),
+            binary_hash: "ab".repeat(32),
+            reason: "binary not found".to_owned(),
+        };
+        let label = missing_row_label(&missing, "Keys");
+        assert!(label.contains("Keys"), "{label}");
+        assert!(label.contains("slot 1"), "{label}");
+        assert!(label.contains("/gone/Old.vst3"), "{label}");
+        assert!(label.contains("binary not found"), "{label}");
+
+        // Empty stored path falls back to the plugin id, and a long
+        // path elides instead of wrapping the fixed-height row.
+        let mut unnamed = missing.clone();
+        unnamed.path = String::new();
+        unnamed.plugin_id = "long-".repeat(30);
+        let label = missing_row_label(&unnamed, "Track 5");
+        assert!(label.contains("long-"), "{label}");
+        assert!(label.ends_with('…'), "long labels elide: {label}");
+
+        let changed = ChangedPluginRow {
+            track_id: 5,
+            slot: 0,
+            path: "/bin/Gain.clap".to_owned(),
+            stored_hash: "a".repeat(64),
+            current_hash: "b".repeat(64),
+            state_applied: true,
+        };
+        let label = changed_row_label(&changed, "Keys");
+        assert!(label.contains("Keys · slot 0"), "{label}");
+        assert!(label.contains("state applied"), "{label}");
+        assert!(label.contains("aaaaaaaa…"), "{label}");
+
+        assert_eq!(plugin_track_label(&[], 9), "Track 9");
+        assert_eq!(
+            quarantine_row_label(&QuarantinedPluginRow {
+                name: "Bad".to_owned(),
+                format: "vst3".to_owned(),
+                path: "/bin/Bad.vst3".to_owned(),
+            }),
+            "Bad · vst3 · /bin/Bad.vst3"
+        );
+    }
+
+    #[test]
+    fn footers_are_honest_about_empty_unavailable_and_overflow() {
+        assert_eq!(
+            missing_footer(&None),
+            "Missing plugins unavailable — engine not ready."
+        );
+        assert_eq!(missing_footer(&Some(Vec::new())), "No missing plugins.");
+        assert_eq!(changed_footer(&Some(Vec::new())), "No changed plugins.");
+        assert_eq!(
+            quarantine_footer(&Some(Vec::new())),
+            "No quarantined plugins."
+        );
+
+        let row = MissingPluginRow {
+            track_id: 1,
+            slot: 0,
+            path: "/gone.vst3".to_owned(),
+            plugin_id: "gone".to_owned(),
+            binary_hash: String::new(),
+            reason: "gone".to_owned(),
+        };
+        let overflow = missing_footer(&Some(vec![row; MISSING_VISIBLE_ROWS + 1]));
+        assert!(
+            overflow.contains(&format!("of {}", MISSING_VISIBLE_ROWS + 1)),
+            "{overflow}"
+        );
+    }
+
+    #[test]
+    fn relink_outcome_distinguishes_success_state_rejection_and_refusal_counts() {
+        let success = format_relink_outcome(
+            "{\"ok\":true,\"code\":\"relinked\",\"track_id\":1,\"slot\":0,\
+             \"previous_path\":\"/gone.vst3\",\"new_path\":\"/moved/New.vst3\",\
+             \"state_applied\":true,\"parameters_applied\":2}",
+        );
+        assert!(success.relinked);
+        assert_eq!(success.status, "PLUGIN RELINKED · /moved/New.vst3");
+        assert_eq!(success.feedback, None);
+
+        // The slot swapped in but the new binary rejected the preserved
+        // state: relinked, with the rejection on the feedback line.
+        let rejected = format_relink_outcome(
+            "{\"ok\":false,\"code\":\"relink_state_rejected\",\
+             \"new_path\":\"/moved/New.vst3\",\"state_applied\":false}",
+        );
+        assert!(
+            rejected.relinked,
+            "the placeholder was replaced: {rejected:?}"
+        );
+        assert!(rejected.status.contains("/moved/New.vst3"));
+        assert!(
+            rejected
+                .feedback
+                .as_deref()
+                .is_some_and(|feedback| feedback.contains("state was rejected")),
+            "{:?}",
+            rejected.feedback
+        );
+
+        let refused = format_relink_outcome(
+            "{\"ok\":false,\"code\":\"relink_no_match\",\"matches\":0,\
+             \"candidate_paths\":[]}",
+        );
+        assert!(!refused.relinked);
+        assert_eq!(refused.status, "PLUGIN RELINK FAILED");
+        assert_eq!(
+            refused.feedback.as_deref(),
+            Some("Plugin relink failed: relink_no_match · 0 match(es)")
+        );
+
+        let ambiguous = format_relink_outcome(
+            "{\"ok\":false,\"code\":\"relink_ambiguous\",\"matches\":2,\
+             \"candidate_paths\":[\"/a.clap\",\"/b.clap\"]}",
+        );
+        assert!(!ambiguous.relinked);
+        assert!(
+            ambiguous
+                .feedback
+                .as_deref()
+                .is_some_and(|feedback| feedback.contains("relink_ambiguous · 2")),
+            "{:?}",
+            ambiguous.feedback
+        );
+
+        // An insert failure carries a new_path yet restored the
+        // placeholder, so it must read as a refusal.
+        let insert_failed = format_relink_outcome(
+            "{\"ok\":false,\"code\":\"relink_insert_failed\",\
+             \"new_path\":\"/moved/New.vst3\",\"placeholder_restored\":true}",
+        );
+        assert!(!insert_failed.relinked);
+
+        let garbage = format_relink_outcome("not json");
+        assert!(!garbage.relinked);
+        assert_eq!(garbage.status, "PLUGIN RELINK FAILED");
+    }
+
+    struct MissingSlotSpec {
+        path: String,
+        plugin_id: String,
+        binary_hash: String,
+        state_blob: Vec<u8>,
+        gui_state: Vec<u8>,
+        parameter_values: Vec<f32>,
+        bypassed: bool,
+    }
+
+    fn plugin_format_for_test_path(
+        path: &str,
+    ) -> hirari_core_bridge::project_contracts::PluginFormat {
+        use hirari_core_bridge::project_contracts::PluginFormat;
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".clap") {
+            PluginFormat::Clap
+        } else if lower.ends_with(".vst3") {
+            PluginFormat::Vst3
+        } else if lower.ends_with(".component") {
+            PluginFormat::AudioUnit
+        } else {
+            PluginFormat::BuiltIn
+        }
+    }
+
+    /// The core P1-1 fixture pattern (`document_with_sandbox_slots` in
+    /// the core round-trip tests), rebuilt on the UI harness core: a
+    /// saved document whose sandbox slot names a vanished binary loads
+    /// as a bypassed placeholder and lists in `missing_plugins_json`.
+    fn document_with_sandbox_slots(
+        core: &HirariCore,
+        audio: u32,
+        slots: Vec<MissingSlotSpec>,
+    ) -> hirari_core_bridge::project::ProjectDocument {
+        let mut document = core
+            .project_document_snapshot_v2("candidate", core.get_tempo())
+            .expect("project document snapshot must succeed");
+        let schema = hirari_core_bridge::project::PLUGIN_STATE_SCHEMA_VERSION;
+        let track = document
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == audio)
+            .expect("the audio track must be in the document");
+        track.plugin_types = vec![u32::MAX; slots.len()];
+        track.plugin_bypasses = slots.iter().map(|slot| slot.bypassed).collect();
+        track.plugin_parameter_values = slots
+            .iter()
+            .map(|slot| slot.parameter_values.clone())
+            .collect();
+        track.plugin_states = vec![Vec::new(); slots.len()];
+        track.plugin_gui_states = slots.iter().map(|slot| slot.gui_state.clone()).collect();
+        track.plugin_state_versions = vec![schema; slots.len()];
+        track.sandbox_plugin_paths = slots.iter().map(|slot| slot.path.clone()).collect();
+        track.sandbox_plugin_states = slots.iter().map(|slot| slot.state_blob.clone()).collect();
+        track.sandbox_plugin_state_versions = vec![schema; slots.len()];
+        document
+            .plugin_instances
+            .retain(|instance| instance.track_id != audio);
+        for (slot_index, spec) in slots.into_iter().enumerate() {
+            document.plugin_instances.push(
+                hirari_core_bridge::project_contracts::PluginInstanceContract {
+                    instance_id: format!("track:{audio}:slot:{slot_index}"),
+                    track_id: audio,
+                    slot_index: slot_index as u32,
+                    format: plugin_format_for_test_path(&spec.path),
+                    bundle_path: spec.path,
+                    plugin_id: spec.plugin_id,
+                    bus_layout: Vec::new(),
+                    component_ids: Vec::new(),
+                    input_channels: 0,
+                    output_channels: 2,
+                    sidechain_channels: 0,
+                    parameter_ids: Vec::new(),
+                    parameter_values: spec.parameter_values,
+                    latency_samples: 0,
+                    state_blob: spec.state_blob,
+                    gui_state: spec.gui_state,
+                    bypassed: spec.bypassed,
+                    offline: false,
+                    quarantined: false,
+                    binary_hash: spec.binary_hash,
+                    capability: "sandbox".to_owned(),
+                    plugin_version: String::new(),
+                    architecture: std::env::consts::ARCH.to_owned(),
+                    state_schema_version: schema,
+                    state_generation: 0,
+                    kind: None,
+                },
+            );
+        }
+        document
+    }
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-plugin-manager-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("plugin manager fixture dir");
+        dir
+    }
+
+    /// Points `HIRARI_PLUGIN_HOST_BIN` at the sandbox worker the
+    /// missing-placeholder load path needs (mirrors `main.rs`'s
+    /// candidate walk: the integration gate builds the worker into
+    /// `build-tools/` before running the UI suite, but a plain
+    /// `cargo test` invocation has no `main()` to do it). Returns
+    /// false when no worker exists anywhere, in which case the
+    /// fixture test skips like the core fixture-gated tests.
+    fn ensure_plugin_worker_env() -> bool {
+        if std::env::var_os("HIRARI_PLUGIN_HOST_BIN")
+            .is_some_and(|value| std::path::Path::new(&value).is_file())
+        {
+            return true;
+        }
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(executable) = std::env::current_exe() {
+            roots.extend(executable.ancestors().map(std::path::Path::to_path_buf));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.extend(cwd.ancestors().map(std::path::Path::to_path_buf));
+        }
+        for root in roots {
+            let candidate = root.join("build-tools/hirari-plugin-host-worker");
+            if candidate.is_file() {
+                std::env::set_var("HIRARI_PLUGIN_HOST_BIN", &candidate);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Restores an environment variable the quarantine fixture changed
+    /// (the core `PluginPathsGuard` idiom).
+    fn restore_env_var(name: &str, previous: Option<std::ffi::OsString>) {
+        match previous {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+
+    #[test]
+    fn relink_with_no_catalog_match_is_refused_and_the_row_stays() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                if !ensure_plugin_worker_env() {
+                    eprintln!(
+                        "plugin manager relink test skipped: no \
+                         hirari-plugin-host-worker (build it via \
+                         scripts/build_plugin_worker.sh or set \
+                         HIRARI_PLUGIN_HOST_BIN)"
+                    );
+                    return;
+                }
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = unique_temp_dir("missing");
+                let path = directory.join("candidate.hirari");
+                let path_text = path.to_string_lossy().into_owned();
+
+                let audio = core.add_audio_track();
+                assert_ne!(audio, 0);
+                assert!(core.set_track_name(audio, "Plugin Manager Missing Track"));
+                let gone_path = "/nonexistent-hirari/NowherePlugin.clap";
+                let document = document_with_sandbox_slots(
+                    &core,
+                    audio,
+                    vec![MissingSlotSpec {
+                        path: gone_path.to_owned(),
+                        plugin_id: "nowhere-plugin".to_owned(),
+                        binary_hash: "cd".repeat(32),
+                        state_blob: vec![1, 2, 3],
+                        gui_state: Vec::new(),
+                        parameter_values: vec![0.5],
+                        bypassed: true,
+                    }],
+                );
+                document
+                    .save_atomic(&path_text)
+                    .expect("the missing-slot document must save");
+                core.load_project_v2(&path_text)
+                    .expect("a project with a vanished plugin must still load");
+
+                let missing =
+                    parse_missing_plugins(&core.missing_plugins_json()).expect("missing parses");
+                assert_eq!(missing.len(), 1, "one placeholder must list: {missing:?}");
+                assert_eq!(missing[0].path, gone_path);
+                let track_id = missing[0].track_id;
+                let plugin_slot = missing[0].slot;
+                assert!(
+                    core.sandbox_plugin_paths()
+                        .iter()
+                        .any(|path| path.starts_with("builtin://hirari-missing-plugin-")),
+                    "slot must hold the bypassed placeholder: {:?}",
+                    core.sandbox_plugin_paths()
+                );
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        // Tall enough that the trailing manager card's
+                        // rows paint inside the viewport.
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                let relink_action = format!("plugin_manager.relink.{track_id}.{plugin_slot}");
+                let relink = harness
+                    .find_button_by_action(&relink_action)
+                    .expect("RELINK button must paint on the missing row");
+                let _ = harness.click_button(relink);
+
+                assert_eq!(harness.app().status.get(), "PLUGIN RELINK FAILED");
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Plugin relink failed: relink_no_match · 0 match(es)"),
+                    "the refusal must surface the diagnostic code and match count"
+                );
+                let still_missing =
+                    parse_missing_plugins(&core.missing_plugins_json()).expect("missing parses");
+                assert_eq!(
+                    still_missing.len(),
+                    1,
+                    "a refused relink must leave the placeholder (and its row) in place"
+                );
+                assert_eq!(still_missing[0].path, gone_path);
+
+                let _ = harness.refresh();
+                assert!(
+                    harness.find_button_by_action(&relink_action).is_some(),
+                    "the RELINK row must still paint after the refusal"
+                );
+
+                let _ = std::fs::remove_dir_all(&directory);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn quarantine_clear_removes_the_seeded_catalog_entry() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = unique_temp_dir("quarantine");
+                // A fake installed plugin: the catalog scan only needs
+                // a `.vst3` path with readable bytes under
+                // HIRARI_PLUGIN_PATHS (the core relink fixture idiom).
+                let fake = directory.join("QuarantinedFake.vst3");
+                std::fs::write(
+                    &fake,
+                    format!(
+                        "hirari fake quarantined plugin {}\n",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos()
+                    ),
+                )
+                .expect("fake plugin must write");
+                // The catalog stores canonical paths, so key every
+                // comparison on the canonical form of the fake file.
+                let fake_text = std::fs::canonicalize(&fake)
+                    .expect("fake plugin must canonicalize")
+                    .to_string_lossy()
+                    .into_owned();
+                let previous_paths = std::env::var_os("HIRARI_PLUGIN_PATHS");
+                let previous_quarantine = std::env::var_os("HIRARI_PLUGIN_QUARANTINE_FILE");
+                std::env::set_var("HIRARI_PLUGIN_PATHS", directory.to_string_lossy().as_ref());
+                std::env::set_var(
+                    "HIRARI_PLUGIN_QUARANTINE_FILE",
+                    directory
+                        .join("quarantined-plugins.txt")
+                        .to_string_lossy()
+                        .as_ref(),
+                );
+
+                let quarantined = core.quarantine_plugin_diagnostic_json(&fake_text);
+                assert!(
+                    diagnostic_ok(&quarantined),
+                    "seeding the quarantine must be accepted: {quarantined}"
+                );
+                let seeded = parse_quarantined_plugins(&core.installed_plugin_catalog_json());
+                let seeded_slot = seeded
+                    .iter()
+                    .position(|entry| entry.path == fake_text)
+                    .unwrap_or_else(|| {
+                        panic!("fake plugin must list as quarantined, got {seeded:?}")
+                    });
+                assert!(seeded_slot < QUARANTINE_VISIBLE_ROWS);
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                let clear_action = format!("plugin_manager.quarantine_clear.{seeded_slot}");
+                let clear = harness
+                    .find_button_by_action(&clear_action)
+                    .expect("CLEAR button must paint on the quarantined row");
+                let _ = harness.click_button(clear);
+
+                assert_eq!(harness.app().transport_feedback.get(), None);
+                assert_eq!(
+                    harness.app().status.get(),
+                    "PLUGIN QUARANTINE CLEARED · QuarantinedFake"
+                );
+                let after = parse_quarantined_plugins(&core.installed_plugin_catalog_json());
+                assert!(
+                    !after.iter().any(|entry| entry.path == fake_text),
+                    "the cleared plugin must leave the quarantine list: {after:?}"
+                );
+
+                let _ = harness.refresh();
+                assert!(
+                    harness.find_button_by_action(&clear_action).is_none()
+                        || !parse_quarantined_plugins(&core.installed_plugin_catalog_json())
+                            .iter()
+                            .any(|entry| entry.path == fake_text),
+                    "the cleared row must not repaint as quarantined"
+                );
+
+                restore_env_var("HIRARI_PLUGIN_PATHS", previous_paths);
+                restore_env_var("HIRARI_PLUGIN_QUARANTINE_FILE", previous_quarantine);
+                let _ = std::fs::remove_dir_all(&directory);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn empty_manager_paints_no_relink_or_clear_actions() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert_eq!(
+                    parse_missing_plugins(&core.missing_plugins_json()),
+                    Some(Vec::new())
+                );
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.relink.0.0")
+                        .is_none(),
+                    "no missing rows may paint RELINK actions"
+                );
+                // Quarantine state is machine-global catalog data, so
+                // only assert the missing side here: a quarantined
+                // entry installed on the test machine would paint a
+                // legitimate CLEAR row.
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

@@ -1020,6 +1020,7 @@ impl HirariAmeApp {
         let audio_card = self.audio_settings_view();
         let mut inspector = self.clip_inspector_view();
         let plugin_strip = self.plugin_strip_view();
+        let plugin_manager_card = self.plugin_manager_card_view();
         let piano_selector = self.piano_selector_view();
         let arrange_timeline = self.timeline_view();
         let markers_card = self.markers_card_view();
@@ -1586,6 +1587,7 @@ impl HirariAmeApp {
                 } else {
                     page_views.push(synth_card);
                 }
+                page_views.push(plugin_manager_card);
             }
             "MASTER" => {
                 page_views.push(View::HStack(vec![
