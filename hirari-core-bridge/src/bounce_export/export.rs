@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
@@ -23,6 +23,11 @@ pub struct ExportJob {
     pub sample_rate: u32,
     pub normalize: bool,
     pub lufs_target: f32, // INDUSTRIAL: Added loudness target for professional delivery.
+    /// Lossy bitrate in kbps; only meaningful for MP3/AAC jobs. Missing
+    /// in older job JSON (serde default 0 = unset, rejected at enqueue
+    /// for lossy codecs, ignored for WAV/AIFF/FLAC).
+    #[serde(default)]
+    pub bitrate_kbps: u16,
 }
 impl ExportJob {
     pub fn validate(&self) -> bool {
@@ -43,6 +48,11 @@ impl ExportJob {
         preset: &str,
     ) -> Option<Self> {
         let lufs_target = broadcast_lufs_target(preset)?;
+        let bitrate_kbps = match codec {
+            Codec::MP3 => 320,
+            Codec::AAC => 256,
+            _ => 0,
+        };
         let job = Self {
             name: name.trim().to_owned(),
             codec,
@@ -50,6 +60,7 @@ impl ExportJob {
             sample_rate,
             normalize: true,
             lufs_target,
+            bitrate_kbps,
         };
         job.validate().then_some(job)
     }
@@ -64,9 +75,22 @@ pub fn broadcast_lufs_target(preset: &str) -> Option<f32> {
     }
 }
 
+/// Post-bounce encode pending for the front async queue job: the engine
+/// rendered `scratch_wav` (PCM16 WAV, the only container the bounce
+/// worker publishes); the settle path encodes it to `final_path` with
+/// the job's codec and deletes the scratch. Set at job start, taken at
+/// settle; WAV jobs never set it.
+#[derive(Clone, Debug)]
+pub struct PendingQueueEncode {
+    pub job_name: String,
+    pub scratch_wav: PathBuf,
+    pub final_path: PathBuf,
+}
+
 pub struct ExportOrchestrator {
     pub jobs: Vec<ExportJob>,
     pub last_error: Option<String>,
+    pub pending_encode: Option<PendingQueueEncode>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

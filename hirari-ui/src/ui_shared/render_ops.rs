@@ -126,7 +126,62 @@ pub(crate) fn render_format_label(format: u32) -> &'static str {
         1 => "WAVE64 Float32",
         2 => "Float32 WAV",
         3 => "PCM24 WAV",
+        4 => "FLAC",
+        5 => "AIFF PCM16",
+        6 => "MP3 lossy",
+        7 => "AAC lossy",
         _ => "PCM16 WAV",
+    }
+}
+
+/// Queue codec + bit depth for one EXPORT-card format code. Codes
+/// 0-3 keep today's WAV mapping (16→PCM16, 3→24-bit, 2|1→32-bit);
+/// 4=FLAC, 5=AIFF, 6=MP3, 7=AAC all enqueue at PCM16 (their writers
+/// consume the PCM16 bounce scratch; lossy depth is irrelevant).
+pub(crate) fn queue_codec_for_render_format(format: u32) -> (&'static str, u32) {
+    match format {
+        3 => ("WAV", 24),
+        2 | 1 => ("WAV", 32),
+        4 => ("FLAC", 16),
+        5 => ("AIFF", 16),
+        6 => ("MP3", 16),
+        7 => ("AAC", 16),
+        _ => ("WAV", 16),
+    }
+}
+
+/// True for the formats only the export queue can encode today. The
+/// single-mix/cycle/stem bounce publishes WAV-family files only
+/// (engine formats 0-3 over `.wav` paths), so the card scopes
+/// FLAC/AIFF/MP3/AAC to the queue instead of half-wiring that path.
+pub(crate) fn is_queue_only_render_format(format: u32) -> bool {
+    matches!(format, 4 | 5 | 6 | 7)
+}
+
+/// True for MP3/AAC format codes (the bitrate selector's audience).
+pub(crate) fn is_lossy_render_format(format: u32) -> bool {
+    matches!(format, 6 | 7)
+}
+
+/// Bitrate choices offered for a lossy format code, all inside the
+/// core lossy writer's validated ranges (MP3's discrete kbps set;
+/// AAC 32..=512 kbps).
+pub(crate) fn lossy_bitrate_options(format: u32) -> &'static [u16] {
+    match format {
+        6 => &[320, 256, 192, 128],
+        7 => &[256, 192, 128, 64],
+        _ => &[],
+    }
+}
+
+/// Default lossy bitrate: MP3 320 kbps (the top of its validated set,
+/// transparent for a mixdown), AAC 256 kbps (the core quick-export
+/// default). Non-lossy formats carry no bitrate (0).
+pub(crate) fn default_lossy_bitrate(format: u32) -> u16 {
+    match format {
+        6 => 320,
+        7 => 256,
+        _ => 0,
     }
 }
 
@@ -135,4 +190,51 @@ pub(crate) fn render_tail_seconds(index: i32) -> f32 {
         .get(index.clamp(0, 5) as usize)
         .copied()
         .unwrap_or(2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_codec_mapping_keeps_wav_variants_and_adds_encoder_codecs() {
+        assert_eq!(queue_codec_for_render_format(0), ("WAV", 16));
+        assert_eq!(queue_codec_for_render_format(3), ("WAV", 24));
+        assert_eq!(queue_codec_for_render_format(2), ("WAV", 32));
+        assert_eq!(queue_codec_for_render_format(1), ("WAV", 32));
+        assert_eq!(queue_codec_for_render_format(4), ("FLAC", 16));
+        assert_eq!(queue_codec_for_render_format(5), ("AIFF", 16));
+        assert_eq!(queue_codec_for_render_format(6), ("MP3", 16));
+        assert_eq!(queue_codec_for_render_format(7), ("AAC", 16));
+        // Unknown codes fall back to PCM16 WAV (today's `_` arm).
+        assert_eq!(queue_codec_for_render_format(99), ("WAV", 16));
+    }
+
+    #[test]
+    fn lossy_bitrate_defaults_are_offered_and_in_range() {
+        assert_eq!(default_lossy_bitrate(6), 320);
+        assert_eq!(default_lossy_bitrate(7), 256);
+        assert_eq!(default_lossy_bitrate(0), 0);
+        assert!(lossy_bitrate_options(6).contains(&320));
+        assert!(lossy_bitrate_options(7).contains(&256));
+        assert!(lossy_bitrate_options(0).is_empty());
+        // MP3 options stay inside the core writer's discrete set;
+        // AAC options stay inside 32..=512.
+        for kbps in lossy_bitrate_options(6) {
+            assert!(matches!(
+                kbps,
+                32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128 | 160 | 192 | 224 | 256 | 320
+            ));
+        }
+        for kbps in lossy_bitrate_options(7) {
+            assert!((32..=512).contains(kbps));
+        }
+        assert!(is_lossy_render_format(6) && is_lossy_render_format(7));
+        assert!(!is_lossy_render_format(4) && !is_lossy_render_format(0));
+        assert!(is_queue_only_render_format(4));
+        assert!(is_queue_only_render_format(7));
+        assert!(!is_queue_only_render_format(3));
+        assert_eq!(render_format_label(4), "FLAC");
+        assert_eq!(render_format_label(6), "MP3 lossy");
+    }
 }

@@ -1,4 +1,170 @@
 impl HirariCore {
+    /// File extension for a queued codec's published output. WAV keeps
+    /// today's `.wav`; AAC publishes an MP4/m4a container (`.m4a`),
+    /// matching the lossy writer's `ipod` muxer.
+    fn export_queue_codec_extension(codec: &crate::export::Codec) -> &'static str {
+        match codec {
+            crate::export::Codec::WAV => "wav",
+            crate::export::Codec::AIFF => "aiff",
+            crate::export::Codec::FLAC => "flac",
+            crate::export::Codec::MP3 => "mp3",
+            crate::export::Codec::AAC => "m4a",
+        }
+    }
+
+    /// FFmpeg presence probe, the same `-version` spawn the lossy
+    /// writer tests use. Symphonia decodes but never encodes, so every
+    /// non-PCM codec here is ffmpeg-backed.
+    fn export_queue_ffmpeg_available() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok()
+    }
+
+    /// Pure ffmpeg gate decision (test seam: callers pass presence in).
+    /// Returns the failure code/message when the codec needs ffmpeg and
+    /// it is absent; AIFF (native PCM writer) and WAV never gate.
+    fn export_queue_ffmpeg_gate(
+        codec: &crate::export::Codec,
+        ffmpeg_present: bool,
+    ) -> Option<(&'static str, String)> {
+        let needs_ffmpeg = matches!(
+            codec,
+            crate::export::Codec::FLAC | crate::export::Codec::MP3 | crate::export::Codec::AAC
+        );
+        if needs_ffmpeg && !ffmpeg_present {
+            Some((
+                "ffmpeg_unavailable",
+                format!(
+                    "ffmpeg is required to encode {codec:?} export queue jobs; install ffmpeg and retry"
+                ),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Production gate: short-circuits without spawning ffmpeg for
+    /// codecs that never need it (WAV starts stay off the process
+    /// table — the UI poll must not block on a probe).
+    fn export_queue_ffmpeg_gate_for(
+        codec: &crate::export::Codec,
+    ) -> Option<(&'static str, String)> {
+        if !matches!(
+            codec,
+            crate::export::Codec::FLAC | crate::export::Codec::MP3 | crate::export::Codec::AAC
+        ) {
+            return None;
+        }
+        Self::export_queue_ffmpeg_gate(codec, Self::export_queue_ffmpeg_available())
+    }
+
+    /// Unique PCM16 scratch WAV in the output folder for one non-WAV
+    /// job's bounce. Hidden (dot-prefixed) so a queue run directory
+    /// listing never mistakes it for a published job file.
+    fn export_queue_scratch_path(output: &std::path::Path) -> std::path::PathBuf {
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        );
+        let mut candidate = output.join(format!(".hirari-queue-{nonce}.wav"));
+        let mut suffix = 2usize;
+        while candidate.exists() {
+            candidate = output.join(format!(".hirari-queue-{nonce}_{suffix}.wav"));
+            suffix += 1;
+        }
+        candidate
+    }
+
+    /// Encodes one rendered scratch WAV to the job codec's final path
+    /// through the existing writers: AIFF-PCM16 natively, FLAC and
+    /// MP3/AAC through ffmpeg. The decoded rate/channels are the
+    /// bounce's truth (the UI job rate is a rounded claim). Lossy
+    /// bitrate validity is re-checked by the lossy writer itself.
+    fn encode_export_queue_render(
+        job: &crate::export::ExportJob,
+        scratch_wav: &std::path::Path,
+        final_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let (samples, sample_rate, channels, _) =
+            crate::preview_audio_runtime::decode_audio_channels(scratch_wav).map_err(|error| {
+                format!("could not decode rendered WAV for {:?} export: {error}", job.codec)
+            })?;
+        let sample_rate = sample_rate.round() as u32;
+        let channels = u16::try_from(channels).map_err(|_| {
+            format!("rendered WAV channel count is unsupported for {:?} export", job.codec)
+        })?;
+        if !(8_000..=384_000).contains(&sample_rate) || channels == 0 {
+            return Err(format!(
+                "rendered WAV format is unsupported for {:?} export",
+                job.codec
+            ));
+        }
+        let prepared = if job.normalize {
+            crate::export::prepare_loudness_normalized_export_buffer(
+                &samples,
+                job.bit_depth,
+                sample_rate,
+                channels,
+                job.lufs_target,
+                false,
+            )
+        } else {
+            crate::export::prepare_export_buffer(&samples, job.bit_depth, false, false)
+        }
+        .map_err(|error| format!("{:?} export preparation failed: {error:?}", job.codec))?;
+        match job.codec {
+            crate::export::Codec::WAV => Err("WAV queue jobs do not encode".into()),
+            crate::export::Codec::AIFF => {
+                crate::export::write_aiff_pcm16(final_path, &prepared, sample_rate, channels)
+                    .map_err(|error| format!("AIFF encoding failed: {error:?}"))
+            }
+            crate::export::Codec::FLAC => {
+                crate::export::export_interleaved_buffer_to_flac(
+                    final_path,
+                    &prepared,
+                    sample_rate,
+                    channels,
+                    true,
+                )
+                .map_err(|error| format!("ffmpeg FLAC encoding failed: {error:?}"))
+            }
+            crate::export::Codec::MP3 | crate::export::Codec::AAC => {
+                let lossy_codec = if matches!(job.codec, crate::export::Codec::MP3) {
+                    crate::export::LossyAudioCodec::Mp3
+                } else {
+                    crate::export::LossyAudioCodec::Aac
+                };
+                let settings = crate::export::LossyExportSettings {
+                    bit_rate_kbps: job.bitrate_kbps,
+                    high_quality: true,
+                    metadata: None,
+                };
+                if !settings.validate(lossy_codec) {
+                    return Err(format!(
+                        "invalid {:?} bitrate {} kbps for export queue job",
+                        job.codec, job.bitrate_kbps
+                    ));
+                }
+                crate::export::export_interleaved_buffer_to_lossy(
+                    final_path,
+                    &prepared,
+                    sample_rate,
+                    channels,
+                    lossy_codec,
+                    &settings,
+                    true,
+                )
+                .map_err(|error| format!("ffmpeg {:?} encoding failed: {error:?}", job.codec))
+            }
+        }
+    }
+
     pub fn enqueue_export_job_json(&self, job_json: &str) -> String {
         let Ok(job) = serde_json::from_str::<crate::export::ExportJob>(job_json) else {
             return r#"{"ok":false,"code":"invalid_export_job","retryable":false}"#.into();
@@ -18,9 +184,12 @@ impl HirariCore {
         serde_json::json!({"ok":true,"jobs":queue.jobs,"last_error":queue.last_error}).to_string()
     }
 
-    /// Runs queued WAV jobs through the native project bounce graph. Formats
-    /// that require an external encoder fail explicitly instead of consuming
-    /// the queue as if delivery succeeded.
+    /// Runs queued jobs through the native project bounce graph. WAV
+    /// jobs keep the historical direct bounce; AIFF/FLAC/MP3/AAC jobs
+    /// bounce to a PCM16 scratch WAV and encode through the existing
+    /// writers to a codec-extension final path. When ffmpeg is absent
+    /// an ffmpeg-backed job fails explicitly (naming ffmpeg) instead of
+    /// falling back to WAV or reporting fake success.
     pub fn execute_export_queue_json(&self, output_dir: &str) -> String {
         let output = std::path::Path::new(output_dir);
         if output.as_os_str().is_empty() || !output.is_dir() {
@@ -41,10 +210,6 @@ impl HirariCore {
         let mut completed = Vec::new();
         let mut completed_count = 0usize;
         for job in jobs {
-            if !matches!(job.codec, crate::export::Codec::WAV) {
-                queue.last_error = Some("external encoder required for requested codec".into());
-                return serde_json::json!({"ok":false,"code":"external_encoder_required","completed":completed}).to_string();
-            }
             let safe: String = job
                 .name
                 .chars()
@@ -59,6 +224,41 @@ impl HirariCore {
             if safe.is_empty() {
                 queue.last_error = Some("invalid export filename".into());
                 return serde_json::json!({"ok":false,"code":"invalid_export_filename","completed":completed}).to_string();
+            }
+            if !matches!(job.codec, crate::export::Codec::WAV) {
+                // Non-WAV: gate ffmpeg before spending a bounce, then
+                // bounce to scratch and encode to the codec path.
+                if let Some((code, message)) = Self::export_queue_ffmpeg_gate_for(&job.codec) {
+                    queue.last_error = Some(message.clone());
+                    return serde_json::json!({"ok":false,"code":code,"error":message,"completed":completed}).to_string();
+                }
+                let extension = Self::export_queue_codec_extension(&job.codec);
+                let mut path = output.join(format!("{safe}.{extension}"));
+                let mut suffix = 2usize;
+                while path.exists()
+                    || completed
+                        .iter()
+                        .any(|item: &String| item == path.to_string_lossy().as_ref())
+                {
+                    path = output.join(format!("{safe}_{suffix}.{extension}"));
+                    suffix += 1;
+                }
+                let scratch = Self::export_queue_scratch_path(output);
+                if !engine.bounce_project(scratch.to_string_lossy().as_ref(), 0) {
+                    let _ = std::fs::remove_file(&scratch);
+                    queue.last_error = Some(format!("native bounce failed for {}", job.name));
+                    return serde_json::json!({"ok":false,"code":"bounce_failed","completed":completed}).to_string();
+                }
+                if let Err(message) = Self::encode_export_queue_render(&job, &scratch, &path) {
+                    let _ = std::fs::remove_file(&scratch);
+                    let _ = std::fs::remove_file(&path);
+                    queue.last_error = Some(message.clone());
+                    return serde_json::json!({"ok":false,"code":"encode_failed","error":message,"completed":completed}).to_string();
+                }
+                let _ = std::fs::remove_file(&scratch);
+                completed.push(path.to_string_lossy().to_string());
+                completed_count += 1;
+                continue;
             }
             // Never overwrite an existing render or collide two jobs with the
             // same display name.  The queue remains transactional: completed
@@ -93,6 +293,7 @@ impl HirariCore {
     fn export_queue_destination_path(
         output: &std::path::Path,
         job_name: &str,
+        extension: &str,
     ) -> Result<std::path::PathBuf, (&'static str, String)> {
         let safe: String = job_name
             .chars()
@@ -107,10 +308,10 @@ impl HirariCore {
         if safe.is_empty() {
             return Err(("invalid_export_filename", "invalid export filename".into()));
         }
-        let mut path = output.join(format!("{safe}.wav"));
+        let mut path = output.join(format!("{safe}.{extension}"));
         let mut suffix = 2usize;
         while path.exists() {
-            path = output.join(format!("{safe}_{suffix}.wav"));
+            path = output.join(format!("{safe}_{suffix}.{extension}"));
             suffix += 1;
         }
         Ok(path)
@@ -164,26 +365,48 @@ impl HirariCore {
             .to_string();
         }
         // Short lock: peek the front job and resolve its destination.
-        let (job, destination, queued) = {
+        // Non-WAV jobs bounce to a PCM16 scratch WAV (the bounce worker
+        // only publishes WAV containers); `pending_encode` carries the
+        // scratch + codec final path to the settle in
+        // `finish_export_queue_job_json`, which encodes post-bounce.
+        let (job, destination, bounce_destination, queued) = {
             let Ok(mut queue) = self.export_queue.lock() else {
                 return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
             };
             let Some(job) = queue.jobs.first().cloned() else {
                 return serde_json::json!({"ok":true,"started":false,"queued":0}).to_string();
             };
-            if !matches!(job.codec, crate::export::Codec::WAV) {
-                queue.last_error = Some("external encoder required for requested codec".into());
+            // Pre-bounce ffmpeg gate: an absent encoder fails the run
+            // here (job stays queued, run stops) instead of rendering
+            // a whole mix that cannot be encoded.
+            if let Some((code, message)) = Self::export_queue_ffmpeg_gate_for(&job.codec) {
+                queue.last_error = Some(message.clone());
                 return serde_json::json!({
                     "ok": false,
-                    "code": "external_encoder_required",
+                    "code": code,
+                    "error": message,
                     "queued": queue.jobs.len()
                 })
                 .to_string();
             }
-            match Self::export_queue_destination_path(output, &job.name) {
+            let extension = Self::export_queue_codec_extension(&job.codec);
+            match Self::export_queue_destination_path(output, &job.name, extension) {
                 Ok(destination) => {
                     let queued = queue.jobs.len();
-                    (job, destination, queued)
+                    let bounce_destination =
+                        if matches!(job.codec, crate::export::Codec::WAV) {
+                            queue.pending_encode = None;
+                            destination.clone()
+                        } else {
+                            let scratch = Self::export_queue_scratch_path(output);
+                            queue.pending_encode = Some(crate::export::PendingQueueEncode {
+                                job_name: job.name.clone(),
+                                scratch_wav: scratch.clone(),
+                                final_path: destination.clone(),
+                            });
+                            scratch
+                        };
+                    (job, destination, bounce_destination, queued)
                 }
                 Err((code, message)) => {
                     queue.last_error = Some(message);
@@ -199,17 +422,21 @@ impl HirariCore {
         // Same async machinery as the single-export path
         // (`queue_audio_export` → render worker): it re-validates the
         // destination and range, and the UI watches the bounce snapshot
-        // for settle/cancel exactly like a single mix export. The job's
-        // bit depth maps to the engine format selector numbering
-        // (16→0, 24→3, 32→2) — the sync executor above always used
-        // format 0, but the async path honors the queued job the way
-        // the EXPORT card's format selector does.
-        let format = match job.bit_depth {
-            24 => 3,
-            32 => 2,
-            _ => 0,
+        // for settle/cancel exactly like a single mix export. WAV jobs
+        // map bit depth to the engine format selector numbering
+        // (16→0, 24→3, 32→2) as before; non-WAV jobs always bounce
+        // PCM16 scratch (format 0) because their writers consume
+        // PCM16/float samples decoded from that scratch.
+        let format = if matches!(job.codec, crate::export::Codec::WAV) {
+            match job.bit_depth {
+                24 => 3,
+                32 => 2,
+                _ => 0,
+            }
+        } else {
+            0
         };
-        match self.queue_audio_export(&destination, format, None, 0.0) {
+        match self.queue_audio_export(&bounce_destination, format, None, 0.0) {
             Ok(()) => {
                 if let Ok(mut queue) = self.export_queue.lock() {
                     queue.last_error = None;
@@ -218,6 +445,7 @@ impl HirariCore {
                     "ok": true,
                     "started": true,
                     "name": job.name,
+                    "codec": format!("{:?}", job.codec),
                     "destination": destination.to_string_lossy(),
                     "format": format,
                     "queued": queued
@@ -227,6 +455,7 @@ impl HirariCore {
             Err(error) => {
                 let message = error.to_string();
                 if let Ok(mut queue) = self.export_queue.lock() {
+                    queue.pending_encode = None;
                     queue.last_error = Some(message.clone());
                 }
                 serde_json::json!({
@@ -253,6 +482,13 @@ impl HirariCore {
     /// (the supplied `error`, or a synthesized bounce-failure line).
     /// This is the one deliberate deviation from the sync executor's
     /// all-or-nothing transaction, which the CLI path keeps.
+    ///
+    /// Non-WAV jobs carry a `pending_encode` (scratch WAV + final codec
+    /// path) stashed at start. A `completed` settle encodes the scratch
+    /// to the final path (without holding the queue lock) before the
+    /// job leaves the queue; an encode failure drops the job like a
+    /// failed bounce and records `last_error` + `encode_failed`.
+    /// Failed/cancelled settles delete the scratch best-effort.
     pub fn finish_export_queue_job_json(
         &self,
         job_name: &str,
@@ -267,6 +503,105 @@ impl HirariCore {
             })
             .to_string();
         }
+        // Phase 1 (short lock): verify the front job and take its
+        // pending encode, if any. Encoding never holds the lock.
+        let (front_job, pending_encode, pending_cleanup) = {
+            let Ok(mut queue) = self.export_queue.lock() else {
+                return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
+            };
+            let Some(front) = queue.jobs.first() else {
+                return serde_json::json!({
+                    "ok": true,
+                    "removed": false,
+                    "outcome": outcome,
+                    "queued": 0
+                })
+                .to_string();
+            };
+            if front.name != job_name {
+                return serde_json::json!({
+                    "ok": true,
+                    "removed": false,
+                    "outcome": outcome,
+                    "queued": queue.jobs.len()
+                })
+                .to_string();
+            }
+            let front_job = front.clone();
+            let taken = if queue
+                .pending_encode
+                .as_ref()
+                .is_some_and(|pending| pending.job_name == job_name)
+            {
+                queue.pending_encode.take()
+            } else {
+                None
+            };
+            if outcome == "completed" {
+                (front_job, taken, None)
+            } else {
+                (front_job, None, taken)
+            }
+        };
+        if let Some(pending) = &pending_cleanup {
+            let _ = std::fs::remove_file(&pending.scratch_wav);
+        }
+        if outcome == "completed" {
+            if let Some(pending) = pending_encode {
+                let result = Self::encode_export_queue_render(
+                    &front_job,
+                    &pending.scratch_wav,
+                    &pending.final_path,
+                );
+                let _ = std::fs::remove_file(&pending.scratch_wav);
+                let Ok(mut queue) = self.export_queue.lock() else {
+                    return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
+                };
+                let removed = queue
+                    .jobs
+                    .first()
+                    .is_some_and(|front| front.name == job_name);
+                if !removed {
+                    return serde_json::json!({
+                        "ok": true,
+                        "removed": false,
+                        "outcome": outcome,
+                        "queued": queue.jobs.len()
+                    })
+                    .to_string();
+                }
+                queue.jobs.remove(0);
+                return match result {
+                    Ok(()) => {
+                        queue.last_error = None;
+                        serde_json::json!({
+                            "ok": true,
+                            "removed": true,
+                            "outcome": outcome,
+                            "queued": queue.jobs.len(),
+                            "destination": pending.final_path.to_string_lossy(),
+                            "encoded": true
+                        })
+                        .to_string()
+                    }
+                    Err(message) => {
+                        let _ = std::fs::remove_file(&pending.final_path);
+                        queue.last_error = Some(message.clone());
+                        serde_json::json!({
+                            "ok": true,
+                            "removed": true,
+                            "outcome": "failed",
+                            "code": "encode_failed",
+                            "error": message,
+                            "encode_failed": true,
+                            "queued": queue.jobs.len()
+                        })
+                        .to_string()
+                    }
+                };
+            }
+        }
+        // Normal settle: WAV completion, or failed/cancelled.
         let Ok(mut queue) = self.export_queue.lock() else {
             return r#"{"ok":false,"code":"export_queue_unavailable","retryable":true}"#.into();
         };
@@ -769,6 +1104,10 @@ mod export_queue_async_tests {
     }
 
     fn job(name: &str, codec: &str) -> String {
+        job_with_bitrate(name, codec, 0)
+    }
+
+    fn job_with_bitrate(name: &str, codec: &str, bitrate_kbps: u16) -> String {
         serde_json::json!({
             "name": name,
             "codec": codec,
@@ -776,8 +1115,35 @@ mod export_queue_async_tests {
             "sample_rate": 48000,
             "normalize": false,
             "lufs_target": -23.0,
+            "bitrate_kbps": bitrate_kbps,
         })
         .to_string()
+    }
+
+    fn enqueue_with_bitrate(core: &HirariCore, name: &str, codec: &str, bitrate_kbps: u16) {
+        let response: serde_json::Value = serde_json::from_str(
+            &core.enqueue_export_job_json(&job_with_bitrate(name, codec, bitrate_kbps)),
+        )
+        .unwrap();
+        assert_eq!(response["ok"], true, "enqueue {name}: {response}");
+    }
+
+    fn wait_for_bounce_done(core: &HirariCore) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !core
+            .get_bounce_status()
+            .is_some_and(|(state, _)| state == 3)
+        {
+            assert!(std::time::Instant::now() < deadline, "bounce never completed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn decode_file(path: &std::path::Path) -> (Vec<f32>, f64, u32) {
+        let (samples, rate, channels, _) =
+            crate::preview_audio_runtime::decode_audio_channels(path)
+                .unwrap_or_else(|error| panic!("decode {}: {error}", path.display()));
+        (samples, rate, channels)
     }
 
     fn enqueue(core: &HirariCore, name: &str, codec: &str) {
@@ -916,7 +1282,24 @@ mod export_queue_async_tests {
     }
 
     #[test]
-    fn export_queue_start_next_rejects_non_wav_and_bad_directory() {
+    fn export_queue_ffmpeg_gate_decision_names_ffmpeg_only_when_absent() {
+        use crate::export::Codec;
+        // WAV and AIFF never need ffmpeg.
+        assert!(HirariCore::export_queue_ffmpeg_gate(&Codec::WAV, false).is_none());
+        assert!(HirariCore::export_queue_ffmpeg_gate(&Codec::AIFF, false).is_none());
+        // FLAC/MP3/AAC gate only when ffmpeg is absent, and the
+        // message names ffmpeg (never a silent WAV fallback).
+        for codec in [Codec::FLAC, Codec::MP3, Codec::AAC] {
+            assert!(HirariCore::export_queue_ffmpeg_gate(&codec, true).is_none());
+            let (code, message) = HirariCore::export_queue_ffmpeg_gate(&codec, false)
+                .expect("absent ffmpeg must gate ffmpeg-backed codecs");
+            assert_eq!(code, "ffmpeg_unavailable");
+            assert!(message.contains("ffmpeg"), "message must name ffmpeg: {message}");
+        }
+    }
+
+    #[test]
+    fn export_queue_start_next_rejects_bad_directory_and_gates_flac_without_ffmpeg() {
         let _guard = crate::tests::native_engine_test_guard();
         let core = core_with_project();
         let dir = queue_dir();
@@ -933,17 +1316,181 @@ mod export_queue_async_tests {
         let response: serde_json::Value =
             serde_json::from_str(&core.start_next_export_queue_job_json(&dir.to_string_lossy()))
                 .unwrap();
-        assert_eq!(response["ok"], false);
-        assert_eq!(response["code"], "external_encoder_required");
-        // Pre-start validation keeps the job queued and stamps the error.
-        assert_eq!(queued_names(&core), ["lossy-ish"]);
+        if HirariCore::export_queue_ffmpeg_available() {
+            // ffmpeg present: the FLAC job starts on the bounce worker
+            // with a .flac destination (bounce itself goes to scratch).
+            assert_eq!(response["ok"], true, "start: {response}");
+            assert_eq!(response["started"], true);
+            assert!(
+                response["destination"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(".flac"),
+                "FLAC destination: {response}"
+            );
+            assert_eq!(queued_names(&core), ["lossy-ish"]);
+            wait_for_bounce_done(&core);
+            let settled: serde_json::Value =
+                serde_json::from_str(&core.finish_export_queue_job_json("lossy-ish", "completed", None))
+                    .unwrap();
+            assert_eq!(settled["removed"], true, "settled: {settled}");
+            assert_eq!(settled["encoded"], true);
+            let produced = dir.join("lossy-ish.flac");
+            assert_eq!(&std::fs::read(&produced).unwrap()[0..4], b"fLaC");
+            let (samples, rate, channels) = decode_file(&produced);
+            assert!(!samples.is_empty() && rate > 0.0 && channels >= 1);
+            // Scratch WAV is gone: only the published FLAC remains.
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        } else {
+            assert_eq!(response["ok"], false);
+            assert_eq!(response["code"], "ffmpeg_unavailable");
+            assert!(
+                response["error"].as_str().unwrap().contains("ffmpeg"),
+                "gate feedback must name ffmpeg: {response}"
+            );
+            // Pre-start validation keeps the job queued and stamps the error.
+            assert_eq!(queued_names(&core), ["lossy-ish"]);
+            let snapshot: serde_json::Value =
+                serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+            assert!(
+                snapshot["last_error"].as_str().unwrap().contains("ffmpeg"),
+                "last_error must name ffmpeg: {snapshot}"
+            );
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_async_aiff_job_encodes_to_aiff_file() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        enqueue(&core, "aiff mix", "AIFF");
+
+        let response: serde_json::Value =
+            serde_json::from_str(&core.start_next_export_queue_job_json(&dir.to_string_lossy()))
+                .unwrap();
+        assert_eq!(response["ok"], true, "start: {response}");
+        assert_eq!(response["started"], true);
+        assert!(
+            response["destination"]
+                .as_str()
+                .unwrap()
+                .ends_with("aiff_mix.aiff"),
+            "AIFF destination: {response}"
+        );
+        wait_for_bounce_done(&core);
+        let settled: serde_json::Value =
+            serde_json::from_str(&core.finish_export_queue_job_json("aiff mix", "completed", None))
+                .unwrap();
+        assert_eq!(settled["removed"], true, "settled: {settled}");
+        assert_eq!(settled["encoded"], true);
+        let produced = dir.join("aiff_mix.aiff");
+        let bytes = std::fs::read(&produced).unwrap();
+        assert_eq!(&bytes[0..4], b"FORM");
+        assert_eq!(&bytes[8..12], b"AIFF");
+        assert_eq!(&bytes[12..16], b"COMM");
+        // PCM16 stereo COMM + an SSND chunk carrying the render. (The
+        // shared symphonia decode helper misprobes this writer's AIFF
+        // as RIFF; ffprobe reads the same file fine, so structural
+        // header checks are the assertion here.)
+        assert_eq!(u16::from_be_bytes([bytes[20], bytes[21]]), 2);
+        assert_eq!(u16::from_be_bytes([bytes[26], bytes[27]]), 16);
+        let ssnd = bytes.windows(4).position(|chunk| chunk == b"SSND").unwrap();
+        assert!(bytes.len() > ssnd + 16, "SSND must carry samples");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_async_mp3_job_encodes_to_mp3_file() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        enqueue_with_bitrate(&core, "mp3 mix", "MP3", 320);
+
+        let response: serde_json::Value =
+            serde_json::from_str(&core.start_next_export_queue_job_json(&dir.to_string_lossy()))
+                .unwrap();
+        if !HirariCore::export_queue_ffmpeg_available() {
+            assert_eq!(response["ok"], false);
+            assert_eq!(response["code"], "ffmpeg_unavailable");
+            assert_eq!(queued_names(&core), ["mp3 mix"]);
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        assert_eq!(response["ok"], true, "start: {response}");
+        assert!(
+            response["destination"]
+                .as_str()
+                .unwrap()
+                .ends_with("mp3_mix.mp3"),
+            "MP3 destination: {response}"
+        );
+        wait_for_bounce_done(&core);
+        let settled: serde_json::Value =
+            serde_json::from_str(&core.finish_export_queue_job_json("mp3 mix", "completed", None))
+                .unwrap();
+        assert_eq!(settled["removed"], true, "settled: {settled}");
+        let produced = dir.join("mp3_mix.mp3");
+        let bytes = std::fs::read(&produced).unwrap();
+        assert!(bytes.len() > 100, "MP3 must contain encoded frames");
+        let (samples, rate, channels) = decode_file(&produced);
+        assert!(!samples.is_empty() && rate > 0.0 && channels >= 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_sync_aac_and_flac_jobs_encode_with_codec_extensions() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        enqueue_with_bitrate(&core, "aac mix", "AAC", 256);
+
+        let response: serde_json::Value =
+            serde_json::from_str(&core.execute_export_queue_json(&dir.to_string_lossy())).unwrap();
+        if !HirariCore::export_queue_ffmpeg_available() {
+            assert_eq!(response["ok"], false, "sync: {response}");
+            assert_eq!(response["code"], "ffmpeg_unavailable");
+            assert!(response["error"].as_str().unwrap().contains("ffmpeg"));
+            // Sync executor stays transactional: nothing drained.
+            assert_eq!(queued_names(&core), ["aac mix"]);
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        assert_eq!(response["ok"], true, "sync: {response}");
+        let completed = response["completed"].as_array().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert!(
+            completed[0].as_str().unwrap().ends_with("aac_mix.m4a"),
+            "AAC completion path: {response}"
+        );
+        let produced = dir.join("aac_mix.m4a");
+        let bytes = std::fs::read(&produced).unwrap();
+        assert_eq!(&bytes[4..8], b"ftyp");
+        let (samples, rate, channels) = decode_file(&produced);
+        assert!(!samples.is_empty() && rate > 0.0 && channels >= 1);
+        assert!(queued_names(&core).is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_queue_old_job_json_without_bitrate_defaults_and_lossy_rejects() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        // Legacy WAV job JSON (no bitrate_kbps) still enqueues.
+        enqueue(&core, "legacy wav", "WAV");
+        // MP3 with no bitrate (defaults to 0) is rejected at enqueue.
+        let response: serde_json::Value =
+            serde_json::from_str(&core.enqueue_export_job_json(&job("legacy mp3", "MP3"))).unwrap();
+        assert_eq!(response["ok"], false, "MP3 without bitrate: {response}");
+        assert_eq!(queued_names(&core), ["legacy wav"]);
         let snapshot: serde_json::Value =
             serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
-        assert_eq!(
-            snapshot["last_error"],
-            "external encoder required for requested codec"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(snapshot["jobs"][0]["bitrate_kbps"], 0);
     }
 }
 

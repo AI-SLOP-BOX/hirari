@@ -9,6 +9,7 @@ impl ExportOrchestrator {
         Self {
             jobs: Vec::new(),
             last_error: None,
+            pending_encode: None,
         }
     }
 
@@ -18,15 +19,30 @@ impl ExportOrchestrator {
         // Rust's safe memory management handles large export batches with
         // absolute bit-accuracy and zero-latency.
         // Rust's JobEngine ensures bit-accurate job distribution.
+        // MP3/AAC are accepted when their bitrate validates against the
+        // lossy writer's ranges; the ffmpeg-backed writers are gated at
+        // execution time (the queue reports ffmpeg absence explicitly).
+        let lossy_bitrate_valid = match job.codec {
+            Codec::MP3 => LossyExportSettings {
+                bit_rate_kbps: job.bitrate_kbps,
+                high_quality: true,
+                metadata: None,
+            }
+            .validate(LossyAudioCodec::Mp3),
+            Codec::AAC => LossyExportSettings {
+                bit_rate_kbps: job.bitrate_kbps,
+                high_quality: true,
+                metadata: None,
+            }
+            .validate(LossyAudioCodec::Aac),
+            _ => true,
+        };
         if job.name.trim().is_empty()
             || !(8_000..=384_000).contains(&job.sample_rate)
             || !matches!(job.bit_depth, 16 | 24 | 32)
-            // The queue has native writers for PCM WAV, AIFF-PCM16 and FLAC.
-            // Lossy codecs need an external encoder and are intentionally
-            // rejected here rather than failing asynchronously after queuing.
-            || matches!(job.codec, Codec::MP3 | Codec::AAC)
-            // AIFF is supported by the built-in writer only at PCM16.
-            || (matches!(job.codec, Codec::AIFF) && job.bit_depth != 16)
+            // AIFF and FLAC writers publish PCM16 only.
+            || (matches!(job.codec, Codec::AIFF | Codec::FLAC) && job.bit_depth != 16)
+            || !lossy_bitrate_valid
             || !job.lufs_target.is_finite()
         {
             self.last_error = Some("invalid export job".into());
@@ -58,13 +74,32 @@ impl ExportOrchestrator {
         let mut paths = Vec::with_capacity(self.jobs.len());
         let mut names = std::collections::HashSet::with_capacity(self.jobs.len());
         for (index, (job, samples)) in self.jobs.iter().zip(buffers).enumerate() {
-            if !matches!(job.codec, Codec::WAV | Codec::AIFF | Codec::FLAC)
-                || (matches!(job.codec, Codec::AIFF | Codec::FLAC) && job.bit_depth != 16)
+            let lossy_bitrate_valid = match job.codec {
+                Codec::MP3 => LossyExportSettings {
+                    bit_rate_kbps: job.bitrate_kbps,
+                    high_quality: true,
+                    metadata: None,
+                }
+                .validate(LossyAudioCodec::Mp3),
+                Codec::AAC => LossyExportSettings {
+                    bit_rate_kbps: job.bitrate_kbps,
+                    high_quality: true,
+                    metadata: None,
+                }
+                .validate(LossyAudioCodec::Aac),
+                _ => true,
+            };
+            let unsupported_codec = !matches!(
+                job.codec,
+                Codec::WAV | Codec::AIFF | Codec::FLAC | Codec::MP3 | Codec::AAC
+            ) || (matches!(job.codec, Codec::AIFF | Codec::FLAC) && job.bit_depth != 16)
+                || !lossy_bitrate_valid;
+            if unsupported_codec
                 || samples.is_empty()
                 || samples.iter().any(|sample| !sample.is_finite())
             {
                 self.last_error = Some(format!("export job {index} is invalid or unsupported"));
-                return Err(if !matches!(job.codec, Codec::WAV | Codec::AIFF | Codec::FLAC) {
+                return Err(if unsupported_codec {
                     WavExportError::UnsupportedFormat
                 } else if samples.is_empty() {
                     WavExportError::EmptyBuffer
@@ -75,7 +110,13 @@ impl ExportOrchestrator {
             let base = export_filename(&job.name);
             let mut name = base.clone();
             let mut suffix = 2usize;
-            let extension = match job.codec { Codec::AIFF => "aiff", Codec::FLAC => "flac", _ => "wav" };
+            let extension = match job.codec {
+                Codec::AIFF => "aiff",
+                Codec::FLAC => "flac",
+                Codec::MP3 => "mp3",
+                Codec::AAC => "m4a",
+                Codec::WAV => "wav",
+            };
             while !names.insert(name.clone()) || output_dir.join(format!("{name}.{extension}")).exists() {
                 name = format!("{base}_{suffix}");
                 suffix += 1;
@@ -109,6 +150,26 @@ impl ExportOrchestrator {
                 else { write_aiff_pcm16(path, &prepared, job.sample_rate, channels) }
             } else if matches!(job.codec, Codec::FLAC) {
                 export_interleaved_buffer_to_flac(path, &prepared, job.sample_rate, channels, true)
+            } else if matches!(job.codec, Codec::MP3 | Codec::AAC) {
+                let lossy_codec = if matches!(job.codec, Codec::MP3) {
+                    LossyAudioCodec::Mp3
+                } else {
+                    LossyAudioCodec::Aac
+                };
+                let settings = LossyExportSettings {
+                    bit_rate_kbps: job.bitrate_kbps,
+                    high_quality: true,
+                    metadata: None,
+                };
+                export_interleaved_buffer_to_lossy(
+                    path,
+                    &prepared,
+                    job.sample_rate,
+                    channels,
+                    lossy_codec,
+                    &settings,
+                    true,
+                )
             } else {
                 write_wav_pcm(path, &prepared, job.sample_rate, channels, job.bit_depth)
             };

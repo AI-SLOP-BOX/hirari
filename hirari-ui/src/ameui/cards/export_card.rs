@@ -4,9 +4,10 @@ impl HirariAmeApp {
     pub(crate) fn export_card_view(&self) -> View {
         let busy = self.audio_export_busy();
         let render_format = self.export_format.clone();
+        let format_code = render_format.get();
         let format = SelectView::new(
             render_format.get().to_string(),
-            [0, 3, 2, 1]
+            [0, 3, 2, 1, 4, 5, 6, 7]
                 .into_iter()
                 .map(|code| SelectOption::new(code.to_string(), render_format_label(code)))
                 .collect::<Vec<_>>(),
@@ -34,21 +35,34 @@ impl HirariAmeApp {
                 render_tail.set(index);
             }
         });
+        // FLAC/AIFF/MP3/AAC (codes 4-7) encode through the export
+        // queue only: the single-mix/cycle/stem bounce publishes
+        // WAV-family files (engine formats 0-3), so those buttons
+        // disable while an encoder format is selected instead of
+        // silently writing WAV. The queue caption below says so.
+        let queue_only_format =
+            crate::ui_shared::render_ops::is_queue_only_render_format(format_code);
+        let lossy_format = crate::ui_shared::render_ops::is_lossy_render_format(format_code);
+        let core_ptr = self
+            .core
+            .as_deref()
+            .map(|core| core as *const HirariCore as usize)
+            .unwrap_or(0);
         let render_button = ButtonView::new("Export mix…")
             .content(export_action("Mix…", "waveform"))
             .action_id("export.render")
             .primary()
-            .disabled(busy);
+            .disabled(busy || queue_only_format);
         let cycle_button = ButtonView::new("Export cycle…")
             .content(export_action("Cycle…", "loop"))
             .action_id("export.bounce_selection")
             .secondary()
-            .disabled(busy);
+            .disabled(busy || queue_only_format);
         let stems_button = ButtonView::new("Export stems…")
             .content(export_action("Stems…", "mixer"))
             .action_id("export.stems")
             .secondary()
-            .disabled(busy);
+            .disabled(busy || queue_only_format);
         let musicxml_pending = self.pending_musicxml.clone();
         let musicxml_busy = dialog_slot_pending(&musicxml_pending);
         let musicxml_save_dialog_open = self.save_dialog_open.clone();
@@ -83,10 +97,13 @@ impl HirariAmeApp {
                     .add_filter("MIDI file", &["mid", "midi"]);
                 store_dialog_handle(&midi_pending, dialog.save_file_handle());
             });
-        // Export queue: QUEUE MIX enqueues one WAV mixdown job (format
-        // bit depth + project rate, -23 LUFS target); RUN QUEUE picks a
-        // folder and the poll executes the queue transactionally.
+        // Export queue: QUEUE MIX enqueues one mixdown job in the
+        // selected format's codec (WAV variants today, plus FLAC /
+        // AIFF / MP3 / AAC; lossy jobs carry the bitrate selector's
+        // kbps) at project rate with a -23 LUFS target; RUN QUEUE
+        // picks a folder and the poll executes the queue.
         let queue_core = self.core.clone();
+        let queue_core_ptr = core_ptr;
         let queue_format = self.export_format.clone();
         let queue_rate = self.sample_rate.clone();
         let queue_count = self.export_queue_count.clone();
@@ -100,11 +117,8 @@ impl HirariAmeApp {
             .disabled(busy)
             .on_press(move |_| {
                 let Some(core) = &queue_core else { return };
-                let bit_depth = match queue_format.get() {
-                    3 => 24,
-                    2 | 1 => 32,
-                    _ => 16,
-                };
+                let (codec, bit_depth) =
+                    crate::ui_shared::render_ops::queue_codec_for_render_format(queue_format.get());
                 let sample_rate = match queue_rate.get().round() as u32 {
                     44_100 | 48_000 | 88_200 | 96_000 | 192_000 => queue_rate.get().round() as u32,
                     _ => 48_000,
@@ -123,14 +137,20 @@ impl HirariAmeApp {
                         })
                         .collect()
                 };
-                let job = serde_json::json!({
+                let mut job = serde_json::json!({
                     "name": format!("{base}-mix"),
-                    "codec": "WAV",
+                    "codec": codec,
                     "bit_depth": bit_depth,
                     "sample_rate": sample_rate,
                     "normalize": false,
                     "lufs_target": -23.0,
                 });
+                // Lossy jobs carry the bitrate selector's choice;
+                // WAV/AIFF/FLAC jobs keep today's exact job shape.
+                if crate::ui_shared::render_ops::is_lossy_render_format(queue_format.get()) {
+                    job["bitrate_kbps"] =
+                        serde_json::json!(queue_lossy_bitrate(queue_core_ptr, queue_format.get()));
+                }
                 let response: serde_json::Value =
                     serde_json::from_str(&core.enqueue_export_job_json(&job.to_string()))
                         .unwrap_or_default();
@@ -205,6 +225,32 @@ impl HirariAmeApp {
                         && !self.stem_export_active.get()
                         && self.render_in_place.borrow().is_none()),
             );
+        // Lossy bitrate selector, painted only for MP3/AAC (the card
+        // idiom: a caption + framed select beside its format row).
+        let bitrate_row = if lossy_format {
+            let kbps = queue_lossy_bitrate(core_ptr, format_code);
+            let bitrate_core_ptr = core_ptr;
+            let bitrate = SelectView::new(
+                kbps.to_string(),
+                crate::ui_shared::render_ops::lossy_bitrate_options(format_code)
+                    .iter()
+                    .map(|value| SelectOption::new(value.to_string(), format!("{value} kbps")))
+                    .collect::<Vec<_>>(),
+            )
+            .action_id("export.queue_bitrate")
+            .disabled(busy)
+            .on_change(move |value| {
+                if let Ok(kbps) = value.parse() {
+                    set_queue_lossy_bitrate(bitrate_core_ptr, kbps);
+                }
+            });
+            Some(View::HStack(vec![
+                View::Caption("Bitrate".to_owned()),
+                View::from(bitrate).frame(Some(96), None),
+            ]))
+        } else {
+            None
+        };
         let mut rows = vec![
             View::HStack(vec![icon("export"), View::Text("Export".to_owned())]),
             View::HStack(vec![
@@ -213,23 +259,31 @@ impl HirariAmeApp {
                 View::Caption("Mix / stem tail".to_owned()),
                 View::from(tail).frame(Some(88), None),
             ]),
-            View::HStack(vec![
-                render_button.into(),
-                cycle_button.into(),
-                stems_button.into(),
-                View::Spacer,
-                midi_button.into(),
-                musicxml_button.into(),
-                pause_button.into(),
-                resume_button.into(),
-                cancel_button.into(),
-            ]),
-            View::HStack(vec![
-                queue_button.into(),
-                queue_run_button.into(),
-                View::Caption(self.export_queue_readout.get()),
-            ]),
         ];
+        if let Some(bitrate_row) = bitrate_row {
+            rows.push(bitrate_row);
+        }
+        rows.push(View::HStack(vec![
+            render_button.into(),
+            cycle_button.into(),
+            stems_button.into(),
+            View::Spacer,
+            midi_button.into(),
+            musicxml_button.into(),
+            pause_button.into(),
+            resume_button.into(),
+            cancel_button.into(),
+        ]));
+        rows.push(View::HStack(vec![
+            queue_button.into(),
+            queue_run_button.into(),
+            View::Caption(self.export_queue_readout.get()),
+        ]));
+        if queue_only_format {
+            rows.push(View::Caption(
+                "FLAC / AIFF / MP3 / AAC encode through the export queue".to_owned(),
+            ));
+        }
         // Idle state has neither a render caption nor a destination:
         // omit both rows instead of spending two caption heights (and
         // their stack spacing) on empty text.
@@ -255,4 +309,101 @@ fn export_action(label: &str, glyph: &str) -> View {
         View::Text(label.to_owned()),
     ])
     .padding(7)
+}
+
+/// Lossy bitrate choice for the queue button, keyed by core identity
+/// (the app struct has no field for it and cards keep such prefs in
+/// thread-locals — see the pool card's snapshot cache). A stale key
+/// (new core) falls back to the format's default bitrate.
+thread_local! {
+    static QUEUE_LOSSY_BITRATE: std::cell::Cell<(usize, u16)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+fn queue_lossy_bitrate(core_ptr: usize, format: u32) -> u16 {
+    let options = crate::ui_shared::render_ops::lossy_bitrate_options(format);
+    if options.is_empty() {
+        return 0;
+    }
+    let (stored_ptr, stored) = QUEUE_LOSSY_BITRATE.with(|slot| slot.get());
+    if stored_ptr == core_ptr && options.contains(&stored) {
+        stored
+    } else {
+        crate::ui_shared::render_ops::default_lossy_bitrate(format)
+    }
+}
+
+fn set_queue_lossy_bitrate(core_ptr: usize, kbps: u16) {
+    QUEUE_LOSSY_BITRATE.with(|slot| slot.set((core_ptr, kbps)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_bitrate_defaults_and_validates_against_options() {
+        // Unknown core pointer: per-format defaults (MP3 320, AAC 256).
+        assert_eq!(queue_lossy_bitrate(usize::MAX - 1, 6), 320);
+        assert_eq!(queue_lossy_bitrate(usize::MAX - 1, 7), 256);
+        // Non-lossy formats carry no bitrate.
+        assert_eq!(queue_lossy_bitrate(usize::MAX - 1, 0), 0);
+        assert_eq!(queue_lossy_bitrate(usize::MAX - 1, 4), 0);
+        // A stored choice serves its own core/format only.
+        set_queue_lossy_bitrate(4242, 128);
+        assert_eq!(queue_lossy_bitrate(4242, 6), 128);
+        assert_eq!(queue_lossy_bitrate(4242, 7), 128);
+        assert_eq!(queue_lossy_bitrate(4243, 6), 320);
+        // An out-of-options stored value falls back to the default.
+        set_queue_lossy_bitrate(4242, 999);
+        assert_eq!(queue_lossy_bitrate(4242, 6), 320);
+    }
+
+    #[test]
+    fn export_card_queue_button_enqueues_selected_codec() {
+        // One fresh harness per format: switching formats changes the
+        // card's row structure (bitrate row / queue caption), which a
+        // single retained-layout harness cannot reconcile mid-test.
+        for (format, codec, bitrate) in [
+            (0u32, "WAV", None),
+            (4, "FLAC", None),
+            (6, "MP3", Some(320)),
+            (7, "AAC", Some(256)),
+        ] {
+            let context = ame_ui::app::StateContext::default();
+            let mut app = crate::ameui::create_app(&context, None, None);
+            let core = app.core.clone().expect("headless core must initialize");
+            app.show_genesis.set(false);
+            app.workspace_screen.set("PROJECT".to_owned());
+            app.export_format.set(format);
+            let mut harness = ame_ui::testing::UiTestHarness::new(
+                app,
+                ame_ui::app::Viewport {
+                    width: 1240,
+                    height: 1400,
+                },
+            )
+            .unwrap();
+            let button = harness
+                .find_button("Queue mix")
+                .expect("queue button must paint");
+            assert!(
+                harness.click_button(button).unwrap(),
+                "queue button must engage for {codec}"
+            );
+            let snapshot: serde_json::Value =
+                serde_json::from_str(&core.export_queue_snapshot_json()).unwrap();
+            let jobs = snapshot["jobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 1, "codec {codec}: {snapshot}");
+            assert_eq!(jobs[0]["codec"], codec, "snapshot: {snapshot}");
+            // Snapshot re-serializes the struct, so non-lossy jobs read
+            // back bitrate 0 (the UI enqueues no bitrate field for them).
+            let expected_bitrate = bitrate.unwrap_or(0);
+            assert_eq!(
+                jobs[0]["bitrate_kbps"], expected_bitrate,
+                "job: {}",
+                jobs[0]
+            );
+        }
+    }
 }

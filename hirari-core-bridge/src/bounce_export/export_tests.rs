@@ -271,6 +271,7 @@ mod tests {
             sample_rate: 48_000,
             normalize: false,
             lufs_target: -14.0,
+            bitrate_kbps: 0,
         });
         assert_eq!(orchestrator.jobs.len(), 1);
         assert!(orchestrator.last_error.is_none());
@@ -286,6 +287,7 @@ mod tests {
             sample_rate: 1,
             normalize: false,
             lufs_target: -14.0,
+            bitrate_kbps: 0,
         });
         assert!(orchestrator.jobs.is_empty());
         assert_eq!(orchestrator.last_error.as_deref(), Some("invalid export job"));
@@ -295,6 +297,8 @@ mod tests {
     #[test]
     fn rejects_queue_codecs_and_depths_without_connected_writers() {
         let mut orchestrator = ExportOrchestrator::new();
+        // MP3 without an in-range bitrate (0 = unset) is rejected at
+        // enqueue rather than failing asynchronously after queuing.
         orchestrator.add_job(ExportJob {
             name: "lossy-in-queue".into(),
             codec: Codec::MP3,
@@ -302,6 +306,7 @@ mod tests {
             sample_rate: 48_000,
             normalize: false,
             lufs_target: -14.0,
+            bitrate_kbps: 0,
         });
         orchestrator.add_job(ExportJob {
             name: "wide-aiff".into(),
@@ -310,9 +315,55 @@ mod tests {
             sample_rate: 48_000,
             normalize: false,
             lufs_target: -14.0,
+            bitrate_kbps: 0,
+        });
+        orchestrator.add_job(ExportJob {
+            name: "wide-flac".into(),
+            codec: Codec::FLAC,
+            bit_depth: 24,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 0,
         });
         assert!(orchestrator.jobs.is_empty());
         assert_eq!(orchestrator.last_error.as_deref(), Some("invalid export job"));
+    }
+
+    #[test]
+    fn accepts_lossy_queue_jobs_with_valid_bitrates() {
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator.add_job(ExportJob {
+            name: "mp3-in-queue".into(),
+            codec: Codec::MP3,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 320,
+        });
+        orchestrator.add_job(ExportJob {
+            name: "aac-in-queue".into(),
+            codec: Codec::AAC,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 256,
+        });
+        // 127 kbps is not an MP3-valid rate.
+        orchestrator.add_job(ExportJob {
+            name: "mp3-bad-bitrate".into(),
+            codec: Codec::MP3,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 127,
+        });
+        assert_eq!(orchestrator.jobs.len(), 2);
+        assert_eq!(orchestrator.jobs[0].bitrate_kbps, 320);
+        assert_eq!(orchestrator.jobs[1].bitrate_kbps, 256);
     }
 
     #[test]
@@ -387,6 +438,7 @@ mod tests {
             sample_rate: 48_000,
             normalize: true,
             lufs_target: -23.0,
+            bitrate_kbps: 0,
         });
         let paths = orchestrator
             .execute_jobs_with_buffers(&directory, &[source], 2)
@@ -460,6 +512,7 @@ mod tests {
             sample_rate: 44_100,
             normalize: false,
             lufs_target: -14.0,
+            bitrate_kbps: 0,
         });
         let paths = orchestrator
             .execute_jobs_with_buffers(&directory, &[vec![0.0, 0.25, -0.25, 0.0]], 1)
@@ -496,6 +549,7 @@ mod tests {
             sample_rate: 44_100,
             normalize: false,
             lufs_target: -14.0,
+            bitrate_kbps: 0,
         });
         let paths = orchestrator
             .execute_jobs_with_buffers(&directory, &[vec![0.0_f32; 4096]], 1)
@@ -505,6 +559,62 @@ mod tests {
             Some("flac")
         );
         assert_eq!(&fs::read(&paths[0]).unwrap()[0..4], b"fLaC");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn orchestrator_exports_mp3_and_aac_jobs_when_ffmpeg_is_available() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let directory =
+            std::env::temp_dir().join(format!("hirari-lossy-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let samples: Vec<f32> = (0..4_800)
+            .flat_map(|index| {
+                let value = ((index as f32 / 48_000.0) * 440.0 * std::f32::consts::TAU).sin() * 0.1;
+                [value, value]
+            })
+            .collect();
+        let mut orchestrator = ExportOrchestrator::new();
+        orchestrator.add_job(ExportJob {
+            name: "Mp3 Mix".into(),
+            codec: Codec::MP3,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 320,
+        });
+        orchestrator.add_job(ExportJob {
+            name: "Aac Mix".into(),
+            codec: Codec::AAC,
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -14.0,
+            bitrate_kbps: 256,
+        });
+        let paths = orchestrator
+            .execute_jobs_with_buffers(&directory, &[samples.clone(), samples], 2)
+            .unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[0].extension().and_then(|value| value.to_str()),
+            Some("mp3")
+        );
+        assert_eq!(
+            paths[1].extension().and_then(|value| value.to_str()),
+            Some("m4a")
+        );
+        assert!(fs::metadata(&paths[0]).unwrap().len() > 100);
+        let aac_bytes = fs::read(&paths[1]).unwrap();
+        assert_eq!(&aac_bytes[4..8], b"ftyp");
         let _ = fs::remove_dir_all(directory);
     }
 }
