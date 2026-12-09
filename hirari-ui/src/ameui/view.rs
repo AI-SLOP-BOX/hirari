@@ -259,6 +259,62 @@ fn native_menu_items(items: &[ame_ui::view::ContextMenuItem]) -> Vec<ame_ui::app
         .collect()
 }
 
+/// Pure status/feedback sentences for one successful engine note
+/// import (`report_note_import_result`). Controller counts come from
+/// the diagnostic's `controllers_written`, `dropped_out_of_range` and
+/// `dropped_lane_cap` fields (core `NoteImportReport`:
+/// `controllers_written` / `controllers_dropped_out_of_range` /
+/// `controllers_dropped_lane_cap`) and are appended ONLY when nonzero,
+/// so a zero-controller import (the MusicXML path) keeps the exact
+/// historical strings.
+fn note_import_status_text(
+    label: &str,
+    tracks: u64,
+    notes: u64,
+    tempo_events: u64,
+    controllers_written: u64,
+    controllers_dropped_out_of_range: u64,
+    controllers_dropped_lane_cap: u64,
+) -> (String, String) {
+    let mut controller_parts: Vec<String> = Vec::new();
+    if controllers_written > 0 {
+        controller_parts.push(if controllers_written == 1 {
+            "1 controller point".to_owned()
+        } else {
+            format!("{controllers_written} controller points")
+        });
+    }
+    if controllers_dropped_out_of_range > 0 {
+        controller_parts.push(format!(
+            "{controllers_dropped_out_of_range} dropped out of range"
+        ));
+    }
+    if controllers_dropped_lane_cap > 0 {
+        controller_parts.push(format!(
+            "{controllers_dropped_lane_cap} dropped over lane caps"
+        ));
+    }
+    let mut status = format!("{label} IMPORTED: {tracks} TRACK(S) · {notes} NOTE(S)");
+    for part in &controller_parts {
+        status.push_str(" · ");
+        status.push_str(part);
+    }
+    let feedback_core = if tempo_events > 0 {
+        format!(
+            "Imported {tracks} track(s), {notes} note(s) from {label}; \
+             the file's tempo map replaced the project tempo (one Undo restores it)"
+        )
+    } else {
+        format!("Imported {tracks} track(s), {notes} note(s) from {label}")
+    };
+    let feedback = if controller_parts.is_empty() {
+        format!("{feedback_core}.")
+    } else {
+        format!("{feedback_core}; {}.", controller_parts.join("; "))
+    };
+    (status, feedback)
+}
+
 impl HirariAmeApp {
     /// Claims the one-shot ticker slot: the first caller wins and
     /// every later claim fails (never reset). The periodic poll now
@@ -530,18 +586,30 @@ impl HirariAmeApp {
                 .get("tempo_events")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
+            let controllers_written = value
+                .get("controllers_written")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let controllers_dropped_out_of_range = value
+                .get("dropped_out_of_range")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let controllers_dropped_lane_cap = value
+                .get("dropped_lane_cap")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
             self.tracks.set(HirariAmeApp::read_arrange_tracks(core));
-            self.status.set(format!(
-                "{label} IMPORTED: {tracks} TRACK(S) · {notes} NOTE(S)"
-            ));
-            self.set_transport_feedback(if tempo_events > 0 {
-                format!(
-                    "Imported {tracks} track(s), {notes} note(s) from {label}; \
-                     the file's tempo map replaced the project tempo (one Undo restores it)."
-                )
-            } else {
-                format!("Imported {tracks} track(s), {notes} note(s) from {label}.")
-            });
+            let (status, feedback) = note_import_status_text(
+                label,
+                tracks,
+                notes,
+                tempo_events,
+                controllers_written,
+                controllers_dropped_out_of_range,
+                controllers_dropped_lane_cap,
+            );
+            self.status.set(status);
+            self.set_transport_feedback(feedback);
         } else {
             let message = value
                 .get("message")
@@ -2451,8 +2519,14 @@ impl HirariAmeApp {
     }
 
     /// Delete in automation mode: removes the selected automation
-    /// point from its lane in one undo transaction (mirrors the
-    /// toolbar DEL PT button over the direct core automation calls).
+    /// points (primary plus Shift-marquee extras, via
+    /// `effective_auto_points`) from the active lane in one undo
+    /// transaction (mirrors the toolbar DEL PT button over the direct
+    /// core automation calls). The selection is cleared after the
+    /// transaction attempt, on failure too — exactly the toolbar's
+    /// clear-on-attempt semantics; the early refusals above that
+    /// attempt (locked, no engine, empty/out-of-range selection)
+    /// leave it intact, also as on the toolbar.
     fn delete_selected_auto_point_keyboard(&self) {
         if self.arrange_locked.get() {
             self.set_transport_feedback("Arrange is locked".to_owned());
@@ -2462,10 +2536,11 @@ impl HirariAmeApp {
             self.set_transport_feedback("Automation edit FAILED".to_owned());
             return;
         };
-        let Some(index) = self.auto_point.get() else {
+        let effective = effective_auto_points(self.auto_point.get(), &self.auto_points.get());
+        if effective.is_empty() {
             self.set_transport_feedback("No automation point selected".to_owned());
             return;
-        };
+        }
         let tracks = self.tracks.get();
         let track_id = self.auto_track.get();
         let lane = self.auto_lane.get();
@@ -2474,7 +2549,7 @@ impl HirariAmeApp {
             return;
         };
         let mut plugin_lane: Option<(u32, u32)> = None;
-        let mut points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
+        let points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = match lane {
             0 => track.volume_automation.clone(),
             1 => track.pan_automation.clone(),
             lane_index => {
@@ -2487,11 +2562,17 @@ impl HirariAmeApp {
                 plugin_lane_data.points.clone()
             }
         };
-        if index >= points.len() {
+        let before_len = points.len();
+        let points: Vec<crate::ui_shared::arrange_model::AutomationPoint> = points
+            .into_iter()
+            .enumerate()
+            .filter(|(point_index, _)| !effective.contains(point_index))
+            .map(|(_, point)| point)
+            .collect();
+        if points.len() == before_len {
             self.set_transport_feedback("No automation point selected".to_owned());
             return;
         }
-        points.remove(index);
         // Round-13 F1 third path: pack through the shared curve-preserving
         // packer (identical to the toolbar DEL PT call), never flat 0.0.
         let native = crate::ui_shared::arrange_model::pack_automation_points(&points, |beat| {
@@ -2520,7 +2601,11 @@ impl HirariAmeApp {
                 }));
             });
         }
+        // Cleared after the transaction attempt, success or failure
+        // alike (toolbar DEL PT parity); the extras go with the
+        // primary so no stale index survives the shift.
         self.auto_point.set(None);
+        self.auto_points.set(Vec::new());
     }
 
     /// Ctrl+D in the arrangement: duplicates the primary selected
@@ -4923,6 +5008,71 @@ mod keyboard_shortcut_tests {
     }
 
     #[test]
+    fn delete_in_auto_mode_removes_group_selection_in_one_undo() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        let mut native = Vec::new();
+        for (beat, value, curve) in [
+            (0.0, 0.75, 0.5),
+            (2.0, 1.0, -0.25),
+            (4.0, 1.25, 0.25),
+            (6.0, 0.5, 0.0),
+        ] {
+            native.extend_from_slice(&[core.beats_to_samples(beat) as f64, value, curve]);
+        }
+        assert!(core.set_automation_data(track, 0, native));
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.auto_mode.set(true);
+        app.auto_track.set(track);
+        app.auto_lane.set(0);
+        app.auto_point.set(Some(0));
+        app.refresh_arrange_state(&core);
+        // refresh may reseat the point index semantics; re-arm the
+        // whole effective selection (primary + marquee extra).
+        app.auto_point.set(Some(0));
+        app.auto_points.set(vec![1]);
+        let before = app
+            .tracks
+            .get()
+            .iter()
+            .find(|item| item.id == track)
+            .map(|item| item.volume_automation.len())
+            .unwrap_or(0);
+        assert_eq!(before, 4);
+
+        assert!(press(&mut app, "Named(Delete)", KeyModifiers::default()));
+        let after: Vec<crate::ui_shared::arrange_model::AutomationPoint> =
+            HirariAmeApp::read_arrange_tracks(&core)
+                .iter()
+                .find(|item| item.id == track)
+                .map(|item| item.volume_automation.clone())
+                .unwrap_or_default();
+        assert_eq!(after.len(), 2, "both selected points must be deleted");
+        assert!((after[0].beat - 4.0).abs() < 0.01);
+        assert!((after[0].value - 1.25).abs() < 0.001);
+        assert!((after[1].beat - 6.0).abs() < 0.01);
+        assert!((after[1].value - 0.5).abs() < 0.001);
+        assert_eq!(app.auto_point.get(), None);
+        assert!(
+            app.auto_points.get().is_empty(),
+            "extras must clear with the primary, not go stale"
+        );
+        assert_eq!(app.status.get(), "AUTOMATION POINT DELETED");
+
+        // Both deletions undo in a single step.
+        core.undo();
+        let restored = HirariAmeApp::read_arrange_tracks(&core)
+            .iter()
+            .find(|item| item.id == track)
+            .map(|item| item.volume_automation.len())
+            .unwrap_or(0);
+        assert_eq!(restored, 4, "one undo must restore the whole group");
+    }
+
+    #[test]
     fn piano_clipboard_copy_cut_then_paste_at_playhead() {
         let (mut app, core, _track) = app_with_notes(&[60, 64, 72]);
         let primary = note_index(&app, 64);
@@ -5589,6 +5739,52 @@ mod menu_table_tests {
         app.arrange_locked.set(false);
 
         let _ = std::fs::remove_file(&mid_path);
+    }
+
+    #[test]
+    fn note_import_status_text_keeps_zero_controller_strings_and_appends_counts() {
+        // Zero controllers (the MusicXML path): byte-identical to the
+        // pre-controller status/feedback strings, tempo variant too.
+        assert_eq!(
+            note_import_status_text("MusicXML", 2, 10, 0, 0, 0, 0),
+            (
+                "MusicXML IMPORTED: 2 TRACK(S) · 10 NOTE(S)".to_owned(),
+                "Imported 2 track(s), 10 note(s) from MusicXML.".to_owned(),
+            )
+        );
+        assert_eq!(
+            note_import_status_text("MusicXML", 2, 10, 3, 0, 0, 0),
+            (
+                "MusicXML IMPORTED: 2 TRACK(S) · 10 NOTE(S)".to_owned(),
+                "Imported 2 track(s), 10 note(s) from MusicXML; \
+                 the file's tempo map replaced the project tempo (one Undo restores it)."
+                    .to_owned(),
+            )
+        );
+
+        // Written controllers and both drop counts append to both lines.
+        assert_eq!(
+            note_import_status_text("MIDI", 1, 4, 0, 12, 2, 3),
+            (
+                "MIDI IMPORTED: 1 TRACK(S) · 4 NOTE(S) · 12 controller points \
+                 · 2 dropped out of range · 3 dropped over lane caps"
+                    .to_owned(),
+                "Imported 1 track(s), 4 note(s) from MIDI; 12 controller points; \
+                 2 dropped out of range; 3 dropped over lane caps."
+                    .to_owned(),
+            )
+        );
+        // Drops alone (nothing written) still append, tempo clause kept.
+        assert_eq!(
+            note_import_status_text("MIDI", 1, 4, 1, 0, 0, 3),
+            (
+                "MIDI IMPORTED: 1 TRACK(S) · 4 NOTE(S) · 3 dropped over lane caps".to_owned(),
+                "Imported 1 track(s), 4 note(s) from MIDI; \
+                 the file's tempo map replaced the project tempo (one Undo restores it); \
+                 3 dropped over lane caps."
+                    .to_owned(),
+            )
+        );
     }
 
     #[test]
