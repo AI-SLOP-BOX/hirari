@@ -35,11 +35,12 @@ impl HirariAmeApp {
                 render_tail.set(index);
             }
         });
-        // FLAC/AIFF/MP3/AAC (codes 4-7) encode through the export
-        // queue only: the single-mix/cycle/stem bounce publishes
-        // WAV-family files (engine formats 0-3), so those buttons
-        // disable while an encoder format is selected instead of
-        // silently writing WAV. The queue caption below says so.
+        // FLAC/AIFF/MP3/AAC (codes 4-7): Mix/Cycle encode through the
+        // bounce-scratch + settle-encode path (polling_render), the
+        // queue encodes natively, but Stems still publishes WAV-family
+        // files only (engine formats 0-3), so Stems alone disables
+        // while an encoder format is selected. The caption below
+        // says so instead of silently writing WAV stems.
         let queue_only_format =
             crate::ui_shared::render_ops::is_queue_only_render_format(format_code);
         let lossy_format = crate::ui_shared::render_ops::is_lossy_render_format(format_code);
@@ -52,12 +53,12 @@ impl HirariAmeApp {
             .content(export_action("Mix…", "waveform"))
             .action_id("export.render")
             .primary()
-            .disabled(busy || queue_only_format);
+            .disabled(busy);
         let cycle_button = ButtonView::new("Export cycle…")
             .content(export_action("Cycle…", "loop"))
             .action_id("export.bounce_selection")
             .secondary()
-            .disabled(busy || queue_only_format);
+            .disabled(busy);
         let stems_button = ButtonView::new("Export stems…")
             .content(export_action("Stems…", "mixer"))
             .action_id("export.stems")
@@ -281,7 +282,7 @@ impl HirariAmeApp {
         ]));
         if queue_only_format {
             rows.push(View::Caption(
-                "FLAC / AIFF / MP3 / AAC encode through the export queue".to_owned(),
+                "Stems export WAV only — FLAC / AIFF / MP3 / AAC via Mix or the queue".to_owned(),
             ));
         }
         // Idle state has neither a render caption nor a destination:
@@ -320,7 +321,7 @@ thread_local! {
         const { std::cell::Cell::new((0, 0)) };
 }
 
-fn queue_lossy_bitrate(core_ptr: usize, format: u32) -> u16 {
+pub(crate) fn queue_lossy_bitrate(core_ptr: usize, format: u32) -> u16 {
     let options = crate::ui_shared::render_ops::lossy_bitrate_options(format);
     if options.is_empty() {
         return 0;

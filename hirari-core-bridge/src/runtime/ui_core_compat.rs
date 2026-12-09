@@ -165,6 +165,108 @@ impl HirariCore {
         }
     }
 
+    fn export_codec_from_name(name: &str) -> Option<crate::export::Codec> {
+        match name.to_ascii_uppercase().as_str() {
+            "WAV" => Some(crate::export::Codec::WAV),
+            "AIFF" => Some(crate::export::Codec::AIFF),
+            "FLAC" => Some(crate::export::Codec::FLAC),
+            "MP3" => Some(crate::export::Codec::MP3),
+            "AAC" => Some(crate::export::Codec::AAC),
+            _ => None,
+        }
+    }
+
+    /// Pre-bounce ffmpeg gate for the single Mix/Cycle export path
+    /// (the queue gates inside its start call). WAV/AIFF never probe;
+    /// FLAC/MP3/AAC fail explicitly naming ffmpeg instead of falling
+    /// back to WAV after a wasted bounce.
+    pub fn export_ffmpeg_gate_json(&self, codec: &str) -> String {
+        let Some(codec) = Self::export_codec_from_name(codec) else {
+            return serde_json::json!({
+                "ok": false, "code": "invalid_export_codec", "retryable": false,
+                "error": format!("unknown export codec {codec:?}")
+            })
+            .to_string();
+        };
+        match Self::export_queue_ffmpeg_gate_for(&codec) {
+            Some((code, message)) => serde_json::json!({
+                "ok": false, "code": code, "retryable": false, "error": message
+            })
+            .to_string(),
+            None => serde_json::json!({"ok": true, "codec": format!("{codec:?}")}).to_string(),
+        }
+    }
+
+    /// Encodes one single-export scratch WAV (rendered by the async
+    /// bounce at PCM16) to its final codec path through the same
+    /// writers the queue uses. The scratch file is consumed either
+    /// way; a failed encode also removes the partial final file.
+    /// WAV is rejected here: WAV singles bounce straight to their
+    /// destination and never reach this path.
+    pub fn encode_single_export_json(
+        &self,
+        codec: &str,
+        bitrate_kbps: u32,
+        scratch_wav: &str,
+        final_path: &str,
+    ) -> String {
+        let fail = |code: &str, error: String| {
+            serde_json::json!({"ok": false, "code": code, "retryable": false, "error": error})
+                .to_string()
+        };
+        let Some(codec) = Self::export_codec_from_name(codec) else {
+            return fail(
+                "invalid_export_codec",
+                format!("unknown export codec {codec:?}"),
+            );
+        };
+        if matches!(codec, crate::export::Codec::WAV) {
+            return fail(
+                "invalid_export_codec",
+                "WAV single exports bounce directly; encode_single_export is for FLAC/AIFF/MP3/AAC"
+                    .to_owned(),
+            );
+        }
+        if let Some((code, message)) = Self::export_queue_ffmpeg_gate_for(&codec) {
+            let _ = std::fs::remove_file(scratch_wav);
+            return fail(code, message);
+        }
+        let Ok(bitrate_kbps) = u16::try_from(bitrate_kbps) else {
+            let _ = std::fs::remove_file(scratch_wav);
+            return fail(
+                "invalid_export_bitrate",
+                format!("bitrate {bitrate_kbps} kbps is out of range"),
+            );
+        };
+        let job = crate::export::ExportJob {
+            name: std::path::Path::new(final_path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("export")
+                .to_owned(),
+            codec: codec.clone(),
+            bit_depth: 16,
+            sample_rate: 48_000,
+            normalize: false,
+            lufs_target: -23.0,
+            bitrate_kbps,
+        };
+        let scratch = std::path::Path::new(scratch_wav);
+        let target = std::path::Path::new(final_path);
+        let result = Self::encode_export_queue_render(&job, scratch, target);
+        let _ = std::fs::remove_file(scratch);
+        match result {
+            Ok(()) => serde_json::json!({
+                "ok": true, "codec": format!("{codec:?}"), "path": final_path
+            })
+            .to_string(),
+            Err(message) => {
+                let _ = std::fs::remove_file(target);
+                fail("encode_failed", message)
+            }
+        }
+    }
+
     pub fn enqueue_export_job_json(&self, job_json: &str) -> String {
         let Ok(job) = serde_json::from_str::<crate::export::ExportJob>(job_json) else {
             return r#"{"ok":false,"code":"invalid_export_job","retryable":false}"#.into();
@@ -1296,6 +1398,62 @@ mod export_queue_async_tests {
             assert_eq!(code, "ffmpeg_unavailable");
             assert!(message.contains("ffmpeg"), "message must name ffmpeg: {message}");
         }
+    }
+
+    #[test]
+    fn encode_single_export_encodes_flac_and_consumes_scratch() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = core_with_project();
+        let dir = queue_dir();
+        // Gate diagnostic: WAV never gates; FLAC gates only without ffmpeg.
+        let wav_gate: serde_json::Value =
+            serde_json::from_str(&core.export_ffmpeg_gate_json("WAV")).unwrap();
+        assert_eq!(wav_gate["ok"], true, "wav gate: {wav_gate}");
+        let bad_gate: serde_json::Value =
+            serde_json::from_str(&core.export_ffmpeg_gate_json("OGG")).unwrap();
+        assert_eq!(bad_gate["code"], "invalid_export_codec");
+        // Scratch render: 1s stereo sine at 48kHz as PCM16 WAV.
+        let scratch = dir.join("scratch.wav");
+        let samples: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                let v = 0.25
+                    * ((2.0 * std::f32::consts::PI * 440.0 * i as f32) / 48_000.0).sin();
+                [v, v]
+            })
+            .collect();
+        crate::export::write_wav_pcm16(&scratch, &samples, 48_000, 2).unwrap();
+        let target = dir.join("single.flac");
+        let response: serde_json::Value = serde_json::from_str(
+            &core.encode_single_export_json(
+                "FLAC",
+                0,
+                &scratch.to_string_lossy(),
+                &target.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        if HirariCore::export_queue_ffmpeg_available() {
+            assert_eq!(response["ok"], true, "encode: {response}");
+            assert_eq!(&std::fs::read(&target).unwrap()[0..4], b"fLaC");
+            let (decoded, rate, channels) = decode_file(&target);
+            assert!(!decoded.is_empty() && rate == 48_000.0 && channels == 2);
+            assert!(!scratch.exists(), "scratch must be consumed on success");
+        } else {
+            assert_eq!(response["code"], "ffmpeg_unavailable");
+            assert!(!target.exists());
+            assert!(!scratch.exists(), "scratch must be consumed on gate failure");
+        }
+        // WAV never reaches the encoder.
+        let wav_response: serde_json::Value = serde_json::from_str(
+            &core.encode_single_export_json(
+                "WAV",
+                0,
+                &scratch.to_string_lossy(),
+                &target.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wav_response["code"], "invalid_export_codec");
     }
 
     #[test]

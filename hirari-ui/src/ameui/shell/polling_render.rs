@@ -30,6 +30,31 @@ fn export_queue_run_with<R>(f: impl FnOnce(&mut Option<ExportQueueRun>) -> R) ->
     EXPORT_QUEUE_RUN.with(|slot| f(&mut slot.borrow_mut()))
 }
 
+/// Scratch WAV for one single (non-queue) FLAC/AIFF/MP3/AAC export:
+/// unique hidden file beside the chosen destination, mirroring the
+/// bridge queue's scratch naming. The bounce renders PCM16 here;
+/// the settle encodes it to the destination and consumes it.
+fn single_export_scratch_path(final_path: &std::path::Path) -> std::path::PathBuf {
+    let dir = final_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    );
+    let mut candidate = dir.join(format!(".hirari-single-{nonce}.wav"));
+    let mut suffix = 2usize;
+    while candidate.exists() {
+        candidate = dir.join(format!(".hirari-single-{nonce}_{suffix}.wav"));
+        suffix += 1;
+    }
+    candidate
+}
+
 /// What a queue settle decided, for the caption/advance logic in
 /// `poll_render`.
 struct ExportQueueSettled {
@@ -58,6 +83,53 @@ impl HirariAmeApp {
                 .is_some_and(|(state, _)| matches!(state, 1 | 2 | 6))
     }
 
+    /// Drops the in-flight single-export scratch file (failure /
+    /// cancel paths; the encode wrapper consumes it on settle).
+    fn remove_single_export_scratch(&self) {
+        if let Some(scratch) = self.audio_export_scratch.get() {
+            self.audio_export_scratch.set(None);
+            let _ = std::fs::remove_file(scratch);
+        }
+    }
+
+    /// Settle step for single Mix/Cycle exports in encoder formats
+    /// (4-7): encodes the bounce scratch WAV to the chosen
+    /// destination through the bridge writers. `Some(Err)` carries
+    /// the failure detail for the caption; `None` means "not a
+    /// single-codec export" (WAV singles and queue jobs keep their
+    /// existing settle paths) or a racing cancel (scratch removed,
+    /// caller captions the cancel).
+    fn finish_single_export_encode(&self, core: &HirariCore) -> Option<Result<(), String>> {
+        let scratch = self.audio_export_scratch.get()?;
+        self.audio_export_scratch.set(None);
+        let destination = self.audio_export_destination.get()?;
+        let format = render_format_for_extension(destination.extension()?.to_str()?)?;
+        let (codec, _) = single_export_codec(format)?;
+        if self.audio_export_cancelling.get() {
+            let _ = std::fs::remove_file(&scratch);
+            return None;
+        }
+        let core_ptr = core as *const HirariCore as usize;
+        let bitrate = crate::ameui::cards::queue_lossy_bitrate(core_ptr, format);
+        let response: serde_json::Value = serde_json::from_str(&core.encode_single_export_json(
+            codec,
+            u32::from(bitrate),
+            &scratch.to_string_lossy(),
+            &destination.to_string_lossy(),
+        ))
+        .unwrap_or_default();
+        if response["ok"].as_bool().unwrap_or(false) {
+            Some(Ok(()))
+        } else {
+            let detail = response["error"]
+                .as_str()
+                .or_else(|| response["code"].as_str())
+                .unwrap_or("encoding failed")
+                .to_owned();
+            Some(Err(detail))
+        }
+    }
+
     pub(in crate::ameui) fn choose_audio_export(&self, kind: AudioExportKind) {
         if self.project_load_request.get().is_some()
             || self.audio_export_busy()
@@ -70,6 +142,7 @@ impl HirariAmeApp {
         self.workspace_screen.set("PROJECT".to_owned());
         self.show_spotlight.set(false);
         self.audio_export_destination.set(None);
+        self.audio_export_scratch.set(None);
         self.audio_export_cancelling.set(false);
         if self.recording_active.get() || self.recording_processing.get() {
             self.render_caption
@@ -117,9 +190,18 @@ impl HirariAmeApp {
                 } else {
                     "mix"
                 };
+                // Encoder formats (4-7) name/filter by codec: the
+                // bounce renders a scratch WAV and the settle
+                // encodes it to this destination (see
+                // poll_audio_export_dialog).
+                let format_code = self.export_format.get();
+                let (extension, filter_label) = match single_export_codec(format_code) {
+                    Some((_, extension)) => (extension, render_format_label(format_code)),
+                    None => ("wav", "WAV audio"),
+                };
                 let handle = dialog
-                    .set_file_name(format!("{name}-{suffix}.wav"))
-                    .add_filter("WAV audio", &["wav"])
+                    .set_file_name(format!("{name}-{suffix}.{extension}"))
+                    .add_filter(filter_label, &[extension])
                     .save_file_handle();
                 store_dialog_handle(&slot, handle);
             }
@@ -150,7 +232,10 @@ impl HirariAmeApp {
             let mut destination = destination;
             if !matches!(request.kind, AudioExportKind::Stems) && destination.extension().is_none()
             {
-                destination.set_extension("wav");
+                let extension = single_export_codec(request.format)
+                    .map(|(_, extension)| extension)
+                    .unwrap_or("wav");
+                destination.set_extension(extension);
             }
             self.audio_export_destination.set(Some(destination.clone()));
             if self.recording_active.get() || self.recording_processing.get() {
@@ -162,9 +247,33 @@ impl HirariAmeApp {
                 self.start_stem_export(core, &destination, request.format, request.tail_seconds);
                 continue;
             }
+            // Encoder formats (4-7) bounce to a PCM16 scratch WAV
+            // (engine format 0); the settle encodes it to the chosen
+            // destination. ffmpeg gates BEFORE the bounce so an
+            // absent ffmpeg fails explicitly instead of after a
+            // wasted render (queue parity).
+            let (bounce_destination, bounce_format) = if let Some((codec, _)) =
+                single_export_codec(request.format)
+            {
+                let gate: serde_json::Value =
+                    serde_json::from_str(&core.export_ffmpeg_gate_json(codec)).unwrap_or_default();
+                if !gate["ok"].as_bool().unwrap_or(false) {
+                    let detail = gate["error"]
+                        .as_str()
+                        .or_else(|| gate["code"].as_str())
+                        .unwrap_or("ffmpeg is required for this export format");
+                    self.render_caption.set(format!("Export failed: {detail}"));
+                    continue;
+                }
+                let scratch = single_export_scratch_path(&destination);
+                self.audio_export_scratch.set(Some(scratch.clone()));
+                (scratch, 0)
+            } else {
+                (destination.clone(), request.format)
+            };
             match core.queue_audio_export(
-                &destination,
-                request.format,
+                &bounce_destination,
+                bounce_format,
                 request.range,
                 request.tail_seconds,
             ) {
@@ -517,6 +626,16 @@ impl HirariAmeApp {
                             settled.index, settled.total, settled.name
                         ));
                     }
+                } else if let Some(encoded) = self.finish_single_export_encode(&core) {
+                    // Single encoder-format export: the bounce just
+                    // finished into scratch; encode it to the chosen
+                    // destination now (consuming the scratch either
+                    // way) and caption from the encode outcome — a
+                    // failed encode is never reported as exported.
+                    match encoded {
+                        Ok(()) => self.render_caption.set("Audio exported".to_owned()),
+                        Err(detail) => self.render_caption.set(format!("Export failed: {detail}")),
+                    }
                 } else {
                     self.render_caption
                         .set(if self.audio_export_cancelling.get() {
@@ -553,6 +672,11 @@ impl HirariAmeApp {
                 };
                 self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
+                // A failed single-codec bounce leaves its scratch WAV
+                // behind (queue scratches are bridge-owned and this
+                // cell is None for queue jobs, so this is a no-op
+                // there).
+                self.remove_single_export_scratch();
                 // Queue failure: drop the failed job on the bridge,
                 // record the same message as its last_error, and stop
                 // the run with the remaining jobs still queued.
@@ -573,6 +697,7 @@ impl HirariAmeApp {
                 }
                 self.audio_export_active.set(false);
                 self.stem_export_active.set(false);
+                self.remove_single_export_scratch();
                 // Cancelled queue job: drop exactly that job on the
                 // bridge and stop the run; later jobs stay queued.
                 let _ = self.settle_export_queue_job(&core, "cancelled", None);

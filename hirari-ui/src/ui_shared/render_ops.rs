@@ -150,12 +150,38 @@ pub(crate) fn queue_codec_for_render_format(format: u32) -> (&'static str, u32) 
     }
 }
 
-/// True for the formats only the export queue can encode today. The
-/// single-mix/cycle/stem bounce publishes WAV-family files only
-/// (engine formats 0-3 over `.wav` paths), so the card scopes
-/// FLAC/AIFF/MP3/AAC to the queue instead of half-wiring that path.
+/// True for the formats the STEMS bounce cannot publish: stem
+/// renders go through the engine bounce (formats 0-3, WAV-family
+/// only), while single Mix/Cycle encode through the scratch+encode
+/// path in `polling_render` and the queue encodes natively. The card
+/// therefore disables Stems (only) for these codes.
 pub(crate) fn is_queue_only_render_format(format: u32) -> bool {
     matches!(format, 4 | 5 | 6 | 7)
+}
+
+/// Single Mix/Cycle export codec for formats 4-7: (core codec name,
+/// destination extension). `None` for the WAV-family codes 0-3,
+/// which bounce directly to their `.wav` destination.
+pub(crate) fn single_export_codec(format: u32) -> Option<(&'static str, &'static str)> {
+    match format {
+        4 => Some(("FLAC", "flac")),
+        5 => Some(("AIFF", "aiff")),
+        6 => Some(("MP3", "mp3")),
+        7 => Some(("AAC", "m4a")),
+        _ => None,
+    }
+}
+
+/// Inverse of `single_export_codec` by file extension (the settle
+/// path recovers the codec from the chosen destination name).
+pub(crate) fn render_format_for_extension(extension: &str) -> Option<u32> {
+    match extension.to_ascii_lowercase().as_str() {
+        "flac" => Some(4),
+        "aiff" => Some(5),
+        "mp3" => Some(6),
+        "m4a" | "aac" => Some(7),
+        _ => None,
+    }
 }
 
 /// True for MP3/AAC format codes (the bitrate selector's audience).
@@ -236,5 +262,22 @@ mod tests {
         assert!(!is_queue_only_render_format(3));
         assert_eq!(render_format_label(4), "FLAC");
         assert_eq!(render_format_label(6), "MP3 lossy");
+    }
+
+    #[test]
+    fn single_export_codec_round_trips_by_extension() {
+        assert_eq!(single_export_codec(4), Some(("FLAC", "flac")));
+        assert_eq!(single_export_codec(5), Some(("AIFF", "aiff")));
+        assert_eq!(single_export_codec(6), Some(("MP3", "mp3")));
+        assert_eq!(single_export_codec(7), Some(("AAC", "m4a")));
+        assert_eq!(single_export_codec(0), None);
+        assert_eq!(single_export_codec(3), None);
+        for format in [4, 5, 6, 7] {
+            let (_, ext) = single_export_codec(format).unwrap();
+            assert_eq!(render_format_for_extension(ext), Some(format));
+        }
+        assert_eq!(render_format_for_extension("FLAC"), Some(4));
+        assert_eq!(render_format_for_extension("aac"), Some(7));
+        assert_eq!(render_format_for_extension("wav"), None);
     }
 }

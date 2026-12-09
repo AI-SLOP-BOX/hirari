@@ -82,7 +82,8 @@ use crate::ui_shared::moufu_connection::{load_moufu_address, save_moufu_address}
 use crate::ui_shared::moufu_preview::{accept_moufu_version, linked_project_preview};
 use crate::ui_shared::plot_raster;
 use crate::ui_shared::render_ops::{
-    kick_stem, prepare_rejected, render_format_label, render_tail_seconds, stem_step, StemStep,
+    kick_stem, prepare_rejected, render_format_for_extension, render_format_label,
+    render_tail_seconds, single_export_codec, stem_step, StemStep,
 };
 use crate::ui_shared::template_starter::create_template_project;
 use hirari_core_bridge::project_contracts::MidiLearnMappingContract;
@@ -1478,6 +1479,10 @@ pub struct HirariAmeApp {
     backup_restore_progress: State<(u32, u32)>,
     audio_export_dialog_result: DialogSlot,
     audio_export_destination: State<Option<std::path::PathBuf>>,
+    /// Scratch WAV of an in-flight single (non-queue) FLAC/AIFF/MP3/
+    /// AAC export: the bounce renders here, then the settle encodes
+    /// it to `audio_export_destination`. Cleared at every settle.
+    audio_export_scratch: State<Option<std::path::PathBuf>>,
     audio_export_active: State<bool>,
     audio_export_cancelling: State<bool>,
     library_assets: State<Vec<LibraryAsset>>,
@@ -1945,6 +1950,7 @@ pub fn create_app(
         backup_restore_progress: context.state((0, 0)),
         audio_export_dialog_result: new_dialog_slot(),
         audio_export_destination: context.state(None),
+        audio_export_scratch: context.state(None),
         audio_export_active: context.state(false),
         audio_export_cancelling: context.state(false),
         library_assets: context.state(Vec::<LibraryAsset>::new()),

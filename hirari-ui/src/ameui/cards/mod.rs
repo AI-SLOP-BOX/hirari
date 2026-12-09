@@ -7,6 +7,7 @@ mod comping_card;
 mod control_room_card;
 mod diagnostics_card;
 mod export_card;
+pub(crate) use export_card::queue_lossy_bitrate;
 mod flex_card;
 mod history_card;
 mod markers_card;
