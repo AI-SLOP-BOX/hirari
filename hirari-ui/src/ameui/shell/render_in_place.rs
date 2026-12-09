@@ -53,6 +53,34 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Freeze tail choice (seconds beyond the project end captured into
+/// the frozen snapshot), keyed by core identity like the RIP options.
+/// Default index 2 = 2 s, the historical `FREEZE_TAIL_SECONDS`, so
+/// untouched freezes render exactly as before. Session-only.
+thread_local! {
+    static FREEZE_TAIL_INDEX: std::cell::RefCell<Option<(usize, u32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const FREEZE_DEFAULT_TAIL_INDEX: u32 = 2;
+
+fn freeze_tail_index_for(core_key: usize) -> u32 {
+    FREEZE_TAIL_INDEX.with(|slot| match slot.borrow().as_ref() {
+        Some((key, index)) if *key == core_key => *index,
+        _ => FREEZE_DEFAULT_TAIL_INDEX,
+    })
+}
+
+fn freeze_tail_seconds_for(core_key: usize) -> u64 {
+    render_tail_seconds(freeze_tail_index_for(core_key) as i32) as u64
+}
+
+fn cycle_freeze_tail_for(core_key: usize) -> u32 {
+    let next = (freeze_tail_index_for(core_key) + 1) % RIP_TAIL_LABELS.len() as u32;
+    FREEZE_TAIL_INDEX.with(|slot| *slot.borrow_mut() = Some((core_key, next)));
+    next
+}
+
 fn rip_options_for(core_key: usize) -> RenderInPlaceOptions {
     RIP_OPTIONS.with(|slot| match slot.borrow().as_ref() {
         Some((key, options)) if *key == core_key => *options,
@@ -108,6 +136,37 @@ fn rip_variant_text(options: RenderInPlaceOptions) -> String {
 }
 
 impl HirariAmeApp {
+    /// Freeze-tail cycler (inspector heading, beside the freeze
+    /// button): cycles the tail captured beyond the project end.
+    /// Thread-local per-core like the RIP options; the freeze start
+    /// reads the same selection.
+    pub(in crate::ameui) fn freeze_tail_view(&self) -> View {
+        let core_key = self.render_in_place_core_key();
+        let index = freeze_tail_index_for(core_key);
+        let disabled = self.core.is_none()
+            || self.playing.get()
+            || self.audio_export_busy()
+            || self.recording_active.get()
+            || self.recording_processing.get();
+        let feedback = self.transport_feedback.clone();
+        ButtonView::new(format!("Tail {}", rip_tail_label(index)))
+            .small()
+            .secondary()
+            .tooltip(
+                "Freeze tail captured beyond the project end (None, 1 s, 2 s, 5 s, 10 s, 30 s) — click to cycle",
+            )
+            .action_id("inspector.freeze_tail")
+            .disabled(disabled)
+            .on_press(move |_| {
+                let next = cycle_freeze_tail_for(core_key);
+                feedback.set(Some(format!(
+                    "Freeze tail: {}",
+                    rip_tail_label(next)
+                )));
+            })
+            .into()
+    }
+
     pub(in crate::ameui) fn toggle_track_freeze(&self, track_id: u32) {
         if self.project_transition_active() {
             return;
@@ -148,7 +207,11 @@ impl HirariAmeApp {
             }
             return;
         }
-        match core.start_track_freeze(track_id, self.project_path.borrow().clone()) {
+        match core.start_track_freeze(
+            track_id,
+            self.project_path.borrow().clone(),
+            freeze_tail_seconds_for(self.render_in_place_core_key()),
+        ) {
             Ok(()) => {
                 self.freeze_progress.set(0);
                 self.freeze_cancelling.set(false);
@@ -759,6 +822,22 @@ mod tests {
         assert_eq!(rip_options_for(key.wrapping_add(1)), RIP_DEFAULT_OPTIONS);
         clear_rip_options();
         assert_eq!(app.render_in_place_options(), RIP_DEFAULT_OPTIONS);
+    }
+
+    #[test]
+    fn freeze_tail_defaults_to_two_seconds_and_cycles() {
+        let key = 977_001usize;
+        // Default is the historical FREEZE_TAIL_SECONDS (2s).
+        assert_eq!(freeze_tail_index_for(key), FREEZE_DEFAULT_TAIL_INDEX);
+        assert_eq!(freeze_tail_seconds_for(key), 2);
+        assert_eq!(cycle_freeze_tail_for(key), 3);
+        assert_eq!(freeze_tail_seconds_for(key), 5);
+        assert_eq!(cycle_freeze_tail_for(key), 4);
+        assert_eq!(cycle_freeze_tail_for(key), 5);
+        assert_eq!(cycle_freeze_tail_for(key), 0);
+        assert_eq!(freeze_tail_seconds_for(key), 0);
+        // A different core key falls back to the default.
+        assert_eq!(freeze_tail_seconds_for(key.wrapping_add(1)), 2);
     }
 
     #[test]

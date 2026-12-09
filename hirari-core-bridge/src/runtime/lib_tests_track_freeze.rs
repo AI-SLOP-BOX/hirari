@@ -139,7 +139,7 @@ fn freeze_and_unfreeze_history_replay_the_original_audio_after_retirement() {
     let project = parent.join("Session.hirari").to_string_lossy().into_owned();
     let engine = core.engine_opt().unwrap().get_core();
     let depth = core.undo_depth();
-    core.start_track_freeze(track, Some(project)).unwrap();
+    core.start_track_freeze(track, Some(project), 2).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         if let Some(result) = core.poll_track_freeze() {
@@ -234,9 +234,9 @@ fn background_freeze_can_be_cancelled_before_it_publishes() {
     let project = parent.join("Session.hirari").to_string_lossy().into_owned();
     let engine = core.engine_opt().unwrap().get_core();
     let format = engine.freeze_format.lock();
-    core.start_track_freeze(track, Some(project.clone())).unwrap();
+    core.start_track_freeze(track, Some(project.clone()), 2).unwrap();
     assert_eq!(core.track_freeze_progress(), Some(0));
-    assert!(core.start_track_freeze(track, Some(project)).is_err());
+    assert!(core.start_track_freeze(track, Some(project), 2).is_err());
     assert!(core.cancel_track_freeze());
     drop(format);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -929,4 +929,48 @@ fn the_audio_block_copies_the_published_snapshot() {
         unsafe { crate::track_frozen_store::hirari_track_frozen_store_retained_count(frozen) },
         0
     );
+}
+
+#[test]
+fn freeze_tail_parameter_controls_snapshot_length() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let track = core.add_midi_track();
+    assert_ne!(track, 0);
+    core.set_midi_note(track, 69, 100, 0, 44_100);
+    let parent =
+        std::env::temp_dir().join(format!("hirari-freeze-tail-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    let engine = core.engine_opt().unwrap().get_core();
+    let frozen_frames = |track: u32| {
+        let session = crate::track_session::TrackSession::open(engine.host(), track).unwrap();
+        unsafe {
+            crate::track_frozen_store::hirari_track_frozen_store_total_samples(session.frozen())
+        }
+    };
+    let freeze_and_poll = |tail_seconds: u64| {
+        core.start_track_freeze(track, Some(project.clone()), tail_seconds)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(result) = core.poll_track_freeze() {
+                result.unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "freeze worker did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        frozen_frames(track)
+    };
+
+    // Zero tail: the snapshot ends exactly at the note/project end.
+    assert_eq!(freeze_and_poll(0), 44_100);
+    assert!(core.unfreeze_track(track));
+    // A 3s tail extends the snapshot by exactly 3 seconds of frames.
+    let rate = core.get_sample_rate() as u64;
+    assert!(rate > 0);
+    assert_eq!(freeze_and_poll(3), 44_100 + 3 * rate);
+    assert!(core.unfreeze_track(track));
+    std::fs::remove_dir_all(parent).unwrap();
 }

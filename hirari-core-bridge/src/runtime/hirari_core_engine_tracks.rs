@@ -317,7 +317,12 @@ impl HirariCore {
         let accepted = path.to_str().is_some_and(|path| {
             crate::track_freeze_host::edit_with_freeze_history(engine.get_core(), track_id, true, || unsafe {
                 crate::track_freeze_host::freeze_project_end_to_file(
-                    engine.get_core().host(), track_id, engine.get_sample_rate().round() as u32, path, None,
+                    engine.get_core().host(),
+                    track_id,
+                    engine.get_sample_rate().round() as u32,
+                    crate::track_freeze_host::FREEZE_TAIL_SECONDS,
+                    path,
+                    None,
                 )
             })
         });

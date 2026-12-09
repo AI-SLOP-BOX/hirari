@@ -15,8 +15,8 @@ use std::ffi::{c_void, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::audio_buffer_ops::{
     hirari_audio_buffer_storage_channels, hirari_audio_buffer_storage_clear,
@@ -28,15 +28,12 @@ use crate::audio_buffer_ops::{
 use crate::engine_block_host::FreezePlayback;
 use crate::region_store::hirari_region_store_project_end;
 use crate::track_frozen_store::{
-    capture_history_render, republish_history_audio, FrozenHistoryRender,
-    hirari_track_frozen_store_clear, hirari_track_frozen_store_is_frozen,
+    capture_history_render, hirari_track_frozen_store_clear, hirari_track_frozen_store_is_frozen,
     hirari_track_frozen_store_publish, hirari_track_frozen_store_retire,
-    hirari_track_frozen_store_set_path,
+    hirari_track_frozen_store_set_path, republish_history_audio, FrozenHistoryRender,
 };
 use crate::track_process::hirari_track_freeze_render;
-use crate::track_runtime::{
-    hirari_track_runtime_reset_for_offline_render, runtime,
-};
+use crate::track_runtime::{hirari_track_runtime_reset_for_offline_render, runtime};
 use crate::track_session::TrackSession;
 use crate::wav_decoder_compat::hirari_track_freeze_read_float32;
 
@@ -44,9 +41,10 @@ use crate::wav_decoder_compat::hirari_track_freeze_read_float32;
 /// this limit are about 512 MiB.
 pub const MAX_FREEZE_SAMPLES: u64 = 64 * 1024 * 1024;
 
-/// Processor tail captured beyond the last region when freezing to project
-/// end, so reverb/delay releases are flushed into the snapshot instead of
-/// being cut at the region boundary.
+/// Default processor tail captured beyond the last region when freezing
+/// to project end (the UI freeze-tail cycler's default), so reverb/delay
+/// releases are flushed into the snapshot instead of being cut at the
+/// region boundary. Callers may pass any tail up to the freeze length cap.
 pub const FREEZE_TAIL_SECONDS: u64 = 2;
 
 /// Frames per offline render block, so one freeze needs no more scratch than a
@@ -66,7 +64,12 @@ impl FreezeProgress {
 
     pub(crate) fn cancel(&self) -> bool {
         self.stage
-            .compare_exchange(Self::RUNNING, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                Self::RUNNING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
@@ -86,7 +89,12 @@ impl FreezeProgress {
     fn begin_publish(&self) -> bool {
         // Only one of cancellation and committing can win.
         self.stage
-            .compare_exchange(Self::RUNNING, Self::COMMITTING, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                Self::RUNNING,
+                Self::COMMITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 }
@@ -431,12 +439,19 @@ fn freeze_impl(
     let Some(_pin) = acquire(ops, host, track_id, true) else {
         return false;
     };
-    render_and_publish(host, track_id, FreezeLength::Samples(total_samples), sample_rate, artifact, None)
+    render_and_publish(
+        host,
+        track_id,
+        FreezeLength::Samples(total_samples),
+        sample_rate,
+        artifact,
+        None,
+    )
 }
 
 enum FreezeLength {
     Samples(u64),
-    ProjectEnd { block_size: u32 },
+    ProjectEnd { block_size: u32, tail_seconds: u64 },
 }
 
 fn render_and_publish(
@@ -452,14 +467,19 @@ fn render_and_publish(
     };
     let runtime = session.runtime();
     let track = session.track();
-    let expected_layout = progress.map(|_| unsafe { crate::layout_gather::project_layout_revision(host) });
+    let expected_layout =
+        progress.map(|_| unsafe { crate::layout_gather::project_layout_revision(host) });
     drop(session);
-    let Some(playback) = (unsafe { FreezePlayback::new(host, track, track_id, sample_rate) }) else {
+    let Some(playback) = (unsafe { FreezePlayback::new(host, track, track_id, sample_rate) })
+    else {
         return false;
     };
     let total_samples = match length {
         FreezeLength::Samples(samples) => samples,
-        FreezeLength::ProjectEnd { block_size } => {
+        FreezeLength::ProjectEnd {
+            block_size,
+            tail_seconds,
+        } => {
             let mut region_end = 0;
             if !unsafe { hirari_region_store_project_end(track, &mut region_end) } {
                 return false;
@@ -470,7 +490,7 @@ fn render_and_publish(
                 fallback
             } else {
                 end.max(fallback)
-                    .saturating_add(u64::from(sample_rate) * FREEZE_TAIL_SECONDS)
+                    .saturating_add(u64::from(sample_rate).saturating_mul(tail_seconds))
             }
         }
     };
@@ -490,7 +510,11 @@ fn render_and_publish(
             progress.is_none_or(|job| job.update(85 + (frames as u64 * 14 / total_samples) as u8))
         };
         let streamed = crate::export::write_freeze_audio(
-            Path::new(OsStr::from_bytes(path)), sample_rate, left, right, write_progress,
+            Path::new(OsStr::from_bytes(path)),
+            sample_rate,
+            left,
+            right,
+            write_progress,
         );
         if !streamed {
             return false;
@@ -503,7 +527,16 @@ fn render_and_publish(
         let _midi_edit = crate::midi_note_edit::MidiEditGateGuard::lock();
         playback.notes_are_current()
             && progress.is_none_or(FreezeProgress::begin_publish)
-            && publish(host, track_id, rendered, total_samples, sample_rate, cache_path, Some(track), expected_layout)
+            && publish(
+                host,
+                track_id,
+                rendered,
+                total_samples,
+                sample_rate,
+                cache_path,
+                Some(track),
+                expected_layout,
+            )
     };
     if published {
         return true;
@@ -529,6 +562,7 @@ fn freeze_to_project_end_impl(
     host: *mut c_void,
     track_id: u32,
     sample_rate: u32,
+    tail_seconds: u64,
     artifact: Option<Vec<u8>>,
     progress: Option<&FreezeProgress>,
 ) -> bool {
@@ -542,18 +576,41 @@ fn freeze_to_project_end_impl(
         return false;
     };
     let block_size = unsafe { block_size(host) };
-    render_and_publish(host, track_id, FreezeLength::ProjectEnd { block_size }, sample_rate, artifact, progress)
+    render_and_publish(
+        host,
+        track_id,
+        FreezeLength::ProjectEnd {
+            block_size,
+            tail_seconds,
+        },
+        sample_rate,
+        artifact,
+        progress,
+    )
 }
 
 /// `host` is a live engine on the control thread.
 pub(crate) unsafe fn freeze_project_end_to_file(
-    host: *mut c_void, track_id: u32, sample_rate: u32, path: &str, progress: Option<&FreezeProgress>,
+    host: *mut c_void,
+    track_id: u32,
+    sample_rate: u32,
+    tail_seconds: u64,
+    path: &str,
+    progress: Option<&FreezeProgress>,
 ) -> bool {
     let Some(artifact) = absolute_path(path.as_bytes()).filter(|_| !path.is_empty()) else {
         return false;
     };
     host_ops().is_some_and(|ops| {
-        freeze_to_project_end_impl(&ops, host, track_id, sample_rate, Some(artifact), progress)
+        freeze_to_project_end_impl(
+            &ops,
+            host,
+            track_id,
+            sample_rate,
+            tail_seconds,
+            Some(artifact),
+            progress,
+        )
     })
 }
 
@@ -568,14 +625,7 @@ fn freeze_to_file_impl(
     if path.is_empty() {
         return false;
     }
-    freeze_impl(
-        ops,
-        host,
-        track_id,
-        total_samples,
-        sample_rate,
-        Some(path),
-    )
+    freeze_impl(ops, host, track_id, total_samples, sample_rate, Some(path))
 }
 
 fn restore_from_file_impl(
@@ -597,12 +647,25 @@ fn restore_from_file_impl(
         return false;
     };
     decode_freeze(path, total_samples, sample_rate).is_some_and(|rendered| {
-        publish(host, track_id, rendered, total_samples, sample_rate, path, None, None)
+        publish(
+            host,
+            track_id,
+            rendered,
+            total_samples,
+            sample_rate,
+            path,
+            None,
+            None,
+        )
     })
 }
 
 fn decode_freeze(path: &[u8], total_samples: u64, sample_rate: u32) -> Option<RenderStorage> {
-    if path.is_empty() || sample_rate == 0 || total_samples == 0 || total_samples > MAX_FREEZE_SAMPLES {
+    if path.is_empty()
+        || sample_rate == 0
+        || total_samples == 0
+        || total_samples > MAX_FREEZE_SAMPLES
+    {
         return None;
     }
     // Restoring reads the exact published artifact rather than re-rendering the
@@ -654,9 +717,10 @@ struct FreezeHistoryState {
 
 impl FreezeHistoryState {
     fn cache_is_current(&self) -> bool {
-        self.render.path.is_empty() || self.cache_stamp.as_ref().is_some_and(|expected| {
-            FreezeCacheStamp::read(&self.render.path).as_ref() == Some(expected)
-        })
+        self.render.path.is_empty()
+            || self.cache_stamp.as_ref().is_some_and(|expected| {
+                FreezeCacheStamp::read(&self.render.path).as_ref() == Some(expected)
+            })
     }
 }
 
@@ -679,7 +743,8 @@ fn apply_freeze_history(
     }
     let hot = render.audio();
     let decoded = if hot.is_none() {
-        let Some(audio) = decode_freeze(&render.path, render.total_samples, render.sample_rate) else {
+        let Some(audio) = decode_freeze(&render.path, render.total_samples, render.sample_rate)
+        else {
             return false;
         };
         if !state.cache_is_current() {
@@ -699,7 +764,13 @@ fn apply_freeze_history(
         unsafe { republish_history_audio(session.frozen(), render, audio) }
     } else {
         decoded.is_some_and(|audio| {
-            publish_audio(&session, audio, render.total_samples, render.sample_rate, &render.path)
+            publish_audio(
+                &session,
+                audio,
+                render.total_samples,
+                render.sample_rate,
+                &render.path,
+            )
         })
     };
     if published {
@@ -739,11 +810,15 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
             render,
         }))
     };
-    let Some(before) = snapshot() else { return false };
+    let Some(before) = snapshot() else {
+        return false;
+    };
     if !edit() {
         return false;
     }
-    let Some(after) = snapshot() else { return false };
+    let Some(after) = snapshot() else {
+        return false;
+    };
     if before.is_none() && after.is_none() {
         return true;
     }
@@ -753,14 +828,23 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
         // History belongs to this engine. Do not block on the format lock:
         // Undo already holds the MIDI edit gate, which a freeze may need.
         let engine = unsafe { &*(host as *const crate::HirariUnifiedEngine) };
-        let restored = engine.freeze_format.try_lock().is_some_and(|_format| {
-            apply_freeze_history(engine, track_id, render)
-        });
+        let restored = engine
+            .freeze_format
+            .try_lock()
+            .is_some_and(|_format| apply_freeze_history(engine, track_id, render));
         if !restored {
-            engine.freeze_history_rejected.store(true, Ordering::Release);
+            engine
+                .freeze_history_rejected
+                .store(true, Ordering::Release);
             let message = b"Could not restore track freeze history: device format or freeze cache unavailable";
             unsafe {
-                crate::log_buffer::hirari_log_buffer_post(log, 1, 0x2102, message.as_ptr(), message.len());
+                crate::log_buffer::hirari_log_buffer_post(
+                    log,
+                    1,
+                    0x2102,
+                    message.as_ptr(),
+                    message.len(),
+                );
             }
         }
         restored
@@ -769,14 +853,20 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
     let undo_render = before.clone();
     if crate::undo_transaction::record_checked_action(
         undo_state,
-        if freezing { "Freeze Track" } else { "Unfreeze Track" },
+        if freezing {
+            "Freeze Track"
+        } else {
+            "Unfreeze Track"
+        },
         move || replay(undo_render.as_ref()),
         move || replay(after.as_ref()),
     ) {
         return true;
     }
     if !apply_freeze_history(engine, track_id, before.as_ref()) {
-        engine.freeze_history_rejected.store(true, Ordering::Release);
+        engine
+            .freeze_history_rejected
+            .store(true, Ordering::Release);
         log::warn!(
             "Could not roll back track freeze after history record failed; \
              freeze state may differ from history"
@@ -872,7 +962,15 @@ pub unsafe extern "C" fn hirari_track_freeze_to_project_end(
     sample_rate: u32,
 ) -> bool {
     match host_ops() {
-        Some(ops) => freeze_to_project_end_impl(&ops, host, track_id, sample_rate, None, None),
+        Some(ops) => freeze_to_project_end_impl(
+            &ops,
+            host,
+            track_id,
+            sample_rate,
+            FREEZE_TAIL_SECONDS,
+            None,
+            None,
+        ),
         None => false,
     }
 }
@@ -962,7 +1060,10 @@ mod freeze_format_lock_tests {
             let _guard = holder.lock();
             panic!("holder panics while holding the freeze format lock");
         });
-        assert!(thread.join().is_err(), "the poisoning thread must have panicked");
+        assert!(
+            thread.join().is_err(),
+            "the poisoning thread must have panicked"
+        );
 
         let guard = lock_freeze_format(&mutex);
         assert!(
@@ -970,6 +1071,9 @@ mod freeze_format_lock_tests {
             "the recovered guard must still exclude other acquirers"
         );
         drop(guard);
-        assert!(mutex.try_lock().is_some(), "the lock is free once the guard drops");
+        assert!(
+            mutex.try_lock().is_some(),
+            "the lock is free once the guard drops"
+        );
     }
 }

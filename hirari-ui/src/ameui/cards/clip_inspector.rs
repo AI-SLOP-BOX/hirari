@@ -1009,10 +1009,24 @@ impl HirariAmeApp {
         .secondary();
         // Round-13 F12 integrator wiring: RIP dry/wet + tail cyclers beside
         // the render button (options view lives in render_in_place.rs).
-        let render_row = section(vec![
+        // The freeze-tail cycler joins the same row (only while the track
+        // is live/unfrozen): the inspector heading is already full, and
+        // crowding it breaks the track-name field's hit area.
+        let mut render_children = vec![
             View::from(render_button).frame(None, Some(30)),
             self.render_in_place_options_view(),
-        ]);
+        ];
+        if matches!(
+            track.kind.as_str(),
+            "Audio" | "Vocal" | "Midi" | "Instrument"
+        ) && !self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.is_track_frozen(track.id))
+        {
+            render_children.push(self.freeze_tail_view());
+        }
+        let render_row = section(render_children);
         let freeze_control = if matches!(
             track.kind.as_str(),
             "Audio" | "Vocal" | "Midi" | "Instrument"

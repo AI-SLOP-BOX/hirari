@@ -10,8 +10,13 @@ impl HirariCore {
         &self,
         track_id: u32,
         project_path: Option<String>,
+        tail_seconds: u64,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.is_playing(), "Stop playback before freezing a track");
+        anyhow::ensure!(
+            tail_seconds <= 300,
+            "Freeze tail is limited to 300 seconds"
+        );
         let engine = self
             .engine_opt()
             .ok_or_else(|| anyhow::anyhow!("Audio engine is unavailable"))?;
@@ -64,6 +69,7 @@ impl HirariCore {
                                 host as *mut std::ffi::c_void,
                                 track_id,
                                 engine.get_sample_rate().round() as u32,
+                                tail_seconds,
                                 path,
                                 Some(&worker_progress),
                             )
