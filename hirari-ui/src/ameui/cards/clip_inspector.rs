@@ -1867,7 +1867,7 @@ mod tests {
     }
 
     #[test]
-    fn notation_panel_labels_itself_read_only() {
+    fn notation_panel_labels_itself_editable() {
         let context = ame_ui::app::StateContext::default();
         let app = create_app(&context, None, None);
         app.show_genesis.set(false);
@@ -1888,8 +1888,12 @@ mod tests {
             "notation panel title must paint: {texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text == "READ-ONLY"),
-            "notation panel must label itself READ-ONLY beside its title: {texts:?}"
+            texts.iter().any(|text| text == "EDITABLE"),
+            "notation panel must label itself EDITABLE beside its title: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "READ-ONLY"),
+            "editable notation must not keep the stale READ-ONLY label: {texts:?}"
         );
     }
 }

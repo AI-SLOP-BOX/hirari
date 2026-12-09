@@ -1415,7 +1415,7 @@ impl HirariAmeApp {
                         View::HStack(vec![
                             icon("note"),
                             View::Text("MIDI NOTATION".to_owned()),
-                            View::Caption("READ-ONLY".to_owned()),
+                            View::Caption("EDITABLE".to_owned()),
                         ]),
                         View::canvas("notation").frame(None, Some(260)),
                     ])]));

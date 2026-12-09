@@ -290,6 +290,17 @@ impl HirariAmeApp {
                 }
                 return self.on_piano_pointer(event);
             }
+            if canvas_id == "notation" {
+                // Score editing (round-13 F6, bounded v1) rides the
+                // piano roll's own gesture state and committer (see
+                // `on_notation_pointer` in draw_notation.rs; no new
+                // gesture-state type lives here). Secondary presses
+                // never engage it, like the piano roll above.
+                if event.button == Some(ame_ui::event::PointerButton::Secondary) {
+                    return false;
+                }
+                return self.on_notation_pointer(event);
+            }
             if canvas_id != "arrange" {
                 return false;
             }
