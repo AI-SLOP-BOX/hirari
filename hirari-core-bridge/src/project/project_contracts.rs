@@ -810,6 +810,33 @@ impl TrackInputMonitorContract {
     }
 }
 
+/// One track's deactivation flag. This is the control-plane mirror
+/// element for [`crate::project::ProjectTrack::deactivated`],
+/// mirroring [`TrackInputMonitorContract`]: the document carries the
+/// flag on the track itself (skip-if-false), while the running core
+/// keeps the deactivated tracks in one sorted table that save overlays
+/// onto the document tracks and load restores with native-id remapping
+/// before pushing each flag back into the engine runtime, whose gate
+/// silences the track (no audio, no DSP/plugins, frozen playback
+/// included) without touching its data. No row means active. The flag
+/// is a plain bool, so every value is representable and no range bound
+/// is needed beyond the track id.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackDeactivatedContract {
+    pub track_id: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deactivated: bool,
+}
+
+impl TrackDeactivatedContract {
+    pub fn validate(&self) -> Result<()> {
+        if self.track_id == 0 {
+            bail!("invalid track deactivation");
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }

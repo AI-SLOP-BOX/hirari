@@ -582,6 +582,27 @@ impl HirariCore {
                 track.input_monitor_mode = mode;
             }
         }
+        // Deactivation flags ride on the document tracks the same way.
+        // The engine runtime holds the live flag, so it is authoritative
+        // when it answers; the core mirror is the fallback for a track
+        // the engine no longer resolves. No engine answer and no row
+        // means active, so legacy-loaded documents resave without the
+        // field.
+        {
+            let rows = self
+                .deactivated_tracks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("track deactivation lock poisoned"))?
+                .clone();
+            for track in &mut document.tracks {
+                track.deactivated = self.track_deactivated(track.id).unwrap_or_else(|| {
+                    rows.iter()
+                        .find(|row| row.track_id == track.id)
+                        .map(|row| row.deactivated)
+                        .unwrap_or(false)
+                });
+            }
+        }
         document.midi_events = self
             .midi_events
             .lock()

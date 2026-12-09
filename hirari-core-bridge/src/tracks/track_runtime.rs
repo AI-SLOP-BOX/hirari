@@ -100,6 +100,12 @@ pub struct TrackRuntime {
     muted: AtomicBool,
     pending_midi_chase: AtomicBool,
     phase_invert: AtomicBool,
+    /// Cubase-style track deactivation: while set, `process` renders
+    /// silence and runs no regions, MIDI, instrument or insert chain
+    /// (not even a frozen render or a freeze capture), but every store
+    /// keeps its data and automation untouched. Clearing the flag
+    /// restores the exact previous processing.
+    deactivated: AtomicBool,
     /// This track's input-monitor mode (`INPUT_MONITOR_*`), read by the
     /// render gate that feeds live driver input into the track.
     input_monitor_mode: AtomicU32,
@@ -223,6 +229,7 @@ pub unsafe extern "C" fn hirari_track_runtime_create(
         muted: AtomicBool::new(false),
         pending_midi_chase: AtomicBool::new(false),
         phase_invert: AtomicBool::new(false),
+        deactivated: AtomicBool::new(false),
         input_monitor_mode: AtomicU32::new(INPUT_MONITOR_AUTO),
         transport_playing: AtomicBool::new(false),
         transport_bpm: AtomicU64::new(120.0f64.to_bits()),
@@ -298,6 +305,7 @@ macro_rules! flag {
 
 flag!(hirari_track_runtime_set_muted, muted);
 flag!(hirari_track_runtime_set_phase_invert, phase_invert);
+flag!(hirari_track_runtime_set_deactivated, deactivated);
 
 macro_rules! is_flag {
     ($name:ident, $field:ident) => {
@@ -312,6 +320,7 @@ macro_rules! is_flag {
 
 is_flag!(hirari_track_runtime_is_muted, muted);
 is_flag!(hirari_track_runtime_is_phase_inverted, phase_invert);
+is_flag!(hirari_track_runtime_is_deactivated, deactivated);
 
 /// Stores this track's input-monitor mode. A mode outside
 /// `INPUT_MONITOR_AUTO..=INPUT_MONITOR_OFF` is refused without touching

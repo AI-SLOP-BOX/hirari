@@ -10,6 +10,9 @@
             assert_eq!(hirari_track_runtime_eq(ptr::null_mut(), 0), 1.0);
             assert_eq!(hirari_track_runtime_pdc_requested(ptr::null_mut()), 0);
             assert!(!hirari_track_runtime_is_muted(ptr::null_mut()));
+            assert!(!hirari_track_runtime_is_deactivated(ptr::null_mut()));
+            hirari_track_runtime_set_deactivated(ptr::null_mut(), 1);
+            assert!(!hirari_track_runtime_is_deactivated(ptr::null_mut()));
             assert!(!hirari_track_runtime_set_input_monitor_mode(ptr::null_mut(), 1));
             assert_eq!(
                 hirari_track_runtime_input_monitor_mode(ptr::null_mut()),
@@ -64,6 +67,40 @@
                 hirari_track_runtime_input_monitor_mode(state),
                 INPUT_MONITOR_OFF
             );
+            hirari_track_runtime_destroy(state);
+        }
+    }
+
+    #[test]
+    fn deactivation_starts_off_and_round_trips() {
+        unsafe {
+            let state = hirari_track_runtime_create(
+                7,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert!(!state.is_null());
+            // A fresh runtime is active.
+            assert!(!hirari_track_runtime_is_deactivated(state));
+            hirari_track_runtime_set_deactivated(state, 1);
+            assert!(hirari_track_runtime_is_deactivated(state));
+            // Any nonzero byte deactivates, exactly like the mute flag;
+            // zero is the only reactivation.
+            hirari_track_runtime_set_deactivated(state, 0);
+            assert!(!hirari_track_runtime_is_deactivated(state));
             hirari_track_runtime_destroy(state);
         }
     }

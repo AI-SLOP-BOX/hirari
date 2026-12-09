@@ -150,6 +150,34 @@ impl crate::AudioEngine {
         self.set_track_input_monitor_mode_channels(tid, mode, 0, 1)
     }
 
+    /// Deactivates (or reactivates) one track for CPU offload: while
+    /// deactivated the track produces no audio and runs no DSP/plugins
+    /// (frozen playback included), but keeps all data and settings;
+    /// reactivation restores processing exactly.
+    pub fn set_track_deactivated(&self, tid: u32, deactivated: bool) -> bool {
+        unsafe {
+            control_edit_host::hirari_control_edit_set_track_deactivated(
+                host(self),
+                tid,
+                deactivated,
+            )
+        }
+    }
+
+    /// The track's stored deactivation flag, or `None` when the engine
+    /// has no such track — distinct from a stored active (false).
+    pub fn track_deactivated(&self, tid: u32) -> Option<bool> {
+        let mut deactivated = false;
+        let found = unsafe {
+            control_edit_host::hirari_control_edit_get_track_deactivated(
+                host(self),
+                tid,
+                &mut deactivated,
+            )
+        };
+        found.then_some(deactivated)
+    }
+
     /// The track's stored input-monitor mode, or `None` when the engine
     /// has no such track — distinct from a stored Auto (0).
     pub fn track_input_monitor_mode(&self, tid: u32) -> Option<u32> {

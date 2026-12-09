@@ -265,6 +265,16 @@ pub struct ProjectTrack {
         skip_serializing_if = "crate::project_contracts::is_zero_u8"
     )]
     pub input_monitor_mode: u8,
+    /// Cubase-style deactivation (CPU offload): while set, the track
+    /// produces no audio and runs no DSP/plugins — frozen playback
+    /// included — but keeps all data, automation and settings;
+    /// reactivation restores exactly. The engine stores the live flag
+    /// in each track's realtime runtime; this document field is its
+    /// persisted form (skip-if-false keeps legacy documents
+    /// byte-identical), overlaid from the engine / core mirror at save
+    /// and pushed back into the engine at load.
+    #[serde(default, skip_serializing_if = "crate::project_contracts::is_false")]
+    pub deactivated: bool,
     #[serde(default)]
     pub track_delay_samples: u32,
     #[serde(default)]
@@ -513,6 +523,8 @@ struct LayoutTrack {
     hidden: bool,
     #[serde(default)]
     input_monitor_mode: u8,
+    #[serde(default)]
+    deactivated: bool,
     #[serde(default, alias = "trackDelaySamples")]
     track_delay_samples: u32,
     #[serde(default)]

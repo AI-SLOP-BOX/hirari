@@ -11134,6 +11134,133 @@ fn input_monitor_modes_survive_project_round_trip_and_legacy_documents_stay_defa
     );
 }
 
+// Track deactivation (round-14 P3): the engine runtime is the live
+// truth, the core mirror + document track field persist it. Deactivated
+// tracks serialize on the track; legacy documents stay key-free.
+#[test]
+fn track_deactivation_survives_project_round_trip_and_legacy_documents_stay_default() {
+    let fixture = CoreProjectLoadFixture::new("track-deactivate-roundtrip");
+    let off_track = fixture.core.add_audio_track();
+    let live_track = fixture.core.add_midi_track();
+    assert_ne!(off_track, 0);
+    assert_ne!(live_track, 0);
+    assert!(fixture.core.set_track_name(off_track, "Deactivated"));
+    assert!(fixture.core.set_track_name(live_track, "Live"));
+
+    // Fresh tracks read active from the engine, never a guessed default.
+    assert_eq!(fixture.core.track_deactivated(off_track), Some(false));
+    assert_eq!(fixture.core.track_deactivated(live_track), Some(false));
+
+    // Diagnostic twin accepts deactivation and reports the flag back.
+    let accepted: serde_json::Value = serde_json::from_str(
+        &fixture
+            .core
+            .set_track_deactivated_diagnostic_json(off_track, true),
+    )
+    .unwrap();
+    assert_eq!(accepted["ok"], true, "diagnostic must accept: {accepted}");
+    assert_eq!(accepted["deactivated"], true);
+    let read_back: serde_json::Value =
+        serde_json::from_str(&fixture.core.track_deactivated_diagnostic_json(off_track)).unwrap();
+    assert_eq!(read_back["ok"], true);
+    assert_eq!(read_back["deactivated"], true);
+
+    // The bool facade reads/writes the same engine flag; the mirror
+    // follows every bridge write path.
+    assert!(fixture.core.set_track_deactivated(live_track, true));
+    assert!(fixture.core.set_track_deactivated(live_track, false));
+    assert_eq!(fixture.core.track_deactivated(off_track), Some(true));
+    assert_eq!(fixture.core.track_deactivated(live_track), Some(false));
+    let mirror: Vec<crate::project_contracts::TrackDeactivatedContract> =
+        serde_json::from_str(&fixture.core.deactivated_tracks_json()).unwrap();
+    assert_eq!(mirror.len(), 1, "exactly the deactivated track: {mirror:?}");
+    assert!(mirror
+        .iter()
+        .any(|row| row.track_id == off_track && row.deactivated));
+
+    // Unknown tracks are refused by the facade, the diagnostic setter
+    // and the diagnostic getter.
+    assert!(!fixture.core.set_track_deactivated(999_999, true));
+    let unknown: serde_json::Value = serde_json::from_str(
+        &fixture
+            .core
+            .set_track_deactivated_diagnostic_json(999_999, true),
+    )
+    .unwrap();
+    assert_eq!(unknown["ok"], false);
+    assert_eq!(unknown["code"], "track_not_found");
+    assert_eq!(fixture.core.track_deactivated(999_999), None);
+    let unknown_read: serde_json::Value =
+        serde_json::from_str(&fixture.core.track_deactivated_diagnostic_json(999_999)).unwrap();
+    assert_eq!(unknown_read["code"], "track_not_found");
+
+    // The saved document carries the flag on exactly the deactivated track.
+    let document = fixture.document();
+    let saved_off = document
+        .tracks
+        .iter()
+        .find(|track| track.id == off_track)
+        .expect("the deactivated track must be in the document");
+    assert!(saved_off.deactivated);
+    let saved_live = document
+        .tracks
+        .iter()
+        .find(|track| track.id == live_track)
+        .expect("the live track must be in the document");
+    assert!(!saved_live.deactivated);
+    document.save_atomic(&fixture.path).unwrap();
+    let raw = String::from_utf8(std::fs::read(&fixture.path).unwrap()).unwrap();
+    assert!(
+        raw.contains("\"deactivated\": true"),
+        "deactivation must serialize: {raw}"
+    );
+
+    // Reload remaps native ids; mirror and engine both follow the remap.
+    fixture
+        .core
+        .load_project_v2(&fixture.path)
+        .expect("project with deactivation must hydrate");
+    let reloaded_off = fixture.track_id("Deactivated");
+    let reloaded_live = fixture.track_id("Live");
+    assert_eq!(fixture.core.track_deactivated(reloaded_off), Some(true));
+    assert_eq!(fixture.core.track_deactivated(reloaded_live), Some(false));
+    let mirror: Vec<crate::project_contracts::TrackDeactivatedContract> =
+        serde_json::from_str(&fixture.core.deactivated_tracks_json()).unwrap();
+    assert_eq!(mirror.len(), 1, "exactly the deactivated track: {mirror:?}");
+    assert!(mirror
+        .iter()
+        .any(|row| row.track_id == reloaded_off && row.deactivated));
+
+    // Reactivation writes through the engine and clears the mirror row.
+    assert!(fixture.core.set_track_deactivated(reloaded_off, false));
+    assert_eq!(fixture.core.track_deactivated(reloaded_off), Some(false));
+    assert_eq!(fixture.core.deactivated_tracks_json(), "[]");
+    assert!(fixture.core.set_track_deactivated(reloaded_off, true));
+
+    // Removal purges the mirror row; new_project clears the table.
+    assert!(fixture.core.remove_track(reloaded_off));
+    assert_eq!(fixture.core.deactivated_tracks_json(), "[]");
+    assert!(fixture.core.set_track_deactivated(reloaded_live, true));
+    fixture.core.new_project();
+    assert_eq!(fixture.core.deactivated_tracks_json(), "[]");
+
+    // Legacy document: no deactivated key, loads as active, resaves
+    // key-free (byte-identical for this field).
+    let legacy = crate::project::ProjectDocument::from_layout_json(
+        "Legacy",
+        120.0,
+        48_000.0,
+        r#"[{"id":1,"name":"Keys","type":"Midi","volume":1.0,"pan":0.0,"regions":[]}]"#,
+    )
+    .expect("legacy layout must load");
+    assert!(!legacy.tracks[0].deactivated);
+    let reserialized = serde_json::to_string(&legacy).unwrap();
+    assert!(
+        !reserialized.contains("deactivated"),
+        "legacy document must stay byte-stable: {reserialized}"
+    );
+}
+
 // --- Missing / changed plugin placeholders (round-14 P1-1) ---
 
 struct MissingSlotSpec {

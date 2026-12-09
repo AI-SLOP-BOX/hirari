@@ -1057,6 +1057,71 @@ impl HirariAmeApp {
         } else {
             None
         };
+        // Deactivation toggle beside Freeze (round-14 P3): the checked
+        // state is read live from the core at view build (like Freeze
+        // and FOLLOW CHORDS above), so switching tracks shows each
+        // track's real engine flag. Deactivated = the engine renders
+        // silence and runs no DSP/plugins for this track (frozen
+        // playback included) while keeping all data and settings;
+        // reactivating restores processing exactly. The label names
+        // the action the press performs; the tone marks the checked
+        // (deactivated) state, mirroring Freeze's filled-when-state.
+        let deactivated = self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.track_deactivated(track.id).unwrap_or(false));
+        let deactivate_label = if deactivated {
+            "Activate track"
+        } else {
+            "Deactivate track"
+        };
+        let deactivate_core = self.core.clone();
+        let deactivate_feedback = self.transport_feedback.clone();
+        let deactivate_track = track.id;
+        let deactivate_button = ButtonView::new(deactivate_label)
+            .content(icons::centered_button_icon("power", 28, 26))
+            .action_id(format!("inspector.deactivate.{deactivate_track}"))
+            .tooltip(if deactivated {
+                "Activate track · resume live processing (data and settings kept)"
+            } else {
+                "Deactivate track · silence it and stop its DSP/plugins, keep data and settings"
+            })
+            .disabled(self.core.is_none())
+            .small()
+            .on_press(move |_| {
+                let Some(core) = &deactivate_core else { return };
+                let report = deactivate_feedback.clone();
+                // Read the live flag at press time so a second press
+                // without an intervening rebuild still toggles back.
+                let next = !core
+                    .track_deactivated(deactivate_track)
+                    .unwrap_or(deactivated);
+                let report_failure = report.clone();
+                if engine_checked(
+                    diagnostic_ok(
+                        &core.set_track_deactivated_diagnostic_json(deactivate_track, next),
+                    ),
+                    "Track deactivation",
+                    move |msg| report_failure.set(Some(msg)),
+                ) {
+                    report.set(Some(
+                        if next {
+                            "TRACK DEACTIVATED"
+                        } else {
+                            "TRACK ACTIVATED"
+                        }
+                        .to_owned(),
+                    ));
+                }
+            });
+        let deactivate_button = if deactivated {
+            deactivate_button.primary()
+        } else {
+            deactivate_button.ghost()
+        };
+        // 52px wide beside the 52px Freeze button, for the same
+        // min-content reason Freeze documents at its own frame.
+        let deactivate_control = View::from(deactivate_button).frame(Some(52), Some(26));
         // Track-name field in the header, prefilled with the selected
         // track's name. Like the piano lyric field, change + submit
         // share the text buffer so Enter commits the typed value —
@@ -1136,6 +1201,7 @@ impl HirariAmeApp {
             View::from(hide_button),
         ];
         heading.extend(freeze_control);
+        heading.push(deactivate_control);
         let content = View::Stack {
             axis: ame_ui::view::StackAxis::Vertical,
             spacing: 4,
@@ -1677,6 +1743,96 @@ mod tests {
         assert_eq!(core.track_input_monitor_mode(first), Some(0));
         assert_eq!(core.track_input_monitor_mode(second), Some(2));
         assert_eq!(harness.app().monitor_mode.get(), (first, 0));
+    }
+
+    #[test]
+    fn deactivate_toggle_writes_the_engine_flag_and_flips_its_label() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let first = core.add_audio_track();
+        let second = core.add_audio_track();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        app.piano_track.set(first);
+        app.show_genesis.set(false);
+        app.workspace_screen.set("ARRANGE".to_owned());
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1586,
+                height: 2000,
+            },
+        )
+        .unwrap();
+
+        let paint_texts = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+            let mut texts = Vec::new();
+            collect_texts(&harness.tree().root, &mut texts);
+            texts
+        };
+        let click_deactivate = |harness: &mut ame_ui::testing::UiTestHarness<HirariAmeApp>,
+                                track: u32| {
+            let action = format!("inspector.deactivate.{track}");
+            let button = harness
+                .find_button_by_action(&action)
+                .unwrap_or_else(|| panic!("deactivate button {action} must paint"));
+            let _ = harness.click_button(button);
+        };
+
+        // Fresh track: active, ghost tone, the label offers deactivation.
+        let action = format!("inspector.deactivate.{first}");
+        let (tone, disabled) =
+            button_state(&harness, &action).expect("deactivate toggle must paint beside Freeze");
+        assert_eq!(tone, "Ghost", "an active track is not checked");
+        assert!(!disabled, "the toggle is enabled with a core attached");
+        assert!(
+            paint_texts(&harness)
+                .iter()
+                .any(|text| text == "Deactivate track"),
+            "an active track's toggle must offer deactivation"
+        );
+        assert_eq!(core.track_deactivated(first), Some(false));
+
+        // Press: the checked diagnostic writes the real engine flag.
+        click_deactivate(&mut harness, first);
+        assert_eq!(core.track_deactivated(first), Some(true));
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("TRACK DEACTIVATED")
+        );
+        let _ = harness.refresh();
+        let (tone, _) = button_state(&harness, &action).expect("toggle must repaint");
+        assert_eq!(tone, "Primary", "a deactivated track is checked");
+        let texts = paint_texts(&harness);
+        assert!(
+            texts.iter().any(|text| text == "Activate track"),
+            "a deactivated track's toggle must offer activation"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "Deactivate track"),
+            "the label must reflect the checked state, not the action just taken"
+        );
+
+        // Press again: reactivation restores the engine flag.
+        click_deactivate(&mut harness, first);
+        assert_eq!(core.track_deactivated(first), Some(false));
+        assert_eq!(
+            harness.app().transport_feedback.get().as_deref(),
+            Some("TRACK ACTIVATED")
+        );
+
+        // Per-track state: the second track was never touched, and its
+        // own toggle reads active when selected.
+        assert_eq!(core.track_deactivated(second), Some(false));
+        harness.app().piano_track.set(second);
+        let _ = harness.refresh();
+        let second_action = format!("inspector.deactivate.{second}");
+        let (tone, _) = button_state(&harness, &second_action).expect("second toggle must paint");
+        assert_eq!(tone, "Ghost", "the second track stayed active");
     }
 
     #[test]

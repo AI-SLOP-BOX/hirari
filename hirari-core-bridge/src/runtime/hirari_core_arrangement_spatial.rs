@@ -105,7 +105,7 @@ impl HirariCore {
     // setters above sync here too (enable = In, disable = Off) so every
     // bridge write path keeps the mirror truthful.
 
-    fn input_monitor_track_exists(&self, track_id: u32) -> bool {
+    fn layout_contains_track(&self, track_id: u32) -> bool {
         if track_id == 0 {
             return false;
         }
@@ -120,6 +120,10 @@ impl HirariCore {
                     == Some(u64::from(track_id))
             })
         })
+    }
+
+    fn input_monitor_track_exists(&self, track_id: u32) -> bool {
+        self.layout_contains_track(track_id)
     }
 
     fn sync_input_monitor_mirror(&self, track_id: u32, mode: u8) {
@@ -309,6 +313,194 @@ impl HirariCore {
                 "operation": "track_input_monitor_mode",
                 "track_id": track_id,
                 "input_monitor_mode": mode,
+            })
+            .to_string(),
+            None => serde_json::json!({
+                "ok": false,
+                "code": "track_not_found",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string(),
+        }
+    }
+
+    // --- Track deactivation (Cubase-style CPU offload) ---
+    //
+    // The engine runtime (`TrackRuntime::deactivated`) is the live
+    // truth: `track_deactivated` reads it and the inspector displays
+    // it, so switching tracks shows each track's real state. The
+    // sorted mirror table below carries the same flags for document
+    // persistence (mirroring `TrackInputMonitorContract`): save
+    // overlays it onto document tracks (engine authoritative when it
+    // answers), load/rollback restore it with native-id remapping and
+    // push it back into the engine. Only deactivated tracks get a row;
+    // no row means active. A deactivated track renders silence and
+    // runs no DSP/plugins — frozen playback and freeze captures
+    // included — but keeps all data, automation and settings, and
+    // reactivation restores processing exactly. Deactivation never
+    // touches the frozen store: frozen+deactivated is silent solely
+    // because the runtime gate precedes the frozen branch, and
+    // unfreezing while deactivated reaches the same silent branch.
+
+    fn sync_deactivated_mirror(&self, track_id: u32, deactivated: bool) {
+        if track_id == 0 {
+            return;
+        }
+        let Ok(mut rows) = self.deactivated_tracks.lock() else {
+            return;
+        };
+        rows.retain(|row| row.track_id != track_id);
+        if deactivated {
+            rows.push(crate::project_contracts::TrackDeactivatedContract {
+                track_id,
+                deactivated: true,
+            });
+            rows.sort_by_key(|row| row.track_id);
+        }
+    }
+
+    pub fn deactivated_tracks_json(&self) -> String {
+        self.deactivated_tracks
+            .lock()
+            .ok()
+            .and_then(|rows| serde_json::to_string(&*rows).ok())
+            .unwrap_or_else(|| "[]".to_owned())
+    }
+
+    /// Restores the deactivation table from document tracks at
+    /// load/rollback time. Rows are canonicalized to sorted, unique,
+    /// deactivated-only rows.
+    pub fn restore_deactivated_tracks_json(&self, snapshot: &str) -> bool {
+        let Ok(mut rows) =
+            serde_json::from_str::<Vec<crate::project_contracts::TrackDeactivatedContract>>(
+                snapshot,
+            )
+        else {
+            return false;
+        };
+        if rows.len() > 4096 {
+            return false;
+        }
+        let mut ids = HashSet::new();
+        if rows
+            .iter()
+            .any(|row| row.validate().is_err() || !ids.insert(row.track_id))
+        {
+            return false;
+        }
+        rows.retain(|row| row.deactivated);
+        rows.sort_by_key(|row| row.track_id);
+        let Ok(mut current) = self.deactivated_tracks.lock() else {
+            return false;
+        };
+        *current = rows;
+        true
+    }
+
+    /// Pushes the restored mirror flags into the engine runtimes. Used
+    /// at load and rollback, after the mirror is restored; the tracks
+    /// were just (re)created with fresh runtimes, so active tracks
+    /// already read false and only deactivated rows need the push. A
+    /// track whose engine write is refused keeps its mirror row; the
+    /// next save still records the intended flag.
+    pub(crate) fn push_deactivated_tracks_to_engine(&self) {
+        let Some(engine) = self.engine_opt() else {
+            return;
+        };
+        let Ok(rows) = self.deactivated_tracks.lock() else {
+            return;
+        };
+        for row in rows.iter() {
+            let _ = engine.set_track_deactivated(row.track_id, row.deactivated);
+        }
+    }
+
+    /// The track's live deactivation flag from the engine runtime, or
+    /// `None` when there is no engine/track — never a guessed active.
+    /// Falls back to the persistence mirror only when no engine
+    /// answers, so a flag restored at load still reads back before the
+    /// engine push lands.
+    pub fn track_deactivated(&self, track_id: u32) -> Option<bool> {
+        if let Some(engine) = self.engine_opt() {
+            if let Some(deactivated) = engine.track_deactivated(track_id) {
+                return Some(deactivated);
+            }
+        }
+        if self.engine_opt().is_some() {
+            return None;
+        }
+        self.deactivated_tracks.lock().ok().and_then(|rows| {
+            rows.iter()
+                .find(|row| row.track_id == track_id)
+                .map(|row| row.deactivated)
+        })
+    }
+
+    fn set_track_deactivated_checked(
+        &self,
+        track_id: u32,
+        deactivated: bool,
+    ) -> Result<(), &'static str> {
+        if track_id == 0 {
+            return Err("invalid_track_id");
+        }
+        if !self.layout_contains_track(track_id) {
+            return Err("track_not_found");
+        }
+        let Some(engine) = self.engine_opt() else {
+            return Err("engine_unavailable");
+        };
+        if !engine.set_track_deactivated(track_id, deactivated) {
+            return Err("track_not_found_or_rejected");
+        }
+        self.sync_deactivated_mirror(track_id, deactivated);
+        Ok(())
+    }
+
+    pub fn set_track_deactivated(&self, tid: u32, deactivated: bool) -> bool {
+        self.set_track_deactivated_checked(tid, deactivated).is_ok()
+    }
+
+    pub fn set_track_deactivated_diagnostic_json(
+        &self,
+        tid: u32,
+        deactivated: bool,
+    ) -> String {
+        match self.set_track_deactivated_checked(tid, deactivated) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "operation": "set_track_deactivated",
+                "track_id": tid,
+                "deactivated": deactivated,
+            })
+            .to_string(),
+            Err(code) => serde_json::json!({
+                "ok": false,
+                "code": code,
+                "retryable": false,
+                "track_id": tid,
+            })
+            .to_string(),
+        }
+    }
+
+    pub fn track_deactivated_diagnostic_json(&self, track_id: u32) -> String {
+        if track_id == 0 {
+            return serde_json::json!({
+                "ok": false,
+                "code": "invalid_track_id",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string();
+        }
+        match self.track_deactivated(track_id) {
+            Some(deactivated) => serde_json::json!({
+                "ok": true,
+                "operation": "track_deactivated",
+                "track_id": track_id,
+                "deactivated": deactivated,
             })
             .to_string(),
             None => serde_json::json!({

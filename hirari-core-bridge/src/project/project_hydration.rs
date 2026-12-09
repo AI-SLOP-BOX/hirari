@@ -74,6 +74,7 @@ impl ProjectDocument {
                 color: track.color,
                 hidden: track.hidden,
                 input_monitor_mode: track.input_monitor_mode,
+                deactivated: track.deactivated,
                 track_delay_samples: track.track_delay_samples,
                 volume_automation: track.volume_automation.clone(),
                 pan_automation: track.pan_automation.clone(),

@@ -14,19 +14,21 @@ use hirari_core_bridge::midi_buffer_ops::{
     hirari_midi_buffer_event_count,
 };
 use hirari_core_bridge::track_frozen_store::{
-    hirari_track_frozen_store_create, hirari_track_frozen_store_destroy,
-    hirari_track_frozen_store_publish,
+    hirari_track_frozen_store_clear, hirari_track_frozen_store_create,
+    hirari_track_frozen_store_destroy, hirari_track_frozen_store_publish,
 };
 use hirari_core_bridge::track_midi_articulation::{
     hirari_track_midi_articulation_create, hirari_track_midi_articulation_destroy,
 };
 use hirari_core_bridge::track_runtime::{
     hirari_track_process_block, hirari_track_runtime_create, hirari_track_runtime_destroy,
-    hirari_track_runtime_eq, hirari_track_runtime_pdc_requested, hirari_track_runtime_prepare,
-    hirari_track_runtime_publish_regions, hirari_track_runtime_set_delays,
-    hirari_track_runtime_set_eq, hirari_track_runtime_set_muted, hirari_track_runtime_set_spatial,
-    hirari_track_runtime_set_transport, hirari_track_runtime_spatial,
-    hirari_track_runtime_track_delay_samples, hirari_track_runtime_transport_bpm,
+    hirari_track_runtime_eq, hirari_track_runtime_is_deactivated,
+    hirari_track_runtime_pdc_requested, hirari_track_runtime_prepare,
+    hirari_track_runtime_publish_regions, hirari_track_runtime_set_deactivated,
+    hirari_track_runtime_set_delays, hirari_track_runtime_set_eq, hirari_track_runtime_set_muted,
+    hirari_track_runtime_set_spatial, hirari_track_runtime_set_transport,
+    hirari_track_runtime_spatial, hirari_track_runtime_track_delay_samples,
+    hirari_track_runtime_transport_bpm,
 };
 use std::ffi::c_void;
 
@@ -206,6 +208,130 @@ fn a_muted_track_clears_the_block_and_skips_midi_preparation() {
     assert_eq!(samples(left), [0.0; 4], "the mute clears the whole block");
     assert_eq!(samples(right), [0.0; 4]);
     assert_eq!(fixture.pending_events(), 1, "the note was never rendered");
+}
+
+#[test]
+fn a_deactivated_track_clears_the_block_and_skips_midi_preparation() {
+    let fixture = Fixture::new();
+    fixture.with_regions();
+    fixture.stage_note();
+    let [left, right] = planes(fixture.work);
+    let [snapshot_left, snapshot_right] = planes(fixture.pre_insert);
+    unsafe {
+        hirari_track_runtime_set_deactivated(fixture.runtime, 1);
+        assert!(hirari_track_runtime_is_deactivated(fixture.runtime));
+        *left = 1.0;
+        *right = -1.0;
+        *snapshot_left = 9.0;
+        *snapshot_right = 9.0;
+    }
+
+    assert!(
+        !unsafe { hirari_track_process_block(fixture.runtime, fixture.work, FRAMES as u32, 0, 0) },
+        "deactivation is handled inside the runtime, before the chain"
+    );
+    assert_eq!(
+        samples(left),
+        [0.0; 4],
+        "deactivation clears the whole block"
+    );
+    assert_eq!(samples(right), [0.0; 4]);
+    assert_eq!(
+        samples(snapshot_left),
+        [0.0; 4],
+        "deactivation clears the pre-insert tap too"
+    );
+    assert_eq!(samples(snapshot_right), [0.0; 4]);
+    assert_eq!(
+        fixture.pending_events(),
+        1,
+        "the note was never rendered: neither the built-in voice nor the chain ran"
+    );
+
+    // Reactivation restores processing exactly: the staged note renders
+    // through the voice and reaches the insert stage.
+    unsafe { hirari_track_runtime_set_deactivated(fixture.runtime, 0) };
+    assert!(!unsafe { hirari_track_runtime_is_deactivated(fixture.runtime) });
+    assert!(
+        unsafe { hirari_track_process_block(fixture.runtime, fixture.work, FRAMES as u32, 0, 0) },
+        "the reactivated track reaches the insert stage again"
+    );
+    let rendered = samples(left);
+    assert_eq!(rendered[0], 0.0, "the voice phase still starts at zero");
+    assert!(
+        rendered[1] > 0.0 && rendered[3] > rendered[1],
+        "the built-in voice renders again after reactivation: {rendered:?}"
+    );
+    assert_eq!(fixture.pending_events(), 0, "the chain consumed the block");
+}
+
+#[test]
+fn a_deactivated_track_never_renders_its_freeze_and_unfreeze_stays_silent() {
+    let source = block();
+    let [source_left, source_right] = planes(source);
+    unsafe {
+        for (index, value) in [0.5_f32, -0.25, 0.75, -1.0].into_iter().enumerate() {
+            *source_left.add(index) = value;
+            *source_right.add(index) = -value;
+        }
+    }
+    let store = hirari_track_frozen_store_create();
+    assert!(unsafe {
+        hirari_track_frozen_store_publish(
+            store,
+            source,
+            2,
+            FRAMES as u64,
+            FRAMES as u64,
+            48_000,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+        )
+    });
+
+    let fixture = Fixture::bind(store);
+    fixture.with_regions();
+    fixture.stage_note();
+    let [left, right] = planes(fixture.work);
+    unsafe {
+        hirari_track_runtime_set_deactivated(fixture.runtime, 1);
+        *left = 3.0;
+    }
+    assert!(
+        !unsafe { hirari_track_process_block(fixture.runtime, fixture.work, FRAMES as u32, 0, 0) },
+        "deactivation is handled inside the runtime"
+    );
+    assert_eq!(
+        samples(left),
+        [0.0; 4],
+        "frozen+deactivated is silent: the freeze is not rendered"
+    );
+    assert_eq!(samples(right), [0.0; 4]);
+
+    // Unfreezing while deactivated drops the render but must not wake
+    // the live pipeline up: deactivation still gates the block.
+    unsafe { hirari_track_frozen_store_clear(store) };
+    assert!(
+        !unsafe { hirari_track_process_block(fixture.runtime, fixture.work, FRAMES as u32, 0, 0) },
+        "unfreeze while deactivated stays silent"
+    );
+    assert_eq!(samples(left), [0.0; 4]);
+    assert_eq!(
+        fixture.pending_events(),
+        1,
+        "no live MIDI was rendered while deactivated"
+    );
+
+    // Reactivation restores the live pipeline (the freeze is gone, so
+    // the staged note now reaches the voice and the chain).
+    unsafe { hirari_track_runtime_set_deactivated(fixture.runtime, 0) };
+    assert!(
+        unsafe { hirari_track_process_block(fixture.runtime, fixture.work, FRAMES as u32, 0, 0) },
+        "the reactivated track reaches the insert stage again"
+    );
+    assert_eq!(fixture.pending_events(), 0, "the chain consumed the block");
 }
 
 #[test]

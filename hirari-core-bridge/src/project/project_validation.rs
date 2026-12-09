@@ -702,6 +702,9 @@ impl ProjectDocument {
             if track.input_monitor_mode > crate::project_contracts::INPUT_MONITOR_MODE_OFF {
                 bail!("track {} contains an invalid input monitor mode", track.id);
             }
+            // `deactivated` is a plain bool; every value is
+            // representable, so (like `hidden` above) admission needs
+            // no bound for it.
             Self::native_track_type_code(&track.track_type)?;
         }
 

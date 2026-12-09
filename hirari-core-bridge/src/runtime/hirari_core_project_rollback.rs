@@ -465,6 +465,29 @@ impl HirariCore {
                 );
             }
         }
+        {
+            // Same verbatim restore as monitor modes above (no remap):
+            // the capture document's deactivation flags become the
+            // mirror rows; the engine push happens after the
+            // assignments restore.
+            let rows: Vec<crate::project_contracts::TrackDeactivatedContract> = state
+                .document
+                .tracks
+                .iter()
+                .filter(|track| track.deactivated)
+                .map(|track| crate::project_contracts::TrackDeactivatedContract {
+                    track_id: track.id,
+                    deactivated: true,
+                })
+                .collect();
+            let rows_json = serde_json::to_string(&rows)
+                .map_err(|_| anyhow::anyhow!("track deactivation rollback state is malformed"))?;
+            if !self.restore_deactivated_tracks_json(&rows_json) {
+                anyhow::bail!(
+                    "failed to restore track deactivation state during project rollback"
+                );
+            }
+        }
         *self
             .chord_history
             .lock()
@@ -491,6 +514,7 @@ impl HirariCore {
             anyhow::bail!("failed to restore audio input assignments during project rollback");
         }
         self.push_input_monitor_modes_to_engine();
+        self.push_deactivated_tracks_to_engine();
         let patterns_json = serde_json::to_string(&state.document.step_sequencer_patterns)
             .map_err(|_| anyhow::anyhow!("step-sequencer rollback state is malformed"))?;
         if !self.set_step_sequencer_patterns_json(&patterns_json) {

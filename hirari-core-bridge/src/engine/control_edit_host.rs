@@ -18,7 +18,8 @@ use crate::engine_session::{handle_of_host, H_INPUT_BLOCKS, H_MACRO_CONTROL, H_M
 use crate::plugin_edit_host::commit_closures;
 use crate::track_name_store::MAX_TRACK_NAME_BYTES;
 use crate::track_runtime::{
-    hirari_track_runtime_input_monitor_mode, hirari_track_runtime_set_input_monitor_mode,
+    hirari_track_runtime_input_monitor_mode, hirari_track_runtime_is_deactivated,
+    hirari_track_runtime_set_deactivated, hirari_track_runtime_set_input_monitor_mode,
     INPUT_MONITOR_IN, INPUT_MONITOR_OFF,
 };
 use crate::track_session::{self, TrackSession};
@@ -275,6 +276,86 @@ pub unsafe extern "C" fn hirari_control_edit_get_input_monitor_mode(
         return false;
     };
     unsafe { *mode_out = mode };
+    true
+}
+
+/// The stored deactivation flag of one track, read under the tracks lock
+/// from its realtime runtime (`None` when the engine has no such track).
+/// Mirrors [`stored_input_monitor_mode`].
+fn stored_track_deactivated(host: *mut c_void, track_id: u32) -> Option<bool> {
+    let guard = track_session::GraphLock::acquire(host)?;
+    let track = unsafe { track_session::find(guard.host(), track_id) };
+    if track.is_null() {
+        return None;
+    }
+    let runtime = unsafe { track_session::storage(track, track_session::STORAGE_RUNTIME) };
+    if runtime.is_null() {
+        return None;
+    }
+    Some(unsafe { hirari_track_runtime_is_deactivated(runtime) })
+}
+
+/// Stores one track's deactivation flag in its realtime runtime under the
+/// tracks lock. False when the track (or its runtime) is not there. The
+/// frozen render is deliberately left alone (unlike the control-edit
+/// stores' begin-edit protocol): deactivation is non-destructive, and
+/// the runtime gate silences frozen playback while it is set.
+fn store_track_deactivated(host: *mut c_void, track_id: u32, deactivated: bool) -> bool {
+    let Some(guard) = track_session::GraphLock::acquire(host) else {
+        return false;
+    };
+    let track = unsafe { track_session::find(guard.host(), track_id) };
+    if track.is_null() {
+        return false;
+    }
+    let runtime = unsafe { track_session::storage(track, track_session::STORAGE_RUNTIME) };
+    if runtime.is_null() {
+        return false;
+    }
+    unsafe { hirari_track_runtime_set_deactivated(runtime, u8::from(deactivated)) };
+    true
+}
+
+/// Deactivates (or reactivates) one track for CPU offload: while
+/// deactivated the track's runtime gate renders silence and runs no
+/// regions, MIDI, instrument or insert chain, frozen playback included;
+/// all data, automation and settings are kept, and reactivation
+/// restores processing exactly. The track must exist.
+///
+/// # Safety
+/// `host` must be an engine host pointer whose session bag is still live.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_control_edit_set_track_deactivated(
+    host: *mut c_void,
+    track_id: u32,
+    deactivated: bool,
+) -> bool {
+    if !track_session::is_live(host) {
+        return false;
+    }
+    store_track_deactivated(host, track_id, deactivated)
+}
+
+/// Reads one track's stored deactivation flag into `deactivated_out`.
+/// False (and `deactivated_out` untouched) when the track is missing, so
+/// callers can tell "no such track" apart from a stored active (false).
+///
+/// # Safety
+/// `host` must be an engine host pointer whose session bag is still live
+/// and `deactivated_out` must be writable or null.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_control_edit_get_track_deactivated(
+    host: *mut c_void,
+    track_id: u32,
+    deactivated_out: *mut bool,
+) -> bool {
+    if deactivated_out.is_null() || !track_session::is_live(host) {
+        return false;
+    }
+    let Some(deactivated) = stored_track_deactivated(host, track_id) else {
+        return false;
+    };
+    unsafe { *deactivated_out = deactivated };
     true
 }
 

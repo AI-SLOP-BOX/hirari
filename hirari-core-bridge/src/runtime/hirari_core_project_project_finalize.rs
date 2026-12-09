@@ -287,6 +287,38 @@ impl HirariCore {
                 )));
             }
         }
+        {
+            // Deactivation flags restore into the mirror here (native-id
+            // remapped, like monitor modes above); the engine push
+            // happens next to the monitor-mode push below. Fresh
+            // runtimes start active, so only deactivated tracks get a
+            // row and a push.
+            let mut rows: Vec<crate::project_contracts::TrackDeactivatedContract> =
+                Vec::new();
+            for track in &document.tracks {
+                if track.deactivated {
+                    let native_id = *native_track_ids.get(&track.id).ok_or_else(|| {
+                        rollback_error(anyhow::anyhow!(
+                            "track deactivation references an unknown track"
+                        ))
+                    })?;
+                    rows.push(crate::project_contracts::TrackDeactivatedContract {
+                        track_id: native_id,
+                        deactivated: true,
+                    });
+                }
+            }
+            let rows_json = serde_json::to_string(&rows).map_err(|error| {
+                rollback_error(anyhow::anyhow!(
+                    "track deactivation snapshot serialization failed: {error}"
+                ))
+            })?;
+            if !self.restore_deactivated_tracks_json(&rows_json) {
+                return Err(rollback_error(anyhow::anyhow!(
+                    "loaded project contains invalid track deactivation state"
+                )));
+            }
+        }
         *self
             .midi_events
             .lock()
@@ -355,6 +387,7 @@ impl HirariCore {
             )));
         }
         self.push_input_monitor_modes_to_engine();
+        self.push_deactivated_tracks_to_engine();
 
         let mut loaded_stacks = document.track_stacks.clone();
         for stack in &mut loaded_stacks {

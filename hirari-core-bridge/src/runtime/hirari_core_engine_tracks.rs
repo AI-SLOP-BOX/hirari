@@ -486,6 +486,9 @@ impl HirariCore {
         if let Ok(mut modes) = self.input_monitor_modes.lock() {
             modes.retain(|row| row.track_id != id);
         }
+        if let Ok(mut rows) = self.deactivated_tracks.lock() {
+            rows.retain(|row| row.track_id != id);
+        }
         let mut detached_cues = Vec::new();
         let mut restore_main_monitor = false;
         if let Ok(mut control_room) = self.control_room.lock() {
@@ -992,6 +995,8 @@ impl HirariCore {
         visuals.clear();
         let mut modes = self.input_monitor_modes.lock_recover();
         modes.clear();
+        let mut deactivated = self.deactivated_tracks.lock_recover();
+        deactivated.clear();
         self.reset_markers();
     }
     pub fn duplicate_track(&self, id: u32) -> u32 {

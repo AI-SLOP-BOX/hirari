@@ -240,6 +240,15 @@ pub struct HirariCore {
     /// engine, whose per-track runtime holds the live value.
     input_monitor_modes:
         RevisionedMutex<Vec<crate::project_contracts::TrackInputMonitorContract>>,
+    /// Per-track deactivation flags (deactivated rows; no row = active).
+    /// Sorted rows mirroring `ProjectTrack::deactivated` like the
+    /// input-monitor table: save overlays them onto document tracks
+    /// (the engine runtime is authoritative when it answers), load
+    /// restores them with native-id remapping and pushes them back
+    /// into the engine, whose per-track runtime holds the live value
+    /// and gates all DSP/plugin processing on it.
+    deactivated_tracks:
+        RevisionedMutex<Vec<crate::project_contracts::TrackDeactivatedContract>>,
     /// Metadata snapshots keyed by native undo depth for lyric-only changes.
     midi_lyric_history: std::sync::Mutex<Vec<MidiLyricHistoryEntry>>,
     chord_history: std::sync::Mutex<Vec<ChordHistoryEntry>>,

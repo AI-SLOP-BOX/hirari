@@ -77,6 +77,7 @@ impl HirariCore {
             chord_follow_tracks: RevisionedMutex::new(Vec::new()),
             track_visuals: RevisionedMutex::new(Vec::new()),
             input_monitor_modes: RevisionedMutex::new(Vec::new()),
+            deactivated_tracks: RevisionedMutex::new(Vec::new()),
             midi_lyric_history: std::sync::Mutex::new(Vec::new()),
             chord_history: std::sync::Mutex::new(Vec::new()),
             chord_redo_history: std::sync::Mutex::new(Vec::new()),

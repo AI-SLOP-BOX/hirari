@@ -53,6 +53,17 @@ impl TrackRuntime {
         Self::input_monitor_audible_at(self.input_monitor_mode(), armed, recording)
     }
 
+    /// This track's deactivation flag (Cubase semantics): a deactivated
+    /// track produces no audio and runs no DSP/plugins, but keeps all
+    /// data, automation and settings; reactivation restores exactly.
+    pub(crate) fn is_deactivated(&self) -> bool {
+        self.deactivated.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_deactivated(&self, deactivated: bool) {
+        self.deactivated.store(deactivated, Ordering::Release);
+    }
+
     /// Refreshes the sidechain engine handle used for sandbox delivery in
     /// the next track pass. Null disables sidechain input.
     pub(crate) fn set_sidechain_gate(&self, gate: *mut c_void) {
@@ -232,6 +243,23 @@ impl TrackRuntime {
     /// Runs one block: input gating, region rendering, MIDI, the insert chain
     /// and the output stage. A false return means the block was fully handled
     /// here (mute, freeze or an invalid block) and the insert chain was skipped.
+    ///
+    /// Deactivation is the first gate after block validation, ahead of
+    /// mute, the frozen render and every DSP stage: a deactivated track
+    /// renders silence (block and taps cleared, exactly like the mute
+    /// branch) and runs no region rendering, no built-in instrument, no
+    /// insert chain and no frozen playback — including freeze captures
+    /// (`freeze_capture`), which are how a freeze render would otherwise
+    /// bypass mute. This is the single per-track processing predicate
+    /// both the live graph walk (`process_accumulated`) and the offline
+    /// freeze loop funnel through, so gating here silences the audio
+    /// chain and the MIDI/instrument path together; the graph walk
+    /// itself must not skip the track, or its taps would keep the
+    /// previous block's audio alive for sidechain/send consumers.
+    /// Nothing is cleared or consumed: staged MIDI, regions, automation
+    /// hints and the frozen render all survive untouched, so clearing
+    /// the flag restores processing exactly — and unfreezing while
+    /// deactivated simply reaches this silent branch again.
     pub(crate) unsafe fn process(
         &self,
         audio: *mut c_void,
@@ -247,6 +275,15 @@ impl TrackRuntime {
         }
         if frames == 0 || frames > MAX_TRACK_BLOCK_FRAMES || frames > capacity {
             clear_planes(channels, channel_count, (frames as usize).min(capacity as usize));
+            return false;
+        }
+        if self.is_deactivated() {
+            clear_planes(channels, channel_count, frames as usize);
+            if audio == self.work {
+                for storage in [self.pre_insert, self.pre_fader, self.send_pre, self.send_post] {
+                    Self::clear_tap(storage, frames);
+                }
+            }
             return false;
         }
         if !freeze_capture && self.muted.load(Ordering::Relaxed) {

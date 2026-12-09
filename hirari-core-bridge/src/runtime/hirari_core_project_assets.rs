@@ -205,6 +205,7 @@ impl HirariCore {
             self.chord_track.revision(),
             self.chord_follow_tracks.revision(),
             self.input_monitor_modes.revision(),
+            self.deactivated_tracks.revision(),
             self.openutau_vocals.revision(),
             self.audio_input_assignments.revision(),
             self.track_stacks.revision(),
