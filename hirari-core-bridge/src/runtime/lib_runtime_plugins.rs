@@ -149,6 +149,31 @@ pub(crate) fn plan_aux_output_bindings(
     Ok(plans)
 }
 
+/// Restores one engine's aux-binding registry to `snapshot` (the set
+/// captured before an ENABLE OUTPUTS attempt): clears any bindings
+/// the attempt registered and re-registers the snapshot. ENABLE
+/// failure cleanup uses it so bindings registered by earlier plans in
+/// the same call cannot survive pointing at aux tracks the failure
+/// path just removed, while bindings that existed before the call
+/// survive verbatim. Returns false when a snapshot binding is
+/// refused (they were live before the call, so this is a registry
+/// invariant breach, not a user error).
+pub(crate) fn restore_aux_output_bindings_for_engine(
+    engine_key: usize,
+    snapshot: &[crate::project_contracts::AuxOutputBinding],
+) -> bool {
+    if engine_key == 0 {
+        return snapshot.is_empty();
+    }
+    crate::project_contracts::clear_aux_output_bindings_for_engine(engine_key);
+    for binding in snapshot {
+        if !crate::project_contracts::register_aux_output_binding(*binding) {
+            return false;
+        }
+    }
+    true
+}
+
 impl HirariCore {
     pub fn openutau_project_state_json(&self) -> String {
         self.openutau_vocals
@@ -591,6 +616,12 @@ impl HirariCore {
             Ok(plans) => plans,
             Err(code) => return refusal(code, Some(path), manifest),
         };
+        // Snapshot the engine's whole registry before mutating it so a
+        // failure below can roll back bindings registered by earlier
+        // plans in this call (their aux tracks are removed too) while
+        // pre-existing bindings survive verbatim.
+        let pre_enable_bindings =
+            crate::project_contracts::aux_output_bindings_for_engine(engine_key);
         let mut created = Vec::new();
         let mut created_ids: Vec<u32> = Vec::new();
         let mut bound = Vec::new();
@@ -603,6 +634,8 @@ impl HirariCore {
                     for created_id in &created_ids {
                         let _ = self.remove_track(*created_id);
                     }
+                    let _ =
+                        restore_aux_output_bindings_for_engine(engine_key, &pre_enable_bindings);
                     return refusal("aux_track_creation_failed", Some(path), manifest);
                 }
                 created_ids.push(id);
@@ -626,6 +659,7 @@ impl HirariCore {
                 for created_id in &created_ids {
                     let _ = self.remove_track(*created_id);
                 }
+                let _ = restore_aux_output_bindings_for_engine(engine_key, &pre_enable_bindings);
                 return refusal("aux_binding_rejected", Some(path), manifest);
             }
             crate::plugin_sandbox_host::chain::preallocate_staged_aux_planes(
@@ -1261,5 +1295,58 @@ mod registry_snapshot_diagnostic_tests {
                 .map(Vec::len),
             Some(0)
         );
+    }
+
+    // ENABLE failure cleanup seam: there is no fault-injection seam for
+    // `add_aux_track`, so the cleanup helper ENABLE calls on both of
+    // its failure paths is pinned directly — a binding registered by
+    // plan 1 of a failed call must be gone afterwards, and bindings
+    // that pre-existed the call must survive verbatim.
+    #[test]
+    fn enable_outputs_failure_cleanup_drops_bindings_registered_by_earlier_plans() {
+        let engine_key = 0xa170_0000usize + (std::process::id() as usize % 10_000) * 16;
+        crate::project_contracts::clear_aux_output_bindings_for_engine(engine_key);
+        let pre_existing = crate::project_contracts::AuxOutputBinding {
+            engine_key,
+            source_track_id: 7,
+            plugin_index: 0,
+            source_bus_index: 1,
+            destination_track_id: 21,
+            gain: 1.0,
+        };
+        let plan_one = crate::project_contracts::AuxOutputBinding {
+            engine_key,
+            source_track_id: 7,
+            plugin_index: 0,
+            source_bus_index: 2,
+            destination_track_id: 22,
+            gain: 1.0,
+        };
+
+        // Fresh ENABLE whose plan 2 fails: plan 1's binding is gone.
+        assert!(crate::project_contracts::register_aux_output_binding(plan_one));
+        assert!(crate::restore_aux_output_bindings_for_engine(engine_key, &[]));
+        assert!(
+            crate::project_contracts::aux_output_bindings_for_engine(engine_key).is_empty(),
+            "the failed call's plan-1 binding must not survive"
+        );
+
+        // ENABLE over a pre-existing binding whose later plan fails:
+        // the new binding drops, the pre-existing one survives.
+        assert!(crate::project_contracts::register_aux_output_binding(pre_existing));
+        assert!(crate::project_contracts::register_aux_output_binding(plan_one));
+        assert_eq!(
+            crate::project_contracts::aux_output_bindings_for_engine(engine_key).len(),
+            2
+        );
+        assert!(crate::restore_aux_output_bindings_for_engine(
+            engine_key,
+            &[pre_existing]
+        ));
+        assert_eq!(
+            crate::project_contracts::aux_output_bindings_for_engine(engine_key),
+            vec![pre_existing]
+        );
+        crate::project_contracts::clear_aux_output_bindings_for_engine(engine_key);
     }
 }

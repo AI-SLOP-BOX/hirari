@@ -687,6 +687,11 @@ impl Drop for HirariUnifiedEngine {
         // Sandbox observed-health state is keyed by engine address for the
         // same reason. Drop it after shutdown() has joined the recovery thread.
         unsafe { crate::plugin_sandbox_maintenance::hirari_plugin_sandbox_maintenance_forget(self.host()) };
+        // Aux bindings are keyed by this engine's block-state address;
+        // a later engine may reuse it and inherit stale routing (and
+        // the graph walk's aux fast path stays defeated) unless the
+        // registry entry drops with the engine, like the other caches.
+        crate::project_contracts::clear_aux_output_bindings_for_engine(self.engine_block_state());
         // The bag owns the teardown order: the block goes before the stores it
         // borrows and the journal stops before the state its writer reads.
         crate::engine_session::hirari_engine_session_destroy(self.session);
@@ -769,3 +774,52 @@ unsafe extern "C" fn emit_structure_marker(context: *mut c_void, start: u64, len
 
 #[path = "engine_native_sync.rs"]
 mod sync_;
+
+#[cfg(test)]
+mod aux_binding_drop_tests {
+    // Engine-drop home declared here (not track_runtime_contract.rs,
+    // an FFI integration test that cannot see the pub(crate) registry):
+    // dropping the owning core/engine must clear its aux bindings so a
+    // recycled block-state address starts empty on the next engine.
+    #[test]
+    fn dropping_a_core_clears_its_aux_bindings_and_a_recreated_core_starts_empty() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let engine_key = core
+            .engine_opt()
+            .expect("engine must exist")
+            .engine_block_state();
+        assert_ne!(engine_key, 0);
+        crate::project_contracts::clear_aux_output_bindings_for_engine(engine_key);
+        let binding = crate::project_contracts::AuxOutputBinding {
+            engine_key,
+            source_track_id: 101,
+            plugin_index: 0,
+            source_bus_index: 1,
+            destination_track_id: 102,
+            gain: 1.0,
+        };
+        assert!(crate::project_contracts::register_aux_output_binding(binding));
+        assert_eq!(
+            crate::project_contracts::aux_output_bindings_for_engine(engine_key),
+            vec![binding]
+        );
+
+        drop(core);
+        assert!(
+            crate::project_contracts::aux_output_bindings_for_engine(engine_key).is_empty(),
+            "engine drop must clear its aux bindings"
+        );
+
+        let recreated = crate::HirariCore::new_offline().expect("recreated core must initialize");
+        let recreated_key = recreated
+            .engine_opt()
+            .expect("engine must exist")
+            .engine_block_state();
+        assert_ne!(recreated_key, 0);
+        assert!(
+            crate::project_contracts::aux_output_bindings_for_engine(recreated_key).is_empty(),
+            "a recreated engine must not inherit bindings from a recycled address"
+        );
+    }
+}

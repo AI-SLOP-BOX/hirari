@@ -308,3 +308,157 @@ fn late_project_load_failure_restores_the_complete_editable_session() {
     assert!((fixture.macro_value(11) - 0.0).abs() < 0.0001);
     assert!(core.end_undo_transaction());
 }
+
+// Round-17 P1-1: aux bindings are cleared and re-registered inside
+// `restore_project_elements` with only an in-function handoff, so a
+// failure after it returns (finalize) used to restore project A
+// natively while the registry kept candidate B's bindings under the
+// remapped ids. Cancelling at the finalize progress bump (the last
+// unit before finalize's cancelled check) must restore A's registry
+// verbatim, and a successful B load must still replace it.
+#[test]
+fn load_cancelled_at_finalize_restores_outgoing_aux_bindings() {
+    let fixture = CoreProjectLoadFixture::new("aux-rollback-finalize");
+    let core = &fixture.core;
+    let audio = core.add_audio_track();
+    assert_ne!(audio, 0);
+    let wav = fixture.directory.join("aux-rollback-tone.wav");
+    write_test_tone_wav(&wav, 48_000, 4_800);
+    assert!(core.add_region(audio, wav.to_string_lossy().as_ref(), 0.0));
+    let path = "builtin://passthrough";
+    let bus = |index: u32| crate::project_contracts::PluginOutputBusContract {
+        index,
+        name: format!("Bus {index}"),
+        channels: 2,
+        layout: "stereo".to_owned(),
+        speaker_arrangement: 3,
+        bus_type: if index == 0 { "main" } else { "aux" }.to_owned(),
+        flags: 0,
+    };
+    crate::project_contracts::register_plugin_output_buses(path, vec![bus(0), bus(1)]);
+    assert!(core.apply_audio_config(48_000, 1_024));
+    assert!(
+        core.add_sandboxed_plugin_silent(audio, path),
+        "fixture sandbox slot must insert"
+    );
+    let enabled: serde_json::Value =
+        serde_json::from_str(&core.plugin_enable_outputs_diagnostic_json(audio, 0))
+            .expect("enable diagnostic parses");
+    assert_eq!(
+        enabled.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "ENABLE OUTPUTS must succeed: {enabled}"
+    );
+
+    let engine_key = core.engine_opt().expect("engine").engine_block_state();
+    assert_ne!(engine_key, 0);
+    let outgoing = crate::project_contracts::aux_output_bindings_for_engine(engine_key);
+    assert_eq!(outgoing.len(), 1, "project A must carry one binding: {outgoing:?}");
+    assert_eq!(outgoing[0].source_track_id, audio);
+    assert_eq!(outgoing[0].source_bus_index, 1);
+    assert_eq!(outgoing[0].gain, 1.0);
+
+    // Candidate B is A with a distinct bus-indexed route (bus 2 at
+    // half gain), written directly like the invalid-Cue candidate
+    // above so save admission cannot normalize it away.
+    assert!(core.save_project(&fixture.path));
+    let mut candidate =
+        crate::project::ProjectDocument::load(&fixture.path).expect("saved project A loads");
+    let route = candidate
+        .audio_routes
+        .iter_mut()
+        .find(|route| route.source_bus_index == 1)
+        .expect("project A's bus route must persist");
+    route.source_bus_index = 2;
+    route.gain = 0.5;
+    let candidate_path = fixture.directory.join("candidate-b.hirari");
+    std::fs::write(
+        &candidate_path,
+        serde_json::to_vec_pretty(&candidate).expect("candidate must serialize"),
+    )
+    .expect("candidate file must be writable");
+
+    // Cancel on the last progress unit before finalize: region/track
+    // hydration (including B's aux registrations) has completed, and
+    // finalize's entry check is the exit that must roll back.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let error = core
+        .load_project_v2_cancellable_with_progress(
+            candidate_path.to_str().unwrap(),
+            &cancel,
+            &|done, total| {
+                if done + 1 == total {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
+        .expect_err("a load cancelled at finalize must abort");
+    assert!(
+        error.to_string().contains("cancelled"),
+        "the refusal must name the cancellation: {error:#}"
+    );
+
+    let restored_key = core.engine_opt().expect("engine").engine_block_state();
+    assert_eq!(restored_key, engine_key);
+    let restored = crate::project_contracts::aux_output_bindings_for_engine(restored_key);
+    assert_eq!(
+        restored, outgoing,
+        "a finalize-cancelled load must restore project A's aux bindings verbatim"
+    );
+
+    // The graph tap still routes A's staged planes for the restored
+    // binding's slot.
+    {
+        use crate::plugin_sandbox_host::chain::{
+            copy_staged_aux_plane, current_staged_aux_sequence, publish_staged_aux_planes,
+        };
+        let binding = &restored[0];
+        let before = current_staged_aux_sequence();
+        publish_staged_aux_planes(binding.source_track_id, binding.plugin_index, &mut |out| {
+            out[0][0][..4].copy_from_slice(&[0.25, 0.5, 0.75, 1.0]);
+            out[0][1][..4].copy_from_slice(&[-0.25, -0.5, -0.75, -1.0]);
+            1
+        });
+        let mut left = [0.0f32; 4];
+        let mut right = [0.0f32; 4];
+        assert!(
+            copy_staged_aux_plane(
+                binding.source_track_id,
+                binding.plugin_index,
+                0,
+                before,
+                &mut left,
+                &mut right,
+            ),
+            "the tap must route project A's staged plane"
+        );
+        assert_eq!(left, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(right, [-0.25, -0.5, -0.75, -1.0]);
+    }
+
+    // Existing behavior pinned: a successful B load replaces the
+    // registry with B's bindings.
+    core.load_project_v2(candidate_path.to_str().unwrap())
+        .expect("candidate B must load when not cancelled");
+    let candidate_key = core.engine_opt().expect("engine").engine_block_state();
+    let candidate_bindings =
+        crate::project_contracts::aux_output_bindings_for_engine(candidate_key);
+    assert_eq!(candidate_bindings.len(), 1, "candidate B bindings: {candidate_bindings:?}");
+    assert_eq!(candidate_bindings[0].source_bus_index, 2);
+    assert_eq!(candidate_bindings[0].gain, 0.5);
+    assert_ne!(candidate_bindings, outgoing);
+    let layout_ids: Vec<u32> = fixture
+        .layout()
+        .as_array()
+        .expect("layout array")
+        .iter()
+        .filter_map(|track| track["id"].as_u64())
+        .map(|id| id as u32)
+        .collect();
+    assert!(
+        layout_ids.contains(&candidate_bindings[0].destination_track_id),
+        "candidate B's aux destination must exist: {layout_ids:?}"
+    );
+
+    crate::project_contracts::register_plugin_output_buses(path, vec![]);
+}

@@ -266,6 +266,21 @@ impl ProjectDocument {
         }
         let mut audio_route_keys = HashSet::with_capacity(self.audio_routes.len());
         for route in &self.audio_routes {
+            // Bus-indexed (multi-output aux) rows name a sandbox slot
+            // on the source track: hydration re-registers the live
+            // binding registry from them and never applies them
+            // through the kernel, so the slot must exist as a sandbox
+            // chain entry or the binding could never be restored.
+            // Save emits these rows with send/pre_fader both off (the
+            // tap is neither a kernel route nor a fader send); any
+            // other flag shape would not survive the next save's
+            // registry merge, so it is not representable either.
+            let aux_slot_is_sandbox = route.source_bus_index == 0
+                || track_document_order
+                    .get(&route.source_id)
+                    .and_then(|position| self.tracks.get(*position))
+                    .and_then(|track| track.plugin_types.get(route.source_plugin_index as usize))
+                    .is_some_and(|kind| *kind == u32::MAX);
             if route.source_id == route.destination_id
                 || !track_ids.contains(&route.source_id)
                 || !track_ids.contains(&route.destination_id)
@@ -278,7 +293,22 @@ impl ProjectDocument {
                 || route.gain > 2.0
                 || (route.send && !bus_track_ids.contains(&route.destination_id))
                 || (!route.send && route.pre_fader)
-                || !audio_route_keys.insert((route.source_id, route.destination_id, route.send))
+                // Bus range + plug-in-index-without-bus rule (the
+                // staged-plane bound and the slot field's meaning).
+                || route.validate().is_err()
+                || !aux_slot_is_sandbox
+                || (route.source_bus_index > 0 && (route.send || route.pre_fader))
+                // A main-pair kernel edge and a bus-indexed aux edge
+                // between the same pair are distinct connections
+                // (the registry keys bindings by slot+bus), so the
+                // dedup key carries the bus fields.
+                || !audio_route_keys.insert((
+                    route.source_id,
+                    route.destination_id,
+                    route.send,
+                    route.source_bus_index,
+                    route.source_plugin_index,
+                ))
             {
                 bail!("invalid or duplicate audio route");
             }

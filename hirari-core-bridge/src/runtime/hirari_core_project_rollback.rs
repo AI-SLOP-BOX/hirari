@@ -48,6 +48,15 @@ pub(crate) struct ProjectLoadRollbackState {
     /// `document.clip_controller_events`: stranded rows come back
     /// verbatim on rollback like hitpoints.
     clip_controller_events: Vec<crate::project_contracts::ClipControllerEventContract>,
+    /// Aux-binding registry snapshot for the capturing engine, taken
+    /// directly like hitpoints above: candidate hydration clears and
+    /// re-registers bindings inside `restore_project_elements`, and
+    /// failures after it returns (finalize) roll back through here, so
+    /// the outgoing project's bindings must come back verbatim. The
+    /// key is stored separately because an empty snapshot must still
+    /// clear candidate registrations made under the same key.
+    aux_engine_key: usize,
+    aux_output_bindings: Vec<crate::project_contracts::AuxOutputBinding>,
 }
 
 impl HirariCore {
@@ -130,6 +139,12 @@ impl HirariCore {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("clip controller event lock poisoned"))?
                 .clone();
+            let aux_engine_key = engine.engine_block_state();
+            let aux_output_bindings = if aux_engine_key != 0 {
+                crate::project_contracts::aux_output_bindings_for_engine(aux_engine_key)
+            } else {
+                Vec::new()
+            };
             let vca_groups = serde_json::from_str(engine.get_vca_snapshot_json().as_str())
                 .map_err(|_| anyhow::anyhow!("VCA snapshot is malformed"))?;
             let sample_rate = u32::try_from(engine.get_sample_rate().round() as u64)
@@ -238,6 +253,8 @@ impl HirariCore {
                 mix_snapshots,
                 hitpoints,
                 clip_controller_events,
+                aux_engine_key,
+                aux_output_bindings,
             })
         })();
         if capture.is_err() {
@@ -599,6 +616,26 @@ impl HirariCore {
             crate::snapshots::SnapshotOrchestrator {
                 snapshots: state.mix_snapshots.clone(),
             };
+        // Aux bindings restore verbatim from the direct capture (no
+        // remap: rollback restores the native snapshot whose track ids
+        // are the captured document ids). Clear first so candidate
+        // registrations made during hydration cannot leak into the
+        // restored project under the recycled ids, then re-register
+        // and preallocate the staged planes the graph tap copies from;
+        // a refusal bails so a silently unrouted aux bus is never
+        // reported as restored.
+        if state.aux_engine_key != 0 {
+            crate::project_contracts::clear_aux_output_bindings_for_engine(state.aux_engine_key);
+            for binding in &state.aux_output_bindings {
+                if !crate::project_contracts::register_aux_output_binding(*binding) {
+                    anyhow::bail!("failed to restore aux output bindings during project rollback");
+                }
+                crate::plugin_sandbox_host::chain::preallocate_staged_aux_planes(
+                    binding.source_track_id,
+                    binding.plugin_index,
+                );
+            }
+        }
 
         let core = engine.get_core();
         if !unsafe {

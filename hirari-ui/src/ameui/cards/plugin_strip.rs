@@ -909,9 +909,11 @@ impl HirariAmeApp {
                 // in the status line, never a guessed success), and
                 // the caption follows the envelope's routing readback:
                 // "not yet audible" until bound, routed afterwards.
-                // The readback is live-session state: bindings are
-                // registered in the running engine, so a reloaded
-                // project starts unbound until ENABLE runs again.
+                // Bindings persist with the project: save merges the
+                // live registry into the document routes and load
+                // re-registers them in the new engine, so after a
+                // reload the readback already reports routed (and
+                // ENABLE OUTPUTS stays disabled) without a second run.
                 if self.workspace_screen.get() == "PLUGINS" {
                     let selected = self.selected_plugin.get();
                     let is_sandbox_slot = track
@@ -939,7 +941,7 @@ impl HirariAmeApp {
                                 if buses.len() > 1 {
                                     rows.push(View::Caption(
                                         if routed {
-                                            "Aux outputs routed — audible through the aux tracks."
+                                            "Aux outputs routed — audible through the aux tracks (saved with the project)."
                                                 .to_owned()
                                         } else {
                                             "Extra buses are not yet audible until ENABLE OUTPUTS binds them."

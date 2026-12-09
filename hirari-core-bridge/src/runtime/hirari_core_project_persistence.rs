@@ -246,6 +246,50 @@ impl HirariCore {
         document.audio_routes =
             serde_json::from_str(engine.get_routing_snapshot_json().as_str())
                 .map_err(|_| anyhow::anyhow!("native routing snapshot is malformed"))?;
+        // Multi-output aux bindings live only in the live-session
+        // registry (ENABLE OUTPUTS deliberately creates no kernel
+        // route — fanout would sum the source's main pair), so the
+        // kernel snapshot above cannot carry them and every save
+        // would silently drop them. Merge each live binding for this
+        // engine as a bus-indexed route row; hydration re-registers
+        // the registry from these rows instead of applying them
+        // through the kernel. Document-only prune, like the
+        // save-time filters below: a binding whose source track,
+        // destination track, or source sandbox slot is absent from
+        // this snapshot (track/slot removed after ENABLE) stays in
+        // the registry for undo but is not persisted.
+        {
+            let engine_key = engine.engine_block_state();
+            if engine_key != 0 {
+                let tracks_by_id: std::collections::HashMap<
+                    u32,
+                    &crate::project::ProjectTrack,
+                > = document.tracks.iter().map(|track| (track.id, track)).collect();
+                for binding in crate::project_contracts::aux_output_bindings_for_engine(engine_key)
+                {
+                    let slot_live = tracks_by_id
+                        .get(&binding.source_track_id)
+                        .is_some_and(|track| {
+                            track
+                                .plugin_types
+                                .get(binding.plugin_index as usize)
+                                .is_some_and(|kind| *kind == u32::MAX)
+                        })
+                        && tracks_by_id.contains_key(&binding.destination_track_id);
+                    if slot_live {
+                        document.audio_routes.push(crate::project_contracts::AudioRouteContract {
+                            source_id: binding.source_track_id,
+                            destination_id: binding.destination_track_id,
+                            gain: binding.gain,
+                            send: false,
+                            pre_fader: false,
+                            source_bus_index: binding.source_bus_index,
+                            source_plugin_index: binding.plugin_index,
+                        });
+                    }
+                }
+            }
+        }
         document.cycle_start_sample = engine.cycle_start();
         document.cycle_end_sample = engine.cycle_end();
         document.cycle_enabled =

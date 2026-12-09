@@ -383,13 +383,24 @@ pub struct AudioRouteContract {
     /// source track (protocol v15 plane `index - 1`), routed to the
     /// destination aux track instead of the source's main pair. The
     /// routing kernel's gain/send tables carry only the main pair, so
-    /// a bus-indexed edge must never be hydrated through them; the
-    /// live-session binding registry below is the authority this wave
-    /// (save-snapshot emission and hydration consumption live in files
-    /// outside this change's ownership and are the documented
-    /// follow-up — see the registry note).
+    /// a bus-indexed edge must never be hydrated through them: save
+    /// merges the live binding registry into the kernel snapshot as
+    /// these rows, and hydration re-registers the registry from them
+    /// (see the registry note below).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub source_bus_index: u32,
+    /// Chain index of the sandbox plug-in slot on the source track
+    /// whose output bus `source_bus_index` taps. Only meaningful for
+    /// bus-indexed (`source_bus_index > 0`) routes, which is also the
+    /// only shape save emits (ENABLE OUTPUTS binds sandbox slots
+    /// only); `0` is both the default for legacy/main routes and a
+    /// legitimate first-slot binding, so it is omitted from JSON
+    /// exactly like the bus index. The slot identity must persist:
+    /// the registry key and the staged-plane registry are both
+    /// (track, chain index), and a source track may carry several
+    /// sandbox slots whose buses cannot be told apart by track alone.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_plugin_index: u32,
 }
 
 /// Largest representable [`AudioRouteContract::source_bus_index`]:
@@ -399,15 +410,24 @@ pub struct AudioRouteContract {
 pub const MAX_AUX_ROUTE_BUS_INDEX: u32 = 4;
 
 impl AudioRouteContract {
-    /// Fail-closed range check for the bus-index field. Document
-    /// validation (`project_validation.rs`) is outside this change's
-    /// ownership and does not call this yet, so the registry and the
-    /// graph tap re-check the same bound at their own boundaries.
+    /// Fail-closed checks for the bus-index fields: the bus index
+    /// must stay within the staged aux planes, and a plug-in slot
+    /// index without a bus index is unrepresentable (the kernel
+    /// snapshot never emits it, so it would silently vanish on the
+    /// next save). Document validation calls this per route; the
+    /// registry and the graph tap re-check the same bounds at their
+    /// own boundaries.
     pub fn validate(&self) -> Result<()> {
         if self.source_bus_index > MAX_AUX_ROUTE_BUS_INDEX {
             bail!(
                 "audio route source bus index {} exceeds the staged aux plane count",
                 self.source_bus_index
+            );
+        }
+        if self.source_bus_index == 0 && self.source_plugin_index != 0 {
+            bail!(
+                "audio route source plug-in index {} requires a bus-indexed route",
+                self.source_plugin_index
             );
         }
         Ok(())
@@ -420,10 +440,11 @@ impl AudioRouteContract {
 /// OUTPUTS) at `gain`. Keyed by the owning engine block state's
 /// address (`engine_key`, the `EngineBlockState` pointer the graph
 /// walk runs on) so bindings for one engine can never be read by
-/// another engine's walk. Runtime-only: the persisted form is
-/// [`AudioRouteContract`] with `source_bus_index` set; this registry
-/// is the live-session authority until save/hydration wiring lands
-/// (see the field doc).
+/// another engine's walk. The registry is the live-session
+/// authority; the persisted form is [`AudioRouteContract`] with
+/// `source_bus_index`/`source_plugin_index` set — save merges these
+/// bindings into the document routes and hydration re-registers
+/// them under the loading engine's block state (see the field doc).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AuxOutputBinding {
     pub engine_key: usize,
@@ -1912,6 +1933,7 @@ mod aux_route_contract_tests {
             send: false,
             pre_fader: false,
             source_bus_index,
+            source_plugin_index: 0,
         }
     }
 
@@ -1952,6 +1974,35 @@ mod aux_route_contract_tests {
         assert!(
             route(MAX_AUX_ROUTE_BUS_INDEX + 1).validate().is_err(),
             "a bus past the staged planes is unrepresentable"
+        );
+    }
+
+    #[test]
+    fn aux_route_plugin_index_round_trips_and_requires_a_bus_index() {
+        // The slot identity rides beside the bus index: slot 0 (the
+        // common case) stays omitted like the main-bus index, a later
+        // chain slot serializes explicitly.
+        let slotted = AudioRouteContract {
+            source_plugin_index: 2,
+            ..route(1)
+        };
+        let text = serde_json::to_string(&slotted).expect("slotted aux route serializes");
+        assert!(text.contains("\"source_plugin_index\":2"), "{text}");
+        assert!(text.contains("\"source_bus_index\":1"), "{text}");
+        let parsed: AudioRouteContract =
+            serde_json::from_str(&text).expect("slotted aux route reparses");
+        assert_eq!(parsed, slotted);
+        slotted.validate().expect("bus-indexed slot validates");
+        // A slot index on a main-bus route has no persisted meaning:
+        // the kernel snapshot never emits it, so admitting it would
+        // lose the slot silently on the next save.
+        let orphan_slot = AudioRouteContract {
+            source_plugin_index: 2,
+            ..route(0)
+        };
+        assert!(
+            orphan_slot.validate().is_err(),
+            "a plug-in index without a bus index is unrepresentable"
         );
     }
 

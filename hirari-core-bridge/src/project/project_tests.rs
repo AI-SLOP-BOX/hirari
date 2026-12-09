@@ -522,6 +522,7 @@ mod tests {
             send: true,
             pre_fader: true,
             source_bus_index: 0,
+            source_plugin_index: 0,
         });
         document.validate().unwrap();
         let path = temp_path("audio-routes");

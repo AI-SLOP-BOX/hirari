@@ -448,17 +448,83 @@ impl HirariCore {
             }
         }
 
+        // Multi-output aux bindings are live-session registry state
+        // keyed by this engine's block state, not kernel routes. The
+        // outgoing project's bindings must not leak into the
+        // candidate (the same engine survives the load and track ids
+        // are recycled), so snapshot them for the rollback path and
+        // clear the slate before the route loop re-registers the
+        // candidate's bus-indexed rows. A failure from here on rolls
+        // the native project back through `rollback_error`; handing
+        // the outgoing bindings back alongside keeps the restored
+        // project routed exactly as it was. (Failures after this
+        // function returns — finalize — restore the native project
+        // without this registry handoff; see the batch note.)
+        let aux_engine_key = engine.engine_block_state();
+        let outgoing_aux_bindings = if aux_engine_key != 0 {
+            crate::project_contracts::aux_output_bindings_for_engine(aux_engine_key)
+        } else {
+            Vec::new()
+        };
+        if aux_engine_key != 0 {
+            crate::project_contracts::clear_aux_output_bindings_for_engine(aux_engine_key);
+        }
+        let restore_outgoing_aux_bindings = |error: anyhow::Error| -> anyhow::Error {
+            let error = rollback_error(error);
+            if aux_engine_key != 0 {
+                crate::project_contracts::clear_aux_output_bindings_for_engine(aux_engine_key);
+                for binding in &outgoing_aux_bindings {
+                    crate::project_contracts::register_aux_output_binding(*binding);
+                }
+            }
+            error
+        };
         for route in &document.audio_routes {
-            let native_source_id = *native_track_ids
-                .get(&route.source_id)
-                .ok_or_else(|| anyhow::anyhow!("audio route source references an unknown track"))
-                .map_err(rollback_error)?;
-            let native_destination_id = *native_track_ids
-                .get(&route.destination_id)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("audio route destination references an unknown track")
-                })
-                .map_err(rollback_error)?;
+            let native_source_id = match native_track_ids.get(&route.source_id) {
+                Some(native_source_id) => *native_source_id,
+                None => {
+                    return Err(restore_outgoing_aux_bindings(anyhow::anyhow!(
+                        "audio route source references an unknown track"
+                    )))
+                }
+            };
+            let native_destination_id = match native_track_ids.get(&route.destination_id) {
+                Some(native_destination_id) => *native_destination_id,
+                None => {
+                    return Err(restore_outgoing_aux_bindings(anyhow::anyhow!(
+                        "audio route destination references an unknown track"
+                    )))
+                }
+            };
+            // Bus-indexed rows are multi-output aux bindings, not
+            // kernel edges: applying one through the gain/send tables
+            // would sum the source's main pair into the aux track.
+            // Re-register the live binding under this engine's block
+            // state with the remapped native ids, and preallocate the
+            // staged planes the graph tap copies from (the ENABLE
+            // OUTPUTS pair of calls). Document validation has already
+            // bounded the bus index, the slot, and the gain; the
+            // registry re-checks them and a refusal fails the load.
+            if route.source_bus_index > 0 {
+                let binding = crate::project_contracts::AuxOutputBinding {
+                    engine_key: aux_engine_key,
+                    source_track_id: native_source_id,
+                    plugin_index: route.source_plugin_index,
+                    source_bus_index: route.source_bus_index,
+                    destination_track_id: native_destination_id,
+                    gain: route.gain,
+                };
+                if !crate::project_contracts::register_aux_output_binding(binding) {
+                    return Err(restore_outgoing_aux_bindings(anyhow::anyhow!(
+                        "native engine rejected persisted aux bus route"
+                    )));
+                }
+                crate::plugin_sandbox_host::chain::preallocate_staged_aux_planes(
+                    native_source_id,
+                    route.source_plugin_index,
+                );
+                continue;
+            }
             let accepted = if route.send {
                 engine.set_send_route(native_source_id, native_destination_id, route.gain,
                                       route.pre_fader, true)
@@ -466,7 +532,7 @@ impl HirariCore {
                 engine.set_route_gain(native_source_id, native_destination_id, route.gain, true)
             };
             if !accepted {
-                return Err(rollback_error(anyhow::anyhow!(
+                return Err(restore_outgoing_aux_bindings(anyhow::anyhow!(
                     "native engine rejected persisted audio route or send"
                 )));
             }
@@ -477,10 +543,14 @@ impl HirariCore {
         // after the complete track/plugin/region graph has been hydrated;
         // otherwise a partial project could become audible as a frozen track.
         for artifact in &document.freeze_artifacts {
-            let native_track_id = *native_track_ids
-                .get(&artifact.track_id)
-                .ok_or_else(|| anyhow::anyhow!("freeze artifact references an unknown track"))
-                .map_err(rollback_error)?;
+            let native_track_id = match native_track_ids.get(&artifact.track_id) {
+                Some(native_track_id) => *native_track_id,
+                None => {
+                    return Err(restore_outgoing_aux_bindings(anyhow::anyhow!(
+                        "freeze artifact references an unknown track"
+                    )))
+                }
+            };
             let cache_path = std::path::Path::new(&artifact.path);
             let resolved_cache_path = if cache_path.is_absolute() {
                 cache_path.to_path_buf()
@@ -493,7 +563,7 @@ impl HirariCore {
                 artifact.total_samples,
                 sample_rate,
             ) {
-                return Err(rollback_error(anyhow::anyhow!(
+                return Err(restore_outgoing_aux_bindings(anyhow::anyhow!(
                     "native engine failed to restore freeze artifact for track {}",
                     artifact.track_id
                 )));
