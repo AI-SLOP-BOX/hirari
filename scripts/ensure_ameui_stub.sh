@@ -32,6 +32,41 @@ TOML
     echo "Created a placeholder at $AMEKIT_DIR (manifest only; not buildable)"
 fi
 
+PROTOCOL_DIR="$ROOT_DIR/../AmeKit/plugin-protocol"
+if [ ! -f "$PROTOCOL_DIR/Cargo.toml" ]; then
+    mkdir -p "$PROTOCOL_DIR/src"
+    cat > "$PROTOCOL_DIR/Cargo.toml" <<'TOML'
+[package]
+name = "hirari-plugin-protocol"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Allocation-free Rust ABI primitives shared with the isolated plugin worker."
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "hirari-plugin-host-worker"
+path = "src/bin/plugin_worker.rs"
+required-features = ["worker-runtime"]
+
+[features]
+worker-runtime = []
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-sys = { version = "0.2.18", default-features = false, features = ["audio_unit"] }
+TOML
+    printf '//! Manifest-only placeholder for the plugin protocol crate.\n' > "$PROTOCOL_DIR/src/lib.rs"
+    echo "Created a placeholder at $PROTOCOL_DIR (manifest only; not buildable)"
+fi
+
 if [ -f "$AMEUI_DIR/Cargo.toml" ]; then
     echo "AmeUI sibling already present at $AMEUI_DIR - leaving it alone"
     exit 0

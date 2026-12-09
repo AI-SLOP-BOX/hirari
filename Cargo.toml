@@ -3,7 +3,6 @@ members = [
     "hirari-ui",
     "hirari-core-bridge",
     "hirari-moufu-adapter",
-    "hirari-plugin-protocol",
     "tests/fixtures/minimal-gain-clap"
 ]
 resolver = "2"
@@ -53,6 +52,7 @@ hirari-moufu-adapter = { path = "./hirari-moufu-adapter" }
 # types are the same crate instance across the boundary.
 ame-ui = { path = "../AmeUI" }
 ame-kit = { path = "../AmeKit/native" }
+hirari-plugin-protocol = { path = "../AmeKit/plugin-protocol" }
 vello = "0.11"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 

@@ -49,7 +49,7 @@ export CARGO_INCREMENTAL=0
 cargo fetch --locked
 cargo check --workspace --all-targets --locked
 cargo test --workspace --all-targets --locked -- --test-threads=1
-cargo test -p hirari-plugin-protocol --features worker-runtime --all-targets --locked -- --test-threads=1
+cargo test --manifest-path "$ROOT_DIR/../AmeKit/plugin-protocol/Cargo.toml" --features worker-runtime --all-targets --locked -- --test-threads=1
 if [ "${HIRARI_CLEAN_BUILD_APP:-0}" = "1" ]; then
   "$ROOT_DIR/scripts/build_app.sh"
   "$ROOT_DIR/scripts/verify_release_bundle.sh" "$ROOT_DIR/packaging/Hirari DAW.app"

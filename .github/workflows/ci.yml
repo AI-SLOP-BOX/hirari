@@ -38,19 +38,18 @@ jobs:
           done
       - name: Test release build script contracts
         run: ./scripts/test_release_build_scripts.sh
-      - name: Compile the engine crates
-        run: cargo check -p hirari-core-bridge -p hirari-moufu-adapter -p hirari-plugin-protocol --all-targets --locked
-      - name: Run engine and plugin protocol tests
+      # hirari-core-bridge and hirari-plugin-protocol now live against
+      # sibling trees (../AmeKit/plugin-protocol) that this workflow
+      # cannot check out (AmeKit is a plain shared tree, not a GitHub
+      # repo); the placeholder stubs above only let cargo resolve
+      # manifests. Engine/protocol checks and tests run on the
+      # internal Linux CI with the real sibling trees.
+      - name: Compile the moufu adapter (engine crates need sibling trees)
+        run: cargo check -p hirari-moufu-adapter --all-targets --locked
+      - name: Run moufu adapter tests
         run: >-
-          cargo test -p hirari-core-bridge -p hirari-moufu-adapter
-          -p hirari-plugin-protocol --all-targets --locked
+          cargo test -p hirari-moufu-adapter --all-targets --locked
           -- --test-threads=1
-      - name: Exercise the plugin worker runtime
-        run: >-
-          cargo test -p hirari-plugin-protocol --features worker-runtime
-          --all-targets --locked -- --test-threads=1
-      - name: Compare Rust DSP output with frozen C++ references
-        run: >-
-          cargo test -p hirari-core-bridge --lib --locked
-          --features dsp-differential-reference differential_tests
-          -- --test-threads=1
+      # The DSP differential step (hirari-core-bridge --features
+      # dsp-differential-reference) needs the AmeKit sibling tree and
+      # runs on the internal Linux CI instead.

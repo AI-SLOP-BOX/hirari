@@ -17,7 +17,7 @@ case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$ROOT_DIR/$TARGET_DIR" ;; esac
 # frameworks through the crate's `#[link]` attributes.
 # Set HIRARI_VST3_SDK to an official Steinberg VST3 SDK checkout to compile the
 # VST3 adapter into the worker; without it, VST3 requests fail closed.
-cargo build --locked --target-dir "$TARGET_DIR" --manifest-path "$ROOT_DIR/Cargo.toml" \
+cargo build --locked --target-dir "$TARGET_DIR" --manifest-path "$ROOT_DIR/../AmeKit/plugin-protocol/Cargo.toml" \
     -p hirari-plugin-protocol --release --features worker-runtime \
     --bin hirari-plugin-host-worker
 BUILT="$TARGET_DIR/release/hirari-plugin-host-worker"
