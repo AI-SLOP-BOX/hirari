@@ -62,10 +62,7 @@ fn arrangement_end(regions: &[RegionSpan], midi_note_ends: &[u64]) -> u64 {
 }
 
 pub(crate) fn plan_extent(input: &BouncePlanInput) -> Result<HirariBouncePlan, i32> {
-    if !input.sample_rate.is_finite()
-        || input.sample_rate <= 0.0
-        || input.sample_rate > 384_000.0
-    {
+    if !input.sample_rate.is_finite() || input.sample_rate <= 0.0 || input.sample_rate > 384_000.0 {
         return Err(BOUNCE_PLAN_INVALID_RATE);
     }
     let output_rate = input.sample_rate as u32;
@@ -188,10 +185,7 @@ mod tests {
         }
     }
 
-    fn input<'a>(
-        regions: &'a [RegionSpan],
-        notes: &'a [u64],
-    ) -> BouncePlanInput<'a> {
+    fn input<'a>(regions: &'a [RegionSpan], notes: &'a [u64]) -> BouncePlanInput<'a> {
         BouncePlanInput {
             regions,
             midi_note_ends: notes,
@@ -283,7 +277,11 @@ mod tests {
         ];
         for (state, terminal, cancellable, pausable, resumable) in states {
             assert_eq!(hirari_bounce_state_terminal(state), terminal, "{state}");
-            assert_eq!(hirari_bounce_state_cancellable(state), cancellable, "{state}");
+            assert_eq!(
+                hirari_bounce_state_cancellable(state),
+                cancellable,
+                "{state}"
+            );
             assert_eq!(hirari_bounce_state_pausable(state), pausable, "{state}");
             assert_eq!(hirari_bounce_state_resumable(state), resumable, "{state}");
         }

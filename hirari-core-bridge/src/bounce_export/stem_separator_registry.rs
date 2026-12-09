@@ -74,8 +74,7 @@ impl OssProvider {
     /// Mirrors the C++ adapter: a configured but unusable backend reports
     /// unavailable rather than silently falling back to the heuristic split.
     fn available(&self) -> bool {
-        self.config.backend != StemSeparatorBackend::Heuristic
-            && !self.config.model_path.is_empty()
+        self.config.backend != StemSeparatorBackend::Heuristic && !self.config.model_path.is_empty()
     }
 
     fn model_file_name(&self) -> String {
@@ -212,7 +211,11 @@ mod tests {
 
     fn two_plane_tone(samples: usize) -> Vec<Vec<f32>> {
         (0..2)
-            .map(|_| (0..samples).map(|index| index as f32 / samples as f32).collect())
+            .map(|_| {
+                (0..samples)
+                    .map(|index| index as f32 / samples as f32)
+                    .collect()
+            })
             .collect()
     }
 
@@ -231,17 +234,24 @@ mod tests {
         assert!(!error.is_empty());
         assert_eq!(error, "model path is empty");
 
-        config.model_path = temp_model_path("callback.onnx").to_string_lossy().into_owned();
+        config.model_path = temp_model_path("callback.onnx")
+            .to_string_lossy()
+            .into_owned();
         let path = std::path::PathBuf::from(&config.model_path);
         std::fs::write(&path, b"test").unwrap();
-        let error = registry.install_oss_provider(config.clone(), None).unwrap_err();
+        let error = registry
+            .install_oss_provider(config.clone(), None)
+            .unwrap_err();
         assert_eq!(error, "OSS provider callback is empty");
 
         registry.install_oss_provider(config, Some(split)).unwrap();
         let status = registry.status();
         assert_eq!(status.backend, StemSeparatorBackend::OnnxRuntime);
         assert_eq!(status.backend_name, "ONNX Runtime");
-        assert_eq!(status.display_name, path.file_name().unwrap().to_string_lossy());
+        assert_eq!(
+            status.display_name,
+            path.file_name().unwrap().to_string_lossy()
+        );
         assert!(status.available);
         std::fs::remove_file(path).unwrap();
     }
