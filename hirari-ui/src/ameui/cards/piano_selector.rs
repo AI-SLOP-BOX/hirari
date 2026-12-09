@@ -1409,6 +1409,7 @@ impl HirariAmeApp {
         }
         let mut piano_rows = vec![View::HorizontalScrollView {
             width: picker_width,
+            scroll_to: None,
             children: vec![View::HStack(track_buttons)],
         }
         .scrollbar(ame_ui::view::ScrollbarVisibility::Always)];

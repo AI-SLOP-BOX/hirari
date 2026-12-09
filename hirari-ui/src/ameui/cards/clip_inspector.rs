@@ -596,6 +596,7 @@ impl HirariAmeApp {
                     .frame(Some(40), None),
                 View::HorizontalScrollView {
                     width: field_width,
+                    scroll_to: None,
                     children: vec![direct_routing_row(
                         &self.core,
                         &tracks,

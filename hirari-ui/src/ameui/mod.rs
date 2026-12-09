@@ -1163,12 +1163,14 @@ pub struct HirariAmeApp {
     /// mapping in `mixer_pointer` agrees with the drawn strips.
     mixer_show_hidden: State<bool>,
     /// Requested mixer scroll offset in logical strip units (63 per
-    /// channel column), set by CENTER SELECTED. The framework
-    /// HorizontalScrollView owns the real pan and exposes no
-    /// programmatic offset, so the paint applies this as a
-    /// canvas-internal shift clamped to the viewport estimate; the
-    /// first strip press while it is non-zero recenters it to 0 (see
-    /// `on_strip_eq_pointer` in draw_mixer).
+    /// channel column), set by CENTER SELECTED. `scrollable_mixer_view`
+    /// (cards/mixer_strips) passes it × scale as the framework
+    /// HorizontalScrollView's `scroll_to` pixel command (AmeUI #121):
+    /// the framework applies it on value change, clamped to
+    /// [0, max_offset], and exposes no offset getter — so a manual
+    /// pan does not update this cell, and repeated CENTER presses
+    /// nudge it by ~1px to re-fire the command (see
+    /// `on_mixer_header_action` in draw_mixer).
     mixer_scroll_offset: State<f64>,
     /// Compact workspace sizing for shorter viewports.
     compact_layout: State<bool>,

@@ -232,7 +232,6 @@ fn diagnostic_ok(response: &str) -> bool {
 
 /// Whether a menu id is a toggle whose unchecked state still deserves a
 /// (visibly unchecked) native check item.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn menu_id_is_checkable(action_id: &str) -> bool {
     action_id == "focus.toggle"
         || action_id == "transport.loop_toggle"
@@ -240,7 +239,6 @@ fn menu_id_is_checkable(action_id: &str) -> bool {
         || action_id.starts_with("workspace.")
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn native_shortcut_for(action_id: &str) -> Option<&'static str> {
     // Mirrors the existing `on_shortcut` bindings only; no new keys.
     match action_id {
@@ -252,7 +250,6 @@ fn native_shortcut_for(action_id: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn native_menu_items(items: &[ame_ui::view::ContextMenuItem]) -> Vec<ame_ui::app::NativeMenuItem> {
     items
         .iter()
@@ -2183,7 +2180,8 @@ impl HirariAmeApp {
             ]),
             // Variable-height virtual list: large sound folders stay
             // scrollable without laying out every row up front.
-            View::virtual_list_variable_height(140, 32, 4, library_rows),
+            View::virtual_list_variable_height(140, 32, 4, library_rows)
+                .scrollbar(ame_ui::view::ScrollbarVisibility::Always),
         ]);
         if active_screen == "AUDIO" {
             page_views.push(library_card);
@@ -3381,23 +3379,15 @@ impl App for HirariAmeApp {
     }
 
     fn native_menus(&self) -> Vec<ame_ui::app::NativeMenu> {
-        // Non-empty native menus abort Linux startup upstream (the winit
-        // backend reports NativeMenu unsupported there), so the real
-        // table is macOS/Windows only and Linux keeps the in-app bar.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            let snapshot = self.menu_snapshot();
-            return HirariAmeApp::build_menu_table(&snapshot)
-                .into_iter()
-                .map(|(title, items)| {
-                    ame_ui::app::NativeMenu::new(title, native_menu_items(&items))
-                })
-                .collect();
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            Vec::new()
-        }
+        // AmeUI #120 degrades unsupported native menus at the call
+        // site (Linux winit reports NativeMenu unsupported without
+        // aborting startup), so the real table is returned on every
+        // platform and unsupported backends simply show no menu.
+        let snapshot = self.menu_snapshot();
+        HirariAmeApp::build_menu_table(&snapshot)
+            .into_iter()
+            .map(|(title, items)| ame_ui::app::NativeMenu::new(title, native_menu_items(&items)))
+            .collect()
     }
 
     fn on_native_menu_action(&mut self, id: &str) {

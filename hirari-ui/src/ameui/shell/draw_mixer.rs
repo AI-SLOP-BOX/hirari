@@ -601,21 +601,17 @@ impl HirariAmeApp {
         let scale_x =
             ((width - 4.0) / (columns as f64 * MIXER_COLUMN_STRIDE + 144.0)).clamp(0.001, 2.2);
         self.mixer_canvas_scale_x = scale_x as f32;
-        // CENTER SELECTED scroll: the framework HorizontalScrollView
-        // owns the real pan and offers no programmatic offset, so the
-        // requested offset is applied as a canvas-internal shift,
-        // clamped against the viewport estimate (window width capped
-        // at the canvas width). When the desk fits the viewport the
-        // clamp is 0 and the shift is a no-op. The first strip press
-        // while non-zero recenters it (see on_strip_eq_pointer).
-        let content_logical = columns as f64 * MIXER_COLUMN_STRIDE + 144.0;
-        let viewport_logical = f64::from(self.viewport_width.get()).min(width).max(1.0) / scale_x;
-        let max_offset = mixer_max_scroll_offset(content_logical, viewport_logical);
-        let scroll_offset = self.mixer_scroll_offset.get().clamp(0.0, max_offset);
-        if scroll_offset != self.mixer_scroll_offset.get() {
-            self.mixer_scroll_offset.set(scroll_offset);
-        }
-        let mut x = x0 + 2.0 - scroll_offset * scale_x;
+        // CENTER SELECTED scroll (AmeUI #121): the framework
+        // HorizontalScrollView owns the real pan now —
+        // `scrollable_mixer_view` (cards/mixer_strips) passes
+        // `mixer_scroll_offset` × scale as its `scroll_to` command,
+        // and the paint shift moves this canvas's bounds with the
+        // content. No canvas-internal shift remains: strips start
+        // at the content origin, and pointer events arrive in the
+        // same content space (local_x = window_x - bounds.x, with
+        // bounds.x already shifted by the paint offset), so the
+        // strip mapping in mixer_pointer needs no offset term.
+        let mut x = x0 + 2.0;
         // The dock uses reference-sized strips. The full Mix page widens
         // those same SVG parts to occupy its available width.
         let regular = 60.0 * scale_x;
@@ -2300,8 +2296,29 @@ impl HirariAmeApp {
                 let viewport_logical = f64::from(self.viewport_width.get()).max(1.0) / scale_x;
                 let content_logical = columns.len() as f64 * MIXER_COLUMN_STRIDE + 144.0;
                 let current = self.mixer_scroll_offset.get();
-                let next =
+                let centered =
                     mixer_centered_offset(current, Some(index), viewport_logical, content_logical);
+                // #121 caveat: `scroll_to` is value-change keyed
+                // (the framework compares against its last_command
+                // and exposes no offset getter), so re-centering to
+                // the offset already stored would not re-fire after
+                // a manual pan moved the real offset away. Nudge by
+                // ~1px (1/scale_x logical units, away from the max
+                // clamp) whenever the centered target equals the
+                // stored one, so every CENTER press issues a fresh
+                // command; the sub-pixel drift is clamped by the
+                // framework and oscillates at the right edge.
+                let next = if centered == current {
+                    let delta = 1.0 / scale_x;
+                    let max = mixer_max_scroll_offset(content_logical, viewport_logical);
+                    if centered + delta <= max {
+                        centered + delta
+                    } else {
+                        (centered - delta).max(0.0)
+                    }
+                } else {
+                    centered
+                };
                 self.mixer_scroll_offset.set(next);
                 self.status.set(if next == current {
                     format!(
@@ -2319,22 +2336,19 @@ impl HirariAmeApp {
         use crate::ameui::shell::draw_eq::EqDockDrag;
         use hirari_core_bridge::internal_plugin_catalog::PARAMETRIC_EQ_PLUGIN_TYPE;
         use hirari_core_bridge::parametric_eq as eq;
-        // Mixer header presses and the scroll-offset press guard run
-        // here: on_mixer_pointer gives this handler the first look at
-        // every press, and it is the surface draw_mixer owns. A press
-        // on a header control acts immediately. Any other press while
-        // a canvas-internal scroll offset is active recenters to 0 and
-        // is swallowed, so it can never land on the wrong strip
-        // (mixer_pointer maps x to columns without the offset; see
-        // mixer_scroll_offset in mod.rs).
+        // Mixer header presses run here: on_mixer_pointer gives this
+        // handler the first look at every press, and it is the
+        // surface draw_mixer owns. A press on a header control acts
+        // immediately. There is no scroll-offset press guard any
+        // more: CENTER SELECTED pans through the framework
+        // HorizontalScrollView (#121), whose paint shift carries
+        // this canvas's bounds with the content, so event.x is
+        // already in content space and the first press on a strip
+        // lands on the strip under the pointer (see the
+        // center-then-press test in this file's tests).
         if event.phase == CanvasPointerPhase::Down {
             if let Some(action) = mixer_header_action(event.x, event.y) {
                 self.on_mixer_header_action(action);
-                return true;
-            }
-            if self.strip_eq_drag.is_none() && self.mixer_scroll_offset.get() != 0.0 {
-                self.mixer_scroll_offset.set(0.0);
-                self.status.set("MIXER SCROLL RESET".to_owned());
                 return true;
             }
         }
@@ -2883,6 +2897,225 @@ mod mixer_visibility_scroll_tests {
             .on_mixer_header_action(MixerHeaderAction::ToggleShowHidden);
         assert!(!harness.app().mixer_show_hidden.get());
         set_mixer_show_hidden_mirror(false);
+    }
+
+    /// Overflow desk at the 78% floor (30 tracks, 1024px window) with
+    /// `selected` chosen, painted once so the canvas scale is live.
+    fn overflow_desk(selected: usize) -> (ame_ui::testing::UiTestHarness<HirariAmeApp>, Vec<u32>) {
+        let context = StateContext::default();
+        let app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..30 {
+            let track_id = core.add_audio_track();
+            assert_ne!(track_id, 0);
+            ids.push(track_id);
+        }
+        app.show_genesis.set(false);
+        app.show_native_mixer_controls.set(false);
+        app.workspace_screen.set("MIXER".to_owned());
+        app.mixer_show_hidden.set(false);
+        set_mixer_show_hidden_mirror(false);
+        app.refresh_arrange_state(&core);
+        app.piano_track.set(ids[selected]);
+        app.mixer_scroll_offset.set(0.0);
+        let viewport = ame_ui::app::Viewport {
+            width: 1024,
+            height: 900,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let _ = harness.capture_snapshot().unwrap();
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        assert!(
+            (scale - 0.78).abs() < 0.02,
+            "overflow desk must sit on the 78% floor, scale {scale}"
+        );
+        (harness, ids)
+    }
+
+    fn mixer_canvas_node_id(
+        harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>,
+    ) -> ame_ui::view::ViewId {
+        use ame_ui::view::{ViewKind, ViewNode};
+        fn canvas_id(node: &ViewNode) -> Option<ame_ui::view::ViewId> {
+            if matches!(&node.kind, ViewKind::Canvas { canvas_id } if canvas_id == "mixer_dock") {
+                return Some(node.id);
+            }
+            node.children.iter().find_map(canvas_id)
+        }
+        canvas_id(&harness.tree().root).expect("the full mixer is visible")
+    }
+
+    /// The framework motion offset of the one scrollable horizontal
+    /// region on the MIXER page (the mixer desk HSV).
+    fn framework_mixer_offset(harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>) -> f64 {
+        let scrollable: Vec<f32> = harness
+            .renderer()
+            .horizontal_scroll_offsets()
+            .into_iter()
+            .filter(|(_, _, max_offset)| *max_offset > 100.0)
+            .map(|(_, offset, _)| offset)
+            .collect();
+        assert_eq!(scrollable.len(), 1, "one scrollable HSV on the desk");
+        f64::from(scrollable[0])
+    }
+
+    #[test]
+    fn center_selected_then_press_edits_the_centered_strip() {
+        // R2 empirical pointer-space verdict: CENTER SELECTED now
+        // pans via the framework HSV `scroll_to` (#121), whose paint
+        // shift carries the canvas bounds with the content, so a
+        // press delivered in canvas-local (content) coordinates
+        // must land on the centered strip — not on the column a
+        // viewport-space interpretation would hit (index 20 minus
+        // the ~636-logical-unit offset ≈ column 9-10), and not be
+        // swallowed by the retired first-press guard.
+        let (mut harness, ids) = overflow_desk(20);
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        let viewport_logical = f64::from(harness.app().viewport_width.get()) / scale;
+        let content_logical = 30.0 * MIXER_COLUMN_STRIDE + 144.0;
+        let expected = mixer_centered_offset(0.0, Some(20), viewport_logical, content_logical);
+        assert!(
+            expected > 100.0,
+            "centering strip 20 must scroll, got {expected}"
+        );
+
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::CenterSelected);
+        assert_eq!(harness.app().mixer_scroll_offset.get(), expected);
+        assert!(
+            harness
+                .app()
+                .status
+                .get()
+                .starts_with("CENTERED SELECTED STRIP"),
+            "status: {}",
+            harness.app().status.get()
+        );
+        let _ = harness.capture_snapshot().unwrap();
+        let framework_offset = framework_mixer_offset(&harness);
+        assert!(
+            (framework_offset - expected * scale).abs() < 3.0,
+            "framework offset {framework_offset} must match requested {}px",
+            expected * scale
+        );
+
+        // Press the centered strip's fader (local x 28, near-top y)
+        // in content coordinates, exactly as the framework delivers
+        // it after the paint shift.
+        let fader_x = 2.0 + (20.0 * MIXER_COLUMN_STRIDE + 28.0) * scale;
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Down,
+                fader_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap());
+        let volume = |index: usize| {
+            harness
+                .app()
+                .tracks
+                .with(|tracks| tracks.iter().find(|t| t.id == ids[index]).map(|t| t.volume))
+        };
+        assert!(
+            volume(20).unwrap() > 1.7,
+            "centered strip 20 must be edited, got {:?}",
+            volume(20)
+        );
+        assert_eq!(volume(0), Some(1.0), "first strip must not be edited");
+        assert_eq!(
+            volume(10),
+            Some(1.0),
+            "viewport-space column must not be edited"
+        );
+        assert_eq!(
+            harness.app().mixer_scroll_offset.get(),
+            expected,
+            "the press must not reset the scroll offset (guard retired)"
+        );
+        assert!(harness
+            .canvas_pointer(
+                "mixer_dock",
+                CanvasPointerPhase::Up,
+                fader_x,
+                80.0,
+                Default::default(),
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn repeated_center_after_manual_pan_reapplies_the_centered_offset() {
+        // #121 has no offset getter: a manual pan moves the
+        // framework offset but not `mixer_scroll_offset`, so the
+        // next CENTER press computes the same target as before.
+        // The ~1px nudge must still issue a fresh command and pull
+        // the framework back to the centered position.
+        let (mut harness, ids) = overflow_desk(20);
+        let scale = f64::from(harness.app().mixer_canvas_scale_x);
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::CenterSelected);
+        let centered = harness.app().mixer_scroll_offset.get();
+        assert!(centered > 100.0, "centering strip 20 must scroll");
+        let _ = harness.capture_snapshot().unwrap();
+        let framework_centered = framework_mixer_offset(&harness);
+        assert!(
+            (framework_centered - centered * scale).abs() < 3.0,
+            "framework offset {framework_centered} must match {}px",
+            centered * scale
+        );
+
+        // Manual pan back toward the first strip.
+        let id = mixer_canvas_node_id(&harness);
+        let [x, y, _width, height] = harness.layout_metrics(id).unwrap().bounds.map(f64::from);
+        assert!(harness
+            .scroll_at(x + 12.0, y + height / 2.0, 2000.0, 0.0, false)
+            .unwrap());
+        let _ = harness.capture_snapshot().unwrap();
+        let framework_panned = framework_mixer_offset(&harness);
+        assert!(
+            framework_panned < framework_centered - 100.0,
+            "manual pan must move the framework offset (centered {framework_centered}, panned {framework_panned})"
+        );
+        assert_eq!(
+            harness.app().mixer_scroll_offset.get(),
+            centered,
+            "no getter: the stored offset still holds the centered target"
+        );
+
+        // Re-center: same logical target, nudged ~1px so the
+        // value-change-keyed command re-fires.
+        harness
+            .app_mut()
+            .on_mixer_header_action(MixerHeaderAction::CenterSelected);
+        let nudged = harness.app().mixer_scroll_offset.get();
+        assert!(
+            (nudged - centered - 1.0 / scale).abs() < 0.01,
+            "repeat center must nudge ~1px (centered {centered}, nudged {nudged}, scale {scale})"
+        );
+        assert!(
+            harness
+                .app()
+                .status
+                .get()
+                .starts_with("CENTERED SELECTED STRIP"),
+            "status: {}",
+            harness.app().status.get()
+        );
+        let _ = harness.capture_snapshot().unwrap();
+        let framework_restored = framework_mixer_offset(&harness);
+        assert!(
+            (framework_restored - nudged * scale).abs() < 3.0,
+            "framework offset {framework_restored} must return to {}px after re-center",
+            nudged * scale
+        );
+        let _ = ids;
     }
 }
 

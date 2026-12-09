@@ -220,8 +220,19 @@ impl HirariAmeApp {
         let min_scale_percent = mixer_scale_percent(width, logical, full);
         let content_width = (logical * min_scale_percent).div_ceil(100) + 4;
         let scroll_height = height + if full && content_width > width { 9 } else { 0 };
+        // CENTER SELECTED (AmeUI #121): the requested logical offset
+        // (63 units per column) becomes the framework's pixel command
+        // at the same scale percent that sized the canvas content
+        // above. The framework applies it on value change only
+        // (last_command keying, no getter), clamped to its own
+        // [0, max_offset]; repeated CENTER presses nudge the stored
+        // offset by ~1px in draw_mixer so the command re-fires.
+        let scroll_to = Some(
+            (self.mixer_scroll_offset.get() * f64::from(min_scale_percent) / 100.0).round() as i64,
+        );
         View::HorizontalScrollView {
             width,
+            scroll_to,
             children: vec![View::canvas("mixer_dock")
                 .frame(Some(width.max(content_width).min(32_768)), Some(height))],
         }
@@ -450,6 +461,7 @@ impl HirariAmeApp {
         let width = self.viewport_width.get();
         View::HorizontalScrollView {
             width,
+            scroll_to: None,
             children: vec![View::HStack(strips)],
         }
         .scrollbar(ame_ui::view::ScrollbarVisibility::Always)
