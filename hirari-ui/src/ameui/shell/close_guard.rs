@@ -3,6 +3,47 @@
 use crate::ameui::*;
 use std::path::Path;
 
+/// Pending backup-restore confirmation, keyed by the current project
+/// path (the versions-card thread-local precedent for card state that
+/// must survive view rebuilds without a new app field). The value is
+/// the armed `.bak.{generation}` number for that project's file.
+/// Arming a row only records this state — restore never runs from the
+/// row button itself; the confirm row's button carries the existing
+/// `project.restore_backup.{generation}` action, so confirming still
+/// executes the unchanged `start_backup_restore` path.
+thread_local! {
+    static BACKUP_PENDING_RESTORE: std::cell::RefCell<
+        std::collections::HashMap<String, u32>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn backup_pending_restore(project_path: &str) -> Option<u32> {
+    BACKUP_PENDING_RESTORE.with(|cell| cell.borrow().get(project_path).copied())
+}
+
+fn set_backup_pending_restore(project_path: &str, generation: u32) {
+    BACKUP_PENDING_RESTORE.with(|cell| {
+        cell.borrow_mut()
+            .insert(project_path.to_owned(), generation);
+    });
+}
+
+fn clear_backup_pending_restore(project_path: &str) {
+    BACKUP_PENDING_RESTORE.with(|cell| {
+        cell.borrow_mut().remove(project_path);
+    });
+}
+
+/// The size label the backup rows have always shown, factored out so
+/// the confirm row formats the current file the same way.
+fn backup_generation_size_label(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 impl HirariAmeApp {
     pub(in crate::ameui) fn mark_project_clean(&self) {
         if let Some(core) = self.core.as_ref() {
@@ -461,6 +502,9 @@ impl HirariAmeApp {
         };
         match core.start_project_backup_restore(&path, generation) {
             Ok(()) => {
+                // The restore is queued: any armed confirm for this
+                // project is consumed, whatever started it.
+                clear_backup_pending_restore(&path);
                 self.backup_restore_cancelling.set(false);
                 self.backup_restore_progress.set((0, 0));
                 self.backup_restore_request
@@ -570,7 +614,8 @@ impl HirariAmeApp {
 
     pub(in crate::ameui) fn backup_recovery_card_view(&self) -> View {
         let mut rows = vec![View::Text("PROJECT BACKUPS".to_owned()).font_size(15)];
-        if self.project_path.borrow().is_none() {
+        let project_path = self.project_path.borrow().clone();
+        if project_path.is_none() {
             rows.push(View::Caption(
                 "Open a project to see its backup generations.".to_owned(),
             ));
@@ -581,22 +626,122 @@ impl HirariAmeApp {
             ));
         } else {
             let transition_active = self.project_transition_active();
-            for (generation, bytes, modified) in self.backup_generations.get() {
-                let size = if bytes >= 1_000_000 {
-                    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+            // The card's rows carry only generation/bytes/modified
+            // (see `refresh_backup_candidates`); no generation is
+            // marked as the current project file — generations are
+            // previous saves (`{project}.bak.{generation}`), so there
+            // is no identifiable current-equivalent row to disable.
+            let generations = self.backup_generations.get();
+            let path_key = project_path.clone().unwrap_or_default();
+            // A pending generation that has rotated out of the list
+            // is no longer armable or confirmable.
+            let pending = backup_pending_restore(&path_key)
+                .filter(|pending| generations.iter().any(|(g, _, _)| g == pending));
+            for (generation, bytes, modified) in &generations {
+                let is_pending = pending == Some(*generation);
+                let arm_path = path_key.clone();
+                let arm_generation = *generation;
+                let arm_button = ButtonView::new("Restore")
+                    .action_id(format!("project.backup_arm.{arm_generation}"))
+                    .tooltip("Restore this generation after confirmation")
+                    .disabled(transition_active)
+                    .on_press(move |_| {
+                        if !transition_active {
+                            set_backup_pending_restore(&arm_path, arm_generation);
+                        }
+                    });
+                let arm_button: View = if is_pending {
+                    arm_button.primary().into()
                 } else {
-                    format!("{bytes} B")
+                    arm_button.secondary().into()
                 };
                 rows.push(View::HStack(vec![
                     View::Caption(format!(
-                        "Generation {generation} · {size} · saved {modified}"
+                        "Generation {generation} · {} · saved {modified}",
+                        backup_generation_size_label(*bytes)
                     )),
-                    ButtonView::new("Restore")
-                        .action_id(format!("project.restore_backup.{generation}"))
+                    arm_button,
+                    View::Caption(if is_pending {
+                        "PENDING".to_owned()
+                    } else {
+                        String::new()
+                    }),
+                ]));
+            }
+            // Confirm row (the versions-card shape, inline): honest
+            // restore semantics from the verified core path — the
+            // worker copies the current on-disk project file to
+            // `{path}.before-restore` before attempting the restore,
+            // then loads the generation in place of the open project;
+            // the restored generation differs from the file on disk
+            // until saved. `start_backup_restore` additionally
+            // refuses while the project is dirty. The only honest
+            // comparison the listing metadata supports is sizes and
+            // timestamps, shown as-is below; there is no content diff
+            // for backup files.
+            if let Some(generation) = pending {
+                if let Some(&(_, bytes, modified)) =
+                    generations.iter().find(|(g, _, _)| *g == generation)
+                {
+                    let current_metadata = std::fs::metadata(&path_key)
+                        .ok()
+                        .filter(|meta| meta.is_file());
+                    let file_name = project_file_name(&path_key).to_owned();
+                    let mut confirm_text = format!(
+                        "Restore generation {generation} ({} · saved {modified})? ",
+                        backup_generation_size_label(bytes)
+                    );
+                    if current_metadata.is_some() {
+                        confirm_text.push_str(&format!(
+                        "The current project file is copied to {file_name}.before-restore first. "
+                    ));
+                    }
+                    confirm_text.push_str(
+                        "The generation then loads in place of the open project and differs \
+                     from the file on disk until saved.",
+                    );
+                    if let Some(metadata) = &current_metadata {
+                        let current_modified = metadata
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|duration| duration.as_secs())
+                            .unwrap_or_default();
+                        confirm_text.push_str(&format!(
+                            " Current file: {} · modified {}.",
+                            backup_generation_size_label(metadata.len()),
+                            current_modified
+                        ));
+                    }
+                    if self.project_dirty() {
+                        confirm_text.push_str(
+                            " Unsaved changes are present — save or discard them first; \
+                         restore is refused while dirty.",
+                        );
+                    }
+                    rows.push(View::Caption(confirm_text));
+                    let cancel_path = path_key.clone();
+                    let cancel_button = ButtonView::new("Cancel")
+                        .action_id("project.backup_restore_cancel")
+                        .tooltip("Keep the current project unchanged")
                         .secondary()
                         .disabled(transition_active)
-                        .into(),
-                ]));
+                        .on_press(move |_| clear_backup_pending_restore(&cancel_path));
+                    let confirm_path = path_key.clone();
+                    // Carrying the existing restore action is what
+                    // executes the unchanged `start_backup_restore` path;
+                    // its press only disarms the pending state.
+                    let confirm_button = ButtonView::new("Confirm restore")
+                        .action_id(format!("project.restore_backup.{generation}"))
+                        .tooltip(format!("Restore generation {generation} now"))
+                        .destructive()
+                        .disabled(transition_active)
+                        .on_press(move |_| clear_backup_pending_restore(&confirm_path));
+                    rows.push(View::HStack(vec![
+                        cancel_button.into(),
+                        confirm_button.into(),
+                    ]));
+                }
             }
         }
         View::Card(rows)
@@ -1375,6 +1520,143 @@ mod tests {
         assert!(
             core.get_project_layout_json().contains("gen-one"),
             "generation one must survive either cancel outcome"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_restore_row_arms_until_confirmed_and_cancel_keeps_project() {
+        let mut app = test_app();
+        let core = app.core.clone().expect("headless core must initialize");
+        let dir = fixture_dir();
+        let path = dir.join("restore-confirm.hirari");
+        let path_text = path.to_string_lossy().into_owned();
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        assert!(core.set_track_name(track, "gen-one"));
+        assert!(core.save_project(&path_text));
+        assert!(core.set_track_name(track, "gen-two"));
+        assert!(core.save_project(&path_text));
+        assert!(core.set_track_name(track, "gen-three"));
+        assert!(core.save_project(&path_text));
+        app.project_path.replace(Some(path_text.clone()));
+        app.mark_project_clean();
+        app.refresh_backup_candidates(&core);
+        let generations = app.backup_generations.get();
+        assert!(
+            generations.iter().any(|(g, _, _)| *g == 1)
+                && generations.iter().any(|(g, _, _)| *g == 2),
+            "generations 1 and 2 must be listed after three saves: {generations:?}"
+        );
+        assert_eq!(backup_pending_restore(&path_text), None);
+        let saved_bytes = std::fs::read(&path).unwrap();
+
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1600,
+                // The PROJECT page stacks several cards above the
+                // backups card; tall enough that its rows paint.
+                height: 4000,
+            },
+        )
+        .unwrap();
+
+        // Row clicks only arm: the restore must not be queued and
+        // neither the in-memory marker nor the project file moves.
+        // Arming a second row moves the pending generation. Click
+        // results are tolerated (versions-card precedent): the press
+        // dispatches, then the harness rebuild can report the
+        // retained-layout fragility (AmeUI #118); the assertions below
+        // verify the dispatched state.
+        for generation in [2, 1] {
+            let _ = harness.refresh();
+            let arm_button = harness
+                .find_button_by_action(&format!("project.backup_arm.{generation}"))
+                .unwrap_or_else(|| panic!("generation {generation} arm row must paint"));
+            let _ = harness.click_button(arm_button);
+            assert_eq!(backup_pending_restore(&path_text), Some(generation));
+            assert!(
+                harness.app().backup_restore_request.get().is_none(),
+                "arming generation {generation} must not queue a restore"
+            );
+            assert!(
+                core.get_project_layout_json().contains("gen-three"),
+                "arming must leave the current project untouched"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+        }
+
+        // Cancel disarms and changes nothing.
+        let _ = harness.refresh();
+        assert!(
+            harness.find_button("Confirm restore").is_some(),
+            "arming must paint the confirm row"
+        );
+        let cancel_button = harness
+            .find_button_by_action("project.backup_restore_cancel")
+            .expect("confirm-row cancel button must paint while armed");
+        let _ = harness.click_button(cancel_button);
+        assert_eq!(backup_pending_restore(&path_text), None);
+        assert!(harness.app().backup_restore_request.get().is_none());
+        assert!(core.get_project_layout_json().contains("gen-three"));
+        assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+
+        // Re-arm generation 1 and confirm: the existing restore path
+        // runs, the marker swaps, and the safety copy of the current
+        // file sits beside the project.
+        let _ = harness.refresh();
+        let arm_button = harness
+            .find_button_by_action("project.backup_arm.1")
+            .expect("generation 1 arm row must repaint");
+        let _ = harness.click_button(arm_button);
+        let _ = harness.refresh();
+        let confirm_button = harness
+            .find_button_by_action("project.restore_backup.1")
+            .expect("confirm button must carry the restore action while armed");
+        let _ = harness.click_button(confirm_button);
+        assert_eq!(
+            backup_pending_restore(&path_text),
+            None,
+            "confirming must consume the pending state"
+        );
+        assert_eq!(
+            harness.app().backup_restore_request.get(),
+            Some((path.clone(), 1)),
+            "confirming must queue the existing restore"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while harness.app().backup_restore_request.get().is_some() {
+            harness.app_mut().poll_backup_restore(&core);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "confirmed backup restore did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let layout = core.get_project_layout_json();
+        // `.bak.1` is always the newest recoverable generation
+        // (persistence.rs rotation), so after three saves generation 1
+        // holds the gen-two save, not gen-one (that is generation 2).
+        assert!(
+            layout.contains("gen-two")
+                && !layout.contains("gen-one")
+                && !layout.contains("gen-three"),
+            "confirming must restore generation 1 (the gen-two save): {layout}"
+        );
+        assert!(harness.app().status.get().contains("RESTORED BACKUP"));
+        let before_restore = std::path::PathBuf::from(format!("{path_text}.before-restore"));
+        assert_eq!(
+            std::fs::read(&before_restore).unwrap(),
+            saved_bytes,
+            "the safety copy must hold the pre-restore project file"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            saved_bytes,
+            "the restore loads the generation in memory; the file on disk changes only on save"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
