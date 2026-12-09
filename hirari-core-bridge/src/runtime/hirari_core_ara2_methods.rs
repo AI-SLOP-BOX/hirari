@@ -927,7 +927,9 @@ impl HirariCore {
     /// its editor-view role object at bind, whether a native VST3
     /// view object could be created inside the worker, and whether
     /// the initial host selection was delivered. Embedding the native
-    /// view into a host window is the remaining host-side step.
+    /// view into a host window is the remaining host-side step. The
+    /// v14 size fields report the worker-published preferred size,
+    /// the plug-in's last resizeView request, and the content scale.
     pub fn ara2_editor_view_state_json(
         &self,
         track_id: u32,
@@ -947,15 +949,18 @@ impl HirariCore {
         };
         let chain = session.chain();
         use crate::effect_chain_host::{
+            hirari_effect_chain_sandbox_ara_editor_size,
             hirari_effect_chain_sandbox_ara_editor_view_state,
             hirari_effect_chain_sandbox_slot_count, hirari_effect_chain_sandbox_slot_index,
         };
         let mut mask = None;
+        let mut found_slot = None;
         for candidate in 0..unsafe { hirari_effect_chain_sandbox_slot_count(chain) } {
             if unsafe { hirari_effect_chain_sandbox_slot_index(chain, candidate) } == plugin_index {
                 mask = Some(unsafe {
                     hirari_effect_chain_sandbox_ara_editor_view_state(chain, candidate)
                 });
+                found_slot = Some(candidate);
                 break;
             }
         }
@@ -963,6 +968,26 @@ impl HirariCore {
             return serde_json::json!({"ok": false, "code": "ara2_sandbox_slot_unavailable"})
                 .to_string();
         };
+        // Resize handshake sizes (protocol v14): worker-published
+        // preferred size, last plug-in resizeView request, and the
+        // host-published content scale. The plug-in owns its child
+        // window sizing, so these are surfaced, not applied here.
+        let (mut preferred_width, mut preferred_height) = (0u32, 0u32);
+        let (mut requested_width, mut requested_height) = (0u32, 0u32);
+        let mut content_scale = 0.0f32;
+        if let Some(slot) = found_slot {
+            unsafe {
+                let _ = hirari_effect_chain_sandbox_ara_editor_size(
+                    chain,
+                    slot,
+                    &mut preferred_width,
+                    &mut preferred_height,
+                    &mut requested_width,
+                    &mut requested_height,
+                    &mut content_scale,
+                );
+            }
+        }
         serde_json::json!({
             "ok": true,
             "operation": "ara2_editor_view_state",
@@ -972,6 +997,11 @@ impl HirariCore {
             "created": mask & 2 != 0,
             "selection_notified": mask & 4 != 0,
             "attached": mask & 8 != 0,
+            "preferred_width": preferred_width,
+            "preferred_height": preferred_height,
+            "requested_width": requested_width,
+            "requested_height": requested_height,
+            "content_scale": content_scale,
         })
         .to_string()
     }

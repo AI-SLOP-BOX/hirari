@@ -48,7 +48,7 @@ impl Default for PluginParameterInfo {
 /// Bounded ring for completed SysEx/MIDI 2.0 messages that cannot fit in the
 /// legacy 256-byte event slot.
 pub const EXTENDED_RING_BYTES: usize = crate::RING_STORAGE_BYTES;
-pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 13;
+pub const AUDIO_BLOCK_PROTOCOL_VERSION: u32 = 14;
 
 /// Frames in one host-published ARA audio window (see
 /// [`SharedAudioBlock::publish_ara_audio_window`]).
@@ -210,6 +210,22 @@ pub struct SharedAudioBlock {
     /// `ara_editor_view_attached`. Zero means no parent offered.
     pub ara_editor_parent_handle: AtomicU64,
     pub ara_editor_view_attached: AtomicU32,
+    /// Editor resize handshake (protocol v14), appended after v13:
+    /// the worker publishes the view's preferred size (`getSize()`
+    /// after `createView`) here, records the plug-in's last
+    /// `IPlugFrame::resizeView` request in the requested fields and
+    /// raises `ara_editor_resize_requested` (dirty flag, stored
+    /// last with Release ordering; the host applier clears it after
+    /// applying the size). `ara_editor_content_scale_bits` is the
+    /// host-published desired content scale (`f32` bits, 0 = unknown)
+    /// that the worker forwards to `IPlugViewContentScaleSupport`
+    /// views at attach time.
+    pub ara_editor_preferred_width: AtomicU32,
+    pub ara_editor_preferred_height: AtomicU32,
+    pub ara_editor_requested_width: AtomicU32,
+    pub ara_editor_requested_height: AtomicU32,
+    pub ara_editor_resize_requested: AtomicU32,
+    pub ara_editor_content_scale_bits: AtomicU32,
 }
 
 impl SharedAudioBlock {
@@ -315,6 +331,17 @@ impl SharedAudioBlock {
         let archive = unsafe { &*self.ara_archive_bytes.get() };
         out_bytes[..copied].copy_from_slice(&archive[..copied]);
         (id_len as u32, copied as u32)
+    }
+
+    /// Host-published editor content scale (protocol v14), sanitized:
+    /// `0.0` when unset, non-finite, or non-positive.
+    pub fn ara_editor_content_scale(&self) -> f32 {
+        let scale = f32::from_bits(self.ara_editor_content_scale_bits.load(Ordering::Acquire));
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            0.0
+        }
     }
 }
 
@@ -424,6 +451,21 @@ const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_parent_handle) == 13_470_264);
 const _: () =
     assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_view_attached) == 13_470_272);
+// Protocol v14 fields are appended inside the previous tail padding,
+// so `size_of` above is unchanged; the version bump is what rejects
+// mismatched peers.
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_preferred_width) == 13_470_276);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_preferred_height) == 13_470_280);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_requested_width) == 13_470_284);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_requested_height) == 13_470_288);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_resize_requested) == 13_470_292);
+const _: () =
+    assert!(core::mem::offset_of!(SharedAudioBlock, ara_editor_content_scale_bits) == 13_470_296);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, input) % 64 == 0);
 const _: () = assert!(core::mem::offset_of!(SharedAudioBlock, extended_midi) % 64 == 0);
 
@@ -496,5 +538,56 @@ mod tests {
         assert_eq!(copied, 6);
         assert_eq!(&id[..15], b"test.archive.id");
         assert_eq!(&bytes[..6], &payload);
+    }
+
+    #[test]
+    fn ara_editor_size_handshake_fields_round_trip() {
+        use core::sync::atomic::Ordering;
+        let block: Box<SharedAudioBlock> = unsafe { Box::new_zeroed().assume_init() };
+        assert_eq!(block.ara_editor_content_scale(), 0.0);
+        // Worker publishes the preferred size, then a resizeView
+        // request lands in requested + dirty (v14 frame behavior).
+        block
+            .ara_editor_preferred_width
+            .store(320, Ordering::Relaxed);
+        block
+            .ara_editor_preferred_height
+            .store(240, Ordering::Relaxed);
+        block
+            .ara_editor_requested_width
+            .store(640, Ordering::Relaxed);
+        block
+            .ara_editor_requested_height
+            .store(480, Ordering::Relaxed);
+        block
+            .ara_editor_resize_requested
+            .store(1, Ordering::Release);
+        block
+            .ara_editor_content_scale_bits
+            .store(1.5f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(
+            block.ara_editor_preferred_width.load(Ordering::Acquire),
+            320
+        );
+        assert_eq!(
+            block.ara_editor_preferred_height.load(Ordering::Acquire),
+            240
+        );
+        assert_eq!(
+            block.ara_editor_requested_width.load(Ordering::Acquire),
+            640
+        );
+        assert_eq!(
+            block.ara_editor_requested_height.load(Ordering::Acquire),
+            480
+        );
+        assert_eq!(block.ara_editor_resize_requested.load(Ordering::Acquire), 1);
+        assert_eq!(block.ara_editor_content_scale(), 1.5);
+        // Unset/garbage scale bits sanitize to "unknown".
+        block
+            .ara_editor_content_scale_bits
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
+        assert_eq!(block.ara_editor_content_scale(), 0.0);
+        assert_eq!(AUDIO_BLOCK_PROTOCOL_VERSION, 14);
     }
 }

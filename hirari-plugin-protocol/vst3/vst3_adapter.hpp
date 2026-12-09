@@ -19,6 +19,7 @@
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
 
@@ -341,6 +342,67 @@ const ARA::ARAModelUpdateControllerInterface kAraModelUpdateInterface = {
 
 namespace Hirari::Core::Plugins::SandboxVST3 {
 
+// Host-side IPlugFrame for the native editor view (protocol v14
+// resize handshake), modeled on the SDK EditorHost sample: the
+// plug-in calls resizeView() when it wants a new size; we record
+// the request in the mailbox (dirty flag stored last, Release) and,
+// once the view is attached, complete the SDK handshake by calling
+// IPlugView::onSize() in the same callstack so the plug-in resizes
+// its platform representation. Runtime-owned member (not heap COM):
+// addRef/release are no-ops returning a high constant, so plug-in
+// IPtr copies of the frame can never destroy it; shutdown clears
+// the frame on the view before removing it.
+class EditorPlugFrame final : public Steinberg::IPlugFrame {
+public:
+    void setMailbox(SandboxProtocol::SharedAudioBlock* mailbox) { m_mailbox = mailbox; }
+    void setViewAttached(bool attached) { m_viewAttached = attached; }
+
+    Steinberg::tresult PLUGIN_API resizeView(Steinberg::IPlugView* view,
+                                              Steinberg::ViewRect* newSize) override {
+        if (!view || !newSize) return Steinberg::kInvalidArgument;
+        const Steinberg::int32 width = newSize->getWidth();
+        const Steinberg::int32 height = newSize->getHeight();
+        if (width <= 0 || height <= 0) return Steinberg::kInvalidArgument;
+        if (m_resizeInProgress) return Steinberg::kResultFalse;
+        if (m_mailbox) {
+            m_mailbox->araEditorRequestedWidth.store(static_cast<uint32_t>(width),
+                                                     std::memory_order_relaxed);
+            m_mailbox->araEditorRequestedHeight.store(static_cast<uint32_t>(height),
+                                                      std::memory_order_relaxed);
+            m_mailbox->araEditorResizeRequested.store(1, std::memory_order_release);
+        }
+        araDebug("editor_resize_requested_width", width);
+        araDebug("editor_resize_requested_height", height);
+        if (!m_viewAttached) return Steinberg::kResultOk;
+        Steinberg::ViewRect current{};
+        if (view->getSize(&current) != Steinberg::kResultOk) return Steinberg::kResultOk;
+        if (current.getWidth() == width && current.getHeight() == height)
+            return Steinberg::kResultOk;
+        m_resizeInProgress = true;
+        (void)view->onSize(newSize);
+        m_resizeInProgress = false;
+        return Steinberg::kResultOk;
+    }
+
+    Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID iid, void** obj) override {
+        if (!obj) return Steinberg::kInvalidArgument;
+        if (Steinberg::FUnknownPrivate::iidEqual(iid, Steinberg::IPlugFrame::iid) ||
+            Steinberg::FUnknownPrivate::iidEqual(iid, Steinberg::FUnknown::iid)) {
+            *obj = static_cast<Steinberg::IPlugFrame*>(this);
+            addRef();
+            return Steinberg::kResultOk;
+        }
+        return Steinberg::kNoInterface;
+    }
+    uint32_t PLUGIN_API addRef() override { return 1000; }
+    uint32_t PLUGIN_API release() override { return 1000; }
+
+private:
+    SandboxProtocol::SharedAudioBlock* m_mailbox = nullptr;
+    bool m_viewAttached = false;
+    bool m_resizeInProgress = false;
+};
+
 class Runtime final {
 public:
     Runtime() = default;
@@ -433,17 +495,72 @@ public:
             araDebug("editor_attach_unsupported", 1);
             return;
         }
-        Steinberg::ViewRect size{};
-        (void)view->getSize(&size);
-        araDebug("editor_native_view_width", size.getWidth());
-        araDebug("editor_native_view_height", size.getHeight());
+        // Resize handshake (protocol v14): install our IPlugFrame
+        // BEFORE attached() so a resizeView() issued during attach
+        // is captured instead of dropped, publish the preferred
+        // size from getSize(), and refresh it after attach (the
+        // plug-in may adjust its size while attaching, and may
+        // answer a content-scale change with resizeView()). The
+        // Windows platform branch above returns before this point,
+        // unchanged.
+        m_editorFrame.setMailbox(mailbox);
+        m_editorFrame.setViewAttached(false);
+        (void)view->setFrame(&m_editorFrame);
+        publishEditorPreferredSize(mailbox, view.getInterface());
+        // Content scale (protocol v14): forward the host-published
+        // scale (0/nan = unknown: no call) to views implementing
+        // IPlugViewContentScaleSupport. Works pre-attach per the SDK
+        // contract; accepting plug-ins respond via resizeView().
+        {
+            const uint32_t scaleBits =
+                mailbox->araEditorContentScaleBits.load(std::memory_order_acquire);
+            float scale = 0.0f;
+            if (scaleBits != 0) std::memcpy(&scale, &scaleBits, sizeof(scale));
+            if (scaleBits != 0 && std::isfinite(scale) && scale > 0.0f) {
+                Steinberg::FUnknownPtr<Steinberg::IPlugViewContentScaleSupport> scaleSupport(
+                    view.getInterface());
+                if (scaleSupport) (void)scaleSupport->setContentScaleFactor(scale);
+            }
+        }
         if (view->attached(reinterpret_cast<void*>(static_cast<uintptr_t>(parent)),
                            platformType) == Steinberg::kResultOk) {
             mailbox->araEditorViewAttached.store(1, std::memory_order_relaxed);
+            m_editorFrame.setViewAttached(true);
+            publishEditorPreferredSize(mailbox, view.getInterface());
             m_editorView = view;
         } else {
             araDebug("editor_attach_failed", 1);
+            (void)view->setFrame(nullptr);
+            m_editorFrame.setMailbox(nullptr);
         }
+    }
+
+    // Publishes getSize() as the preferred editor size (protocol
+    // v14) and seeds requested from it when no explicit resizeView
+    // request has been recorded yet, so host readers always have an
+    // effective size. Seeding is not a plug-in resize request: the
+    // dirty flag is left untouched.
+    void publishEditorPreferredSize(SandboxProtocol::SharedAudioBlock* mailbox,
+                                    Steinberg::IPlugView* view) {
+        if (!mailbox || !view) return;
+        Steinberg::ViewRect size{};
+        if (view->getSize(&size) != Steinberg::kResultOk) return;
+        const Steinberg::int32 width = size.getWidth();
+        const Steinberg::int32 height = size.getHeight();
+        if (width <= 0 || height <= 0) return;
+        mailbox->araEditorPreferredWidth.store(static_cast<uint32_t>(width),
+                                                std::memory_order_relaxed);
+        mailbox->araEditorPreferredHeight.store(static_cast<uint32_t>(height),
+                                                 std::memory_order_relaxed);
+        if (mailbox->araEditorRequestedWidth.load(std::memory_order_relaxed) == 0 &&
+            mailbox->araEditorRequestedHeight.load(std::memory_order_relaxed) == 0) {
+            mailbox->araEditorRequestedWidth.store(static_cast<uint32_t>(width),
+                                                   std::memory_order_relaxed);
+            mailbox->araEditorRequestedHeight.store(static_cast<uint32_t>(height),
+                                                    std::memory_order_relaxed);
+        }
+        araDebug("editor_preferred_width", width);
+        araDebug("editor_preferred_height", height);
     }
 
     // Bus activation + processing setup shared by load() and the ARA
@@ -963,10 +1080,15 @@ public:
             araDebug("editor_native_view_null", nativeView ? 0 : 1);
             if (nativeView) {
                 mailbox->araEditorViewCreated.store(1, std::memory_order_relaxed);
-                Steinberg::ViewRect size{};
-                (void)nativeView->getSize(&size);
-                araDebug("editor_native_view_width", size.getWidth());
-                araDebug("editor_native_view_height", size.getHeight());
+                // Detached size probe (protocol v14): same frame +
+                // preferred-size publish as the attach path, minus
+                // attached()/content-scale (the view is discarded).
+                m_editorFrame.setMailbox(mailbox);
+                m_editorFrame.setViewAttached(false);
+                (void)nativeView->setFrame(&m_editorFrame);
+                publishEditorPreferredSize(mailbox, nativeView.getInterface());
+                (void)nativeView->setFrame(nullptr);
+                m_editorFrame.setMailbox(nullptr);
                 // Never attached in-sandbox; releasing the reference
                 // is the complete teardown for a detached view.
                 nativeView = nullptr;
@@ -1263,6 +1385,97 @@ public:
         record.name = toUtf8(info.title);
         record.unit = toUtf8(info.units);
         return true;
+    }
+
+    // One audio output bus as reported by IComponent::getBusInfo,
+    // plus the live arrangement from IAudioProcessor::getBusArrangement
+    // (BusInfo carries no arrangement in this SDK). Discovery only:
+    // the sandbox chain still renders outputs[0]; routing to the
+    // remaining buses is a follow-up wave consuming this manifest.
+    struct OutputBusRecord {
+        uint32_t index = 0;
+        uint32_t channels = 0;
+        uint64_t speakerArrangement = 0;
+        uint32_t busType = 0; // Vst::BusTypes: kMain (0) / kAux (1)
+        uint32_t flags = 0;   // Vst::BusInfo::BusFlags bits
+        std::string name;
+    };
+
+    uint32_t outputBusCount() const noexcept {
+        if (!m_ready || !m_component) return 0;
+        const auto count =
+            m_component->getBusCount(Steinberg::Vst::kAudio, Steinberg::Vst::kOutput);
+        return count > 0 ? static_cast<uint32_t>(count) : 0;
+    }
+
+    bool outputBusInfo(uint32_t index, OutputBusRecord& record) const noexcept {
+        if (!m_ready || !m_component || index >= outputBusCount()) return false;
+        Steinberg::Vst::BusInfo info{};
+        if (m_component->getBusInfo(Steinberg::Vst::kAudio, Steinberg::Vst::kOutput,
+                                     static_cast<Steinberg::int32>(index), info) !=
+            Steinberg::kResultOk)
+            return false;
+        record.index = index;
+        record.channels =
+            info.channelCount > 0 ? static_cast<uint32_t>(info.channelCount) : 0;
+        record.busType = static_cast<uint32_t>(info.busType);
+        record.flags = info.flags;
+        record.name = utf16ToUtf8(info.name);
+        record.speakerArrangement = 0;
+        if (m_processor) {
+            Steinberg::Vst::SpeakerArrangement arrangement = 0;
+            if (m_processor->getBusArrangement(Steinberg::Vst::kOutput,
+                                                static_cast<Steinberg::int32>(index),
+                                                arrangement) == Steinberg::kResultOk)
+                record.speakerArrangement = static_cast<uint64_t>(arrangement);
+        }
+        return true;
+    }
+
+    // Steinberg::String128 is UTF-16 (TChar = char16). Decode surrogate
+    // pairs properly (e.g. emoji in bus names); unpaired units become
+    // U+FFFD. Output is truncated on a codepoint boundary.
+    static std::string utf16ToUtf8(const Steinberg::Vst::TChar* text) {
+        std::string out;
+        const auto pushCodepoint = [&out](uint32_t cp) {
+            if (cp < 0x80) {
+                out.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+                out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+        };
+        for (size_t i = 0; text && text[i] != 0; ++i) {
+            const auto unit = static_cast<uint32_t>(text[i]);
+            uint32_t cp = unit;
+            if (unit >= 0xD800 && unit <= 0xDBFF && text[i + 1] != 0) {
+                const auto low = static_cast<uint32_t>(text[i + 1]);
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                    cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                    ++i;
+                } else {
+                    cp = 0xFFFD;
+                }
+            } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+                cp = 0xFFFD;
+            }
+            const size_t before = out.size();
+            pushCodepoint(cp);
+            if (out.size() > 120) {
+                out.resize(before);
+                break;
+            }
+        }
+        return out;
     }
 
     bool isMidiInstrument() const noexcept {
@@ -1676,9 +1889,15 @@ private:
             m_component->setActive(false);
         }
         if (m_editorView) {
+            // Unlink the frame first (EditorHost closePlugView order)
+            // so the plug-in cannot call resizeView into a dying
+            // Runtime after removal begins.
+            (void)m_editorView->setFrame(nullptr);
             (void)m_editorView->removed();
             m_editorView = nullptr;
         }
+        m_editorFrame.setViewAttached(false);
+        m_editorFrame.setMailbox(nullptr);
 #if defined(HIRARI_HAS_ARA_SDK)
         stopAraSession();
 #endif
@@ -1732,6 +1951,9 @@ private:
 #endif
     Steinberg::Vst::ProcessContext m_araProcessContext{};
     uint64_t m_transportSamples = 0;
+    // Declared before m_editorView so the view is destroyed (and
+    // unframed in shutdown()) before the frame object dies.
+    EditorPlugFrame m_editorFrame;
     Steinberg::FUnknownPtr<Steinberg::IPlugView> m_editorView;
 #if HIRARI_HAS_VST3_PARAMETER_CHANGES
     Steinberg::Vst::ParameterChanges m_parameterChanges{SandboxProtocol::kMaxParameterChanges};

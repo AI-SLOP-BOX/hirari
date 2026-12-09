@@ -157,12 +157,27 @@ impl HirariAmeApp {
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false)
             };
+            let editor_size = |key: &str| {
+                editor_state
+                    .get(key)
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0)
+            };
+            let editor_scale = editor_state
+                .get("content_scale")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0);
             let editor_label = format!(
-                "ARA EDITOR · parent {editor_parent:#x} · avail {} created {} notified {} attached {}",
+                "ARA EDITOR · parent {editor_parent:#x} · avail {} created {} notified {} attached {} · pref {}x{} req {}x{} scale {:.2}",
                 editor_flag("available"),
                 editor_flag("created"),
                 editor_flag("selection_notified"),
                 editor_flag("attached"),
+                editor_size("preferred_width"),
+                editor_size("preferred_height"),
+                editor_size("requested_width"),
+                editor_size("requested_height"),
+                editor_scale,
             );
             let parent_core = self.core.clone();
             let parent_status = self.status.clone();

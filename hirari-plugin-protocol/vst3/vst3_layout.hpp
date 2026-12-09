@@ -31,7 +31,7 @@ inline constexpr uint32_t kMaxParameterChanges = 4096;
 inline constexpr uint32_t kMaxMidiPayloadBytes = 256;
 inline constexpr uint32_t kMaxStateBytes = 4u * 1024u * 1024u;
 inline constexpr uint32_t kStateProtocolVersion = 1u;
-inline constexpr uint32_t kAudioBlockProtocolVersion = 13u;
+inline constexpr uint32_t kAudioBlockProtocolVersion = 14u;
 inline constexpr uint32_t kMaxAraNoteSegments = 64;
 inline constexpr uint32_t kMaxAraArchiveBytes = 4u * 1024u * 1024u;
 inline constexpr uint32_t kAraArchiveIdBytes = 64;
@@ -158,6 +158,15 @@ struct SharedAudioBlock {
     // Native editor parent handle (protocol v13).
     std::atomic<uint64_t> araEditorParentHandle{0};
     std::atomic<uint32_t> araEditorViewAttached{0};
+    // Editor resize handshake (protocol v14): worker-published
+    // preferred size, plug-in resizeView requests + dirty flag,
+    // host-published content scale bits (0 = unknown).
+    std::atomic<uint32_t> araEditorPreferredWidth{0};
+    std::atomic<uint32_t> araEditorPreferredHeight{0};
+    std::atomic<uint32_t> araEditorRequestedWidth{0};
+    std::atomic<uint32_t> araEditorRequestedHeight{0};
+    std::atomic<uint32_t> araEditorResizeRequested{0};
+    std::atomic<uint32_t> araEditorContentScaleBits{0};
 };
 
 static_assert(sizeof(SharedAudioBlock) == 13'470'336);
@@ -227,6 +236,14 @@ static_assert(offsetof(SharedAudioBlock, araEditorViewCreated) == 13'470'252);
 static_assert(offsetof(SharedAudioBlock, araEditorSelectionNotified) == 13'470'256);
 static_assert(offsetof(SharedAudioBlock, araEditorParentHandle) == 13'470'264);
 static_assert(offsetof(SharedAudioBlock, araEditorViewAttached) == 13'470'272);
+// Protocol v14 fields appended inside the previous tail padding:
+// sizeof above is unchanged, the version bump rejects old peers.
+static_assert(offsetof(SharedAudioBlock, araEditorPreferredWidth) == 13'470'276);
+static_assert(offsetof(SharedAudioBlock, araEditorPreferredHeight) == 13'470'280);
+static_assert(offsetof(SharedAudioBlock, araEditorRequestedWidth) == 13'470'284);
+static_assert(offsetof(SharedAudioBlock, araEditorRequestedHeight) == 13'470'288);
+static_assert(offsetof(SharedAudioBlock, araEditorResizeRequested) == 13'470'292);
+static_assert(offsetof(SharedAudioBlock, araEditorContentScaleBits) == 13'470'296);
 static_assert(offsetof(SharedAudioBlock, input) % 64 == 0);
 static_assert(offsetof(SharedAudioBlock, extendedMidi) % 64 == 0);
 

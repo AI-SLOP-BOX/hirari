@@ -24,7 +24,11 @@ pub(crate) fn parameter_controls(
     entry.map_or_else(Vec::new, |(node, kind)| node.parameter_controls(kind))
 }
 
-pub(crate) fn sandbox_parameter_name(chain: *const c_void, index: u32, parameter_id: u32) -> String {
+pub(crate) fn sandbox_parameter_name(
+    chain: *const c_void,
+    index: u32,
+    parameter_id: u32,
+) -> String {
     let Some(host) = (unsafe { host(chain.cast_mut()) }) else {
         return String::new();
     };
@@ -66,7 +70,11 @@ pub unsafe extern "C" fn hirari_effect_chain_parameter_automation(
             else {
                 continue;
             };
-            node.set_parameter_at_sample(event.parameter_id, event.normalized_value, event.sample_offset);
+            node.set_parameter_at_sample(
+                event.parameter_id,
+                event.normalized_value,
+                event.sample_offset,
+            );
         }
     }
     unsafe { effect_chain::hirari_effect_chain_runtime_leave_audio(host.runtime) };
@@ -724,6 +732,54 @@ pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_view_state(
         | (u32::from(created) << 1)
         | (u32::from(notified) << 2)
         | (u32::from(sandbox.ara_editor_view_attached()) << 3)
+}
+
+/// ARA editor size handshake (protocol v14) for one slot: preferred
+/// and plug-in-requested editor sizes plus the host-published
+/// content scale. Null out-pointers are skipped; returns false when
+/// the chain/slot has no sandbox node. Sizing ownership note: the
+/// plug-in owns its child window (created inside the host parent at
+/// its preferred size); this only surfaces the sizes, it does not
+/// resize any host window.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_effect_chain_sandbox_ara_editor_size(
+    state: *mut c_void,
+    slot: usize,
+    preferred_width: *mut u32,
+    preferred_height: *mut u32,
+    requested_width: *mut u32,
+    requested_height: *mut u32,
+    content_scale: *mut f32,
+) -> bool {
+    let Some(host) = (unsafe { host(state) }) else {
+        return false;
+    };
+    let Some(node) = sandbox_slot(host, slot) else {
+        return false;
+    };
+    let Some(sandbox) = node.sandbox_node() else {
+        return false;
+    };
+    let (preferred_w, preferred_h, requested_w, requested_h, scale) =
+        sandbox.ara_editor_size_state();
+    unsafe {
+        if !preferred_width.is_null() {
+            *preferred_width = preferred_w;
+        }
+        if !preferred_height.is_null() {
+            *preferred_height = preferred_h;
+        }
+        if !requested_width.is_null() {
+            *requested_width = requested_w;
+        }
+        if !requested_height.is_null() {
+            *requested_height = requested_h;
+        }
+        if !content_scale.is_null() {
+            *content_scale = scale;
+        }
+    }
+    true
 }
 
 /// Records the host native parent handle for one slot's editor-view

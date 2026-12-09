@@ -3,11 +3,19 @@
 use super::*;
 
 impl SandboxHost {
-    pub(in crate::plugin_sandbox_host) fn remember_parameter(&self, parameter_id: u32, value: f64) -> bool {
+    pub(in crate::plugin_sandbox_host) fn remember_parameter(
+        &self,
+        parameter_id: u32,
+        value: f64,
+    ) -> bool {
         self.parameter_cache.set(parameter_id, value)
     }
 
-    pub(in crate::plugin_sandbox_host) fn parameter_value(&self, parameter_id: u32, value: &mut f64) -> bool {
+    pub(in crate::plugin_sandbox_host) fn parameter_value(
+        &self,
+        parameter_id: u32,
+        value: &mut f64,
+    ) -> bool {
         match self.parameter_cache.get(parameter_id) {
             Some(found) => {
                 *value = found;
@@ -43,7 +51,7 @@ impl SandboxHost {
         self.failure() == FAILURE_PLUGIN_QUARANTINED
     }
 
-        pub(in crate::plugin_sandbox_host) fn clear_quarantine(&self) {
+    pub(in crate::plugin_sandbox_host) fn clear_quarantine(&self) {
         let mut control = lock_control(&self.control);
         if self.is_quarantined() {
             control.restart_attempts = 0;
@@ -69,7 +77,12 @@ impl SandboxHost {
         failure != FAILURE_NONE && failure != FAILURE_PLUGIN_QUARANTINED && self.can_retry()
     }
 
-        pub(in crate::plugin_sandbox_host) fn enqueue_parameter_change(&self, parameter_id: u32, value: f64, sample_offset: u32) -> bool {
+    pub(in crate::plugin_sandbox_host) fn enqueue_parameter_change(
+        &self,
+        parameter_id: u32,
+        value: f64,
+        sample_offset: u32,
+    ) -> bool {
         if !value.is_finite() || sample_offset as usize > MAX_FRAMES {
             return false;
         }
@@ -165,7 +178,13 @@ impl SandboxHost {
         true
     }
 
-    pub(in crate::plugin_sandbox_host) fn process(&self, left: &mut [f32], right: &mut [f32], channels: u32, frames: u32) -> u8 {
+    pub(in crate::plugin_sandbox_host) fn process(
+        &self,
+        left: &mut [f32],
+        right: &mut [f32],
+        channels: u32,
+        frames: u32,
+    ) -> u8 {
         const PRODUCED: u8 = 1;
         const CLEAR_MIDI: u8 = 2;
         self.last_process_overrun.store(false, Ordering::Release);
@@ -249,7 +268,11 @@ impl SandboxHost {
         let mut produced = false;
         if audio.last_submitted != 0 && completed == audio.last_submitted {
             for channel in 0..channels_usize {
-                let destination = if channel == 0 { &mut *left } else { &mut *right };
+                let destination = if channel == 0 {
+                    &mut *left
+                } else {
+                    &mut *right
+                };
                 destination[..frames_usize]
                     .copy_from_slice(&shared.output.samples[channel][..frames_usize]);
             }
@@ -339,14 +362,11 @@ impl SandboxHost {
                     }
                 }
             }
-            shared
-                .sidechain_frames
-                .store(frames, Ordering::Release);
+            shared.sidechain_frames.store(frames, Ordering::Release);
         }
         for channel in 0..submit_channels as usize {
-            shared.input.samples[channel][..submit_frames as usize].copy_from_slice(
-                &audio.pending_input[channel][..submit_frames as usize],
-            );
+            shared.input.samples[channel][..submit_frames as usize]
+                .copy_from_slice(&audio.pending_input[channel][..submit_frames as usize]);
         }
         for index in 0..audio.pending_midi_count as usize {
             shared.midi[index] = audio.pending_midi[index];
@@ -420,32 +440,30 @@ impl SandboxHost {
     }
 
     pub(in crate::plugin_sandbox_host) fn take_dropped_output_midi(&self) -> u32 {
-        let Some(access) = self.acquire_shared_access() else { return 0 };
+        let Some(access) = self.acquire_shared_access() else {
+            return 0;
+        };
         let shared = access.ptr;
         // SAFETY: Telemetry counter read is valid while the mapping is owned.
-        unsafe {
-            (*shared)
-                .output_midi_dropped
-                .swap(0, Ordering::AcqRel)
-        }
+        unsafe { (*shared).output_midi_dropped.swap(0, Ordering::AcqRel) }
     }
 
     pub(in crate::plugin_sandbox_host) fn take_mailbox_overruns(&self) -> u32 {
-        let Some(access) = self.acquire_shared_access() else { return 0 };
+        let Some(access) = self.acquire_shared_access() else {
+            return 0;
+        };
         let shared = access.ptr;
         // SAFETY: Telemetry counter read is valid while the mapping is owned.
         unsafe { (*shared).mailbox_overruns.swap(0, Ordering::AcqRel) }
     }
 
     pub(in crate::plugin_sandbox_host) fn take_input_midi_truncations(&self) -> u32 {
-        let Some(access) = self.acquire_shared_access() else { return 0 };
+        let Some(access) = self.acquire_shared_access() else {
+            return 0;
+        };
         let shared = access.ptr;
         // SAFETY: Telemetry counter read is valid while the mapping is owned.
-        unsafe {
-            (*shared)
-                .input_midi_truncations
-                .swap(0, Ordering::AcqRel)
-        }
+        unsafe { (*shared).input_midi_truncations.swap(0, Ordering::AcqRel) }
     }
 
     pub(in crate::plugin_sandbox_host) fn record_input_midi_rejection(&self) {
@@ -459,8 +477,10 @@ impl SandboxHost {
         }
     }
 
-                    pub(in crate::plugin_sandbox_host) fn is_midi_instrument(&self) -> bool {
-        let Some(access) = self.acquire_shared_access() else { return false };
+    pub(in crate::plugin_sandbox_host) fn is_midi_instrument(&self) -> bool {
+        let Some(access) = self.acquire_shared_access() else {
+            return false;
+        };
         let shared = access.ptr;
         // SAFETY: Telemetry read is valid while the mapping is owned.
         unsafe { (*shared).midi_instrument.load(Ordering::Acquire) != 0 }
@@ -474,7 +494,12 @@ impl SandboxHost {
         lock_control(&self.control).plugin_path.clone()
     }
 
-    pub(in crate::plugin_sandbox_host) fn set_sidechain_context(&self, gate: *mut c_void, track: u32, plugin: u32) {
+    pub(in crate::plugin_sandbox_host) fn set_sidechain_context(
+        &self,
+        gate: *mut c_void,
+        track: u32,
+        plugin: u32,
+    ) {
         self.sidechain_gate.store(gate, Ordering::Release);
         self.sidechain_track.store(track, Ordering::Relaxed);
         self.sidechain_plugin.store(plugin, Ordering::Relaxed);
@@ -561,12 +586,18 @@ impl SandboxHost {
             .ara_archive_request_sequence
             .store(request, Ordering::Release);
         let deadline = Instant::now() + Duration::from_millis(5000);
-        while shared.ara_archive_completed_sequence.load(Ordering::Acquire) != request
+        while shared
+            .ara_archive_completed_sequence
+            .load(Ordering::Acquire)
+            != request
             && Instant::now() < deadline
         {
             usleep(1000);
         }
-        if shared.ara_archive_completed_sequence.load(Ordering::Acquire) != request
+        if shared
+            .ara_archive_completed_sequence
+            .load(Ordering::Acquire)
+            != request
             || shared.ara_archive_store_ok.load(Ordering::Acquire) == 0
         {
             return None;
@@ -604,9 +635,40 @@ impl SandboxHost {
         // SAFETY: `access` pins the mapping for these reads.
         unsafe {
             (
-                (*access.ptr).ara_editor_view_available.load(Ordering::Acquire) != 0,
-                (*access.ptr).ara_editor_view_created.load(Ordering::Acquire) != 0,
-                (*access.ptr).ara_editor_selection_notified.load(Ordering::Acquire) != 0,
+                (*access.ptr)
+                    .ara_editor_view_available
+                    .load(Ordering::Acquire)
+                    != 0,
+                (*access.ptr)
+                    .ara_editor_view_created
+                    .load(Ordering::Acquire)
+                    != 0,
+                (*access.ptr)
+                    .ara_editor_selection_notified
+                    .load(Ordering::Acquire)
+                    != 0,
+            )
+        }
+    }
+
+    /// ARA editor size handshake (protocol v14): `(preferred_width,
+    /// preferred_height, requested_width, requested_height,
+    /// content_scale)` published by the worker; all zero when no
+    /// mailbox is mapped or no view was created. `content_scale` is
+    /// the host-published scale sanitized to 0.0 when unset.
+    pub(in crate::plugin_sandbox_host) fn ara_editor_size_state(&self) -> (u32, u32, u32, u32, f32) {
+        let Some(access) = self.acquire_shared_access() else {
+            return (0, 0, 0, 0, 0.0);
+        };
+        // SAFETY: `access` pins the mapping for these reads.
+        unsafe {
+            let block = &*access.ptr;
+            (
+                block.ara_editor_preferred_width.load(Ordering::Acquire),
+                block.ara_editor_preferred_height.load(Ordering::Acquire),
+                block.ara_editor_requested_width.load(Ordering::Acquire),
+                block.ara_editor_requested_height.load(Ordering::Acquire),
+                block.ara_editor_content_scale(),
             )
         }
     }
@@ -636,7 +698,12 @@ impl SandboxHost {
             return false;
         };
         // SAFETY: `access` pins the mapping for this read.
-        unsafe { (*access.ptr).ara_editor_view_attached.load(Ordering::Acquire) != 0 }
+        unsafe {
+            (*access.ptr)
+                .ara_editor_view_attached
+                .load(Ordering::Acquire)
+                != 0
+        }
     }
 
     /// Asks the worker to harvest the plug-in's analyzed note segments
@@ -646,7 +713,11 @@ impl SandboxHost {
             return false;
         };
         // SAFETY: `access` pins the mapping for this write.
-        unsafe { (*access.ptr).ara_harvest_requested.store(1, Ordering::Release) };
+        unsafe {
+            (*access.ptr)
+                .ara_harvest_requested
+                .store(1, Ordering::Release)
+        };
         true
     }
 
@@ -818,7 +889,11 @@ impl SandboxHost {
         checksum_ok
     }
 
-    pub(in crate::plugin_sandbox_host) fn get_state_locked(&self, control: &mut Control, state: &mut StateControl) -> Vec<u8> {
+    pub(in crate::plugin_sandbox_host) fn get_state_locked(
+        &self,
+        control: &mut Control,
+        state: &mut StateControl,
+    ) -> Vec<u8> {
         if !self.is_alive() {
             self.last_state_error
                 .store(STATE_ERROR_UNAVAILABLE, Ordering::Release);
@@ -919,8 +994,7 @@ impl SandboxHost {
         // of its own), but deliberately do not reap here: this call runs on
         // the unwinding control path and the serialized teardown owns the
         // waitpid / shared-memory release.
-        self.failure
-            .store(FAILURE_PROCESS_HUNG, Ordering::Release);
+        self.failure.store(FAILURE_PROCESS_HUNG, Ordering::Release);
         self.process_alive.store(false, Ordering::SeqCst);
         #[cfg(unix)]
         if control.pid > 0 {
