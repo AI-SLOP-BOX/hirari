@@ -37,6 +37,109 @@ fn arrange_publish_decision(
     }
 }
 
+/// Cheap change token for the polled arrange refresh (round-17 P1-3).
+///
+/// The layout revision alone does NOT cover everything
+/// `refresh_arrange_state` republishes: tempo/time-signature and
+/// cycle edits mark the native control revision, and the MIDI-note,
+/// comping, marker, step-sequencer and audio-input stores are
+/// `RevisionedMutex`es whose revisions fold into
+/// `project_state_revision()` (which itself mixes the layout, MIDI
+/// snapshot and control revisions). A layout-only gate would leave
+/// those mirrors stale on the poll path — the tempo card's
+/// time-signature buttons and the markers card's cycle button, for
+/// example, rely on the poll and never refresh directly. The gate
+/// therefore compares the (layout, state) pair; either side moving
+/// opens a full read.
+///
+/// The remaining republished sources — track visuals, hitpoints,
+/// groove templates and arranger sections — are in neither token,
+/// but every UI writer of them publishes through a forced path:
+/// `refresh_arrange_state` / `read_arrange_tracks` after the edit
+/// (track color/hide, warp hitpoints, section create/delete), or by
+/// setting its own mirror directly from the same read (groove
+/// extract/delete, marker add/delete, step-sequencer writes). The
+/// poll gate only has to catch edits that rely on the poll, and
+/// those are exactly the token-covered ones above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArrangeRevisionToken {
+    layout: u64,
+    state: u64,
+}
+
+fn arrange_revision_token(core: &HirariCore) -> ArrangeRevisionToken {
+    ArrangeRevisionToken {
+        layout: core.project_layout_revision(),
+        state: core.project_state_revision(),
+    }
+}
+
+/// Whether the polled refresh may skip its full read: only when a
+/// previous publish stored a token that still matches, bit for bit,
+/// and the stored layout revision is the one the app last published
+/// (the side-table cross-checks in [`arrange_publish_token`] make a
+/// stale entry for a recycled app address read as `None`, and a
+/// zero layout revision is the never-published sentinel — the
+/// native token starts at 1 and only grows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrangePollGate {
+    SkipUnchanged,
+    FullRead,
+}
+
+fn arrange_poll_gate(
+    stored: Option<ArrangeRevisionToken>,
+    current: ArrangeRevisionToken,
+    published_layout_rev: u64,
+) -> ArrangePollGate {
+    match stored {
+        Some(token)
+            if token == current && token.layout != 0 && token.layout == published_layout_rev =>
+        {
+            ArrangePollGate::SkipUnchanged
+        }
+        _ => ArrangePollGate::FullRead,
+    }
+}
+
+thread_local! {
+    /// Last published arrange token per app (round-17 P1-3), keyed by
+    /// app address with the publish-time `dirty_layout` value as the
+    /// recycling guard — the same side-table shape as
+    /// `SCENE_SEEN_FRESH` in `polling_engine.rs`. A miss (fresh app,
+    /// moved app, or a publish-counter that does not match) reads as
+    /// "never published" and falls back to a full read, so the worst
+    /// case is one un-gated refresh, never a stale mirror.
+    static ARRANGE_PUBLISH_TOKENS: std::cell::RefCell<
+        std::collections::HashMap<usize, (u64, ArrangeRevisionToken)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn arrange_publish_token(app: &HirariAmeApp) -> Option<ArrangeRevisionToken> {
+    let key = app as *const HirariAmeApp as usize;
+    ARRANGE_PUBLISH_TOKENS.with(|cell| {
+        let seen = cell.borrow();
+        match seen.get(&key) {
+            Some((dirty_layout, token))
+                if *dirty_layout == app.dirty_layout.get()
+                    && token.layout == app.arrange_layout_revision.get()
+                    && token.layout != 0 =>
+            {
+                Some(*token)
+            }
+            _ => None,
+        }
+    })
+}
+
+fn store_arrange_publish_token(app: &HirariAmeApp, token: ArrangeRevisionToken) {
+    let key = app as *const HirariAmeApp as usize;
+    ARRANGE_PUBLISH_TOKENS.with(|cell| {
+        cell.borrow_mut()
+            .insert(key, (app.dirty_layout.get(), token));
+    });
+}
+
 impl HirariAmeApp {
     /// Builds the same combined track list for canvas gestures and card callbacks.
     pub(in crate::ameui) fn read_arrange_tracks(core: &HirariCore) -> Vec<ArrangeTrack> {
@@ -179,6 +282,11 @@ impl HirariAmeApp {
         let rev_before = core.project_layout_revision();
         let parsed = Self::try_read_arrangement(core);
         let rev_after = core.project_layout_revision();
+        // Captured beside `rev_after` for the polled-refresh gate
+        // token (round-17 P1-3): stored only on publish, so a change
+        // landing after this point leaves the token stale and the
+        // next polled refresh re-reads instead of skipping.
+        let state_after = core.project_state_revision();
         // Gate on last-good state: a failed parse, a revision that
         // moved mid-read, or a spurious empty layout at the published
         // revision keeps the current tracks/selection untouched
@@ -332,12 +440,53 @@ impl HirariAmeApp {
         self.tracks.set(tracks);
         self.dirty_layout
             .set(self.dirty_layout.get().wrapping_add(1));
+        store_arrange_publish_token(
+            self,
+            ArrangeRevisionToken {
+                layout: rev_after,
+                state: state_after,
+            },
+        );
+    }
+
+    /// Poll-shaped arrange refresh (round-17 P1-3): the revision-first
+    /// gate for the 10-tick poll in `polling_engine.rs`. When the
+    /// (layout, state) token is unchanged since the last publish the
+    /// mirrors already describe the engine, so the five whole-project
+    /// JSON reads in `try_read_arrangement` (layout, hitpoints,
+    /// visuals, comping, all MIDI notes) and the marker/groove/
+    /// section/step-sequence/cycle reads after them are skipped
+    /// entirely — no publish, no `dirty_layout` bump, no scene
+    /// revision bump. Any token move falls through to the forced
+    /// `refresh_arrange_state`, byte-for-byte the previous poll
+    /// behavior, including its mid-read revision gate.
+    ///
+    /// The gate lives here, not inside `try_read_arrangement` or
+    /// `read_arrange_tracks`: those are the forced post-action paths
+    /// (100+ callers setting fresh track lists after their own edits,
+    /// with no published mirror to fall back on), and they keep their
+    /// unconditional full read and signatures unchanged. No
+    /// `read_arrange_tracks` caller is poll-shaped — the only polled
+    /// arrange read in the app is the 10-tick site this entry serves
+    /// — so no force parameter was added at any call site.
+    pub(in crate::ameui) fn refresh_arrange_state_polled(&self, core: &HirariCore) {
+        let current = arrange_revision_token(core);
+        let stored = arrange_publish_token(self);
+        if arrange_poll_gate(stored, current, self.arrange_layout_revision.get())
+            == ArrangePollGate::SkipUnchanged
+        {
+            return;
+        }
+        self.refresh_arrange_state(core);
     }
 }
 
 #[cfg(test)]
 mod arrange_gate_tests {
-    use super::{arrange_publish_decision, ArrangePublishDecision};
+    use super::{
+        arrange_poll_gate, arrange_publish_decision, ArrangePollGate, ArrangePublishDecision,
+        ArrangeRevisionToken,
+    };
 
     #[test]
     fn arrange_publish_decision_table() {
@@ -391,6 +540,128 @@ mod arrange_gate_tests {
         assert_eq!(
             arrange_publish_decision(false, false, false, true, 8, 7),
             Publish
+        );
+    }
+
+    #[test]
+    fn arrange_poll_gate_table() {
+        use ArrangePollGate::{FullRead, SkipUnchanged};
+        let token = |layout: u64, state: u64| ArrangeRevisionToken { layout, state };
+        // Never published (no stored token): full read.
+        assert_eq!(arrange_poll_gate(None, token(7, 11), 7), FullRead);
+        // Unchanged token at the published layout revision: skip.
+        assert_eq!(
+            arrange_poll_gate(Some(token(7, 11)), token(7, 11), 7),
+            SkipUnchanged
+        );
+        // Layout revision moved: full read.
+        assert_eq!(
+            arrange_poll_gate(Some(token(7, 11)), token(8, 11), 7),
+            FullRead
+        );
+        // State revision moved alone (tempo/cycle, Rust-owned stores):
+        // full read — the reason the gate carries the pair.
+        assert_eq!(
+            arrange_poll_gate(Some(token(7, 11)), token(7, 12), 7),
+            FullRead
+        );
+        // Stored token disagrees with the app's published layout
+        // revision (stale side-table entry): full read.
+        assert_eq!(
+            arrange_poll_gate(Some(token(8, 11)), token(8, 11), 7),
+            FullRead
+        );
+        // Zero layout revision is the never-published sentinel, never
+        // a skip even when the pair happens to match.
+        assert_eq!(
+            arrange_poll_gate(Some(token(0, 11)), token(0, 11), 0),
+            FullRead
+        );
+    }
+
+    #[test]
+    fn polled_refresh_skips_unchanged_and_publishes_on_revision_change() {
+        let context = ame_ui::app::StateContext::default();
+        let app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.tracks.get().len(), 1);
+        let published_dirty = app.dirty_layout.get();
+
+        // No revision change: the polled refresh performs no read and
+        // no publish — `dirty_layout` (bumped once per publish) and
+        // the mirrors stay exactly as they were.
+        app.refresh_arrange_state_polled(&core);
+        assert_eq!(
+            app.dirty_layout.get(),
+            published_dirty,
+            "unchanged revision must skip the full read"
+        );
+        assert_eq!(app.tracks.get().len(), 1);
+
+        // State-token-only change: setting the cycle range marks the
+        // native control revision (folded into
+        // `project_state_revision`), not the layout revision. The
+        // polled refresh must still do a full read and republish the
+        // cycle brace.
+        assert!(core.set_cycle_range(core.beats_to_samples(4.0), core.beats_to_samples(8.0), true));
+        app.refresh_arrange_state_polled(&core);
+        assert_eq!(
+            app.dirty_layout.get(),
+            published_dirty.wrapping_add(1),
+            "a state-revision change must open a full read"
+        );
+        assert!(
+            (app.cycle_start_beats.get() - 4.0).abs() < 1e-4,
+            "cycle start must republish through the gate: {}",
+            app.cycle_start_beats.get()
+        );
+        assert!(
+            (app.cycle_end_beats.get() - 8.0).abs() < 1e-4,
+            "cycle end must republish through the gate: {}",
+            app.cycle_end_beats.get()
+        );
+
+        // Layout-revision change: a new track publishes.
+        let second = core.add_audio_track();
+        assert_ne!(second, 0);
+        app.refresh_arrange_state_polled(&core);
+        assert_eq!(app.tracks.get().len(), 2);
+
+        // Forced paths are unchanged: a track-visual edit bumps
+        // neither token, so the polled gate skips it, but the forced
+        // refresh (every post-action caller's path) still reads it.
+        assert!(core.set_track_hidden(second, true));
+        let after_polled = app.dirty_layout.get();
+        app.refresh_arrange_state_polled(&core);
+        assert_eq!(
+            app.dirty_layout.get(),
+            after_polled,
+            "visual-only edits stay on the forced path, not the poll gate"
+        );
+        app.refresh_arrange_state(&core);
+        assert!(
+            app.tracks
+                .get()
+                .iter()
+                .find(|t| t.id == second)
+                .is_some_and(|t| t.hidden),
+            "forced refresh must still publish track visuals"
+        );
+
+        // `read_arrange_tracks` keeps its unconditional full read: a
+        // further visual edit is visible through it with no refresh
+        // of any kind in between.
+        assert!(core.set_track_hidden(second, false));
+        let fresh = crate::ameui::HirariAmeApp::read_arrange_tracks(&core);
+        assert!(
+            fresh
+                .iter()
+                .find(|t| t.id == second)
+                .is_some_and(|t| !t.hidden),
+            "post-action read_arrange_tracks must keep forcing reads"
         );
     }
 }

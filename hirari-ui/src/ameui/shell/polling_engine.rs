@@ -40,19 +40,9 @@ impl HirariAmeApp {
             self.stop_midi_learn(&core);
             self.midi_status.set("MIDI INPUT OFF".to_owned());
         }
-        let snapshot = core.comping_snapshot_json();
-        match try_parse_comping_takes(&snapshot) {
-            Ok(takes) => {
-                self.clear_poll_mirror_error("comping takes");
-                self.comping_takes.set(takes);
-                if let Some(crossfade) = parse_comping_crossfade(&snapshot) {
-                    self.comp_crossfade.set(crossfade);
-                }
-            }
-            Err(err) => {
-                self.note_poll_mirror_error("comping takes", err.to_string());
-            }
-        }
+        // Round-17 P1-3: the comping snapshot used to be generated and
+        // parsed twice (takes + crossfade) on EVERY tick. It now rides
+        // the 10-tick block below beside the gated arrange refresh.
         for outcome in drain_dialog_outcomes(&self.pending_video_load) {
             match dialog_picked_path(outcome) {
                 Ok(Some(path)) => {
@@ -175,7 +165,37 @@ impl HirariAmeApp {
         }
         // Refresh the more expensive full layout a few times per second.
         if self.tick % 10 == 1 {
-            self.refresh_arrange_state(&core);
+            // Round-17 P1-3: the polled entry gates on the cheap
+            // (layout, state) revision token and skips the five
+            // whole-project JSON reads entirely when nothing changed;
+            // post-action callers keep the forced
+            // `refresh_arrange_state` above-board path.
+            self.refresh_arrange_state_polled(&core);
+            // Comping mirror on the same 10-tick cadence (was every
+            // tick). Consumer trace: `comping_takes` and
+            // `comp_crossfade` feed only the comping card (take list
+            // and crossfade slider seed); the arrange canvas comp
+            // lanes ride the tracks mirror via `attach_comp_takes` in
+            // `try_read_arrangement`, and the card's segment rows are
+            // parsed straight from the core at view-build time. The
+            // arrange publish does not set these two states, so the
+            // mirror poll stays — cadenced, not removed. On a tick
+            // where the arrange gate opens, the snapshot is read
+            // twice (once for the clip lanes, once here for the
+            // card); on skipped ticks only this read runs.
+            let snapshot = core.comping_snapshot_json();
+            match try_parse_comping_takes(&snapshot) {
+                Ok(takes) => {
+                    self.clear_poll_mirror_error("comping takes");
+                    self.comping_takes.set(takes);
+                    if let Some(crossfade) = parse_comping_crossfade(&snapshot) {
+                        self.comp_crossfade.set(crossfade);
+                    }
+                }
+                Err(err) => {
+                    self.note_poll_mirror_error("comping takes", err.to_string());
+                }
+            }
             self.control_room_dim.set(core.control_room_dimmed());
             self.control_room_dim_db.set(core.control_room_dim_db());
             self.talkback_enabled
@@ -2174,5 +2194,80 @@ mod scene_revision_tests {
         let mut playing = snapshot();
         playing.playing = true;
         assert_eq!(scene_revision_bumps(&snapshot(), &playing), (true, false));
+    }
+}
+
+#[cfg(test)]
+mod comping_poll_cadence_tests {
+    /// Round-17 P1-3: the comping mirror (card take list + crossfade
+    /// seed) must refresh on the 10-tick cadence beside the gated
+    /// arrange refresh, not on every tick — and must still refresh
+    /// there with the engine's crossfade.
+    #[test]
+    fn comping_mirror_refreshes_on_ten_tick_cadence() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(
+            core.add_region(track, media.to_str().expect("wav path"), 0.0),
+            "take region import must succeed"
+        );
+        let layout: serde_json::Value =
+            serde_json::from_str(&core.get_project_layout_json()).expect("layout JSON");
+        let region_id = layout
+            .as_array()
+            .expect("layout is an array")
+            .iter()
+            .find(|entry| entry["id"].as_u64() == Some(u64::from(track)))
+            .and_then(|entry| entry["regions"].as_array())
+            .and_then(|regions| regions.first())
+            .and_then(|region| region["id"].as_u64())
+            .expect("imported region must appear in layout") as u32;
+
+        // Establish the tick phase with one poll (the empty comp
+        // mirrors as no takes), then seed a take whose first segment
+        // carries a 2048-sample crossfade (normalized 0.5).
+        app.poll_engine();
+        assert!(app.comping_takes.get().is_empty());
+        assert!(core.register_comp_take_with_regions(
+            1,
+            "Cadence Take",
+            0,
+            96_000,
+            vec![hirari_core_bridge::comping::TakeRegion {
+                track_id: track,
+                region_id,
+            }],
+        ));
+        assert!(core.set_comp_segments(&[(1, 0, 48_000, 2_048)]));
+
+        // The mirror must not refresh on the very next tick (the old
+        // every-tick behavior would surface the take immediately);
+        // it flips exactly on a `tick % 10 == 1` poll.
+        let mut refreshed_at_tick = None;
+        for _ in 0..25 {
+            app.poll_engine();
+            if !app.comping_takes.get().is_empty() {
+                refreshed_at_tick = Some(app.tick);
+                break;
+            }
+        }
+        let tick =
+            refreshed_at_tick.expect("comping mirror must refresh within one cadence window");
+        assert_eq!(
+            tick % 10,
+            1,
+            "comping mirror refreshed off-cadence at tick {tick}"
+        );
+        assert_eq!(app.comping_takes.get().len(), 1);
+        assert!(
+            (app.comp_crossfade.get() - 0.5).abs() < 1e-6,
+            "crossfade must seed from the first segment: {}",
+            app.comp_crossfade.get()
+        );
     }
 }
