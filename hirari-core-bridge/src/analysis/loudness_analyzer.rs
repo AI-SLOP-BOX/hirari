@@ -47,6 +47,84 @@ fn window_size(seconds: f64, sr: f64) -> usize {
     (seconds * safe_sample_rate(sr)).round().max(1.0) as usize
 }
 
+/// Loudness of one block from its mean K-weighted energy (BS.1770):
+/// `-0.691 + 10*log10(energy)`, floored at `1e-12` so silence reads
+/// about -120.7 LUFS rather than -inf.
+fn block_loudness_lufs(energy: f64) -> f64 {
+    -0.691 + 10.0 * energy.max(1e-12).log10()
+}
+
+fn block_energy_from_loudness(loudness_lufs: f64) -> f64 {
+    10f64.powf((loudness_lufs + 0.691) / 10.0)
+}
+
+/// BS.1770 gated loudness over block mean energies: absolute gate, then
+/// a relative gate below the ungated mean of the survivors. Extracted
+/// from `LoudnessAnalyzerEngine::gated_loudness` so the live meter can
+/// gate its own window-energy ring with the identical math.
+pub fn gated_loudness_from_block_energies(
+    energies: &[f64],
+    absolute_gate: f64,
+    relative_gate_lu: f64,
+) -> f64 {
+    let blocks: Vec<f64> = energies
+        .iter()
+        .copied()
+        .filter(|energy| block_loudness_lufs(*energy) >= absolute_gate)
+        .collect();
+    if blocks.is_empty() {
+        return absolute_gate;
+    }
+    let ungated_mean = blocks.iter().sum::<f64>() / blocks.len() as f64;
+    let threshold_energy =
+        block_energy_from_loudness(block_loudness_lufs(ungated_mean) + relative_gate_lu);
+    let survivors: Vec<f64> = blocks
+        .into_iter()
+        .filter(|energy| *energy >= threshold_energy)
+        .collect();
+    if survivors.is_empty() {
+        return absolute_gate;
+    }
+    let mean = survivors.iter().sum::<f64>() / survivors.len() as f64;
+    block_loudness_lufs(mean)
+}
+
+/// Loudness range (EBU R128) over a distribution of block mean
+/// energies: the integrated loudness is the BS.1770 two-stage gated
+/// value over the same blocks; blocks at least 20 LU below it (never
+/// below the -70 LUFS absolute gate) survive, and the range is the
+/// 95th minus 10th percentile of their loudnesses. `None` when the
+/// programme is at the silence floor or fewer than two blocks survive
+/// — callers that must answer a number (the offline analyzer) map
+/// that to 0.0, callers that publish honestly (the live meter) map it
+/// to "no range yet".
+pub fn loudness_range_from_block_energies(energies: &[f64]) -> Option<f32> {
+    let integrated = gated_loudness_from_block_energies(energies, -70.0, -10.0);
+    if !integrated.is_finite() || integrated <= -69.9 {
+        return None;
+    }
+    let threshold = (integrated - 20.0).max(-70.0);
+    let mut short_term: Vec<f64> = energies
+        .iter()
+        .map(|energy| block_loudness_lufs(*energy))
+        .filter(|loudness| loudness.is_finite() && *loudness >= threshold)
+        .collect();
+    if short_term.len() < 2 {
+        return None;
+    }
+    short_term.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let percentile = |p: f64| {
+        let index = (p * (short_term.len() - 1) as f64).round() as usize;
+        short_term[index.min(short_term.len() - 1)]
+    };
+    let range = percentile(0.95) - percentile(0.10);
+    if range.is_finite() {
+        Some(range as f32)
+    } else {
+        None
+    }
+}
+
 impl LoudnessAnalyzerEngine {
     pub fn new(sample_rate: f64) -> Self {
         let sample_rate = safe_sample_rate(sample_rate);
@@ -107,10 +185,6 @@ impl LoudnessAnalyzerEngine {
         self.gated_blocks.clear();
     }
 
-    fn gated_block_energy(loudness_lufs: f64) -> f64 {
-        10f64.powf((loudness_lufs + 0.691) / 10.0)
-    }
-
     /// BS.1770 gated integrated loudness over the accumulated 400ms
     /// blocks: absolute gate at −70 LUFS, then a relative gate 10 LU
     /// below the ungated mean of the survivors. Silence yields −70.
@@ -121,54 +195,15 @@ impl LoudnessAnalyzerEngine {
     /// Loudness range (EBU R128): 95th minus 10th percentile of the
     /// 400ms short-term loudness distribution after the absolute gate,
     /// with the relative gate 20 LU below the integrated value.
+    /// Silence / too few gated blocks read 0.0 here (the offline
+    /// answer this has always given); the shared computation in
+    /// `loudness_range_from_block_energies` reports those as `None`.
     pub fn loudness_range_lu(&self) -> f32 {
-        let integrated = self.gated_loudness(-70.0, -10.0);
-        if !integrated.is_finite() || integrated <= -69.9 {
-            return 0.0;
-        }
-        let threshold = (integrated - 20.0).max(-70.0);
-        let mut short_term: Vec<f64> = self
-            .gated_blocks
-            .iter()
-            .map(|energy| -0.691 + 10.0 * energy.max(1e-12).log10())
-            .filter(|loudness| *loudness >= threshold)
-            .collect();
-        if short_term.len() < 2 {
-            return 0.0;
-        }
-        short_term.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let percentile = |p: f64| {
-            let index = (p * (short_term.len() - 1) as f64).round() as usize;
-            short_term[index.min(short_term.len() - 1)]
-        };
-        (percentile(0.95) - percentile(0.10)) as f32
+        loudness_range_from_block_energies(&self.gated_blocks).unwrap_or(0.0)
     }
 
     fn gated_loudness(&self, absolute_gate: f64, relative_gate_lu: f64) -> f64 {
-        let blocks: Vec<f64> = self
-            .gated_blocks
-            .iter()
-            .copied()
-            .filter(|energy| {
-                -0.691 + 10.0 * energy.max(1e-12).log10() >= absolute_gate
-            })
-            .collect();
-        if blocks.is_empty() {
-            return absolute_gate;
-        }
-        let ungated_mean = blocks.iter().sum::<f64>() / blocks.len() as f64;
-        let threshold_energy = Self::gated_block_energy(
-            -0.691 + 10.0 * ungated_mean.max(1e-12).log10() + relative_gate_lu,
-        );
-        let survivors: Vec<f64> = blocks
-            .into_iter()
-            .filter(|energy| *energy >= threshold_energy)
-            .collect();
-        if survivors.is_empty() {
-            return absolute_gate;
-        }
-        let mean = survivors.iter().sum::<f64>() / survivors.len() as f64;
-        -0.691 + 10.0 * mean.max(1e-12).log10()
+        gated_loudness_from_block_energies(&self.gated_blocks, absolute_gate, relative_gate_lu)
     }
 
     /// INDUSTRIAL: Processes an audio block with sliding windows and true peak estimation.
@@ -346,5 +381,64 @@ mod tests {
         // stays near the loud half's level.
         let integrated = analyzer.integrated_lufs();
         assert!(integrated > -16.0, "got {integrated}");
+    }
+
+    fn energies_at_loudnesses(loudnesses: &[f64]) -> Vec<f64> {
+        loudnesses
+            .iter()
+            .map(|loudness| block_energy_from_loudness(*loudness))
+            .collect()
+    }
+
+    #[test]
+    fn loudness_range_from_energies_matches_hand_computed_percentiles() {
+        // 50 blocks at -30 LUFS and 50 at -20 LUFS. Both stages of the
+        // gated integrated loudness keep every block: the ungated mean
+        // loudness is -20 + 10*log10(0.55) = -22.6 LUFS, so the -10 LU
+        // relative gate sits at -32.6 LUFS and the integrated value is
+        // the same -22.6; the LRA gate (-42.6) also keeps all 100.
+        // Percentiles (n=100): 95th = index round(0.95*99)=94 -> -20,
+        // 10th = index round(0.10*99)=10 -> -30. Range = 10.0 LU.
+        let mut loudnesses = vec![-30.0; 50];
+        loudnesses.extend([-20.0; 50]);
+        // A block 40 LU below the programme must not widen the range:
+        // it fails the -20 LU relative gate outright.
+        loudnesses.extend([-60.0; 10]);
+        let energies = energies_at_loudnesses(&loudnesses);
+        let range = loudness_range_from_block_energies(&energies).unwrap();
+        assert!((range - 10.0).abs() < 1e-4, "got {range}");
+    }
+
+    #[test]
+    fn loudness_range_relative_gate_can_collapse_the_distribution() {
+        // 90 blocks at -20 LUFS, 10 at -60 LUFS. The -10 LU stage of
+        // the gated integrated loudness drops the -60 blocks
+        // (ungated mean -20.5 LUFS, gate -30.5), so integrated is
+        // -20 and the LRA gate at -40 drops them too: one surviving
+        // level, range exactly 0.
+        let mut loudnesses = vec![-20.0; 90];
+        loudnesses.extend([-60.0; 10]);
+        let energies = energies_at_loudnesses(&loudnesses);
+        assert_eq!(loudness_range_from_block_energies(&energies), Some(0.0));
+        // Silence floor and a single surviving block publish no range.
+        assert_eq!(loudness_range_from_block_energies(&[0.0; 16]), None);
+        assert_eq!(
+            loudness_range_from_block_energies(&energies_at_loudnesses(&[-14.0])),
+            None
+        );
+        assert_eq!(loudness_range_from_block_energies(&[]), None);
+    }
+
+    #[test]
+    fn loudness_range_from_energies_matches_the_offline_analyzer() {
+        // The live-meter path and the offline analyzer share one
+        // computation: feeding the analyzer's own accumulated blocks
+        // through the extracted function reproduces its method exactly.
+        let mut analyzer = LoudnessAnalyzerEngine::new(48_000.0);
+        sine_block(&mut analyzer, 0.5, 1_000);
+        sine_block(&mut analyzer, 0.05, 1_000);
+        let shared = loudness_range_from_block_energies(&analyzer.gated_blocks).unwrap();
+        assert_eq!(shared, analyzer.loudness_range_lu());
+        assert!(shared > 10.0, "got {shared}");
     }
 }

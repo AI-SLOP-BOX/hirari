@@ -419,24 +419,40 @@ impl HirariCore {
     /// in the arrangement-scale pass-throughs): publishes the live master
     /// meter's integrated/short-term values plus the loudness range.
     ///
-    /// The live meter core (`analysis_engine`, behind the 4-stat
-    /// `hirari_master_meter_analysis_stats` FFI) publishes no range — its
-    /// per-block energy history is not exposed — and the BS.1770 range in
-    /// `loudness_analyzer::LoudnessAnalyzerEngine::loudness_range_lu` is
-    /// computed only over offline/bounce buffers. So `loudness_range_lu`
-    /// is present-but-null until the meter core publishes a range; the
-    /// master card leaves its caption unchanged while it is null.
+    /// The range is computed bridge-side in the master meter itself:
+    /// every audio block folds its K-weighted mean energy (the live
+    /// analysis engine's momentary stat, its only energy read) into a
+    /// ~400ms window, and `hirari_master_meter_loudness_range` gates
+    /// the last 3600 window energies with the same BS.1770/EBU R128
+    /// math as the offline `LoudnessAnalyzerEngine::loudness_range_lu`.
+    /// Until at least 8 windows (~3.2s of audio) have accumulated — or
+    /// the programme is silence — `loudness_range_lu` stays
+    /// present-but-null with source `master_meter_insufficient_history`
+    /// rather than an invented number; the master card leaves its
+    /// caption unchanged while it is null. A meter reset/prepare
+    /// clears the ring with the rest of the meter state.
     pub fn master_loudness_range_json(&self) -> String {
         let Some(engine) = self.engine_opt() else {
             return r#"{"ok":false,"code":"engine_unavailable","retryable":true}"#.into();
         };
-        let meter = crate::engine_analysis_reads::master_meter_data(crate::get_unified_engine(engine));
+        let unified = crate::get_unified_engine(engine);
+        let meter = crate::engine_analysis_reads::master_meter_data(unified);
+        let range = unsafe {
+            crate::master_meter::hirari_master_meter_loudness_range(
+                unified.meter_state() as *const std::ffi::c_void,
+            )
+        }
+        .filter(|range| range.is_finite() && (0.0..=70.0).contains(range));
+        let (loudness_range_lu, source) = match range {
+            Some(range) => (serde_json::json!(range), "master_meter_live_lra_ring"),
+            None => (serde_json::Value::Null, "master_meter_insufficient_history"),
+        };
         serde_json::json!({
             "ok": true,
             "integrated_lufs": meter.integrated,
             "short_term_lufs": meter.short_term,
-            "loudness_range_lu": null,
-            "source": "master_meter_unpublished_range",
+            "loudness_range_lu": loudness_range_lu,
+            "source": source,
         })
         .to_string()
     }
@@ -942,12 +958,51 @@ mod loudness_range_diagnostic_tests {
         let response: serde_json::Value =
             serde_json::from_str(&core.master_loudness_range_json()).unwrap();
         assert_eq!(response["ok"], true, "response: {response}");
-        // The live meter core publishes no loudness range (see the
-        // getter's provenance note): the field stays present-but-null
-        // instead of fabricating a number the UI would present as real.
+        // No audio has reached the live meter yet, so its LRA ring is
+        // empty: the field stays present-but-null instead of
+        // fabricating a number the UI would present as real.
         assert!(response["loudness_range_lu"].is_null(), "response: {response}");
-        assert_eq!(response["source"], "master_meter_unpublished_range");
+        assert_eq!(response["source"], "master_meter_insufficient_history");
         assert!(response["integrated_lufs"].as_f64().is_some());
         assert!(response["short_term_lufs"].as_f64().is_some());
+    }
+
+    #[test]
+    fn master_loudness_range_publishes_after_audio_reaches_the_live_meter() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().unwrap();
+        // Feed the engine's own master meter through the same process
+        // entry the audio callback uses (engine_block finish_block),
+        // loud / quiet / loud: enough 400ms windows for the getter's
+        // minimum, spanning ~8 LU of level change.
+        let engine = core.engine_opt().unwrap();
+        let meter_state = crate::get_unified_engine(engine).meter_state() as *mut std::ffi::c_void;
+        assert!(!meter_state.is_null());
+        for amplitude in [0.5f32, 0.2, 0.5] {
+            let samples: Vec<f32> = (0..96_000)
+                .map(|i| {
+                    amplitude
+                        * ((2.0 * std::f32::consts::PI * 1_000.0 * i as f32) / 48_000.0).sin()
+                })
+                .collect();
+            for chunk in samples.chunks(512) {
+                unsafe {
+                    crate::master_meter::hirari_master_meter_process(
+                        meter_state,
+                        chunk.as_ptr(),
+                        chunk.as_ptr(),
+                        chunk.len(),
+                    );
+                }
+            }
+        }
+        let response: serde_json::Value =
+            serde_json::from_str(&core.master_loudness_range_json()).unwrap();
+        assert_eq!(response["ok"], true, "response: {response}");
+        assert_eq!(response["source"], "master_meter_live_lra_ring", "response: {response}");
+        let range = response["loudness_range_lu"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("expected a numeric range: {response}"));
+        assert!((4.0..12.0).contains(&range), "response: {response}");
     }
 }

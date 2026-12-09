@@ -1,5 +1,6 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const FIR: [[f32; 12]; 4] = [
@@ -18,11 +19,70 @@ const FIR: [[f32; 12]; 4] = [
     ],
 ];
 
+/// Window for the live loudness-range history: 400ms mean energies,
+/// the same block size `LoudnessAnalyzerEngine` accumulates its gated
+/// distribution from offline.
+const LRA_WINDOW_SECONDS: f64 = 0.4;
+/// Bounded live history: the last 3600 windows (24 minutes at 400ms),
+/// oldest overwritten in place.
+const LRA_RING_CAPACITY: usize = 3600;
+/// Windows required before a range is published: ~3.2s of audio. A
+/// percentile span over one or two windows would be noise dressed as
+/// a measurement, so the getter stays null below this.
+const LRA_MIN_WINDOWS: usize = 8;
+
+/// Fixed-capacity ring of 400ms window mean energies for the live
+/// loudness range. Behind a mutex (not the DSP `UnsafeCell`) because
+/// the snapshot reader is a UI-thread getter computing percentiles
+/// outside the audio callback; the callback only takes the lock when
+/// a window completes, roughly every 400ms.
+struct LraHistory {
+    energies: [f32; LRA_RING_CAPACITY],
+    write: usize,
+    count: usize,
+}
+
+impl LraHistory {
+    fn new() -> Self {
+        Self {
+            energies: [0.0; LRA_RING_CAPACITY],
+            write: 0,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, energy: f32) {
+        self.energies[self.write] = energy;
+        self.write = (self.write + 1) % LRA_RING_CAPACITY;
+        self.count = (self.count + 1).min(LRA_RING_CAPACITY);
+    }
+
+    fn clear(&mut self) {
+        self.write = 0;
+        self.count = 0;
+    }
+
+    fn snapshot(&self) -> Vec<f64> {
+        let mut values = Vec::with_capacity(self.count);
+        if self.count < LRA_RING_CAPACITY {
+            values.extend(self.energies[..self.count].iter().map(|e| f64::from(*e)));
+        } else {
+            values.extend(self.energies[self.write..].iter().map(|e| f64::from(*e)));
+            values.extend(self.energies[..self.write].iter().map(|e| f64::from(*e)));
+        }
+        values
+    }
+}
+
 #[derive(Default)]
 struct MeterDspState {
     sample_rate: f64,
     history_l: [f32; 6],
     history_r: [f32; 6],
+    /// Frame-weighted K-energy accumulator for the current LRA window;
+    /// callback-owned, cleared by `reset` with the rest of the DSP state.
+    lra_accum_energy: f64,
+    lra_accum_frames: u64,
 }
 
 struct MeterCore {
@@ -35,6 +95,7 @@ struct MeterCore {
     true_peak_r: AtomicU32,
     rms_l: AtomicU32,
     rms_r: AtomicU32,
+    lra_history: Mutex<LraHistory>,
 }
 
 impl MeterDspState {
@@ -48,6 +109,8 @@ impl MeterDspState {
     fn reset(&mut self) {
         self.history_l.fill(0.0);
         self.history_r.fill(0.0);
+        self.lra_accum_energy = 0.0;
+        self.lra_accum_frames = 0;
     }
 
     fn process(&mut self, left: &[f32], right: &[f32], old: [f32; 6]) -> [f32; 6] {
@@ -159,6 +222,7 @@ pub extern "C" fn hirari_master_meter_create(sample_rate: f64) -> *mut c_void {
         true_peak_r: AtomicU32::new(0.0_f32.to_bits()),
         rms_l: AtomicU32::new(0.0_f32.to_bits()),
         rms_r: AtomicU32::new(0.0_f32.to_bits()),
+        lra_history: Mutex::new(LraHistory::new()),
     }))
     .cast()
 }
@@ -197,6 +261,15 @@ pub unsafe extern "C" fn hirari_master_meter_reset(state: *mut c_void) {
     }
     let core = unsafe { &*state.cast::<MeterCore>() };
     unsafe { (*core.dsp.get()).reset() };
+    // The LRA ring follows the same lifecycle as the rest of the meter
+    // reset (prepare re-runs this): a new programme starts with no
+    // published range until enough new windows accumulate. The
+    // analysis engine's own cumulative stats are not reset here —
+    // that pre-existing behavior is unchanged.
+    core.lra_history
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     core.peak_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
     core.peak_r.store(0.0_f32.to_bits(), Ordering::Relaxed);
     core.true_peak_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -251,6 +324,40 @@ pub unsafe extern "C" fn hirari_master_meter_process(
             frames,
         );
     }
+    // Live loudness-range history: fold this block's K-weighted mean
+    // energy into the current ~400ms window and publish the window
+    // mean energy to the ring when it fills. The mean energy is
+    // recovered from the analysis engine's momentary loudness stat —
+    // inverting its `-0.691 + 10*log10(mean_energy)` — because that
+    // stat is the only live read of the K-weighted energy; the
+    // round-trip costs a f32 log/exp pair per block and no allocation.
+    if dsp.sample_rate.is_finite() && dsp.sample_rate > 0.0 && frames > 0 {
+        let mut stats = [0.0f32; 4];
+        unsafe {
+            crate::analysis_engine::hirari_analysis_engine_get_stats(
+                core.analysis,
+                stats.as_mut_ptr(),
+            );
+        }
+        let momentary = f64::from(stats[0]);
+        if momentary.is_finite() {
+            let mean_energy = 10f64.powf((momentary + 0.691) / 10.0);
+            dsp.lra_accum_energy += mean_energy * frames as f64;
+            dsp.lra_accum_frames += frames as u64;
+            let window_frames = (dsp.sample_rate * LRA_WINDOW_SECONDS).round().max(1.0) as u64;
+            if dsp.lra_accum_frames >= window_frames {
+                let window_energy = dsp.lra_accum_energy / dsp.lra_accum_frames as f64;
+                dsp.lra_accum_energy = 0.0;
+                dsp.lra_accum_frames = 0;
+                if window_energy.is_finite() && window_energy >= 0.0 {
+                    core.lra_history
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(window_energy as f32);
+                }
+            }
+        }
+    }
 }
 
 #[no_mangle]
@@ -278,6 +385,119 @@ pub unsafe extern "C" fn hirari_master_meter_analysis_stats(
 ) {
     if let Some(core) = unsafe { state.cast::<MeterCore>().as_ref() } {
         unsafe { crate::analysis_engine::hirari_analysis_engine_get_stats(core.analysis, output) };
+    }
+}
+
+/// Live loudness range (EBU R128) over the meter's 400ms window-energy
+/// ring, computed with the offline analyzer's gating and percentiles
+/// (`loudness_analyzer::loudness_range_from_block_energies` — the
+/// integrated value is gated from the same ring, so the range and its
+/// gate always describe the same audio, and a meter reset clears
+/// both together). `None` until at least `LRA_MIN_WINDOWS` windows
+/// have accumulated, or when the ring is programme silence.
+///
+/// Plain internal Rust fn, not a new FFI export: the only caller is
+/// the in-crate diagnostic getter.
+///
+/// # Safety
+/// `state` must be a live handle from `hirari_master_meter_create`
+/// (or null, which yields `None`).
+pub unsafe fn hirari_master_meter_loudness_range(state: *const c_void) -> Option<f32> {
+    let core = unsafe { state.cast::<MeterCore>().as_ref() }?;
+    let energies = {
+        let history = core
+            .lra_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if history.count < LRA_MIN_WINDOWS {
+            return None;
+        }
+        history.snapshot()
+    };
+    crate::loudness_analyzer::loudness_range_from_block_energies(&energies)
+}
+
+#[cfg(test)]
+mod loudness_range_tests {
+    use super::*;
+
+    struct Meter(*mut c_void);
+
+    impl Meter {
+        fn new() -> Self {
+            let state = hirari_master_meter_create(48_000.0);
+            assert!(!state.is_null());
+            Self(state)
+        }
+
+        fn range(&self) -> Option<f32> {
+            unsafe { hirari_master_meter_loudness_range(self.0) }
+        }
+
+        fn feed(&self, amplitude: f32, seconds: usize) {
+            let total = 48_000 * seconds;
+            let samples: Vec<f32> = (0..total)
+                .map(|i| {
+                    amplitude
+                        * ((2.0 * std::f32::consts::PI * 1_000.0 * i as f32) / 48_000.0).sin()
+                })
+                .collect();
+            for chunk in samples.chunks(512) {
+                unsafe {
+                    hirari_master_meter_process(
+                        self.0,
+                        chunk.as_ptr(),
+                        chunk.as_ptr(),
+                        chunk.len(),
+                    );
+                }
+            }
+        }
+
+        /// Loud / quiet / loud, 2s each: enough 400ms windows of each
+        /// level for the percentiles to span the level change
+        /// (20*log10(0.5/0.2) = ~8 LU) without any window gating out.
+        fn feed_programme(&self) {
+            self.feed(0.5, 2);
+            self.feed(0.2, 2);
+            self.feed(0.5, 2);
+        }
+    }
+
+    impl Drop for Meter {
+        fn drop(&mut self) {
+            unsafe { hirari_master_meter_destroy(self.0) };
+        }
+    }
+
+    #[test]
+    fn live_loudness_range_publishes_after_real_meter_updates() {
+        let meter = Meter::new();
+        // No audio yet: no history, no invented range.
+        assert_eq!(meter.range(), None);
+        assert_eq!(unsafe { hirari_master_meter_loudness_range(std::ptr::null()) }, None);
+
+        meter.feed_programme();
+        let range = meter.range().expect("range after programme audio");
+        assert!(range.is_finite() && (0.0..=70.0).contains(&range), "got {range}");
+        assert!(range > 4.0 && range < 12.0, "got {range}");
+
+        // The meter reset lifecycle (also run by prepare) clears the
+        // history: the range goes back to unpublished, then rebuilds
+        // from new audio only.
+        unsafe { hirari_master_meter_reset(meter.0) };
+        assert_eq!(meter.range(), None);
+        meter.feed_programme();
+        assert!(meter.range().is_some_and(|r| r > 4.0), "got {:?}", meter.range());
+    }
+
+    #[test]
+    fn live_loudness_range_stays_unpublished_for_silence() {
+        let meter = Meter::new();
+        // Plenty of windows, all silence: the absolute gate leaves no
+        // programme, so there is still no honest range to publish.
+        meter.feed(0.0, 4);
+        assert_eq!(meter.range(), None);
     }
 }
 
