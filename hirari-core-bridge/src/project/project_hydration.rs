@@ -5,6 +5,41 @@ impl ProjectDocument {
         sample_rate: f64,
         layout_json: &str,
     ) -> Result<Self> {
+        Self::from_layout_json_inner(name, bpm, sample_rate, layout_json, None)
+    }
+
+    /// [`Self::from_layout_json`] for a save whose project file lives at
+    /// `project_path`: region media under the project directory is stored
+    /// relative to it (see [`canonical_media_path`]), so the saved folder
+    /// stays portable when moved. Media outside the project directory
+    /// stays absolute.
+    pub fn from_layout_json_for_project(
+        name: impl Into<String>,
+        bpm: f32,
+        sample_rate: f64,
+        layout_json: &str,
+        project_path: &std::path::Path,
+    ) -> Result<Self> {
+        let project_dir = project_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        Self::from_layout_json_inner(
+            name,
+            bpm,
+            sample_rate,
+            layout_json,
+            Some(project_dir.to_path_buf()),
+        )
+    }
+
+    fn from_layout_json_inner(
+        name: impl Into<String>,
+        bpm: f32,
+        sample_rate: f64,
+        layout_json: &str,
+        project_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
         let layout_tracks: Vec<LayoutTrack> =
             serde_json::from_str(layout_json).context("project layout JSON is malformed")?;
         let mut regions = Vec::new();
@@ -376,19 +411,96 @@ impl ProjectDocument {
             ara2_document: None,
         };
         let mut document = document;
+        if let Some(project_dir) = &project_dir {
+            relativize_region_paths_for_project(&mut document, project_dir);
+        }
         document.canonicalize_automation_lanes();
         document.validate()?;
         Ok(document)
     }
 }
 
+/// Resolves a stored media path the way project loading does: absolute
+/// paths are used as-is, relative paths resolve against the project
+/// directory. With no project directory a relative path stays as-is
+/// (process-relative), matching the pre-portability behaviour.
+pub(crate) fn resolve_media_path(
+    stored: &str,
+    project_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let path = std::path::Path::new(stored);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match project_dir {
+        Some(dir) => dir.join(path),
+        None => path.to_path_buf(),
+    }
+}
+
 /// Canonicalizes a media path for the document when the file is reachable
 /// on disk; unreachable paths (foreign archives, moved media) keep their
 /// literal form so a save never invents a path.
-pub(super) fn canonical_media_path(path: &str) -> String {
-    std::fs::canonicalize(path)
-        .map(|resolved| resolved.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_owned())
+///
+/// When `project_dir` is given and the canonicalized file lies strictly
+/// under the canonicalized project directory, the path is stored
+/// relative to that directory (the portable form a moved project folder
+/// resolves again at load). Files outside the project directory stay
+/// absolute (their canonical form). A relative path containing a `..`
+/// component is returned literally so document validation keeps
+/// refusing escaping paths instead of this helper laundering them into
+/// absolute ones.
+pub(crate) fn canonical_media_path(
+    path: &str,
+    project_dir: Option<&std::path::Path>,
+) -> String {
+    if path.is_empty() || path.contains('\0') {
+        return path.to_owned();
+    }
+    let stored = std::path::Path::new(path);
+    if !stored.is_absolute()
+        && stored
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return path.to_owned();
+    }
+    let candidate = resolve_media_path(path, project_dir);
+    let Ok(canonical_asset) = std::fs::canonicalize(&candidate) else {
+        return path.to_owned();
+    };
+    if let Some(dir) = project_dir {
+        if let Ok(canonical_dir) = std::fs::canonicalize(dir) {
+            if canonical_asset != canonical_dir {
+                if let Ok(relative) = canonical_asset.strip_prefix(&canonical_dir) {
+                    if !relative.as_os_str().is_empty() {
+                        let text = relative.to_string_lossy().into_owned();
+                        return if cfg!(windows) {
+                            text.replace('\\', "/")
+                        } else {
+                            text
+                        };
+                    }
+                }
+            }
+        }
+    }
+    canonical_asset.to_string_lossy().into_owned()
+}
+
+/// Rewrites every region path in `document` through
+/// [`canonical_media_path`] against `project_dir`: media under the
+/// project directory becomes relative, media outside it stays
+/// (canonical) absolute, and unreachable paths keep their literal form.
+/// Idempotent, so a document already stored relative round-trips
+/// unchanged through a second save.
+pub(crate) fn relativize_region_paths_for_project(
+    document: &mut ProjectDocument,
+    project_dir: &std::path::Path,
+) {
+    for region in &mut document.regions {
+        region.path = canonical_media_path(&region.path, Some(project_dir));
+    }
 }
 
 /// Synthetic worker path handed to the chain for a missing plugin slot. The
@@ -598,4 +710,140 @@ pub(crate) fn remove_active_missing_plugin_placeholder(
         entry.engine_host == engine_host && entry.track_id == track_id && entry.slot == slot
     })?;
     Some(active.missing.remove(index))
+}
+
+#[cfg(test)]
+mod canonical_media_path_tests {
+    use super::*;
+
+    fn fixture_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-canonical-media-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("canonical media fixture dir");
+        dir
+    }
+
+    #[test]
+    fn relativizes_paths_under_the_project_dir_only() {
+        let root = fixture_dir("relativize");
+        let project_dir = root.join("proj");
+        let audio_dir = project_dir.join("audio");
+        std::fs::create_dir_all(&audio_dir).expect("audio fixture dir");
+        let inside = audio_dir.join("take.wav");
+        std::fs::write(&inside, b"inside").expect("inside fixture");
+        let outside_dir = root.join("elsewhere");
+        std::fs::create_dir_all(&outside_dir).expect("outside fixture dir");
+        let outside = outside_dir.join("external.wav");
+        std::fs::write(&outside, b"outside").expect("outside fixture");
+
+        // Under the project dir: stored relative, with `/` separators.
+        let stored = canonical_media_path(&inside.to_string_lossy(), Some(&project_dir));
+        assert_eq!(stored, "audio/take.wav", "under-project media must relativize");
+
+        // Already-relative input under the project dir stays the same
+        // relative form (idempotent second save).
+        let stored_again = canonical_media_path(&stored, Some(&project_dir));
+        assert_eq!(stored_again, stored, "relativizing must be idempotent");
+
+        // Outside the project dir: canonical absolute, never relative.
+        let stored_outside =
+            canonical_media_path(&outside.to_string_lossy(), Some(&project_dir));
+        assert!(
+            std::path::Path::new(&stored_outside).is_absolute(),
+            "outside-project media must stay absolute: {stored_outside}"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&stored_outside).expect("outside target canonicalizes"),
+            std::fs::canonicalize(&outside).expect("outside fixture canonicalizes"),
+        );
+
+        // Unreachable paths keep their literal form so a save never
+        // invents a path.
+        let missing = project_dir.join("audio").join("gone.wav");
+        let missing_text = missing.to_string_lossy().into_owned();
+        assert_eq!(
+            canonical_media_path(&missing_text, Some(&project_dir)),
+            missing_text,
+            "missing media must keep its literal path"
+        );
+
+        // Escaping relative paths stay literal so validation refuses them.
+        assert_eq!(
+            canonical_media_path("../outside.wav", Some(&project_dir)),
+            "../outside.wav",
+            "escaping relative paths must not be laundered into absolute ones"
+        );
+
+        // Load resolution mirrors the relativized form: relative joins
+        // the project dir, absolute is used as-is.
+        assert_eq!(
+            resolve_media_path("audio/take.wav", Some(&project_dir)),
+            project_dir.join("audio").join("take.wav"),
+        );
+        assert_eq!(
+            resolve_media_path(&outside.to_string_lossy(), Some(&project_dir)),
+            outside,
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn from_layout_json_for_project_relativizes_under_project_paths() {
+        let root = fixture_dir("layout-for-project");
+        let project_dir = root.join("proj");
+        let inside = project_dir.join("audio").join("take.wav");
+        std::fs::create_dir_all(inside.parent().expect("audio parent"))
+            .expect("audio fixture dir");
+        std::fs::write(&inside, b"inside").expect("inside fixture");
+        let layout = format!(
+            r#"[{{"id":7,"name":"Keys","regions":[{{"id":3,"name":"Take","start":0,"len":2048,"path":{}}}]}}]"#,
+            serde_json::Value::String(inside.to_string_lossy().into_owned())
+        );
+        let project_path = project_dir.join("session.hirari");
+
+        let portable = ProjectDocument::from_layout_json_for_project(
+            "Demo",
+            120.0,
+            48_000.0,
+            &layout,
+            &project_path,
+        )
+        .expect("layout for project must build");
+        assert_eq!(
+            portable.regions[0].path, "audio/take.wav",
+            "project-known derivation must store relative paths"
+        );
+
+        // The project-less derivation keeps the layout's path verbatim.
+        let plain =
+            ProjectDocument::from_layout_json("Demo", 120.0, 48_000.0, &layout)
+                .expect("plain layout must build");
+        assert_eq!(plain.regions[0].path, inside.to_string_lossy().into_owned());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn without_project_dir_only_canonicalizes_reachable_paths() {
+        let root = fixture_dir("no-project");
+        let file = root.join("take.wav");
+        std::fs::write(&file, b"data").expect("fixture");
+        let stored = canonical_media_path(&file.to_string_lossy(), None);
+        assert_eq!(
+            std::fs::canonicalize(&stored).expect("stored path canonicalizes"),
+            std::fs::canonicalize(&file).expect("fixture canonicalizes"),
+            "no-project canonicalization must name the same file"
+        );
+        let missing = root.join("gone.wav");
+        let missing_text = missing.to_string_lossy().into_owned();
+        assert_eq!(canonical_media_path(&missing_text, None), missing_text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

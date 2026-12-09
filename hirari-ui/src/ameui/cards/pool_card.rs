@@ -76,6 +76,91 @@ fn parse_media_pool(json: &str) -> Option<PoolSnapshot> {
     })
 }
 
+/// The parsed core collect result (`collect_media_diagnostic_json`):
+/// how many referenced files were copied into `Media/` by this run,
+/// how many were already collected there, and how many referenced
+/// files are missing (kept referenced, listed on the feedback line).
+#[derive(Clone, Debug, PartialEq)]
+struct CollectMediaOutcome {
+    copied: usize,
+    already_collected: usize,
+    missing_count: usize,
+    missing: Vec<String>,
+    referenced: usize,
+    saved: bool,
+}
+
+/// Parses `HirariCore::collect_media_diagnostic_json`. `None` is the
+/// refused/failed response (see [`collect_media_error`]).
+fn parse_collect_media(json: &str) -> Option<CollectMediaOutcome> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if value.get("ok")?.as_bool()? != true {
+        return None;
+    }
+    Some(CollectMediaOutcome {
+        copied: value.get("copied")?.as_u64()? as usize,
+        already_collected: value.get("already_collected")?.as_u64()? as usize,
+        missing_count: value.get("missing_count")?.as_u64()? as usize,
+        missing: value
+            .get("missing")
+            .and_then(serde_json::Value::as_array)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        referenced: value.get("referenced")?.as_u64()? as usize,
+        saved: value.get("saved")?.as_bool()?,
+    })
+}
+
+/// The one-line failure text for a refused collect response.
+fn collect_media_error(json: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .filter(|message| !message.is_empty())
+        .or_else(|| {
+            value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(|code| format!("collect refused ({code})"))
+        })
+        .unwrap_or_else(|| "the core collect was refused".to_owned())
+}
+
+/// Short status-bar line for a finished collect.
+fn collect_media_status_line(outcome: &CollectMediaOutcome) -> String {
+    format!(
+        "COLLECT MEDIA · {} COPIED · {} MISSING",
+        outcome.copied, outcome.missing_count
+    )
+}
+
+/// Feedback-line text for a finished collect, naming the missing files
+/// (they stay referenced; nothing is fabricated for them).
+fn collect_media_feedback(outcome: &CollectMediaOutcome) -> String {
+    let mut feedback = format!(
+        "Collected media: {} copied, {} already in Media/, {} missing ({} referenced).",
+        outcome.copied, outcome.already_collected, outcome.missing_count, outcome.referenced
+    );
+    if !outcome.missing.is_empty() {
+        let shown: Vec<String> = outcome
+            .missing
+            .iter()
+            .take(3)
+            .map(|path| pool_display_name(path))
+            .collect();
+        feedback.push_str(&format!(" Missing: {}.", shown.join(", ")));
+    }
+    feedback
+}
+
 /// Resolves a clip's stored path against the project folder (relative
 /// stored paths are saved-project relative) and lexically normalizes
 /// separators and `.`/`..` segments so the used set and the folder
@@ -397,6 +482,78 @@ impl HirariAmeApp {
                 }
             }
         }
+        // COLLECT MEDIA: copies every referenced existing file into
+        // the project folder's Media/ directory and saves the project
+        // with Media/ relative paths (core `collect_media_diagnostic_json`
+        // owns the copy/verify/rewrite transaction; missing files stay
+        // referenced and are named on the feedback line). The saved
+        // file is reloaded only when the session is clean and nothing
+        // is missing, so unsaved edits are never silently discarded
+        // and a project with missing media keeps its live session.
+        let collect_core = self.core.clone();
+        let collect_project_path = self.project_path.borrow().clone();
+        let collect_feedback = self.transport_feedback.clone();
+        let collect_status = self.status.clone();
+        let collect_baseline = self.dirty_baseline.clone();
+        let collect_tracks = self.tracks.clone();
+        let collect_selected_clip = self.selected_clip.clone();
+        let can_collect = has_project && snapshot.is_some() && self.core.is_some();
+        let collect_button = ButtonView::new("COLLECT MEDIA")
+            .action_id("pool.collect_media")
+            .tooltip(
+                "Copy referenced media into the project Media folder and save \
+                 the project with Media/ relative paths",
+            )
+            .secondary()
+            .disabled(!can_collect)
+            .on_press(move |_| {
+                let (Some(core), Some(project_path)) =
+                    (&collect_core, collect_project_path.as_deref())
+                else {
+                    collect_feedback.set(Some(
+                        "COLLECT MEDIA unavailable — open a project first.".to_owned(),
+                    ));
+                    return;
+                };
+                if project_path.trim().is_empty() {
+                    collect_feedback.set(Some(
+                        "COLLECT MEDIA unavailable — open a project first.".to_owned(),
+                    ));
+                    return;
+                }
+                let response = core.collect_media_diagnostic_json(project_path);
+                let Some(outcome) = parse_collect_media(&response) else {
+                    collect_status.set("COLLECT MEDIA FAILED".to_owned());
+                    collect_feedback.set(Some(format!(
+                        "Collect media failed: {}",
+                        collect_media_error(&response)
+                    )));
+                    return;
+                };
+                let mut feedback = collect_media_feedback(&outcome);
+                let dirty = collect_baseline.get() != Some(core.project_state_revision());
+                if dirty {
+                    feedback.push_str(
+                        " Unsaved changes kept — reopen the project to apply Media/ paths.",
+                    );
+                } else if outcome.missing_count > 0 {
+                    feedback.push_str(
+                        " Reopen after relinking the missing file(s) to apply Media/ paths.",
+                    );
+                } else if outcome.saved && core.load_project(project_path) {
+                    collect_tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                    collect_selected_clip.set(None);
+                    feedback.push_str(" Project reloaded with Media/ paths.");
+                } else if outcome.saved {
+                    feedback.push_str(" Saved — reopen the project to apply Media/ paths.");
+                }
+                collect_status.set(collect_media_status_line(&outcome));
+                collect_feedback.set(Some(feedback));
+            });
+        views.push(
+            View::HStack(vec![collect_button.into(), View::Caption(String::new())])
+                .frame(None, Some(POOL_ROW_HEIGHT)),
+        );
         let footer = match &snapshot {
             None => "Media pool unavailable — engine not ready.".to_owned(),
             Some(_) if !has_project => "Open a project to scan its folder for orphans.".to_owned(),
@@ -672,6 +829,127 @@ mod tests {
                 );
 
                 let _ = std::fs::remove_dir_all(&dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn collect_outcome_parses_counts_and_names_missing() {
+        let outcome = parse_collect_media(
+            "{\"ok\":true,\"referenced\":3,\"copied\":1,\"already_collected\":1,\"missing_count\":1,\"missing\":[\"/elsewhere/gone.wav\"],\"saved\":true}",
+        )
+        .expect("ok collect document parses");
+        assert_eq!(outcome.copied, 1);
+        assert_eq!(outcome.already_collected, 1);
+        assert_eq!(outcome.missing_count, 1);
+        assert_eq!(outcome.referenced, 3);
+        assert!(outcome.saved);
+        let feedback = collect_media_feedback(&outcome);
+        assert!(
+            feedback.contains("1 copied"),
+            "feedback names copied count: {feedback}"
+        );
+        assert!(
+            feedback.contains("gone.wav"),
+            "feedback names the missing file: {feedback}"
+        );
+        assert_eq!(
+            collect_media_status_line(&outcome),
+            "COLLECT MEDIA · 1 COPIED · 1 MISSING"
+        );
+        assert_eq!(
+            parse_collect_media("{\"ok\":false,\"code\":\"project_not_found\"}"),
+            None
+        );
+        assert!(collect_media_error("{\"ok\":false,\"message\":\"nope\"}").contains("nope"));
+    }
+
+    #[test]
+    fn collect_media_button_copies_external_media_and_reloads() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let root = fixture_dir();
+                let project_dir = root.join("proj");
+                std::fs::create_dir_all(&project_dir).expect("project fixture dir");
+                let external = root.join("external.wav");
+                write_constant_wav(&external, 4800);
+                let project_path = project_dir.join("session.hirari");
+
+                let track = core.add_audio_track();
+                assert_ne!(track, 0);
+                assert!(core.add_region(track, &external.to_string_lossy(), 0.0));
+                assert!(
+                    core.save_project(&project_path.to_string_lossy()),
+                    "seed project must save"
+                );
+                *app.project_path.borrow_mut() = Some(project_path.to_string_lossy().into_owned());
+                app.mark_project_clean();
+
+                app.workspace_screen.set("PROJECT".to_owned());
+                app.show_genesis.set(false);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+
+                let collect_button = harness
+                    .find_button_by_action("pool.collect_media")
+                    .expect("collect media button must paint on the PROJECT page");
+                let _ = harness.click_button(collect_button);
+
+                // Feedback reports the copy; the file landed in Media/
+                // byte-identical and the saved document references it
+                // relatively.
+                let feedback = harness.app().transport_feedback.get();
+                assert!(
+                    feedback
+                        .as_deref()
+                        .is_some_and(|text| text.contains("1 copied")),
+                    "collect click must report one copied file, got {feedback:?}"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    "COLLECT MEDIA · 1 COPIED · 0 MISSING"
+                );
+                let collected = project_dir.join("Media").join("external.wav");
+                assert_eq!(
+                    std::fs::read(&collected).expect("collected media must exist"),
+                    std::fs::read(&external).expect("source media"),
+                );
+                let saved_text =
+                    std::fs::read_to_string(&project_path).expect("saved project must read");
+                assert!(
+                    saved_text.contains("\"Media/external.wav\""),
+                    "saved document must reference Media/ relatively: {saved_text}"
+                );
+
+                // The clean session was reloaded from the collected
+                // file, so the pool now resolves the Media/ copy.
+                let snapshot = parse_media_pool(
+                    &core.media_pool_diagnostic_json(&project_dir.to_string_lossy()),
+                )
+                .expect("pool snapshot after collect must parse");
+                assert_eq!(snapshot.clips.len(), 1, "{snapshot:?}");
+                assert!(
+                    snapshot.clips[0].exists,
+                    "collected clip must exist: {snapshot:?}"
+                );
+                assert!(
+                    snapshot.clips[0].path.ends_with("Media/external.wav"),
+                    "pool must resolve the collected path: {snapshot:?}"
+                );
+
+                let _ = std::fs::remove_dir_all(&root);
             })
             .unwrap()
             .join()

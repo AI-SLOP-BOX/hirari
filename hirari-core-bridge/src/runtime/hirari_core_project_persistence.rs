@@ -159,6 +159,16 @@ impl HirariCore {
                 }
             }
         }
+        // Region media under the project directory is stored relative to
+        // it (mirroring the freeze artifacts above) so the saved project
+        // folder stays portable when moved; media outside the project
+        // directory keeps its canonical absolute path. Relative paths
+        // resolve against the project directory again at load.
+        let project_parent = std::path::Path::new(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        crate::project::relativize_region_paths_for_project(document, project_parent);
         Ok(())
     }
 

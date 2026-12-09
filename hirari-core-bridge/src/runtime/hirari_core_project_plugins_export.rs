@@ -551,6 +551,357 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Copies every referenced existing media file of the saved project
+    /// document into `<project_dir>/Media/` and rewrites the document's
+    /// region paths to the collected `Media/<name>` relative forms, then
+    /// saves the document back to `project_path`. Transactional with
+    /// respect to the document: all copies are made and verified (size +
+    /// content checksum) before any path is rewritten or the file is
+    /// saved, and a copy/verify/save failure removes the files copied by
+    /// this run and leaves the saved document unchanged. Referenced
+    /// files that do not exist (including relative paths escaping the
+    /// project directory, which loading refuses) stay referenced
+    /// verbatim, are listed in `missing`, and are never fabricated.
+    /// Name collisions in `Media/` are suffixed (`take-1.wav`, ...) and
+    /// differing content is never overwritten; an existing target with
+    /// identical content is reused. A second run therefore copies
+    /// nothing (`copied: 0`). The live engine session is not reloaded
+    /// here: callers that own the session reload when it is clean, so
+    /// unsaved edits are never silently discarded by a collect. The
+    /// write goes through `SovereignPersistence::save_document` (the
+    /// same atomic save `save_atomic` publishes with) rather than the
+    /// file-backed admission gate, so media that is already missing
+    /// does not block collecting the files that do exist; the rewritten
+    /// document still passes full `validate()`.
+    pub fn collect_media_diagnostic_json(&self, project_path: &str) -> String {
+        fn failure(code: &str, message: String, retryable: bool) -> String {
+            serde_json::json!({
+                "ok": false,
+                "code": code,
+                "message": message,
+                "retryable": retryable,
+            })
+            .to_string()
+        }
+        if project_path.trim().is_empty() || project_path.contains('\0') {
+            return failure(
+                "invalid_project_path",
+                "project path must not be empty".to_owned(),
+                false,
+            );
+        }
+        let Ok(_project_transaction) = self.project_transaction.lock() else {
+            return failure(
+                "project_transaction_unavailable",
+                "project transaction lock poisoned".to_owned(),
+                true,
+            );
+        };
+        let project_file = std::path::Path::new(project_path);
+        if !project_file.is_file() {
+            return failure(
+                "project_not_found",
+                format!("saved project file does not exist: {project_path}"),
+                false,
+            );
+        }
+        let project_dir = project_file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let Ok(canonical_project_dir) = std::fs::canonicalize(&project_dir) else {
+            return failure(
+                "invalid_project_dir",
+                format!("project directory does not exist: {}", project_dir.display()),
+                false,
+            );
+        };
+        let mut document =
+            match crate::project::ProjectDocument::load(project_path) {
+                Ok(document) => document,
+                Err(error) => {
+                    return failure(
+                        "project_corrupt",
+                        format!("saved project file could not be read as a project: {error}"),
+                        false,
+                    );
+                }
+            };
+        let media_dir = project_dir.join("Media");
+        let canonical_media_dir = std::fs::canonicalize(&media_dir).ok();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CollectStatus {
+            NeedsCopy,
+            Copied,
+            AlreadyCollected,
+            Missing,
+        }
+        struct PlannedSource {
+            stored: String,
+            resolved: std::path::PathBuf,
+            key: std::path::PathBuf,
+            status: CollectStatus,
+            target_relative: Option<String>,
+        }
+        // Distinct referenced sources in first-appearance (document
+        // region) order. Several regions sharing one file plan one copy.
+        let mut planned: Vec<PlannedSource> = Vec::new();
+        let mut planned_index: std::collections::HashMap<std::path::PathBuf, usize> =
+            std::collections::HashMap::new();
+        for region in &document.regions {
+            let stored = region.path.clone();
+            if stored.trim().is_empty() {
+                continue;
+            }
+            let stored_path = std::path::Path::new(&stored);
+            let escapes = !stored_path.is_absolute()
+                && stored_path
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir);
+            let resolved =
+                crate::project::resolve_media_path(&stored, Some(&project_dir));
+            let key = if escapes {
+                resolved.clone()
+            } else {
+                std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone())
+            };
+            if planned_index.contains_key(&key) {
+                continue;
+            }
+            let (status, target_relative) = if escapes || !resolved.is_file() {
+                (CollectStatus::Missing, None)
+            } else if canonical_media_dir
+                .as_ref()
+                .is_some_and(|media| key.starts_with(media))
+            {
+                let relative = key
+                    .strip_prefix(&canonical_project_dir)
+                    .unwrap_or(&key);
+                (
+                    CollectStatus::AlreadyCollected,
+                    Some(collect_media_relative_string(relative)),
+                )
+            } else {
+                (CollectStatus::NeedsCopy, None)
+            };
+            planned_index.insert(key.clone(), planned.len());
+            planned.push(PlannedSource {
+                stored,
+                resolved,
+                key,
+                status,
+                target_relative,
+            });
+        }
+
+        // Copy phase: nothing in the document has been rewritten yet, so
+        // any failure below leaves the saved file untouched.
+        let mut copied_files: Vec<std::path::PathBuf> = Vec::new();
+        let cleanup_copied = |files: &[std::path::PathBuf]| {
+            for file in files {
+                let _ = std::fs::remove_file(file);
+            }
+        };
+        if planned
+            .iter()
+            .any(|source| source.status == CollectStatus::NeedsCopy)
+        {
+            if let Err(error) = std::fs::create_dir_all(&media_dir) {
+                return failure(
+                    "media_dir_unavailable",
+                    format!("could not create {}: {error}", media_dir.display()),
+                    true,
+                );
+            }
+        }
+        let mut copied_count = 0usize;
+        for source in &mut planned {
+            if source.status != CollectStatus::NeedsCopy {
+                continue;
+            }
+            let Some((source_len, source_checksum)) =
+                collect_media_fingerprint(&source.resolved)
+            else {
+                cleanup_copied(&copied_files);
+                return failure(
+                    "collect_copy_failed",
+                    format!("referenced media became unreadable: {}", source.stored),
+                    true,
+                );
+            };
+            let file_name = source
+                .resolved
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "asset".to_owned());
+            let stem = source
+                .resolved
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "asset".to_owned());
+            let extension = source
+                .resolved
+                .extension()
+                .map(|ext| ext.to_string_lossy().into_owned());
+            let mut suffix = 0u32;
+            loop {
+                let candidate_name = if suffix == 0 {
+                    file_name.clone()
+                } else {
+                    match &extension {
+                        Some(ext) => format!("{stem}-{suffix}.{ext}"),
+                        None => format!("{stem}-{suffix}"),
+                    }
+                };
+                let target = media_dir.join(&candidate_name);
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    // Never overwrite differing content: reuse only an
+                    // identical target, otherwise suffix and retry.
+                    let identical = target.is_file()
+                        && collect_media_fingerprint(&target)
+                            == Some((source_len, source_checksum));
+                    if identical {
+                        source.status = CollectStatus::AlreadyCollected;
+                        source.target_relative =
+                            Some(format!("Media/{candidate_name}"));
+                        break;
+                    }
+                    suffix += 1;
+                    if suffix > 10_000 {
+                        cleanup_copied(&copied_files);
+                        return failure(
+                            "collect_copy_failed",
+                            format!(
+                                "too many name collisions collecting {}",
+                                source.stored
+                            ),
+                            true,
+                        );
+                    }
+                    continue;
+                }
+                if let Err(error) = std::fs::copy(&source.resolved, &target) {
+                    cleanup_copied(&copied_files);
+                    return failure(
+                        "collect_copy_failed",
+                        format!("could not copy {} into {}: {error}", source.stored, target.display()),
+                        true,
+                    );
+                }
+                if collect_media_fingerprint(&target) != Some((source_len, source_checksum)) {
+                    let _ = std::fs::remove_file(&target);
+                    cleanup_copied(&copied_files);
+                    return failure(
+                        "collect_verify_failed",
+                        format!("copied media failed verification: {}", target.display()),
+                        true,
+                    );
+                }
+                copied_files.push(target);
+                copied_count += 1;
+                source.status = CollectStatus::Copied;
+                source.target_relative = Some(format!("Media/{candidate_name}"));
+                break;
+            }
+        }
+
+        // Rewrite phase: only verified copies (or sources already under
+        // Media/) become relative document paths. Missing sources keep
+        // their stored path verbatim.
+        let target_by_key: std::collections::HashMap<&std::path::PathBuf, &str> = planned
+            .iter()
+            .filter_map(|source| {
+                source
+                    .target_relative
+                    .as_deref()
+                    .map(|target| (&source.key, target))
+            })
+            .collect();
+        let mut clips_rewritten = 0usize;
+        for region in &mut document.regions {
+            let stored_path = std::path::Path::new(&region.path);
+            if !stored_path.is_absolute()
+                && stored_path
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir)
+            {
+                continue;
+            }
+            let resolved =
+                crate::project::resolve_media_path(&region.path, Some(&project_dir));
+            let key = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            if let Some(target) = target_by_key.get(&key) {
+                if region.path != *target {
+                    region.path = (*target).to_owned();
+                    clips_rewritten += 1;
+                }
+            }
+        }
+        if let Err(error) = document.validate() {
+            cleanup_copied(&copied_files);
+            return failure(
+                "collect_document_invalid",
+                format!("rewritten project would be invalid: {error}"),
+                false,
+            );
+        }
+        let saved = clips_rewritten > 0;
+        if saved {
+            if let Err(error) =
+                crate::persistence::SovereignPersistence::save_document(project_path, &document)
+            {
+                cleanup_copied(&copied_files);
+                return failure(
+                    "collect_save_failed",
+                    format!("could not save the collected project: {error}"),
+                    true,
+                );
+            }
+        }
+
+        let missing: Vec<String> = planned
+            .iter()
+            .filter(|source| source.status == CollectStatus::Missing)
+            .map(|source| source.stored.clone())
+            .collect();
+        let already_collected = planned
+            .iter()
+            .filter(|source| source.status == CollectStatus::AlreadyCollected)
+            .count();
+        let entries = planned
+            .iter()
+            .map(|source| {
+                let status = match source.status {
+                    CollectStatus::Copied => "copied",
+                    CollectStatus::AlreadyCollected => "already_collected",
+                    CollectStatus::Missing | CollectStatus::NeedsCopy => "missing",
+                };
+                serde_json::json!({
+                    "source": source.stored,
+                    "target": source.target_relative,
+                    "status": status,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "ok": true,
+            "operation": "collect_media",
+            "project_dir": project_dir.to_string_lossy().into_owned(),
+            "media_dir": "Media",
+            "referenced": planned.len(),
+            "copied": copied_count,
+            "already_collected": already_collected,
+            "missing_count": missing.len(),
+            "missing": missing,
+            "clips_rewritten": clips_rewritten,
+            "saved": saved,
+            "entries": entries,
+        })
+        .to_string()
+    }
+
     /// Saved-version listing for the PROJECT page Versions card: the
     /// project-history commits reachable from HEAD (newest first, via
     /// `ProjectHistoryStore::log`), plus the current branch/head. Fields
@@ -930,6 +1281,31 @@ fn media_pool_audio_extension(path: &std::path::Path) -> bool {
         })
 }
 
+/// `(len, checksum)` identity of one media file for Collect Media's
+/// never-overwrite-differing-content rule and post-copy verification.
+/// Reuses the freeze cache's SHA-256-derived checksum; collecting is an
+/// explicit user action (unlike the paint-time pool read), so reading
+/// the bytes here is acceptable.
+fn collect_media_fingerprint(path: &std::path::Path) -> Option<(u64, u64)> {
+    let len = std::fs::metadata(path).ok()?.len();
+    let bytes = std::fs::read(path).ok()?;
+    Some((
+        len,
+        crate::persistence::PersistenceOrchestrator::calculate_checksum(&bytes),
+    ))
+}
+
+/// A collected target as stored in the document: project-relative with
+/// `/` separators on every platform.
+fn collect_media_relative_string(relative: &std::path::Path) -> String {
+    let text = relative.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
 /// Whether a clip's stored path names an existing file. Relative
 /// paths resolve against the project folder first (the saved-project
 /// convention), then as-is.
@@ -1096,6 +1472,293 @@ mod media_pool_diagnostic_tests {
             serde_json::from_str(&core.media_pool_diagnostic_json("bad\0dir"))
                 .expect("rejection document must parse");
         assert_eq!(document.get("ok").and_then(serde_json::Value::as_bool), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod collect_media_tests {
+    use super::*;
+
+    fn collect_fixture_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-collect-media-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).expect("collect fixture dir");
+        dir
+    }
+
+    fn write_constant_wav(path: &std::path::Path, sample: i16, frames: u32) {
+        let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("wav parent dir");
+        }
+        std::fs::write(path, &wav).expect("fixture wav must be writable");
+    }
+
+    fn parse_document(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap_or_else(|error| panic!("{json} must parse: {error}"))
+    }
+
+    fn saved_region_paths(project_path: &std::path::Path) -> Vec<String> {
+        crate::project::ProjectDocument::load(&project_path.to_string_lossy())
+            .expect("saved project must load as a document")
+            .regions
+            .iter()
+            .map(|region| region.path.clone())
+            .collect()
+    }
+
+    /// Seeds one saved project referencing `files` (added in order at
+    /// successive beats on one track) and returns the core + file path.
+    fn seed_saved_project(
+        project_dir: &std::path::Path,
+        files: &[&std::path::Path],
+    ) -> (crate::HirariCore, std::path::PathBuf) {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_audio_track();
+        assert_ne!(track, 0);
+        for (index, file) in files.iter().enumerate() {
+            assert!(
+                core.add_region(track, &file.to_string_lossy(), index as f64 * 4.0),
+                "region for {} must be added",
+                file.display()
+            );
+        }
+        std::fs::create_dir_all(project_dir).expect("project fixture dir");
+        let project_path = project_dir.join("session.hirari");
+        assert!(
+            core.save_project(&project_path.to_string_lossy()),
+            "seed project must save"
+        );
+        (core, project_path)
+    }
+
+    #[test]
+    fn collect_copies_rewrites_and_second_run_copies_nothing() {
+        let root = collect_fixture_dir("basic");
+        let project_dir = root.join("proj");
+        let external = root.join("external");
+        let a_wav = external.join("a.wav");
+        let b_wav = external.join("b.wav");
+        write_constant_wav(&a_wav, 256, 4800);
+        write_constant_wav(&b_wav, -256, 4800);
+        let (core, project_path) = seed_saved_project(&project_dir, &[&a_wav, &b_wav]);
+
+        let result = parse_document(&core.collect_media_diagnostic_json(
+            &project_path.to_string_lossy(),
+        ));
+        assert_eq!(result["ok"], true, "collect must succeed: {result}");
+        assert_eq!(result["copied"], 2, "both files copied once: {result}");
+        assert_eq!(result["already_collected"], 0, "{result}");
+        assert_eq!(result["missing_count"], 0, "{result}");
+        assert_eq!(result["referenced"], 2, "{result}");
+        assert_eq!(result["clips_rewritten"], 2, "{result}");
+        assert_eq!(
+            saved_region_paths(&project_path),
+            vec![
+                "Media/a.wav".to_owned(),
+                "Media/b.wav".to_owned()
+            ],
+            "document paths must be rewritten relative to Media/"
+        );
+        assert_eq!(
+            std::fs::read(project_dir.join("Media").join("a.wav")).expect("collected a.wav"),
+            std::fs::read(&a_wav).expect("source a.wav"),
+            "collected bytes must match the source"
+        );
+        assert_eq!(
+            std::fs::read(project_dir.join("Media").join("b.wav")).expect("collected b.wav"),
+            std::fs::read(&b_wav).expect("source b.wav"),
+        );
+
+        let second = parse_document(&core.collect_media_diagnostic_json(
+            &project_path.to_string_lossy(),
+        ));
+        assert_eq!(second["ok"], true, "second collect must succeed: {second}");
+        assert_eq!(second["copied"], 0, "second run must be idempotent: {second}");
+        assert_eq!(second["already_collected"], 2, "{second}");
+        assert_eq!(second["clips_rewritten"], 0, "{second}");
+        assert_eq!(
+            saved_region_paths(&project_path),
+            vec!["Media/a.wav".to_owned(), "Media/b.wav".to_owned()],
+            "paths stay collected after the second run"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_suffixes_collisions_and_keeps_missing_referenced() {
+        let root = collect_fixture_dir("collision");
+        let project_dir = root.join("proj");
+        let first = root.join("one").join("take.wav");
+        let second_source = root.join("two").join("take.wav");
+        let missing = root.join("gone.wav");
+        write_constant_wav(&first, 256, 4800);
+        write_constant_wav(&second_source, -512, 9600);
+        write_constant_wav(&missing, 128, 4800);
+        let (core, project_path) =
+            seed_saved_project(&project_dir, &[&first, &second_source, &missing]);
+        let missing_stored = missing.to_string_lossy().into_owned();
+        std::fs::remove_file(&missing).expect("missing fixture removal");
+
+        let result = parse_document(&core.collect_media_diagnostic_json(
+            &project_path.to_string_lossy(),
+        ));
+        assert_eq!(result["ok"], true, "collect must succeed: {result}");
+        assert_eq!(result["copied"], 2, "{result}");
+        assert_eq!(result["missing_count"], 1, "{result}");
+        assert_eq!(result["missing"], serde_json::json!([missing_stored]));
+        let paths = saved_region_paths(&project_path);
+        assert_eq!(paths[0], "Media/take.wav", "first take keeps the plain name: {paths:?}");
+        assert_eq!(
+            paths[1], "Media/take-1.wav",
+            "differing collision must be suffixed, never overwritten: {paths:?}"
+        );
+        assert_eq!(paths[2], missing_stored, "missing stays referenced verbatim: {paths:?}");
+        assert_eq!(
+            std::fs::read(project_dir.join("Media").join("take.wav")).expect("take.wav"),
+            std::fs::read(&first).expect("first source"),
+            "plain name must hold the first source's bytes"
+        );
+        assert_eq!(
+            std::fs::read(project_dir.join("Media").join("take-1.wav"))
+                .expect("take-1.wav"),
+            std::fs::read(&second_source).expect("second source"),
+        );
+
+        let second = parse_document(&core.collect_media_diagnostic_json(
+            &project_path.to_string_lossy(),
+        ));
+        assert_eq!(second["copied"], 0, "rerun must copy nothing: {second}");
+        assert_eq!(second["missing_count"], 1, "{second}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_failure_leaves_the_saved_document_unchanged() {
+        let root = collect_fixture_dir("failure");
+        let project_dir = root.join("proj");
+        let external = root.join("external.wav");
+        write_constant_wav(&external, 256, 4800);
+        let (core, project_path) = seed_saved_project(&project_dir, &[&external]);
+        // A regular file where the Media directory must go makes the
+        // copy phase fail before any rewrite.
+        std::fs::write(project_dir.join("Media"), b"not a directory")
+            .expect("blocking Media fixture");
+        let before = std::fs::read(&project_path).expect("seeded project bytes");
+
+        let result = parse_document(&core.collect_media_diagnostic_json(
+            &project_path.to_string_lossy(),
+        ));
+        assert_eq!(result["ok"], false, "collect must refuse: {result}");
+        assert_eq!(result["code"], "media_dir_unavailable", "{result}");
+        assert_eq!(
+            std::fs::read(&project_path).expect("project bytes after refusal"),
+            before,
+            "a failed collect must leave the saved document unchanged"
+        );
+
+        let rejected = parse_document(&core.collect_media_diagnostic_json(""));
+        assert_eq!(rejected["code"], "invalid_project_path", "{rejected}");
+        let absent = parse_document(
+            &core.collect_media_diagnostic_json(&root.join("nope.hirari").to_string_lossy()),
+        );
+        assert_eq!(absent["code"], "project_not_found", "{absent}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_save_survives_move_and_legacy_absolute_still_loads() {
+        let root = collect_fixture_dir("move");
+        let project_dir = root.join("proj");
+        let inside = project_dir.join("audio").join("take.wav");
+        let outside = root.join("external.wav");
+        write_constant_wav(&inside, 256, 4800);
+        write_constant_wav(&outside, -256, 4800);
+        let (_core, project_path) = seed_saved_project(&project_dir, &[&inside, &outside]);
+
+        // Save derivation: under-project media is relative, outside
+        // media stays absolute.
+        let paths = saved_region_paths(&project_path);
+        assert_eq!(paths[0], "audio/take.wav", "inside media stored relative: {paths:?}");
+        assert!(
+            std::path::Path::new(&paths[1]).is_absolute(),
+            "outside media stays absolute: {paths:?}"
+        );
+
+        // Move the whole project folder; a fresh core loads it from the
+        // new location and every clip resolves.
+        let moved_dir = root.join("proj-moved");
+        std::fs::rename(&project_dir, &moved_dir).expect("project move");
+        let moved_path = moved_dir.join("session.hirari");
+        let fresh = crate::HirariCore::new_offline().expect("offline core must initialize");
+        assert!(
+            fresh.load_project(&moved_path.to_string_lossy()),
+            "moved project must load with relative media"
+        );
+        let pool = parse_document(
+            &fresh.media_pool_diagnostic_json(&moved_dir.to_string_lossy()),
+        );
+        assert_eq!(pool["ok"], true, "{pool}");
+        let clips = pool["clips"].as_array().expect("pool clips");
+        assert_eq!(clips.len(), 2, "{pool}");
+        assert!(
+            clips
+                .iter()
+                .all(|clip| clip["exists"] == true),
+            "every moved clip must exist: {clips:?}"
+        );
+        assert!(
+            clips
+                .iter()
+                .any(|clip| clip["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("audio/take.wav"))),
+            "relative clip resolves into the moved folder: {clips:?}"
+        );
+
+        // Legacy documents recorded absolute paths; they keep loading
+        // unchanged at the new location too.
+        let mut legacy = crate::project::ProjectDocument::load(&moved_path.to_string_lossy())
+            .expect("moved document loads");
+        legacy.regions[0].path = moved_dir
+            .join("audio")
+            .join("take.wav")
+            .to_string_lossy()
+            .into_owned();
+        legacy
+            .save_atomic(&moved_path.to_string_lossy())
+            .expect("legacy absolute document must save");
+        let reopened = crate::HirariCore::new_offline().expect("offline core must initialize");
+        assert!(
+            reopened.load_project(&moved_path.to_string_lossy()),
+            "legacy absolute paths must load unchanged"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
