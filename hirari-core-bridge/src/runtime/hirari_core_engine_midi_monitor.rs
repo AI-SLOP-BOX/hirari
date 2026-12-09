@@ -29,7 +29,12 @@ fn midi_host_send_message(unique_id: u32, data: &[u8]) -> bool {
     unsafe { crate::mac_midi_host::hirari_core_midi_send_message(unique_id, data.as_ptr(), data.len()) }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn midi_host_send_message(unique_id: u32, data: &[u8]) -> bool {
+    unsafe { crate::linux_midi_host::hirari_core_midi_send_message(unique_id, data.as_ptr(), data.len()) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn midi_host_send_message(_unique_id: u32, _data: &[u8]) -> bool {
     false
 }

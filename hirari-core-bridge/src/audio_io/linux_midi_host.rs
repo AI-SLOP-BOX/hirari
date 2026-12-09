@@ -20,8 +20,25 @@
 //!   `hirari_core_midi_host_time_delta_samples`, so nanosecond units here
 //!   are exactly what macOS achieves via its mach-timebase conversion.
 //! * `source_unique_id` encodes the ALSA address as `(client << 8) | port`.
-//! * Outbound send is not implemented on Linux yet (the dispatch shim
-//!   keeps returning `false`, as it does for every non-macOS host).
+//! * Outbound send mirrors the macOS host's *addressed* semantics (verified
+//!   in `mac_midi_host.rs::hirari_core_midi_send_message`): the caller's
+//!   `unique_id` selects exactly one destination endpoint — macOS scans its
+//!   destinations for a matching unique id and returns `false` when none
+//!   matches — it does **not** broadcast. The Linux send therefore decodes
+//!   `unique_id` back to an ALSA `(client, port)`, requires a writable MIDI
+//!   port at that address, and emits the event with that explicit
+//!   destination. ALSA delivers explicit-destination events directly (no
+//!   subscription/connect is needed; subscriptions only route the
+//!   `SUBSCRIBERS` broadcast address, which macOS never uses), so no
+//!   hotplug rescan thread is needed on the send side either: the
+//!   destination is re-validated against a fresh enumeration on every
+//!   send. Like macOS, sends are capped at `MAX_PACKET_BYTES` (256) and
+//!   return `false` for empty/oversized packets, an unknown destination,
+//!   or any host failure (no `libasound`, no sequencer device, port
+//!   creation or output failure). ALSA sequencer events are typed, so
+//!   byte strings no typed event can represent (running status, undefined
+//!   system statuses, data bytes ≥ 0x80, malformed SysEx framing) are
+//!   rejected with `false` instead of being forwarded raw as macOS would.
 
 use libloading::Library;
 use std::collections::{HashSet, VecDeque};
@@ -36,8 +53,17 @@ const MAX_PACKET_BYTES: usize = 256;
 const POLL_TIMEOUT_MS: c_int = 100;
 const MAX_EVENTS_PER_WAKEUP: usize = 4096;
 
-// `snd_seq_open` stream mode: open for input (reading subscribed ports).
+// `snd_seq_open` stream modes: input reads subscribed ports, output
+// writes events to explicit destinations.
+const SEQ_OPEN_OUTPUT: c_int = 1;
 const SEQ_OPEN_INPUT: c_int = 2;
+// `SND_SEQ_QUEUE_DIRECT` (alsa/seq.h): deliver the event immediately,
+// without queue scheduling — the send-side analogue of macOS `MIDISend`.
+const QUEUE_DIRECT: u8 = 253;
+// `flags` length bits (alsa/seq_event.h): fixed payloads carry their
+// layout in the 12-byte data union; SysEx uses variable external data.
+const EVENT_LENGTH_FIXED: u8 = 0 << 2;
+const EVENT_LENGTH_VARIABLE: u8 = 1 << 2;
 // snd_seq_poll_descriptors event mask for readability.
 const SEQ_POLLIN: c_short = 0x0001;
 
@@ -132,6 +158,10 @@ seq_api! {
     poll_descriptors: unsafe extern "C" fn(SeqHandle, *mut libc::pollfd, c_uint, c_short) -> c_int,
     event_input: unsafe extern "C" fn(SeqHandle, *mut *mut SeqEvent) -> c_int,
     free_event: unsafe extern "C" fn(*mut SeqEvent) -> c_int,
+    // Returns the number of bytes consumed (>= 0) or a negative errno
+    // (`int` in alsa/seq.h — an `isize` signature would misread a
+    // negative error return as a large positive `usize`-range value).
+    event_output_direct: unsafe extern "C" fn(SeqHandle, *mut SeqEvent) -> c_int,
 }
 
 fn api() -> Result<&'static Api, ()> {
@@ -141,7 +171,7 @@ fn api() -> Result<&'static Api, ()> {
 
 /// `snd_seq_addr_t`: one client byte and one port byte.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SeqAddr {
     client: u8,
     port: u8,
@@ -287,7 +317,8 @@ fn poll_json_from_queue(queue: &mut VecDeque<MidiInputEvent>) -> String {
     json
 }
 
-#[cfg(test)]
+/// `snd_seq_ev_note_t` payload layout, shared by the input decoder tests
+/// and the output encoder below.
 fn note_data(channel: u8, note: u8, velocity: u8, off_velocity: u8) -> [u8; 12] {
     let mut data = [0u8; 12];
     data[0] = channel;
@@ -297,7 +328,8 @@ fn note_data(channel: u8, note: u8, velocity: u8, off_velocity: u8) -> [u8; 12] 
     data
 }
 
-#[cfg(test)]
+/// `snd_seq_ev_ctrl_t` payload layout, shared by the input decoder tests
+/// and the output encoder below.
 fn ctrl_data(channel: u8, param: u32, value: i32) -> [u8; 12] {
     let mut data = [0u8; 12];
     data[0] = channel;
@@ -382,6 +414,143 @@ fn decode_seq_event(
         EVENT_SENSING => vec![vec![0xfe]],
         EVENT_SYSEX => sysex.map_or_else(Vec::new, |bytes| vec![bytes.to_vec()]),
         _ => Vec::new(),
+    }
+}
+
+/// One outbound sequencer event before the send-time fields (source,
+/// destination, SysEx pointer) are filled in. For SysEx, `data[0..4]`
+/// holds the `snd_seq_ev_ext_t` length and the pointer is patched in by
+/// `build_seq_event` — the same packed layout `process_event` reads back
+/// on the input side.
+struct EncodedSeqEvent {
+    event_type: u8,
+    data: [u8; 12],
+}
+
+/// The ALSA address behind a send-side `unique_id` (the inverse of
+/// `encode_source`). Ids above the 16-bit `(client << 8) | port` space
+/// cannot name an ALSA port and are rejected.
+fn decode_destination(unique_id: u32) -> Option<SeqAddr> {
+    if unique_id > 0xffff {
+        return None;
+    }
+    Some(SeqAddr {
+        client: ((unique_id >> 8) & 0xff) as u8,
+        port: (unique_id & 0xff) as u8,
+    })
+}
+
+fn seven_bit_bytes(data: &[u8]) -> bool {
+    data.iter().all(|byte| *byte < 0x80)
+}
+
+/// Converts one MIDI 1.0 packet into the sequencer event the input side
+/// would decode it from — the exact inverse of `decode_seq_event`
+/// (note-off velocity is written to both note fields, as the kernel's
+/// MIDI encoder accepts either). Pure, so the unit tests feed synthetic
+/// packets through the exact code the send path runs. Returns `None`
+/// for packets no typed ALSA event can represent (see the module docs).
+fn encode_seq_event(data: &[u8]) -> Option<EncodedSeqEvent> {
+    let status = *data.first()?;
+    let channel = status & 0x0f;
+    let fixed = |event_type: u8, payload: [u8; 12]| Some(EncodedSeqEvent {
+        event_type,
+        data: payload,
+    });
+    match status & 0xf0 {
+        0x80 if data.len() == 3 && seven_bit_bytes(&data[1..]) => fixed(
+            EVENT_NOTEOFF,
+            note_data(channel, data[1], data[2], data[2]),
+        ),
+        0x90 if data.len() == 3 && seven_bit_bytes(&data[1..]) => fixed(
+            EVENT_NOTEON,
+            note_data(channel, data[1], data[2], 0),
+        ),
+        0xa0 if data.len() == 3 && seven_bit_bytes(&data[1..]) => fixed(
+            EVENT_KEYPRESS,
+            note_data(channel, data[1], data[2], 0),
+        ),
+        0xb0 if data.len() == 3 && seven_bit_bytes(&data[1..]) => {
+            fixed(EVENT_CONTROLLER, ctrl_data(channel, u32::from(data[1]), i32::from(data[2])))
+        }
+        0xc0 if data.len() == 2 && data[1] < 0x80 => {
+            fixed(EVENT_PGMCHANGE, ctrl_data(channel, 0, i32::from(data[1])))
+        }
+        0xd0 if data.len() == 2 && data[1] < 0x80 => {
+            fixed(EVENT_CHANPRESS, ctrl_data(channel, 0, i32::from(data[1])))
+        }
+        0xe0 if data.len() == 3 && seven_bit_bytes(&data[1..]) => {
+            let wheel = i32::from(data[1]) | (i32::from(data[2]) << 7);
+            fixed(EVENT_PITCHBEND, ctrl_data(channel, 0, wheel - 8192))
+        }
+        0xf0 => match status {
+            // SysEx must be framed `F0 … F7` with 7-bit interior bytes
+            // (`snd_seq_ev_set_sysex` contract); MMC/MTC packets qualify.
+            0xf0 if data.len() >= 2
+                && data[data.len() - 1] == 0xf7
+                && seven_bit_bytes(&data[1..data.len() - 1]) =>
+            {
+                let mut payload = [0u8; 12];
+                payload[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                fixed(EVENT_SYSEX, payload)
+            }
+            0xf1 if data.len() == 2 && data[1] < 0x80 => {
+                fixed(EVENT_QFRAME, ctrl_data(0, 0, i32::from(data[1])))
+            }
+            0xf2 if data.len() == 3 && seven_bit_bytes(&data[1..]) => {
+                let beats = i32::from(data[1]) | (i32::from(data[2]) << 7);
+                fixed(EVENT_SONGPOS, ctrl_data(0, 0, beats))
+            }
+            0xf3 if data.len() == 2 && data[1] < 0x80 => {
+                fixed(EVENT_SONGSEL, ctrl_data(0, 0, i32::from(data[1])))
+            }
+            0xf6 if data.len() == 1 => fixed(EVENT_TUNE_REQUEST, [0u8; 12]),
+            0xf8 if data.len() == 1 => fixed(EVENT_CLOCK, [0u8; 12]),
+            0xfa if data.len() == 1 => fixed(EVENT_START, [0u8; 12]),
+            0xfb if data.len() == 1 => fixed(EVENT_CONTINUE, [0u8; 12]),
+            0xfc if data.len() == 1 => fixed(EVENT_STOP, [0u8; 12]),
+            0xfe if data.len() == 1 => fixed(EVENT_SENSING, [0u8; 12]),
+            0xff if data.len() == 1 => fixed(EVENT_RESET, [0u8; 12]),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Fills the send-time fields of `encoded` into a wire `SeqEvent`,
+/// mirroring the `snd_seq_ev_*` macros in alsa/seqmid.h: direct queue,
+/// source port only (the kernel fills the source client from the
+/// handle), explicit destination, and for SysEx the variable-length
+/// flags plus the packed external-data pointer. `sysex_ptr` is only
+/// read for SysEx events and must stay valid until the output call.
+fn build_seq_event(
+    encoded: &EncodedSeqEvent,
+    source_port: u8,
+    dest: SeqAddr,
+    sysex_ptr: *const u8,
+) -> SeqEvent {
+    let mut data = encoded.data;
+    let flags = if encoded.event_type == EVENT_SYSEX {
+        // `snd_seq_ev_ext_t` is packed: len (u32) at 0, ptr at offset 4.
+        unsafe {
+            (data.as_mut_ptr().add(4) as *mut usize).write_unaligned(sysex_ptr as usize)
+        };
+        EVENT_LENGTH_VARIABLE
+    } else {
+        EVENT_LENGTH_FIXED
+    };
+    SeqEvent {
+        event_type: encoded.event_type,
+        flags,
+        tag: 0,
+        queue: QUEUE_DIRECT,
+        time: SeqTimestamp { tick: 0 },
+        source: SeqAddr {
+            client: 0,
+            port: source_port,
+        },
+        dest,
+        data,
     }
 }
 
@@ -507,8 +676,11 @@ struct OwnedSeq {
     handle: SeqHandle,
 }
 
-// The handle is created, used, and closed on the one event thread after
-// `start_input` hands it over; no other thread touches it.
+// The input handle is created, used, and closed on the one event thread
+// after `start_input` hands it over; the output handle is only ever used
+// under `OUTPUT_STATE`'s lock (and never dropped — it lives in a static
+// for the process lifetime). Either way no two threads touch a handle at
+// once.
 unsafe impl Send for OwnedSeq {}
 
 impl Drop for OwnedSeq {
@@ -519,10 +691,11 @@ impl Drop for OwnedSeq {
     }
 }
 
-fn open_seq_client(api: &Api) -> Option<SeqHandle> {
+fn open_seq_client(api: &Api, mode: c_int) -> Option<SeqHandle> {
     let mut handle: SeqHandle = ptr::null_mut();
-    // SND_SEQ_OPEN_INPUT, non-blocking mode (the event thread polls).
-    if unsafe { (api.open)(&mut handle, c"default".as_ptr(), SEQ_OPEN_INPUT, 1) } != 0
+    // Non-blocking mode: the event thread polls its handle, and the
+    // output side must never block a caller on a full sequencer queue.
+    if unsafe { (api.open)(&mut handle, c"default".as_ptr(), mode, 1) } != 0
         || handle.is_null()
     {
         return None;
@@ -531,7 +704,7 @@ fn open_seq_client(api: &Api) -> Option<SeqHandle> {
 }
 
 fn open_seq(api: &Api) -> Option<(SeqHandle, c_int)> {
-    let handle = open_seq_client(api)?;
+    let handle = open_seq_client(api, SEQ_OPEN_INPUT)?;
     let _ = unsafe { (api.set_client_name)(handle, c"Hirari".as_ptr()) };
     let port = unsafe {
         (api.create_simple_port)(
@@ -546,6 +719,93 @@ fn open_seq(api: &Api) -> Option<(SeqHandle, c_int)> {
         return None;
     }
     Some((handle, port))
+}
+
+/// Opens the dedicated output client — a *separate* sequencer client from
+/// the input one (the input handle is `SEQ_OPEN_INPUT` and owned by the
+/// event thread's poll loop; sharing it would race the send path) — with
+/// the writable, subscribable output port (`WRITE | SUBS_WRITE`, the same
+/// capabilities aplaymidi-style senders use). Explicit-destination events
+/// need no subscription, so nothing connects this port anywhere.
+fn open_seq_output(api: &Api) -> Option<(SeqHandle, c_int)> {
+    let handle = open_seq_client(api, SEQ_OPEN_OUTPUT)?;
+    let _ = unsafe { (api.set_client_name)(handle, c"Hirari".as_ptr()) };
+    let port = unsafe {
+        (api.create_simple_port)(
+            handle,
+            c"Hirari Output".as_ptr(),
+            PORT_CAP_WRITE | PORT_CAP_SUBS_WRITE,
+            PORT_TYPE_MIDI_GENERIC | PORT_TYPE_APPLICATION,
+        )
+    };
+    if port < 0 {
+        unsafe { (api.close)(handle) };
+        return None;
+    }
+    Some((handle, port))
+}
+
+struct MidiOutputState {
+    seq: Option<OwnedSeq>,
+    port: c_int,
+}
+
+static OUTPUT_STATE: Mutex<MidiOutputState> = Mutex::new(MidiOutputState {
+    seq: None,
+    port: -1,
+});
+
+fn lock_output() -> std::sync::MutexGuard<'static, MidiOutputState> {
+    OUTPUT_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Lazily creates the output client/port on first send and reuses it for
+/// the process lifetime (mirroring the input lifecycle, minus a stop:
+/// there is no stop-output entry point, and the static holder is never
+/// dropped). A failed creation leaves the state empty so the next send
+/// retries; headless machines without a sequencer stay at `None`.
+fn ensure_output_port(
+    state: &mut MidiOutputState,
+) -> Option<(&'static Api, SeqHandle, c_int)> {
+    if state.seq.is_none() {
+        let api = api().ok()?;
+        let (handle, port) = open_seq_output(api)?;
+        state.seq = Some(OwnedSeq { api, handle });
+        state.port = port;
+    }
+    let seq = state.seq.as_ref()?;
+    Some((seq.api, seq.handle, state.port))
+}
+
+/// The send path behind `hirari_core_midi_send_message`: encode, resolve
+/// the addressed destination against a fresh writable-port enumeration
+/// (macOS `destination == 0` → `false`), then deliver immediately.
+fn send_message_bytes(unique_id: u32, data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > MAX_PACKET_BYTES {
+        return false;
+    }
+    let Some(encoded) = encode_seq_event(data) else {
+        return false;
+    };
+    let Some(dest) = decode_destination(unique_id) else {
+        return false;
+    };
+    let mut state = lock_output();
+    let Some((api, handle, port)) = ensure_output_port(&mut state) else {
+        return false;
+    };
+    if !(0..=0xff).contains(&port) {
+        return false;
+    }
+    let my_client = unsafe { (api.client_id)(handle) };
+    let ports = enumerate_ports(api, handle, my_client);
+    if !ports.iter().any(|candidate| candidate.addr == dest && candidate.writable) {
+        return false;
+    }
+    let mut event = build_seq_event(&encoded, port as u8, dest, data.as_ptr());
+    (unsafe { (api.event_output_direct)(handle, &mut event) }) >= 0
 }
 
 fn process_event(event: *mut SeqEvent) -> bool {
@@ -628,7 +888,12 @@ fn event_thread(owned: OwnedSeq, my_port: c_int, stop: Arc<AtomicBool>) {
         if ready > 0 {
             for _ in 0..MAX_EVENTS_PER_WAKEUP {
                 let mut event: *mut SeqEvent = ptr::null_mut();
-                if unsafe { (api.event_input)(handle, &mut event) } != 0 || event.is_null() {
+                // `snd_seq_event_input` returns 1 when it hands back an
+                // event, 0 when none is pending, and a negative errno on
+                // failure — breaking on any nonzero code would discard
+                // every event (live-verified against the builder's
+                // sequencer while testing the send path below).
+                if unsafe { (api.event_input)(handle, &mut event) } < 0 || event.is_null() {
                     break;
                 }
                 needs_scan |= process_event(event);
@@ -666,7 +931,7 @@ pub extern "C" fn hirari_core_midi_list_devices_json() -> *mut c_char {
         json.push(']');
         return into_c_string(json);
     };
-    let Some(handle) = open_seq_client(api) else {
+    let Some(handle) = open_seq_client(api, SEQ_OPEN_INPUT) else {
         json.push(']');
         return into_c_string(json);
     };
@@ -711,6 +976,23 @@ pub extern "C" fn hirari_core_midi_list_devices_json() -> *mut c_char {
     }
     json.push(']');
     into_c_string(json)
+}
+
+/// # Safety
+/// `data` must be valid for reads of `size` bytes, or null. Mirrors the
+/// macOS host's signature and gates: null, empty, and over-256-byte
+/// packets are rejected before the destination is even resolved.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_core_midi_send_message(
+    unique_id: u32,
+    data: *const u8,
+    size: usize,
+) -> bool {
+    if data.is_null() || size == 0 || size > MAX_PACKET_BYTES {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, size) };
+    send_message_bytes(unique_id, bytes)
 }
 
 #[no_mangle]
@@ -1011,5 +1293,192 @@ mod tests {
     #[test]
     fn host_time_now_is_not_zero() {
         assert!(hirari_core_midi_host_time_now() > 0);
+    }
+
+    #[test]
+    fn encode_channel_messages() {
+        let encoded = encode_seq_event(&[0x99, 60, 90]).expect("note-on must encode");
+        assert_eq!(encoded.event_type, EVENT_NOTEON);
+        assert_eq!(&encoded.data[0..4], &[9, 60, 90, 0]);
+
+        // Note-off velocity lands in both note fields (the input decoder
+        // reads the off-velocity field).
+        let encoded = encode_seq_event(&[0x81, 60, 40]).expect("note-off must encode");
+        assert_eq!(encoded.event_type, EVENT_NOTEOFF);
+        assert_eq!(&encoded.data[0..4], &[1, 60, 40, 40]);
+
+        let encoded = encode_seq_event(&[0xa2, 60, 33]).expect("key pressure must encode");
+        assert_eq!(encoded.event_type, EVENT_KEYPRESS);
+        assert_eq!(&encoded.data[0..3], &[2, 60, 33]);
+
+        let encoded = encode_seq_event(&[0xb1, 7, 100]).expect("controller must encode");
+        assert_eq!(encoded.event_type, EVENT_CONTROLLER);
+        assert_eq!(encoded.data[0], 1);
+        assert_eq!(ctrl_param(&encoded.data), 7);
+        assert_eq!(ctrl_value(&encoded.data), 100);
+
+        let encoded = encode_seq_event(&[0xc3, 42]).expect("program change must encode");
+        assert_eq!(encoded.event_type, EVENT_PGMCHANGE);
+        assert_eq!(ctrl_value(&encoded.data), 42);
+
+        let encoded = encode_seq_event(&[0xd0, 77]).expect("channel pressure must encode");
+        assert_eq!(encoded.event_type, EVENT_CHANPRESS);
+        assert_eq!(ctrl_value(&encoded.data), 77);
+
+        // Pitch bend is recentred from the 0..=0x3fff wheel encoding.
+        for (bytes, value) in [
+            (&[0xe0, 0x00, 0x40][..], 0),
+            (&[0xe0, 0x7f, 0x7f][..], 8191),
+            (&[0xe0, 0x00, 0x00][..], -8192),
+        ] {
+            let encoded = encode_seq_event(bytes).expect("pitch bend must encode");
+            assert_eq!(encoded.event_type, EVENT_PITCHBEND);
+            assert_eq!(ctrl_value(&encoded.data), value);
+        }
+    }
+
+    #[test]
+    fn encode_system_messages() {
+        for (bytes, event_type) in [
+            (&[0xf8][..], EVENT_CLOCK),
+            (&[0xfa][..], EVENT_START),
+            (&[0xfb][..], EVENT_CONTINUE),
+            (&[0xfc][..], EVENT_STOP),
+            (&[0xf6][..], EVENT_TUNE_REQUEST),
+            (&[0xfe][..], EVENT_SENSING),
+            (&[0xff][..], EVENT_RESET),
+        ] {
+            let encoded = encode_seq_event(bytes).expect("system realtime must encode");
+            assert_eq!(encoded.event_type, event_type);
+        }
+        let encoded = encode_seq_event(&[0xf1, 5]).expect("quarter frame must encode");
+        assert_eq!(encoded.event_type, EVENT_QFRAME);
+        assert_eq!(ctrl_value(&encoded.data), 5);
+
+        let encoded = encode_seq_event(&[0xf2, 0x01, 0x02]).expect("song position must encode");
+        assert_eq!(encoded.event_type, EVENT_SONGPOS);
+        assert_eq!(ctrl_value(&encoded.data), 1 | (2 << 7));
+
+        let encoded = encode_seq_event(&[0xf3, 9]).expect("song select must encode");
+        assert_eq!(encoded.event_type, EVENT_SONGSEL);
+        assert_eq!(ctrl_value(&encoded.data), 9);
+    }
+
+    #[test]
+    fn encode_sysex_and_build_event() {
+        // MMC Play, as produced by the external-sync encoder.
+        let sysex = [0xf0, 0x7f, 0x7f, 0x06, 0x02, 0xf7];
+        let encoded = encode_seq_event(&sysex).expect("framed SysEx must encode");
+        assert_eq!(encoded.event_type, EVENT_SYSEX);
+        assert_eq!(
+            u32::from_le_bytes(encoded.data[0..4].try_into().unwrap()),
+            sysex.len() as u32
+        );
+
+        let dest = SeqAddr {
+            client: 14,
+            port: 2,
+        };
+        let event = build_seq_event(&encoded, 3, dest, sysex.as_ptr());
+        assert_eq!(event.event_type, EVENT_SYSEX);
+        assert_eq!(event.flags, EVENT_LENGTH_VARIABLE);
+        assert_eq!(event.queue, QUEUE_DIRECT);
+        assert_eq!(event.source.port, 3);
+        assert_eq!(event.dest, dest);
+        assert_eq!(
+            u32::from_le_bytes(event.data[0..4].try_into().unwrap()),
+            sysex.len() as u32
+        );
+        let ext_ptr =
+            unsafe { (event.data.as_ptr().add(4) as *const usize).read_unaligned() };
+        assert_eq!(ext_ptr, sysex.as_ptr() as usize);
+
+        // Fixed events carry no variable-length flag or external pointer.
+        let note = encode_seq_event(&[0x90, 60, 100]).expect("note-on must encode");
+        let event = build_seq_event(&note, 3, dest, ptr::null());
+        assert_eq!(event.flags, EVENT_LENGTH_FIXED);
+        assert_eq!(event.queue, QUEUE_DIRECT);
+        assert_eq!(&event.data[0..3], &[0, 60, 100]);
+    }
+
+    #[test]
+    fn encode_rejects_unrepresentable_packets() {
+        assert!(encode_seq_event(&[]).is_none());
+        // Wrong lengths for the status byte.
+        assert!(encode_seq_event(&[0x90, 60]).is_none());
+        assert!(encode_seq_event(&[0x90, 60, 100, 0]).is_none());
+        assert!(encode_seq_event(&[0xc0]).is_none());
+        assert!(encode_seq_event(&[0xf8, 0]).is_none());
+        // Data bytes must be 7-bit.
+        assert!(encode_seq_event(&[0x90, 60, 0x80]).is_none());
+        // Running status has no status byte to type the event.
+        assert!(encode_seq_event(&[0x3c, 60, 100]).is_none());
+        // Undefined system statuses.
+        assert!(encode_seq_event(&[0xf4]).is_none());
+        assert!(encode_seq_event(&[0xf7]).is_none());
+        // SysEx framing: terminator required, interior must be 7-bit.
+        assert!(encode_seq_event(&[0xf0, 0x7f]).is_none());
+        assert!(encode_seq_event(&[0xf0, 0x80, 0xf7]).is_none());
+    }
+
+    #[test]
+    fn encode_then_decode_round_trips() {
+        let messages: [&[u8]; 11] = [
+            &[0x90, 60, 0],
+            &[0x80, 60, 40],
+            &[0xa2, 60, 33],
+            &[0xb1, 7, 100],
+            &[0xc3, 42],
+            &[0xd0, 77],
+            &[0xe0, 0x00, 0x40],
+            &[0xf1, 5],
+            &[0xf2, 0x01, 0x02],
+            &[0xf8],
+            &[0xf0, 0x7f, 0x7f, 0x06, 0x02, 0xf7],
+        ];
+        for message in messages {
+            let encoded = encode_seq_event(message).expect("test message must encode");
+            let sysex = (encoded.event_type == EVENT_SYSEX).then_some(message);
+            let decoded = decode_seq_event(encoded.event_type, 0, &encoded.data, sysex);
+            assert_eq!(decoded, vec![message.to_vec()], "round trip: {message:02x?}");
+        }
+    }
+
+    #[test]
+    fn destination_decoding_matches_source_encoding() {
+        for (client, port) in [(0u8, 0u8), (14, 0), (128, 3), (254, 255)] {
+            assert_eq!(
+                decode_destination(encode_source(client, port) as u32),
+                Some(SeqAddr { client, port })
+            );
+        }
+        assert_eq!(decode_destination(0x1_0000), None);
+    }
+
+    #[test]
+    fn send_gate_rejects_invalid_packets_and_unknown_destinations() {
+        // C ABI gates (mirror macOS): null, empty, and oversize packets.
+        assert!(!unsafe { hirari_core_midi_send_message(0, ptr::null(), 3) });
+        assert!(!unsafe {
+            hirari_core_midi_send_message(0, [0x90, 60, 100].as_ptr(), 0)
+        });
+        let oversize = vec![0xf0u8; MAX_PACKET_BYTES + 1];
+        assert!(!unsafe {
+            hirari_core_midi_send_message(0, oversize.as_ptr(), oversize.len())
+        });
+
+        // Malformed packets never reach the device layer.
+        assert!(!send_message_bytes(0, &[]));
+        assert!(!send_message_bytes(0, &[0x90, 60]));
+
+        // 254:254 is the reserved ALSA broadcast address, never a
+        // writable destination port, so the send must fail with `false`
+        // whether or not a sequencer device exists (headless degradation).
+        let broadcast = encode_source(254, 254) as u32;
+        assert!(!send_message_bytes(broadcast, &[0x90, 60, 100]));
+        assert!(!send_message_bytes(
+            broadcast,
+            &[0xf0, 0x7f, 0x7f, 0x06, 0x02, 0xf7]
+        ));
     }
 }
