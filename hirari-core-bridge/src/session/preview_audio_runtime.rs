@@ -535,7 +535,19 @@ fn spawn_decode_worker(
                 let result = if !path.is_file() {
                     Err("audio file not found".to_owned())
                 } else {
-                    decode_fn(&path)
+                    // A panic in the decoder (e.g. on a malformed file)
+                    // must not unwind past the gate drain below: the
+                    // claimed slot would leak forever and any parked
+                    // pending decode would be stranded. Convert the
+                    // panic into an ordinary decode error so it flows
+                    // through the same generation-checked publish path,
+                    // and the drain after this block always runs.
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        decode_fn(&path)
+                    })) {
+                        Ok(result) => result,
+                        Err(_) => Err("preview decode panicked".to_owned()),
+                    }
                 };
                 if generation == generation_counter.load(Ordering::Acquire) {
                     let mut queue =
@@ -617,7 +629,17 @@ fn spawn_scan_worker(
         .spawn(move || {
             if generation == generation_counter.load(Ordering::Acquire) {
                 let entries = if root.is_dir() {
-                    scan_fn(&root)
+                    // Same unwind-safety reasoning as the decode worker:
+                    // a panicking scan must become an ordinary scan
+                    // error (published through the generation check
+                    // below if still current) and must always reach
+                    // the gate drain, never leak its slot.
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        scan_fn(&root)
+                    })) {
+                        Ok(entries) => entries,
+                        Err(_) => Err("preview scan panicked".to_owned()),
+                    }
                 } else {
                     Err("audio library is not a directory".to_owned())
                 };

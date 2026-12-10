@@ -529,3 +529,228 @@ fn rapid_scan_queue_is_capped_and_only_newest_completes() {
     assert!(SCAN_STUB_MAX.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT);
     assert!(SCAN_STUB_CALLS.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT + 1);
 }
+
+// Panicking stubs (fn-pointer seams): a decoder/scan panic must surface as
+// that generation's error result and must free the gate slot. Each test
+// below uses its own statics so parallel tests cannot interfere.
+
+fn wait_for_decode_result(
+    runtime: &PreviewAudioRuntime,
+) -> (u64, Result<(Vec<f32>, f64), String>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(done) = runtime.take_completed_decode() {
+            return done;
+        }
+        assert!(std::time::Instant::now() < deadline, "decode never completed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn wait_for_scan_result(
+    runtime: &PreviewAudioRuntime,
+) -> (u64, Result<Vec<PreviewAudioIndexEntry>, String>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(done) = runtime.take_completed_scan() {
+            return done;
+        }
+        assert!(std::time::Instant::now() < deadline, "scan never completed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn wait_for_stub_calls(counter: &std::sync::atomic::AtomicUsize, expected: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let calls = counter.load(std::sync::atomic::Ordering::SeqCst);
+        if calls >= expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stub never reached {expected} calls (saw {calls})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+static PANIC_DECODE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn panic_twice_decode_stub(_path: &Path) -> Result<(Vec<f32>, f64), String> {
+    let call = PANIC_DECODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if call <= 2 {
+        panic!("stub decode panic");
+    }
+    Ok((vec![0.0], 44_100.0))
+}
+
+#[test]
+fn panicking_decode_publishes_error_and_frees_gate_slot() {
+    use std::sync::atomic::Ordering;
+    PANIC_DECODE_CALLS.store(0, Ordering::SeqCst);
+
+    let path =
+        std::env::temp_dir().join(format!("hirari-preview-panic-decode-{}.wav", std::process::id()));
+    std::fs::write(&path, b"stub").unwrap();
+    let runtime = PreviewAudioRuntime::new();
+
+    // Two panics would saturate the cap-2 gate if their slots leaked.
+    for expected_generation in [1, 2] {
+        let generation = runtime.queue_decode_with(path.clone(), panic_twice_decode_stub);
+        assert_eq!(generation, expected_generation);
+        let (finished, result) = wait_for_decode_result(&runtime);
+        assert_eq!(finished, expected_generation);
+        assert_eq!(result, Err("preview decode panicked".to_owned()));
+    }
+
+    // The gate must still accept and complete new work promptly.
+    let generation = runtime.queue_decode_with(path.clone(), panic_twice_decode_stub);
+    assert_eq!(generation, 3);
+    let (finished, result) = wait_for_decode_result(&runtime);
+    assert_eq!(finished, 3);
+    assert!(result.is_ok(), "decode after two panics must complete: {result:?}");
+
+    let _ = std::fs::remove_file(path);
+}
+
+static GATED_PANIC_DECODE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static GATED_PANIC_DECODE_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn gated_panic_decode_stub(_path: &Path) -> Result<(Vec<f32>, f64), String> {
+    use std::sync::atomic::Ordering;
+    let call = GATED_PANIC_DECODE_CALLS.fetch_add(1, Ordering::AcqRel) + 1;
+    if call <= MAX_PREVIEW_WORK_IN_FLIGHT {
+        // Bounded spin: a failed assertion must not hang the suite forever.
+        for _ in 0..10_000 {
+            if GATED_PANIC_DECODE_RELEASED.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("stub gated decode panic");
+    }
+    Ok((vec![0.0], 44_100.0))
+}
+
+#[test]
+fn panicking_decode_with_pending_newest_still_drains() {
+    use std::sync::atomic::Ordering;
+    GATED_PANIC_DECODE_CALLS.store(0, Ordering::SeqCst);
+    GATED_PANIC_DECODE_RELEASED.store(false, Ordering::SeqCst);
+
+    let path = std::env::temp_dir().join(format!(
+        "hirari-preview-panic-pending-decode-{}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&path, b"stub").unwrap();
+    let runtime = PreviewAudioRuntime::new();
+    let first = runtime.queue_decode_with(path.clone(), gated_panic_decode_stub);
+    // Queue the next generation only once this worker has entered the
+    // stub (past its generation-before-decode check) and is blocked.
+    wait_for_stub_calls(&GATED_PANIC_DECODE_CALLS, 1);
+    let second = runtime.queue_decode_with(path.clone(), gated_panic_decode_stub);
+    wait_for_stub_calls(&GATED_PANIC_DECODE_CALLS, MAX_PREVIEW_WORK_IN_FLIGHT);
+    let pending = runtime.queue_decode_with(path.clone(), gated_panic_decode_stub);
+    assert_eq!((first, second, pending), (1, 2, 3));
+
+    // Both in-flight workers are blocked inside the stub; the newest
+    // generation is parked in the pending slot.
+    GATED_PANIC_DECODE_RELEASED.store(true, Ordering::SeqCst);
+
+    // The panicking workers are superseded (their errors are discarded);
+    // the drain must still run the pending newest decode to completion.
+    let (finished, result) = wait_for_decode_result(&runtime);
+    assert_eq!(finished, pending, "only the newest generation completes");
+    assert!(result.is_ok(), "pending decode after panics must complete: {result:?}");
+
+    // And every slot is free again for the next request.
+    let next = runtime.queue_decode_with(path.clone(), gated_panic_decode_stub);
+    let (finished, result) = wait_for_decode_result(&runtime);
+    assert_eq!(finished, next);
+    assert!(result.is_ok());
+
+    let _ = std::fs::remove_file(path);
+}
+
+static PANIC_SCAN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn panic_twice_scan_stub(_root: &Path) -> Result<Vec<PreviewAudioIndexEntry>, String> {
+    let call = PANIC_SCAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if call <= 2 {
+        panic!("stub scan panic");
+    }
+    Ok(Vec::new())
+}
+
+#[test]
+fn panicking_scan_publishes_error_and_frees_gate_slot() {
+    use std::sync::atomic::Ordering;
+    PANIC_SCAN_CALLS.store(0, Ordering::SeqCst);
+
+    let runtime = PreviewAudioRuntime::new();
+    for expected_generation in [1, 2] {
+        let generation =
+            runtime.queue_scan_with(std::env::temp_dir(), panic_twice_scan_stub);
+        assert_eq!(generation, expected_generation);
+        let (finished, result) = wait_for_scan_result(&runtime);
+        assert_eq!(finished, expected_generation);
+        assert_eq!(result.err(), Some("preview scan panicked".to_owned()));
+    }
+
+    let generation = runtime.queue_scan_with(std::env::temp_dir(), panic_twice_scan_stub);
+    assert_eq!(generation, 3);
+    let (finished, result) = wait_for_scan_result(&runtime);
+    assert_eq!(finished, 3);
+    assert!(result.is_ok(), "scan after two panics must complete: {result:?}");
+}
+
+static GATED_PANIC_SCAN_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static GATED_PANIC_SCAN_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn gated_panic_scan_stub(_root: &Path) -> Result<Vec<PreviewAudioIndexEntry>, String> {
+    use std::sync::atomic::Ordering;
+    let call = GATED_PANIC_SCAN_CALLS.fetch_add(1, Ordering::AcqRel) + 1;
+    if call <= MAX_PREVIEW_WORK_IN_FLIGHT {
+        for _ in 0..10_000 {
+            if GATED_PANIC_SCAN_RELEASED.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("stub gated scan panic");
+    }
+    Ok(Vec::new())
+}
+
+#[test]
+fn panicking_scan_with_pending_newest_still_drains() {
+    use std::sync::atomic::Ordering;
+    GATED_PANIC_SCAN_CALLS.store(0, Ordering::SeqCst);
+    GATED_PANIC_SCAN_RELEASED.store(false, Ordering::SeqCst);
+
+    let runtime = PreviewAudioRuntime::new();
+    let first = runtime.queue_scan_with(std::env::temp_dir(), gated_panic_scan_stub);
+    wait_for_stub_calls(&GATED_PANIC_SCAN_CALLS, 1);
+    let second = runtime.queue_scan_with(std::env::temp_dir(), gated_panic_scan_stub);
+    wait_for_stub_calls(&GATED_PANIC_SCAN_CALLS, MAX_PREVIEW_WORK_IN_FLIGHT);
+    let pending = runtime.queue_scan_with(std::env::temp_dir(), gated_panic_scan_stub);
+    assert_eq!((first, second, pending), (1, 2, 3));
+
+    // Both in-flight workers are blocked inside the stub; the newest
+    // generation is parked in the pending slot.
+    GATED_PANIC_SCAN_RELEASED.store(true, Ordering::SeqCst);
+
+    let (finished, result) = wait_for_scan_result(&runtime);
+    assert_eq!(finished, pending, "only the newest generation completes");
+    assert!(result.is_ok(), "pending scan after panics must complete: {result:?}");
+
+    let next = runtime.queue_scan_with(std::env::temp_dir(), gated_panic_scan_stub);
+    let (finished, result) = wait_for_scan_result(&runtime);
+    assert_eq!(finished, next);
+    assert!(result.is_ok());
+}
