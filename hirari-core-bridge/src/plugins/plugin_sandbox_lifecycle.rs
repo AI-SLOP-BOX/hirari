@@ -368,6 +368,10 @@ impl SandboxHost {
             unsafe { libc::fcntl(control.status_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         }
         control.pid = child;
+        // Publish the lock-free mirror before the handshake wait: every
+        // later failure path (`wait_for_ready` -> `stop_locked`) and the
+        // contended drop fallback read the worker pid through it.
+        self.worker_pid_mirror.store(child, Ordering::SeqCst);
 
         let timeout_ms = ready_timeout_ms();
         if !self.wait_for_ready(control, timeout_ms) {
@@ -522,9 +526,14 @@ impl SandboxHost {
     ///   Reading `Control` locklessly (the old bitwise `Mutex`
     ///   transfer, which races that guard's unlock/mutations — UB) is
     ///   forbidden. `&mut self` owns no `Arc` to hand to a locking
-    ///   finisher, so this path deliberately leaks the plain resources:
-    ///   fds/mapping/shm are simply never closed/unmapped/unlinked,
-    ///   which keeps them valid for any lingering caller. The
+    ///   finisher, so this path first SIGKILLs the worker group from
+    ///   the lock-free `worker_pid_mirror` snapshot (see
+    ///   `signal_mirrored_worker_group_for_leaked_drop`) and then
+    ///   deliberately leaks the plain resources: fds/mapping/shm are
+    ///   simply never closed/unmapped/unlinked, which keeps them valid
+    ///   for any lingering caller. The leak is bounded (fds, one
+    ///   mapping, one shm object, possibly one zombie) and the worker
+    ///   is dead, so paced resources cannot be processed further. The
     ///   production `Arc` path (`teardown_for_drop_arc`, invoked from
     ///   `SandboxNode::drop`) covers contention properly with a
     ///   finisher thread that locks safely on its own thread.
@@ -538,10 +547,50 @@ impl SandboxHost {
                 self.drop_teardown_locked(&mut control);
             }
             Err(std::sync::TryLockError::WouldBlock) => {
-                debug_log(
+                self.signal_mirrored_worker_group_for_leaked_drop();
+            }
+        }
+    }
+
+    /// Contended `Box`-path drop fallback (round-21 S1 residual): the
+    /// control lock is held by another thread, so `Control` must not be
+    /// read, but the plain resources are about to leak while this host
+    /// allocation is freed. SIGKILL the worker group from the lock-free
+    /// `worker_pid_mirror` snapshot first, so a leaked mapping cannot
+    /// keep being processed. The signal is probe-gated: `WNOWAIT`
+    /// observation must still report the pid as our running/exited
+    /// child (pid/pgid still reserved to us); an `Absent`/`Failed`
+    /// probe means the pid was already reaped (and may be reused), so
+    /// it is never signalled. Only the current worker is mirrored;
+    /// any parked `unreaped_pids` were already SIGKILLed when parked.
+    /// The plain fds/mapping/shm still leak deliberately (bounded),
+    /// keeping them valid for any lingering caller.
+    #[cfg(unix)]
+    fn signal_mirrored_worker_group_for_leaked_drop(&self) {
+        let pid = self.worker_pid_mirror.load(Ordering::SeqCst);
+        if pid <= 0 {
+            debug_log(
+                "sandbox drop teardown contended on control lock; no mirrored worker pid, \
+                 deliberately leaking IPC fds/shared mapping (no-Arc fallback)",
+            );
+            return;
+        }
+        match observe_child_exit(pid) {
+            ChildWait::Running | ChildWait::Interrupted | ChildWait::Exited => {
+                signal_child_group(pid, libc::SIGKILL);
+                self.worker_pid_mirror.store(-1, Ordering::SeqCst);
+                debug_log(format!(
                     "sandbox drop teardown contended on control lock; \
-                     deliberately leaking IPC fds/shared mapping (no-Arc fallback)",
-                );
+                     SIGKILLed mirrored worker group pid={pid}, \
+                     deliberately leaking IPC fds/shared mapping (no-Arc fallback)"
+                ));
+            }
+            ChildWait::Absent | ChildWait::Failed => {
+                debug_log(format!(
+                    "sandbox drop teardown contended on control lock; mirrored worker \
+                     pid={pid} no longer our child (already reaped/absent), not signalling, \
+                     deliberately leaking IPC fds/shared mapping (no-Arc fallback)"
+                ));
             }
         }
     }
@@ -650,6 +699,9 @@ impl SandboxHost {
         control.mapped = std::ptr::null_mut();
         control.mapped_len = std::mem::size_of::<SharedAudioBlock>();
         control.pid = -1;
+        // Clear the mirror under the lock before the finisher reaps the
+        // extracted pids (reaping frees the pid for reuse).
+        self.worker_pid_mirror.store(-1, Ordering::SeqCst);
         control.deferred_release = false;
         control.unreaped_pids.clear();
         resources
@@ -722,6 +774,7 @@ impl SandboxHost {
         self.close_ipc_fds(control);
         self.release_shared(control);
         control.pid = -1;
+        self.worker_pid_mirror.store(-1, Ordering::SeqCst);
         control.deferred_release = false;
         control.unreaped_pids.clear();
     }
@@ -780,6 +833,7 @@ impl SandboxHost {
         self.close_ipc_fds(control);
         self.release_shared(control);
         control.pid = -1;
+        self.worker_pid_mirror.store(-1, Ordering::SeqCst);
         control.deferred_release = false;
         true
     }
@@ -817,6 +871,7 @@ impl SandboxHost {
         }
         if control.pid <= 0 {
             control.deferred_release = false;
+            self.worker_pid_mirror.store(-1, Ordering::SeqCst);
             self.process_alive.store(false, Ordering::SeqCst);
             self.close_ipc_fds(control);
             self.release_shared(control);
@@ -879,6 +934,7 @@ impl SandboxHost {
             return;
         }
         control.pid = -1;
+        self.worker_pid_mirror.store(-1, Ordering::SeqCst);
         control.deferred_release = false;
         self.process_alive.store(false, Ordering::SeqCst);
         self.close_ipc_fds(control);
@@ -1100,6 +1156,7 @@ impl SandboxHost {
         };
         self.failure.store(failure, Ordering::Release);
         control.pid = -1;
+        self.worker_pid_mirror.store(-1, Ordering::SeqCst);
         self.process_alive.store(false, Ordering::SeqCst);
         if !self.wait_for_audio_calls() {
             // Audio calls may still touch the mapping; leave the
@@ -1467,5 +1524,143 @@ mod tests {
         let block = unsafe { &*control.mapped };
         assert_eq!(block.ara_editor_content_scale(), 0.0);
         host.release_shared(&mut control);
+    }
+
+    // Round-21 S1 residual: the contended `Box`-path drop fallback
+    // (`teardown_for_drop` WouldBlock) must SIGKILL the worker group
+    // from the lock-free pid mirror before deliberately leaking the
+    // plain resources, instead of leaving a live worker processing a
+    // leaked mapping. The holder thread leaks its control guard
+    // (`mem::forget`) so the mutex stays locked -- and the `Box` drop
+    // contends -- after the holder exits and its borrow ends.
+    #[cfg(unix)]
+    #[test]
+    fn contended_box_drop_signals_mirrored_worker_group_before_leaking() {
+        if !std::path::Path::new("/bin/sleep").exists() {
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("/bin/sleep must spawn");
+        let pid = child.id() as i32;
+        // The contended drop path leaks (never reaps); the test reaps
+        // the zombie itself during cleanup below.
+        std::mem::forget(child);
+
+        let host = new_sandbox_host("unused.clap", 44_100.0, 64, 2, "CLAP");
+        // Park the sleep worker like a drain/reap timeout leaves it,
+        // publishing the mirror exactly as `start_locked` does at spawn.
+        let (shared_name, mapped, control_fd, status_fd, shared_fd) = {
+            let mut control = lock_control(&host.control);
+            assert!(host.create_shared_memory(&mut control));
+            let mut descriptors = [-1_i32; 2];
+            assert!(create_cloexec_pipe(&mut descriptors));
+            control.control_fd = descriptors[0];
+            control.status_fd = descriptors[1];
+            control.pid = pid;
+            host.worker_pid_mirror.store(pid, Ordering::SeqCst);
+            control.unreaped_pids.push(pid);
+            control.deferred_release = true;
+            assert!(!control.mapped.is_null());
+            (
+                control.shared_name.clone(),
+                control.mapped as usize,
+                control.control_fd,
+                control.status_fd,
+                control.shared_fd,
+            )
+        };
+        assert_eq!(observe_child_exit(pid), ChildWait::Running);
+
+        // Holder thread: lock control, signal readiness, wait for the
+        // release, then leak the guard so the mutex stays locked (the
+        // `Box` drop below contends) after this thread -- and its
+        // borrow of `host` -- ends at scope exit.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // Capture `&SandboxHost` (Sync) rather than `&host.control`:
+        // `Mutex<Control>` is not Sync (the mapped raw pointer), while
+        // the host itself carries the unsafe Sync impl. The channels
+        // move into the closure (`Receiver` is not Sync either).
+        let host_ref = &*host;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let guard = lock_control(&host_ref.control);
+                let _ = ready_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                std::mem::forget(guard);
+            });
+            ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("holder thread must acquire the control lock");
+            release_tx.send(()).expect("holder must receive release");
+        });
+
+        let started = Instant::now();
+        drop(host);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "contended Box drop must return promptly"
+        );
+
+        // The mirrored worker group was SIGKILLed: the pid is now a
+        // zombie (`Exited` under `WNOWAIT`) or already gone, never
+        // still running.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                observe_child_exit(pid),
+                ChildWait::Exited | ChildWait::Absent
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "contended Box drop must signal mirrored worker pid {pid}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The plain resources leaked deliberately: the mapping is
+        // still mapped/valid and the shm object still linked.
+        let block = unsafe { &*(mapped as *const SharedAudioBlock) };
+        assert_eq!(
+            block.protocol_version.load(Ordering::Acquire),
+            AUDIO_BLOCK_PROTOCOL_VERSION,
+            "contended Box drop must leak (not munmap) the shared mapping"
+        );
+        let name = CString::new(shared_name.clone()).expect("shared-memory name must be valid");
+        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0) };
+        assert!(fd >= 0, "contended Box drop must not unlink the shm object");
+        close_fd(fd);
+
+        // Cleanup of the deliberately leaked plain resources and the
+        // zombie, so the test does not pollute later tests.
+        unsafe {
+            libc::munmap(mapped as *mut c_void, std::mem::size_of::<SharedAudioBlock>());
+        }
+        close_fd(control_fd);
+        close_fd(status_fd);
+        close_fd(shared_fd);
+        if let Ok(name) = CString::new(shared_name.clone()) {
+            unsafe {
+                libc::shm_unlink(name.as_ptr());
+            }
+        }
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match wait_for_child(pid) {
+                ChildWait::Exited | ChildWait::Absent => break,
+                _ => {
+                    assert!(Instant::now() < reap_deadline, "leaked zombie pid {pid} must reap");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        assert_eq!(wait_for_child(pid), ChildWait::Absent);
     }
 }

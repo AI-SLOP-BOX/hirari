@@ -12,7 +12,9 @@
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -220,6 +222,24 @@ pub struct SandboxHost {
     state: Mutex<StateControl>,
     shared: AtomicPtr<SharedAudioBlock>,
     process_alive: AtomicBool,
+    /// Lock-free snapshot of `Control.pid` for the contended `Box`-path
+    /// drop fallback (round-21 S1 residual): that path may not lock
+    /// `control`, so it reads this mirror, probes the pid with
+    /// `WNOWAIT` (still our running/zombie child), and SIGKILLs the
+    /// worker group before deliberately leaking the plain fds/mapping.
+    /// Writers -- every `Control.pid` transition, all under the
+    /// control lock except construction and the contended-drop clear:
+    /// `SandboxHost::new` (-1), `start_locked` at spawn (= child),
+    /// `stop_locked` pid<=0/reap-success exits (-1),
+    /// `poll_health_locked` leader-exit site (-1), `retry_deferred_locked`
+    /// completion (-1), `take_drop_finisher_resources` extraction (-1,
+    /// before the finisher reaps), `drop_teardown_locked` final (-1),
+    /// and the contended leak path itself (clears after signalling).
+    /// Parked/deferred branches intentionally leave the mirror equal
+    /// to `control.pid` (still our child). Readers probe before
+    /// signalling, so a mirror left stale by a reap between snapshot
+    /// and signal resolves to `Absent` and is never signalled.
+    worker_pid_mirror: AtomicI32,
     // Drain counters live in their own allocations (round-18 P1-1/P2-6):
     // access guards and the detached drop finisher each hold an `Arc`
     // clone, so a guard that outlives the host allocation (descheduled
@@ -328,6 +348,7 @@ impl SandboxHost {
             }),
             shared: AtomicPtr::new(std::ptr::null_mut()),
             process_alive: AtomicBool::new(false),
+            worker_pid_mirror: AtomicI32::new(-1),
             process_calls: Arc::new(AtomicU32::new(0)),
             shared_users: Arc::new(AtomicU32::new(0)),
             state_transition: AtomicBool::new(false),
@@ -468,10 +489,13 @@ impl Drop for SandboxHost {
         // - Contended try-lock here means another thread holds the
         //   control guard: reading `Control` without the lock (the old
         //   bitwise mutex transfer) is unsound with a live guard, so this
-        //   path deliberately leaks the plain fds/mapping (never closed
-        //   or unmapped) and logs. The `Arc` path avoids this fallback
-        //   by handing an `Arc` clone to a finisher thread that locks
-        //   safely on its own thread.
+        //   path SIGKILLs the worker group from the lock-free
+        //   `worker_pid_mirror` snapshot (probe-gated with `WNOWAIT` so a
+        //   stale/reaped pid is never signalled), then deliberately
+        //   leaks the plain fds/mapping (never closed or unmapped) and
+        //   logs. The `Arc` path avoids this fallback by handing an
+        //   `Arc` clone to a finisher thread that locks safely on its
+        //   own thread.
         self.teardown_for_drop();
     }
 }
