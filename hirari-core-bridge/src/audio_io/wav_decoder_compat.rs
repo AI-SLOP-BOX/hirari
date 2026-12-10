@@ -31,17 +31,31 @@ pub(crate) fn decode_wav_file(path_bytes: &[u8]) -> Option<DecodedWav> {
     let path_slice = path_bytes.split(|byte| *byte == 0).next().unwrap_or_default();
     // Regular-file gate before the native decoder opens the path: a FIFO
     // named `*.wav` would block the load worker inside `open`, and a
-    // device path would stream forever. `symlink_metadata` also refuses
-    // symlinks outright — the same policy project loading applies to
-    // region assets — and the length check stops a sparse oversized file
-    // from forcing the decoder's whole-file fallback read.
+    // device path would stream forever. The gate follows symlinks
+    // (`fs::metadata`, not `symlink_metadata`): a symlink to a regular
+    // file (sample-library symlink farms) is accepted and validated by
+    // its target, while a symlink to a FIFO/device/directory or an
+    // oversized target is refused from the followed metadata, and the
+    // length check stops a sparse oversized file from forcing the
+    // decoder's whole-file fallback read.
+    //
+    // Residual TOCTOU, accepted and stated rather than hidden: the
+    // native decoder opens the path *by name*, so a concurrent local
+    // mutator could swap the path between this gate and that open
+    // (regular file out, FIFO in) and block or stream inside the
+    // decoder. Closing it would require handing the decoder a
+    // descriptor, which its path-based interface cannot take; the
+    // swap needs a local writer racing this very decode, the post-decode
+    // caps below still bound whatever it returns, and the freeze
+    // streaming path (Rust-owned open) has no such window. See
+    // `stream_frozen_cache_checksum` for the fd-based gate.
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     #[cfg(unix)]
     let candidate = std::path::Path::new(std::ffi::OsStr::from_bytes(path_slice));
     #[cfg(not(unix))]
     let candidate = std::path::Path::new(std::str::from_utf8(path_slice).ok()?);
-    let metadata = std::fs::symlink_metadata(candidate).ok()?;
+    let metadata = std::fs::metadata(candidate).ok()?;
     if !metadata.file_type().is_file() || metadata.len() > MAX_WAV_FILE_BYTES {
         return None;
     }
@@ -605,14 +619,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn decoder_refuses_a_symlink_to_a_valid_wav() {
+    fn decoder_accepts_a_symlink_to_a_valid_wav() {
+        // A symlink to a regular file (sample-library farms) is accepted:
+        // the followed-metadata gate validates the target, and the native
+        // open by path then reads the same regular file.
         let target = temp_path("symlink-target");
         assert_eq!(write_planes(&target, &[vec![0.5f32]], 48_000, 0), 0);
         let link = temp_path("symlink");
         std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
+        let (samples, channels, rate) =
+            decode_with_timeout(&link).expect("a symlink to a valid wav must decode");
+        assert_eq!(channels, 1);
+        assert_eq!(rate, 48_000);
+        assert_eq!(samples.len(), 1);
+        assert!((samples[0] - 0.5).abs() < 1.0e-5);
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decoder_refuses_a_symlink_to_a_fifo_without_blocking() {
+        let target = temp_path("symlink-fifo-target");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&target)
+            .status()
+            .expect("mkfifo must run");
+        assert!(status.success(), "mkfifo fixture must be created");
+        let link = temp_path("symlink-fifo");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
         assert!(
             decode_with_timeout(&link).is_none(),
-            "the regular-file gate refuses symlinks before the native open"
+            "the followed-metadata gate refuses a symlink to a FIFO before the native open"
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decoder_refuses_a_symlink_to_an_oversized_file_from_followed_metadata() {
+        let target = temp_path("symlink-oversized-target");
+        let file = std::fs::File::create(&target).expect("create");
+        file.set_len(MAX_WAV_FILE_BYTES + 1).expect("sparse oversized");
+        drop(file);
+        let link = temp_path("symlink-oversized");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
+        assert!(
+            decode_with_timeout(&link).is_none(),
+            "the 512 MiB cap applies to the followed symlink target"
         );
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);

@@ -19,6 +19,22 @@ const MAX_FREEZE_FILE_HEADER_ALLOWANCE: u64 = 1024 * 1024;
 /// artifacts (`MAX_FREEZE_SAMPLES`, the aggregate
 /// `MAX_FREEZE_CACHE_BYTES`) run only after this read, which is why
 /// they are mirrored on the claimed metadata before it.
+///
+/// A final-component symlink to a regular file is legitimate (symlink
+/// farms over a shared cache directory, or a cache relocated by hand)
+/// and is accepted: on unix the pre-open `fs::metadata` *follows* the
+/// link for an early refuse, but the authoritative decision is made on
+/// the opened descriptor — opened `O_RDONLY|O_NONBLOCK|O_CLOEXEC` and
+/// `fstat`-validated (`S_ISREG`, size within budget) before any read,
+/// with `O_NONBLOCK` cleared again for the streaming loop. Deciding on
+/// the fd closes the swap race a by-name `File::open` after a
+/// `symlink_metadata` check left open: a FIFO swapped in between the
+/// check and the open no longer blocks in `open` (`O_NONBLOCK` makes
+/// the open itself non-blocking) and is refused by the `fstat` on the
+/// descriptor actually opened. On non-unix there is no equivalent
+/// `O_NONBLOCK` open flag, so the decision still rests on the
+/// followed metadata plus the opened file's own metadata, with the
+/// running byte budget as the hard bound.
 fn stream_frozen_cache_checksum(
     path: &str,
     track_id: u32,
@@ -26,9 +42,14 @@ fn stream_frozen_cache_checksum(
 ) -> Result<u64> {
     use std::io::Read;
 
-    let metadata = std::fs::symlink_metadata(path)
+    // Early refuse on followed metadata (a symlink to a regular file
+    // passes; a symlink to a FIFO/device/oversized target does not).
+    // This read is advisory only — the opened descriptor below is
+    // authoritative, so a swap between this check and the open cannot
+    // smuggle a special file into the stream.
+    let metadata = std::fs::metadata(path)
         .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
-    if !metadata.file_type().is_file() {
+    if !metadata.is_file() {
         bail!(
             "frozen audio cache is not a regular file for track {track_id}: {path}"
         );
@@ -38,16 +59,68 @@ fn stream_frozen_cache_checksum(
             "frozen audio cache exceeds its size budget for track {track_id}: {path}"
         );
     }
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
-    let opened = file
-        .metadata()
-        .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
-    if !opened.is_file() || opened.len() > byte_budget {
-        bail!(
-            "frozen audio cache exceeds its size budget for track {track_id}: {path}"
-        );
-    }
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let file = options
+            .open(path)
+            .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
+        // Authoritative gate on the descriptor actually opened: a FIFO
+        // swapped in after the metadata check opens without blocking
+        // under `O_NONBLOCK` and is refused here instead.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } != 0 {
+            bail!("frozen audio cache is unreadable: {path}");
+        }
+        // `S_ISREG` in mask form: not every `libc` target exports the
+        // `S_ISREG` predicate function.
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            bail!(
+                "frozen audio cache is not a regular file for track {track_id}: {path}"
+            );
+        }
+        if stat.st_size < 0 || stat.st_size as u64 > byte_budget {
+            bail!(
+                "frozen audio cache exceeds its size budget for track {track_id}: {path}"
+            );
+        }
+        // Restore blocking semantics for the streaming loop; the fd is
+        // a validated regular file, so reads would not block either
+        // way, but the flag must not leak into later descriptor reuse.
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
+        {
+            bail!("frozen audio cache is unreadable: {path}");
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let mut file = std::fs::File::open(path)
+            .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
+        let opened = file
+            .metadata()
+            .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
+        if !opened.is_file() {
+            bail!(
+                "frozen audio cache is not a regular file for track {track_id}: {path}"
+            );
+        }
+        if opened.len() > byte_budget {
+            bail!(
+                "frozen audio cache exceeds its size budget for track {track_id}: {path}"
+            );
+        }
+        file
+    };
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut read_total = 0u64;
@@ -1057,18 +1130,47 @@ mod canonical_media_path_tests {
 
     #[cfg(unix)]
     #[test]
-    fn frozen_path_through_a_symlink_is_refused() {
+    fn frozen_path_through_a_symlink_to_a_regular_file_hydrates() {
+        // A final-component symlink to a regular cache (a symlink farm
+        // over a shared cache directory) is accepted: the open follows
+        // the link and the `fstat` on the opened fd validates the
+        // target, so the streamed checksum covers the target bytes.
         let root = fixture_dir("frozen-symlink");
         let target = root.join("real.wav");
-        std::fs::write(&target, b"freeze-bytes").expect("cache fixture");
+        let content = b"freeze-bytes";
+        std::fs::write(&target, content).expect("cache fixture");
         let link = root.join("frozen.wav");
         std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
         let layout = frozen_layout_json(&link.to_string_lossy(), 8);
+        let document = hydrate_with_timeout(layout)
+            .expect("a symlink to a regular frozen cache must hydrate");
+        assert_eq!(document.freeze_artifacts.len(), 1);
+        assert_eq!(
+            document.freeze_artifacts[0].content_checksum,
+            crate::persistence::PersistenceOrchestrator::calculate_checksum(content),
+            "symlinked cache checksum must cover the target bytes"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frozen_path_through_a_symlink_to_a_fifo_is_refused_without_blocking() {
+        let root = fixture_dir("frozen-symlink-fifo");
+        let target = root.join("real.wav");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&target)
+            .status()
+            .expect("mkfifo must run");
+        assert!(status.success(), "mkfifo fixture must be created");
+        let link = root.join("frozen.wav");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
+        let layout = frozen_layout_json(&link.to_string_lossy(), 48_000);
         let error = hydrate_with_timeout(layout)
-            .expect_err("a symlinked frozen cache must be refused");
+            .expect_err("a symlink to a FIFO must not hydrate as a frozen cache");
         assert!(
             error.to_string().contains("not a regular file"),
-            "symlink refusal must come from the regular-file gate: {error}"
+            "symlink-to-FIFO refusal must come from the regular-file gate: {error}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
