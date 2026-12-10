@@ -128,6 +128,34 @@ fn complete_parameter_probe(
     lock_discovered_parameters(cache).complete_probe(generation, probed)
 }
 
+/// Runs one claimed probe generation to completion (round-20 S2).
+///
+/// `probe` is the worker launch plus the `--params` parse; its
+/// result goes through `complete_parameter_probe` above. A panic
+/// anywhere in that body must not unwind the probe thread with
+/// `pending_generation` still set: on a live node the generation
+/// would stay pending forever (no re-probe, parameters never
+/// fill). The panic arm completes the same generation with the
+/// empty failure answer through the same completion path —
+/// failed/timed-out probes and spawn failure complete empty, and
+/// an empty list seeds nothing. The generation check makes the
+/// recovery a no-op if the panic struck after a successful
+/// completion, and a dead host still takes the Weak-skip path.
+fn run_parameter_probe(
+    cache: &Mutex<DiscoveredParametersState>,
+    host: &Weak<SandboxHost>,
+    generation: u64,
+    probe: impl FnOnce() -> Vec<crate::plugin_parameters::PluginParameter>,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let probed = probe();
+        complete_parameter_probe(cache, host, generation, probed);
+    }));
+    if outcome.is_err() {
+        complete_parameter_probe(cache, host, generation, Vec::new());
+    }
+}
+
 pub struct SandboxNode {
     /// Shared so the background parameter probe can seed probe
     /// defaults into the host's value cache when it completes,
@@ -450,7 +478,9 @@ impl SandboxNode {
     /// fills this node's cache on completion. Spawning is the only
     /// caller-thread work (a thread launch, never the probe itself).
     /// A thread that cannot start completes the generation with the
-    /// empty failure answer, so paint can never spin respawning.
+    /// empty failure answer, so paint can never spin respawning; a
+    /// panicking probe body completes it empty the same way (see
+    /// `run_parameter_probe`) instead of stranding it pending.
     fn spawn_parameter_probe(&self, generation: u64, path: String) {
         let cache = Arc::clone(&self.parameters);
         // Weak, not Arc (round-18 P3-4): the probe can run for the
@@ -463,10 +493,11 @@ impl SandboxNode {
         let spawned = std::thread::Builder::new()
             .name("plugin-parameter-probe".into())
             .spawn(move || {
-                let probed = crate::plugin_catalog::probe_worker_parameters(&path)
-                    .map(|json| super::parse_discovered_parameters(&json))
-                    .unwrap_or_default();
-                complete_parameter_probe(&cache, &host, generation, probed);
+                run_parameter_probe(&cache, &host, generation, || {
+                    crate::plugin_catalog::probe_worker_parameters(&path)
+                        .map(|json| super::parse_discovered_parameters(&json))
+                        .unwrap_or_default()
+                });
             });
         if spawned.is_err() {
             lock_discovered_parameters(&self.parameters).complete_probe(generation, Vec::new());
@@ -1106,5 +1137,162 @@ esac
         );
         assert_eq!(cached_after, None, "dropped-host completion skips the cache fill");
         assert_eq!(pending_after, generation, "generation left pending, never filled");
+    }
+
+    /// Round-20 S2: a panic in the probe body must complete the
+    /// claimed generation empty instead of stranding it pending —
+    /// on a live node `pending_generation` would otherwise block
+    /// every later probe forever. No production panic seam exists
+    /// today (the parse is fail-open and the probed values are
+    /// plain data with no user code), so the panic is injected
+    /// through the probe closure that `run_parameter_probe`
+    /// guards; the recovery path exercised is the production one.
+    /// A user value remembered before the probe is untouched and
+    /// nothing is seeded on the panic path; with the host gone the
+    /// recovery keeps the Weak-skip semantics (orphaned cache left
+    /// pending, exactly like a normal dropped-host completion).
+    #[test]
+    fn panicking_probe_body_completes_generation_empty() {
+        let node = SandboxNode::new(b"builtin://passthrough", 48_000.0, 128);
+        node.set_parameter(401, 0.9, 0);
+        let generation = lock_discovered_parameters(&node.parameters)
+            .claim_probe()
+            .expect("first caller claims");
+        let weak = Arc::downgrade(&node.host);
+
+        run_parameter_probe(&node.parameters, &weak, generation, || {
+            panic!("injected probe panic");
+        });
+
+        let mut guard = lock_discovered_parameters(&node.parameters);
+        assert_eq!(
+            guard.pending_generation, None,
+            "panic must not strand the generation pending"
+        );
+        assert_eq!(
+            guard.cached(),
+            Some(Vec::new()),
+            "panic completes with the empty failure answer"
+        );
+        assert_eq!(guard.claim_probe(), None, "completed generation never re-probes");
+        drop(guard);
+        assert!(
+            (node.parameter(401) - 0.9).abs() < 1.0e-6,
+            "user value survives a panicking probe (got {})",
+            node.parameter(401)
+        );
+        assert_eq!(node.parameter(402), 0.0, "panic path seeds nothing");
+
+        // Dropped host: the panic recovery goes through the same
+        // completion path, so the Weak upgrade fails and neither
+        // seeding nor the cache fill happens.
+        let dropped = SandboxNode::new(b"builtin://passthrough", 48_000.0, 128);
+        let cache = Arc::clone(&dropped.parameters);
+        let dropped_generation = lock_discovered_parameters(&cache)
+            .claim_probe()
+            .expect("first caller claims");
+        let dropped_weak = Arc::downgrade(&dropped.host);
+        drop(dropped);
+        run_parameter_probe(&cache, &dropped_weak, dropped_generation, || {
+            panic!("injected probe panic after host drop");
+        });
+        let guard = lock_discovered_parameters(&cache);
+        assert_eq!(guard.cached(), None, "dropped-host panic recovery skips the fill");
+        assert_eq!(
+            guard.pending_generation,
+            Some(dropped_generation),
+            "generation left pending in the orphaned cache"
+        );
+    }
+
+    /// Round-20 S2 (real thread path): a fake worker answering
+    /// `--params` with malformed output completes the generation
+    /// empty via the fail-open parse — no panic occurs on this
+    /// path, so this pins the empty completion (pending cleared,
+    /// exactly one spawn, nothing seeded) that the panic arm
+    /// mirrors, rather than the guard itself.
+    #[cfg(unix)]
+    #[test]
+    fn malformed_probe_output_completes_generation_empty() {
+        let _env_guard = lock_probe_env();
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let unique = format!("{}-{nonce}", std::process::id());
+        let script =
+            std::env::temp_dir().join(format!("hirari-async-probe-malformed-{unique}.sh"));
+        let counter =
+            std::env::temp_dir().join(format!("hirari-async-probe-malformed-count-{unique}"));
+        let previous_worker = std::env::var_os("HIRARI_PLUGIN_HOST_BIN");
+        let delegation = match previous_worker.as_ref() {
+            Some(previous) if !previous.is_empty() => format!(
+                "exec '{}' \"$@\"",
+                previous.to_string_lossy().replace('\'', "'\\''")
+            ),
+            _ => "exit 1".to_owned(),
+        };
+        let template = r##"#!/bin/sh
+case "$2" in
+*hirari-async-probe-malformed-fixture*) printf x >> '__COUNTER__'; printf 'not json {{{' ;;
+*) __DELEGATION__ ;;
+esac
+"##;
+        std::fs::write(
+            &script,
+            template
+                .replace("__COUNTER__", &counter.display().to_string())
+                .replace("__DELEGATION__", &delegation),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("HIRARI_PLUGIN_HOST_BIN", &script);
+
+        let plugin_path = format!(
+            "{}/hirari-async-probe-malformed-fixture-{unique}.clap",
+            std::env::temp_dir().display()
+        );
+        let node = SandboxNode::new(plugin_path.as_bytes(), 48_000.0, 128);
+        assert!(node.discovered_parameters().is_empty(), "probe spawns in background");
+
+        // Poll the cache like paint would until the background
+        // probe completes the generation (empty on malformed
+        // output, indistinguishable from pending via the public
+        // empty answer alone).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut completed = None;
+        while Instant::now() < deadline {
+            let guard = lock_discovered_parameters(&node.parameters);
+            if let Some(cached) = guard.cached() {
+                completed = Some((cached, guard.pending_generation));
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Reads after completion must not respawn the probe.
+        let _ = node.discovered_parameters();
+        let probe_invocations =
+            std::fs::read(&counter).map(|bytes| bytes.len()).unwrap_or(0);
+        let seeded = node.parameter(401);
+
+        match previous_worker {
+            Some(previous) => std::env::set_var("HIRARI_PLUGIN_HOST_BIN", previous),
+            None => std::env::remove_var("HIRARI_PLUGIN_HOST_BIN"),
+        }
+        drop(node);
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&counter);
+
+        assert_eq!(
+            completed,
+            Some((Vec::new(), None)),
+            "malformed probe output completes the generation empty"
+        );
+        assert_eq!(probe_invocations, 1, "exactly one background probe spawned");
+        assert_eq!(seeded, 0.0, "malformed output seeds no defaults");
     }
 }
