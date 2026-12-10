@@ -2,9 +2,9 @@
 use super::draw_piano::{
     apply_controller_stroke, begin_piano_controller_drag, controller_stroke_events,
     controller_value_at_lane_y, piano_controller_lane, piano_controller_lane_region,
-    set_piano_controller_lane, take_piano_controller_drag, velocity_at_lane_y, velocity_bar_x,
-    velocity_note_at, with_piano_controller_drag, PianoControllerDrag, PianoControllerLane,
-    PianoControllerStrokePoint, PIANO_VELOCITY_LANE,
+    piano_lane_rect, set_piano_controller_lane, take_piano_controller_drag, velocity_at_lane_y,
+    velocity_bar_x, velocity_note_at, with_piano_controller_drag, PianoControllerDrag,
+    PianoControllerLane, PianoControllerStrokePoint,
 };
 use crate::ameui::*;
 
@@ -163,8 +163,13 @@ impl HirariAmeApp {
         // dragging paints that value across the notes it passes (the
         // classic key-editor controller lane). Values land in the mirrored
         // list live and commit as one replace on release.
-        let lane_top = f64::from(self.piano_canvas_height)
-            - f64::from(PIANO_VELOCITY_LANE).min(f64::from(self.piano_canvas_height) * 0.4);
+        // The Down gate derives from the same lane rect as the paint
+        // divider and the value mappings (drag clamps ride the mapping
+        // inverses), so the maximum value's cap — `span_top`, strictly
+        // below this divider at every canvas height — stays reachable
+        // by a press even when the lane is scaled under 100px.
+        let lane_rect = piano_lane_rect(self.piano_canvas_height);
+        let lane_top = f64::from(self.piano_canvas_height) - f64::from(lane_rect.lane_height);
         let in_lane = event.y > lane_top
             && self.piano_canvas_height > 0.0
             && event.y <= f64::from(self.piano_canvas_height);
@@ -763,6 +768,36 @@ mod tests {
             top_before,
             "a no-change velocity click must not push an undo entry"
         );
+
+        set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn velocity_lane_top_is_reachable_on_press_at_small_canvas_height() {
+        let (mut app, core, _track) = velocity_test_app();
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        // 60px canvas: the lane scales to 24px (divider y=36, span
+        // y=40..=56). Before the unification the mapping still used the
+        // 40px lane, so velocity 127 painted at y=24 — above the
+        // divider, in the note grid — and no press inside the painted
+        // lane could reach it.
+        app.piano_canvas_height = 60.0;
+        let rect = piano_lane_rect(60.0);
+        assert_eq!((rect.top, rect.span_top, rect.travel), (36.0, 40.0, 16.0));
+
+        // Press the beat-1 bar exactly at the lane cap painted for
+        // velocity 127: the Down gate (`y > lane_top`) passes and the
+        // live preview plus status read 127.
+        let cap_y = f64::from(rect.span_top);
+        assert!(cap_y > f64::from(rect.top), "the cap clears the Down gate");
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, cap_y,)));
+        assert_eq!(mirror_velocities(&app), vec![127, 80, 70]);
+        assert_eq!(app.status.get(), "VELOCITY 127");
+        assert!(app.piano_velocity_drag.is_some());
+
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 10.0, cap_y)));
+        assert_eq!(engine_velocities(&core), vec![127, 80, 70]);
 
         set_piano_controller_lane(lane_before);
     }

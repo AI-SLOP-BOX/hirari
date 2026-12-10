@@ -661,12 +661,21 @@ impl HirariAmeApp {
         // SPLIT cuts the effective selection (primary plus Shift
         // extras, like LEGATO/DELETE) at the playhead: every selected
         // note on this track spanning the playhead becomes two notes
-        // (see `split_notes_at_beat` in draw_piano). The playhead line
-        // already drawn in the roll is the live preview of the cut;
-        // the commit is the shared `replace_notes` whole-list replace
-        // `commit_piano_edit` ends with — one undo transaction for the
-        // whole split. A cut outside every selected note refuses
-        // without a replace, so no empty undo entry is minted.
+        // (see `split_notes_at_beat` in draw_piano). The selection is
+        // global indexes into the whole note list and survives track
+        // switches, so selected notes on OTHER tracks are skipped by
+        // the cut — reported in the status line, never silently
+        // passed over — and their selection is retained (relocated
+        // by value in the republished list on a landed split, so the
+        // user can switch back and split them there). The playhead
+        // line already drawn in the roll is the live preview of the
+        // cut; the commit is the shared `replace_notes` whole-list
+        // replace `commit_piano_edit` ends with — one undo
+        // transaction for the whole split. A cut outside every
+        // selected note on this track refuses without a replace, so
+        // no empty undo entry is minted, and a refused replace
+        // surfaces feedback and retains the selection untouched;
+        // only a landed split consumes the notes it cut.
         let split_core = self.core.clone();
         let split_notes = self.piano_notes.clone();
         let split_selected = self.selected_note.clone();
@@ -684,7 +693,7 @@ impl HirariAmeApp {
             .content(ame_kit::button_glyph(View::Text("SPLIT".to_owned())))
             .action_id("piano.split_selection")
             .secondary()
-            .tooltip("Split the selected note(s) at the playhead (one undo entry)")
+            .tooltip("Split the selected note(s) on this track at the playhead (one undo entry)")
             .on_press(move |_| {
                 if split_locked.get() {
                     let report_status = split_status.clone();
@@ -712,23 +721,113 @@ impl HirariAmeApp {
                 }
                 let split_beat = split_playhead.get() as f32;
                 let notes = split_notes.get();
-                let Some(split) = crate::ameui::shell::draw_piano::split_notes_at_beat(
+                // Selected notes on other tracks never split here:
+                // count them up front so every outcome below can
+                // report them instead of silently passing them over.
+                let skipped_other_track =
+                    crate::ameui::shell::draw_piano::selected_other_track_indexes(
+                        &notes, track_id, &indexes,
+                    );
+                let skipped_note = skipped_other_track.len();
+                let Some(outcome) = crate::ameui::shell::draw_piano::split_notes_at_beat_detailed(
                     &notes, track_id, &indexes, split_beat,
                 ) else {
-                    split_feedback.set(Some("Playhead not inside selected note".to_owned()));
+                    let has_current_selected = indexes.iter().any(|index| {
+                        notes
+                            .get(*index)
+                            .is_some_and(|note| note.track_id == track_id)
+                    });
+                    let message = if skipped_note == 0 {
+                        "Playhead not inside selected note".to_owned()
+                    } else if has_current_selected {
+                        format!(
+                            "Playhead not inside selected note; \
+                             {skipped_note} selected on other tracks skipped"
+                        )
+                    } else {
+                        format!(
+                            "No selected note on this track; \
+                             {skipped_note} selected on other tracks skipped"
+                        )
+                    };
+                    split_feedback.set(Some(message));
                     return;
                 };
-                let split_count = split.len() - notes.len();
-                let applied = replace_notes(core, &split_notes, split, None);
-                // Indexes refer to the pre-split list and the split
-                // inserted notes, so (like `commit_piano_edit`) the
-                // selection must not survive the republish.
-                split_selected.set(None);
-                split_multi.set(Vec::new());
+                let split_count = outcome.split_indexes.len();
+                let primary_before = split_selected.get();
+                // Selected notes the cut did not consume (other-track
+                // skips and on-track notes the playhead misses) keep
+                // their selection; locate them by value after the
+                // republish, which re-sorts the list.
+                let retained_indexes: Vec<usize> = indexes
+                    .iter()
+                    .copied()
+                    .filter(|index| *index < notes.len() && !outcome.split_indexes.contains(index))
+                    .collect();
+                let retained_expected: Vec<PianoNote> = retained_indexes
+                    .iter()
+                    .map(|index| notes[*index].clone())
+                    .collect();
+                // Surface replace failures through the feedback slot
+                // (the `HirariAmeApp::replace_notes` precedent): a
+                // plain refusal leaves the slot unchanged, so it gets
+                // the generic message below; undo commit/abort
+                // failures already reported specifically there.
+                let feedback_before = split_feedback.get();
+                let applied =
+                    replace_notes(core, &split_notes, outcome.notes, Some(&split_feedback));
+                // An undo-commit failure still landed the split in
+                // the engine (its specific feedback says so), so it
+                // consumes selections like a success minus the status
+                // line; a plain refusal retains everything.
+                let undo_commit_failed = !applied
+                    && split_feedback.get() != feedback_before
+                    && split_feedback
+                        .get()
+                        .is_some_and(|msg| msg.contains("applied but undo commit FAILED"));
+                if !applied && !undo_commit_failed {
+                    if split_feedback.get() == feedback_before {
+                        let message = if skipped_note == 0 {
+                            "Split note FAILED".to_owned()
+                        } else {
+                            format!(
+                                "Split note FAILED; \
+                                 {skipped_note} selected on other tracks skipped"
+                            )
+                        };
+                        split_feedback.set(Some(message));
+                    }
+                    return;
+                }
+                let republished = split_notes.get();
+                let located = crate::ameui::shell::draw_piano::locate_notes_by_value(
+                    &republished,
+                    &retained_expected,
+                );
+                let new_primary = primary_before.and_then(|primary| {
+                    retained_indexes
+                        .iter()
+                        .position(|index| *index == primary)
+                        .and_then(|position| located[position])
+                });
+                let retained_new: Vec<usize> = located
+                    .into_iter()
+                    .flatten()
+                    .filter(|index| Some(*index) != new_primary)
+                    .collect();
+                split_selected.set(new_primary);
+                split_multi.set(retained_new);
                 if applied {
-                    split_status.set(format!(
-                        "NOTE SPLIT AT {split_beat:.2} BEATS: {split_count} NOTES"
-                    ));
+                    if skipped_note == 0 {
+                        split_status.set(format!(
+                            "NOTE SPLIT AT {split_beat:.2} BEATS: {split_count} NOTES"
+                        ));
+                    } else {
+                        split_status.set(format!(
+                            "NOTE SPLIT AT {split_beat:.2} BEATS: {split_count} NOTES; \
+                             {skipped_note} SELECTED ON OTHER TRACKS SKIPPED"
+                        ));
+                    }
                 }
             });
         piano_tool_buttons.push(split_button.into());
@@ -2031,12 +2130,14 @@ mod tests {
                 assert_eq!(core.undo_top_name(), top_before);
                 harness.refresh().unwrap();
 
-                // Locked: refused through the checked-engine report.
+                // Locked: refused through the checked-engine report,
+                // and the selection survives the refusal.
                 harness.app().playhead_beats.set(1.0);
                 harness.app().arrange_locked.set(true);
                 assert!(harness.click_button(split_button(&harness)).unwrap());
                 assert_eq!(harness.app().status.get(), "Split note FAILED");
                 assert_eq!(shapes_of(harness.app()), initial);
+                assert_eq!(harness.app().selected_note.get(), Some(first));
                 harness.refresh().unwrap();
 
                 // Unlocked with both chord notes selected (primary +
@@ -2076,6 +2177,152 @@ mod tests {
                 core.redo();
                 harness.app().refresh_arrange_state(&core);
                 assert_eq!(shapes_of(harness.app()), split_shapes);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn split_button_skips_other_track_selection_and_retains_it_on_refusal() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let mut app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let track_a = core.add_midi_track();
+                let track_b = core.add_midi_track();
+                assert_ne!(track_a, 0);
+                assert_ne!(track_b, 0);
+                assert_ne!(track_a, track_b);
+                // One 2-beat note per track, both spanning beat 1.
+                for (track, pitch) in [(track_a, 60u8), (track_b, 62)] {
+                    let start = core.beats_to_samples(0.0);
+                    core.set_midi_note(track, pitch, 90, start, core.beats_to_samples(2.0) - start);
+                }
+                app.show_genesis.set(false);
+                app.workspace_screen.set("MIDI".to_owned());
+                // The roll edits track B; track A's note is a ghost.
+                app.piano_track.set(track_b);
+                app.refresh_arrange_state(&core);
+
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1200,
+                    },
+                )
+                .unwrap();
+                let split_button = |harness: &ame_ui::testing::UiTestHarness<HirariAmeApp>| {
+                    harness
+                        .find_button_by_action("piano.split_selection")
+                        .expect("split button must paint")
+                };
+                let index_of = |app: &HirariAmeApp, track: u32, pitch: u8| {
+                    app.piano_notes
+                        .get()
+                        .iter()
+                        .position(|note| note.track_id == track && note.pitch == pitch)
+                        .expect("seeded note must mirror into the roll")
+                };
+                let shapes_on = |app: &HirariAmeApp, track: u32| {
+                    let mut shapes: Vec<(u8, f32, f32)> = app
+                        .piano_notes
+                        .get()
+                        .iter()
+                        .filter(|note| note.track_id == track)
+                        .map(|note| {
+                            (
+                                note.pitch,
+                                (note.start_beat * 100.0).round() / 100.0,
+                                (note.length_beats * 100.0).round() / 100.0,
+                            )
+                        })
+                        .collect();
+                    shapes.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    shapes
+                };
+                let a_index = index_of(harness.app(), track_a, 60);
+                let b_index = index_of(harness.app(), track_b, 62);
+
+                // Only the other track's note selected: the cut
+                // refuses honestly (not "playhead outside"), retains
+                // the selection, and mints no undo entry.
+                harness.app().selected_note.set(Some(a_index));
+                harness.app().selected_notes.set(Vec::new());
+                harness.app().playhead_beats.set(1.0);
+                let top_before = core.undo_top_name();
+                assert!(harness.click_button(split_button(&harness)).unwrap());
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("No selected note on this track; 1 selected on other tracks skipped")
+                );
+                assert_eq!(harness.app().selected_note.get(), Some(a_index));
+                assert_eq!(shapes_on(harness.app(), track_a), vec![(60, 0.0, 2.0)]);
+                assert_eq!(shapes_on(harness.app(), track_b), vec![(62, 0.0, 2.0)]);
+                assert_eq!(core.undo_top_name(), top_before);
+                harness.refresh().unwrap();
+
+                // Cross-track selection: the track-B primary splits,
+                // the track-A extra is reported skipped and retained
+                // at its republished index.
+                harness.app().selected_note.set(Some(b_index));
+                harness.app().selected_notes.set(vec![a_index]);
+                assert!(harness.click_button(split_button(&harness)).unwrap());
+                assert_eq!(
+                    harness.app().status.get(),
+                    "NOTE SPLIT AT 1.00 BEATS: 1 NOTES; 1 SELECTED ON OTHER TRACKS SKIPPED"
+                );
+                assert_eq!(
+                    shapes_on(harness.app(), track_b),
+                    vec![(62, 0.0, 1.0), (62, 1.0, 1.0)]
+                );
+                assert_eq!(shapes_on(harness.app(), track_a), vec![(60, 0.0, 2.0)]);
+                let a_retained = index_of(harness.app(), track_a, 60);
+                assert_eq!(harness.app().selected_note.get(), None);
+                assert_eq!(harness.app().selected_notes.get(), vec![a_retained]);
+                harness.refresh().unwrap();
+
+                // Forced engine refusal: a NUL in the lyric passes
+                // UI-side clamping but fails core contract
+                // validation (the `replace_notes` refusal precedent
+                // in mod.rs), so the split replace is refused.
+                let mut poisoned = harness.app().piano_notes.get();
+                let poison_index = poisoned
+                    .iter()
+                    .position(|note| {
+                        note.track_id == track_b && note.pitch == 62 && note.start_beat == 0.0
+                    })
+                    .expect("first split half must mirror into the roll");
+                poisoned[poison_index].lyric = "bad\0lyric".to_owned();
+                harness.app().piano_notes.set(poisoned);
+                let b_first = index_of(harness.app(), track_b, 62);
+                harness.app().selected_note.set(Some(b_first));
+                harness.app().selected_notes.set(vec![a_retained]);
+                harness.app().playhead_beats.set(0.5);
+                let status_before = harness.app().status.get();
+                let top_before = core.undo_top_name();
+                assert!(harness.click_button(split_button(&harness)).unwrap());
+                // Feedback surfaces the refusal (no success status),
+                // the whole selection is retained, and the engine
+                // notes republish unchanged with no undo entry.
+                assert_eq!(
+                    harness.app().transport_feedback.get().as_deref(),
+                    Some("Split note FAILED; 1 selected on other tracks skipped")
+                );
+                assert_eq!(harness.app().status.get(), status_before);
+                assert_eq!(harness.app().selected_note.get(), Some(b_first));
+                assert_eq!(harness.app().selected_notes.get(), vec![a_retained]);
+                assert_eq!(index_of(harness.app(), track_b, 62), b_first);
+                assert_eq!(index_of(harness.app(), track_a, 60), a_retained);
+                assert_eq!(
+                    shapes_on(harness.app(), track_b),
+                    vec![(62, 0.0, 1.0), (62, 1.0, 1.0)]
+                );
+                assert_eq!(shapes_on(harness.app(), track_a), vec![(60, 0.0, 2.0)]);
+                assert_eq!(core.undo_top_name(), top_before);
             })
             .unwrap()
             .join()

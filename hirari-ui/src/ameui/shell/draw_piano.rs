@@ -4,7 +4,56 @@ use crate::ameui::*;
 /// Velocity controller lane height, reserved at the bottom of the roll
 /// so note rows never extend into it. Piano-editor-local geometry: the
 /// engine-facing shared modules stay free of editor-specific layout.
+/// This is the lane's *maximum* height: below a 100px canvas the lane
+/// scales to 40% of the canvas height (see [`piano_lane_rect`], the
+/// single source of truth every lane consumer derives its geometry
+/// from), so at and above 100px the lane is exactly this tall.
 pub(in crate::ameui) const PIANO_VELOCITY_LANE: f32 = 40.0;
+
+/// The controller lane's rectangle within a piano-roll canvas of a
+/// given height, canvas-local (y grows downward from the canvas top).
+/// `top` is the lane divider the paint draws and the pointer gate
+/// tests against; the value span `[span_top, span_bottom]` sits inside
+/// it with 4px of padding at both ends, so the maximum value's cap
+/// (`span_top`) always paints strictly below the divider — reachable
+/// by a press — at every canvas height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::ameui) struct PianoLaneRect {
+    /// Lane strip height: `min(40, 0.4 * canvas_height)` (never negative).
+    pub(in crate::ameui) lane_height: f32,
+    /// Divider y: `canvas_height - lane_height`.
+    pub(in crate::ameui) top: f32,
+    /// Canvas bottom y (the lane's lower edge).
+    pub(in crate::ameui) bottom: f32,
+    /// Y of the maximum value (127 / +8191): `top + 4px` padding.
+    pub(in crate::ameui) span_top: f32,
+    /// Y of the minimum value (0 / -8192): `span_top + travel`.
+    pub(in crate::ameui) span_bottom: f32,
+    /// Pixel travel between the minimum and maximum values.
+    pub(in crate::ameui) travel: f32,
+}
+
+/// The one lane geometry every consumer shares: the paint divider and
+/// note-grid fit in `draw_piano`, the velocity/CC/pitch-bend value
+/// mappings and their inverses below, and the pointer Down gate and
+/// drag clamps in `piano_pointer` (which ride the mapping inverses).
+/// At canvas heights >= 100px this yields the historical 40px lane
+/// (span `H-36 ..= H-4`, 32px of travel) unchanged.
+pub(in crate::ameui) fn piano_lane_rect(canvas_height: f32) -> PianoLaneRect {
+    const PAD: f32 = 4.0;
+    let lane_height = PIANO_VELOCITY_LANE.min(canvas_height * 0.4).max(0.0);
+    let top = canvas_height - lane_height;
+    let span_top = top + PAD;
+    let travel = (lane_height - 2.0 * PAD).max(1.0);
+    PianoLaneRect {
+        lane_height,
+        top,
+        bottom: canvas_height,
+        span_top,
+        span_bottom: span_top + travel,
+        travel,
+    }
+}
 
 /// Ghost notes: other tracks' notes drawn faintly behind the edited
 /// track (Cubase parity, round-13 F6). Thread-local like the lane-drag
@@ -51,19 +100,15 @@ pub(in crate::ameui) fn velocity_bar_x(geometry: &PianoRollGeometry, note: &Pian
 /// the exact inverse of [`lane_y_for_velocity`], whose cap for value
 /// `v` sits at `top + (1 - v/127) * travel`.
 pub(in crate::ameui) fn velocity_at_lane_y(canvas_height: f32, y: f32) -> u8 {
-    const PAD: f32 = 4.0;
-    let top = canvas_height - PIANO_VELOCITY_LANE + PAD;
-    let travel = (PIANO_VELOCITY_LANE - 2.0 * PAD).max(1.0);
-    let value = ((top + travel - y) / travel * 127.0).round();
+    let rect = piano_lane_rect(canvas_height);
+    let value = ((rect.span_bottom - y) / rect.travel * 127.0).round();
     value.clamp(0.0, 127.0) as u8
 }
 
 /// Lane y for a velocity value (the bar top the paint draws).
 pub(in crate::ameui) fn lane_y_for_velocity(canvas_height: f32, velocity: u8) -> f32 {
-    const PAD: f32 = 4.0;
-    let top = canvas_height - PIANO_VELOCITY_LANE + PAD;
-    let travel = (PIANO_VELOCITY_LANE - 2.0 * PAD).max(1.0);
-    top + (1.0 - f32::from(velocity) / 127.0) * travel
+    let rect = piano_lane_rect(canvas_height);
+    rect.span_top + (1.0 - f32::from(velocity) / 127.0) * rect.travel
 }
 
 /// The note whose velocity bar a point lands on (nearest start within the
@@ -97,6 +142,16 @@ pub(in crate::ameui) fn velocity_note_at(
 /// commit would silently stretch.
 pub(in crate::ameui) const PIANO_SPLIT_MIN_BEATS: f32 = 0.015625;
 
+/// Outcome of [`split_notes_at_beat_detailed`]: the split list plus
+/// the pre-split indexes that actually split (one inserted note
+/// each), so the caller can tell consumed selections from carried
+/// ones.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::ameui) struct PianoSplitOutcome {
+    pub notes: Vec<PianoNote>,
+    pub split_indexes: Vec<usize>,
+}
+
 /// Splits every selected note on `track_id` that strictly spans
 /// `split_beat` into two notes at the cut: the first keeps its start
 /// with its length shortened to the cut, the clone starts at the cut
@@ -113,10 +168,25 @@ pub(in crate::ameui) fn split_notes_at_beat(
     selected: &[usize],
     split_beat: f32,
 ) -> Option<Vec<PianoNote>> {
+    split_notes_at_beat_detailed(notes, track_id, selected, split_beat).map(|outcome| outcome.notes)
+}
+
+/// [`split_notes_at_beat`] plus the indexes it split. The selection
+/// is global (indexes into the whole note list) and survives track
+/// switches, so a selected note on another track is never split by
+/// a cut aimed at `track_id` — callers report those via
+/// [`selected_other_track_indexes`] instead of silently passing
+/// them over.
+pub(in crate::ameui) fn split_notes_at_beat_detailed(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    split_beat: f32,
+) -> Option<PianoSplitOutcome> {
     if !split_beat.is_finite() || track_id == 0 || selected.is_empty() {
         return None;
     }
-    let mut split_any = false;
+    let mut split_indexes: Vec<usize> = Vec::new();
     let mut out: Vec<PianoNote> = Vec::with_capacity(notes.len() + selected.len());
     for (index, note) in notes.iter().enumerate() {
         let end = note.start_beat + note.length_beats;
@@ -132,12 +202,73 @@ pub(in crate::ameui) fn split_notes_at_beat(
             second.length_beats = end - split_beat;
             out.push(first);
             out.push(second);
-            split_any = true;
+            split_indexes.push(index);
         } else {
             out.push(note.clone());
         }
     }
-    split_any.then_some(out)
+    if split_indexes.is_empty() {
+        None
+    } else {
+        Some(PianoSplitOutcome {
+            notes: out,
+            split_indexes,
+        })
+    }
+}
+
+/// Sorted, deduped valid selected indexes whose note is NOT on
+/// `track_id`: the selections a track-scoped split on `track_id`
+/// skips. Stale indexes (no such note) are not counted — they name
+/// no other-track note.
+pub(in crate::ameui) fn selected_other_track_indexes(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+) -> Vec<usize> {
+    let mut skipped: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|index| {
+            notes
+                .get(*index)
+                .is_some_and(|note| note.track_id != track_id)
+        })
+        .collect();
+    skipped.sort_unstable();
+    skipped.dedup();
+    skipped
+}
+
+/// Locates each `expected` note in `republished` by value, claiming
+/// matches so duplicates stay distinct (the paste/duplicate
+/// relocation precedent in view.rs): the republish sorts by
+/// track/start/pitch, so pre-edit indexes do not carry over, but an
+/// unsplit note's identity does. One result per expected note, in
+/// order; `None` when no unclaimed match remains.
+pub(in crate::ameui) fn locate_notes_by_value(
+    republished: &[PianoNote],
+    expected: &[PianoNote],
+) -> Vec<Option<usize>> {
+    let mut claimed = vec![false; republished.len()];
+    expected
+        .iter()
+        .map(|expected| {
+            let hit = republished.iter().enumerate().find(|(index, note)| {
+                !claimed[*index]
+                    && note.track_id == expected.track_id
+                    && note.pitch == expected.pitch
+                    && note.velocity == expected.velocity
+                    && note.articulation == expected.articulation
+                    && (note.start_beat - expected.start_beat).abs() < 0.01
+                    && (note.length_beats - expected.length_beats).abs() < 0.01
+            });
+            hit.map(|(index, _)| {
+                claimed[index] = true;
+                index
+            })
+        })
+        .collect()
 }
 
 /// Which controller lane occupies the strip below the roll
@@ -305,21 +436,12 @@ pub(in crate::ameui) fn piano_controller_lane_region(notes: &[PianoNote], track_
     0
 }
 
-/// Lane span shared by the velocity geometry: `(top_y, travel_px)`
-/// with the same 4px padding the velocity helpers use.
-fn controller_lane_span(canvas_height: f32) -> (f32, f32) {
-    const PAD: f32 = 4.0;
-    let top = canvas_height - PIANO_VELOCITY_LANE + PAD;
-    let travel = (PIANO_VELOCITY_LANE - 2.0 * PAD).max(1.0);
-    (top, travel)
-}
-
 /// Lane y for a CC value (0 at the lane bottom, 127 at the top) — the
 /// velocity-bar mapping, so a CC lane and the velocity lane share one
 /// geometry.
 pub(in crate::ameui) fn lane_y_for_cc(canvas_height: f32, value: i32) -> f32 {
-    let (top, travel) = controller_lane_span(canvas_height);
-    top + (1.0 - value.clamp(0, 127) as f32 / 127.0) * travel
+    let rect = piano_lane_rect(canvas_height);
+    rect.span_top + (1.0 - value.clamp(0, 127) as f32 / 127.0) * rect.travel
 }
 
 /// CC value a lane y maps to (the velocity inverse).
@@ -331,16 +453,16 @@ pub(in crate::ameui) fn cc_at_lane_y(canvas_height: f32, y: f32) -> i32 {
 /// lane bottom, `+8191` a hair below the top (one LSB short of the
 /// exact top, keeping 0 at the exact center).
 pub(in crate::ameui) fn lane_y_for_pitch_bend(canvas_height: f32, value: i32) -> f32 {
-    let (top, travel) = controller_lane_span(canvas_height);
+    let rect = piano_lane_rect(canvas_height);
     let normalized = value.clamp(-8192, 8191) as f32 / 8192.0 * 0.5 + 0.5;
-    top + (1.0 - normalized) * travel
+    rect.span_top + (1.0 - normalized) * rect.travel
 }
 
 /// Pitch-bend value a lane y maps to (inverse of
 /// `lane_y_for_pitch_bend`).
 pub(in crate::ameui) fn pitch_bend_at_lane_y(canvas_height: f32, y: f32) -> i32 {
-    let (top, travel) = controller_lane_span(canvas_height);
-    let normalized = (1.0 - (y - top) / travel).clamp(0.0, 1.0);
+    let rect = piano_lane_rect(canvas_height);
+    let normalized = (1.0 - (y - rect.span_top) / rect.travel).clamp(0.0, 1.0);
     ((normalized * 2.0 - 1.0) * 8192.0)
         .round()
         .clamp(-8192.0, 8191.0) as i32
@@ -560,14 +682,15 @@ impl HirariAmeApp {
             .cloned()
             .collect();
         let timeline_end = self.timeline_end_beats.get();
-        let lane = PIANO_VELOCITY_LANE;
         self.piano_canvas_height = bounds.height;
         // The velocity lane owns the bottom strip; note rows fit above it so
-        // the grid and the hit test share one geometry.
-        let lane_height = (lane as f64).min(f64::from(bounds.height) * 0.4);
+        // the grid and the hit test share one geometry. The lane rect is
+        // the single source of truth: the divider painted below, the
+        // value mappings, and the pointer gate all derive from it.
+        let lane_rect = piano_lane_rect(bounds.height);
         let geometry = piano_roll_geometry(
             bounds.width,
-            bounds.height - lane_height as f32,
+            bounds.height - lane_rect.lane_height,
             timeline_end,
             &visible,
         );
@@ -884,7 +1007,7 @@ impl HirariAmeApp {
         // Controller lane strip: velocity (one bar per note start,
         // drag writes notes live and one replace-commits on release)
         // or the selected pitch-bend/CC lane below — never both.
-        let lane_top = y0 + f64::from(bounds.height) - lane_height;
+        let lane_top = y0 + f64::from(bounds.height) - f64::from(lane_rect.lane_height);
         // Lane surface + divider.
         scene.fill(
             Fill::NonZero,
@@ -1424,6 +1547,97 @@ mod tests {
     }
 
     #[test]
+    fn lane_rect_scales_below_100px_and_preserves_full_lane_at_or_above_it() {
+        // (canvas height, lane height, divider top, span top, travel,
+        // span bottom). At and above 100px the lane is the historical
+        // 40px strip (span H-36 ..= H-4, 32px of travel); below it the
+        // lane scales to 40% of the canvas so the span stays inside the
+        // painted strip instead of reaching above the divider.
+        let table = [
+            (60.0f32, 24.0f32, 36.0f32, 40.0f32, 16.0f32, 56.0f32),
+            (80.0, 32.0, 48.0, 52.0, 24.0, 76.0),
+            (100.0, 40.0, 60.0, 64.0, 32.0, 96.0),
+            (200.0, 40.0, 160.0, 164.0, 32.0, 196.0),
+        ];
+        for (height, lane_height, top, span_top, travel, span_bottom) in table {
+            let rect = piano_lane_rect(height);
+            assert_eq!(
+                rect,
+                PianoLaneRect {
+                    lane_height,
+                    top,
+                    bottom: height,
+                    span_top,
+                    span_bottom,
+                    travel,
+                },
+                "lane rect at canvas height {height}"
+            );
+            // The span stays inside the lane strip, and the maximum
+            // value's cap sits strictly below the divider: a press at
+            // the cap passes the Down gate (`y > lane_top`) at every
+            // height, so velocity 127 stays reachable on press.
+            assert!(rect.span_top > rect.top, "cap below divider at H={height}");
+            assert!(
+                rect.span_bottom <= rect.bottom,
+                "span inside canvas at H={height}"
+            );
+            assert_eq!(lane_y_for_velocity(height, 127), rect.span_top);
+            assert_eq!(velocity_at_lane_y(height, rect.span_top), 127);
+            // Full inverse round-trip, endpoints included, for the
+            // velocity/CC mapping (Mod and Expression share it).
+            for value in 0u8..=127 {
+                let y = lane_y_for_velocity(height, value);
+                assert!(
+                    y >= rect.top,
+                    "velocity {value} paints above divider at H={height}"
+                );
+                assert_eq!(
+                    velocity_at_lane_y(height, y),
+                    value,
+                    "velocity {value} must round-trip at H={height}"
+                );
+                assert_eq!(cc_at_lane_y(height, y), i32::from(value));
+                assert_eq!(
+                    controller_value_at_lane_y(height, PianoControllerLane::Mod, y),
+                    i32::from(value)
+                );
+                assert_eq!(
+                    controller_value_at_lane_y(height, PianoControllerLane::Expression, y),
+                    i32::from(value)
+                );
+            }
+            assert_eq!(lane_y_for_velocity(height, 0), rect.span_bottom);
+            // Pitch bend keeps its center-zero value mapping on the same
+            // rect: extremes paint at the span ends (the +8191 cap a
+            // hair below `span_top`), center zero at the exact middle,
+            // and every sampled value round-trips.
+            assert_eq!(lane_y_for_pitch_bend(height, -8192), rect.span_bottom);
+            assert_eq!(
+                lane_y_for_pitch_bend(height, 0),
+                rect.span_top + rect.travel / 2.0
+            );
+            let bend_top = lane_y_for_pitch_bend(height, 8191);
+            assert!(
+                bend_top > rect.top && bend_top <= rect.span_top + 1.0,
+                "bend max must paint inside the lane at H={height}: y={bend_top}"
+            );
+            for value in [-8192, -4096, -1, 0, 1, 4096, 8191] {
+                let y = lane_y_for_pitch_bend(height, value);
+                assert_eq!(
+                    pitch_bend_at_lane_y(height, y),
+                    value,
+                    "bend {value} must round-trip at H={height}"
+                );
+                assert_eq!(
+                    controller_value_at_lane_y(height, PianoControllerLane::PitchBend, y),
+                    value
+                );
+            }
+        }
+    }
+
+    #[test]
     fn controller_lane_kinds_and_selector_cycle_cover_all_lanes() {
         use hirari_core_bridge::project_contracts::ClipControllerKind;
         assert_eq!(PianoControllerLane::Velocity.kind(), None);
@@ -1634,5 +1848,93 @@ mod tests {
                 (64, 2.0, 1.0)
             ]
         );
+    }
+
+    #[test]
+    fn split_detailed_reports_split_indexes_and_other_track_skips() {
+        // Index 0: selected on track 1, spans. Index 1: selected on
+        // track 2 (skipped). Index 2: on track 1, spans, unselected.
+        // Index 3: selected on track 3 (also skipped).
+        let span = |track_id, pitch| {
+            let mut note = piano_note(track_id, pitch);
+            note.start_beat = 0.0;
+            note.length_beats = 2.0;
+            note
+        };
+        let notes = vec![span(1, 60), span(2, 64), span(1, 67), span(3, 69)];
+        // Stale index 99 and the duplicate 1 name no extra skips.
+        let selected = [3usize, 0, 1, 99, 1];
+        assert_eq!(
+            selected_other_track_indexes(&notes, 1, &selected),
+            vec![1, 3]
+        );
+        assert!(selected_other_track_indexes(&notes, 1, &[0, 2]).is_empty());
+        assert!(selected_other_track_indexes(&notes, 1, &[99]).is_empty());
+
+        let outcome = split_notes_at_beat_detailed(&notes, 1, &selected, 1.0)
+            .expect("the on-track spanning note must split");
+        assert_eq!(outcome.split_indexes, vec![0]);
+        assert_eq!(outcome.notes.len(), notes.len() + 1);
+        // Skipped and unselected notes pass through untouched.
+        assert_eq!(outcome.notes[2], notes[1]);
+        assert_eq!(outcome.notes[3], notes[2]);
+        assert_eq!(outcome.notes[4], notes[3]);
+        // The plain helper is the detailed result without indexes.
+        assert_eq!(
+            split_notes_at_beat(&notes, 1, &selected, 1.0).expect("plain split"),
+            outcome.notes
+        );
+        // Only other-track selections: detailed refuses like plain.
+        assert_eq!(split_notes_at_beat_detailed(&notes, 1, &[1, 3], 1.0), None);
+    }
+
+    #[test]
+    fn locate_notes_by_value_finds_retained_notes_in_republished_order() {
+        // Republished order is track/start/pitch sorted: the split
+        // second half (track 1, beat 1) lands after the retained
+        // on-track note at beat 0.5, so pre-split indexes shift.
+        let mut retained_track1 = piano_note(1, 62);
+        retained_track1.start_beat = 0.5;
+        retained_track1.length_beats = 2.0;
+        let first_half = piano_note(1, 60);
+        let mut second_half = piano_note(1, 60);
+        second_half.start_beat = 1.0;
+        let mut foreign = piano_note(2, 64);
+        foreign.start_beat = 0.0;
+        foreign.length_beats = 2.0;
+        let republished = vec![
+            first_half,
+            retained_track1.clone(),
+            second_half,
+            foreign.clone(),
+            foreign.clone(),
+        ];
+        // Retained notes are found at their new positions, inside
+        // the 0.01 beat tolerance the engine round-trip quantizes to.
+        let mut retained_again = retained_track1.clone();
+        retained_again.start_beat = 0.505;
+        assert_eq!(
+            locate_notes_by_value(&republished, &[foreign.clone(), retained_track1.clone()]),
+            vec![Some(3), Some(1)]
+        );
+        assert_eq!(
+            locate_notes_by_value(&republished, &[retained_again]),
+            vec![Some(1)]
+        );
+        // Duplicate expected notes claim distinct matches; claims do
+        // not leak across calls.
+        assert_eq!(
+            locate_notes_by_value(&republished, &[foreign.clone(), foreign.clone()]),
+            vec![Some(3), Some(4)]
+        );
+        assert_eq!(
+            locate_notes_by_value(&republished, &[piano_note(1, 60), piano_note(1, 60)]),
+            vec![Some(0), None]
+        );
+        assert_eq!(
+            locate_notes_by_value(&republished, &[piano_note(9, 60)]),
+            vec![None]
+        );
+        assert!(locate_notes_by_value(&republished, &[]).is_empty());
     }
 }
