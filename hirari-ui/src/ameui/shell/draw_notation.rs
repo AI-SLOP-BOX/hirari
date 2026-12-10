@@ -345,8 +345,12 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
 // temporally consecutive eighth-or-shorter notes, with chords (several
 // pitches at one onset) left flagged rather than beamed as chord stems;
 // beams are flat (no slant adjustment) and break at barlines; ties join
-// same-pitch notes whose end/start abut within tolerance (both heads
-// inside the window); tuplets, double dots and grace
+// same-pitch notes whose end/start abut within tolerance. Beam/tie
+// grouping is computed over the FULL track note list (never truncated to
+// the visible window, so a run crossing a window edge keeps its true
+// group direction/tips); the painter then clips beam quads to the canvas
+// x-range and paints only heads/ties intersecting the window (see
+// `notation_note_intersects_window`); tuplets, double dots and grace
 // notes are not rendered specially (a length between duration classes
 // takes the shorter class, so triplet-ish lengths read as their floor).
 // ---------------------------------------------------------------------------
@@ -361,20 +365,27 @@ const NOTATION_BEAM_THICKNESS: f64 = 4.0;
 /// Secondary (sixteenth) beam offset from the primary beam, toward the
 /// heads, in px.
 const NOTATION_BEAM_SECONDARY_OFFSET: f64 = 7.0;
-/// Width of a secondary-beam stub left by an isolated sixteenth between
-/// eighths, in px.
+/// Tertiary (32nd) beam offset from the secondary beam, toward the
+/// heads, in px: the third quad's tip sits 4px below (toward the heads
+/// from) the secondary tip — flush with the secondary quad's trailing
+/// edge at the shared 4px beam thickness.
+const NOTATION_BEAM_TERTIARY_OFFSET: f64 = 4.0;
+/// Width of a secondary/tertiary beam stub left by an isolated
+/// sixteenth/32nd between longer beamed notes, in px.
 const NOTATION_BEAM_STUB_WIDTH: f64 = 8.0;
 /// Along-stem spacing of stacked flags (16th/32nd), in px.
 const NOTATION_FLAG_SPACING: f64 = 7.0;
-/// Onset/end abutment tolerance in beats for beams and ties. MIDI lengths
-/// arrive via a samples<->beats round trip, so exact equality would miss
-/// real adjacencies; 0.01 beat is far below a 32nd (0.125) yet far above
-/// conversion noise.
+/// Onset/end abutment tolerance in beats for beams and ties, also the
+/// duration-class snap tolerance below. MIDI lengths arrive via a
+/// samples<->beats round trip, so exact equality would miss real
+/// adjacencies (and a nominal quarter can land a hair under 1.0 beat);
+/// 0.01 beat is far below a 32nd (0.125) yet far above conversion noise.
 const NOTATION_JOIN_TOLERANCE_BEATS: f64 = 0.01;
 
-/// Duration class of a note length, by exact binary thresholds. A length
-/// between classes (a dotted value, or MIDI timing slop) takes the
-/// *shorter* class: 0.75 is a dotted eighth (Eighth), 1.5 a dotted
+/// Duration class of a note length, by binary thresholds applied to the
+/// snapped length (see [`notation_snapped_length_beats`]). A length
+/// between classes outside the snap tolerance (a dotted value) takes
+/// the *shorter* class: 0.75 is a dotted eighth (Eighth), 1.5 a dotted
 /// quarter (Quarter) — the dot is painted separately (see
 /// [`notation_is_dotted`]). Non-finite/non-positive lengths degrade to
 /// Quarter: filled, stemmed, unflagged — a degenerate note still paints
@@ -389,10 +400,40 @@ enum NotationDurationClass {
     ThirtySecond,
 }
 
+/// `length_beats` snapped to a duration-class boundary when within
+/// [`NOTATION_JOIN_TOLERANCE_BEATS`] of one (the thresholds in
+/// [`notation_duration_class`]): a length a hair below a threshold
+/// counts as that class (snap up — the samples round trip lands a
+/// nominal quarter at e.g. 0.9999927 beats at 127 BPM/48 kHz, which
+/// bare `>=` would misclass as a flagged eighth), and a length a hair
+/// above snaps down to the same boundary. Dotted lengths (1.5x a class
+/// base) are at least 0.0625 beats from every boundary, so they never
+/// snap; assessing dotted on the snapped length means a snapped
+/// length reads at ratio exactly 1.0 and never also as dotted.
+/// Non-finite/non-positive lengths pass through unchanged for the
+/// callers' existing degrade handling.
+fn notation_snapped_length_beats(length_beats: f64) -> f64 {
+    if !length_beats.is_finite() || length_beats <= 0.0 {
+        return length_beats;
+    }
+    for boundary in [4.0, 2.0, 1.0, 0.5, 0.25] {
+        // Directional form of |length - boundary| <= tolerance: the
+        // additions keep decimal-exact tolerance edges (0.99 vs 1.0)
+        // inside, where the rounded difference lands a hair outside.
+        if length_beats + NOTATION_JOIN_TOLERANCE_BEATS >= boundary
+            && length_beats - NOTATION_JOIN_TOLERANCE_BEATS <= boundary
+        {
+            return boundary;
+        }
+    }
+    length_beats
+}
+
 fn notation_duration_class(length_beats: f64) -> NotationDurationClass {
     if !length_beats.is_finite() || length_beats <= 0.0 {
         return NotationDurationClass::Quarter;
     }
+    let length_beats = notation_snapped_length_beats(length_beats);
     if length_beats >= 4.0 {
         NotationDurationClass::Whole
     } else if length_beats >= 2.0 {
@@ -431,7 +472,12 @@ fn notation_flag_count(length_beats: f64) -> u8 {
 /// Whether the length is (within conversion tolerance) 1.5x its class
 /// base — a dotted note. Double-dotted (1.75x) lengths are not dotted
 /// under this test and paint as their plain class (declared cut above).
+/// Assessed on the snapped length (see
+/// [`notation_snapped_length_beats`]): a length snapped to a class
+/// boundary is ratio 1.0, never dotted, and dotted lengths themselves
+/// never snap.
 fn notation_is_dotted(length_beats: f64) -> bool {
+    let length_beats = notation_snapped_length_beats(length_beats);
     let base = match notation_duration_class(length_beats) {
         NotationDurationClass::Whole => 4.0,
         NotationDurationClass::Half => 2.0,
@@ -575,6 +621,22 @@ fn notation_abuts(prev_start: f64, prev_length: f64, next_start: f64) -> bool {
         && (next_start - (prev_start + prev_length)).abs() <= NOTATION_JOIN_TOLERANCE_BEATS
 }
 
+/// Quantized beat bucket of an onset/end, bucket width
+/// [`NOTATION_JOIN_TOLERANCE_BEATS`]: two beats within tolerance of each
+/// other always land in the same or adjacent buckets, so a ±1-bucket
+/// neighborhood holds every tolerance mate. Non-finite beats share
+/// bucket 0 — the exact tolerance checks at every call site reject
+/// their pairs (a NaN difference is never `<= tolerance`, an infinite
+/// difference exceeds it), so the shared bucket can only add candidates
+/// those checks then filter out.
+fn notation_onset_bucket(beat: f64) -> i64 {
+    if beat.is_finite() {
+        (beat / NOTATION_JOIN_TOLERANCE_BEATS).floor() as i64
+    } else {
+        0
+    }
+}
+
 /// Beam groups over `notes` (indices into the input slice, in per-staff
 /// onset order). A group is a run of >= 2 notes that are all
 /// eighth-or-shorter (`flag_count > 0`), on one staff, each abutting the
@@ -594,16 +656,61 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
     bars.sort_by(f64::total_cmp);
     bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
 
-    let eligible = |index: usize| {
+    // Beat-bucket index for chord-onset exclusion (was an O(N^2) scan of
+    // every note per candidate): group note indices by (staff, quantized
+    // onset bucket), each bucket sorted by onset, then a note's only
+    // possible same-staff onset mates live in its own and the adjacent
+    // buckets, located by binary search. Semantics are unchanged — a
+    // mate is another note on the same staff whose onset is within
+    // tolerance, applied as the exact `(a - b).abs() <= tolerance` test
+    // on the handful of in-range candidates (the search range is widened
+    // a hair so f64 rounding of the range bounds can never hide a mate
+    // the exact test would accept; the exact test then decides).
+    let mut onset_buckets: std::collections::HashMap<(bool, i64), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, note) in notes.iter().enumerate() {
+        onset_buckets
+            .entry((note.steps >= 2, notation_onset_bucket(note.start_beat)))
+            .or_default()
+            .push(index);
+    }
+    for bucket in onset_buckets.values_mut() {
+        bucket.sort_by(|&a, &b| {
+            notes[a]
+                .start_beat
+                .total_cmp(&notes[b].start_beat)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+    let has_onset_mate = |index: usize| -> bool {
         let note = &notes[index];
-        notation_flag_count(note.length_beats) > 0
-            && !notes.iter().enumerate().any(|(other, candidate)| {
+        if !note.start_beat.is_finite() {
+            return false; // every difference against NaN/inf exceeds tolerance
+        }
+        let on_treble = note.steps >= 2;
+        let bucket = notation_onset_bucket(note.start_beat);
+        let widened = NOTATION_JOIN_TOLERANCE_BEATS * 0.001;
+        let low = note.start_beat - NOTATION_JOIN_TOLERANCE_BEATS - widened;
+        let high = note.start_beat + NOTATION_JOIN_TOLERANCE_BEATS + widened;
+        [-1, 0, 1].iter().any(|&delta| {
+            let Some(key_bucket) = bucket.checked_add(delta) else {
+                return false;
+            };
+            let Some(candidates) = onset_buckets.get(&(on_treble, key_bucket)) else {
+                return false;
+            };
+            let lo = candidates.partition_point(|&other| notes[other].start_beat < low);
+            let hi = candidates.partition_point(|&other| notes[other].start_beat <= high);
+            candidates[lo..hi].iter().any(|&other| {
                 other != index
-                    && (candidate.steps >= 2) == (note.steps >= 2)
-                    && (candidate.start_beat - note.start_beat).abs()
+                    && (notes[other].start_beat - note.start_beat).abs()
                         <= NOTATION_JOIN_TOLERANCE_BEATS
             })
+        })
     };
+    let eligible: Vec<bool> = (0..notes.len())
+        .map(|index| notation_flag_count(notes[index].length_beats) > 0 && !has_onset_mate(index))
+        .collect();
 
     let mut groups = Vec::new();
     for on_treble in [true, false] {
@@ -618,7 +725,7 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
         });
         let mut current: Vec<usize> = Vec::new();
         for index in order {
-            if !eligible(index) {
+            if !eligible[index] {
                 if current.len() >= 2 {
                     groups.push(std::mem::take(&mut current));
                 } else {
@@ -629,10 +736,16 @@ fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec
             let note = &notes[index];
             let joins = current.last().is_some_and(|&prev_index| {
                 let prev = &notes[prev_index];
-                notation_abuts(prev.start_beat, prev.length_beats, note.start_beat)
-                    && !bars.iter().any(|&bar| {
-                        bar > prev.start_beat + 1.0e-6 && bar <= note.start_beat + 1.0e-6
-                    })
+                // Barline strictly inside the join breaks the run; the
+                // sorted bar list makes that one binary search (first bar
+                // past the previous note, then checked against this note).
+                let crosses_bar = {
+                    let first_past_prev =
+                        bars.partition_point(|&bar| bar <= prev.start_beat + 1.0e-6);
+                    bars.get(first_past_prev)
+                        .is_some_and(|&bar| bar <= note.start_beat + 1.0e-6)
+                };
+                notation_abuts(prev.start_beat, prev.length_beats, note.start_beat) && !crosses_bar
             });
             if !joins && current.len() >= 2 {
                 groups.push(std::mem::take(&mut current));
@@ -726,10 +839,15 @@ fn notation_beam_quad(x0: f64, x1: f64, tip_y: f64, stem_up: bool) -> NotationBe
 }
 
 /// Beam polygons for the laid-out groups: one primary beam per group
-/// (first stem to last stem at the shared tip y), plus secondary beams
-/// for sixteenth-and-shorter members — a beam across each run of >= 2
-/// such members, or an 8px stub (toward the next stem, or back toward
-/// the previous for a run-final note) for an isolated one.
+/// (first stem to last stem at the shared tip y), plus a secondary beam
+/// level for sixteenth-and-shorter members (`flag_count >= 2`) and a
+/// tertiary level for 32nd members (`flag_count >= 3`, its tip a further
+/// [`NOTATION_BEAM_TERTIARY_OFFSET`] toward the heads from the secondary
+/// tip) — at each level a beam across each run of >= 2 such members, or
+/// an 8px stub (toward the next stem, or back toward the previous for a
+/// run-final note) for an isolated one. An isolated 32nd therefore
+/// leaves a secondary stub and a tertiary stub at the same x span, and
+/// a pure 32nd run reads as three beams instead of sixteenths.
 fn notation_beam_quads(
     layout: &[NotationLayoutNote],
     groups: &[Vec<usize>],
@@ -747,69 +865,124 @@ fn notation_beam_quads(
             first.stem_tip_y,
             first.stem_up,
         ));
-        let secondary_tip_y = if first.stem_up {
-            first.stem_tip_y + NOTATION_BEAM_SECONDARY_OFFSET
-        } else {
-            first.stem_tip_y - NOTATION_BEAM_SECONDARY_OFFSET
-        };
-        let mut run_start: Option<usize> = None; // position within group
-        for (position, &index) in group.iter().enumerate() {
-            if layout[index].flag_count() >= 2 {
-                if run_start.is_none() {
-                    run_start = Some(position);
+        // (minimum flag count, tip offset toward the heads from the
+        // primary tip) per stacked level below the primary.
+        let levels = [
+            (2u8, NOTATION_BEAM_SECONDARY_OFFSET),
+            (
+                3u8,
+                NOTATION_BEAM_SECONDARY_OFFSET + NOTATION_BEAM_TERTIARY_OFFSET,
+            ),
+        ];
+        for (min_flags, offset) in levels {
+            let level_tip_y = if first.stem_up {
+                first.stem_tip_y + offset
+            } else {
+                first.stem_tip_y - offset
+            };
+            let mut run_start: Option<usize> = None; // position within group
+            for (position, &index) in group.iter().enumerate() {
+                if layout[index].flag_count() >= min_flags {
+                    if run_start.is_none() {
+                        run_start = Some(position);
+                    }
+                } else if let Some(start_position) = run_start.take() {
+                    push_beam_level_span(
+                        &mut quads,
+                        layout,
+                        group,
+                        start_position,
+                        position - 1,
+                        level_tip_y,
+                    );
                 }
-            } else if let Some(start_position) = run_start.take() {
-                push_secondary_beam(
+            }
+            if let Some(start_position) = run_start {
+                push_beam_level_span(
                     &mut quads,
                     layout,
                     group,
                     start_position,
-                    position - 1,
-                    secondary_tip_y,
+                    group.len() - 1,
+                    level_tip_y,
                 );
             }
-        }
-        if let Some(start_position) = run_start {
-            push_secondary_beam(
-                &mut quads,
-                layout,
-                group,
-                start_position,
-                group.len() - 1,
-                secondary_tip_y,
-            );
         }
     }
     quads
 }
 
-fn push_secondary_beam(
+fn push_beam_level_span(
     quads: &mut Vec<NotationBeamQuad>,
     layout: &[NotationLayoutNote],
     group: &[usize],
     start_position: usize,
     end_position: usize,
-    secondary_tip_y: f64,
+    level_tip_y: f64,
 ) {
     let start = &layout[group[start_position]];
     let end = &layout[group[end_position]];
     if start_position == end_position {
-        // Isolated sixteenth: stub toward the next stem when there is
-        // one, else back toward the previous stem.
+        // Isolated member at this level: stub toward the next stem when
+        // there is one, else back toward the previous stem.
         let (x0, x1) = if end_position + 1 < group.len() {
             (start.stem_x, start.stem_x + NOTATION_BEAM_STUB_WIDTH)
         } else {
             (start.stem_x - NOTATION_BEAM_STUB_WIDTH, start.stem_x)
         };
-        quads.push(notation_beam_quad(x0, x1, secondary_tip_y, start.stem_up));
+        quads.push(notation_beam_quad(x0, x1, level_tip_y, start.stem_up));
     } else {
         quads.push(notation_beam_quad(
             start.stem_x,
             end.stem_x,
-            secondary_tip_y,
+            level_tip_y,
             start.stem_up,
         ));
     }
+}
+
+/// One beam quad clipped to the canvas x-range `[x_min, x_max]`, or
+/// `None` when the quad lies entirely outside it (touching an edge with
+/// zero width counts as outside). Grouping/layout always runs over the
+/// full note list; this is the paint-side half of window-edge
+/// correctness, so a beam entering or leaving the window is cut flush
+/// at the canvas edge instead of being regrouped to the in-window
+/// stems. Y coordinates pass through untouched.
+fn notation_clip_beam_quad_to_x_range(
+    quad: &NotationBeamQuad,
+    x_min: f64,
+    x_max: f64,
+) -> Option<NotationBeamQuad> {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(x, _) in &quad.points {
+        lo = lo.min(x);
+        hi = hi.max(x);
+    }
+    let clipped_lo = lo.max(x_min);
+    let clipped_hi = hi.min(x_max);
+    if !(clipped_hi > clipped_lo) {
+        return None;
+    }
+    let (y0, y1) = (quad.points[0].1, quad.points[2].1);
+    Some(NotationBeamQuad {
+        points: [
+            (clipped_lo, y0),
+            (clipped_hi, y0),
+            (clipped_hi, y1),
+            (clipped_lo, y1),
+        ],
+    })
+}
+
+fn notation_clip_beam_quads_to_x_range(
+    quads: &[NotationBeamQuad],
+    x_min: f64,
+    x_max: f64,
+) -> Vec<NotationBeamQuad> {
+    quads
+        .iter()
+        .filter_map(|quad| notation_clip_beam_quad_to_x_range(quad, x_min, x_max))
+        .collect()
 }
 
 /// Point on the quadratic Bezier `p0 -> p1 -> p2` at `t` in [0, 1].
@@ -882,24 +1055,72 @@ struct NotationTie {
 /// arc between the heads — still drawn, never backwards (the next head
 /// must sit right of this one).
 fn notation_ties(layout: &[NotationLayoutNote]) -> Vec<NotationTie> {
+    // Beat-bucket index by (pitch, spelled step, quantized onset bucket),
+    // each bucket sorted by (onset, layout index) — was an O(N^2) scan of
+    // every note per candidate. A tie target's onset lies within
+    // tolerance of this note's end, so only the end's own and adjacent
+    // buckets can hold it; binary search finds that range, and the first
+    // exact match in a bucket (in its sorted order) is that bucket's
+    // earliest candidate. Comparing the per-bucket winners by
+    // (onset, index) reproduces the old scan's "earliest onset, then
+    // earliest layout position" choice exactly.
+    let mut onset_buckets: std::collections::HashMap<(u8, i32, i64), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, note) in layout.iter().enumerate() {
+        onset_buckets
+            .entry((
+                note.pitch,
+                note.steps,
+                notation_onset_bucket(note.start_beat),
+            ))
+            .or_default()
+            .push(index);
+    }
+    for bucket in onset_buckets.values_mut() {
+        bucket.sort_by(|&a, &b| {
+            layout[a]
+                .start_beat
+                .total_cmp(&layout[b].start_beat)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+
     let mut ties = Vec::new();
     for (from, a) in layout.iter().enumerate() {
-        if !a.length_beats.is_finite() || a.length_beats <= 0.0 {
+        if !a.length_beats.is_finite() || a.length_beats <= 0.0 || !a.start_beat.is_finite() {
             continue;
         }
+        let end_beat = a.start_beat + a.length_beats;
+        if !end_beat.is_finite() {
+            continue;
+        }
+        let end_bucket = notation_onset_bucket(end_beat);
+        let widened = NOTATION_JOIN_TOLERANCE_BEATS * 0.001;
+        let low = end_beat - NOTATION_JOIN_TOLERANCE_BEATS - widened;
+        let high = end_beat + NOTATION_JOIN_TOLERANCE_BEATS + widened;
         let mut best: Option<usize> = None;
-        for (to, b) in layout.iter().enumerate() {
-            if to == from
-                || b.pitch != a.pitch
-                || b.steps != a.steps
-                || b.start_beat <= a.start_beat
-            {
+        for delta in [-1, 0, 1] {
+            let Some(key_bucket) = end_bucket.checked_add(delta) else {
                 continue;
-            }
-            if notation_abuts(a.start_beat, a.length_beats, b.start_beat)
-                && best.is_none_or(|best_index| b.start_beat < layout[best_index].start_beat)
-            {
-                best = Some(to);
+            };
+            let Some(candidates) = onset_buckets.get(&(a.pitch, a.steps, key_bucket)) else {
+                continue;
+            };
+            let lo = candidates.partition_point(|&other| layout[other].start_beat < low);
+            let hi = candidates.partition_point(|&other| layout[other].start_beat <= high);
+            // First exact candidate in this bucket is its winner.
+            let bucket_best = candidates[lo..hi].iter().copied().find(|&to| {
+                to != from
+                    && layout[to].start_beat > a.start_beat
+                    && notation_abuts(a.start_beat, a.length_beats, layout[to].start_beat)
+            });
+            if let Some(to) = bucket_best {
+                let wins = best.is_none_or(|best_index| {
+                    (layout[to].start_beat, to) < (layout[best_index].start_beat, best_index)
+                });
+                if wins {
+                    best = Some(to);
+                }
             }
         }
         let Some(to) = best else { continue };
@@ -919,6 +1140,55 @@ fn notation_ties(layout: &[NotationLayoutNote]) -> Vec<NotationTie> {
         });
     }
     ties
+}
+
+/// Whether a note paints in the window `[window_start, window_end)`.
+/// Declared semantics (round-19 window-edge correctness): a note with a
+/// positive finite length paints when its half-open sounding interval
+/// `[start, start + length)` intersects the window — so a note sounding
+/// into the window from before its left edge still paints, its head
+/// positioned offscreen-left by the window geometry
+/// (`NotationGeometry::x_for_beat`); the painter already emits off-canvas
+/// geometry for notes at the left edge (ledger lines/accidentals a few
+/// px past `x0`) and vello/AmeUI clip it to the canvas, so an offscreen
+/// head is the same safe class. A note ending exactly at the window
+/// start, or starting exactly at its end, does not intersect. Degenerate
+/// lengths (non-finite/non-positive) keep the legacy start-in-window
+/// test, so a zero/NaN-length note inside the window still paints head
+/// exactly as before this wave. Grouping (beams/ties) never uses this
+/// predicate — it runs over the full list; this only gates painting (and
+/// the pointer handler's visible set, so a sounding-into-window note hit
+/// by its body span inside the window stays selectable).
+fn notation_note_intersects_window(
+    start_beat: f64,
+    length_beats: f64,
+    window_start: f64,
+    window_end: f64,
+) -> bool {
+    if length_beats.is_finite() && length_beats > 0.0 {
+        start_beat < window_end && start_beat + length_beats > window_start
+    } else {
+        start_beat >= window_start && start_beat < window_end
+    }
+}
+
+/// Whether a tie curve's x-span (its Bezier hull: start/control/end)
+/// intersects the canvas x-range `[x_min, x_max]`. Ties are grouped over
+/// the full note list; the painter strokes only intersecting ties —
+/// whole — and relies on the same canvas clipping as offscreen heads
+/// for the portion outside (a tie entering the window from a head just
+/// offscreen-left paints its in-window arc).
+fn notation_tie_intersects_x_range(tie: &NotationTie, x_min: f64, x_max: f64) -> bool {
+    let lo = tie.start.0.min(tie.control.0).min(tie.end.0);
+    let hi = tie.start.0.max(tie.control.0).max(tie.end.0);
+    hi > x_min && lo < x_max
+}
+
+fn notation_ties_in_x_range(ties: &[NotationTie], x_min: f64, x_max: f64) -> Vec<NotationTie> {
+    ties.iter()
+        .copied()
+        .filter(|tie| notation_tie_intersects_x_range(tie, x_min, x_max))
+        .collect()
 }
 
 /// Painted geometry of one notation canvas, shared by the painter and
@@ -1303,7 +1573,8 @@ fn paint_notation_flags(
     }
 }
 
-/// Paints beam quads (primary + secondary) as filled polygons; the
+/// Paints beam quads (primary + secondary + tertiary, already clipped
+/// to the canvas x-range by the caller) as filled polygons; the
 /// canvas curve/polygon primitives are `BezPath` line segments filled
 /// exactly like the arrange canvas's diamonds/wedges.
 fn paint_notation_beams(
@@ -1518,10 +1789,14 @@ impl HirariAmeApp {
     /// lines, augmentation dots for dotted lengths, stems by the
     /// middle-line rule (group direction for beamed runs), flags on
     /// unbeamed eighth-or-shorter notes, flat beams (primary +
-    /// secondary/stub) joining consecutive same-staff eighth/sixteenth
-    /// notes of the single track voice, and quadratic ties between
-    /// abutting same-pitch notes — all keyed on the model's real
-    /// `length_beats`. Still not shipped: voices/chord beaming (no
+    /// secondary + tertiary, stubs for isolated members) joining
+    /// consecutive same-staff eighth-or-shorter notes of the single
+    /// track voice, and quadratic ties between abutting same-pitch
+    /// notes — all keyed on the model's real `length_beats`, and all
+    /// grouped over the FULL track note list (window-crossing runs keep
+    /// their true grouping; only the painting is clipped to the window,
+    /// heads included when their sounding interval intersects it).
+    /// Still not shipped: voices/chord beaming (no
     /// voice field exists; chord tones stay flagged), slanted beams,
     /// tuplets/double dots, lyrics/note resizing and marquee selection;
     /// empty clicks always add the natural pitch of the clicked staff
@@ -1704,14 +1979,18 @@ impl HirariAmeApp {
         // the per-note paint becomes a second phase over the layout.
         // Copy-drag ghosts still paint inline during collection, under
         // the laid-out note they shadow, exactly as before.
+        //
+        // Collection is over the FULL track note list, not the window:
+        // beam/tie grouping must see runs crossing the window edges or
+        // they would regroup (and re-stem) to the truncated in-window
+        // subset. Only painting is window-filtered below (heads whose
+        // sounding interval intersects the window, beam quads clipped
+        // to the canvas x-range, ties intersecting it).
+        let window_end = geometry.window_end();
         let mut render_notes: Vec<NotationRenderNote> = Vec::new();
         let mut render_selected: Vec<bool> = Vec::new();
         for (global_index, note) in notes.iter().enumerate() {
             if note.track_id != track_id {
-                continue;
-            }
-            let beat = f64::from(note.start_beat.max(0.0));
-            if beat < window_start || beat >= window_start + window_beats {
                 continue;
             }
             // Same live preview arithmetic as the piano roll's paint
@@ -1734,7 +2013,15 @@ impl HirariAmeApp {
                         }
                         PianoEditKind::Add => {}
                     }
-                    if edit.copy && matches!(edit.kind, PianoEditKind::Move) {
+                    if edit.copy
+                        && matches!(edit.kind, PianoEditKind::Move)
+                        && notation_note_intersects_window(
+                            f64::from(edit.orig_start.max(0.0)),
+                            f64::from(length_beats),
+                            window_start,
+                            window_end,
+                        )
+                    {
                         paint_notation_note(
                             scene,
                             context,
@@ -1754,7 +2041,14 @@ impl HirariAmeApp {
                     .copied()
                 {
                     if matches!(edit.kind, PianoEditKind::Move) {
-                        if edit.copy {
+                        if edit.copy
+                            && notation_note_intersects_window(
+                                f64::from(other_start.max(0.0)),
+                                f64::from(length_beats),
+                                window_start,
+                                window_end,
+                            )
+                        {
                             paint_notation_note(
                                 scene,
                                 context,
@@ -1796,23 +2090,55 @@ impl HirariAmeApp {
             .map(|measure| f64::from(measure.beat))
             .collect();
         let (layout_notes, beam_groups) = notation_layout_notes(&render_notes, &bar_starts);
-        for (note, &selected) in layout_notes.iter().zip(&render_selected) {
-            paint_notation_note_model(scene, context, &bounds, &geometry, note, selected);
+        // Paint-side window filter over the full-list layout: a head
+        // paints when its sounding interval intersects the window (a
+        // note sounding in from before the left edge paints its head
+        // offscreen-left, clipped by the canvas — see
+        // `notation_note_intersects_window`).
+        let in_window: Vec<bool> = layout_notes
+            .iter()
+            .map(|note| {
+                notation_note_intersects_window(
+                    note.start_beat,
+                    note.length_beats,
+                    window_start,
+                    window_end,
+                )
+            })
+            .collect();
+        for ((note, &selected), &visible) in
+            layout_notes.iter().zip(&render_selected).zip(&in_window)
+        {
+            if visible {
+                paint_notation_note_model(scene, context, &bounds, &geometry, note, selected);
+            }
         }
         // Flags for unbeamed eighth-or-shorter notes, then beams capping
         // the group stem tips, then ties between abutting same-pitch
         // notes — in that order so later strokes cap earlier stem ends.
-        for note in &layout_notes {
-            if !note.beamed {
+        // Beams are clipped flush to the canvas x-range (a group
+        // crossing an edge keeps its full-list tips); ties intersecting
+        // the range paint whole and clip at the canvas.
+        for (note, &visible) in layout_notes.iter().zip(&in_window) {
+            if visible && !note.beamed {
                 paint_notation_flags(scene, context, note);
             }
         }
+        let canvas_x_max = geometry.x0 + geometry.width;
         paint_notation_beams(
             scene,
             context,
-            &notation_beam_quads(&layout_notes, &beam_groups),
+            &notation_clip_beam_quads_to_x_range(
+                &notation_beam_quads(&layout_notes, &beam_groups),
+                geometry.x0,
+                canvas_x_max,
+            ),
         );
-        paint_notation_ties(scene, context, &notation_ties(&layout_notes));
+        paint_notation_ties(
+            scene,
+            context,
+            &notation_ties_in_x_range(&notation_ties(&layout_notes), geometry.x0, canvas_x_max),
+        );
         // Add-drag preview: the in-flight note the commit will push,
         // snapped and lengthened exactly like `commit_piano_edit`.
         if let Some(edit) = &self.piano_edit {
@@ -1894,10 +2220,19 @@ impl HirariAmeApp {
                     .iter()
                     .enumerate()
                     .filter(|(_, note)| {
+                        // Same interval-intersection semantics as the
+                        // paint: a note sounding into the window from
+                        // before its left edge is hit by its body span
+                        // inside the window (see
+                        // `notation_note_intersects_window`).
                         let beat = f64::from(note.start_beat.max(0.0));
                         note.track_id == track_id
-                            && beat >= geometry.window_start
-                            && beat < geometry.window_end()
+                            && notation_note_intersects_window(
+                                beat,
+                                f64::from(note.length_beats),
+                                geometry.window_start,
+                                geometry.window_end(),
+                            )
                     })
                     .map(|(index, note)| (index, note.clone()))
                     .collect();
@@ -3135,6 +3470,62 @@ mod tests {
     }
 
     #[test]
+    fn duration_snap_within_join_tolerance_classes_as_the_boundary() {
+        // The snap itself, both sides: within tolerance above a
+        // boundary snaps down to it, a dotted length is untouched.
+        assert_eq!(notation_snapped_length_beats(0.999_992_7), 1.0);
+        assert_eq!(notation_snapped_length_beats(1.005), 1.0);
+        assert_eq!(notation_snapped_length_beats(1.5), 1.5);
+        assert_eq!(notation_snapped_length_beats(0.989), 0.989);
+
+        // (length, class, filled, flags, dotted)
+        let table: [(f64, NotationDurationClass, bool, u8, bool); 24] = [
+            // Within tolerance below a threshold: counts as that class
+            // (the audit case first: 22677 samples at 127 BPM/48 kHz).
+            (0.999_992_7, NotationDurationClass::Quarter, true, 0, false),
+            (1.999_985_4, NotationDurationClass::Half, false, 0, false),
+            (3.999_999, NotationDurationClass::Whole, false, 0, false),
+            (0.499_999, NotationDurationClass::Eighth, true, 1, false),
+            (0.249_999, NotationDurationClass::Sixteenth, true, 2, false),
+            (0.99, NotationDurationClass::Quarter, true, 0, false),
+            // Within tolerance above a threshold: stays that class,
+            // snapped to the boundary, so never also dotted.
+            (4.005, NotationDurationClass::Whole, false, 0, false),
+            (2.005, NotationDurationClass::Half, false, 0, false),
+            (1.005, NotationDurationClass::Quarter, true, 0, false),
+            (0.505, NotationDurationClass::Eighth, true, 1, false),
+            (0.255, NotationDurationClass::Sixteenth, true, 2, false),
+            // Just outside tolerance below: unchanged (shorter class).
+            (3.989, NotationDurationClass::Half, false, 0, false),
+            (1.989, NotationDurationClass::Quarter, true, 0, false),
+            (0.989, NotationDurationClass::Eighth, true, 1, false),
+            (0.489, NotationDurationClass::Sixteenth, true, 2, false),
+            (0.239, NotationDurationClass::ThirtySecond, true, 3, false),
+            // Just outside tolerance above: unchanged class, not dotted.
+            (2.011, NotationDurationClass::Half, false, 0, false),
+            (1.011, NotationDurationClass::Quarter, true, 0, false),
+            // Dotted lengths (1.5x base, incl. sloppy/near ones) are far
+            // from every boundary: still dotted, never snapped up.
+            (6.0, NotationDurationClass::Whole, false, 0, true),
+            (1.5, NotationDurationClass::Quarter, true, 0, true),
+            (0.75, NotationDurationClass::Eighth, true, 1, true),
+            (0.375, NotationDurationClass::Sixteenth, true, 2, true),
+            (0.1875, NotationDurationClass::ThirtySecond, true, 3, true),
+            (1.499_99, NotationDurationClass::Quarter, true, 0, true),
+        ];
+        for (length, class, filled, flags, dotted) in table {
+            assert_eq!(notation_duration_class(length), class, "length {length}");
+            assert_eq!(notation_head_filled(length), filled, "length {length}");
+            assert_eq!(notation_flag_count(length), flags, "length {length}");
+            assert_eq!(notation_is_dotted(length), dotted, "length {length}");
+        }
+        // Degenerate lengths keep the shipped degrade through the snap.
+        assert!(notation_head_filled(f64::NAN));
+        assert_eq!(notation_flag_count(f64::NAN), 0);
+        assert!(!notation_is_dotted(f64::NAN));
+    }
+
+    #[test]
     fn beam_groups_join_consecutive_same_staff_notes_and_break_cleanly() {
         let notes = vec![
             render_test_note(64, 0.0, 0.5),   // 0 E4 eighth
@@ -3267,6 +3658,306 @@ mod tests {
         assert!(ties[0].end.0 > ties[0].start.0);
         assert_eq!(ties[0].start.0, layout[0].x + NOTATION_HEAD_RADIUS + 1.0);
         assert_eq!(ties[0].end.0, layout[1].x - NOTATION_HEAD_RADIUS - 1.0);
+    }
+
+    #[test]
+    fn tertiary_beams_complete_32nd_runs_and_stub_isolated_32nds() {
+        // A pure 32nd run of four reads as three beams: primary at the
+        // tips, secondary a further offset toward the heads, tertiary a
+        // further NOTATION_BEAM_TERTIARY_OFFSET (4px) below secondary.
+        let notes = vec![
+            render_test_note(64, 0.0, 0.125),
+            render_test_note(67, 0.125, 0.125),
+            render_test_note(69, 0.25, 0.125),
+            render_test_note(71, 0.375, 0.125),
+        ];
+        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        assert_eq!(groups, vec![vec![0, 1, 2, 3]]);
+        assert!(layout.iter().all(|note| note.beamed && note.stem_up));
+        let tip = layout[0].stem_tip_y;
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(
+            quads.len(),
+            3,
+            "32nd run of 4 -> primary+secondary+tertiary"
+        );
+        assert_eq!(quads[0].points[0], (layout[0].stem_x, tip));
+        assert_eq!(quads[0].points[1].0, layout[3].stem_x);
+        assert_eq!(
+            quads[1].points[0].1,
+            tip + NOTATION_BEAM_SECONDARY_OFFSET,
+            "secondary sits toward the heads from the primary"
+        );
+        assert_eq!(quads[1].points[0].0, layout[0].stem_x);
+        assert_eq!(quads[1].points[1].0, layout[3].stem_x);
+        assert_eq!(
+            quads[2].points[0].1,
+            tip + NOTATION_BEAM_SECONDARY_OFFSET + NOTATION_BEAM_TERTIARY_OFFSET,
+            "tertiary sits 4px below (toward the heads from) secondary"
+        );
+        assert_eq!(
+            quads[2].points[2].1,
+            quads[2].points[0].1 + NOTATION_BEAM_THICKNESS
+        );
+
+        // Down-stem runs mirror the tertiary offset upward.
+        let high = vec![
+            render_test_note(72, 0.0, 0.125),
+            render_test_note(74, 0.125, 0.125),
+            render_test_note(76, 0.25, 0.125),
+            render_test_note(77, 0.375, 0.125),
+        ];
+        let (layout, groups) = notation_layout_notes(&high, &[]);
+        assert!(layout.iter().all(|note| note.beamed && !note.stem_up));
+        let tip = layout[0].stem_tip_y;
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(quads.len(), 3);
+        assert_eq!(
+            quads[2].points[2].1,
+            tip - NOTATION_BEAM_SECONDARY_OFFSET - NOTATION_BEAM_TERTIARY_OFFSET,
+            "down-stem tertiary mirrors toward the heads"
+        );
+
+        // Mixed 16ths then 32nds: secondary spans all four, tertiary
+        // spans only the 32nd sub-run.
+        let mixed_len = vec![
+            render_test_note(64, 0.0, 0.25),
+            render_test_note(65, 0.25, 0.25),
+            render_test_note(67, 0.5, 0.125),
+            render_test_note(69, 0.625, 0.125),
+        ];
+        let (layout, groups) = notation_layout_notes(&mixed_len, &[]);
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(
+            quads.len(),
+            3,
+            "primary + secondary(full) + tertiary(32nds)"
+        );
+        assert_eq!(quads[1].points[1].0, layout[3].stem_x);
+        assert_eq!(quads[2].points[0].0, layout[2].stem_x);
+        assert_eq!(quads[2].points[1].0, layout[3].stem_x);
+
+        // Isolated 32nd between eighths: secondary stub and tertiary
+        // stub at the same x span, toward the next stem.
+        let isolated = vec![
+            render_test_note(64, 0.0, 0.5),
+            render_test_note(67, 0.5, 0.125),
+            render_test_note(69, 0.625, 0.5),
+        ];
+        let (layout, groups) = notation_layout_notes(&isolated, &[]);
+        let tip = layout[0].stem_tip_y;
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(quads.len(), 3, "primary + secondary stub + tertiary stub");
+        for (level, quad) in quads[1..].iter().enumerate() {
+            assert_eq!(quad.points[0].0, layout[1].stem_x, "stub level {level}");
+            assert!(
+                (quad.points[1].0 - quad.points[0].0 - NOTATION_BEAM_STUB_WIDTH).abs() < 1.0e-9,
+                "stub level {level} reaches toward the next stem"
+            );
+        }
+        assert_eq!(quads[1].points[0].1, tip + NOTATION_BEAM_SECONDARY_OFFSET);
+        assert_eq!(
+            quads[2].points[0].1,
+            tip + NOTATION_BEAM_SECONDARY_OFFSET + NOTATION_BEAM_TERTIARY_OFFSET
+        );
+
+        // Run-final isolated 32nd: both stubs reach back toward the
+        // previous stem.
+        let run_final = vec![
+            render_test_note(64, 0.0, 0.5),
+            render_test_note(67, 0.5, 0.5),
+            render_test_note(69, 1.0, 0.125),
+        ];
+        let (layout, groups) = notation_layout_notes(&run_final, &[]);
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(quads.len(), 3);
+        assert_eq!(quads[1].points[1].0, layout[2].stem_x);
+        assert_eq!(quads[2].points[1].0, layout[2].stem_x);
+        assert_eq!(
+            quads[2].points[0].0,
+            layout[2].stem_x - NOTATION_BEAM_STUB_WIDTH
+        );
+    }
+
+    #[test]
+    fn window_crossing_grouping_uses_the_full_list_and_clips_paint_only() {
+        // Window [2, 4) at 10px/beat on a 640px canvas at the origin:
+        // beat 2 -> x 0, beat 4 -> x 20. A treble eighth run crosses
+        // both edges; its pre-window low notes decide the group
+        // direction/tips, so a truncated in-window layout would stem it
+        // down while the full-list layout stems it up.
+        let geometry = test_geometry().with_window_start(2.0);
+        let at = |pitch: u8, start_beat: f64, length_beats: f64| {
+            let spelling = notation_note_spelling(pitch, KeySignatureContract::default());
+            NotationRenderNote {
+                pitch,
+                steps: spelling.steps,
+                accidental: spelling.accidental,
+                start_beat,
+                length_beats,
+                x: geometry.x_for_beat(start_beat),
+                y: geometry.y_for_steps(spelling.steps),
+            }
+        };
+        let notes = vec![
+            at(64, 0.0, 0.5), // 0 E4 pre-window
+            at(64, 0.5, 0.5), // 1 E4 pre-window
+            at(67, 1.0, 0.5), // 2 G4 pre-window
+            at(67, 1.5, 0.5), // 3 G4 pre-window (ends exactly at 2)
+            at(72, 2.0, 0.5), // 4 C5 in-window
+            at(74, 2.5, 0.5), // 5 D5 in-window
+            at(76, 3.0, 0.5), // 6 E5 in-window
+            at(77, 3.5, 0.5), // 7 F5 in-window (ends exactly at 4)
+            at(64, 4.0, 0.5), // 8 E4 starts at the right edge: still grouped
+            at(48, 0.0, 0.5), // 9 C3: tie pair entirely left of the window
+            at(48, 0.5, 0.5), // 10 C3
+            at(60, 1.5, 0.5), // 11 C4: ties into the window
+            at(60, 2.0, 1.0), // 12 C4 in-window
+            at(60, 3.0, 1.0), // 13 C4 in-window
+        ];
+        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        assert!(
+            groups.contains(&vec![0, 1, 2, 3, 4, 5, 6, 7, 8]),
+            "the run crossing both edges groups over the full list: {groups:?}"
+        );
+        assert!(
+            layout[0].beamed && layout[8].beamed,
+            "pre/post-window members are grouped even though they do not paint"
+        );
+        assert!(
+            layout[4..=7].iter().all(|note| note.beamed && note.stem_up),
+            "full-list direction (up, from the pre-window low notes) reaches in-window notes"
+        );
+        assert!(
+            layout[0].x < geometry.x0,
+            "pre-window heads sit offscreen-left by the window geometry"
+        );
+
+        // The truncated in-window subset alone stems the other way —
+        // the discrepancy full-list grouping exists to prevent.
+        let (truncated, _) = notation_layout_notes(&notes[4..=8], &[]);
+        assert!(
+            truncated.iter().all(|note| !note.stem_up),
+            "in-window-only grouping would stem this run down"
+        );
+        assert_ne!(layout[4].stem_tip_y, truncated[0].stem_tip_y);
+
+        // Paint clipping: the full primary beam, cut flush to the
+        // window's canvas x-range on both edges.
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(
+            quads.len(),
+            2,
+            "two eighth runs (treble crossing + bass pair): primary only each"
+        );
+        let tip = layout[0].stem_tip_y;
+        assert_eq!(quads[0].points[0], (layout[0].stem_x, tip));
+        assert!(quads[0].points[0].0 < geometry.x0);
+        assert!(quads[0].points[1].0 > geometry.x_for_beat(4.0));
+        let clipped = notation_clip_beam_quads_to_x_range(
+            &quads,
+            geometry.x_for_beat(2.0),
+            geometry.x_for_beat(4.0),
+        );
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].points[0], (geometry.x0, tip));
+        assert_eq!(clipped[0].points[1].0, geometry.x_for_beat(4.0));
+        assert_eq!(clipped[0].points[2].1, tip + NOTATION_BEAM_THICKNESS);
+        assert!(
+            notation_clip_beam_quads_to_x_range(&quads, 1_000.0, 1_100.0).is_empty(),
+            "a beam entirely outside the range clips away"
+        );
+
+        // Ties: computed over the full list, painted when the curve
+        // intersects the window x-range.
+        let ties = notation_ties(&layout);
+        assert!(
+            ties.iter().any(|tie| (tie.from, tie.to) == (9, 10)),
+            "the left-edge tie pair exists in the full-list computation"
+        );
+        let visible_ties =
+            notation_ties_in_x_range(&ties, geometry.x_for_beat(2.0), geometry.x_for_beat(4.0));
+        assert_eq!(
+            visible_ties
+                .iter()
+                .map(|tie| (tie.from, tie.to))
+                .collect::<Vec<_>>(),
+            vec![(11, 12), (12, 13)],
+            "only ties intersecting the window paint"
+        );
+
+        // Declared head semantics: half-open interval intersection,
+        // degenerate lengths keep the legacy start-in-window test.
+        let (ws, we) = (2.0, 4.0);
+        assert!(
+            notation_note_intersects_window(1.5, 1.0, ws, we),
+            "sounds into window"
+        );
+        assert!(
+            !notation_note_intersects_window(1.0, 0.5, ws, we),
+            "ends before"
+        );
+        assert!(
+            !notation_note_intersects_window(1.5, 0.5, ws, we),
+            "ends exactly at start"
+        );
+        assert!(
+            notation_note_intersects_window(2.0, 0.5, ws, we),
+            "starts at left edge"
+        );
+        assert!(
+            notation_note_intersects_window(3.5, 0.5, ws, we),
+            "starts inside"
+        );
+        assert!(
+            !notation_note_intersects_window(4.0, 0.5, ws, we),
+            "starts at right edge"
+        );
+        assert!(
+            notation_note_intersects_window(2.0, 0.0, ws, we),
+            "zero length, inside"
+        );
+        assert!(
+            !notation_note_intersects_window(1.5, 0.0, ws, we),
+            "zero length, before"
+        );
+        assert!(
+            !notation_note_intersects_window(4.0, 0.0, ws, we),
+            "zero length, at end"
+        );
+        assert!(
+            notation_note_intersects_window(2.5, f64::NAN, ws, we),
+            "NaN length keeps the legacy start-in-window paint"
+        );
+    }
+
+    #[test]
+    fn dense_12k_layout_and_ties_complete_with_expected_structure() {
+        // Perf-structure pin (no wall-clock assertion — the test runner's
+        // timeout is the bound, and the bucket indexes make this
+        // O(N log N) instead of the old O(N^2) scans): 12,000 abutting
+        // 32nds in same-pitch pairs. One beam group of all 12k (three
+        // beam levels), one tie per pair.
+        let mut notes = Vec::with_capacity(12_000);
+        for index in 0..12_000u32 {
+            let pitch = [64u8, 65, 67, 69][((index / 2) % 4) as usize];
+            notes.push(render_test_note(pitch, f64::from(index) * 0.125, 0.125));
+        }
+        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        assert_eq!(layout.len(), 12_000);
+        assert_eq!(groups.len(), 1, "one unbroken abutting run");
+        assert_eq!(groups[0].len(), 12_000);
+        assert!(layout.iter().all(|note| note.beamed));
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(
+            quads.len(),
+            3,
+            "primary + secondary + tertiary over the run"
+        );
+        let ties = notation_ties(&layout);
+        assert_eq!(ties.len(), 6_000, "one tie per same-pitch pair");
+        assert_eq!((ties[0].from, ties[0].to), (0, 1));
+        assert_eq!((ties[5_999].from, ties[5_999].to), (11_998, 11_999));
     }
 
     #[test]
