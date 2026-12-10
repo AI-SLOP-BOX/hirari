@@ -77,7 +77,13 @@ pub fn encode_mmc(device_id: u8, command: MmcCommand) -> Option<[u8; 6]> {
 /// Encode the MMC Locate "target" command used when the project cursor moves
 /// while external synchronization is active.
 pub fn encode_mmc_locate(device_id: u8, timecode: Timecode, subframes: u8) -> Option<[u8; 13]> {
-    if device_id > 0x7f || subframes > 99 || timecode.validate().is_err() {
+    // Rates outside the MTC wire domain have no faithful representation;
+    // refuse rather than emit labels a receiver would have to guess at.
+    if device_id > 0x7f
+        || subframes > 99
+        || timecode.validate().is_err()
+        || fps_code(timecode.fps).is_none()
+    {
         return None;
     }
     Some([
@@ -251,6 +257,12 @@ impl Timecode {
         }
     }
 
+    /// Label-domain validation. The `fps` value itself is not restricted
+    /// to the MTC wire domain: generic label rates are a supported
+    /// feature (`from_frame_index` accepts 1..=120 and the manual JSON
+    /// MTC boundary passes `fps` through), the sync lock restricts the
+    /// project rate separately (`valid_sync_fps`), and the MTC wire
+    /// encoders below refuse rates that have no wire code.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.hours > 23
             || self.minutes > 59
@@ -259,6 +271,21 @@ impl Timecode {
             || self.frames >= self.nominal_fps()
         {
             return Err("invalid timecode");
+        }
+        // Drop-frame labels `;00`/`;01` at second 0 do not exist when
+        // the total minute is not a multiple of ten. Such labels are
+        // exactly the ones the DF correction in `frame_index`
+        // (`nominal - 2 * (total_minutes - total_minutes / 10)`) would
+        // map onto a valid label's index (e.g. `00:01:00;00` onto
+        // `00:00:59;28`), breaking lock continuity, so reject them.
+        // `hours * 60` is a multiple of ten, so this is also
+        // `minutes % 10 != 0`. Non-drop rates (incl. fps=30) keep
+        // `;00`/`;01` at every minute boundary.
+        if self.fps == 29 && self.seconds == 0 && self.frames < 2 {
+            let total_minutes = self.hours as u64 * 60 + self.minutes as u64;
+            if total_minutes % 10 != 0 {
+                return Err("invalid drop-frame timecode");
+            }
         }
         Ok(())
     }
@@ -383,6 +410,9 @@ impl Timecode {
         if part > 7 {
             return Err("invalid MTC quarter-frame part");
         }
+        // Refuse rates with no wire code on every part, not only part 7,
+        // so a partial frame is never emitted for an unencodable rate.
+        let rate_code = fps_code(self.fps).ok_or("invalid MTC frame rate")?;
         let nibble = match part {
             0 => self.frames & 0x0f,
             1 => self.frames >> 4,
@@ -391,7 +421,7 @@ impl Timecode {
             4 => self.minutes & 0x0f,
             5 => self.minutes >> 4,
             6 => self.hours & 0x0f,
-            _ => (self.hours >> 4) | fps_code(self.fps) << 1,
+            _ => (self.hours >> 4) | rate_code << 1,
         };
         Ok((part << 4) | nibble)
     }
@@ -402,7 +432,8 @@ impl Timecode {
         if device_id > 0x7f {
             return Err("invalid MTC device id");
         }
-        let hours_and_rate = self.hours | (fps_code(self.fps) << 5);
+        let rate_code = fps_code(self.fps).ok_or("invalid MTC frame rate")?;
+        let hours_and_rate = self.hours | (rate_code << 5);
         Ok([
             0xf0,
             0x7f,
@@ -490,15 +521,17 @@ impl MtcOutputRouter {
     }
 }
 
-fn fps_code(fps: u8) -> u8 {
+fn fps_code(fps: u8) -> Option<u8> {
     // 29 is SMPTE 29.97 drop-frame (code 3); 30 is non-drop (code 2).
     // 24/25/30 codes are unchanged, so their bytes are identical.
+    // No catch-all: rates outside the wire domain return `None` and
+    // the encoders refuse them instead of silently emitting code 3.
     match fps {
-        24 => 0,
-        25 => 1,
-        30 => 2,
-        29 => 3,
-        _ => 3,
+        24 => Some(0),
+        25 => Some(1),
+        30 => Some(2),
+        29 => Some(3),
+        _ => None,
     }
 }
 
@@ -545,6 +578,10 @@ impl MtcDecoder {
             fps,
         };
         self.reset();
+        // Rejects out-of-range labels and nonexistent drop-frame
+        // labels (`;00`/`;01` at dropped minute boundaries) instead of
+        // assembling a colliding continuity index. The decoder is
+        // already reset, so the next frame assembles cleanly.
         timecode.validate()?;
         Ok(Some(timecode))
     }
@@ -746,5 +783,170 @@ mod tests {
         let tc25 = Timecode { fps: 25, ..tc };
         assert_eq!(tc25.mtc_quarter_frame(7).unwrap(), 0x72);
         assert_eq!(tc25.mtc_full_frame(0x7f).unwrap()[5], 0x21);
+    }
+
+    #[test]
+    fn drop_frame_validate_rejects_nonexistent_labels() {
+        let df = |hours: u8, minutes: u8, seconds: u8, frames: u8| Timecode {
+            hours,
+            minutes,
+            seconds,
+            frames,
+            fps: 29,
+        };
+        // Valid across minute boundaries: last frame before a drop,
+        // first label after a drop, and `;00`/`;01` at ten-minute
+        // boundaries (including inside a later hour) where no drop is.
+        for tc in [
+            df(0, 0, 59, 29),
+            df(0, 1, 0, 2),
+            df(0, 10, 0, 0),
+            df(0, 10, 0, 1),
+            df(1, 10, 0, 0),
+            df(0, 0, 0, 0),
+            df(0, 0, 0, 1),
+            df(0, 9, 59, 29),
+            df(0, 1, 1, 0),
+            df(0, 1, 1, 1),
+        ] {
+            assert!(tc.validate().is_ok(), "expected valid: {tc:?}");
+        }
+        // Nonexistent: `;00`/`;01` at second 0 of a dropped minute.
+        for tc in [
+            df(0, 1, 0, 0),
+            df(0, 1, 0, 1),
+            df(0, 9, 0, 1),
+            df(0, 9, 0, 0),
+            df(1, 1, 0, 0),
+            df(0, 59, 0, 1),
+        ] {
+            assert!(tc.validate().is_err(), "expected invalid: {tc:?}");
+        }
+        // Those invalid labels are exactly the colliding ones: the
+        // DF-corrected index of `00:01:00;00`/`;01` equals the valid
+        // `00:00:59;28`/`;29` indexes respectively.
+        assert_eq!(df(0, 1, 0, 0).frame_index(), df(0, 0, 59, 28).frame_index());
+        assert_eq!(df(0, 1, 0, 1).frame_index(), df(0, 0, 59, 29).frame_index());
+        assert_eq!(df(0, 1, 0, 0).continuity_index(), 1_798);
+        // Non-drop rates keep `;00`/`;01` at every minute boundary.
+        assert!(Timecode { fps: 30, ..df(0, 1, 0, 0) }.validate().is_ok());
+        assert!(Timecode { fps: 30, ..df(0, 1, 0, 1) }.validate().is_ok());
+        assert!(Timecode { fps: 25, ..df(0, 1, 0, 1) }.validate().is_ok());
+        assert!(Timecode { fps: 24, ..df(0, 1, 0, 0) }.validate().is_ok());
+    }
+
+    #[test]
+    fn encoders_refuse_unknown_fps_and_invalid_drop_frame_labels() {
+        // `fps` stays a generic label rate in `validate()` (manual
+        // JSON MTC and `from_frame_index` support rates beyond the
+        // wire domain; see the index round-trip below), but no
+        // encoder may emit a rate that has no MTC wire code.
+        let tc48 = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 48,
+        };
+        assert!(tc48.validate().is_ok());
+        assert_eq!(Timecode::from_frame_index(178_716, 48).unwrap(), tc48);
+        for part in 0..8 {
+            assert!(tc48.mtc_quarter_frame(part).is_err(), "part {part}");
+        }
+        assert!(tc48.mtc_full_frame(0x7f).is_err());
+        assert!(encode_mmc_locate(7, tc48, 0).is_none());
+        let router = MtcOutputRouter {
+            destinations: vec![MtcDestination {
+                port_id: 7,
+                enabled: true,
+            }],
+            device_id: 0x7f,
+            follows_project_time: true,
+        };
+        assert!(router.locate_messages(tc48).is_err());
+        assert!(router.quarter_frame_messages(tc48, 0).is_err());
+        assert!(router.quarter_frame_messages(tc48, 7).is_err());
+        // fps=0 was already invalid at the label level.
+        let tc0 = Timecode { fps: 0, ..tc48 };
+        assert!(tc0.validate().is_err());
+        assert!(tc0.mtc_full_frame(0x7f).is_err());
+
+        // Nonexistent DF labels are refused by every emit path too
+        // (via `validate()`), while the next valid label still emits.
+        let bad_df = Timecode {
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            frames: 0,
+            fps: 29,
+        };
+        for part in 0..8 {
+            assert!(bad_df.mtc_quarter_frame(part).is_err(), "part {part}");
+        }
+        assert!(bad_df.mtc_full_frame(0x7f).is_err());
+        assert!(encode_mmc_locate(7, bad_df, 0).is_none());
+        assert!(router.locate_messages(bad_df).is_err());
+        assert!(router.quarter_frame_messages(bad_df, 0).is_err());
+        let good_df = Timecode {
+            frames: 2,
+            ..bad_df
+        };
+        assert!(good_df.mtc_quarter_frame(7).is_ok());
+        assert_eq!(good_df.mtc_full_frame(0x7f).unwrap()[5] >> 5, 3);
+    }
+
+    #[test]
+    fn wire_decoder_rejects_invalid_drop_frame_labels_and_recovers() {
+        // Raw quarter-frame bytes for a label encoder cannot produce.
+        fn raw(frames: u8, seconds: u8, minutes: u8, hours: u8, rate_code: u8) -> [u8; 8] {
+            let nibbles = [
+                frames & 0x0f,
+                (frames >> 4) & 0x0f,
+                seconds & 0x0f,
+                (seconds >> 4) & 0x0f,
+                minutes & 0x0f,
+                (minutes >> 4) & 0x0f,
+                hours & 0x0f,
+                ((hours >> 4) & 0x01) | (rate_code << 1),
+            ];
+            let mut bytes = [0u8; 8];
+            for (part, nibble) in nibbles.iter().enumerate() {
+                bytes[part] = ((part as u8) << 4) | nibble;
+            }
+            bytes
+        }
+        // Code 3 (drop-frame) `00:01:00;00` and `00:01:00;01` assemble
+        // cleanly through part 6 but the completed frame is rejected
+        // (the existing invalid-frame path), leaving no partials.
+        for frames in [0u8, 1] {
+            let mut decoder = MtcDecoder::default();
+            let bytes = raw(frames, 0, 1, 0, 3);
+            for part in 0..7 {
+                assert_eq!(decoder.push(bytes[part as usize]).unwrap(), None);
+            }
+            assert!(decoder.push(bytes[7]).is_err(), "frames {frames}");
+            assert_eq!(decoder.received_parts(), 0);
+        }
+        // Recovery: the next valid DF frame `00:01:00;02` decodes.
+        let valid = Timecode {
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            frames: 2,
+            fps: 29,
+        };
+        let mut decoder = MtcDecoder::default();
+        let mut decoded = None;
+        for byte in raw(2, 0, 1, 0, 3) {
+            decoded = decoder.push(byte).unwrap();
+        }
+        assert_eq!(decoded, Some(valid));
+        // Valid DF round-trip through the encoder is unchanged.
+        let mut decoder = MtcDecoder::default();
+        let mut decoded = None;
+        for part in 0..8 {
+            decoded = decoder.push(valid.mtc_quarter_frame(part).unwrap()).unwrap();
+        }
+        assert_eq!(decoded, Some(valid));
     }
 }
