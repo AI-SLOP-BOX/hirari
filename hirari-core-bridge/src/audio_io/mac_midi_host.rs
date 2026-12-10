@@ -39,6 +39,24 @@ fn lock_input() -> std::sync::MutexGuard<'static, MidiInputState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Converts a `mach_absolute_time` packet timestamp to microseconds for
+/// the external-sync follower feed (same timebase math as
+/// `hirari_core_midi_host_time_delta_samples` below).
+fn mach_ticks_to_us(timestamp: u64) -> u64 {
+    let mut timebase = MachTimebaseInfo { numer: 0, denom: 0 };
+    if unsafe { mach_timebase_info(&mut timebase) } != 0 || timebase.denom == 0 {
+        return timestamp;
+    }
+    let us = timestamp as f64 * f64::from(timebase.numer) / f64::from(timebase.denom) / 1_000.0;
+    if !us.is_finite() || us <= 0.0 {
+        0
+    } else if us >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        us as u64
+    }
+}
+
 unsafe fn cfstring(value: &str) -> sys::CFStringRef {
     let Ok(value) = CString::new(value) else {
         return ptr::null();
@@ -134,6 +152,13 @@ unsafe extern "C" fn midi_read_proc(
     for _ in 0..list.numPackets {
         let current = &*packet;
         if current.length > 0 && current.length as usize <= MAX_PACKET_BYTES {
+            // External-sync tap: realtime/MTC/MMC bytes also feed the
+            // (disabled-until-configured) follower. The packet is still
+            // queued unchanged below, so note recording is unaffected.
+            crate::sync_transport::feed_external_sync_from_host(
+                &current.data[..current.length as usize],
+                mach_ticks_to_us(current.timeStamp),
+            );
             if state.queue.len() < MAX_QUEUED_EVENTS {
                 state.queue.push_back(MidiInputEvent {
                     source,

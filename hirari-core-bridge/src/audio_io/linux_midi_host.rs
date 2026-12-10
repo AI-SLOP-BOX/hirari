@@ -834,6 +834,10 @@ fn process_event(event: *mut SeqEvent) -> bool {
     let source = encode_source(current.source.client, current.source.port);
     let host_time = monotonic_now_ns();
     for packet in decode_seq_event(current.event_type, current.flags, &current.data, sysex) {
+        // External-sync tap (phase-1 wiring completed at landing): the
+        // packet is still queued unchanged below, so note input is
+        // unaffected; the follower ignores everything until configured.
+        crate::sync_transport::feed_external_sync_from_host(&packet, host_time / 1_000);
         push_event(source, host_time, packet);
     }
     false
