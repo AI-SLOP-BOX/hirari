@@ -7,6 +7,9 @@ use std::sync::mpsc;
 pub(in crate::ameui) struct RenderInPlaceJob {
     source_name: String,
     directory: PathBuf,
+    /// Timeline sample the rendered clip lands on: the start of the
+    /// window the stem render covered (see `rip_render_plan`).
+    placement_sample: u64,
     pub(in crate::ameui) decoding: Option<mpsc::Receiver<anyhow::Result<PreparedRenderedTrack>>>,
 }
 
@@ -20,12 +23,18 @@ pub(in crate::ameui) struct RenderInPlaceJob {
 /// post-fader work buffer when it is clear (with
 /// `include_inserts=true`, exactly as the pre-existing call passed).
 /// So DRY := `pre_fader=true`, WET := `pre_fader=false`.
-/// Render-in-Place range variant: `FULL` renders the whole track (the
-/// historical behaviour); `CYCLE` renders only the current cycle window
-/// `[cycle_start, cycle_end)` into the new track (the stem render then
-/// covers exactly that window, with no tail — see the core bounce plan's
-/// range semantics). The rendered clip is placed at the timeline origin
-/// like every RIP clip; it is not offset by the cycle start.
+/// Render-in-Place range variant: `FULL` renders the source track's own
+/// extent (its first region/note to its last, in exact samples from the
+/// core) plus the chosen tail appended after that extent; `CYCLE`
+/// renders only the current cycle window `[cycle_start, cycle_end)`
+/// (the stem render then covers exactly that window, with no tail —
+/// see the core bounce plan's range semantics). Either way the render
+/// is an exact ranged stem whose first sample is the window start, and
+/// the new clip is placed at that same start sample (see
+/// `rip_render_plan`): a mid-project source or cycle lands where its
+/// audio belongs, not at the origin. Only a source with no extent at
+/// all (e.g. a send-fed bus) keeps the historical whole-arrangement
+/// render from 0, placed at 0. The source track is never touched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ameui) enum RipRangeMode {
     Full,
@@ -71,6 +80,63 @@ fn resolve_rip_range(
 /// The cycle window as a sample range, or `None` when it is empty/inverted.
 fn cycle_sample_range(start: u64, end: u64) -> Option<std::ops::Range<u64>> {
     (start < end).then_some(start..end)
+}
+
+/// How one RIP renders and where its clip lands. `render_range` is the
+/// exact window handed to the stem batch (`None` = the historical
+/// whole-arrangement render from the origin); `placement_sample` is
+/// the timeline position the rendered file's first sample lands on,
+/// always the render window's start so audio timing is preserved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ameui) struct RipRenderPlan {
+    render_range: Option<std::ops::Range<u64>>,
+    placement_sample: u64,
+}
+
+/// Tail length in samples, mirroring the core bounce plan's math
+/// (`output_rate * tail_millis / 1000`, tail clamped to 0..=60 s) so a
+/// FULL render folded into its window carries the same tail the
+/// whole-arrangement render used to append. Unusable rates/tails
+/// degrade to no tail.
+fn rip_tail_samples(tail_seconds: f32, sample_rate: f64) -> u64 {
+    if !tail_seconds.is_finite() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return 0;
+    }
+    let tail_millis = (tail_seconds.clamp(0.0, 60.0) * 1000.0) as u64;
+    (sample_rate as u64).saturating_mul(tail_millis) / 1000
+}
+
+/// Resolves the render window and placement from the mode. Pure so the
+/// placement semantics are testable without an engine:
+/// - `CYCLE` renders exactly the cycle window (no tail) and lands at
+///   the cycle start; the source extent and tail are irrelevant.
+/// - `FULL` with a source extent renders `extent + tail` (the tail is
+///   folded into the window because a ranged stem suppresses the
+///   plan's own tail append) and lands at the extent start.
+/// - `FULL` without an extent keeps the whole-arrangement render from
+///   the origin, placed at 0.
+fn rip_render_plan(
+    mode: RipRangeMode,
+    cycle_range: Option<std::ops::Range<u64>>,
+    source_window: Option<std::ops::Range<u64>>,
+    tail_samples: u64,
+) -> RipRenderPlan {
+    match mode {
+        RipRangeMode::Cycle => RipRenderPlan {
+            placement_sample: cycle_range.as_ref().map_or(0, |range| range.start),
+            render_range: cycle_range,
+        },
+        RipRangeMode::Full => match source_window.filter(|window| !window.is_empty()) {
+            Some(window) => RipRenderPlan {
+                placement_sample: window.start,
+                render_range: Some(window.start..window.end.saturating_add(tail_samples)),
+            },
+            None => RipRenderPlan {
+                render_range: None,
+                placement_sample: 0,
+            },
+        },
+    }
 }
 
 /// Tail choices in the same order with the same labels as the export
@@ -634,7 +700,7 @@ impl HirariAmeApp {
                 .small()
                 .secondary()
                 .tooltip(
-                    "Render in Place range: FULL renders the whole track or CYCLE renders only the cycle range (no tail appended) — click to cycle",
+                    "Render in Place range: FULL renders the source track's extent at its own position or CYCLE renders only the cycle range at the cycle start (no tail appended) — click to cycle",
                 )
                 .action_id("inspector.render_range")
                 .disabled(disabled)
@@ -688,7 +754,7 @@ impl HirariAmeApp {
             return;
         };
         let options = self.render_in_place_options();
-        let range = match resolve_rip_range(
+        let cycle_range = match resolve_rip_range(
             options.range_mode,
             core.cycle_start_sample(),
             core.cycle_end_sample(),
@@ -699,6 +765,22 @@ impl HirariAmeApp {
                 return;
             }
         };
+        // FULL renders the source's own extent (exact samples from the
+        // core layout/midi stores) at its own start; CYCLE renders the
+        // cycle window at the cycle start. The plan folds the tail into
+        // the FULL window, since a ranged stem suppresses the bounce
+        // plan's tail append.
+        let tail_seconds = render_tail_seconds(options.tail_index as i32);
+        let source_window = match options.range_mode {
+            RipRangeMode::Full => core.render_in_place_source_window(track_id),
+            RipRangeMode::Cycle => None,
+        };
+        let plan = rip_render_plan(
+            options.range_mode,
+            cycle_range,
+            source_window,
+            rip_tail_samples(tail_seconds, core.get_sample_rate()),
+        );
         let directory = match HirariCore::create_render_in_place_directory(
             self.project_path.borrow().as_deref(),
         ) {
@@ -714,10 +796,10 @@ impl HirariAmeApp {
             &directory.to_string_lossy(),
             2,
             &[track_id],
-            render_tail_seconds(options.tail_index as i32),
+            tail_seconds,
             options.pre_fader,
             true,
-            range,
+            plan.render_range.clone(),
         );
         if let Some(reason) = prepare_rejected(&prepared) {
             let _ = std::fs::remove_dir(&directory);
@@ -739,6 +821,7 @@ impl HirariAmeApp {
         self.render_in_place.replace(Some(RenderInPlaceJob {
             source_name,
             directory,
+            placement_sample: plan.placement_sample,
             decoding: None,
         }));
     }
@@ -819,7 +902,7 @@ impl HirariAmeApp {
             self.core
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Audio engine is unavailable"))?
-                .import_rendered_track(audio, &name)
+                .import_rendered_track(audio, &name, job.placement_sample)
         });
         match (imported, &self.core) {
             (Ok((track, region)), Some(core)) => {
@@ -1277,6 +1360,83 @@ mod tests {
     }
 
     #[test]
+    fn rip_render_plan_places_full_at_source_extent_and_cycle_at_cycle_start() {
+        // FULL with an extent: render extent+tail, land at the extent
+        // start — a mid-project source is neither shifted to 0 nor
+        // doubled by leading silence from a from-0 render.
+        assert_eq!(
+            rip_render_plan(RipRangeMode::Full, None, Some(48_000..96_000), 48_000),
+            RipRenderPlan {
+                render_range: Some(48_000..144_000),
+                placement_sample: 48_000,
+            }
+        );
+        // FULL with a whole-project source (extent starts at 0) renders
+        // and lands exactly as the historical from-0 render did, tail
+        // included in the window.
+        assert_eq!(
+            rip_render_plan(RipRangeMode::Full, None, Some(0..96_000), 0),
+            RipRenderPlan {
+                render_range: Some(0..96_000),
+                placement_sample: 0,
+            }
+        );
+        // FULL without an extent (send-fed bus, empty track) keeps the
+        // whole-arrangement render from the origin.
+        assert_eq!(
+            rip_render_plan(RipRangeMode::Full, None, None, 48_000),
+            RipRenderPlan {
+                render_range: None,
+                placement_sample: 0,
+            }
+        );
+        assert_eq!(
+            rip_render_plan(RipRangeMode::Full, None, Some(10..10), 48_000),
+            RipRenderPlan {
+                render_range: None,
+                placement_sample: 0,
+            }
+        );
+        // CYCLE renders exactly its window (tail ignored) and lands at
+        // the cycle start, whatever the source extent is.
+        assert_eq!(
+            rip_render_plan(
+                RipRangeMode::Cycle,
+                Some(96_000..144_000),
+                Some(0..48_000),
+                48_000,
+            ),
+            RipRenderPlan {
+                render_range: Some(96_000..144_000),
+                placement_sample: 96_000,
+            }
+        );
+        // Defensive: a missing cycle fell back upstream already; the
+        // plan itself never invents a placement for it.
+        assert_eq!(
+            rip_render_plan(RipRangeMode::Cycle, None, Some(48_000..96_000), 0),
+            RipRenderPlan {
+                render_range: None,
+                placement_sample: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn rip_tail_samples_mirrors_the_bounce_plan_tail_math() {
+        assert_eq!(rip_tail_samples(1.0, 48_000.0), 48_000);
+        assert_eq!(rip_tail_samples(0.0, 48_000.0), 0);
+        assert_eq!(rip_tail_samples(5.0, 44_100.0), 220_500);
+        assert_eq!(rip_tail_samples(2.5, 48_000.0), 120_000);
+        // Core bounds apply: negatives clamp to none, over-60s to 60s.
+        assert_eq!(rip_tail_samples(-2.0, 48_000.0), 0);
+        assert_eq!(rip_tail_samples(61.0, 48_000.0), 60 * 48_000);
+        assert_eq!(rip_tail_samples(f32::NAN, 48_000.0), 0);
+        assert_eq!(rip_tail_samples(1.0, 0.0), 0);
+        assert_eq!(rip_tail_samples(1.0, f64::INFINITY), 0);
+    }
+
+    #[test]
     fn rip_range_cycler_toggles_between_full_and_cycle() {
         let key = 977_003usize;
         RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((key, RIP_DEFAULT_OPTIONS)));
@@ -1575,6 +1735,232 @@ mod tests {
             "cycle RIP must cover exactly the cycle window"
         );
         assert_eq!(app.tracks.get().len(), before + 1);
+        clear_rip_options();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn render_in_place_of_mid_project_region_lands_at_its_start_with_source_length() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert!(core.set_track_name(track, "Late Source"));
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        // The only clip sits mid-project, at beat 4. A from-0
+        // whole-project render placed at 0 (the old behaviour) also
+        // passed here only because every fixture started at 0.
+        assert!(core.add_region_at_beat(track, source.to_str().unwrap(), 4.0));
+        app.refresh_arrange_state(&core);
+        let before = app.tracks.get().len();
+        let (source_start_beat, source_length_beats) = app
+            .tracks
+            .get()
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|candidate| candidate.clips.first())
+            .map(|clip| (clip.start_beat, clip.length_beats))
+            .expect("source clip");
+        assert_eq!(source_start_beat, 4.0);
+        // The core extent is in exact samples: it starts where the
+        // region was placed and spans the region's timeline length.
+        let window = core
+            .render_in_place_source_window(track)
+            .expect("placed region has an extent");
+        assert_eq!(window.start, core.beats_to_samples(4.0));
+        assert!(window.end > window.start);
+
+        let directory =
+            std::env::temp_dir().join(format!("hirari-rip-mid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        app.project_path.replace(Some(
+            directory
+                .join("session.hirari")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ));
+        clear_rip_options();
+        let key = app.render_in_place_core_key();
+        RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((key, RIP_DEFAULT_OPTIONS)));
+
+        let known = rip_wav_files(&directory);
+        app.on_event(&AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: format!("inspector.render.{track}"),
+            value: None,
+        });
+        assert!(
+            app.render_in_place.borrow().is_some(),
+            "could not queue render: {}",
+            app.render_caption.get()
+        );
+        assert_eq!(
+            app.render_in_place
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .placement_sample,
+            window.start,
+            "the job must carry the source extent start as its placement"
+        );
+        finish(&mut app);
+
+        assert_eq!(app.tracks.get().len(), before + 1);
+        let output = app
+            .tracks
+            .get()
+            .into_iter()
+            .find(|candidate| candidate.name == "Late Source RIP")
+            .expect("rendered track");
+        assert_eq!(output.clips.len(), 1);
+        let clip = &output.clips[0];
+        assert!(
+            (clip.start_beat - 4.0).abs() < 0.001,
+            "RIP clip must land at the source start (beat 4), got {}",
+            clip.start_beat
+        );
+        // The rendered file covers the source extent plus the default
+        // 1 s tail — not the whole project from 0 (which would add the
+        // four silent beats before the region).
+        let fresh: Vec<PathBuf> = rip_wav_files(&directory)
+            .into_iter()
+            .filter(|path| !known.contains(path))
+            .collect();
+        assert_eq!(fresh.len(), 1, "expected one new rendered wav: {fresh:?}");
+        let (peak, frames, rate) = wav_peak_frames_rate(&fresh[0]);
+        assert!(peak > 0.0, "mid-project RIP must contain the source audio");
+        let extent = window.end - window.start;
+        let expected = extent + u64::from(rate);
+        assert!(
+            (i64::try_from(frames).unwrap() - i64::try_from(expected).unwrap()).abs() <= 1024,
+            "RIP frames {frames}, expected extent+tail {expected} (extent {extent} @ {rate} Hz)"
+        );
+        assert!(
+            frames < window.start + expected,
+            "frames {frames} must not cover the whole project from 0"
+        );
+        // The committed clip matches that window in beat space: source
+        // length plus one second of tail beats.
+        let tail_beats = core.samples_to_beats(u64::from(rate));
+        let expected_length = f64::from(source_length_beats) + tail_beats;
+        assert!(
+            (f64::from(clip.length_beats) - expected_length).abs() < 0.05,
+            "clip length {} beats, expected ~{expected_length}",
+            clip.length_beats
+        );
+
+        // Single-step undo removes only the RIP track; the source and
+        // its clip at beat 4 survive untouched (non-destructive).
+        core.undo();
+        let tracks = HirariAmeApp::read_arrange_tracks(&core);
+        assert_eq!(tracks.len(), before);
+        let source_after = tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .expect("source track survives undo");
+        assert_eq!(source_after.clips.len(), 1);
+        assert_eq!(source_after.clips[0].start_beat, 4.0);
+        clear_rip_options();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn render_in_place_cycle_range_lands_at_the_cycle_start() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_audio_track();
+        assert!(core.set_track_name(track, "Cycle Late"));
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/demo_audio/drums_short.wav");
+        assert!(core.add_region_at_beat(track, source.to_str().unwrap(), 4.0));
+        app.refresh_arrange_state(&core);
+        let before = app.tracks.get().len();
+        let directory =
+            std::env::temp_dir().join(format!("hirari-rip-cycle-late-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        app.project_path.replace(Some(
+            directory
+                .join("session.hirari")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ));
+
+        clear_rip_options();
+        let key = app.render_in_place_core_key();
+        RIP_OPTIONS.with(|slot| *slot.borrow_mut() = Some((key, RIP_DEFAULT_OPTIONS)));
+        // A one-beat cycle away from the origin, inside the source clip.
+        // The old placement dropped this audio at beat 0.
+        let cycle_start = core.beats_to_samples(5.0);
+        let cycle_end = core.beats_to_samples(6.0);
+        assert!(cycle_start < cycle_end);
+        assert!(core.set_cycle_range(cycle_start, cycle_end, true));
+        assert_eq!(cycle_rip_range_for(key).range_mode, RipRangeMode::Cycle);
+
+        let known = rip_wav_files(&directory);
+        app.on_event(&AmeEvent::ActionInvoked {
+            target: ame_ui::view::ViewId(0),
+            action_id: format!("inspector.render.{track}"),
+            value: None,
+        });
+        assert!(
+            app.render_in_place.borrow().is_some(),
+            "could not queue render: {}",
+            app.render_caption.get()
+        );
+        assert_eq!(
+            app.render_in_place
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .placement_sample,
+            cycle_start,
+            "cycle RIP must land at the cycle start, not the origin"
+        );
+        finish(&mut app);
+
+        let fresh: Vec<PathBuf> = rip_wav_files(&directory)
+            .into_iter()
+            .filter(|path| !known.contains(path))
+            .collect();
+        assert_eq!(fresh.len(), 1, "expected one new rendered wav: {fresh:?}");
+        let (peak, frames, _rate) = wav_peak_frames_rate(&fresh[0]);
+        assert!(peak > 0.0, "cycle render must contain the source audio");
+        assert_eq!(
+            frames,
+            cycle_end - cycle_start,
+            "cycle RIP must cover exactly the cycle window"
+        );
+        assert_eq!(app.tracks.get().len(), before + 1);
+        let output = app
+            .tracks
+            .get()
+            .into_iter()
+            .find(|candidate| candidate.name == "Cycle Late RIP")
+            .expect("rendered track");
+        assert_eq!(output.clips.len(), 1);
+        let clip = &output.clips[0];
+        assert!(
+            (clip.start_beat - 5.0).abs() < 0.001,
+            "cycle RIP clip must land at the cycle start (beat 5), got {}",
+            clip.start_beat
+        );
+        assert!(
+            (clip.length_beats - 1.0).abs() < 0.01,
+            "cycle RIP clip must span the one-beat cycle, got {}",
+            clip.length_beats
+        );
+
+        // Undo removes the result track cleanly in one step.
+        core.undo();
+        assert_eq!(HirariAmeApp::read_arrange_tracks(&core).len(), before);
         clear_rip_options();
         std::fs::remove_dir_all(directory).unwrap();
     }
