@@ -257,6 +257,7 @@ fn detached_retention_is_bounded_oldest_first() {
     assert!(unsafe { hirari_effect_chain_add_builtin(state, 2, false, false) });
     let host_ref = unsafe { host(state) }.expect("live chain");
     let node = inner_ref(host_ref).entries[0].node.clone();
+    let mut pruned = Vec::new();
     {
         let mut guard = inner_ref(host_ref);
         for token in 1..=(MAX_DETACHED_ENTRIES as u32 + 5) {
@@ -272,7 +273,7 @@ fn detached_retention_is_bounded_oldest_first() {
                 },
             ));
         }
-        prune_detached_locked(&mut guard);
+        pruned = prune_detached_locked(&mut guard);
         assert_eq!(guard.detached.len(), MAX_DETACHED_ENTRIES);
         assert_eq!(guard.detached.first().map(|(token, _)| *token), Some(6));
         assert_eq!(
@@ -280,6 +281,73 @@ fn detached_retention_is_bounded_oldest_first() {
             Some(MAX_DETACHED_ENTRIES as u32 + 5)
         );
     }
+    // The drained excess is handed back for drop outside the lock (see
+    // `prune_detached_locked`); assert its oldest-first contents here.
+    let pruned_tokens: Vec<u32> = pruned.iter().map(|(token, _)| *token).collect();
+    assert_eq!(pruned_tokens, vec![1, 2, 3, 4, 5]);
+    drop(pruned);
+    unsafe { hirari_effect_chain_destroy(state) };
+}
+
+/// Round-18 P3-5: pruning past `MAX_DETACHED_ENTRIES` through the public
+/// remove path evicts the oldest detached entry (its token no longer
+/// restores) while the newest retained token still restores. Lock-freedom
+/// of the pruned drop itself is by construction (`remove` drops the
+/// drained vec after releasing the guard); this asserts the observable
+/// cap/eviction/restore behaviour.
+#[test]
+fn prune_beyond_cap_evicts_oldest_and_newest_token_still_restores() {
+    let state = chain();
+    assert!(unsafe { hirari_effect_chain_add_builtin(state, 2, false, false) });
+    let host_ref = unsafe { host(state) }.expect("live chain");
+    let node = inner_ref(host_ref).entries[0].node.clone();
+    {
+        // Seed a full detached buffer with chain-local tokens that cannot
+        // collide with the real token issued by the remove below.
+        let mut guard = inner_ref(host_ref);
+        for token in 1..=(MAX_DETACHED_ENTRIES as u32) {
+            guard.detached.push((
+                token,
+                Entry {
+                    node: node.clone(),
+                    bypassed: false,
+                    parallel: false,
+                    kind: 2,
+                    sandbox_path: Vec::new(),
+                    saved_state: Vec::new(),
+                },
+            ));
+        }
+        guard.next_detach_token = MAX_DETACHED_ENTRIES as u32 + 1;
+        assert_eq!(guard.detached.len(), MAX_DETACHED_ENTRIES);
+    }
+    let mut token = 0_u32;
+    assert!(unsafe {
+        hirari_effect_chain_remove(
+            state,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut token,
+        )
+    });
+    assert_eq!(token, MAX_DETACHED_ENTRIES as u32 + 1);
+    assert_eq!(unsafe { hirari_effect_chain_count(state as *const _) }, 0);
+    {
+        let guard = inner_ref(host_ref);
+        assert_eq!(guard.detached.len(), MAX_DETACHED_ENTRIES);
+        assert_eq!(guard.detached.first().map(|(id, _)| *id), Some(2));
+        assert_eq!(guard.detached.last().map(|(id, _)| *id), Some(token));
+    }
+    // The pruned oldest token (1) no longer restores; the newest does.
+    assert!(!unsafe { hirari_effect_chain_restore(state, 0, 1, false, false) });
+    assert!(unsafe { hirari_effect_chain_restore(state, 0, token, false, false) });
+    assert_eq!(unsafe { hirari_effect_chain_count(state as *const _) }, 1);
+    assert_eq!(
+        unsafe { hirari_effect_chain_node_kind(state as *const _, 0) },
+        2
+    );
     unsafe { hirari_effect_chain_destroy(state) };
 }
 

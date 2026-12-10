@@ -113,10 +113,19 @@ unsafe impl Send for HostInner {}
 /// can still reference are not evicted in the recorded-edit path.
 const MAX_DETACHED_ENTRIES: usize = 1024;
 
-fn prune_detached_locked(inner: &mut HostInner) {
+/// Drains the oldest excess detached entries and returns them for the
+/// caller to drop after releasing the chain lock. Dropping an `Entry`
+/// releases its `Arc<ChainNode>`, which may be the last reference and
+/// run `SandboxNode` teardown (`host.stop()`, a bounded wait) — a worker
+/// call that must never run under the chain lock (the `entry_node`
+/// precedent below). Callers must not drop the returned vec while still
+/// holding the guard.
+fn prune_detached_locked(inner: &mut HostInner) -> Vec<(u32, Entry)> {
     let excess = inner.detached.len().saturating_sub(MAX_DETACHED_ENTRIES);
     if excess > 0 {
-        inner.detached.drain(0..excess);
+        inner.detached.drain(0..excess).collect()
+    } else {
+        Vec::new()
     }
 }
 
@@ -230,12 +239,30 @@ fn slot_path(inner: &HostInner, slot: usize) -> Vec<u8> {
     path
 }
 
-unsafe fn reclaim_locked(host: &EffectChainHost, inner: &mut HostInner) {
+/// Reclaims the runtime snapshot and takes the retired nodes out for the
+/// caller to drop after releasing the chain lock: dropping an
+/// `Arc<ChainNode>` may run `SandboxNode` teardown (bounded `host.stop()`
+/// waits), which must not run under the chain lock. Returns an empty vec
+/// while audio readers are still active (retired nodes are kept).
+unsafe fn reclaim_retired_locked(
+    host: &EffectChainHost,
+    inner: &mut HostInner,
+) -> Vec<Arc<ChainNode>> {
     if unsafe { reader_count(host) } != 0 {
-        return;
+        return Vec::new();
     }
     unsafe { effect_chain::hirari_effect_chain_runtime_reclaim(host.runtime) };
-    inner.retired.clear();
+    std::mem::take(&mut inner.retired)
+}
+
+/// Backwards-compatible reclaim for the FFI entry point in
+/// `effect_chain_host_ffi.rs`, whose caller holds the chain guard across
+/// this call — the retired nodes therefore still drop under the lock on
+/// that path (declared round-18 P3-5 audit; fixing it needs the FFI file
+/// to drop [`reclaim_retired_locked`]'s result after releasing its guard).
+unsafe fn reclaim_locked(host: &EffectChainHost, inner: &mut HostInner) {
+    let retired = unsafe { reclaim_retired_locked(host, inner) };
+    drop(retired);
 }
 
 #[no_mangle]
@@ -497,6 +524,7 @@ pub unsafe extern "C" fn hirari_effect_chain_remove(
     };
     let mut entry;
     let issued;
+    let retired;
     {
         let mut guard = inner_ref(host);
         if index as usize >= guard.entries.len() {
@@ -519,8 +547,11 @@ pub unsafe extern "C" fn hirari_effect_chain_remove(
             publish(host, &guard);
         }
         sync_instrument_count(host, &guard);
-        unsafe { reclaim_locked(host, &mut guard) };
+        retired = unsafe { reclaim_retired_locked(host, &mut guard) };
     }
+    // Retired nodes drop here, outside the chain lock: dropping the last
+    // `Arc<ChainNode>` may run `SandboxNode` teardown (`host.stop()`).
+    drop(retired);
     // The published snapshot no longer references the node, so the
     // state save and stop run outside the chain lock (the `entry_node`
     // precedent: worker calls never run under it). Saving first is the
@@ -532,11 +563,17 @@ pub unsafe extern "C" fn hirari_effect_chain_remove(
             sandbox.stop();
         }
     }
+    let pruned;
     {
         let mut guard = inner_ref(host);
         guard.detached.push((issued, entry));
-        prune_detached_locked(&mut guard);
+        pruned = prune_detached_locked(&mut guard);
     }
+    // Pruned detached entries drop here, after the guard is released:
+    // dropping the last `Arc<ChainNode>` may run `SandboxNode` teardown
+    // (`host.stop()`, a bounded wait), which must not stall paint or
+    // other chain operations behind the chain lock.
+    drop(pruned);
     if !token.is_null() {
         unsafe { token.write(issued) };
     }
