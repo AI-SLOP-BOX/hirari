@@ -28,6 +28,24 @@ impl Default for TimecodeLockPreferences {
     }
 }
 
+impl TimecodeLockPreferences {
+    /// Host-routing preferences when the caller carries no project
+    /// frame rate: the defaults above with auto-detection on. The
+    /// nominal `project_fps: 30` stays as the fallback label, but the
+    /// lock engine adopts the first valid wire rate it sees (24, 25,
+    /// 29 for 29.97 drop-frame, or 30 — see `TimecodeLockEngine::ingest`),
+    /// so a host-configured MTC follower can lock DF/25/24 streams
+    /// instead of rejecting every frame against a hard-coded 30.
+    /// Host path only: per-core/manual defaults remain the strict
+    /// `Default` above.
+    pub fn host_auto_detect() -> Self {
+        Self {
+            auto_detect_frame_rate: true,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimecodeLockEngine {
     pub preferences: TimecodeLockPreferences,
@@ -83,13 +101,44 @@ impl TimecodeLockEngine {
             self.state = SyncLockState::Inhibited;
             return Ok(self.state);
         }
-        if timecode.fps != self.preferences.project_fps {
-            if self.preferences.auto_detect_frame_rate {
-                self.detected_fps = Some(timecode.fps);
-            } else {
-                self.state = SyncLockState::Idle;
-                return Err("incoming timecode frame rate mismatch");
+        if self.preferences.auto_detect_frame_rate {
+            // Adopted-rate semantics: the first valid wire rate
+            // (24/25/29/30) becomes the detected rate this acquisition
+            // locks against, whatever the nominal `project_fps` says.
+            // A later frame at a *different* rate is a source rate
+            // change, never a silent chase: acquisition restarts from
+            // this frame at the new rate (the frame counts as the
+            // first of the new run, so a Locked engine drops to
+            // Acquiring until `lock_frames` consecutive frames at the
+            // new rate arrive). Rates with no MTC wire code are
+            // rejected even here — generic label rates exist for the
+            // manual `Timecode` domain, not for wire lock.
+            match self.detected_fps {
+                None => {
+                    if !valid_sync_fps(timecode.fps) {
+                        self.state = SyncLockState::Idle;
+                        return Err("incoming timecode frame rate mismatch");
+                    }
+                    self.detected_fps = Some(timecode.fps);
+                }
+                Some(detected) if detected == timecode.fps => {}
+                Some(_) => {
+                    if !valid_sync_fps(timecode.fps) {
+                        self.state = SyncLockState::Idle;
+                        self.consecutive_frames = 0;
+                        self.last_frame_index = None;
+                        self.detected_fps = None;
+                        return Err("incoming timecode frame rate mismatch");
+                    }
+                    self.consecutive_frames = 0;
+                    self.last_frame_index = None;
+                    self.missing_frames = 0;
+                    self.detected_fps = Some(timecode.fps);
+                }
             }
+        } else if timecode.fps != self.preferences.project_fps {
+            self.state = SyncLockState::Idle;
+            return Err("incoming timecode frame rate mismatch");
         } else {
             self.detected_fps = Some(timecode.fps);
         }
@@ -156,7 +205,7 @@ impl TimecodeLockEngine {
 }
 
 impl TimecodeLockPreferences {
-    fn validate(self) -> bool {
+    pub fn validate(self) -> bool {
         self.lock_frames > 0
             && self.lock_frames <= 10_000
             && self.drop_out_frames > 0
@@ -248,5 +297,61 @@ impl SyncProjectSettings {
             return Err("settings do not select timecode synchronization");
         }
         TimecodeLockEngine::new(self.timecode)
+    }
+}
+
+#[cfg(test)]
+mod auto_detect_adoption_tests {
+    use super::*;
+
+    fn tc(frames: u8, fps: u8) -> Timecode {
+        Timecode {
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+            frames,
+            fps,
+        }
+    }
+
+    #[test]
+    fn auto_detect_adopts_first_wire_rate_and_rejects_non_wire_rates() {
+        // Host defaults: nominal project 30, auto-detect on, 3-frame lock.
+        let mut engine = TimecodeLockEngine::new(TimecodeLockPreferences {
+            lock_frames: 3,
+            ..TimecodeLockPreferences::host_auto_detect()
+        })
+        .unwrap();
+        // A generic label rate with no wire code never adopts.
+        assert!(engine.ingest(tc(0, 48), 0).is_err());
+        assert_eq!(engine.state, SyncLockState::Idle);
+        assert_eq!(engine.detected_fps, None);
+        // 25 fps adopts on the first frame and locks after 3.
+        assert_eq!(engine.ingest(tc(0, 25), 40).unwrap(), SyncLockState::Acquiring);
+        assert_eq!(engine.detected_fps, Some(25));
+        assert_eq!(engine.ingest(tc(1, 25), 80).unwrap(), SyncLockState::Acquiring);
+        assert_eq!(engine.ingest(tc(2, 25), 120).unwrap(), SyncLockState::Locked);
+        assert!(engine.audit());
+    }
+
+    #[test]
+    fn auto_detect_rate_change_restarts_acquisition_at_the_new_rate() {
+        let mut engine = TimecodeLockEngine::new(TimecodeLockPreferences {
+            lock_frames: 3,
+            ..TimecodeLockPreferences::host_auto_detect()
+        })
+        .unwrap();
+        for frame in 0..3u8 {
+            engine.ingest(tc(frame, 25), u64::from(frame) * 40).unwrap();
+        }
+        assert_eq!(engine.state, SyncLockState::Locked);
+        // Source switches to 30 fps mid-stream: lock drops to
+        // Acquiring (never silently chases the new rate while Locked)
+        // and the new rate is adopted from this frame.
+        assert_eq!(engine.ingest(tc(3, 30), 120).unwrap(), SyncLockState::Acquiring);
+        assert_eq!(engine.detected_fps, Some(30));
+        assert_eq!(engine.ingest(tc(4, 30), 153).unwrap(), SyncLockState::Acquiring);
+        assert_eq!(engine.ingest(tc(5, 30), 186).unwrap(), SyncLockState::Locked);
+        assert!(engine.audit());
     }
 }

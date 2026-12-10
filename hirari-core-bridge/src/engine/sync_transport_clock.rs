@@ -492,6 +492,16 @@ pub struct ExternalSyncSnapshot {
     /// addressed device; otherwise only matching or broadcast MMC
     /// commands are applied.
     pub mmc_device_id: u8,
+    /// Configured nominal project frame rate from the timecode lock
+    /// preferences (`30` unless the routing layer carried a real
+    /// project rate). With auto-detection on, the rate the follower
+    /// actually locks against is `detected_fps`, not this nominal.
+    pub project_fps: u8,
+    /// Wire rate adopted by the timecode lock engine (auto-detect) or
+    /// matched against `project_fps` (strict), once a frame at that
+    /// rate has been ingested; `None` before any frame or after a
+    /// reconfiguration reset.
+    pub detected_fps: Option<u8>,
 }
 
 /// Engine-ready external position, gated on sync lock. The follower never
@@ -698,6 +708,26 @@ impl ExternalSyncFollower {
         self.last_timecode_us = None;
     }
 
+    /// [`Self::configure_with_mmc_device_id`] plus replacement of the
+    /// timecode lock preferences (lock/dropout frames, inhibit,
+    /// auto-detect, nominal project fps) before the same full reset.
+    /// Invalid preferences fall back to the strict defaults via
+    /// `external_sync_lock_engine`, matching
+    /// [`Self::with_timecode_preferences`]; routing layers that need
+    /// rejection instead of fallback validate before calling (the
+    /// `ui_core_compat` prefs route does).
+    pub fn configure_with_mmc_device_and_timecode_preferences(
+        &mut self,
+        source: SyncSource,
+        protocol: SyncProtocol,
+        enabled: bool,
+        mmc_device_id: u8,
+        preferences: TimecodeLockPreferences,
+    ) {
+        self.timecode_lock = external_sync_lock_engine(preferences);
+        self.configure_with_mmc_device_id(source, protocol, enabled, mmc_device_id);
+    }
+
     fn is_locked(&self) -> bool {
         match self.controller.protocol {
             SyncProtocol::MidiClock => self.clock.locked,
@@ -719,6 +749,8 @@ impl ExternalSyncFollower {
             timecode: self.last_timecode.or(self.controller.timecode),
             clock_ticks: self.ticks,
             mmc_device_id: self.mmc_device_id,
+            project_fps: self.timecode_lock.preferences.project_fps,
+            detected_fps: self.timecode_lock.detected_fps,
         }
     }
 
@@ -1132,16 +1164,32 @@ fn host_external_sync() -> &'static std::sync::Mutex<ExternalSyncFollower> {
     })
 }
 
+/// Host-path counterpart of [`ExternalSyncFollower::from_settings`]:
+/// arms the process-global follower with the caller's timecode lock
+/// preferences (including any real `project_fps`) instead of the
+/// strict defaults. The `ui_core_compat` routing layer passes
+/// `TimecodeLockPreferences::host_auto_detect()` when its caller
+/// carried no settings, so DF (fps=29) and 24/25 fps host streams
+/// lock; a caller that does carry a project rate passes it here
+/// verbatim (strict `project_fps: 30` + a DF stream then honestly
+/// stays unlocked — see the lock engine's mismatch handling).
 pub fn configure_host_external_sync(
     source: SyncSource,
     protocol: SyncProtocol,
     enabled: bool,
     mmc_device_id: u8,
+    preferences: TimecodeLockPreferences,
 ) {
     let mut follower = host_external_sync()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    follower.configure_with_mmc_device_id(source, protocol, enabled, mmc_device_id);
+    follower.configure_with_mmc_device_and_timecode_preferences(
+        source,
+        protocol,
+        enabled,
+        mmc_device_id,
+        preferences,
+    );
 }
 
 /// Untagged host feed (legacy): no origin port, so a `MidiPort`
@@ -1549,7 +1597,7 @@ mod external_sync_feed_tests {
         assert!(!host_external_sync_snapshot().enabled);
         feed_external_sync_from_host(&[0xfa], 0);
         assert_eq!(host_external_sync_snapshot().beat, 0.0);
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f, TimecodeLockPreferences::default());
         feed_external_sync_from_host(&[0xfa], 0);
         for index in 1..=24u64 {
             feed_external_sync_from_host(&[0xf8], index * 20_833);
@@ -1565,7 +1613,7 @@ mod external_sync_feed_tests {
     fn host_wrappers_match_direct_follower_clock_position_and_timeout() {
         let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f, TimecodeLockPreferences::default());
         let mut direct = clock_follower();
         direct.feed(&[0xfa], 0);
         feed_external_sync_from_host(&[0xfa], 0);
@@ -1628,7 +1676,7 @@ mod external_sync_feed_tests {
     fn host_poll_timeout_unlocks_stale_clock_lock_via_wrapper() {
         let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f, TimecodeLockPreferences::default());
         feed_external_sync_from_host(&[0xfa], 0);
         for index in 1..=24u64 {
             feed_external_sync_from_host(&[0xf8], index * 20_833);
@@ -1669,7 +1717,7 @@ mod external_sync_feed_tests {
     fn host_wrappers_match_direct_follower_mtc_position_and_timeout() {
         let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::Mtc, true, 0x7f);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::Mtc, true, 0x7f, TimecodeLockPreferences::default());
         // The host seam configures with default timecode preferences
         // (30 fps project, 16-frame lock), matching a default direct
         // follower.
@@ -2048,7 +2096,7 @@ mod external_sync_feed_tests {
     fn host_sourced_seam_filters_wrong_port_and_stores_mmc_device() {
         let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
-        configure_host_external_sync(SyncSource::MidiPort(2), SyncProtocol::MidiClock, true, 7);
+        configure_host_external_sync(SyncSource::MidiPort(2), SyncProtocol::MidiClock, true, 7, TimecodeLockPreferences::default());
         assert_eq!(host_external_sync_snapshot().mmc_device_id, 7);
         // Port 1 through the sourced seam: no start, no lock, no ticks.
         feed_external_sync_from_host_sourced(&[0xfa], 0, Some(1));
@@ -2070,6 +2118,173 @@ mod external_sync_feed_tests {
         let matching_stop = encode_mmc(7, MmcCommand::Stop).unwrap();
         feed_external_sync_from_host(&matching_stop, 620_000);
         assert!(!host_external_sync_snapshot().running);
+        reset_host_external_sync();
+    }
+
+    fn feed_host_mtc_tc(tc: Timecode, start_us: u64) {
+        for part in 0..8u8 {
+            let data = tc.mtc_quarter_frame(part).unwrap();
+            feed_external_sync_from_host(&[0xf1, data], start_us + u64::from(part) * 1_000);
+        }
+    }
+
+    #[test]
+    fn host_configure_seam_locks_drop_frame_stream_via_auto_detect() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        // The host fallback route (no project rate carried by the
+        // caller): nominal 30, auto-detect on. A DF wire stream
+        // (fps=29) must lock against adopted 29, unlike the old
+        // strict-default seam which rejected every DF frame.
+        configure_host_external_sync(
+            SyncSource::MidiPort(1),
+            SyncProtocol::Mtc,
+            true,
+            0x7f,
+            TimecodeLockPreferences {
+                lock_frames: 3,
+                ..TimecodeLockPreferences::host_auto_detect()
+            },
+        );
+        let labels: [(u8, u8, u8); 5] = [(0, 59, 27), (0, 59, 28), (0, 59, 29), (1, 0, 2), (1, 0, 3)];
+        let mut boundary_position: Option<u64> = None;
+        for (index, (minutes, seconds, frames)) in labels.iter().enumerate() {
+            let tc = Timecode {
+                hours: 0,
+                minutes: *minutes,
+                seconds: *seconds,
+                frames: *frames,
+                fps: 29,
+            };
+            feed_host_mtc_tc(tc, 1_000_000 + index as u64 * 40_000);
+            let snapshot = host_external_sync_snapshot();
+            assert_eq!(snapshot.project_fps, 30, "nominal default stands");
+            assert_eq!(snapshot.detected_fps, Some(29), "frame {index}");
+            if index >= 2 {
+                assert!(snapshot.locked && snapshot.running, "frame {index}: {snapshot:?}");
+            } else {
+                assert!(!snapshot.locked, "frame {index} below 3-frame lock");
+            }
+            if index == 2 {
+                boundary_position = Some(
+                    host_transport_position(48_000.0, 120.0).unwrap().samples,
+                );
+            }
+            if index == 3 {
+                let after = host_transport_position(48_000.0, 120.0).unwrap();
+                let delta = after.samples - boundary_position.unwrap();
+                assert!((1600..=1603).contains(&delta), "DF boundary delta {delta}");
+                assert_eq!(after.timecode, Some(tc));
+            }
+        }
+        reset_host_external_sync();
+    }
+
+    #[test]
+    fn host_configure_seam_locks_24_and_25fps_streams_via_auto_detect() {
+        let _guard = crate::tests::native_engine_test_guard();
+        for fps in [24u8, 25u8] {
+            reset_host_external_sync();
+            configure_host_external_sync(
+                SyncSource::MidiPort(1),
+                SyncProtocol::Mtc,
+                true,
+                0x7f,
+                TimecodeLockPreferences {
+                    lock_frames: 3,
+                    ..TimecodeLockPreferences::host_auto_detect()
+                },
+            );
+            for index in 0..3u64 {
+                let tc = Timecode::from_frame_index(100 + index, fps).unwrap();
+                feed_host_mtc_tc(tc, 2_000_000 + index * 40_000);
+            }
+            let snapshot = host_external_sync_snapshot();
+            assert!(snapshot.enabled && snapshot.running && snapshot.locked, "fps {fps}: {snapshot:?}");
+            assert_eq!(snapshot.detected_fps, Some(fps), "fps {fps}");
+            let expected = ((102.0 * 48_000.0) / f64::from(fps)).round() as u64;
+            assert_eq!(
+                host_transport_position(48_000.0, 120.0).unwrap().samples,
+                expected,
+                "fps {fps}"
+            );
+        }
+        reset_host_external_sync();
+    }
+
+    #[test]
+    fn host_configure_seam_strict_30_rejects_drop_frame_honestly() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        // Declared design for explicit preferences: strict
+        // project_fps=30 + auto-detect off (a caller that really did
+        // carry a 30 fps project) + a DF stream => honest idle, never
+        // a false lock; the assembled timecode is still tracked.
+        configure_host_external_sync(
+            SyncSource::MidiPort(1),
+            SyncProtocol::Mtc,
+            true,
+            0x7f,
+            TimecodeLockPreferences {
+                lock_frames: 3,
+                ..TimecodeLockPreferences::default()
+            },
+        );
+        let mut last_tc = Timecode {
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+            frames: 0,
+            fps: 29,
+        };
+        for index in 0..5u64 {
+            last_tc = Timecode::from_frame_index(1_795 + index, 29).unwrap();
+            feed_host_mtc_tc(last_tc, 3_000_000 + index * 40_000);
+        }
+        let snapshot = host_external_sync_snapshot();
+        assert!(snapshot.enabled && !snapshot.locked, "DF vs strict 30: {snapshot:?}");
+        assert_eq!(snapshot.project_fps, 30);
+        assert_eq!(snapshot.detected_fps, None);
+        assert_eq!(snapshot.timecode, Some(last_tc));
+        assert_eq!(host_transport_position(48_000.0, 120.0), None);
+        // The same follower locks a genuine 30 fps stream, so the
+        // idle above is rate honesty, not a broken seam.
+        for index in 0..3u64 {
+            let tc = Timecode::from_frame_index(900 + index, 30).unwrap();
+            feed_host_mtc_tc(tc, 4_000_000 + index * 33_333);
+        }
+        let snapshot = host_external_sync_snapshot();
+        assert!(snapshot.locked && snapshot.running, "{snapshot:?}");
+        assert_eq!(snapshot.detected_fps, Some(30));
+        reset_host_external_sync();
+    }
+
+    #[test]
+    fn host_configure_seam_explicit_29_preferences_lock_drop_frame() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        // Preferred plumbing: preferences carrying a real project
+        // rate route through the seam verbatim and lock DF strictly.
+        configure_host_external_sync(
+            SyncSource::MidiPort(1),
+            SyncProtocol::Mtc,
+            true,
+            0x7f,
+            TimecodeLockPreferences {
+                lock_frames: 3,
+                project_fps: 29,
+                ..TimecodeLockPreferences::default()
+            },
+        );
+        for index in 0..3u64 {
+            let tc = Timecode::from_frame_index(1_798 + index, 29).unwrap();
+            feed_host_mtc_tc(tc, 5_000_000 + index * 40_000);
+        }
+        let snapshot = host_external_sync_snapshot();
+        assert!(snapshot.locked && snapshot.running, "{snapshot:?}");
+        assert_eq!(snapshot.project_fps, 29);
+        assert_eq!(snapshot.detected_fps, Some(29));
+        assert!(host_transport_position(48_000.0, 120.0).is_some());
         reset_host_external_sync();
     }
 }

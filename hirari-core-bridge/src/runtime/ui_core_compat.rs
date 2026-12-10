@@ -15,6 +15,83 @@ fn host_sync_monotonic_us() -> u64 {
     crate::sync_transport::host_monotonic_now_us()
 }
 
+/// Parses additive host-sync timecode preferences for the prefs-aware
+/// configure route. Accepts either a flat fragment
+/// (`{"project_fps":29,"auto_detect":false,"lock_frames":3}`; field
+/// names are the `TimecodeLockPreferences` serialization names, with
+/// `auto_detect` as a short alias) or a full `SyncProjectSettings`
+/// JSON document, whose nested `timecode` object is used. A
+/// top-level `mmc_device_id` (the full document's field, or the same
+/// key on a flat fragment) is returned alongside; absent means the
+/// broadcast id `0x7f`, the pre-filter accept-any behavior the legacy
+/// route has always implied. Absent input and absent fields fall back
+/// to [`TimecodeLockPreferences::host_auto_detect`] — the same values
+/// the legacy protocol/source/enabled route has always implied,
+/// except auto-detection, which is the round-20 host-follower fix:
+/// the AUDIO card carries no project rate and `SyncProjectSettings`
+/// is not stored by any production path, so the existing route has
+/// no fps to thread and the host follower must adopt the wire rate.
+/// Explicit preferences are honored verbatim (strict 30 + DF stays
+/// honestly unlocked). Malformed JSON, wrong field types, and values
+/// failing `TimecodeLockPreferences::validate` are errors; unknown
+/// keys are ignored for forward compatibility.
+fn parse_host_sync_preferences(
+    preferences_json: Option<&str>,
+) -> Result<(crate::sync_transport::TimecodeLockPreferences, u8), &'static str> {
+    type Prefs = crate::sync_transport::TimecodeLockPreferences;
+    let Some(raw) = preferences_json.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok((Prefs::host_auto_detect(), 0x7f));
+    };
+    if raw == "null" {
+        return Ok((Prefs::host_auto_detect(), 0x7f));
+    }
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| "invalid")?;
+    let object = value.as_object().ok_or("invalid")?;
+    let fields = match object.get("timecode") {
+        Some(nested) => nested.as_object().ok_or("invalid")?,
+        None => object,
+    };
+    let mut prefs = Prefs::host_auto_detect();
+    let uint_field = |name: &str| -> Result<Option<u64>, &'static str> {
+        match fields.get(name) {
+            None => Ok(None),
+            Some(field) => field.as_u64().map(Some).ok_or("invalid"),
+        }
+    };
+    if let Some(project_fps) = uint_field("project_fps")? {
+        prefs.project_fps = u8::try_from(project_fps).map_err(|_| "invalid")?;
+    }
+    if let Some(lock_frames) = uint_field("lock_frames")? {
+        prefs.lock_frames = u16::try_from(lock_frames).map_err(|_| "invalid")?;
+    }
+    if let Some(drop_out_frames) = uint_field("drop_out_frames")? {
+        prefs.drop_out_frames = u16::try_from(drop_out_frames).map_err(|_| "invalid")?;
+    }
+    if let Some(inhibit_restart_ms) = uint_field("inhibit_restart_ms")? {
+        prefs.inhibit_restart_ms = u32::try_from(inhibit_restart_ms).map_err(|_| "invalid")?;
+    }
+    for name in ["auto_detect_frame_rate", "auto_detect"] {
+        if let Some(field) = fields.get(name) {
+            prefs.auto_detect_frame_rate = field.as_bool().ok_or("invalid")?;
+        }
+    }
+    let mmc_device_id = match object.get("mmc_device_id") {
+        None => 0x7f,
+        Some(field) => {
+            let id = u8::try_from(field.as_u64().ok_or("invalid")?).map_err(|_| "invalid")?;
+            if id > 0x7f {
+                return Err("invalid");
+            }
+            id
+        }
+    };
+    if prefs.validate() {
+        Ok((prefs, mmc_device_id))
+    } else {
+        Err("invalid")
+    }
+}
+
 impl HirariCore {
     /// File extension for a queued codec's published output. WAV keeps
     /// today's `.wav`; AAC publishes an MP4/m4a container (`.m4a`),
@@ -982,11 +1059,95 @@ impl HirariCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         serde_json::json!({"ok":true,"enabled":sync.enabled,"protocol":format!("{:?}", sync.protocol),"source":format!("{:?}", sync.source),"running":sync.running,"beat":sync.beat,"timecode":sync.timecode}).to_string()
     }
+    /// Legacy external-sync configure route (the AUDIO card passes
+    /// protocol/source/enabled only). Routes to the host follower
+    /// with host auto-detect preferences: no project rate is carried
+    /// on this route, so the follower adopts the first valid wire
+    /// rate (24/25/29/30) instead of rejecting non-30 streams.
+    /// Production callers that persist sync settings should use
+    /// [`Self::configure_external_sync_with_prefs_json`] (or the
+    /// settings-document route below) so stored preferences —
+    /// including a real `project_fps` and `mmc_device_id` — thread
+    /// through instead of this auto-detect fallback.
     pub fn configure_external_sync_json(
         &self,
         protocol: &str,
         source: &str,
         enabled: bool,
+    ) -> String {
+        self.configure_external_sync_with_prefs_inner(
+            protocol,
+            source,
+            enabled,
+            crate::sync_transport::TimecodeLockPreferences::host_auto_detect(),
+            0x7f,
+        )
+    }
+
+    /// Preferences-aware variant of
+    /// [`Self::configure_external_sync_json`]: `preferences_json` is
+    /// parsed additively by `parse_host_sync_preferences` (flat
+    /// fragment or a `SyncProjectSettings` document; `None`/absent
+    /// fields = the legacy host auto-detect defaults above). Invalid
+    /// preferences reject before either the per-core sync state or
+    /// the host follower is touched. Explicit strict preferences
+    /// (e.g. `project_fps: 30` with auto-detect off) keep their
+    /// meaning: a mismatched stream stays honestly unlocked.
+    pub fn configure_external_sync_with_prefs_json(
+        &self,
+        protocol: &str,
+        source: &str,
+        enabled: bool,
+        preferences_json: Option<&str>,
+    ) -> String {
+        match parse_host_sync_preferences(preferences_json) {
+            Ok((preferences, mmc_device_id)) => self.configure_external_sync_with_prefs_inner(
+                protocol,
+                source,
+                enabled,
+                preferences,
+                mmc_device_id,
+            ),
+            Err(_) => r#"{"ok":false,"code":"invalid_sync_preferences","retryable":false}"#.into(),
+        }
+    }
+
+    /// Settings-document configure route: parses a full
+    /// `SyncProjectSettings` JSON document (the shape the AUDIO
+    /// card persists in the shared UI preferences file and restores
+    /// at startup) and routes its source/protocol/enabled, nested
+    /// timecode preferences, and `mmc_device_id` to both the
+    /// per-core sync state and the process-global host follower.
+    /// A malformed or invalid document rejects with
+    /// `invalid_sync_preferences` before either side is touched;
+    /// absent/corrupt stored settings never reach this route (the
+    /// caller falls back to the legacy auto-detect route).
+    pub fn configure_external_sync_from_settings_json(&self, settings_json: &str) -> String {
+        let settings = match crate::sync_transport::SyncProjectSettings::from_json(
+            settings_json.trim(),
+        ) {
+            Ok(settings) => settings,
+            Err(_) => {
+                return r#"{"ok":false,"code":"invalid_sync_preferences","retryable":false}"#
+                    .into()
+            }
+        };
+        self.configure_external_sync_with_enums_inner(
+            settings.source,
+            settings.protocol,
+            settings.enabled,
+            settings.timecode,
+            settings.mmc_device_id,
+        )
+    }
+
+    fn configure_external_sync_with_prefs_inner(
+        &self,
+        protocol: &str,
+        source: &str,
+        enabled: bool,
+        preferences: crate::sync_transport::TimecodeLockPreferences,
+        mmc_device_id: u8,
     ) -> String {
         let protocol = match protocol.trim().to_ascii_lowercase().as_str() {
             "midi" | "midi_clock" | "midiclock" => crate::sync_transport::SyncProtocol::MidiClock,
@@ -1037,6 +1198,23 @@ impl HirariCore {
             }
             _ => return r#"{"ok":false,"code":"invalid_sync_source","retryable":false}"#.into(),
         };
+        self.configure_external_sync_with_enums_inner(
+            source,
+            protocol,
+            enabled,
+            preferences,
+            mmc_device_id,
+        )
+    }
+
+    fn configure_external_sync_with_enums_inner(
+        &self,
+        source: crate::sync_transport::SyncSource,
+        protocol: crate::sync_transport::SyncProtocol,
+        enabled: bool,
+        preferences: crate::sync_transport::TimecodeLockPreferences,
+        mmc_device_id: u8,
+    ) -> String {
         let mut sync = self
             .external_sync
             .lock()
@@ -1055,22 +1233,27 @@ impl HirariCore {
         // parsed source/protocol enums, disabling resets it to the
         // disabled default so no stale lock or beat survives.
         if enabled {
-            // This JSON routing carries no MMC device id (the UI
-            // cyclers pass protocol/source/enabled only), and
-            // `SyncProjectSettings` constructions default
-            // `mmc_device_id` to broadcast `0x7f`, so route the
-            // broadcast/any id: the host follower then accepts
-            // broadcast and any addressed MMC (the pre-filter
-            // behavior) until a device-specific entry point threads
-            // a real id through `configure_host_external_sync`.
-            crate::sync_transport::configure_host_external_sync(source, protocol, true, 0x7f);
+            // Route the MMC device id this entry point resolved:
+            // the stored `SyncProjectSettings` id on the settings /
+            // prefs-aware routes, broadcast `0x7f` (accept-any, the
+            // pre-filter behavior) on the legacy route that carries
+            // no id. The lock preferences routed alongside are
+            // likewise the resolved values: explicit stored prefs,
+            // or host auto-detect on the legacy route.
+            crate::sync_transport::configure_host_external_sync(
+                source,
+                protocol,
+                true,
+                mmc_device_id,
+                preferences,
+            );
         } else {
             crate::sync_transport::reset_host_external_sync();
         }
         // A fresh configuration starts a fresh chase edge: the next
         // locked+running observation may auto-start once.
         HOST_SYNC_WAS_CHASEABLE.store(false, std::sync::atomic::Ordering::SeqCst);
-        serde_json::json!({"ok":true,"enabled":sync.enabled,"protocol":format!("{:?}", sync.protocol),"source":format!("{:?}", sync.source),"running":sync.running}).to_string()
+        serde_json::json!({"ok":true,"enabled":sync.enabled,"protocol":format!("{:?}", sync.protocol),"source":format!("{:?}", sync.source),"running":sync.running,"project_fps":preferences.project_fps,"auto_detect_frame_rate":preferences.auto_detect_frame_rate,"mmc_device_id":mmc_device_id}).to_string()
     }
     pub fn external_sync_mmc_json(&self, bytes: &[u8]) -> String {
         let Some(command) = crate::sync_transport::decode_mmc(bytes) else {
@@ -2121,5 +2304,279 @@ mod host_external_sync_activation_tests {
         assert!(!core.apply_host_external_sync_poll());
         assert_eq!(core.get_playhead(), 1_234);
         assert_eq!(configure(&core, "midi_clock", "midi:1", false)["ok"], true);
+    }
+
+    fn feed_host_timecode_frames(tc: crate::sync_transport::Timecode, start_us: u64) {
+        for part in 0..8u8 {
+            let data = tc.mtc_quarter_frame(part).unwrap();
+            crate::sync_transport::feed_external_sync_from_host(
+                &[0xf1, data],
+                start_us + u64::from(part) * 1_000,
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_configure_route_locks_drop_frame_and_chases_it() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        // The AUDIO-card route carries no project fps: host
+        // auto-detect must adopt the DF wire rate (29) instead of
+        // rejecting every frame against the old strict 30 default.
+        let configured = configure(&core, "mtc", "midi:1", true);
+        assert_eq!(configured["ok"], true, "configure: {configured}");
+        assert_eq!(configured["auto_detect_frame_rate"], true);
+        let sample_rate = core.get_sample_rate();
+        assert!(sample_rate.is_finite() && sample_rate > 0.0);
+        core.set_playhead(777);
+        // 16 consecutive DF frames (the default lock count) across
+        // the 00:00:59;29 -> 00:01:00;02 boundary.
+        let base = host_sync_monotonic_us().saturating_sub(800_000);
+        let mut last_tc = crate::sync_transport::Timecode {
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+            frames: 0,
+            fps: 29,
+        };
+        for index in 0..16u64 {
+            last_tc = crate::sync_transport::Timecode::from_frame_index(1_790 + index, 29).unwrap();
+            feed_host_timecode_frames(last_tc, base + index * 33_333);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.enabled && snapshot.running && snapshot.locked, "DF via legacy route: {snapshot:?}");
+        assert_eq!(snapshot.detected_fps, Some(29));
+        assert_eq!(snapshot.timecode, Some(last_tc));
+        assert!(core.apply_host_external_sync_poll());
+        let expected = (last_tc.frame_index() as f64 * sample_rate / last_tc.effective_frame_rate()).round();
+        assert!(
+            (core.get_playhead() as f64 - expected).abs() <= 1.0,
+            "playhead {} expected ~{expected} (29.97 DF)",
+            core.get_playhead()
+        );
+        assert_eq!(configure(&core, "mtc", "midi:1", false)["ok"], true);
+    }
+
+    #[test]
+    fn legacy_configure_route_locks_25fps_stream() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        assert_eq!(configure(&core, "mtc", "midi:1", true)["ok"], true);
+        let base = host_sync_monotonic_us().saturating_sub(800_000);
+        for index in 0..16u64 {
+            let tc = crate::sync_transport::Timecode::from_frame_index(200 + index, 25).unwrap();
+            feed_host_timecode_frames(tc, base + index * 40_000);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.locked && snapshot.running, "25fps via legacy route: {snapshot:?}");
+        assert_eq!(snapshot.detected_fps, Some(25));
+        let position = crate::sync_transport::host_transport_position(48_000.0, 120.0).unwrap();
+        assert_eq!(position.samples, (215.0f64 * 48_000.0 / 25.0).round() as u64);
+        assert_eq!(configure(&core, "mtc", "midi:1", false)["ok"], true);
+    }
+
+    #[test]
+    fn prefs_route_strict_30_honestly_idles_on_drop_frame_and_explicit_29_locks() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        let configure_prefs = |protocol: &str, prefs: &str| -> serde_json::Value {
+            serde_json::from_str(
+                &core.configure_external_sync_with_prefs_json(protocol, "midi:1", true, Some(prefs)),
+            )
+            .expect("sync preferences JSON")
+        };
+        // Explicit strict preferences are honored verbatim: a DF
+        // stream against project_fps=30 with auto-detect off never
+        // locks (declared mismatch behavior), though assembly and
+        // the snapshot still track the stream.
+        let configured =
+            configure_prefs("mtc", r#"{"project_fps":30,"auto_detect_frame_rate":false,"lock_frames":3}"#);
+        assert_eq!(configured["ok"], true, "strict configure: {configured}");
+        assert_eq!(configured["project_fps"], 30);
+        assert_eq!(configured["auto_detect_frame_rate"], false);
+        let base = host_sync_monotonic_us().saturating_sub(800_000);
+        let mut last_tc = crate::sync_transport::Timecode {
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+            frames: 0,
+            fps: 29,
+        };
+        for index in 0..5u64 {
+            last_tc = crate::sync_transport::Timecode::from_frame_index(1_798 + index, 29).unwrap();
+            feed_host_timecode_frames(last_tc, base + index * 40_000);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.enabled && !snapshot.locked, "DF vs strict 30: {snapshot:?}");
+        assert_eq!(snapshot.project_fps, 30);
+        assert_eq!(snapshot.detected_fps, None);
+        assert_eq!(snapshot.timecode, Some(last_tc));
+        assert_eq!(crate::sync_transport::host_transport_position(48_000.0, 120.0), None);
+        // The same DF stream locks once the carried project rate
+        // matches it (preferred plumbing path).
+        let configured =
+            configure_prefs("mtc", r#"{"project_fps":29,"auto_detect":false,"lock_frames":3}"#);
+        assert_eq!(configured["ok"], true, "explicit-29 configure: {configured}");
+        assert_eq!(configured["project_fps"], 29);
+        for index in 0..3u64 {
+            let tc = crate::sync_transport::Timecode::from_frame_index(1_798 + index, 29).unwrap();
+            feed_host_timecode_frames(tc, base + 500_000 + index * 40_000);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.locked && snapshot.running, "DF vs explicit 29: {snapshot:?}");
+        assert_eq!(snapshot.project_fps, 29);
+        assert_eq!(snapshot.detected_fps, Some(29));
+        // A full SyncProjectSettings document routes through its
+        // nested timecode prefs.
+        let settings = crate::sync_transport::SyncProjectSettings {
+            source: SyncSource::MidiPort(1),
+            protocol: SyncProtocol::Mtc,
+            enabled: true,
+            timecode: crate::sync_transport::TimecodeLockPreferences {
+                lock_frames: 2,
+                drop_out_frames: 10,
+                inhibit_restart_ms: 500,
+                auto_detect_frame_rate: false,
+                project_fps: 25,
+            },
+            midi_clock: crate::sync_transport::MidiClockPreferences {
+                follows_project_position: false,
+                always_send_start: false,
+                send_clock_in_stop: false,
+            },
+            midi_destinations: vec![],
+            mmc_device_id: 0x7f,
+        };
+        let settings_json = settings.to_json().unwrap();
+        let configured: serde_json::Value = serde_json::from_str(
+            &core.configure_external_sync_with_prefs_json("mtc", "midi:1", true, Some(&settings_json)),
+        )
+        .unwrap();
+        assert_eq!(configured["ok"], true, "settings-doc configure: {configured}");
+        assert_eq!(configured["project_fps"], 25);
+        for index in 0..2u64 {
+            let tc = crate::sync_transport::Timecode::from_frame_index(50 + index, 25).unwrap();
+            feed_host_timecode_frames(tc, base + 900_000 + index * 40_000);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.locked, "25fps vs settings-doc 25: {snapshot:?}");
+        assert_eq!(snapshot.project_fps, 25);
+        assert_eq!(configure(&core, "mtc", "midi:1", false)["ok"], true);
+    }
+
+    #[test]
+    fn prefs_route_rejects_invalid_preferences_without_touching_host_follower() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        assert_eq!(configure(&core, "mtc", "midi:1", true)["ok"], true);
+        let before = host_snapshot();
+        for prefs in [
+            r#"{"project_fps":26}"#,
+            r#"{"project_fps":"29"}"#,
+            r#"{"lock_frames":0}"#,
+            r#"{"auto_detect_frame_rate":"yes"}"#,
+            "{not json",
+            r#"{"timecode":{"project_fps":99}}"#,
+        ] {
+            let rejected: serde_json::Value = serde_json::from_str(
+                &core.configure_external_sync_with_prefs_json("mtc", "midi:2", true, Some(prefs)),
+            )
+            .unwrap();
+            assert_eq!(rejected["ok"], false, "prefs {prefs}: {rejected}");
+            assert_eq!(rejected["code"], "invalid_sync_preferences", "prefs {prefs}");
+            assert_eq!(host_snapshot(), before, "host follower untouched by {prefs}");
+        }
+        // Absent/empty preferences are the legacy host auto-detect route.
+        let configured: serde_json::Value = serde_json::from_str(
+            &core.configure_external_sync_with_prefs_json("mtc", "midi:1", true, None),
+        )
+        .unwrap();
+        assert_eq!(configured["ok"], true, "None prefs: {configured}");
+        assert_eq!(configured["auto_detect_frame_rate"], true);
+        assert_eq!(configure(&core, "mtc", "midi:1", false)["ok"], true);
+    }
+
+    #[test]
+    fn stored_settings_route_threads_project_fps_and_mmc_to_host_follower() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        // The persisted production shape: a full
+        // `SyncProjectSettings` document with a real project rate
+        // (29 = 29.97 DF, strict) and a device-specific MMC id.
+        let stored = crate::sync_transport::SyncProjectSettings {
+            source: SyncSource::MidiPort(1),
+            protocol: SyncProtocol::Mtc,
+            enabled: true,
+            timecode: crate::sync_transport::TimecodeLockPreferences {
+                lock_frames: 3,
+                drop_out_frames: 10,
+                inhibit_restart_ms: 500,
+                auto_detect_frame_rate: false,
+                project_fps: 29,
+            },
+            midi_clock: crate::sync_transport::MidiClockPreferences {
+                follows_project_position: false,
+                always_send_start: false,
+                send_clock_in_stop: false,
+            },
+            midi_destinations: vec![],
+            mmc_device_id: 7,
+        };
+        let configured: serde_json::Value = serde_json::from_str(
+            &core.configure_external_sync_from_settings_json(&stored.to_json().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(configured["ok"], true, "stored settings: {configured}");
+        assert_eq!(configured["project_fps"], 29);
+        assert_eq!(configured["auto_detect_frame_rate"], false);
+        assert_eq!(configured["mmc_device_id"], 7);
+        let snapshot = host_snapshot();
+        assert_eq!(snapshot.project_fps, 29, "stored fps reaches follower: {snapshot:?}");
+        assert_eq!(snapshot.mmc_device_id, 7, "stored MMC id reaches follower");
+        // The stored strict-29 prefs lock the DF wire stream (the
+        // load -> configure production path replacing auto-detect).
+        let base = host_sync_monotonic_us().saturating_sub(800_000);
+        for index in 0..3u64 {
+            let tc = crate::sync_transport::Timecode::from_frame_index(1_798 + index, 29).unwrap();
+            feed_host_timecode_frames(tc, base + index * 40_000);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.locked && snapshot.running, "DF vs stored 29: {snapshot:?}");
+        assert_eq!(snapshot.detected_fps, Some(29));
+        // Invalid stored documents reject before either side moves.
+        let before = host_snapshot();
+        let mut poisoned: serde_json::Value =
+            serde_json::from_str(&stored.to_json().unwrap()).unwrap();
+        poisoned["mmc_device_id"] = serde_json::json!(0x80);
+        for document in [
+            "{not json".to_owned(),
+            poisoned.to_string(),
+        ] {
+            let rejected: serde_json::Value = serde_json::from_str(
+                &core.configure_external_sync_from_settings_json(&document),
+            )
+            .unwrap();
+            assert_eq!(rejected["ok"], false, "document {document}: {rejected}");
+            assert_eq!(rejected["code"], "invalid_sync_preferences");
+            assert_eq!(host_snapshot(), before, "host follower untouched");
+        }
+        // A flat prefs fragment carrying `mmc_device_id` threads it too.
+        let configured: serde_json::Value = serde_json::from_str(
+            &core.configure_external_sync_with_prefs_json(
+                "mtc",
+                "midi:1",
+                true,
+                Some(r#"{"project_fps":29,"auto_detect":false,"lock_frames":3,"mmc_device_id":9}"#),
+            ),
+        )
+        .unwrap();
+        assert_eq!(configured["ok"], true, "flat fragment: {configured}");
+        assert_eq!(host_snapshot().mmc_device_id, 9);
+        assert_eq!(configure(&core, "mtc", "midi:1", false)["ok"], true);
     }
 }
