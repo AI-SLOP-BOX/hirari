@@ -396,6 +396,8 @@ impl HirariCore {
         register_relinked_plugin_identity(
             &entry,
             &candidate,
+            &candidate_binary_hash,
+            match_kind,
             catalog_vendor,
             catalog_version,
             |probe_path| {
@@ -1031,14 +1033,16 @@ fn relink_all_result_entry(
 //   build) is refused: the state blob and component identity belong to
 //   the saved format.
 // - vendor: compared only when BOTH sides actually report one. The
-//   placeholder record persists no vendor today (a cross-OS save cannot
-//   know the other OS's descriptor report), and the filesystem-only
-//   catalog scan leaves `vendor` empty (only a worker probe fills it),
-//   so in production relink the vendor component is normally absent on
-//   both sides and simply does not discriminate. Persisting a probed
-//   vendor/version at save time is the follow-up that would enable it;
-//   until then, two same-name+format builds from different vendors are
-//   ambiguous and refused rather than guessed between.
+//   placeholder record persists the stored vendor/version when the
+//   save reported one (legacy saves record none), but the
+//   filesystem-only catalog scan leaves candidate `vendor` empty
+//   (only a worker probe fills it), so in production relink the vendor
+//   component is normally one-sided (stored only) and does not
+//   discriminate: two same-name+format builds from different vendors
+//   stay ambiguous and are refused rather than guessed between. (The
+//   relink registration below must therefore never assert a stored
+//   vendor onto a portable candidate the probe did not verify —
+//   round-23 P2#4.)
 // - version / architecture / bitness: deliberately absent. None is
 //   persisted per placeholder in a form comparable across OSes (the
 //   saved `architecture` is the saving host's, and a different-OS build
@@ -1121,10 +1125,10 @@ fn portable_identity_for_stored_path(
 }
 
 /// [`portable_identity_for_stored_path`] with a caller-known vendor.
-/// Production relink passes `None` (the placeholder persists none); the
-/// vendor-aware form exists so a future vendor-persisting save format
-/// can discriminate same-name plug-ins, and so the refusal rule is
-/// testable with synthetic identities.
+/// Production relink passes the placeholder's persisted vendor
+/// (`entry.vendor`, `None` only for legacy saves that recorded none),
+/// so a reported vendor discriminates same-name candidates whenever
+/// the candidate side reports one too.
 fn portable_identity_for_stored_path_with_vendor(
     stored_path: &str,
     plugin_id: &str,
@@ -1212,6 +1216,17 @@ fn portable_relink_candidate_paths(
     paths
 }
 
+/// Cleans one relink binary hash for equality/binding, mirroring
+/// `clean_plugin_probe_binary_hash` in the contracts crate (trimmed,
+/// lowercased; blank/oversize/control-carrying is absent).
+fn clean_relink_binary_hash(value: &str) -> Option<String> {
+    let text = value.trim();
+    (!text.is_empty()
+        && text.len() <= 256
+        && !text.chars().any(|character| character.is_control()))
+    .then(|| text.to_ascii_lowercase())
+}
+
 /// Registers the descriptor identity (vendor/version) of a successful
 /// relink candidate under the candidate path, so the save-time stamp
 /// (`stamp_plugin_probe_identities`, keyed by bundle path) finds it on
@@ -1225,47 +1240,58 @@ fn portable_relink_candidate_paths(
 /// source) is removed, the stamp lookup for the new path missed, and
 /// the resaved instance carried `vendor: None` — losing the very
 /// discrimination a later cross-OS relink needs (it would then accept
-/// a different-vendor build one-sided). Registration sources, in
-/// preference order:
+/// a different-vendor build one-sided).
 ///
-/// 1. Same path (`candidate == entry.stored_path`, the hash-relink
-///    case): the placeholder's stored vendor/version. The binary is
-///    byte-identical (hash stage) or at the same location, and load
-///    already seeded the registry under the stored path (see the
-///    seeding loop in `restore_project_track_index`), so this
-///    re-registration is idempotent — it only guarantees the exact
-///    candidate-path string is keyed.
-/// 2. Catalog candidate vendor/version, when the catalog row reports
-///    a vendor (the filesystem scan normally leaves it empty; a
-///    probed row carries it, and the matcher has already required
-///    vendor equality whenever both sides reported one).
-/// 3. One-shot `--params` probe of the candidate, via the injected
-///    `probe` (production: `probe_and_register_plugin_metadata`, the
-///    bounded worker probe reused as-is — the ENABLE OUTPUTS
-///    precedent accepts this cost at action time). A probe-reported
-///    vendor is the candidate binary's own descriptor truth and wins.
-/// 4. Fallback carryover: the placeholder's stored vendor, registered
-///    under the candidate path. Declared reasoning: the carried
-///    vendor is the *stored* plug-in's vendor, and registering it
-///    under the candidate path asserts the candidate is that same
-///    vendor — an assertion made by the match decision itself. When
-///    the candidate reported a vendor the matcher already compared
-///    the two; when it reported none it accepted one-sided on
-///    name+format, so the match decision is the only evidence
-///    available, and preserving the stored vendor keeps later
-///    two-sided discrimination possible instead of resaving `None`.
-///    Version is deliberately not carried here: the matcher never
-///    compares version (cross-OS builds differ), so asserting the
-///    stored version for a different-path candidate would claim more
-///    than the match judged. (A probe-reported version already in
-///    the registry is untouched: registration merges.)
+/// Round-23 P2#3+P2#4 (batch 334): the round-21 registration was
+/// hash-blind and its carryover premise was vacuous in production.
+/// The portable matcher never compares vendor (the filesystem scan
+/// leaves candidate vendor empty), so "the match decision asserted
+/// the vendor" asserted nothing: a unique same-name+format
+/// different-vendor candidate whose probe fails (or AU, which
+/// reports no vendor) inherited the stored vendor under the
+/// candidate path bound to the candidate hash, and the resave
+/// persisted the wrong vendor permanently. Symmetrically, the
+/// same-path branch assumed hash-stage byte-identity but also fired
+/// for portable-stage same-path candidates (binary replaced in
+/// place, hash changed): with no newer probe it left the load-seeded
+/// `H_old` binding in place (stamp miss, vendor dropped), and with a
+/// probe already run it legacy-merged placeholder values over the
+/// `H_new`-bound probed truth (stamp hit, stale vendor persisted
+/// onto the new binary). Exact decision table (`byte_identical` =
+/// `match_kind == "binary_hash"` with a non-empty candidate hash
+/// equal to the stored hash — hash equality proves byte-identity;
+/// every registration is hash-bound to `candidate_binary_hash` via
+/// `register_plugin_probe_identity_with_hash`, never the legacy
+/// hash-less form):
 ///
-/// A failing/empty probe (source 3 reporting no vendor) never fails
-/// the relink: registration is best-effort identity bookkeeping after
-/// the committed swap, and source 4 still applies when available.
+/// | # | condition | registration |
+/// |---|---|---|
+/// | 1 | `candidate == entry.stored_path` and byte-identical | placeholder vendor+version, hash-bound; no probe |
+/// | 2 | catalog row reports a vendor | catalog vendor+version, hash-bound; no probe |
+/// | 3 | probe reports a vendor (hash-aware lookup at the candidate path hits) | probed vendor+version win, (re)bound to candidate hash |
+/// | 4 | probe reports no vendor and byte-identical (moved copy found by the hash stage) | stored vendor carried (vendor only), hash-bound |
+/// | 5 | otherwise — portable different-path, or same-path with a replaced binary (hash differs), probe reporting no vendor or unavailable | NO stored-vendor carry: hash-only registration (binds candidate hash; clears stale fields on hash change) — or nothing when the candidate hash is empty |
+///
+/// Row 5 is the P2#4 fix: a portable match judged only name+format
+/// (candidate vendor unreported in production), so it carries no
+/// evidence about the candidate's vendor; asserting the stored
+/// vendor would fabricate identity. Row 4 keeps the carry only
+/// where the hash stage proved byte-identity. A same-path candidate
+/// whose hash differs is NOT row 1: it falls through to rows 2/3/5
+/// exactly like a portable candidate (P2#3). The row-3 lookup is
+/// hash-aware so a load-seeded `H_old` entry at the candidate path
+/// is never mistaken for probe truth, and a probe that already ran
+/// (registered `H_new` truth) is preserved rather than overwritten
+/// by placeholder values. Version is not carried in rows 4/5: the
+/// portable matcher never compares version; row 4's vendor-only
+/// carry preserves the pre-existing hash-stage behavior. A
+/// failing/empty probe never fails the relink: registration is
+/// best-effort identity bookkeeping after the committed swap.
 fn register_relinked_plugin_identity(
     entry: &crate::project::MissingPluginPlaceholder,
     candidate: &str,
+    candidate_binary_hash: &str,
+    match_kind: &str,
     catalog_vendor: &str,
     catalog_version: &str,
     probe: impl FnOnce(&str),
@@ -1273,33 +1299,52 @@ fn register_relinked_plugin_identity(
     let clean = crate::project_contracts::clean_plugin_probe_identity_text;
     let placeholder_vendor = entry.vendor.as_deref().and_then(clean);
     let placeholder_version = clean(&entry.plugin_version).unwrap_or_default();
-    if candidate == entry.stored_path {
-        crate::project_contracts::register_plugin_probe_identity(
+    let candidate_hash = clean_relink_binary_hash(candidate_binary_hash);
+    let stored_hash = clean_relink_binary_hash(&entry.binary_hash);
+    let byte_identical = match_kind == "binary_hash"
+        && candidate_hash.is_some()
+        && candidate_hash == stored_hash;
+    let hash_binding = candidate_hash.as_deref();
+    let register = |vendor: Option<&str>, version: &str| {
+        crate::project_contracts::register_plugin_probe_identity_with_hash(
             candidate,
-            placeholder_vendor.as_deref(),
-            &placeholder_version,
+            vendor,
+            version,
+            hash_binding,
         );
+    };
+    // Row 1: same-path byte-identical (hash equality proves identity).
+    if candidate == entry.stored_path && byte_identical {
+        register(placeholder_vendor.as_deref(), &placeholder_version);
         return;
     }
+    // Row 2: catalog-reported vendor wins without probing.
     if let Some(vendor) = clean(catalog_vendor) {
         let version = clean(catalog_version).unwrap_or_default();
-        crate::project_contracts::register_plugin_probe_identity(
-            candidate,
-            Some(vendor.as_str()),
-            &version,
-        );
+        register(Some(vendor.as_str()), &version);
         return;
     }
+    // Row 3: probe the candidate first; a probe-reported vendor is
+    // the candidate binary's own truth. The lookup is hash-aware so a
+    // stale load-seeded entry bound to the old hash cannot masquerade
+    // as probe truth, and an already-run probe's truth survives.
     probe(candidate);
-    let probed_vendor = crate::project_contracts::plugin_probe_identity_for_path(candidate)
-        .and_then(|identity| identity.vendor);
-    if probed_vendor.is_none() {
-        crate::project_contracts::register_plugin_probe_identity(
-            candidate,
-            placeholder_vendor.as_deref(),
-            "",
-        );
+    if let Some(probed) =
+        crate::project_contracts::plugin_probe_identity_for_path_and_hash(candidate, hash_binding)
+    {
+        if let Some(vendor) = probed.vendor.as_deref() {
+            register(Some(vendor), &probed.version);
+            return;
+        }
     }
+    // Row 4: byte-identical moved copy (hash stage) — carry vendor only.
+    if byte_identical {
+        register(placeholder_vendor.as_deref(), "");
+        return;
+    }
+    // Row 5: no carry. Hash-only binding (or nothing when the
+    // candidate hash is empty, per the contracts no-op rule).
+    register(None, "");
 }
 
 #[cfg(test)]
@@ -1824,17 +1869,24 @@ mod relink_hardening_tests {
     }
 }
 
-// --- Round-21 P2#3: relink identity registration -------------------------
+// --- Round-21 P2#3 / round-23 P2#3+P2#4: relink identity registration ---
 //
 // The engine-touching swap itself stays covered by the roundtrip relink
 // tests (`lib_tests_project_roundtrip.rs`); these tests pin the identity
 // registration seam: a successful relink must key the candidate path in
 // the probe registry so the save-time stamp (placeholder record removed
 // by then) re-emits the vendor onto the new instance instead of resaving
-// `None`. The probe step is injected, so probe success/failure is
-// simulated by registering (or not) exactly what the real
-// `probe_and_register_plugin_metadata` would register. Registry paths
+// `None` — but only a vendor the candidate binary actually verified
+// (catalog/probe) or byte-identity proved. The probe step is injected,
+// so probe success/failure is simulated by registering (or not)
+// exactly what the real `probe_and_register_plugin_metadata` would
+// register: hash-bound to the candidate binary's hash. Registry paths
 // are unique per test (the registry is process-global).
+//
+// Semantics changed in round-23 (batch 334), declared per test below:
+// the round-21 portable-probe-failure carryover test now asserts NO
+// carry (hash-only), and the same-path test is split into
+// byte-identical carry vs replaced-binary no-carry.
 #[cfg(test)]
 mod relink_identity_registration_tests {
     use super::*;
@@ -1864,13 +1916,16 @@ mod relink_identity_registration_tests {
     }
 
     /// The vendor the save-time stamp puts on a derived instance at
-    /// `candidate` with no placeholder record (the post-relink state:
-    /// the placeholder was consumed by the swap).
-    fn stamped_vendor(candidate: &str) -> Option<String> {
+    /// `candidate` carrying `binary_hash`, with no placeholder record
+    /// (the post-relink state: the placeholder was consumed by the
+    /// swap). The hash rides along so the stamp's hash-binding rule
+    /// is exercised exactly as at a real resave.
+    fn stamped_vendor(candidate: &str, binary_hash: &str) -> Option<String> {
         let instance: crate::project_contracts::PluginInstanceContract =
             serde_json::from_str(&format!(
-                r#"{{"instance_id":"track:1:slot:0","track_id":1,"format":"Vst3","bundle_path":{},"plugin_id":"FooSynth"}}"#,
-                serde_json::to_string(candidate).expect("path serializes")
+                r#"{{"instance_id":"track:1:slot:0","track_id":1,"format":"Vst3","bundle_path":{},"plugin_id":"FooSynth","binary_hash":{}}}"#,
+                serde_json::to_string(candidate).expect("path serializes"),
+                serde_json::to_string(binary_hash).expect("hash serializes")
             ))
             .expect("instance parses");
         let mut plugins = vec![instance];
@@ -1879,13 +1934,17 @@ mod relink_identity_registration_tests {
     }
 
     #[test]
-    fn portable_relink_to_a_new_path_stamps_the_stored_vendor_when_the_probe_reports_none() {
-        // Portable relink (candidate path != stored path, catalog row
-        // unreported): the probe runs and reports nothing (failure /
-        // no descriptor identity) — registration falls back to the
-        // placeholder carryover, so the registry keys the NEW path and
-        // the save document instance carries the stored vendor.
-        let candidate = "/hirari-test-r21/portable-vendor-fallback/FooSynth.vst3";
+    fn portable_relink_probe_no_vendor_does_not_carry_the_stored_vendor() {
+        // Round-23 P2#4 test (d) — SEMANTICS CHANGED from round-21:
+        // portable relink (candidate path != stored path, catalog row
+        // unreported, hash differs) whose probe reports no vendor
+        // (failure / AU / unparseable) must NOT carry the stored
+        // vendor under the candidate path. The portable matcher
+        // judged only name+format, so it carries no vendor evidence;
+        // registration is hash-only and the resave stamps `None`
+        // instead of persisting a possibly-wrong vendor.
+        let candidate = "/hirari-test-r23/portable-probe-no-vendor/FooSynth.vst3";
+        let candidate_hash = "22".repeat(32);
         crate::project_contracts::clear_plugin_probe_identity(candidate);
         let entry = placeholder(
             "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
@@ -1893,54 +1952,244 @@ mod relink_identity_registration_tests {
             "2.4.1",
         );
         let probed = Cell::new(false);
-        register_relinked_plugin_identity(&entry, candidate, "", "", |path| {
-            probed.set(true);
-            assert_eq!(path, candidate, "the probe targets the candidate path");
-            // Probe failure: registers nothing, exactly like
-            // `probe_and_register_plugin_metadata` on a failed probe.
-        });
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &candidate_hash,
+            "portable_identity",
+            "",
+            "",
+            |path| {
+                probed.set(true);
+                assert_eq!(path, candidate, "the probe targets the candidate path");
+                // Probe failure/AU: registers no vendor, exactly like
+                // `probe_and_register_plugin_metadata` when the probe
+                // reports no descriptor vendor.
+            },
+        );
         assert!(probed.get(), "a different-path relink with no catalog vendor must probe");
+        let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
+            .expect("the candidate path carries a hash-only registration");
+        assert_eq!(
+            identity.vendor, None,
+            "the stored vendor must not be carried onto an unverified portable candidate"
+        );
+        assert_eq!(identity.version, "");
+        assert_eq!(
+            identity.binary_hash.as_deref(),
+            Some(candidate_hash.as_str()),
+            "the hash-only entry binds the candidate hash"
+        );
+        assert_eq!(
+            stamped_vendor(candidate, &candidate_hash),
+            None,
+            "the save stamp at the new path must emit no vendor"
+        );
+        crate::project_contracts::clear_plugin_probe_identity(candidate);
+    }
+
+    #[test]
+    fn hash_relink_to_a_new_path_carries_the_stored_vendor_when_the_probe_reports_none() {
+        // Decision-table row 4: a byte-identical copy found by the
+        // hash stage at a NEW path — hash equality proves identity,
+        // so the stored vendor (vendor only) may carry even when the
+        // probe reports none (e.g. AU).
+        let candidate = "/hirari-test-r23/hash-moved-carry/FooSynth.vst3";
+        let stored_hash = "ab".repeat(32);
+        crate::project_contracts::clear_plugin_probe_identity(candidate);
+        let entry = placeholder(
+            "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
+            Some("Acme Audio"),
+            "2.4.1",
+        );
+        assert_eq!(entry.binary_hash.as_str(), stored_hash.as_str());
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &stored_hash,
+            "binary_hash",
+            "",
+            "",
+            |_| {},
+        );
         let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
             .expect("the candidate path is registered");
         assert_eq!(identity.vendor.as_deref(), Some("Acme Audio"));
         assert_eq!(
             identity.version, "",
-            "the fallback carries vendor only: the matcher never judged version"
+            "the moved-copy carry is vendor-only: version stays unasserted"
         );
         assert_eq!(
-            stamped_vendor(candidate).as_deref(),
+            identity.binary_hash.as_deref(),
+            Some(stored_hash.as_str())
+        );
+        assert_eq!(
+            stamped_vendor(candidate, &stored_hash).as_deref(),
             Some("Acme Audio"),
-            "the save document instance at the new path must carry the vendor"
+            "byte-identical moved copy stamps the stored vendor"
         );
         crate::project_contracts::clear_plugin_probe_identity(candidate);
     }
 
     #[test]
-    fn hash_relink_at_the_stored_path_registers_the_placeholder_identity_without_probing() {
-        // Same path: load already seeded the registry under the stored
-        // path, and the placeholder identity is re-registered under the
-        // identical candidate string — no probe is paid for.
-        let candidate = "/hirari-test-r21/hash-same-path/FooSynth.vst3";
+    fn same_path_byte_identical_relink_carries_the_placeholder_identity_without_probing() {
+        // Round-23 P2#3 test (b): same path AND candidate hash == stored
+        // hash (hash stage, byte-identical) — the placeholder identity
+        // carries hash-bound and no probe is paid for.
+        let candidate = "/hirari-test-r23/hash-same-path/FooSynth.vst3";
+        let stored_hash = "ab".repeat(32);
         crate::project_contracts::clear_plugin_probe_identity(candidate);
         let entry = placeholder(candidate, Some("Acme Audio"), "2.4.1");
+        assert_eq!(entry.binary_hash.as_str(), stored_hash.as_str());
         let probed = Cell::new(false);
-        register_relinked_plugin_identity(&entry, candidate, "", "", |_| {
-            probed.set(true);
-        });
-        assert!(!probed.get(), "a same-path relink must not probe");
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &stored_hash,
+            "binary_hash",
+            "",
+            "",
+            |_| {
+                probed.set(true);
+            },
+        );
+        assert!(!probed.get(), "a byte-identical same-path relink must not probe");
         let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
             .expect("the candidate path is registered");
         assert_eq!(identity.vendor.as_deref(), Some("Acme Audio"));
         assert_eq!(identity.version, "2.4.1");
-        assert_eq!(stamped_vendor(candidate).as_deref(), Some("Acme Audio"));
+        assert_eq!(
+            identity.binary_hash.as_deref(),
+            Some(stored_hash.as_str()),
+            "the carry is hash-bound to the stored hash"
+        );
+        assert_eq!(
+            stamped_vendor(candidate, &stored_hash).as_deref(),
+            Some("Acme Audio"),
+            "the save stamp hits for the byte-identical binary"
+        );
+        crate::project_contracts::clear_plugin_probe_identity(candidate);
+    }
+
+    #[test]
+    fn same_path_replaced_binary_does_not_carry_the_stale_vendor() {
+        // Round-23 P2#3 test (a): same path but the binary was replaced
+        // in place (candidate hash != stored hash, portable stage) and
+        // the probe reports no vendor. Load seeded the registry under
+        // the stored path bound to the OLD hash with the stored vendor;
+        // registration must not leave that binding alive nor re-assert
+        // the placeholder vendor: the entry becomes hash-only bound to
+        // the new hash and the resave stamp misses (vendor `None`).
+        let candidate = "/hirari-test-r23/same-path-replaced/FooSynth.vst3";
+        let old_hash = "11".repeat(32);
+        let new_hash = "22".repeat(32);
+        crate::project_contracts::clear_plugin_probe_identity(candidate);
+        // Load-seeding simulation (restore_project_track_index): stored
+        // identity bound to the stored (old) hash at the stored path.
+        crate::project_contracts::register_plugin_probe_identity_with_hash(
+            candidate,
+            Some("Acme Audio"),
+            "2.4.1",
+            Some(old_hash.as_str()),
+        );
+        let mut entry = placeholder(candidate, Some("Acme Audio"), "2.4.1");
+        entry.binary_hash = old_hash.clone();
+        let probed = Cell::new(false);
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &new_hash,
+            "portable_identity",
+            "",
+            "",
+            |path| {
+                probed.set(true);
+                assert_eq!(path, candidate);
+                // Probe unavailable/AU: registers no vendor.
+            },
+        );
+        assert!(
+            probed.get(),
+            "a replaced same-path binary is treated like portable: probe before any carry"
+        );
+        let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
+            .expect("a hash-only registration replaces the stale binding");
+        assert_eq!(
+            identity.vendor, None,
+            "the stale placeholder vendor must not survive onto the replaced binary"
+        );
+        assert_eq!(identity.version, "", "the stale version must not survive either");
+        assert_eq!(
+            identity.binary_hash.as_deref(),
+            Some(new_hash.as_str()),
+            "the entry is bound to the candidate (new) hash"
+        );
+        assert_eq!(
+            stamped_vendor(candidate, &new_hash),
+            None,
+            "the resave stamp for the replaced binary emits no vendor"
+        );
+        crate::project_contracts::clear_plugin_probe_identity(candidate);
+    }
+
+    #[test]
+    fn same_path_replaced_binary_keeps_probe_truth_over_placeholder_values() {
+        // Round-23 P2#3 defect (b): the probe already ran (during
+        // insert) and registered the NEW binary's truth bound to the
+        // new hash. Registration must preserve it — the legacy
+        // same-path merge overwrote vendor/version with placeholder
+        // stale values while the binding stayed at the new hash, so
+        // the stamp persisted the OLD vendor onto the new binary.
+        let candidate = "/hirari-test-r23/same-path-probe-truth/FooSynth.vst3";
+        let old_hash = "33".repeat(32);
+        let new_hash = "44".repeat(32);
+        crate::project_contracts::clear_plugin_probe_identity(candidate);
+        // Probe-first simulation: candidate truth bound to new hash.
+        crate::project_contracts::register_plugin_probe_identity_with_hash(
+            candidate,
+            Some("New Works"),
+            "5.0",
+            Some(new_hash.as_str()),
+        );
+        let mut entry = placeholder(candidate, Some("Acme Audio"), "2.4.1");
+        entry.binary_hash = old_hash;
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &new_hash,
+            "portable_identity",
+            "",
+            "",
+            |_| {
+                // Already probed during insert: nothing new reported.
+            },
+        );
+        let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
+            .expect("the candidate path is registered");
+        assert_eq!(
+            identity.vendor.as_deref(),
+            Some("New Works"),
+            "probed truth must win over placeholder stale values"
+        );
+        assert_eq!(identity.version, "5.0");
+        assert_eq!(
+            identity.binary_hash.as_deref(),
+            Some(new_hash.as_str())
+        );
+        assert_eq!(
+            stamped_vendor(candidate, &new_hash).as_deref(),
+            Some("New Works")
+        );
         crate::project_contracts::clear_plugin_probe_identity(candidate);
     }
 
     #[test]
     fn relink_catalog_vendor_wins_without_probing() {
-        // A probed catalog row reporting a vendor is source 2: it is
-        // registered as-is and the probe is not paid for.
-        let candidate = "/hirari-test-r21/catalog-vendor/FooSynth.vst3";
+        // Round-23 test (e): a catalog row reporting a vendor is
+        // decision-table row 2 — registered hash-bound as-is (winning
+        // over the stored vendor) and the probe is not paid for.
+        let candidate = "/hirari-test-r23/catalog-vendor/FooSynth.vst3";
+        let candidate_hash = "55".repeat(32);
         crate::project_contracts::clear_plugin_probe_identity(candidate);
         let entry = placeholder(
             "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
@@ -1948,59 +2197,122 @@ mod relink_identity_registration_tests {
             "2.4.1",
         );
         let probed = Cell::new(false);
-        register_relinked_plugin_identity(&entry, candidate, "Acme Audio", "4.0", |_| {
-            probed.set(true);
-        });
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &candidate_hash,
+            "portable_identity",
+            "Catalog Works",
+            "4.0",
+            |_| {
+                probed.set(true);
+            },
+        );
         assert!(!probed.get(), "a catalog-reported vendor must not be re-probed");
         let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
             .expect("the candidate path is registered");
-        assert_eq!(identity.vendor.as_deref(), Some("Acme Audio"));
+        assert_eq!(
+            identity.vendor.as_deref(),
+            Some("Catalog Works"),
+            "the catalog vendor wins over the stored vendor"
+        );
         assert_eq!(identity.version, "4.0");
+        assert_eq!(
+            identity.binary_hash.as_deref(),
+            Some(candidate_hash.as_str())
+        );
+        assert_eq!(
+            stamped_vendor(candidate, &candidate_hash).as_deref(),
+            Some("Catalog Works")
+        );
         crate::project_contracts::clear_plugin_probe_identity(candidate);
     }
 
     #[test]
     fn relink_probe_reported_vendor_is_the_candidate_truth() {
-        // The probe reports the candidate binary's own vendor: it wins
-        // over the placeholder carryover (registration merges, and the
-        // fallback only fires when no vendor was probed).
-        let candidate = "/hirari-test-r21/probe-vendor/FooSynth.vst3";
+        // Round-23 test (c): decision-table row 3 — the probe reports
+        // the candidate binary's own (different) vendor, hash-bound
+        // exactly as `probe_and_register_plugin_metadata` registers
+        // it: probed wins over the stored vendor, no carry.
+        let candidate = "/hirari-test-r23/probe-vendor/FooSynth.vst3";
+        let candidate_hash = "66".repeat(32);
         crate::project_contracts::clear_plugin_probe_identity(candidate);
         let entry = placeholder(
             "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
             Some("Acme Audio"),
             "2.4.1",
         );
-        register_relinked_plugin_identity(&entry, candidate, "", "", |path| {
-            crate::project_contracts::register_plugin_probe_identity(
-                path,
-                Some("Probed Works"),
-                "3.0",
-            );
-        });
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &candidate_hash,
+            "portable_identity",
+            "",
+            "",
+            |path| {
+                crate::project_contracts::register_plugin_probe_identity_with_hash(
+                    path,
+                    Some("Probed Works"),
+                    "3.0",
+                    Some(candidate_hash.as_str()),
+                );
+            },
+        );
         let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
             .expect("the candidate path is registered");
         assert_eq!(identity.vendor.as_deref(), Some("Probed Works"));
         assert_eq!(identity.version, "3.0");
-        assert_eq!(stamped_vendor(candidate).as_deref(), Some("Probed Works"));
+        assert_eq!(
+            identity.binary_hash.as_deref(),
+            Some(candidate_hash.as_str())
+        );
+        assert_eq!(
+            stamped_vendor(candidate, &candidate_hash).as_deref(),
+            Some("Probed Works")
+        );
         crate::project_contracts::clear_plugin_probe_identity(candidate);
     }
 
     #[test]
-    fn relink_probe_failure_without_a_placeholder_vendor_registers_nothing() {
+    fn relink_probe_failure_without_a_placeholder_vendor_registers_hash_only() {
         // No source reports a vendor: nothing is fabricated (the save
         // keeps the legacy `None`, and the relink itself already
-        // succeeded — registration never fails it).
-        let candidate = "/hirari-test-r21/probe-failure-no-vendor/FooSynth.vst3";
+        // succeeded — registration never fails it). Round-23: with a
+        // candidate hash present the entry is hash-only (binds the
+        // candidate hash, stamps nothing); with no candidate hash it
+        // registers nothing at all.
+        let candidate = "/hirari-test-r23/probe-failure-no-vendor/FooSynth.vst3";
+        let candidate_hash = "77".repeat(32);
         crate::project_contracts::clear_plugin_probe_identity(candidate);
         let entry = placeholder("/Library/Audio/Plug-Ins/VST3/FooSynth.vst3", None, "");
-        register_relinked_plugin_identity(&entry, candidate, "", "", |_| {});
-        assert_eq!(
-            crate::project_contracts::plugin_probe_identity_for_path(candidate),
-            None,
-            "no identity source must leave the candidate unregistered"
+        register_relinked_plugin_identity(
+            &entry,
+            candidate,
+            &candidate_hash,
+            "portable_identity",
+            "",
+            "",
+            |_| {},
         );
-        assert_eq!(stamped_vendor(candidate), None);
+        let identity = crate::project_contracts::plugin_probe_identity_for_path(candidate)
+            .expect("a hash-only registration binds the candidate hash");
+        assert_eq!(identity.vendor, None);
+        assert_eq!(identity.version, "");
+        assert_eq!(
+            identity.binary_hash.as_deref(),
+            Some(candidate_hash.as_str())
+        );
+        assert_eq!(stamped_vendor(candidate, &candidate_hash), None);
         crate::project_contracts::clear_plugin_probe_identity(candidate);
+
+        let unhashed = "/hirari-test-r23/probe-failure-no-hash/FooSynth.vst3";
+        crate::project_contracts::clear_plugin_probe_identity(unhashed);
+        register_relinked_plugin_identity(&entry, unhashed, "", "portable_identity", "", "", |_| {});
+        assert_eq!(
+            crate::project_contracts::plugin_probe_identity_for_path(unhashed),
+            None,
+            "no vendor source and no candidate hash must register nothing"
+        );
+        crate::project_contracts::clear_plugin_probe_identity(unhashed);
     }
 }
