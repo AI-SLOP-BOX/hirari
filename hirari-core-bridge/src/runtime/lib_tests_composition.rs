@@ -862,6 +862,49 @@
     }
 
     #[test]
+    fn chord_upsert_replaces_at_tick_in_one_undo_step() {
+        let _guard = native_engine_test_guard();
+        let core = crate::HirariCore::new().expect("core must initialize");
+
+        // First upsert inserts; a second upsert at the same tick replaces
+        // instead of stacking a duplicate symbol.
+        assert!(core.upsert_chord_event(1920, 60, vec![0, 4, 7], "C"));
+        assert!(core.upsert_chord_event(1920, 62, vec![0, 3, 7], "Dm"));
+        let events: serde_json::Value = serde_json::from_str(&core.chord_track_json()).unwrap();
+        let events = events.as_array().unwrap();
+        assert_eq!(events.len(), 1, "same-tick upsert must replace: {events:?}");
+        assert_eq!(events[0]["name"], "Dm");
+        assert_eq!(events[0]["root"], 62);
+        assert_eq!(events[0]["tick"], 1920);
+
+        // Validation refusals leave the track untouched.
+        assert!(!core.upsert_chord_event(2880, 65, vec![0, 4, 200], "F"));
+        assert!(!core.upsert_chord_event(2880, 65, vec![0, 5, 7], "  "));
+        let events: serde_json::Value = serde_json::from_str(&core.chord_track_json()).unwrap();
+        assert_eq!(events.as_array().unwrap().len(), 1);
+
+        // One undo restores the replaced symbol; redo reapplies the upsert.
+        core.undo();
+        let events: serde_json::Value = serde_json::from_str(&core.chord_track_json()).unwrap();
+        assert_eq!(events.as_array().unwrap().len(), 1);
+        assert_eq!(events[0]["name"], "C", "undo must restore the replaced chord: {events:?}");
+        core.redo();
+        let events: serde_json::Value = serde_json::from_str(&core.chord_track_json()).unwrap();
+        assert_eq!(events[0]["name"], "Dm", "redo must reapply the upsert: {events:?}");
+
+        // A fresh upsert at a new tick appends in tick order.
+        assert!(core.upsert_chord_event(960, 67, vec![0, 4, 7], "G"));
+        let events: serde_json::Value = serde_json::from_str(&core.chord_track_json()).unwrap();
+        let names: Vec<&str> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["G", "Dm"]);
+    }
+
+    #[test]
     fn chord_follow_survives_project_round_trip_and_legacy_documents_stay_false() {
         let _guard = native_engine_test_guard();
         let path = std::env::temp_dir().join(format!(

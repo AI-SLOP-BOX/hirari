@@ -34,6 +34,100 @@ impl HirariAmeApp {
                 View::Text("CHORD LANE".to_owned()),
                 clear_button.into(),
             ]));
+            // Symbol-only add at the playhead: the piano-roll CHORD button
+            // inserts notes alongside its chord event, so authoring a
+            // progression to follow (or correcting one symbol) had no
+            // entry point that left written notes alone. Root/quality
+            // reuse the piano-roll chord states; the upsert replaces any
+            // symbol at the snapped playhead tick in one undo step.
+            const ROOT_NAMES: [&str; 12] = [
+                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+            ];
+            let root_now = self.chord_root.get().min(127);
+            let root_label = format!(
+                "{} {}",
+                ROOT_NAMES[(root_now % 12) as usize],
+                i32::try_from(root_now / 12).unwrap_or(0) - 1
+            );
+            let root_down_state = self.chord_root.clone();
+            let root_down = ButtonView::new("ROOT-")
+                .action_id("chords.root_down")
+                .secondary()
+                .tooltip("Lower the chord root picked for ADD CHORD")
+                .on_press(move |_| {
+                    root_down_state.set(root_down_state.get().saturating_sub(1));
+                });
+            let root_up_state = self.chord_root.clone();
+            let root_up = ButtonView::new("ROOT+")
+                .action_id("chords.root_up")
+                .secondary()
+                .tooltip("Raise the chord root picked for ADD CHORD")
+                .on_press(move |_| {
+                    root_up_state.set((root_up_state.get() + 1).min(127));
+                });
+            let quality_now = self.chord_quality.get();
+            let quality_label = match quality_now {
+                1 => "MIN",
+                2 => "7TH",
+                3 => "SUS",
+                _ => "MAJ",
+            };
+            let quality_state = self.chord_quality.clone();
+            let quality_button = ButtonView::new(quality_label)
+                .action_id("chords.quality")
+                .secondary()
+                .tooltip("Cycle the chord quality picked for ADD CHORD (maj/min/7/sus4)")
+                .on_press(move |_| {
+                    quality_state.set((quality_state.get() + 1) % 4);
+                });
+            let add_core = self.core.clone();
+            let add_feedback = self.transport_feedback.clone();
+            let add_root = self.chord_root.clone();
+            let add_quality = self.chord_quality.clone();
+            let add_playhead = self.playhead_beats.clone();
+            let add_snap = self.arrange_snap_division.clone();
+            let add_button = ButtonView::new("ADD CHORD")
+                .action_id("chords.add_at_playhead")
+                .secondary()
+                .tooltip("Add (or replace) a chord symbol at the snapped playhead — notes are not inserted")
+                .disabled(self.core.is_none())
+                .on_press(move |_| {
+                    let Some(core) = &add_core else { return };
+                    let root = add_root.get().min(127);
+                    let quality = add_quality.get();
+                    if quality > 3 {
+                        return;
+                    }
+                    let raw_beat = add_playhead.get().max(0.0);
+                    if !raw_beat.is_finite() {
+                        return;
+                    }
+                    let step = 4.0 / add_snap.get().max(1.0);
+                    let beat = snap_beats(raw_beat as f32, step);
+                    let tick = (f64::from(beat) * 960.0).round() as u64;
+                    let (intervals, suffix): (&[u8], &str) = match quality {
+                        1 => (&[0, 3, 7], "m"),
+                        2 => (&[0, 4, 7, 10], "7"),
+                        3 => (&[0, 5, 7], "sus4"),
+                        _ => (&[0, 4, 7], ""),
+                    };
+                    let name = format!("{}{suffix}", ROOT_NAMES[(root % 12) as usize]);
+                    let report = add_feedback.clone();
+                    if engine_checked(
+                        core.upsert_chord_event(tick, root as u8, intervals.to_vec(), &name),
+                        "Add chord at playhead",
+                        |msg| report.set(Some(msg)),
+                    ) {
+                        report.set(Some(format!("CHORD {name} @ {beat:.1}")));
+                    }
+                });
+            rows.push(View::HStack(vec![
+                root_down.into(),
+                View::Text(root_label),
+                root_up.into(),
+                quality_button.into(),
+                add_button.into(),
+            ]));
             if let Some(core) = self.core.as_ref() {
                 let followers: Vec<serde_json::Value> =
                     serde_json::from_str(&core.chord_follow_tracks_json()).unwrap_or_default();
@@ -54,7 +148,7 @@ impl HirariAmeApp {
                     serde_json::from_str(&core.chord_track_json()).unwrap_or_default();
                 if events.is_empty() {
                     rows.push(View::Caption(
-                        "No chord events yet — tap CHORD in the piano-roll chord tools to add one."
+                        "No chord events yet — pick a root/quality and ADD CHORD at the playhead."
                             .to_owned(),
                     ));
                 } else {
@@ -133,5 +227,103 @@ impl HirariAmeApp {
         };
 
         chord_lane_card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_chord_at_playhead_writes_symbol_only_and_undoes() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let notes_before = core.midi_notes_json();
+                assert_eq!(core.chord_track_json(), "[]");
+
+                app.workspace_screen.set("MIDI".to_owned());
+                app.show_genesis.set(false);
+                app.show_chords.set(true);
+                // Playhead 4.13 snaps to 4.25 at the default 1/16 division;
+                // root 62 + MIN quality must land as Dm at tick 4.25*960.
+                app.playhead_beats.set(4.13);
+                app.chord_root.set(62);
+                app.chord_quality.set(1);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 1800,
+                    },
+                )
+                .unwrap();
+                let add = harness
+                    .find_button_by_action("chords.add_at_playhead")
+                    .expect("ADD CHORD button must paint in the chord lane card");
+                let bounds = harness.button_bounds(add);
+                let clicked = harness.click_button(add);
+                assert_eq!(
+                    core.chord_track_json(),
+                    r#"[{"tick":4080,"root":62,"intervals":[0,3,7],"name":"Dm"}]"#,
+                    "click={clicked:?} bounds={bounds:?} feedback={:?} status={:?}",
+                    harness.app().transport_feedback.get(),
+                    harness.app().status.get(),
+                );
+                assert_eq!(
+                    core.midi_notes_json(),
+                    notes_before,
+                    "symbol-only add must not insert notes like the piano CHORD button"
+                );
+                let feedback = harness.app().transport_feedback.get().unwrap_or_default();
+                assert!(
+                    feedback.starts_with("CHORD Dm @"),
+                    "unexpected feedback: {feedback:?}"
+                );
+
+                // The new symbol lists with its DEL row, then one undo
+                // removes exactly the added chord event.
+                let _ = harness.refresh();
+                assert!(
+                    harness.find_button_by_action("chords.del.4080").is_some(),
+                    "added chord must list with a DEL row"
+                );
+                core.undo();
+                assert_eq!(
+                    core.chord_track_json(),
+                    "[]",
+                    "one undo must remove the add"
+                );
+                let _ = harness.refresh();
+                assert!(
+                    harness.find_button_by_action("chords.del.4080").is_none(),
+                    "DEL row must disappear after undo"
+                );
+
+                // Re-adding at the same playhead replaces in place rather
+                // than stacking a second symbol at tick 4080.
+                let add = harness
+                    .find_button_by_action("chords.add_at_playhead")
+                    .expect("ADD CHORD button must repaint after undo");
+                let _ = harness.click_button(add);
+                harness.app_mut().chord_quality.set(0);
+                let _ = harness.refresh();
+                let add = harness
+                    .find_button_by_action("chords.add_at_playhead")
+                    .expect("ADD CHORD button must repaint after quality cycle");
+                let _ = harness.click_button(add);
+                assert_eq!(
+                    core.chord_track_json(),
+                    r#"[{"tick":4080,"root":62,"intervals":[0,4,7],"name":"D"}]"#,
+                    "second add at the same tick must replace Dm with D, feedback={:?}",
+                    harness.app().transport_feedback.get(),
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

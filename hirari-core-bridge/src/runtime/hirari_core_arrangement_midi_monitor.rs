@@ -81,6 +81,33 @@ impl HirariCore {
         true
     }
 
+    /// Adds a chord-track event, replacing any event already at `tick`,
+    /// as one chord-history entry (one undo step). Mirrors
+    /// `HarmonicOrchestrator::try_add_chord` replace-at-tick semantics so
+    /// re-adding at the playhead corrects the symbol instead of stacking
+    /// a duplicate the follow lookup would resolve ambiguously.
+    pub fn upsert_chord_event(&self, tick: u64, root: u8, intervals: Vec<u8>, name: &str) -> bool {
+        if name.trim().is_empty() || intervals.iter().any(|interval| *interval > 127) {
+            return false;
+        }
+        let Ok(mut track) = self.chord_track.lock() else {
+            return false;
+        };
+        let before = track.clone();
+        track.retain(|event| event.tick != tick);
+        track.push(crate::harmonic::ChordEvent {
+            tick,
+            root: root.min(127),
+            intervals,
+            name: name.chars().take(128).collect(),
+        });
+        track.sort_by_key(|event| event.tick);
+        let after = track.clone();
+        drop(track);
+        self.record_chord_snapshot(before, after);
+        true
+    }
+
     pub fn chord_track_json(&self) -> String {
         let track = self
             .chord_track
