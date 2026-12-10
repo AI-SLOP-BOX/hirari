@@ -67,6 +67,29 @@ TOML
     echo "Created a placeholder at $PROTOCOL_DIR (manifest only; not buildable)"
 fi
 
+CATALOG_DIR="$ROOT_DIR/../AmeKit/plugin-catalog"
+if [ ! -f "$CATALOG_DIR/Cargo.toml" ]; then
+    mkdir -p "$CATALOG_DIR/src"
+    cat > "$CATALOG_DIR/Cargo.toml" <<'TOML'
+[package]
+name = "amekit-plugin-catalog"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Filesystem plugin catalog, discovery, blacklist, registry, and fingerprint stores shared by AmeKit hosts."
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+TOML
+    printf '//! Manifest-only placeholder for the plugin catalog crate.\n' > "$CATALOG_DIR/src/lib.rs"
+    echo "Created a placeholder at $CATALOG_DIR (manifest only; not buildable)"
+fi
+
 if [ -f "$AMEUI_DIR/Cargo.toml" ]; then
     echo "AmeUI sibling already present at $AMEUI_DIR - leaving it alone"
     exit 0

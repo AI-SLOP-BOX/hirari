@@ -25,6 +25,7 @@ symphonia = { version = "0.5.5", default-features = false, features = ["aac", "a
 rustfft = "6.4.1"
 memmap2 = "0.9.11"
 hirari-plugin-protocol.workspace = true
+amekit-plugin-catalog.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The Rust plugin sandbox host owns posix_spawn, pipes, shm_open/mmap, poll,

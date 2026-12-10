@@ -1,27 +1,20 @@
 //! Filesystem admission checks shared by plugin discovery and launch paths.
+//!
+//! The pure helpers (`classify_format`, `safe_candidate`) moved to
+//! the `amekit-plugin-catalog` crate with the catalog extraction;
+//! they are delegated to here so bridge-internal callers
+//! (`plugin_sandbox_lifecycle`, …) keep their `crate::plugin_admission`
+//! paths. The C ABI exports below stay in the bridge.
 
 use std::ffi::{c_char, CStr};
 use std::path::Path;
 
 pub(crate) fn classify_format(path: &Path) -> Option<&'static str> {
-    match path.extension().and_then(|value| value.to_str()) {
-        Some(extension) if extension.eq_ignore_ascii_case("vst3") => Some("VST3"),
-        Some(extension) if extension.eq_ignore_ascii_case("component") => Some("AU"),
-        Some(extension) if extension.eq_ignore_ascii_case("clap") => Some("CLAP"),
-        _ => None,
-    }
+    amekit_plugin_catalog::plugin_admission::classify_format(path)
 }
 
 pub(crate) fn safe_candidate(path: &Path, expected_format: &str) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    let file_type = metadata.file_type();
-    if !file_type.is_file() && !file_type.is_dir() {
-        return false;
-    }
-    expected_format.is_empty()
-        || classify_format(path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected_format))
+    amekit_plugin_catalog::plugin_admission::safe_candidate(path, expected_format)
 }
 
 /// Mirrors the user-facing admission result used by Track before it creates a

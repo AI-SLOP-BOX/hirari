@@ -53,6 +53,7 @@ hirari-moufu-adapter = { path = "./hirari-moufu-adapter" }
 ame-ui = { path = "../AmeUI" }
 ame-kit = { path = "../AmeKit/native" }
 hirari-plugin-protocol = { path = "../AmeKit/plugin-protocol" }
+amekit-plugin-catalog = { path = "../AmeKit/plugin-catalog" }
 vello = "0.11"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 
