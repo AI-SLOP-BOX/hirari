@@ -1,7 +1,7 @@
 //! Chain-owned isolated plugin nodes (the sandbox bridge).
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use super::{
     new_sandbox_host, AraNoteSegmentStaging, SandboxHost, MAX_FRAMES, MAX_MIDI_PAYLOAD_BYTES,
@@ -87,12 +87,56 @@ fn lock_discovered_parameters(
     state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Completion step of the background parameter probe, run on the
+/// probe thread (round-18 P2-1/P3-4).
+///
+/// The host is upgraded from the thread's `Weak` clone: when the
+/// upgrade fails the node/host is already gone, so seeding and the
+/// cache fill are both skipped — nobody could read either, and
+/// filling the orphaned cache would be pure waste. When it
+/// succeeds, probe defaults are seeded *if absent only*: a value
+/// the user set, or a project/automation restore remembered while
+/// the probe was in flight (up to 120s per candidate), must win
+/// over the factory default, or the next restart would replay the
+/// wrong default. Absent parameters are still seeded exactly as
+/// before, so control-plane reads answer like a built-in host.
+///
+/// Seeding runs before the cache lock is taken, so published
+/// parameters always imply seeded defaults (the pre-async inline
+/// ordering), and paint is never held behind seeding. Lock
+/// ordering: the snapshot slot claim is lock-free and no path
+/// holds the cache lock while seeding, so there is no nesting —
+/// the cache `Mutex` is taken afterwards, briefly, only to fill.
+fn complete_parameter_probe(
+    cache: &Mutex<DiscoveredParametersState>,
+    host: &Weak<SandboxHost>,
+    generation: u64,
+    probed: Vec<crate::plugin_parameters::PluginParameter>,
+) -> bool {
+    let Some(host) = host.upgrade() else {
+        return false;
+    };
+    for parameter in &probed {
+        if parameter.max > parameter.min {
+            let default =
+                (parameter.default - parameter.min) / (parameter.max - parameter.min);
+            let _ = host
+                .parameter_cache
+                .set_if_absent(parameter.id, default.clamp(0.0, 1.0));
+        }
+    }
+    lock_discovered_parameters(cache).complete_probe(generation, probed)
+}
+
 pub struct SandboxNode {
     /// Shared so the background parameter probe can seed probe
     /// defaults into the host's value cache when it completes,
     /// without the caller thread ever waiting on the probe. The
-    /// node still owns the lifecycle: `Drop` stops the worker even
-    /// if a probe thread briefly outlives the node.
+    /// probe thread holds only a `Weak` clone (round-18 P3-4): it
+    /// must not retain the host — and delay `Drop` teardown — for
+    /// the whole probe (up to 120s per candidate) after this node
+    /// is gone. The node still owns the lifecycle: `Drop` stops
+    /// the worker even if a probe thread briefly outlives the node.
     host: Arc<SandboxHost>,
     /// Control-plane lifecycle serialization. `process` deliberately never
     /// takes it: audio callbacks must not wait for worker control.
@@ -106,7 +150,22 @@ pub struct SandboxNode {
 
 impl Drop for SandboxNode {
     fn drop(&mut self) {
-        self.host.stop();
+        // Round-18 P1-1/P2-6 trigger move (declared): the node is the
+        // production `Arc<SandboxHost>` owner, so teardown starts here
+        // while an `Arc` clone can still be handed to a finisher.
+        // Uncontended, `teardown_for_drop_arc` runs the same inline
+        // graceful stop the old `host.stop()` call ran (inside
+        // `drop_teardown_locked`). If the control lock is contended,
+        // the finisher thread owns the clone and locks safely on its
+        // own thread, instead of the old bitwise `Mutex` transfer in
+        // `Host::Drop` racing the live guard holder. If audio calls
+        // outlive the inline drain budget, the finisher releases the
+        // plain resources only after drain (or leaks them) rather than
+        // munmapping under a descheduled caller. The subsequent field
+        // drop of the node's own `Arc` then makes `Host::Drop` a no-op
+        // (or defers it to the finisher's clone).
+        let host = Arc::clone(&self.host);
+        host.teardown_for_drop_arc();
     }
 }
 
@@ -394,27 +453,20 @@ impl SandboxNode {
     /// empty failure answer, so paint can never spin respawning.
     fn spawn_parameter_probe(&self, generation: u64, path: String) {
         let cache = Arc::clone(&self.parameters);
-        let host = Arc::clone(&self.host);
+        // Weak, not Arc (round-18 P3-4): the probe can run for the
+        // sum of the candidate timeouts, and an Arc clone here
+        // would retain the whole host (worker, mapping, staging
+        // buffers) and delay `Drop` teardown long after the node
+        // is gone. Completion upgrades; a dead host means the node
+        // is being torn down and the result would be discarded.
+        let host = Arc::downgrade(&self.host);
         let spawned = std::thread::Builder::new()
             .name("plugin-parameter-probe".into())
             .spawn(move || {
                 let probed = crate::plugin_catalog::probe_worker_parameters(&path)
                     .map(|json| super::parse_discovered_parameters(&json))
                     .unwrap_or_default();
-                // Seed the value cache with the probe defaults so
-                // control-plane reads answer like a built-in host
-                // would, before any edit. Runs here, at completion,
-                // exactly as the old inline seeding ran before the
-                // synchronous answer was returned.
-                for parameter in &probed {
-                    if parameter.max > parameter.min {
-                        let default =
-                            (parameter.default - parameter.min) / (parameter.max - parameter.min);
-                        let _ =
-                            host.remember_parameter(parameter.id, default.clamp(0.0, 1.0));
-                    }
-                }
-                lock_discovered_parameters(&cache).complete_probe(generation, probed);
+                complete_parameter_probe(&cache, &host, generation, probed);
             });
         if spawned.is_err() {
             lock_discovered_parameters(&self.parameters).complete_probe(generation, Vec::new());
@@ -750,6 +802,17 @@ mod staged_aux_plane_tests {
         ));
     }
 
+    /// Serializes the fake-worker tests below: they all point the
+    /// process-wide `HIRARI_PLUGIN_HOST_BIN` env var at their own
+    /// script, and the probe thread resolves it at run time.
+    static PROBE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_probe_env() -> MutexGuard<'static, ()> {
+        PROBE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn gain_parameter() -> crate::plugin_parameters::PluginParameter {
         crate::plugin_parameters::PluginParameter {
             id: 401,
@@ -798,6 +861,7 @@ mod staged_aux_plane_tests {
     #[cfg(unix)]
     #[test]
     fn parameter_discovery_never_probes_on_the_caller_thread() {
+        let _env_guard = lock_probe_env();
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
@@ -882,5 +946,165 @@ esac
             Some(0.5),
             "background completion seeds the probe default like the old inline probe"
         );
+    }
+
+    /// Round-18 P2-1: a user/restored value remembered while the
+    /// probe is in flight must survive probe completion; only
+    /// absent parameters are seeded with the factory default. The
+    /// live realtime queue entry written by `set_parameter` is
+    /// untouched by completion (it only ever seeds the snapshot).
+    #[test]
+    fn probe_completion_never_overwrites_a_user_value() {
+        let node = SandboxNode::new(b"builtin://passthrough", 48_000.0, 128);
+        node.set_parameter(401, 0.9, 0);
+        assert_eq!(node.parameter(401), 0.9);
+        assert_eq!(
+            node.host.parameters.write.load(Ordering::Relaxed),
+            1,
+            "set_parameter enqueued the live change"
+        );
+
+        let generation = lock_discovered_parameters(&node.parameters)
+            .claim_probe()
+            .expect("first caller claims");
+        let mut second = gain_parameter();
+        second.id = 402;
+        second.default = 0.25;
+        let accepted = complete_parameter_probe(
+            &node.parameters,
+            &Arc::downgrade(&node.host),
+            generation,
+            vec![gain_parameter(), second.clone()],
+        );
+        assert!(accepted, "current generation fills the cache");
+        // Tolerance: the value round-trips through normalized f32
+        // storage ((0.9-0)/(2-0) and back), which is not bit-exact.
+        assert!(
+            (node.parameter(401) - 0.9).abs() < 1.0e-6,
+            "user/restored value wins over the probe default (got {})",
+            node.parameter(401)
+        );
+        assert_eq!(
+            node.parameter(402),
+            0.25,
+            "absent parameters are still seeded with the probe default"
+        );
+        assert_eq!(
+            lock_discovered_parameters(&node.parameters).cached(),
+            Some(vec![gain_parameter(), second])
+        );
+
+        // The live queue slot still holds the user's change, unread.
+        assert_eq!(node.host.parameters.read.load(Ordering::Relaxed), 0);
+        assert_eq!(node.host.parameters.write.load(Ordering::Relaxed), 1);
+        // SAFETY: single producer (this test thread via set_parameter);
+        // the worker was never started, so no consumer can race slot 0.
+        let queued = unsafe { std::ptr::read(node.host.parameters.slots[0].get()) };
+        assert_eq!(queued.parameter_id, 401);
+        assert!(
+            (queued.value - 0.9).abs() < 1.0e-6,
+            "queued user value survives probe completion (got {})",
+            queued.value
+        );
+    }
+
+    /// Round-18 P3-4 (helper path): once the host is dropped, the
+    /// `Weak` upgrade fails and completion neither seeds nor fills
+    /// the cache — the generation stays pending in the orphaned
+    /// cache state nobody can read.
+    #[test]
+    fn probe_completion_with_dropped_host_skips_seed_and_fill() {
+        let node = SandboxNode::new(b"builtin://passthrough", 48_000.0, 128);
+        let cache = Arc::clone(&node.parameters);
+        let generation = lock_discovered_parameters(&cache)
+            .claim_probe()
+            .expect("first caller claims");
+        let weak = Arc::downgrade(&node.host);
+        assert!(weak.upgrade().is_some(), "host alive while the node lives");
+
+        drop(node);
+        assert!(
+            weak.upgrade().is_none(),
+            "no Arc clone retains the host after the node is gone"
+        );
+        assert!(
+            !complete_parameter_probe(&cache, &weak, generation, vec![gain_parameter()]),
+            "dropped-host completion is not accepted"
+        );
+        let guard = lock_discovered_parameters(&cache);
+        assert_eq!(guard.cached(), None, "cache fill skipped");
+        assert_eq!(
+            guard.pending_generation,
+            Some(generation),
+            "generation left pending in the orphaned cache"
+        );
+    }
+
+    /// Round-18 P3-4 (thread path, fake-worker seam): dropping the
+    /// node while the `--params` probe sleeps must release the host
+    /// immediately — the probe thread's `Weak` does not retain it —
+    /// and the later completion must skip seeding and cache fill.
+    #[cfg(unix)]
+    #[test]
+    fn dropped_node_releases_host_while_probe_is_in_flight() {
+        let _env_guard = lock_probe_env();
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let unique = format!("{}-{nonce}", std::process::id());
+        let script = std::env::temp_dir().join(format!("hirari-async-probe-drop-{unique}.sh"));
+        let previous_worker = std::env::var_os("HIRARI_PLUGIN_HOST_BIN");
+        let delegation = match previous_worker.as_ref() {
+            Some(previous) if !previous.is_empty() => format!(
+                "exec '{}' \"$@\"",
+                previous.to_string_lossy().replace('\'', "'\\''")
+            ),
+            _ => "exit 1".to_owned(),
+        };
+        let template = r##"#!/bin/sh
+case "$2" in
+*hirari-async-probe-dropped-fixture*) sleep 1; printf '{"parameters":[{"id":401,"name":"Gain","unit":"","min":0,"max":1,"default":0.5,"flags":0}]}' ;;
+*) __DELEGATION__ ;;
+esac
+"##;
+        std::fs::write(&script, template.replace("__DELEGATION__", &delegation)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("HIRARI_PLUGIN_HOST_BIN", &script);
+
+        let plugin_path = format!(
+            "{}/hirari-async-probe-dropped-fixture-{unique}.clap",
+            std::env::temp_dir().display()
+        );
+        let node = SandboxNode::new(plugin_path.as_bytes(), 48_000.0, 128);
+        let cache = Arc::clone(&node.parameters);
+        let weak = Arc::downgrade(&node.host);
+        assert!(node.discovered_parameters().is_empty(), "probe spawns in background");
+        let generation = lock_discovered_parameters(&cache).pending_generation;
+
+        drop(node);
+        let host_released_early = weak.upgrade().is_none();
+
+        // Let the sleeping fake worker answer and the probe thread
+        // run its completion (which must take the Weak-gone path).
+        std::thread::sleep(Duration::from_secs(2));
+        let cached_after = lock_discovered_parameters(&cache).cached();
+        let pending_after = lock_discovered_parameters(&cache).pending_generation;
+
+        match previous_worker {
+            Some(previous) => std::env::set_var("HIRARI_PLUGIN_HOST_BIN", previous),
+            None => std::env::remove_var("HIRARI_PLUGIN_HOST_BIN"),
+        }
+        let _ = std::fs::remove_file(&script);
+
+        assert!(
+            host_released_early,
+            "probe thread must not retain the host for the probe duration"
+        );
+        assert_eq!(cached_after, None, "dropped-host completion skips the cache fill");
+        assert_eq!(pending_after, generation, "generation left pending, never filled");
     }
 }

@@ -13,7 +13,7 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hirari_plugin_protocol::{
@@ -220,8 +220,14 @@ pub struct SandboxHost {
     state: Mutex<StateControl>,
     shared: AtomicPtr<SharedAudioBlock>,
     process_alive: AtomicBool,
-    process_calls: AtomicU32,
-    shared_users: AtomicU32,
+    // Drain counters live in their own allocations (round-18 P1-1/P2-6):
+    // access guards and the detached drop finisher each hold an `Arc`
+    // clone, so a guard that outlives the host allocation (descheduled
+    // audio thread resumed after drop) still decrements valid memory,
+    // and the finisher can poll drain after the host is gone. Loads /
+    // `fetch_add` / `fetch_sub` through the `Arc` deref are unchanged.
+    process_calls: Arc<AtomicU32>,
+    shared_users: Arc<AtomicU32>,
     state_transition: AtomicBool,
     failure: AtomicU8,
     last_state_error: AtomicU8,
@@ -322,8 +328,8 @@ impl SandboxHost {
             }),
             shared: AtomicPtr::new(std::ptr::null_mut()),
             process_alive: AtomicBool::new(false),
-            process_calls: AtomicU32::new(0),
-            shared_users: AtomicU32::new(0),
+            process_calls: Arc::new(AtomicU32::new(0)),
+            shared_users: Arc::new(AtomicU32::new(0)),
             state_transition: AtomicBool::new(false),
             failure: AtomicU8::new(FAILURE_NONE),
             last_state_error: AtomicU8::new(STATE_ERROR_NONE_CODE),
@@ -373,7 +379,7 @@ impl SandboxHost {
         self.shared.load(Ordering::Acquire)
     }
 
-    fn acquire_shared_access(&self) -> Option<SharedAccess<'_>> {
+    fn acquire_shared_access(&self) -> Option<SharedAccess> {
         // Keep access registration and gate checks in one total order with
         // teardown's close-and-drain sequence.
         self.shared_users.fetch_add(1, Ordering::SeqCst);
@@ -388,10 +394,13 @@ impl SandboxHost {
             self.shared_users.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(SharedAccess { host: self, ptr })
+        Some(SharedAccess {
+            users: Arc::clone(&self.shared_users),
+            ptr,
+        })
     }
 
-    fn acquire_audio_access(&self) -> Option<AudioAccess<'_>> {
+    fn acquire_audio_access(&self) -> Option<AudioAccess> {
         self.process_calls.fetch_add(1, Ordering::SeqCst);
         if !self.process_alive.load(Ordering::SeqCst)
             || self.state_transition.load(Ordering::SeqCst)
@@ -399,7 +408,30 @@ impl SandboxHost {
             self.process_calls.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(AudioAccess { host: self })
+        Some(AudioAccess {
+            calls: Arc::clone(&self.process_calls),
+        })
+    }
+
+    /// Clones of the drain-counter allocations for the detached drop
+    /// finisher, which polls them after this host may already be gone.
+    #[inline]
+    fn drain_counters(&self) -> (Arc<AtomicU32>, Arc<AtomicU32>) {
+        (
+            Arc::clone(&self.process_calls),
+            Arc::clone(&self.shared_users),
+        )
+    }
+
+    /// The drain predicate shared with `wait_for_audio_calls`: no audio
+    /// call (`process_calls`) and no shared-mapping user (`shared_users`)
+    /// is live. Callers must publish `process_alive = false` first so no
+    /// new guard can pass the acquire gate (acquire increments its
+    /// counter SeqCst before checking the gate).
+    #[inline]
+    fn audio_calls_drained(&self) -> bool {
+        self.process_calls.load(Ordering::SeqCst) == 0
+            && self.shared_users.load(Ordering::SeqCst) == 0
     }
 
     #[inline]
@@ -424,10 +456,22 @@ impl SandboxHost {
 
 impl Drop for SandboxHost {
     fn drop(&mut self) {
-        // `SandboxNode::drop` stops the worker first, which releases the
-        // control lock before this runs, so the try-lock in the Unix
-        // teardown normally succeeds inline; a deferred/unreaped worker
-        // is finished there instead of leaking fds, shm and a zombie.
+        // Ownership cases (round-18 P1-1/P2-6):
+        // - Production (`Arc<SandboxHost>` via `SandboxNode`): the node's
+        //   drop already ran `teardown_for_drop_arc` with an `Arc` clone,
+        //   so this inline pass is normally a no-op (or detached the
+        //   remaining plain resources to the finisher).
+        // - Direct (`Box<SandboxHost>`, tests): this `&mut self` pass is
+        //   the only teardown; it try-locks inline and, if audio calls
+        //   outlive its bounded drain, detaches the plain resources to
+        //   the drain-gated finisher before the allocation is freed.
+        // - Contended try-lock here means another thread holds the
+        //   control guard: reading `Control` without the lock (the old
+        //   bitwise mutex transfer) is unsound with a live guard, so this
+        //   path deliberately leaks the plain fds/mapping (never closed
+        //   or unmapped) and logs. The `Arc` path avoids this fallback
+        //   by handing an `Arc` clone to a finisher thread that locks
+        //   safely on its own thread.
         self.teardown_for_drop();
     }
 }
@@ -452,24 +496,30 @@ pub(crate) struct TransitionGuard<'a> {
     flag: &'a AtomicBool,
 }
 
-pub(crate) struct SharedAccess<'a> {
-    host: &'a SandboxHost,
+/// Live shared-mapping access. Holds an `Arc` clone of the drain counter
+/// instead of `&SandboxHost` (round-18 P1-1): decrementing through the
+/// counter allocation stays valid even if the host itself was dropped
+/// while this guard was descheduled, and the mapping pointer is never
+/// dereferenced after release because `release_shared`/the drop finisher
+/// run only once both counters read zero.
+pub(crate) struct SharedAccess {
+    users: Arc<AtomicU32>,
     ptr: *mut SharedAudioBlock,
 }
 
-pub(crate) struct AudioAccess<'a> {
-    host: &'a SandboxHost,
+pub(crate) struct AudioAccess {
+    calls: Arc<AtomicU32>,
 }
 
-impl Drop for AudioAccess<'_> {
+impl Drop for AudioAccess {
     fn drop(&mut self) {
-        self.host.process_calls.fetch_sub(1, Ordering::SeqCst);
+        self.calls.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-impl Drop for SharedAccess<'_> {
+impl Drop for SharedAccess {
     fn drop(&mut self) {
-        self.host.shared_users.fetch_sub(1, Ordering::SeqCst);
+        self.users.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -549,6 +599,20 @@ pub(crate) fn plugin_worker_environment_key_allowed(key: &std::ffi::OsStr) -> bo
             | "HIRARI_CLAP_FIXTURE_CRASH"
             | "HIRARI_CLAP_FIXTURE_DELAY_MS"
             | "HIRARI_CLAP_FIXTURE_STATE_DELAY_MS"
+            // Generic equivalents the protocol worker reads first
+            // (`env_var_os` / `env_var_os_nonempty` in plugin-protocol).
+            // Mirrors the catalog probe allowlist so a feature/fault a
+            // probe sees is also visible to the live worker. The
+            // `AMEKIT_CLAP_FIXTURE_*` spellings are deliberately NOT
+            // forwarded: no generic reader exists (the fixture plug-in
+            // reads only the legacy names, in-process). Host-identity
+            // variables (`*_PLUGIN_HOST_BIN`, `*_PLUGIN_HOST_PID`)
+            // likewise stay excluded; the host injects its own pid.
+            | "AMEKIT_PLUGIN_KIND"
+            | "AMEKIT_PLUGIN_DEBUG"
+            | "AMEKIT_PLUGIN_TEST_FAULTS"
+            | "AMEKIT_PLUGIN_WORKER_CRASH_AFTER_BLOCKS"
+            | "AMEKIT_PLUGIN_WORKER_DELAY_MS"
     )
 }
 
@@ -588,12 +652,30 @@ fn spawn_environment() -> (Vec<CString>, Vec<*mut c_char>) {
     (owned, pointers)
 }
 
+/// Configured-helper resolution in catalog probe order: the generic
+/// `AMEKIT_PLUGIN_HOST_BIN` first, then the legacy
+/// `HIRARI_PLUGIN_HOST_BIN`. An empty or non-executable spelling
+/// falls through to the next candidate (and ultimately the sibling
+/// lookup in [`resolve_helper_path`]), so this launch path agrees
+/// with `worker_probe_candidates` in the catalog crate instead of
+/// reporting a different worker (or a missing helper) than the probes.
+#[cfg(unix)]
+fn configured_helper_path(generic: Option<&str>, legacy: Option<&str>) -> Option<String> {
+    for configured in [generic, legacy].into_iter().flatten() {
+        if !configured.is_empty() && is_executable(configured) {
+            return Some(configured.to_owned());
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 fn resolve_helper_path() -> Option<String> {
-    if let Ok(configured) = std::env::var("HIRARI_PLUGIN_HOST_BIN") {
-        if !configured.is_empty() && is_executable(&configured) {
-            return Some(configured);
-        }
+    if let Some(configured) = configured_helper_path(
+        std::env::var("AMEKIT_PLUGIN_HOST_BIN").ok().as_deref(),
+        std::env::var("HIRARI_PLUGIN_HOST_BIN").ok().as_deref(),
+    ) {
+        return Some(configured);
     }
     // Match the previous `_NSGetExecutablePath` behavior on macOS and the
     // sibling-lookup contract on other Unix targets. Cargo integration and
@@ -603,7 +685,7 @@ fn resolve_helper_path() -> Option<String> {
     // After `cargo clean` the worker is absent from both directories;
     // restore errors then carry a hint (see `sandbox_failure_hint` in
     // plugin_sandbox_status_text) naming the worker build command and
-    // the HIRARI_PLUGIN_HOST_BIN override above.
+    // the AMEKIT_PLUGIN_HOST_BIN / HIRARI_PLUGIN_HOST_BIN override above.
     let executable = std::env::current_exe().ok()?;
     let siblings = [executable.parent()?, executable.parent()?.parent()?];
     for directory in siblings {

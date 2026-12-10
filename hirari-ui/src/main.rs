@@ -25,7 +25,11 @@ fn configure_plugin_worker() -> bool {
     {
         // Prefer the helper shipped beside the running app.  This avoids a
         // stale developer-shell variable silently selecting an older worker
-        // after the app bundle has been updated.
+        // after the app bundle has been updated. Both spellings are
+        // overwritten: the catalog probes and the sandbox launch resolve
+        // `AMEKIT_PLUGIN_HOST_BIN` before the legacy name, so setting
+        // only the legacy one would let a stale generic variable win.
+        std::env::set_var("AMEKIT_PLUGIN_HOST_BIN", &worker);
         std::env::set_var("HIRARI_PLUGIN_HOST_BIN", worker);
         return true;
     }

@@ -156,6 +156,171 @@ fn drop_reaps_an_unreaped_worker_and_releases_shared_memory() {
     );
 }
 
+/// Park a `/bin/sleep` group leader plus a fresh mapping/fd pair on
+/// `host` exactly like a drain/reap timeout in `stop_locked` leaves it
+/// (pid recorded, release deferred). Returns (pid, shared_name, mapped).
+#[cfg(unix)]
+fn park_sleep_worker(host: &SandboxHost) -> (i32, String, usize) {
+    use std::os::unix::process::CommandExt;
+
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("/bin/sleep must spawn");
+    let pid = child.id() as i32;
+    // Dropping the std handle must not wait on a child the host reaps.
+    std::mem::forget(child);
+
+    let mut control = lock_control(&host.control);
+    assert!(host.create_shared_memory(&mut control));
+    let mut descriptors = [-1_i32; 2];
+    assert!(create_cloexec_pipe(&mut descriptors));
+    control.control_fd = descriptors[0];
+    control.status_fd = descriptors[1];
+    control.pid = pid;
+    control.unreaped_pids.push(pid);
+    control.deferred_release = true;
+    let mapped = control.mapped as usize;
+    let shared_name = control.shared_name.clone();
+    assert!(!control.mapped.is_null());
+    (pid, shared_name, mapped)
+}
+
+/// Poll (bounded) until the parked worker is reaped and the shm object
+/// is unlinked. Used by the detached-finisher drop tests, where the
+/// release legitimately completes after the dropping call returns.
+#[cfg(unix)]
+fn wait_for_reaped_and_unlinked(pid: i32, shared_name: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let reaped = wait_for_child(pid) == ChildWait::Absent;
+        let name = CString::new(shared_name).expect("shared-memory name must be valid");
+        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0) };
+        if fd >= 0 {
+            close_fd(fd);
+        }
+        if reaped && fd == -1 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+// Round-18 P1-1(a): a live audio caller (counters bumped via the same
+// seam as `stop_with_blocked_audio_calls...`, standing in for a
+// descheduled thread holding `SharedAccess`/`AudioAccess`) must keep
+// the mapping valid across `drop(host)`. The inline bounded drain
+// expires, so the plain resources detach to the finisher; only after
+// the counters drain does it reap/unlink/munmap.
+#[cfg(unix)]
+#[test]
+fn drop_with_live_audio_caller_defers_munmap_until_drain() {
+    if !std::path::Path::new("/bin/sleep").exists() {
+        return;
+    }
+
+    let host = new_test_host();
+    let (pid, shared_name, mapped) = park_sleep_worker(&host);
+    // Retained counter clones: the caller stand-in decrements these
+    // allocations even after the host Box is gone (the finisher polls
+    // the same allocations).
+    let process_calls = Arc::clone(&host.process_calls);
+    let shared_users = Arc::clone(&host.shared_users);
+    process_calls.fetch_add(1, Ordering::SeqCst);
+    shared_users.fetch_add(1, Ordering::SeqCst);
+
+    let started = Instant::now();
+    drop(host);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "inline drop teardown must stay bounded, took {elapsed:?}"
+    );
+
+    // The descheduled caller's mapping must still be valid: reading it
+    // here is exactly the resume access that used to segfault when the
+    // inline deadline munmapped under the live guard.
+    let block = unsafe { &*(mapped as *const SharedAudioBlock) };
+    assert_eq!(
+        block.protocol_version.load(Ordering::Acquire),
+        AUDIO_BLOCK_PROTOCOL_VERSION,
+        "drop must not munmap while an audio caller is live"
+    );
+    let name = CString::new(shared_name.clone()).expect("shared-memory name must be valid");
+    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0) };
+    assert!(fd >= 0, "drop must not unlink shm while an audio caller is live");
+    close_fd(fd);
+
+    // Caller finishes and drops its guards (counter decrement).
+    process_calls.fetch_sub(1, Ordering::SeqCst);
+    shared_users.fetch_sub(1, Ordering::SeqCst);
+
+    assert!(
+        wait_for_reaped_and_unlinked(pid, &shared_name),
+        "finisher must reap pid {pid} and unlink shm after drain"
+    );
+    assert_eq!(
+        wait_for_child(pid),
+        ChildWait::Absent,
+        "parked worker pid {pid} must be reaped by the finisher"
+    );
+}
+
+// Round-18 P2-6(b): control lock held on another thread while the Arc
+// (production) drop trigger runs. `teardown_for_drop_arc` must return
+// promptly (no blocking lock on the dropping thread, no bitwise
+// transfer of the live `Mutex<Control>`), and the finisher owning the
+// `Arc` clone must lock safely afterwards and reap/release.
+#[cfg(unix)]
+#[test]
+fn drop_teardown_arc_with_contended_control_lock_reaps_worker_via_finisher() {
+    if !std::path::Path::new("/bin/sleep").exists() {
+        return;
+    }
+
+    let host: Arc<SandboxHost> = Arc::from(new_test_host());
+    let (pid, shared_name, _mapped) = park_sleep_worker(&host);
+
+    // Holder thread: lock_control, signal readiness, wait for release.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder_host = Arc::clone(&host);
+    let holder = std::thread::spawn(move || {
+        let _guard = lock_control(&holder_host.control);
+        let _ = ready_tx.send(());
+        let _ = release_rx.recv();
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("holder thread must acquire the control lock");
+
+    // Drop trigger while contended: must not block and must not touch
+    // the locked Control bitwise.
+    let started = Instant::now();
+    host.teardown_for_drop_arc();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "contended Arc drop trigger must return promptly, took {elapsed:?}"
+    );
+
+    // Let the holder finish; the finisher can now lock safely.
+    release_tx.send(()).expect("holder must receive release");
+    holder.join().expect("holder thread must finish");
+
+    assert!(
+        wait_for_reaped_and_unlinked(pid, &shared_name),
+        "finisher must reap pid {pid} and unlink shm after contended drop"
+    );
+    assert_eq!(
+        wait_for_child(pid),
+        ChildWait::Absent,
+        "parked worker pid {pid} must be reaped via the Arc finisher"
+    );
+}
+
 #[test]
 fn shared_memory_is_mapped_and_marked_close_on_exec() {
     let host = SandboxHost::new("unused.clap".to_owned(), 44_100.0, 64, 2, "CLAP".to_owned());
