@@ -263,6 +263,289 @@ fn real_plugin_overruns_quarantine_then_recover_audio_and_midi() {
     assert!(!status.is_quarantined());
 }
 
+// X11 parent window for the GUI-fixture editor-attach test below.
+// The sandboxed worker opens its own display connection and creates
+// the plug-in child window under the published XID, exactly as it
+// does under the real AmeUI shell's native window.
+#[cfg(target_os = "linux")]
+mod gui_fixture_x11 {
+    #[link(name = "X11")]
+    extern "C" {
+        pub fn XOpenDisplay(display_name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        pub fn XDefaultRootWindow(display: *mut std::ffi::c_void) -> u64;
+        pub fn XCreateSimpleWindow(
+            display: *mut std::ffi::c_void,
+            parent: u64,
+            x: i32,
+            y: i32,
+            width: u32,
+            height: u32,
+            border_width: u32,
+            border: u64,
+            background: u64,
+        ) -> u64;
+        pub fn XMapWindow(display: *mut std::ffi::c_void, window: u64) -> i32;
+        pub fn XSync(display: *mut std::ffi::c_void, discard: i32) -> i32;
+        pub fn XDestroyWindow(display: *mut std::ffi::c_void, window: u64) -> i32;
+        pub fn XCloseDisplay(display: *mut std::ffi::c_void) -> i32;
+    }
+
+    pub struct ParentWindow {
+        display: *mut std::ffi::c_void,
+        pub window: u64,
+    }
+
+    impl ParentWindow {
+        pub fn create() -> Option<Self> {
+            let display = unsafe { XOpenDisplay(std::ptr::null()) };
+            if display.is_null() {
+                return None;
+            }
+            let root = unsafe { XDefaultRootWindow(display) };
+            let window = unsafe { XCreateSimpleWindow(display, root, 0, 0, 800, 600, 0, 0, 0) };
+            if window == 0 {
+                unsafe { XCloseDisplay(display) };
+                return None;
+            }
+            unsafe {
+                XMapWindow(display, window);
+                XSync(display, 0);
+            }
+            Some(Self { display, window })
+        }
+    }
+
+    impl Drop for ParentWindow {
+        fn drop(&mut self) {
+            unsafe {
+                XDestroyWindow(self.display, self.window);
+                XCloseDisplay(self.display);
+            }
+        }
+    }
+}
+
+// Real GUI fixture editor attach (mailbox protocol v13/v14/v15):
+// loads hirari-gui.vst3 through the sandbox host, processes blocks,
+// publishes a real X11 parent handle plus content scale (which
+// restarts the worker so the fresh mapping seeds both), and proves
+// the worker attaches the plug-in's native view and publishes its
+// preferred size (320x240 for the stock fixture) into the mailbox
+// fields surfaced by `ara2_editor_view_state_json`.
+//
+// Resize: the stock fixture's view is fixed-size and never calls
+// `IPlugFrame::resizeView` (gui_view.cpp: fixed 320x240 rect, no
+// resizeView call), so with the stock fixture the requested size is
+// the seeded preferred size and the dirty flag stays clear. A
+// resize-capable fixture build can be pointed at instead with
+// HIRARI_VST3_GUI_FIXTURE_EXPECTED_REQUESTED=WxH (e.g. "640x480"):
+// then the plug-in's resizeView request must land in the requested
+// fields with the dirty flag set, the preferred size must follow
+// the completed onSize handshake, and the ack must clear only the
+// dirty flag. Fixture resolution: HIRARI_VST3_GUI_FIXTURE, then
+// HIRARI_VST3_FIXTURE, then /tmp/vst3fix/hirari-gui.vst3. The
+// fixture directory must also be listed in HIRARI_PLUGIN_PATHS for
+// sandbox admission discovery, and the worker binary must be
+// reachable via HIRARI_PLUGIN_HOST_BIN (SDK-built, vst3:true).
+#[test]
+#[ignore = "requires the hirari-gui.vst3 fixture, sandbox worker, libX11, and a headless X11 display (xvfb-run)"]
+#[cfg(target_os = "linux")]
+fn vst3_gui_fixture_editor_attach_preferred_size_and_clean_close() {
+    let _guard = native_engine_test_guard();
+    let fixture = std::env::var("HIRARI_VST3_GUI_FIXTURE")
+        .or_else(|_| std::env::var("HIRARI_VST3_FIXTURE"))
+        .unwrap_or_else(|_| "/tmp/vst3fix/hirari-gui.vst3".to_owned());
+    if !std::path::Path::new(&fixture).exists() {
+        eprintln!("GUI fixture editor test skipped: {fixture} does not exist");
+        return;
+    }
+    if std::env::var_os("DISPLAY").is_none_or(|value| value.is_empty()) {
+        eprintln!("GUI fixture editor test skipped: DISPLAY is unset (run under xvfb-run)");
+        return;
+    }
+    let expected_requested = std::env::var("HIRARI_VST3_GUI_FIXTURE_EXPECTED_REQUESTED")
+        .ok()
+        .and_then(|value| {
+            let (width, height) = value.split_once('x')?;
+            Some((
+                width.trim().parse::<u64>().ok()?,
+                height.trim().parse::<u64>().ok()?,
+            ))
+        });
+    let Some(parent) = gui_fixture_x11::ParentWindow::create() else {
+        eprintln!("GUI fixture editor test skipped: could not create an X11 parent window");
+        return;
+    };
+    eprintln!("gui fixture parent window: {:#x}", parent.window);
+
+    let core = HirariCore::new().expect("core must initialize");
+    assert!(core.apply_audio_config(48_000, 128));
+    let track_id = core.add_track(0);
+    assert_ne!(track_id, 0);
+    assert!(
+        core.add_sandboxed_plugin(track_id, &fixture),
+        "GUI fixture admission failed: {} diagnostic={}",
+        core.last_sandbox_failure_text(track_id),
+        core.add_sandboxed_plugin_diagnostic_json(track_id, &fixture)
+    );
+    let process_block = |core: &HirariCore| {
+        let input_left = vec![0.125_f32; 128];
+        let input_right = vec![-0.125_f32; 128];
+        let mut left = input_left.clone();
+        let mut right = input_right.clone();
+        wait_for_audio_block(
+            core,
+            track_id,
+            &input_left,
+            &input_right,
+            &mut left,
+            &mut right,
+        );
+        assert!(left
+            .iter()
+            .chain(right.iter())
+            .all(|sample| sample.is_finite()));
+    };
+    let editor_state = |core: &HirariCore| -> serde_json::Value {
+        serde_json::from_str(&core.ara2_editor_view_state_json(track_id, 0))
+            .expect("editor state must be JSON")
+    };
+    process_block(&core);
+
+    // Before any parent is published the worker loads without a
+    // native view: nothing created/attached, sizes zero.
+    let initial = editor_state(&core);
+    eprintln!("gui editor state before parent: {initial}");
+    assert_eq!(initial["ok"], true, "initial editor state: {initial}");
+    assert_eq!(
+        initial["attached"], false,
+        "initial editor state: {initial}"
+    );
+    assert_eq!(
+        initial["preferred_width"], 0,
+        "initial editor state: {initial}"
+    );
+
+    // Publish the content scale first (cached, re-seeded at spawn),
+    // then the parent handle (restarts the worker; the fresh
+    // mapping seeds both before the worker binds/loads).
+    let scale: serde_json::Value =
+        serde_json::from_str(&core.ara2_set_editor_content_scale_json(track_id, 0, 1.5)).unwrap();
+    eprintln!("gui editor content-scale publish: {scale}");
+    assert_eq!(scale["ok"], true, "content-scale publish: {scale}");
+    let parent_result: serde_json::Value =
+        serde_json::from_str(&core.ara2_set_editor_parent_json(track_id, 0, parent.window))
+            .unwrap();
+    eprintln!("gui editor parent publish: {parent_result}");
+    assert_eq!(parent_result["ok"], true, "parent publish: {parent_result}");
+    assert_eq!(
+        parent_result["restarted"], true,
+        "parent publish: {parent_result}"
+    );
+
+    // Poll until the restarted worker attaches and the size
+    // handshake settles at the expected values for this fixture.
+    let (want_width, want_height) = expected_requested.unwrap_or((320, 240));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut state: serde_json::Value;
+    loop {
+        state = editor_state(&core);
+        let settled = state["attached"] == true
+            && state["preferred_width"] == want_width
+            && state["preferred_height"] == want_height
+            && state["requested_width"] == want_width
+            && state["requested_height"] == want_height
+            && state["content_scale"] == 1.5;
+        if settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "editor attach/size did not settle within deadline; last state: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("gui editor state after attach: {state}");
+    assert_eq!(state["ok"], true, "attached editor state: {state}");
+    assert_eq!(state["created"], true, "attached editor state: {state}");
+    assert_eq!(state["attached"], true, "attached editor state: {state}");
+    assert_eq!(
+        state["preferred_width"], want_width,
+        "attached editor state: {state}"
+    );
+    assert_eq!(
+        state["preferred_height"], want_height,
+        "attached editor state: {state}"
+    );
+    assert_eq!(
+        state["requested_width"], want_width,
+        "attached editor state: {state}"
+    );
+    assert_eq!(
+        state["requested_height"], want_height,
+        "attached editor state: {state}"
+    );
+    assert_eq!(
+        state["content_scale"], 1.5,
+        "attached editor state: {state}"
+    );
+    // A plug-in resizeView request leaves the dirty flag set until
+    // the host acks; the stock fixed-size fixture never requests,
+    // so its flag stays clear.
+    assert_eq!(
+        state["resize_requested"],
+        expected_requested.is_some(),
+        "attached editor state: {state}"
+    );
+    process_block(&core);
+
+    // Ack: clears only the dirty flag; the requested size stays as
+    // the last-known plug-in request.
+    let ack: serde_json::Value =
+        serde_json::from_str(&core.ara2_ack_editor_resize_json(track_id, 0)).unwrap();
+    eprintln!("gui editor resize ack: {ack}");
+    assert_eq!(ack["ok"], true, "resize ack: {ack}");
+    assert_eq!(ack["resize_requested"], false, "resize ack: {ack}");
+    assert_eq!(ack["requested_width"], want_width, "resize ack: {ack}");
+    assert_eq!(ack["requested_height"], want_height, "resize ack: {ack}");
+
+    // Clean close/restart: the cached parent handle re-seeds the
+    // fresh worker, which re-attaches and blocks keep flowing.
+    assert!(core.restart_sandboxed_plugin(track_id, 0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        state = editor_state(&core);
+        if state["attached"] == true
+            && state["preferred_width"] == want_width
+            && state["requested_width"] == want_width
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "editor did not re-attach after restart; last state: {state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("gui editor state after restart: {state}");
+    process_block(&core);
+    let status = core
+        .sandbox_statuses()
+        .into_iter()
+        .next()
+        .expect("sandbox status must remain");
+    assert!(
+        status.alive,
+        "worker must stay alive after restart: {status:?}"
+    );
+    assert!(!status.is_quarantined());
+
+    // Clean shutdown: dropping the core stops the worker (removing
+    // the native view); the X11 parent is destroyed afterwards.
+    drop(core);
+    drop(parent);
+}
+
 #[test]
 #[ignore = "requires a real third-party AU/VST3/CLAP fixture and isolated worker"]
 fn third_party_fixture_compatibility_smoke() {
