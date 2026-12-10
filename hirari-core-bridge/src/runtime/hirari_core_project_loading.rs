@@ -30,7 +30,9 @@ impl HirariCore {
     }
 
     /// Cancellable project load for hosts that run hydration off the UI
-    /// thread: setting `cancel` aborts at the next phase boundary.
+    /// thread: setting `cancel` aborts at the next phase boundary, and
+    /// a load still waiting for the project-transaction lock aborts
+    /// there too, without ever acquiring it.
     /// Before the rollback snapshot exists the abort is a plain error
     /// (nothing was mutated); afterwards it flows through the same
     /// rollback as any hydration failure, so the previous project stays
@@ -54,10 +56,18 @@ impl HirariCore {
         cancel: &std::sync::atomic::AtomicBool,
         report: &(dyn Fn(u32, u32) + Send + Sync),
     ) -> anyhow::Result<()> {
-        let _project_transaction = self
-            .project_transaction
-            .lock()
-            .map_err(|_| anyhow::anyhow!("project transaction lock poisoned"))?;
+        let _project_transaction = match lock_project_transaction_cancellable(
+            &self.project_transaction,
+            cancel,
+        ) {
+            Ok(guard) => guard,
+            Err(ProjectTransactionLockFailure::Poisoned) => {
+                return Err(anyhow::anyhow!("project transaction lock poisoned"));
+            }
+            Err(ProjectTransactionLockFailure::Cancelled) => {
+                return Err(anyhow::anyhow!("project load cancelled"));
+            }
+        };
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(anyhow::anyhow!("project load cancelled"));
         }

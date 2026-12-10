@@ -33,6 +33,53 @@ pub(crate) enum ProjectLoadFailure {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectTransactionLockFailure {
+    Poisoned,
+    Cancelled,
+}
+
+/// Acquire the project-transaction lock with cancellation: while a
+/// holder is busy, poll `try_lock` (5 ms between tries — the pacing
+/// the load-worker poll loops in `hirari_core_project_load_worker`
+/// tests use) and bail out as soon as `cancel` is set instead of
+/// blocking until the holder finishes, so a cancelled load exits
+/// promptly without acquiring the lock or starting hydration. An
+/// uncancelled waiter acquires exactly like the blocking `lock()`
+/// it replaces: precisely one holder at a time, no lost lock to a
+/// racing second loader. Poison surfaces on the first `try_lock`,
+/// exactly as `lock()` surfaces it, so callers keep their existing
+/// refusal (the v2 load's "project transaction lock poisoned" /
+/// the legacy paths' `ProjectRejected`) instead of recovering the
+/// guard. A cancel observed just as the lock frees still drops the
+/// guard and reports `Cancelled`, mirroring the acquire-then-check
+/// boundary the loaders already had after `lock()`.
+pub(crate) fn lock_project_transaction_cancellable<'mutex>(
+    mutex: &'mutex std::sync::Mutex<()>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<std::sync::MutexGuard<'mutex, ()>, ProjectTransactionLockFailure> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(guard);
+                    return Err(ProjectTransactionLockFailure::Cancelled);
+                }
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(ProjectTransactionLockFailure::Poisoned);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(ProjectTransactionLockFailure::Cancelled);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 pub(crate) fn project_load_rollback_complete(
     native_restored: bool,
     comping_restored: bool,
@@ -721,7 +768,9 @@ impl HirariCore {
     }
 
     /// Legacy ARUA load with boundary cancellation: the flag is
-    /// checked at entry, after the rollback checkpoint (nothing
+    /// checked at entry, while waiting for the project-transaction
+    /// lock (a cancelled waiter never acquires it), after the
+    /// rollback checkpoint (nothing
     /// mutated yet), and between/after the native-load and sidecar
     /// stages. A cancel observed after mutation flows through the
     /// same rollback tail as a load failure and reports `Cancelled`
@@ -732,9 +781,16 @@ impl HirariCore {
         path: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(), ProjectLoadFailure> {
-        let Ok(_project_transaction) = self.project_transaction.lock() else {
-            return Err(ProjectLoadFailure::ProjectRejected);
-        };
+        let _project_transaction =
+            match lock_project_transaction_cancellable(&self.project_transaction, cancel) {
+                Ok(guard) => guard,
+                Err(ProjectTransactionLockFailure::Poisoned) => {
+                    return Err(ProjectLoadFailure::ProjectRejected);
+                }
+                Err(ProjectTransactionLockFailure::Cancelled) => {
+                    return Err(ProjectLoadFailure::Cancelled);
+                }
+            };
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ProjectLoadFailure::Cancelled);
         }
@@ -942,7 +998,9 @@ impl HirariCore {
     /// Cancellable backup restore with the same boundary semantics as
     /// `load_project_with_outcome_cancellable`: the flag is checked at
     /// entry (before the `.before-restore` snapshot, so a pre-cancelled
-    /// call is side-effect free), after the rollback checkpoint
+    /// call is side-effect free), while waiting for the
+    /// project-transaction lock (a cancelled waiter never acquires
+    /// it), after the rollback checkpoint
     /// (nothing mutated yet), and between/after the native-load and
     /// sidecar stages. A cancel observed after mutation flows through
     /// the same rollback tail as a restore failure and reports
@@ -1021,9 +1079,16 @@ impl HirariCore {
         if !has_arua_project_header(&candidate.path) {
             return Err(ProjectLoadFailure::ProjectRejected);
         }
-        let Ok(_project_transaction) = self.project_transaction.lock() else {
-            return Err(ProjectLoadFailure::ProjectRejected);
-        };
+        let _project_transaction =
+            match lock_project_transaction_cancellable(&self.project_transaction, cancel) {
+                Ok(guard) => guard,
+                Err(ProjectTransactionLockFailure::Poisoned) => {
+                    return Err(ProjectLoadFailure::ProjectRejected);
+                }
+                Err(ProjectTransactionLockFailure::Cancelled) => {
+                    return Err(ProjectLoadFailure::Cancelled);
+                }
+            };
         let Some(engine) = self.engine_opt() else {
             return Err(ProjectLoadFailure::ProjectRejected);
         };
@@ -1111,5 +1176,256 @@ impl HirariCore {
         } else {
             Err(ProjectLoadFailure::RollbackFailed)
         }
+    }
+}
+
+#[cfg(test)]
+mod project_transaction_lock_tests {
+    use super::{lock_project_transaction_cancellable, ProjectTransactionLockFailure};
+
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn temp_project_path(label: &str) -> String {
+        let unique = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "hirari-{label}-{}-{unique}.hirari",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn poll_load_until_finished(core: &crate::HirariCore) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(result) = core.poll_project_load() {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "load worker never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn poll_restore_until_finished(core: &crate::HirariCore) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(result) = core.poll_backup_restore() {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backup restore worker never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn cancellable_lock_wait_exits_on_cancel_without_acquiring() {
+        let mutex = std::sync::Mutex::new(());
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let _held = mutex.lock().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            lock_project_transaction_cancellable(&mutex, &cancel).map(|_| ()),
+            Err(ProjectTransactionLockFailure::Cancelled),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a cancelled wait must exit promptly while the lock is held"
+        );
+        assert!(
+            mutex.try_lock().is_err(),
+            "the cancelled wait must not have acquired or displaced the holder"
+        );
+    }
+
+    #[test]
+    fn cancellable_lock_wait_acquires_after_release_when_not_cancelled() {
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let held = mutex.lock().unwrap();
+        let waiter_mutex = mutex.clone();
+        let acquired = std::thread::scope(|scope| {
+            let waiter = scope.spawn(move || {
+                lock_project_transaction_cancellable(&waiter_mutex, &cancel).map(|_| ())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                !waiter.is_finished(),
+                "an uncancelled waiter must keep waiting for the holder"
+            );
+            drop(held);
+            waiter.join().unwrap()
+        });
+        assert_eq!(acquired, Ok(()));
+    }
+
+    #[test]
+    fn cancellable_lock_wait_surfaces_poison_immediately() {
+        let mutex = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let poison_mutex = mutex.clone();
+        let panicked = std::thread::spawn(move || {
+            let _held = poison_mutex.lock().unwrap();
+            panic!("poison the project transaction lock for the helper test");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            lock_project_transaction_cancellable(&mutex, &cancel).map(|_| ()),
+            Err(ProjectTransactionLockFailure::Poisoned),
+        );
+    }
+
+    // The v2 load worker blocked on a held project-transaction lock
+    // must exit with the cancellation as soon as the flag is set —
+    // while the test thread still holds the lock — without hydrating.
+    #[test]
+    fn v2_load_cancelled_while_waiting_for_transaction_lock_never_hydrates() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let audio = core.add_audio_track();
+        assert_ne!(audio, 0);
+        assert!(core.set_track_name(audio, "keep-me"));
+        let path = temp_project_path("v2-lock-cancelled");
+        assert!(core.save_project(&path));
+        let before = core.get_project_layout_json();
+
+        let held = core.project_transaction.lock().unwrap();
+        core.start_project_load(&path)
+            .expect("load worker must queue");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            core.project_load_active(),
+            "worker must be waiting on the held transaction lock"
+        );
+        assert!(core.cancel_project_load());
+        let error = poll_load_until_finished(&core)
+            .expect_err("a load cancelled while waiting must abort");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "the refusal must name the cancellation: {error}"
+        );
+        assert!(!core.project_load_active());
+        drop(held);
+        assert_eq!(
+            core.get_project_layout_json(),
+            before,
+            "a load cancelled at the lock must not hydrate anything"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // The same contention without cancellation: the waiter acquires
+    // after release, exactly like the old blocking lock, and the
+    // load completes.
+    #[test]
+    fn v2_load_waits_for_transaction_lock_and_completes_after_release() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let audio = core.add_audio_track();
+        assert_ne!(audio, 0);
+        assert!(core.set_track_name(audio, "keep-me"));
+        let path = temp_project_path("v2-lock-contended");
+        assert!(core.save_project(&path));
+        let before = core.get_project_layout_json();
+
+        let held = core.project_transaction.lock().unwrap();
+        core.start_project_load(&path)
+            .expect("load worker must queue");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            core.project_load_active(),
+            "worker must be waiting on the held transaction lock"
+        );
+        drop(held);
+        poll_load_until_finished(&core).expect("contended load must complete after release");
+        assert_eq!(core.get_project_layout_json(), before);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Legacy ARUA load through the worker: cancelled while blocked
+    // on the held lock, it reports the exact cancellation string
+    // and leaves the open project untouched.
+    #[test]
+    fn legacy_load_cancelled_while_waiting_for_transaction_lock_never_hydrates() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert!(core.set_midi_note_lyric(track, 67, 100, 0, 24_000, "other project"));
+        let path = temp_project_path("legacy-lock-cancelled");
+        assert!(core.save_project_legacy_native(&path));
+        let before = core.get_project_layout_json();
+
+        let held = core.project_transaction.lock().unwrap();
+        core.start_project_load(&path)
+            .expect("load worker must queue");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            core.project_load_active(),
+            "worker must be waiting on the held transaction lock"
+        );
+        assert!(core.cancel_project_load());
+        let error = poll_load_until_finished(&core)
+            .expect_err("a load cancelled while waiting must abort");
+        assert!(
+            error.to_string().contains("project load cancelled"),
+            "the refusal must name the cancellation: {error}"
+        );
+        assert!(!core.project_load_active());
+        drop(held);
+        assert_eq!(core.get_project_layout_json(), before);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.comping.json"));
+        let _ = std::fs::remove_file(format!("{path}.midi-events.json"));
+    }
+
+    // ARUA backup restore through its worker: cancelled while
+    // blocked on the held lock, it reports the restore-cancellation
+    // string and leaves the open project untouched.
+    #[test]
+    fn backup_restore_cancelled_while_waiting_for_transaction_lock_never_hydrates() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let path = temp_project_path("restore-lock-cancelled");
+        let before_restore = format!("{path}.before-restore");
+        let _ = std::fs::remove_file(&before_restore);
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert!(core.set_midi_note_lyric(track, 74, 100, 0, 24_000, "backup note"));
+        assert!(core.save_project_legacy_native(&path));
+        // Second save rotates the first into `.bak.1`.
+        assert!(core.save_project_legacy_native(&path));
+        assert!(std::path::Path::new(&format!("{path}.bak.1")).is_file());
+        assert!(core.set_midi_note_lyric(track, 67, 100, 0, 24_000, "other project"));
+        let before = core.get_project_layout_json();
+
+        let held = core.project_transaction.lock().unwrap();
+        core.start_project_backup_restore(&path, 1)
+            .expect("restore worker must queue");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            core.backup_restore_active(),
+            "worker must be waiting on the held transaction lock"
+        );
+        assert!(core.cancel_backup_restore());
+        let error = poll_restore_until_finished(&core)
+            .expect_err("a restore cancelled while waiting must abort");
+        assert!(
+            error.to_string().contains("backup restore cancelled"),
+            "the refusal must name the cancellation: {error}"
+        );
+        assert!(!core.backup_restore_active());
+        drop(held);
+        assert_eq!(core.get_project_layout_json(), before);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.bak.1"));
+        let _ = std::fs::remove_file(&before_restore);
+        let _ = std::fs::remove_file(format!("{path}.comping.json"));
+        let _ = std::fs::remove_file(format!("{path}.midi-events.json"));
     }
 }
