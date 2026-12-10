@@ -255,6 +255,69 @@ fn background_freeze_can_be_cancelled_before_it_publishes() {
     std::fs::remove_dir_all(parent).unwrap();
 }
 
+#[test]
+fn freeze_all_freezes_each_target_once_with_per_track_undo_and_persists() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let first = core.add_midi_track();
+    let second = core.add_midi_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    core.set_midi_note(first, 69, 100, 0, 4096);
+    core.set_midi_note(second, 72, 100, 0, 4096);
+    // Empty and all-zero target lists are rejected, never an empty job.
+    assert!(core.start_track_freeze_all(vec![], None, 2, false).is_err());
+    assert!(core.start_track_freeze_all(vec![0, 0], None, 2, false).is_err());
+
+    let parent = std::env::temp_dir().join(format!("hirari-freeze-all-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    let depth = core.undo_depth();
+    // Duplicate and zero ids in the target list are dropped: still
+    // exactly one freeze (and one undo entry) per real track.
+    core.start_track_freeze_all(vec![first, second, first, 0], Some(project.clone()), 2, false)
+        .unwrap();
+    assert_eq!(core.track_freeze_progress(), Some(0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Some(result) = core.poll_track_freeze() {
+            result.unwrap();
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "freeze-all worker did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(core.is_track_frozen(first));
+    assert!(core.is_track_frozen(second));
+    assert_eq!(core.track_freeze_progress(), None);
+    assert_eq!(core.undo_depth(), depth + 2, "one Freeze Track entry per target");
+
+    // Undo steps back one track at a time, last frozen first, exactly
+    // as if the tracks had been frozen individually.
+    core.undo();
+    assert!(core.is_track_frozen(first));
+    assert!(!core.is_track_frozen(second));
+    core.redo();
+    assert!(core.is_track_frozen(second));
+
+    // Both freezes survive a save/load round trip (each track has its
+    // own cache artifact under the project Rendered Audio folder).
+    core.save_project_v2(&project, "Session", 120.0).unwrap();
+    core.load_project_v2(&project).unwrap();
+    let layout: serde_json::Value =
+        serde_json::from_str(&core.get_project_layout_json()).unwrap();
+    let frozen_ids: Vec<u32> = layout
+        .as_array()
+        .expect("layout is a track array")
+        .iter()
+        .filter_map(|track| track.get("id").and_then(serde_json::Value::as_u64))
+        .map(|id| id as u32)
+        .filter(|id| core.is_track_frozen(*id))
+        .collect();
+    assert_eq!(frozen_ids.len(), 2, "both batch freezes persist across save/load");
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
 struct TrackFreezeEngine {
     _guard: std::sync::MutexGuard<'static, ()>,
     engine: Box<crate::AudioEngine>,

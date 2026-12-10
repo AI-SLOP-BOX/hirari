@@ -3,6 +3,17 @@ struct TrackFreezeWorker {
     thread: std::thread::JoinHandle<anyhow::Result<()>>,
 }
 
+/// Batch freeze targets with zero ids and later duplicates dropped,
+/// preserving first-seen order (the freeze order the progress segments
+/// and per-track undo entries follow).
+fn dedupe_freeze_targets(track_ids: Vec<u32>) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    track_ids
+        .into_iter()
+        .filter(|track_id| *track_id != 0 && seen.insert(*track_id))
+        .collect()
+}
+
 impl HirariCore {
     /// Queue a freeze against the current project. The Core joins this worker
     /// before dropping the engine whose address the job carries.
@@ -15,7 +26,7 @@ impl HirariCore {
     ) -> anyhow::Result<()> {
         // Full-range delegation: `None` keeps the dynamic project-end
         // sizing in the freeze host (the end is only known at render time).
-        self.start_track_freeze_inner(track_id, project_path, None, tail_seconds, wet)
+        self.start_track_freeze_inner(vec![(track_id, None)], project_path, tail_seconds, wet)
     }
 
     /// Freeze only `[start, end)` (in samples, e.g. the cycle range):
@@ -35,19 +46,42 @@ impl HirariCore {
             "Freeze range is empty: set a cycle range with a start before its end"
         );
         self.start_track_freeze_inner(
-            track_id,
+            vec![(track_id, Some((start, end)))],
             project_path,
-            Some((start, end)),
             tail_seconds,
             wet,
         )
     }
 
+    /// Freeze several tracks to project end in one sequential job: the
+    /// same worker, format lock and progress overlay as a single freeze,
+    /// repeated per track without re-entering the UI between tracks.
+    /// Each track renders to its own cache artifact and records its own
+    /// `Freeze Track` undo entry, exactly as freezing them one by one
+    /// would — undo steps back one track at a time, and a failure or
+    /// cancel partway leaves the already-frozen tracks frozen (each
+    /// individually undoable/unfreezable) while the rest stay live.
+    /// Duplicate and zero ids are dropped; an empty remainder is an
+    /// error rather than a silent no-op job.
+    pub fn start_track_freeze_all(
+        &self,
+        track_ids: Vec<u32>,
+        project_path: Option<String>,
+        tail_seconds: u64,
+        wet: bool,
+    ) -> anyhow::Result<()> {
+        let jobs: Vec<(u32, Option<(u64, u64)>)> = dedupe_freeze_targets(track_ids)
+            .into_iter()
+            .map(|track_id| (track_id, None))
+            .collect();
+        anyhow::ensure!(!jobs.is_empty(), "No tracks to freeze");
+        self.start_track_freeze_inner(jobs, project_path, tail_seconds, wet)
+    }
+
     fn start_track_freeze_inner(
         &self,
-        track_id: u32,
+        jobs: Vec<(u32, Option<(u64, u64)>)>,
         project_path: Option<String>,
-        range: Option<(u64, u64)>,
         tail_seconds: u64,
         wet: bool,
     ) -> anyhow::Result<()> {
@@ -96,49 +130,70 @@ impl HirariCore {
                         == layout,
                     "The project changed before freeze started. Try again."
                 );
-                let directory = Self::create_render_in_place_directory(project_path.as_deref())?;
-                let path = directory.join("Freeze.wav");
-                let accepted = path.to_str().is_some_and(|path| {
-                    crate::track_freeze_host::edit_with_freeze_history_at_current_format(
-                        engine,
-                        track_id,
-                        true,
-                        || unsafe {
-                            let host = host as *mut std::ffi::c_void;
-                            let rate = engine.get_sample_rate().round() as u32;
-                            match range {
-                                Some((start, end)) => {
-                                    crate::track_freeze_host::freeze_range_to_file(
+                // Sequential per track, under the one format lock and
+                // project transaction above: each track's render pins
+                // and drains only itself (see `track_freeze_host`), and
+                // `edit_with_freeze_history_at_current_format` records
+                // one undo entry per track. Single-track jobs keep the
+                // historical error strings byte-identical.
+                let total = jobs.len();
+                let mut frozen = 0usize;
+                for (index, (track_id, range)) in jobs.into_iter().enumerate() {
+                    anyhow::ensure!(!worker_progress.cancelled(), "Track freeze cancelled");
+                    worker_progress.set_segment(index, total);
+                    let directory =
+                        Self::create_render_in_place_directory(project_path.as_deref())?;
+                    let path = directory.join("Freeze.wav");
+                    let accepted = path.to_str().is_some_and(|path| {
+                        crate::track_freeze_host::edit_with_freeze_history_at_current_format(
+                            engine,
+                            track_id,
+                            true,
+                            || unsafe {
+                                let host = host as *mut std::ffi::c_void;
+                                let rate = engine.get_sample_rate().round() as u32;
+                                match range {
+                                    Some((start, end)) => {
+                                        crate::track_freeze_host::freeze_range_to_file(
+                                            host,
+                                            track_id,
+                                            rate,
+                                            start,
+                                            end,
+                                            tail_seconds,
+                                            path,
+                                            wet,
+                                            Some(&worker_progress),
+                                        )
+                                    }
+                                    None => crate::track_freeze_host::freeze_project_end_to_file(
                                         host,
                                         track_id,
                                         rate,
-                                        start,
-                                        end,
                                         tail_seconds,
                                         path,
                                         wet,
                                         Some(&worker_progress),
-                                    )
+                                    ),
                                 }
-                                None => crate::track_freeze_host::freeze_project_end_to_file(
-                                    host,
-                                    track_id,
-                                    rate,
-                                    tail_seconds,
-                                    path,
-                                    wet,
-                                    Some(&worker_progress),
-                                ),
-                            }
-                        },
-                    )
-                });
-                if !accepted {
-                    let _ = std::fs::remove_dir(&directory);
-                    if worker_progress.cancelled() {
-                        anyhow::bail!("Track freeze cancelled");
+                            },
+                        )
+                    });
+                    if !accepted {
+                        let _ = std::fs::remove_dir(&directory);
+                        if worker_progress.cancelled() {
+                            anyhow::bail!("Track freeze cancelled");
+                        }
+                        if total == 1 {
+                            anyhow::bail!("The engine could not freeze this track");
+                        }
+                        anyhow::bail!(
+                            "The engine could not freeze track {track_id} \
+                             ({frozen} of {total} tracks frozen before the failure; \
+                             each frozen track can be unfrozen or undone individually)"
+                        );
                     }
-                    anyhow::bail!("The engine could not freeze this track");
+                    frozen += 1;
                 }
                 Ok(())
             })?;

@@ -167,6 +167,24 @@ fn clear_freeze_wet() {
     FREEZE_WET.with(|slot| *slot.borrow_mut() = None);
 }
 
+/// Tracks a freeze-all job should render, in arrange order: freezable
+/// kinds (the same set the inspector freeze button and the single-track
+/// toggle admit) that are not already frozen and have a real id. Pure
+/// over the track mirror plus a frozen predicate, so the selection is
+/// testable without an engine; `freeze_all_tracks` supplies the live
+/// predicate from the core.
+fn freeze_all_targets(tracks: &[ArrangeTrack], is_frozen: &dyn Fn(u32) -> bool) -> Vec<u32> {
+    tracks
+        .iter()
+        .filter(|track| {
+            track.id != 0
+                && matches!(track.kind.trim(), "Audio" | "Vocal" | "Midi" | "Instrument")
+                && !is_frozen(track.id)
+        })
+        .map(|track| track.id)
+        .collect()
+}
+
 fn rip_options_for(core_key: usize) -> RenderInPlaceOptions {
     let hit = RIP_OPTIONS.with(|slot| match slot.borrow().as_ref() {
         Some((key, options)) if *key == core_key => Some(*options),
@@ -453,6 +471,58 @@ impl HirariAmeApp {
                 self.freeze_progress.set(0);
                 self.freeze_cancelling.set(false);
                 self.freeze_track_name.set(Some(name));
+            }
+            Err(error) => self.set_transport_feedback(error.to_string()),
+        }
+    }
+
+    /// Freeze every still-live freezable track in one sequential worker
+    /// job (Track menu, "Freeze all tracks"): the batch twin of
+    /// `toggle_track_freeze`'s freeze arm, with the same tail/wet
+    /// selections and the same progress overlay — the overlay name is
+    /// the track count, so completion reads e.g. "Froze 3 tracks".
+    /// Already-frozen tracks are skipped (the worker would only
+    /// re-render them onto a fresh artifact); with nothing to do it
+    /// says so instead of starting an empty job.
+    pub(in crate::ameui) fn freeze_all_tracks(&self) {
+        if self.project_transition_active() {
+            return;
+        }
+        let Some(core) = &self.core else { return };
+        if core.is_playing()
+            || self.audio_export_busy()
+            || self.close_confirm.get()
+            || self.save_dialog_open.get()
+            || self.recording_active.get()
+            || self.recording_processing.get()
+        {
+            self.set_transport_feedback(
+                "Stop playback, recording or export before changing track freeze".to_owned(),
+            );
+            return;
+        }
+        let targets = self
+            .tracks
+            .with(|tracks| freeze_all_targets(tracks, &|track_id| core.is_track_frozen(track_id)));
+        if targets.is_empty() {
+            self.set_transport_feedback("No unfrozen tracks to freeze".to_owned());
+            return;
+        }
+        let count = targets.len();
+        match core.start_track_freeze_all(
+            targets,
+            self.project_path.borrow().clone(),
+            freeze_tail_seconds_for(self.render_in_place_core_key()),
+            freeze_wet_for(self.render_in_place_core_key()),
+        ) {
+            Ok(()) => {
+                self.freeze_progress.set(0);
+                self.freeze_cancelling.set(false);
+                self.freeze_track_name.set(Some(if count == 1 {
+                    "1 track".to_owned()
+                } else {
+                    format!("{count} tracks")
+                }));
             }
             Err(error) => self.set_transport_feedback(error.to_string()),
         }
@@ -889,6 +959,80 @@ mod tests {
     }
 
     #[test]
+    fn freeze_all_menu_action_freezes_every_live_track_and_skips_frozen_ones() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let first = core.add_midi_track();
+        let second = core.add_midi_track();
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        core.set_midi_note(first, 69, 100, 0, 4096);
+        core.set_midi_note(second, 72, 100, 0, 4096);
+        app.refresh_arrange_state(&core);
+        let directory =
+            std::env::temp_dir().join(format!("hirari-ui-freeze-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let project = directory.join("Session.hirari");
+        app.project_path
+            .replace(Some(project.to_str().unwrap().to_owned()));
+
+        let dispatch_freeze_all = |app: &mut HirariAmeApp| {
+            app.on_event(&AmeEvent::ActionInvoked {
+                target: ame_ui::view::ViewId(0),
+                action_id: "track.freeze_all".to_owned(),
+                value: None,
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+            while app.freeze_track_name.get().is_some() {
+                let core = app.core.clone().expect("offline engine");
+                app.poll_freeze(&core);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "freeze-all worker did not finish: {}",
+                    app.transport_feedback.get().unwrap_or_default()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        dispatch_freeze_all(&mut app);
+        assert!(core.is_track_frozen(first));
+        assert!(core.is_track_frozen(second));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Froze 2 tracks")
+        );
+
+        // One undo steps back only the last track the batch froze,
+        // exactly like freezing the tracks individually.
+        core.undo();
+        assert!(core.is_track_frozen(first));
+        assert!(!core.is_track_frozen(second));
+
+        // A second freeze-all now targets only the live track.
+        dispatch_freeze_all(&mut app);
+        assert!(core.is_track_frozen(first));
+        assert!(core.is_track_frozen(second));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Froze 1 track")
+        );
+
+        // With everything frozen, freeze-all is an explicit no-op.
+        dispatch_freeze_all(&mut app);
+        assert!(core.is_track_frozen(first));
+        assert!(core.is_track_frozen(second));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No unfrozen tracks to freeze")
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn render_in_place_is_cancellable_and_commits_one_reloadable_track() {
         let context = StateContext::default();
         let mut app = create_app(&context, None, None);
@@ -1170,6 +1314,50 @@ mod tests {
         assert_eq!(freeze_tail_seconds_for(key), 0);
         // Leave no residue for later tests on this thread.
         FREEZE_TAIL_INDEX.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    fn freeze_target_track(id: u32, kind: &str) -> ArrangeTrack {
+        ArrangeTrack {
+            id,
+            name: format!("Track {id}"),
+            kind: kind.to_owned(),
+            color: [120, 130, 140],
+            clips: Vec::new(),
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            record_armed: false,
+            phase_inverted: false,
+            delay_samples: 0,
+            expression_map: Vec::new(),
+            plugin_types: Vec::new(),
+            plugin_bypass: Vec::new(),
+            volume_automation: Vec::new(),
+            pan_automation: Vec::new(),
+            plugin_automation: Vec::new(),
+            visual_color: None,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn freeze_all_targets_skip_frozen_nonfreezable_and_zero_id_tracks() {
+        let tracks = vec![
+            freeze_target_track(1, "Midi"),
+            freeze_target_track(2, "Bus"),
+            freeze_target_track(3, "Audio"),
+            freeze_target_track(0, "Midi"),
+            freeze_target_track(4, " Instrument "),
+            freeze_target_track(5, "Vocal"),
+        ];
+        // Track 3 is already frozen: the batch must not re-render it.
+        assert_eq!(freeze_all_targets(&tracks, &|id| id == 3), vec![1, 4, 5]);
+        assert_eq!(
+            freeze_all_targets(&tracks, &|_| true),
+            Vec::<u32>::new(),
+            "everything frozen means no targets"
+        );
     }
 
     #[test]

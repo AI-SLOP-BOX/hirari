@@ -156,6 +156,10 @@ pub(crate) struct MenuSnapshot {
     pub(crate) selected_track: u32,
     pub(crate) selected_track_freezable: bool,
     pub(crate) selected_track_frozen: bool,
+    /// At least one freezable track is still live (unfrozen), so a
+    /// freeze-all job would have work. Built from the same track mirror
+    /// and core predicate as the selected-track freeze state.
+    pub(crate) can_freeze_all: bool,
     pub(crate) has_project_path: bool,
     pub(crate) workspace_screen: String,
 }
@@ -384,6 +388,15 @@ impl HirariAmeApp {
             ),
             None => (false, false),
         };
+        let can_freeze_all = self.core.as_ref().is_some_and(|core| {
+            self.tracks.with(|tracks| {
+                tracks.iter().any(|track| {
+                    track.id != 0
+                        && matches!(track.kind.trim(), "Audio" | "Vocal" | "Midi" | "Instrument")
+                        && !core.is_track_frozen(track.id)
+                })
+            })
+        });
         MenuSnapshot {
             undo_depth,
             redo_depth,
@@ -396,6 +409,7 @@ impl HirariAmeApp {
             selected_track,
             selected_track_freezable,
             selected_track_frozen,
+            can_freeze_all,
             has_project_path: self
                 .project_path
                 .borrow()
@@ -458,6 +472,7 @@ impl HirariAmeApp {
             )
             .checked(snapshot.selected_track_frozen)
             .disabled(snapshot.selected_track == 0 || !snapshot.selected_track_freezable),
+            item("track.freeze_all", "Freeze all tracks").disabled(!snapshot.can_freeze_all),
         ];
         let arrange = vec![
             item("arrange.delete_clip", "Delete Clip").disabled(!snapshot.can_delete_clip),
@@ -3508,6 +3523,7 @@ impl App for HirariAmeApp {
                     }
                 }
                 "help.about" => self.about_open.set(true),
+                "track.freeze_all" => self.freeze_all_tracks(),
                 "arrange.delete_clip" => self.delete_arrange_clip(),
                 "project.recover" => {
                     if let Some(path) = self.recovery_notice.clone() {
@@ -6243,6 +6259,14 @@ mod menu_table_tests {
         let freeze = find(&table, "Track", "inspector.freeze.7");
         assert!(freeze.checked && !freeze.disabled);
         assert_eq!(freeze.label, "Unfreeze selected track");
+        // Freeze-all rides the same table: disabled while the snapshot
+        // says no live freezable track exists, enabled when one does.
+        assert!(find(&table, "Track", "track.freeze_all").disabled);
+        snapshot.can_freeze_all = true;
+        let table = HirariAmeApp::build_menu_table(&snapshot);
+        let freeze_all = find(&table, "Track", "track.freeze_all");
+        assert!(!freeze_all.disabled);
+        assert_eq!(freeze_all.label, "Freeze all tracks");
 
         snapshot.selected_track = 0;
         snapshot.loop_enabled = false;

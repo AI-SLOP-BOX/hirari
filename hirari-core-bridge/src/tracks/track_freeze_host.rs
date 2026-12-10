@@ -83,6 +83,13 @@ const RENDER_BLOCK_FRAMES: u32 = 1024;
 pub(crate) struct FreezeProgress {
     stage: AtomicU8,
     percent: AtomicU8,
+    /// Batch segment mapping: the worker freezes tracks sequentially in
+    /// one job, so each track's raw 0..=100 render percent is mapped into
+    /// its `segment_span`-wide slice of the job bar (base offset). A zero
+    /// span (never segmented — every legacy single-track caller, and the
+    /// default before the worker segments) maps raw percents identity.
+    segment_base: AtomicU8,
+    segment_span: AtomicU8,
 }
 
 impl FreezeProgress {
@@ -109,8 +116,57 @@ impl FreezeProgress {
         self.percent.load(Ordering::Relaxed)
     }
 
+    /// Maps one segment's raw percent into the whole-job percent. Pure so
+    /// the batch bar's monotonic segments are testable without a render:
+    /// segments partition 0..=100 (`span == 0` is identity for callers
+    /// that never segment), and a raw percent saturates only at the
+    /// segment end — the last segment ends exactly at 100.
+    fn segment_percent(base: u8, span: u8, raw: u8) -> u8 {
+        if span == 0 {
+            return raw;
+        }
+        (u16::from(base) + u16::from(raw.min(100)) * u16::from(span) / 100)
+            .min(100) as u8
+    }
+
+    /// Points the bar at segment `index` of `total` sequential freezes
+    /// and resets the published percent to that segment's base, so a
+    /// batch bar never jumps backwards when the next track starts.
+    pub(crate) fn set_segment(&self, index: usize, total: usize) {
+        let (base, span) = if total <= 1 {
+            (0, 100)
+        } else {
+            let base = (index * 100 / total) as u8;
+            let span = (((index + 1) * 100 / total) as u8)
+                .saturating_sub(base)
+                .max(1);
+            (base, span)
+        };
+        self.segment_base.store(base, Ordering::Relaxed);
+        self.segment_span.store(span, Ordering::Relaxed);
+        self.percent.store(base, Ordering::Relaxed);
+        // Re-arm the publish gate for this segment: the previous
+        // segment's publication moved the stage RUNNING -> COMMITTING,
+        // and `begin_publish` only wins from RUNNING, so a reused
+        // progress would reject every later track's snapshot. The CAS
+        // only ever resurrects COMMITTING — a cancel that landed
+        // between segments (stage CANCELLED) stays cancelled, and the
+        // worker's loop-top check still stops the batch.
+        let _ = self.stage.compare_exchange(
+            Self::COMMITTING,
+            Self::RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
     fn update(&self, percent: u8) -> bool {
-        self.percent.store(percent, Ordering::Relaxed);
+        let mapped = Self::segment_percent(
+            self.segment_base.load(Ordering::Relaxed),
+            self.segment_span.load(Ordering::Relaxed),
+            percent,
+        );
+        self.percent.store(mapped, Ordering::Relaxed);
         !self.cancelled()
     }
 
@@ -1447,6 +1503,73 @@ mod freeze_format_lock_tests {
             mutex.try_lock().is_some(),
             "the lock is free once the guard drops"
         );
+    }
+}
+
+#[cfg(test)]
+mod progress_segment_tests {
+    use super::FreezeProgress;
+
+    #[test]
+    fn segment_percent_partitions_the_bar_and_zero_span_is_identity() {
+        // Never segmented (legacy single-track jobs): raw passes through.
+        assert_eq!(FreezeProgress::segment_percent(0, 0, 0), 0);
+        assert_eq!(FreezeProgress::segment_percent(0, 0, 73), 73);
+        assert_eq!(FreezeProgress::segment_percent(0, 0, 100), 100);
+        // Two segments: first ends at 50, second ends exactly at 100.
+        assert_eq!(FreezeProgress::segment_percent(0, 50, 0), 0);
+        assert_eq!(FreezeProgress::segment_percent(0, 50, 50), 25);
+        assert_eq!(FreezeProgress::segment_percent(0, 50, 100), 50);
+        assert_eq!(FreezeProgress::segment_percent(50, 50, 0), 50);
+        assert_eq!(FreezeProgress::segment_percent(50, 50, 100), 100);
+        // Three segments: 0..=33, 33..=66, 66..=100.
+        assert_eq!(FreezeProgress::segment_percent(0, 33, 100), 33);
+        assert_eq!(FreezeProgress::segment_percent(33, 33, 100), 66);
+        assert_eq!(FreezeProgress::segment_percent(66, 34, 100), 100);
+        // Raw percents above 100 saturate inside the segment.
+        assert_eq!(FreezeProgress::segment_percent(50, 50, 255), 100);
+    }
+
+    #[test]
+    fn set_segment_publishes_the_segment_base_and_scales_updates() {
+        let progress = FreezeProgress::default();
+        progress.set_segment(0, 2);
+        assert_eq!(progress.percent(), 0);
+        assert!(progress.update(100));
+        assert_eq!(progress.percent(), 50);
+        // Starting the next segment resets to its base, never backwards
+        // past what the finished segment published.
+        progress.set_segment(1, 2);
+        assert_eq!(progress.percent(), 50);
+        assert!(progress.update(50));
+        assert_eq!(progress.percent(), 75);
+        assert!(progress.update(100));
+        assert_eq!(progress.percent(), 100);
+        // A single-track job is one full-width segment: identity.
+        progress.set_segment(0, 1);
+        assert_eq!(progress.percent(), 0);
+        assert!(progress.update(42));
+        assert_eq!(progress.percent(), 42);
+    }
+
+    #[test]
+    fn set_segment_rearms_publish_gate_without_resurrecting_cancel() {
+        // Segment 1 publishes (RUNNING -> COMMITTING); segment 2 must
+        // be able to publish again on the same shared progress.
+        let progress = FreezeProgress::default();
+        progress.set_segment(0, 2);
+        assert!(progress.begin_publish(), "first segment publishes");
+        assert!(!progress.begin_publish(), "stage stays COMMITTING");
+        progress.set_segment(1, 2);
+        assert!(progress.begin_publish(), "second segment publishes again");
+        // A cancel between segments is never resurrected by re-arming.
+        let cancelled = FreezeProgress::default();
+        cancelled.set_segment(0, 2);
+        assert!(cancelled.cancel());
+        cancelled.set_segment(1, 2);
+        assert!(cancelled.cancelled());
+        assert!(!cancelled.update(10), "updates refuse after cancel");
+        assert!(!cancelled.begin_publish(), "cancelled segment cannot publish");
     }
 }
 
