@@ -26,6 +26,72 @@ pub(crate) fn recalculate_tempo_events(events: &mut [NativeTempoMapEvent], sampl
     }
 }
 
+/// One anchor position scaled between rates: round-to-nearest (so positions
+/// exact at both rates stay exact), saturating at `u64::MAX`, and 0 stays 0.
+/// Callers must pass finite, positive rates.
+pub(crate) fn rescaled_sample_pos(samples: u64, old_rate: f64, new_rate: f64) -> u64 {
+    if samples == 0 {
+        return 0;
+    }
+    let scaled = samples as f64 * (new_rate / old_rate);
+    if !scaled.is_finite() || scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else if scaled <= 0.0 {
+        0
+    } else {
+        scaled.round() as u64
+    }
+}
+
+fn anchor_rates_valid(old_rate: f64, new_rate: f64) -> bool {
+    old_rate.is_finite() && old_rate > 0.0 && new_rate.is_finite() && new_rate > 0.0
+}
+
+/// Scales every tempo anchor's `sample_pos` from `old_rate` to `new_rate`,
+/// leaving `bpm`, `ramp` and `world_beats` untouched so the beat map is
+/// preserved. Scaling by a positive ratio with round-to-nearest is monotonic
+/// non-decreasing, so anchor order survives; anchors a frame apart can
+/// collapse onto one position on downscale. Collapsed anchors are retained
+/// in order (never merged or dropped): `beats_to_samples` still separates
+/// them by `world_beats`, while `samples_to_beats` at the shared position
+/// resolves to the last collapsed anchor, as its partition walk already
+/// does for equal positions. Returns false, untouched, on invalid rates.
+pub(crate) fn rescale_tempo_events(
+    events: &mut [NativeTempoMapEvent],
+    old_rate: f64,
+    new_rate: f64,
+) -> bool {
+    if !anchor_rates_valid(old_rate, new_rate) {
+        return false;
+    }
+    if old_rate == new_rate {
+        return true;
+    }
+    for event in events {
+        event.sample_pos = rescaled_sample_pos(event.sample_pos, old_rate, new_rate);
+    }
+    true
+}
+
+/// The signature half of [`rescale_tempo_events`]: same scaling, with the
+/// stored `beat` (and numerator/denominator) untouched.
+pub(crate) fn rescale_time_signature_events(
+    signatures: &mut [NativeTimeSignatureEvent],
+    old_rate: f64,
+    new_rate: f64,
+) -> bool {
+    if !anchor_rates_valid(old_rate, new_rate) {
+        return false;
+    }
+    if old_rate == new_rate {
+        return true;
+    }
+    for signature in signatures {
+        signature.sample_pos = rescaled_sample_pos(signature.sample_pos, old_rate, new_rate);
+    }
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_tempo_replace_events_at_beats(
     events: *mut std::ffi::c_void,

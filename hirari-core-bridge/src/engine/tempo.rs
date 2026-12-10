@@ -29,6 +29,12 @@ struct NativeTempoMap {
     signatures: arc_swap::ArcSwap<Vec<NativeTimeSignatureEvent>>,
     writer: std::sync::Mutex<()>,
     sample_rate_bits: std::sync::atomic::AtomicU64,
+    /// False until a mutator or rescale records an authoring rate.
+    /// The initial 48 kHz in `sample_rate_bits` is only a placeholder
+    /// default, NOT an authority: before anchoring, every anchor
+    /// sits at position 0 (scale-invariant) and replay must fall
+    /// back to its captured rate instead of converting against 48k.
+    rate_anchored: std::sync::atomic::AtomicBool,
     current_bpm_bits: std::sync::atomic::AtomicU32,
 }
 
@@ -44,6 +50,7 @@ impl NativeTempoMap {
             }]),
             writer: std::sync::Mutex::new(()),
             sample_rate_bits: std::sync::atomic::AtomicU64::new(48_000.0f64.to_bits()),
+            rate_anchored: std::sync::atomic::AtomicBool::new(false),
             current_bpm_bits: std::sync::atomic::AtomicU32::new(120.0f32.to_bits()),
         }
     }
@@ -113,6 +120,9 @@ pub unsafe extern "C" fn hirari_tempo_map_add_tempo(
     state
         .sample_rate_bits
         .store(sample_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    state
+        .rate_anchored
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     state.events.store(std::sync::Arc::new(candidate));
     true
 }
@@ -149,6 +159,9 @@ pub unsafe extern "C" fn hirari_tempo_map_replace_events_at_beats(
     state
         .sample_rate_bits
         .store(sample_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    state
+        .rate_anchored
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     state.events.store(std::sync::Arc::new(candidate));
     true
 }
@@ -193,6 +206,9 @@ pub unsafe extern "C" fn hirari_tempo_map_remove_tempo(
     state
         .sample_rate_bits
         .store(sample_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    state
+        .rate_anchored
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     state.events.store(std::sync::Arc::new(candidate));
     true
 }
@@ -228,6 +244,9 @@ pub unsafe extern "C" fn hirari_tempo_map_clear(
     state
         .sample_rate_bits
         .store(sample_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    state
+        .rate_anchored
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     true
 }
 
@@ -275,6 +294,15 @@ pub unsafe extern "C" fn hirari_tempo_map_add_time_signature(
         return false;
     }
     candidate.truncate(count);
+    // Record the authoring rate like every tempo-event mutator: the
+    // recorded rate is the rescale authority, and a signature-only
+    // edit must not leave it stale (round-21 audit).
+    state
+        .sample_rate_bits
+        .store(sample_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    state
+        .rate_anchored
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     state.signatures.store(std::sync::Arc::new(candidate));
     true
 }
@@ -316,6 +344,12 @@ pub unsafe extern "C" fn hirari_tempo_map_remove_time_signature(
         return false;
     }
     candidate.truncate(count);
+    state
+        .sample_rate_bits
+        .store(sample_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    state
+        .rate_anchored
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     state.signatures.store(std::sync::Arc::new(candidate));
     true
 }
@@ -339,6 +373,98 @@ pub unsafe extern "C" fn hirari_tempo_map_clear_time_signatures(
             denominator: 4,
             beat: 0.0,
         }]));
+    true
+}
+
+/// The rate the map last recorded (by a mutator or a rescale): the
+/// authoring rate of the anchors currently stored. History replay
+/// uses it to convert captured-rate coordinates to current units.
+/// `None` until a mutator anchors a rate — the initial 48 kHz
+/// placeholder must never be trusted as an authoring rate.
+pub(crate) fn recorded_sample_rate(state: *mut std::ffi::c_void) -> Option<f64> {
+    let state = (unsafe { state.cast::<NativeTempoMap>().as_ref() })?;
+    if !state.rate_anchored.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let rate = f64::from_bits(state.sample_rate_bits.load(std::sync::atomic::Ordering::Relaxed));
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+/// Rescales every anchor's `sample_pos` (tempo events and time signatures)
+/// from the rate the map itself recorded (`sample_rate_bits`, written by
+/// every tempo mutator) to `new_rate`, preserving `world_beats`. The stored
+/// rate is authoritative — there is no caller-supplied old rate — so a call
+/// at the already-authored rate is a no-op: a `prepare_to_play` that follows
+/// a project load, which authors the map at the document rate before
+/// re-preparing, cannot double-scale it. A never-authored map
+/// (default anchors only, all at position 0) just records the new
+/// rate. Returns false, untouched, for a null map, an invalid
+/// `new_rate`, or an invalid recorded rate.
+///
+/// Silent by design: this publishes directly under the writer lock and
+/// records no undo entry, posts no history, and marks nothing changed — a
+/// device format swap is not a tempo edit, and the caller runs it inside
+/// the quiesced format transaction. Declared history residual: undo/redo
+/// closures recorded before a switch captured old-rate `sample_pos` and
+/// `sample_rate` (see `set_tempo_at` / `apply_tempo_event` in the runtime
+/// tempo edit hosts), so replaying such an entry after a switch re-applies
+/// at the captured old coordinates; this function neither creates nor
+/// rewrites those entries, and fixing replay belongs to the history layer
+/// (capture beats, re-resolve at the replay rate). See
+/// `rescale_tempo_events` for collapse handling.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_tempo_map_rescale_for_sample_rate(
+    state: *mut std::ffi::c_void,
+    new_rate: f64,
+) -> bool {
+    let Some(state) = (unsafe { state.cast::<NativeTempoMap>().as_ref() }) else {
+        return false;
+    };
+    if !new_rate.is_finite() || new_rate <= 0.0 {
+        return false;
+    }
+    let _writer = state
+        .writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let old_rate = f64::from_bits(
+        state
+            .sample_rate_bits
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    if !old_rate.is_finite() || old_rate <= 0.0 {
+        return false;
+    }
+    if !state.rate_anchored.load(std::sync::atomic::Ordering::Relaxed) {
+        // Never authored: every anchor sits at position 0, which is
+        // scale-invariant — record the new rate without scaling.
+        state
+            .sample_rate_bits
+            .store(new_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        state
+            .rate_anchored
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    if old_rate == new_rate {
+        return true;
+    }
+    let mut events = (*state.events.load_full()).clone();
+    if !rescale_tempo_events(&mut events, old_rate, new_rate) {
+        return false;
+    }
+    let mut signatures = (*state.signatures.load_full()).clone();
+    if !rescale_time_signature_events(&mut signatures, old_rate, new_rate) {
+        return false;
+    }
+    state
+        .sample_rate_bits
+        .store(new_rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    state
+        .rate_anchored
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    state.events.store(std::sync::Arc::new(events));
+    state.signatures.store(std::sync::Arc::new(signatures));
     true
 }
 

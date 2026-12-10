@@ -356,6 +356,16 @@ impl HirariUnifiedEngine {
                 let old_rate =
                     crate::engine_block_host::hirari_engine_block_device_sample_rate(block);
                 rescale_transport_for_rate(block, old_rate, sample_rate);
+                // Tempo anchors ride the same recorded-rate authority:
+                // the map scales from its own recorded rate (a no-op
+                // at the already-authored rate, so a load followed by
+                // prepare cannot double-scale). Result ignored —
+                // the rate was validated above and transport
+                // saturation likewise never gates prepare.
+                let _ = crate::tempo::hirari_tempo_map_rescale_for_sample_rate(
+                    self.handle(H_TEMPO),
+                    sample_rate,
+                );
                 crate::engine_block_host::hirari_engine_block_set_device_format(
                     block, sample_rate, block_size,
                 );

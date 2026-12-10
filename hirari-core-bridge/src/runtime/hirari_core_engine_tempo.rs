@@ -146,9 +146,32 @@ fn replace_events(h: EditHandles, events: &[TempoEvent]) -> bool {
                 h.tempo,
                 events.as_ptr().cast(),
                 events.len(),
-                h.sample_rate,
+                replay_sample_rate(h),
             )
         }
+}
+
+/// The rate anchors are authored in RIGHT NOW (the map's recorded
+/// rate after any rescale), for history replay: handles captured at
+/// record time carry the then-device rate, but a sample-rate switch
+/// since then rescaled the map, so replaying captured coordinates
+/// verbatim would re-apply at stale positions AND re-poison the
+/// recorded rate via the mutators' rate store (round-21 audit).
+/// Falls back to the captured rate when the map reports none.
+fn replay_sample_rate(h: EditHandles) -> f64 {
+    crate::tempo::recorded_sample_rate(h.tempo).unwrap_or(h.sample_rate)
+}
+
+fn convert_replay_sample(sample: u64, from_rate: f64, to_rate: f64) -> u64 {
+    if !from_rate.is_finite()
+        || from_rate <= 0.0
+        || !to_rate.is_finite()
+        || to_rate <= 0.0
+        || from_rate == to_rate
+    {
+        return sample;
+    }
+    (sample as f64 * to_rate / from_rate).round() as u64
 }
 
 /// The lambda registered with the history by both time-signature operations:
@@ -156,6 +179,7 @@ fn replace_events(h: EditHandles, events: &[TempoEvent]) -> bool {
 /// recorded state was "none". The setter alone spares beat zero, where the
 /// always-present default signature was never removed.
 fn apply_signature(h: EditHandles, beat: f64, event: Option<SignatureEvent>) {
+    let rate = replay_sample_rate(h);
     match event {
         Some(event) => unsafe {
             hirari_tempo_map_add_time_signature(
@@ -163,11 +187,11 @@ fn apply_signature(h: EditHandles, beat: f64, event: Option<SignatureEvent>) {
                 beat,
                 event.numerator,
                 event.denominator,
-                h.sample_rate,
+                rate,
             );
         },
         None if beat > 0.0 => {
-            let _ = unsafe { hirari_tempo_map_remove_time_signature(h.tempo, beat, h.sample_rate) };
+            let _ = unsafe { hirari_tempo_map_remove_time_signature(h.tempo, beat, rate) };
         }
         None => {}
     }
@@ -177,10 +201,12 @@ fn apply_signature(h: EditHandles, beat: f64, event: Option<SignatureEvent>) {
 /// when it belongs at the very start of the map, move the displayed BPM with
 /// it; with no recorded event, drop whatever sits at that position.
 fn apply_tempo_event(h: EditHandles, sample: u64, event: Option<TempoEvent>) {
+    let rate = replay_sample_rate(h);
+    let sample = convert_replay_sample(sample, h.sample_rate, rate);
     match event {
         Some(event) => {
             unsafe {
-                hirari_tempo_map_add_tempo(h.tempo, sample, event.bpm, h.sample_rate, event.ramp);
+                hirari_tempo_map_add_tempo(h.tempo, sample, event.bpm, rate, event.ramp);
             }
             if sample == 0 {
                 unsafe { hirari_tempo_map_set_current_bpm(h.tempo, event.bpm as f32) };
@@ -188,7 +214,7 @@ fn apply_tempo_event(h: EditHandles, sample: u64, event: Option<TempoEvent>) {
         }
         None => {
             unsafe {
-                hirari_tempo_map_remove_tempo(h.tempo, sample, h.sample_rate);
+                hirari_tempo_map_remove_tempo(h.tempo, sample, rate);
             }
         }
     }
@@ -198,16 +224,19 @@ fn apply_tempo_event(h: EditHandles, sample: u64, event: Option<TempoEvent>) {
 /// is leaving and set it down at the other, so a redo travels forward and an
 /// undo travels back.
 fn apply_tempo_move(h: EditHandles, from: u64, to: u64, forward: bool) {
+    let rate = replay_sample_rate(h);
+    let from = convert_replay_sample(from, h.sample_rate, rate);
+    let to = convert_replay_sample(to, h.sample_rate, rate);
     let remove_sample = if forward { from } else { to };
     let Some(event) = event_at(h.tempo, remove_sample) else {
         return;
     };
     unsafe {
-        hirari_tempo_map_remove_tempo(h.tempo, remove_sample, h.sample_rate);
+        hirari_tempo_map_remove_tempo(h.tempo, remove_sample, rate);
     }
     let add_sample = if forward { to } else { from };
     unsafe {
-        hirari_tempo_map_add_tempo(h.tempo, add_sample, event.bpm, h.sample_rate, event.ramp);
+        hirari_tempo_map_add_tempo(h.tempo, add_sample, event.bpm, rate, event.ramp);
     }
 }
 
