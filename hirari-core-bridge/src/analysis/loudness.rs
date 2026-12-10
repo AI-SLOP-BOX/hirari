@@ -94,6 +94,13 @@ impl LoudnessPreset {
     /// A missing true peak (`None`, meter idle) applies no ceiling
     /// cap; a peak at/below −90 dBTP is silence for this purpose and
     /// likewise does not cap the gain.
+    ///
+    /// Precondition: `integrated_lufs`/`true_peak_db` were measured at
+    /// `current_gain`. Cumulative-since-reset meter readings rarely
+    /// satisfy that after a gain move or a previous preset apply —
+    /// use [`Self::target_master_gain_from_epoch`] with the gain the
+    /// readings accumulated at instead of scaling the current gain by
+    /// a stale delta.
     pub fn target_master_gain(
         self,
         current_gain: f32,
@@ -122,6 +129,80 @@ impl LoudnessPreset {
             return None;
         }
         Some(gain.clamp(0.0, 2.0))
+    }
+
+    /// [`Self::target_master_gain`] for readings that accumulated at
+    /// `epoch_gain` while the master gain has since moved to
+    /// `current_gain` (a slider move after playback, or a repeat
+    /// preset click re-reading the same cumulative meter values).
+    ///
+    /// The readings are first re-expressed at `current_gain`: a pure
+    /// gain change shifts loudness and true peak by the same
+    /// `20·log10(current/epoch)` dB, so the delegated computation
+    /// lands on the same absolute gain the epoch readings imply —
+    /// the loudness delta is applied once (from the epoch gain), not
+    /// again from the current gain — and the ceiling cap is computed
+    /// from the peak re-expressed at the current gain, so a peak
+    /// measured at the epoch gain still bounds the applied gain.
+    /// A repeat call with the same epoch readings converges: the
+    /// corrected delta (or ceiling headroom) is ~0 at the gain the
+    /// first call produced.
+    ///
+    /// `None` for an unknown epoch (`None`), a zero/non-finite/
+    /// out-of-range epoch or current gain, a non-finite reading, or
+    /// silence. The gated floor is judged in two explicitly distinct
+    /// stages, because the two refusals mean different things:
+    ///
+    /// * on the *epoch* reading first — the −70 floor is a sentinel
+    ///   for "no programme measured", not a level, so a large gain
+    ///   ratio must not resurrect epoch silence into a measurement;
+    /// * then on the *corrected* reading — a real but quiet epoch
+    ///   programme corrected to a much lower current gain can land
+    ///   below the floor (or above the meter range), and that refuses
+    ///   too rather than scaling from a level the current gain could
+    ///   never have measured. Callers surface the two stages with
+    ///   different feedback; neither is reported as a missing peak.
+    ///
+    /// A non-finite true peak (epoch or corrected) still refuses.
+    /// Callers must only pass readings that actually accumulated at
+    /// `epoch_gain`; readings accumulated across several gains
+    /// cannot be corrected by any single ratio (the mixed-gain
+    /// residual the epoch stamp declares).
+    pub fn target_master_gain_from_epoch(
+        self,
+        current_gain: f32,
+        epoch_gain: Option<f32>,
+        integrated_lufs: f32,
+        true_peak_db: Option<f32>,
+    ) -> Option<f32> {
+        let epoch_gain = epoch_gain?;
+        if !epoch_gain.is_finite() || epoch_gain <= 0.0 || epoch_gain > 2.0 {
+            return None;
+        }
+        if !current_gain.is_finite() || current_gain <= 0.0 || current_gain > 2.0 {
+            return None;
+        }
+        // Stage 1 — epoch silence/range, judged on the reading itself.
+        if !integrated_lufs.is_finite() || integrated_lufs <= -69.9 || integrated_lufs > 24.0 {
+            return None;
+        }
+        if matches!(true_peak_db, Some(peak) if !peak.is_finite()) {
+            return None;
+        }
+        let ratio_db = 20.0 * (current_gain / epoch_gain).log10();
+        if !ratio_db.is_finite() {
+            return None;
+        }
+        let corrected_lufs = integrated_lufs + ratio_db;
+        // Stage 2 — corrected silence/range, judged at the current
+        // gain. Checked explicitly here (the delegated call re-checks
+        // the same bounds) so the two floor refusals are separable
+        // in code, not just in the caller's feedback text.
+        if !corrected_lufs.is_finite() || corrected_lufs <= -69.9 || corrected_lufs > 24.0 {
+            return None;
+        }
+        let peak_at_current = true_peak_db.map(|peak| peak + ratio_db);
+        self.target_master_gain(current_gain, corrected_lufs, peak_at_current)
     }
 }
 
@@ -169,7 +250,13 @@ mod preset_tests {
             (Streaming, "streaming", "Streaming", -14.0, -1.0),
             (EbuR128, "ebu_r128", "EBU R128", -23.0, -1.0),
             (AtscA85, "atsc_a85", "ATSC A/85", -24.0, -2.0),
-            (JapaneseBroadcast, "japanese_broadcast", "Japanese Broadcast", -24.0, -1.0),
+            (
+                JapaneseBroadcast,
+                "japanese_broadcast",
+                "Japanese Broadcast",
+                -24.0,
+                -1.0,
+            ),
         ];
         assert_eq!(LoudnessPreset::ALL.len(), expected.len());
         for (preset, (want, id, label, target, ceiling)) in
@@ -188,12 +275,16 @@ mod preset_tests {
         // Streaming: -20 LUFS measured, peak -8 dBTP. Delta is +6 dB;
         // the -1 dBTP ceiling would allow +7 dB, so the full delta
         // applies: 10^(6/20) ~= 1.995.
-        let gain = Streaming.target_master_gain(1.0, -20.0, Some(-8.0)).unwrap();
+        let gain = Streaming
+            .target_master_gain(1.0, -20.0, Some(-8.0))
+            .unwrap();
         assert!((gain - 1.995_262_3).abs() < 1e-4, "got {gain}");
         // Same programme peaking at -2 dBTP: the ceiling caps the
         // change at +1 dB (10^(1/20) ~= 1.122) instead of chasing the
         // loudness target through the ceiling.
-        let gain = Streaming.target_master_gain(1.0, -20.0, Some(-2.0)).unwrap();
+        let gain = Streaming
+            .target_master_gain(1.0, -20.0, Some(-2.0))
+            .unwrap();
         assert!((gain - 1.122_018_4).abs() < 1e-4, "got {gain}");
         // Louder than target turns down: EBU -9 dB from unity.
         let gain = EbuR128.target_master_gain(1.0, -14.0, Some(-5.0)).unwrap();
@@ -221,9 +312,109 @@ mod preset_tests {
         assert_eq!(Streaming.target_master_gain(f32::NAN, -20.0, None), None);
         // A non-finite true peak is not "no peak": refuse rather than
         // gain into an unmeasured ceiling.
-        assert_eq!(Streaming.target_master_gain(1.0, -20.0, Some(f32::NAN)), None);
+        assert_eq!(
+            Streaming.target_master_gain(1.0, -20.0, Some(f32::NAN)),
+            None
+        );
         assert_eq!(
             Streaming.target_master_gain(1.0, -20.0, Some(f32::INFINITY)),
+            None
+        );
+    }
+
+    #[test]
+    fn target_master_gain_from_epoch_corrects_readings_to_current_gain() {
+        use super::LoudnessPreset::*;
+        // Measured at gain 1.0 (-20 LUFS, peak -2 dBTP), master gain
+        // since moved to 1.5 with no new programme accumulated. The
+        // epoch-corrected result is the absolute gain the epoch
+        // readings imply (ceiling-bound: 10^(1/20) from the epoch
+        // gain 1.0), NOT the current gain scaled by the stale delta
+        // (1.5 * 10^(1/20) ~= 1.683) the pre-fix math produced.
+        let gain = Streaming
+            .target_master_gain_from_epoch(1.5, Some(1.0), -20.0, Some(-2.0))
+            .unwrap();
+        assert!((gain - 1.122_018_4).abs() < 1e-4, "got {gain}");
+        // Uncapped case likewise lands from the epoch gain:
+        // 10^(6/20) ~= 1.995, independent of the current 1.5.
+        let gain = Streaming
+            .target_master_gain_from_epoch(1.5, Some(1.0), -20.0, Some(-8.0))
+            .unwrap();
+        assert!((gain - 1.995_262_3).abs() < 1e-4, "got {gain}");
+        // Turn-down from a raised current gain still lands on the
+        // epoch-implied absolute gain.
+        let gain = EbuR128
+            .target_master_gain_from_epoch(1.5, Some(1.0), -14.0, Some(-5.0))
+            .unwrap();
+        assert!((gain - 0.354_813_4).abs() < 1e-4, "got {gain}");
+        // Epoch == current is exactly the direct computation.
+        assert_eq!(
+            Streaming.target_master_gain_from_epoch(1.25, Some(1.25), -20.0, Some(-2.0)),
+            Streaming.target_master_gain(1.25, -20.0, Some(-2.0))
+        );
+        // Repeat click with the same epoch readings at the gain the
+        // first call produced converges to ~0 delta (here exactly
+        // the ceiling: corrected peak sits on -1.0 dBTP), so the
+        // second click is a no-op rather than a second +1 dB.
+        let first = Streaming
+            .target_master_gain_from_epoch(1.5, Some(1.0), -20.0, Some(-2.0))
+            .unwrap();
+        let second = Streaming
+            .target_master_gain_from_epoch(first, Some(1.0), -20.0, Some(-2.0))
+            .unwrap();
+        assert!(
+            (second - first).abs() < 1e-4,
+            "first {first}, second {second}"
+        );
+    }
+
+    #[test]
+    fn target_master_gain_from_epoch_refuses_unknown_or_invalid_epoch() {
+        use super::LoudnessPreset::*;
+        // Unknown epoch: the readings' gain is not known, so no
+        // honest correction exists.
+        assert_eq!(
+            Streaming.target_master_gain_from_epoch(1.0, None, -20.0, Some(-2.0)),
+            None
+        );
+        for epoch in [0.0, -1.0, 2.5, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                Streaming.target_master_gain_from_epoch(1.0, Some(epoch), -20.0, Some(-2.0)),
+                None,
+                "epoch {epoch}"
+            );
+        }
+        // Stage-1 guard: epoch silence stays refused even when a
+        // large gain ratio would shift the corrected value above
+        // the floor (the sentinel is not a level to scale).
+        assert_eq!(
+            Streaming.target_master_gain_from_epoch(2.0, Some(0.1), -70.0, Some(-8.0)),
+            None
+        );
+        // Stage-2 guard: a real quiet epoch reading (-50 LUFS,
+        // above the floor) corrected to a much lower current gain
+        // lands below the floor (ratio 20*log10(0.05/1.0) ~= -26 dB,
+        // corrected ~= -76 LUFS) and refuses on the corrected
+        // value instead of applying from an unmeasurable level.
+        assert_eq!(
+            Streaming.target_master_gain_from_epoch(0.05, Some(1.0), -50.0, None),
+            None
+        );
+        // Symmetrically, a loud epoch reading corrected above the
+        // meter range (ratio ~= +26 dB) refuses on the corrected
+        // value as well.
+        assert_eq!(
+            Streaming.target_master_gain_from_epoch(2.0, Some(0.1), 20.0, None),
+            None
+        );
+        // A non-finite epoch peak is refused, never dropped to an
+        // uncapped delta.
+        assert_eq!(
+            Streaming.target_master_gain_from_epoch(1.5, Some(1.0), -20.0, Some(f32::NAN)),
+            None
+        );
+        assert_eq!(
+            Streaming.target_master_gain_from_epoch(1.5, Some(1.0), -20.0, Some(f32::INFINITY)),
             None
         );
     }

@@ -1,6 +1,6 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const FIR: [[f32; 12]; 4] = [
@@ -96,6 +96,15 @@ struct MeterCore {
     rms_l: AtomicU32,
     rms_r: AtomicU32,
     lra_history: Mutex<LraHistory>,
+    /// Cumulative-readings generation: incremented by every
+    /// `hirari_master_meter_reset` (which `prepare` routes through, so
+    /// exactly once per prepare). Readings published at generation N
+    /// accumulated only since the reset that produced N; the
+    /// loudness-preset epoch stamp keys on it to re-base after a
+    /// reset instead of correcting post-reset readings from a
+    /// pre-reset gain. Relaxed: the counter is only compared for
+    /// equality across control-thread reads, never used to order DSP.
+    generation: AtomicU64,
 }
 
 impl MeterDspState {
@@ -224,6 +233,7 @@ pub extern "C" fn hirari_master_meter_create(sample_rate: f64) -> *mut c_void {
         rms_l: AtomicU32::new(0.0_f32.to_bits()),
         rms_r: AtomicU32::new(0.0_f32.to_bits()),
         lra_history: Mutex::new(LraHistory::new()),
+        generation: AtomicU64::new(0),
     }))
     .cast()
 }
@@ -282,6 +292,11 @@ pub unsafe extern "C" fn hirari_master_meter_reset(state: *mut c_void) {
         .store(0.0_f32.to_bits(), Ordering::Relaxed);
     core.rms_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
     core.rms_r.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    // Every reset starts a new cumulative-readings epoch. `prepare`
+    // reaches this through its `hirari_master_meter_reset` call, so
+    // prepare (every device/project re-prepare) increments exactly
+    // once — never twice for the `dsp.reset()` prepare also runs.
+    core.generation.fetch_add(1, Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -421,6 +436,31 @@ pub unsafe fn hirari_master_meter_loudness_range(state: *const c_void) -> Option
     crate::loudness_analyzer::loudness_range_from_block_energies(&energies)
 }
 
+/// Current cumulative-readings generation of the meter (`None` for a
+/// null state). Starts at 0 at creation and increments by one on
+/// every `hirari_master_meter_reset` — including the reset every
+/// `hirari_master_meter_prepare` runs — so generation equality is
+/// exactly "no reset since the readings started accumulating".
+/// Declared plumbing choice: exposed via this getter (and the FFI
+/// wrapper below), not via `master_loudness_range_json`, whose
+/// builder is outside this change's ownership; the JSON gains the
+/// field additively in a follow-up without changing this counter.
+///
+/// # Safety
+/// `state` must be a live handle from `hirari_master_meter_create`
+/// (or null, which yields `None`).
+pub unsafe fn hirari_master_meter_generation_value(state: *const c_void) -> Option<u64> {
+    let core = unsafe { state.cast::<MeterCore>().as_ref() }?;
+    Some(core.generation.load(Ordering::Relaxed))
+}
+
+/// FFI form of [`hirari_master_meter_generation_value`]; a null state
+/// reads as `u64::MAX`, a sentinel no reachable reset count equals.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_master_meter_generation(state: *const c_void) -> u64 {
+    unsafe { hirari_master_meter_generation_value(state) }.unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod loudness_range_tests {
     use super::*;
@@ -436,6 +476,10 @@ mod loudness_range_tests {
 
         fn range(&self) -> Option<f32> {
             unsafe { hirari_master_meter_loudness_range(self.0) }
+        }
+
+        fn generation(&self) -> Option<u64> {
+            unsafe { hirari_master_meter_generation_value(self.0) }
         }
 
         fn feed(&self, amplitude: f32, seconds: usize) {
@@ -516,6 +560,38 @@ mod loudness_range_tests {
             "got {:?}",
             meter.range()
         );
+    }
+
+    #[test]
+    fn generation_increments_on_every_reset_and_once_per_prepare() {
+        let meter = Meter::new();
+        assert_eq!(meter.generation(), Some(0), "creation starts generation 0");
+        assert_eq!(
+            unsafe { hirari_master_meter_generation_value(std::ptr::null()) },
+            None
+        );
+        assert_eq!(
+            unsafe { hirari_master_meter_generation(std::ptr::null()) },
+            u64::MAX,
+            "null state reads as the FFI sentinel"
+        );
+        meter.feed(0.5, 1);
+        assert_eq!(meter.generation(), Some(0), "processing never bumps it");
+
+        unsafe { hirari_master_meter_reset(meter.0) };
+        assert_eq!(meter.generation(), Some(1));
+        unsafe { hirari_master_meter_reset(meter.0) };
+        assert_eq!(meter.generation(), Some(2));
+
+        // Prepare re-runs the reset lifecycle, so the re-prepare path
+        // that fires on every prepare_to_play / project load bumps
+        // the generation exactly once per prepare.
+        unsafe { hirari_master_meter_prepare(meter.0, 44_100.0) };
+        assert_eq!(meter.generation(), Some(3));
+        unsafe { hirari_master_meter_prepare(meter.0, 48_000.0) };
+        assert_eq!(meter.generation(), Some(4));
+        unsafe { hirari_master_meter_reset(std::ptr::null_mut()) };
+        assert_eq!(meter.generation(), Some(4), "null reset is a no-op");
     }
 
     #[test]

@@ -69,15 +69,35 @@ pub(crate) fn short_term_lufs_from_json(json: &str) -> Option<f32> {
     }
 }
 
-/// True-peak ceiling in dB for a click-time measurement: the louder
-/// linear channel converted to dB, or `None` at silence so the preset
-/// gain math applies no ceiling cap to an unmeasured peak.
-fn measured_true_peak_db(peak_l: f32, peak_r: f32) -> Option<f32> {
+/// True-peak reading for a preset click, keeping the cases the
+/// ceiling math must distinguish instead of collapsing them:
+///
+/// * `Silence` — a finite peak at/below the silence threshold: no
+///   programme peaked, so the preset math applies no ceiling cap
+///   (the core gate already refuses silence on integrated loudness);
+/// * `Db` — the louder finite channel converted to dBTP;
+/// * `Invalid` — either channel is non-finite. This must refuse the
+///   apply: folding it into `Silence`/`None` would silently drop
+///   the ceiling and gain into an unmeasured peak (the core refuses
+///   `Some(non-finite)` for the same reason).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MeasuredTruePeak {
+    Silence,
+    Db(f32),
+    Invalid,
+}
+
+fn measured_true_peak(peak_l: f32, peak_r: f32) -> MeasuredTruePeak {
+    // Check finiteness per channel first: `f32::max` would silently
+    // discard a NaN on one side and report the other channel.
+    if !peak_l.is_finite() || !peak_r.is_finite() {
+        return MeasuredTruePeak::Invalid;
+    }
     let peak = peak_l.abs().max(peak_r.abs());
-    if !peak.is_finite() || peak <= 1.0e-8 {
-        None
+    if peak <= 1.0e-8 {
+        MeasuredTruePeak::Silence
     } else {
-        Some(20.0 * peak.log10())
+        MeasuredTruePeak::Db(20.0 * peak.log10())
     }
 }
 
@@ -101,6 +121,24 @@ fn selected_loudness_preset() -> Option<LoudnessPreset> {
 fn set_selected_loudness_preset(preset: LoudnessPreset) {
     LOUDNESS_PRESET_SELECTED.with(|selected| *selected.borrow_mut() = Some(preset.id()));
 }
+
+// No apply fingerprint side-table: the earlier design remembered
+// the readings of the last successful apply and used it to choose
+// between epoch correction and face value. That permanently
+// disabled stamp correction after the first apply whenever the
+// readings changed (the mismatch branch took `current_gain` as the
+// epoch), reintroducing double-counting on later gain moves. The
+// generation-keyed epoch stamp in `master_edit_host` removes the
+// need entirely: the stamp never re-bases on a gain change within
+// a meter generation, so a repeat click with unchanged readings
+// corrects to the same absolute gain (delta ~0, tolerance no-op)
+// and later gain moves still correct from the stamp. Readings
+// accumulated across several gains within one generation remain
+// mixed-gain approximated by that single stamp (declared in
+// `master_edit_host`); readings freshly accumulated at a new gain
+// are no longer silently taken at face value either — they are
+// corrected from the generation stamp like every other reading
+// of the generation.
 
 #[cfg(test)]
 fn clear_loudness_preset_selection() {
@@ -146,18 +184,81 @@ pub(crate) fn loudness_target_label(
     }
 }
 
+/// Relative gain tolerance for the repeat-click no-op: a computed
+/// gain within this fraction of the current gain is float noise
+/// around an already-reached target/ceiling (~0.001 dB), not a
+/// refinement worth an undo entry or a meter disturbance.
+const LOUDNESS_PRESET_NOOP_RELATIVE_TOLERANCE: f32 = 1.0e-4;
+
+/// Accurate refusal text for a preset computation that corrected
+/// to nothing. Declared guard choice (mirrors the two stages in
+/// `target_master_gain_from_epoch`): epoch silence — the −70
+/// sentinel — says "no measured loudness"; a real quiet reading
+/// corrected below the meter floor at the current gain says so
+/// (it must not read as "no measured loudness"); a muted current
+/// gain and non-finite values say what they are. A non-finite true
+/// peak never reaches here (refused earlier, on the raw reading).
+fn loudness_correction_refusal_message(
+    current_gain: f32,
+    epoch_gain: f32,
+    integrated: f32,
+) -> String {
+    if !integrated.is_finite() {
+        return "non-finite loudness reading — refusing to apply".to_owned();
+    }
+    if integrated <= -69.9 {
+        return "no measured loudness yet — play audio first".to_owned();
+    }
+    if current_gain.is_finite() && current_gain <= 0.0 {
+        return "master gain is muted — raise it before applying a preset".to_owned();
+    }
+    if usable_correction_ratio(current_gain, epoch_gain) {
+        let corrected = integrated + 20.0 * (current_gain / epoch_gain).log10();
+        if !corrected.is_finite() || corrected <= -69.9 {
+            return "measured loudness at the current master gain is below the meter floor — play audio at the current gain first"
+                .to_owned();
+        }
+    }
+    "the measured loudness cannot be corrected from its measurement epoch to the current master gain"
+        .to_owned()
+}
+
+fn usable_correction_ratio(current_gain: f32, epoch_gain: f32) -> bool {
+    current_gain.is_finite()
+        && current_gain > 0.0
+        && current_gain <= 2.0
+        && epoch_gain.is_finite()
+        && epoch_gain > 0.0
+        && epoch_gain <= 2.0
+}
+
 /// Preset commit, factored out of the button closures (the
 /// track-presets SAVE precedent): scales the master gain to the
 /// preset target through the same `HirariCore::set_master_gain` the
 /// gain slider uses, so the change lands as the single transactional
 /// "Master Gain" undo entry that path already records. Refuses —
 /// without touching the gain or the selected preset — when no
-/// programme loudness has been measured yet.
+/// programme loudness has been measured yet, when the true-peak
+/// reading is non-finite, or when the readings' measurement-epoch
+/// gain is unknown.
+///
+/// Epoch handling: the cumulative meter readings were measured at
+/// some gain that is generally not the current one (any gain move
+/// or a previous preset apply since they accumulated). The readings
+/// are therefore always corrected from the generation- and
+/// engine-keyed stamp the master-edit host resolves for this core
+/// (`master_gain_measurement_epoch`): the stamp re-bases only when
+/// the meter generation advanced (a reset intervened), never on a
+/// gain change within a generation, and a stamp belonging to
+/// another core refuses. There is no apply fingerprint: a repeat
+/// click with unchanged readings corrects to the same absolute
+/// gain, landing inside the tolerance no-op — success status, no
+/// gain write, no undo entry — instead of re-applying the delta.
 fn apply_loudness_preset(
     core: &HirariCore,
     preset: LoudnessPreset,
     integrated_lufs: Option<f32>,
-    true_peak_db: Option<f32>,
+    true_peak: MeasuredTruePeak,
     gain_state: &State<f32>,
     status: &State<String>,
     feedback: &State<Option<String>>,
@@ -175,23 +276,68 @@ fn apply_loudness_preset(
     let Some(integrated) = integrated_lufs else {
         return refuse("no measured loudness yet — play audio first".to_owned());
     };
-    let Some(new_gain) = preset.target_master_gain(core.master_gain(), integrated, true_peak_db)
-    else {
+    if !integrated.is_finite() {
+        return refuse("non-finite loudness reading — refusing to apply".to_owned());
+    }
+    if integrated <= -69.9 {
+        // Epoch silence (the meter's gated floor sentinel): there
+        // is no programme level for an epoch ratio to correct.
         return refuse("no measured loudness yet — play audio first".to_owned());
+    }
+    if true_peak == MeasuredTruePeak::Invalid {
+        return refuse(
+            "non-finite true-peak reading — refusing to apply without a measured ceiling"
+                .to_owned(),
+        );
+    }
+    let true_peak_db = match true_peak {
+        MeasuredTruePeak::Silence => None,
+        MeasuredTruePeak::Db(db) => Some(db),
+        MeasuredTruePeak::Invalid => unreachable!("refused above"),
     };
+    let current_gain = core.master_gain();
+    let Some(epoch) = hirari_core_bridge::master_edit_host::master_gain_measurement_epoch(core)
+    else {
+        return refuse(
+            "loudness was not measured at a known master gain — play audio at the current master gain first"
+                .to_owned(),
+        );
+    };
+    let epoch_gain = epoch.gain;
+    let Some(new_gain) = preset.target_master_gain_from_epoch(
+        current_gain,
+        Some(epoch_gain),
+        integrated,
+        true_peak_db,
+    ) else {
+        return refuse(loudness_correction_refusal_message(
+            current_gain,
+            epoch_gain,
+            integrated,
+        ));
+    };
+    let applied = |status: &State<String>, feedback: &State<Option<String>>| {
+        set_selected_loudness_preset(preset);
+        status.set(format!(
+            "LOUDNESS PRESET APPLIED · {} {:.1} LUFS ▸ {:.1} dBTP",
+            preset.label(),
+            target,
+            ceiling
+        ));
+        feedback.set(None);
+        true
+    };
+    if (new_gain - current_gain).abs() <= current_gain * LOUDNESS_PRESET_NOOP_RELATIVE_TOLERANCE {
+        // Already at the preset target (or ceiling) for these
+        // readings: succeed without writing the gain, so no undo
+        // entry is recorded and the meter is not disturbed.
+        return applied(status, feedback);
+    }
     if !core.set_master_gain(new_gain) {
         return refuse("the engine refused the new master gain".to_owned());
     }
     gain_state.set(new_gain);
-    set_selected_loudness_preset(preset);
-    status.set(format!(
-        "LOUDNESS PRESET APPLIED · {} {:.1} LUFS ▸ {:.1} dBTP",
-        preset.label(),
-        target,
-        ceiling
-    ));
-    feedback.set(None);
-    true
+    applied(status, feedback)
 }
 
 impl HirariAmeApp {
@@ -214,6 +360,17 @@ impl HirariAmeApp {
             .core
             .as_ref()
             .map(|core| core.master_loudness_range_json());
+        // First-paint-per-meter-generation epoch stamp: readings
+        // accumulating since the last meter reset (creation, or the
+        // prepare every device/project re-prepare runs) are stamped
+        // at the gain first observed here — the startup gain on the
+        // common never-touched-the-slider path, and the re-based
+        // gain after a reset. Within a generation paint never
+        // re-bases the stamp; see `master_edit_host` for the rules
+        // and the post-reset-drag approximation.
+        if let Some(core) = &self.core {
+            hirari_core_bridge::master_edit_host::note_master_gain_measurement_epoch(core);
+        }
         let lra_label = loudness_json
             .as_deref()
             .and_then(|json| loudness_range_label(loudness_range_from_json(json)));
@@ -287,13 +444,12 @@ impl HirariAmeApp {
                             let polled = apply_integrated.get();
                             (polled.is_finite() && polled > -69.9).then_some(polled)
                         });
-                    let true_peak_db =
-                        measured_true_peak_db(apply_peak_l.get(), apply_peak_r.get());
+                    let true_peak = measured_true_peak(apply_peak_l.get(), apply_peak_r.get());
                     apply_loudness_preset(
                         core,
                         preset,
                         integrated,
-                        true_peak_db,
+                        true_peak,
                         &apply_gain,
                         &apply_status,
                         &apply_feedback,
@@ -471,9 +627,24 @@ mod loudness_range_label_tests {
             loudness_preset_button_label(LoudnessPreset::JapaneseBroadcast),
             "Japanese Broadcast -24▸-1.0"
         );
-        assert_eq!(measured_true_peak_db(0.0, 0.0), None);
-        let peak_db = measured_true_peak_db(0.5, 0.25).expect("audible peak converts");
-        assert!((peak_db - (-6.020_6)).abs() < 1e-3, "got {peak_db}");
+        assert_eq!(measured_true_peak(0.0, 0.0), MeasuredTruePeak::Silence);
+        match measured_true_peak(0.5, 0.25) {
+            MeasuredTruePeak::Db(peak_db) => {
+                assert!((peak_db - (-6.020_6)).abs() < 1e-3, "got {peak_db}");
+            }
+            other => panic!("audible peak must convert to dB, got {other:?}"),
+        }
+        // Non-finite on either channel is Invalid, never Silence: a
+        // NaN on one side must not be discarded by `f32::max`.
+        assert_eq!(measured_true_peak(f32::NAN, 0.5), MeasuredTruePeak::Invalid);
+        assert_eq!(
+            measured_true_peak(0.5, f32::INFINITY),
+            MeasuredTruePeak::Invalid
+        );
+        assert_eq!(
+            measured_true_peak(f32::NEG_INFINITY, 0.0),
+            MeasuredTruePeak::Invalid
+        );
     }
 
     #[test]
@@ -493,7 +664,7 @@ mod loudness_range_label_tests {
                     &core,
                     LoudnessPreset::Streaming,
                     Some(-20.0),
-                    Some(-2.0),
+                    MeasuredTruePeak::Db(-2.0),
                     &app.master_gain,
                     &app.status,
                     &app.transport_feedback,
@@ -519,7 +690,7 @@ mod loudness_range_label_tests {
                     &core,
                     LoudnessPreset::EbuR128,
                     Some(-14.0),
-                    Some(-5.0),
+                    MeasuredTruePeak::Db(-5.0),
                     &app.master_gain,
                     &app.status,
                     &app.transport_feedback,
@@ -538,7 +709,7 @@ mod loudness_range_label_tests {
                     &core,
                     LoudnessPreset::Streaming,
                     None,
-                    None,
+                    MeasuredTruePeak::Silence,
                     &app.master_gain,
                     &app.status,
                     &app.transport_feedback,
@@ -550,6 +721,397 @@ mod loudness_range_label_tests {
                     app.transport_feedback
                         .get()
                         .is_some_and(|m| m.contains("no measured loudness")),
+                    "{:?}",
+                    app.transport_feedback.get()
+                );
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_corrects_for_gain_change_since_measurement() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+
+                // Measured at gain 1.0, then the master gain moves to
+                // 1.5 with no new programme accumulated (the readings
+                // below are the epoch readings). The pre-fix handler
+                // scaled the *current* 1.5 by the stale -20 LUFS
+                // delta and double-counted; the epoch-corrected
+                // handler lands on the absolute gain the epoch
+                // readings imply.
+                assert!(core.set_master_gain(1.0));
+                assert_eq!(
+                    hirari_core_bridge::master_edit_host::master_gain_measurement_epoch(&core)
+                        .map(|epoch| epoch.gain),
+                    Some(1.0)
+                );
+                assert!(core.set_master_gain(1.5));
+                assert_eq!(
+                    hirari_core_bridge::master_edit_host::master_gain_measurement_epoch(&core)
+                        .map(|epoch| epoch.gain),
+                    Some(1.0),
+                    "gain move must not re-base the measurement epoch"
+                );
+                let depth_before = core.undo_depth();
+                assert!(apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                // Ceiling-bound from the epoch gain:
+                // 1.0 * 10^(1/20) = 1.1220184 (the -1 dBTP ceiling
+                // minus the epoch peak -2 dBTP), not the double-
+                // counted 1.5 * 10^(1/20) = 1.683.
+                assert!(
+                    (core.master_gain() - 1.122_018_4).abs() < 1e-4,
+                    "epoch-corrected gain must land on 1.1220184, got {}",
+                    core.master_gain()
+                );
+                assert_eq!(core.undo_depth(), depth_before + 1);
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_repeat_clicks_converge_without_extra_undo() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.set_master_gain(1.0));
+                assert!(apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                let applied_gain = core.master_gain();
+                assert!(
+                    (applied_gain - 1.122_018_4).abs() < 1e-4,
+                    "got {applied_gain}"
+                );
+                let depth_after_first = core.undo_depth();
+
+                // Double-click with the same (still cumulative)
+                // readings: corrected from the generation stamp the
+                // delta/ceiling headroom is ~0, so the repeat click
+                // succeeds as a no-op — same gain, no new undo.
+                // (No fingerprint any more: the stamp never re-bases
+                // on the gain change the first click itself made.)
+                assert!(apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core.master_gain(), applied_gain);
+                assert_eq!(core.undo_depth(), depth_after_first);
+                assert_eq!(app.transport_feedback.get(), None);
+
+                // Later gain move, then a click re-reading the same
+                // cumulative epoch readings: still corrected from
+                // the stamp, landing back on the absolute
+                // ceiling-correct gain. The removed fingerprint
+                // branch took the current gain as epoch on any
+                // readings change and double-counted here
+                // (1.5 * 10^(1/20) ~= 1.683).
+                assert!(core.set_master_gain(1.5));
+                let depth_after_drag = core.undo_depth();
+                assert!(apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert!(
+                    (core.master_gain() - applied_gain).abs() < 1e-4,
+                    "stamp-corrected repeat click must land on {applied_gain}, got {}",
+                    core.master_gain()
+                );
+                assert_eq!(core.undo_depth(), depth_after_drag + 1);
+                let reapplied_gain = core.master_gain();
+
+                // And once more unchanged: tolerance no-op again.
+                // Semantics-change note: the pre-redesign test's
+                // "fresh readings taken at face value" sub-cases are
+                // gone with the fingerprint — same-generation
+                // readings are always stamp-corrected now; fresh
+                // accumulation at a new gain is the declared
+                // mixed-gain residual, not a face-value path.
+                let depth_after_reapply = core.undo_depth();
+                assert!(apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core.master_gain(), reapplied_gain);
+                assert_eq!(core.undo_depth(), depth_after_reapply);
+                assert_eq!(selected_loudness_preset(), Some(LoudnessPreset::Streaming));
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_refuses_non_finite_true_peak() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.set_master_gain(1.0));
+                let depth_before = core.undo_depth();
+
+                // A non-finite peak must refuse with feedback, never
+                // degrade to "no ceiling cap" and apply uncapped.
+                assert!(!apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Invalid,
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core.master_gain(), 1.0);
+                assert_eq!(core.undo_depth(), depth_before);
+                assert_eq!(selected_loudness_preset(), None);
+                assert_eq!(app.status.get(), "LOUDNESS PRESET FAILED");
+                assert!(
+                    app.transport_feedback
+                        .get()
+                        .is_some_and(|m| m.contains("non-finite true-peak")),
+                    "{:?}",
+                    app.transport_feedback.get()
+                );
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_refuses_when_measurement_gain_unknown() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                // No host-mediated gain change and no master-card
+                // paint yet on this thread: the epoch is unknown, so
+                // readings cannot be honestly corrected or trusted
+                // at the current gain.
+                assert_eq!(
+                    hirari_core_bridge::master_edit_host::master_gain_measurement_epoch(&core),
+                    None
+                );
+                let gain_before = core.master_gain();
+                let depth_before = core.undo_depth();
+                assert!(!apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core.master_gain(), gain_before);
+                assert_eq!(core.undo_depth(), depth_before);
+                assert!(
+                    app.transport_feedback
+                        .get()
+                        .is_some_and(|m| m.contains("not measured at a known master gain")),
+                    "{:?}",
+                    app.transport_feedback.get()
+                );
+
+                // Recovery: a host-mediated gain move stamps the
+                // pre-change gain as the epoch and the same readings
+                // then apply (ceiling-bound from that epoch).
+                assert!(core.set_master_gain(1.0));
+                assert!(apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert!(
+                    (core.master_gain() - 1.122_018_4).abs() < 1e-4,
+                    "got {}",
+                    core.master_gain()
+                );
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_refuses_another_cores_epoch_stamp() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core_a = app.core.clone().expect("headless core must exist");
+                // Stamp core A's epoch only.
+                assert!(core_a.set_master_gain(1.0));
+                assert!(
+                    hirari_core_bridge::master_edit_host::master_gain_measurement_epoch(&core_a)
+                        .is_some()
+                );
+
+                // A second, independent core (kept alive alongside A)
+                // must refuse: A's stamp is not B's epoch.
+                let core_b =
+                    HirariCore::new_offline().expect("second offline core must initialize");
+                let gain_b_before = core_b.master_gain();
+                let depth_b_before = core_b.undo_depth();
+                assert!(!apply_loudness_preset(
+                    &core_b,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core_b.master_gain(), gain_b_before);
+                assert_eq!(core_b.undo_depth(), depth_b_before);
+                assert_eq!(selected_loudness_preset(), None);
+                assert!(
+                    app.transport_feedback
+                        .get()
+                        .is_some_and(|m| m.contains("not measured at a known master gain")),
+                    "{:?}",
+                    app.transport_feedback.get()
+                );
+
+                // Recovery for B: a host-mediated gain move stamps
+                // B's own pre-change gain and the same readings apply.
+                assert!(core_b.set_master_gain(1.0));
+                assert!(apply_loudness_preset(
+                    &core_b,
+                    LoudnessPreset::Streaming,
+                    Some(-20.0),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert!(
+                    (core_b.master_gain() - 1.122_018_4).abs() < 1e-4,
+                    "got {}",
+                    core_b.master_gain()
+                );
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_refuses_corrected_below_floor_with_accurate_feedback() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                // Stamp the epoch at the (default) pre-change gain
+                // 1.0, then drag the master gain far down: a real
+                // -50 LUFS epoch reading corrects to ~= -76 LUFS at
+                // gain 0.05 (ratio ~= -26 dB) — below the meter
+                // floor. That must refuse as below-floor, not as
+                // "no measured loudness".
+                assert!(core.set_master_gain(1.0));
+                assert!(core.set_master_gain(0.05));
+                let depth_before = core.undo_depth();
+                assert!(!apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(-50.0),
+                    MeasuredTruePeak::Silence,
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core.master_gain(), 0.05);
+                assert_eq!(core.undo_depth(), depth_before);
+                assert_eq!(selected_loudness_preset(), None);
+                let feedback = app.transport_feedback.get().expect("refusal feedback");
+                assert!(
+                    feedback.contains("below the meter floor"),
+                    "feedback must name the corrected floor: {feedback}"
+                );
+                assert!(
+                    !feedback.contains("no measured loudness"),
+                    "feedback must not claim nothing was measured: {feedback}"
+                );
+
+                // A non-finite integrated reading likewise refuses
+                // with its own accurate text, gain untouched.
+                assert!(!apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    Some(f32::NAN),
+                    MeasuredTruePeak::Db(-2.0),
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core.master_gain(), 0.05);
+                assert!(
+                    app.transport_feedback
+                        .get()
+                        .is_some_and(|m| m.contains("non-finite loudness")),
                     "{:?}",
                     app.transport_feedback.get()
                 );
