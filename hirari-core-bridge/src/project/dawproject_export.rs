@@ -9,8 +9,13 @@ pub(in crate::dawproject) struct EmbeddedMedia {
 /// Export a native project document to a DAWproject 1.0 archive.
 ///
 /// Supported audio media is embedded in the archive. Relative source paths resolve from
-/// the directory containing `source_project`. Destination replacement is
-/// atomic after the complete ZIP archive has been flushed and synced.
+/// the directory containing `source_project` and — mirroring native
+/// load/save — must canonical-resolve (after following symlinks) inside
+/// that directory; absolute source paths are allowed by design. The
+/// embedded filename's extension is taken from the resolved target, not
+/// from a symlink's name, so `link.wav` -> `real.flac` embeds as `.flac`.
+/// Destination replacement is atomic after the complete ZIP archive has
+/// been flushed and synced.
 pub fn export_dawproject_file(
     document: &ProjectDocument,
     source_project: &Path,

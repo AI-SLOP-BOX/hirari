@@ -41,6 +41,20 @@ pub struct DawProjectImportReport {
     pub unsupported_plugin_count: usize,
 }
 
+/// Resolves a region's stored media path the way native load/save does
+/// (`validate_region_asset_files` in `project_validation.rs`):
+/// followed metadata is accepted (a final-component symlink to a regular
+/// file is legitimate media), but a *relative* stored path must still
+/// resolve — after following every symlink — inside the project
+/// directory. A relative in-project symlink to an external file is
+/// refused by name instead of being embedded byte-for-byte, while an
+/// *absolute* stored path is allowed by design wherever it points.
+///
+/// The returned path is the canonical resolved target, so the format
+/// check, the Symphonia hint in [`read_audio_info`], and the extension
+/// of the embedded archive filename in `dawproject_export.rs` all
+/// describe the target's bytes rather than a link name that may lie
+/// (`link.wav` -> `real.flac` embeds as `.flac`, never as `.wav`).
 fn resolve_region_path(source_root: &Path, region: &ProjectRegion) -> Result<PathBuf> {
     let path = Path::new(&region.path);
     let resolved = if path.is_absolute() {
@@ -55,9 +69,33 @@ fn resolve_region_path(source_root: &Path, region: &ProjectRegion) -> Result<Pat
             resolved.display()
         );
     }
-    supported_audio_extension(resolved.to_string_lossy().as_ref())
+    let canonical = fs::canonicalize(&resolved).with_context(|| {
+        format!(
+            "could not resolve region {} asset {}",
+            region.id,
+            resolved.display()
+        )
+    })?;
+    if !path.is_absolute() {
+        let canonical_root = fs::canonicalize(source_root).with_context(|| {
+            format!(
+                "could not resolve project directory for region {} asset {}",
+                region.id,
+                source_root.display()
+            )
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            bail!(
+                "region {} asset escapes the project directory: {} (resolved to {})",
+                region.id,
+                region.path,
+                canonical.display()
+            );
+        }
+    }
+    supported_audio_extension(canonical.to_string_lossy().as_ref())
         .context("DAWproject audio format is unsupported")?;
-    Ok(resolved)
+    Ok(canonical)
 }
 
 fn supported_audio_extension(path: &str) -> Option<&'static str> {
@@ -644,6 +682,154 @@ mod tests {
         assert!(
             error.to_string().contains("broken.wav"),
             "the refusal must name the broken asset: {error}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn dawproject_fixture_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-dawproject-escape-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn document_with_region_path(path: String) -> ProjectDocument {
+        let layout = r#"[{"id":7,"name":"Vocal","type":"Audio","regions":[]}]"#;
+        let mut document =
+            ProjectDocument::from_layout_json("Escape", 120.0, 48_000.0, layout).unwrap();
+        document.regions.push(ProjectRegion {
+            id: 1,
+            track_id: 7,
+            name: "Vox".to_string(),
+            path,
+            start: 0,
+            length: 4_800,
+            source_length: 4_800,
+            source_sample_rate: 48_000,
+            source_offset: 0,
+            base_source_offset: 0,
+            base_length: 4_800,
+            base_start: Some(0),
+            muted: false,
+            locked: false,
+            clip_gain: 1.0,
+            fade_in_samples: 0,
+            fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            pitch_semitones: 0.0,
+            reverse: false,
+            loop_count: 1,
+            sync_group: 0,
+            processing_history: Vec::new(),
+            range_edits: Vec::new(),
+            audio_note_segments: Vec::new(),
+        });
+        document.validate().unwrap();
+        document
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_to_external_file_is_refused_at_export() {
+        // Mirrors the native save gate: a relative stored path whose
+        // canonical target leaves the project directory must not be
+        // embedded, even though the link itself sits inside it.
+        let root = dawproject_fixture_dir("external");
+        let project_dir = root.join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        let real_wav = root.join("external").join("real.wav");
+        fs::create_dir_all(real_wav.parent().unwrap()).unwrap();
+        fs::write(&real_wav, wav_bytes(4_800)).unwrap();
+        std::os::unix::fs::symlink(&real_wav, project_dir.join("link.wav")).unwrap();
+
+        let document = document_with_region_path("link.wav".to_string());
+        let archive = root.join("escape.dawproject");
+        let error = export_dawproject_file(&document, &project_dir.join("song.hirari"), &archive)
+            .expect_err("export of a relative symlink escaping the project must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("escapes the project directory") && message.contains("link.wav"),
+            "the refusal must name the escaping asset: {message}"
+        );
+        assert!(!archive.exists(), "no archive may be published on refusal");
+
+        // A broken relative symlink is still reported as missing media,
+        // naming the asset (followed metadata cannot resolve at all).
+        std::os::unix::fs::symlink(
+            root.join("external").join("gone.wav"),
+            project_dir.join("broken.wav"),
+        )
+        .unwrap();
+        let document = document_with_region_path("broken.wav".to_string());
+        let error = export_dawproject_file(
+            &document,
+            &project_dir.join("song.hirari"),
+            &root.join("broken.dawproject"),
+        )
+        .expect_err("export of a broken relative symlink must refuse");
+        assert!(
+            error.to_string().contains("broken.wav"),
+            "the refusal must name the broken asset: {error}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_to_internal_file_uses_resolved_target_extension() {
+        // Chosen extension semantics: the resolved target is the truth.
+        // `link.flac` -> internal `real.wav` (real WAV bytes) is followed
+        // and embedded under the target's `.wav` extension, never under
+        // the link's misleading `.flac`.
+        let root = dawproject_fixture_dir("internal-ext");
+        let project_dir = root.join("proj");
+        let real_wav = project_dir.join("audio").join("real.wav");
+        fs::create_dir_all(real_wav.parent().unwrap()).unwrap();
+        fs::write(&real_wav, wav_bytes(4_800)).unwrap();
+        std::os::unix::fs::symlink(&real_wav, project_dir.join("link.flac")).unwrap();
+
+        let document = document_with_region_path("link.flac".to_string());
+        let archive = root.join("internal.dawproject");
+        let report =
+            export_dawproject_file(&document, &project_dir.join("song.hirari"), &archive)
+                .expect("export of an in-project symlink must succeed");
+        assert_eq!(report.embedded_media_count, 1);
+
+        let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let names: Vec<String> = (0..zip.len())
+            .map(|index| zip.by_index(index).unwrap().name().unwrap_or_default().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name.ends_with(".wav")),
+            "embedded media must carry the resolved target extension: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.ends_with(".flac")),
+            "embedded media must not carry the link extension: {names:?}"
+        );
+
+        let destination = root.join("imported.hirari");
+        import_dawproject_file(&archive, &destination, 48_000.0)
+            .expect("the exported archive must import");
+        let loaded = ProjectDocument::load(destination.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.regions.len(), 1);
+        let media_path = root.join(&loaded.regions[0].path);
+        assert_eq!(
+            fs::read(&media_path).unwrap(),
+            fs::read(&real_wav).unwrap(),
+            "imported media must hold the symlink target's bytes"
         );
 
         let _ = fs::remove_dir_all(&root);

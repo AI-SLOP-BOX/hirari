@@ -166,6 +166,41 @@ pub(crate) fn resolve_path(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// [`resolve_path`] plus the canonical containment rule native load/save
+/// applies (`validate_region_asset_files`): followed metadata is
+/// accepted — a symlink to a regular file packages by content — but a
+/// *relative* stored path must canonical-resolve inside the project
+/// root. A relative in-project symlink to an external file is refused
+/// by name instead of being packaged byte-for-byte; an *absolute*
+/// stored path is allowed by design wherever it points.
+///
+/// The unchecked [`resolve_path`] spelling is still *returned* on
+/// acceptance so manifest sources and package names keep the stored
+/// link's filename, and `rewrite_packaged_project_paths` (which matches
+/// on that spelling) keeps working unchanged. A path that does not
+/// resolve to a regular file (missing, or a broken symlink) passes
+/// through untouched so `plan` can report it as named missing media.
+pub(crate) fn resolve_path_checked(root: &Path, raw: &str) -> Result<PathBuf> {
+    let resolved = resolve_path(root, raw);
+    let Ok(metadata) = fs::metadata(&resolved) else {
+        return Ok(resolved);
+    };
+    if !metadata.is_file() || Path::new(raw).is_absolute() {
+        return Ok(resolved);
+    }
+    let canonical = fs::canonicalize(&resolved)
+        .with_context(|| format!("could not resolve project dependency {raw}"))?;
+    let canonical_root = fs::canonicalize(root)
+        .with_context(|| format!("could not resolve project directory for dependency {raw}"))?;
+    if !canonical.starts_with(&canonical_root) {
+        bail!(
+            "project dependency escapes the project directory: {raw} (resolved to {})",
+            canonical.display()
+        );
+    }
+    Ok(resolved)
+}
+
 pub(crate) fn unique_package_path(
     base: &str,
     hash: &str,

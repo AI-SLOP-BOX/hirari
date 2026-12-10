@@ -16,18 +16,18 @@ impl ProjectArchive {
         let mut paths = BTreeSet::new();
         for region in &project.regions {
             if !region.path.trim().is_empty() {
-                paths.insert(resolve_path(project_root, &region.path));
+                paths.insert(resolve_path_checked(project_root, &region.path)?);
             }
         }
         for artifact in &project.freeze_artifacts {
             if !artifact.path.trim().is_empty() {
-                paths.insert(resolve_path(project_root, &artifact.path));
+                paths.insert(resolve_path_checked(project_root, &artifact.path)?);
             }
         }
         for vocal in &project.openutau_vocals {
             for path in [&vocal.source_path, &vocal.rendered_audio_path] {
                 if !path.trim().is_empty() {
-                    paths.insert(resolve_path(project_root, path));
+                    paths.insert(resolve_path_checked(project_root, path)?);
                 }
             }
         }
@@ -537,5 +537,125 @@ impl ProjectArchive {
             let _ = fs::remove_dir_all(&temp);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::*;
+
+    fn fixture_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hirari-archive-escape-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn layout_with_region(region_path: &str) -> String {
+        format!(
+            r#"[{{"id":7,"name":"Keys","regions":[{{"id":3,"name":"Take","start":0,"len":2048,"path":{}}}]}}]"#,
+            serde_json::Value::String(region_path.to_owned())
+        )
+    }
+
+    fn document_for(region_path: &str) -> ProjectDocument {
+        ProjectDocument::from_layout_json("Demo", 120.0, 48_000.0, &layout_with_region(region_path))
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_to_external_file_is_refused_at_plan() {
+        let root = fixture_dir("external");
+        let project_dir = root.join("proj");
+        let real_wav = root.join("external").join("real.wav");
+        fs::create_dir_all(real_wav.parent().unwrap()).unwrap();
+        fs::write(&real_wav, b"audio").unwrap();
+        let link = project_dir.join("audio").join("link.wav");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_wav, &link).unwrap();
+
+        let error = ProjectArchive::plan(
+            project_dir.join("session.hirari"),
+            &document_for("audio/link.wav"),
+        )
+        .expect_err("planning a relative symlink escaping the project must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("escapes the project directory") && message.contains("link.wav"),
+            "the refusal must name the escaping asset: {message}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_to_internal_and_absolute_external_are_accepted_at_plan() {
+        let root = fixture_dir("accepted");
+        let project_dir = root.join("proj");
+        let internal_wav = project_dir.join("audio").join("real.wav");
+        fs::create_dir_all(internal_wav.parent().unwrap()).unwrap();
+        fs::write(&internal_wav, b"internal audio").unwrap();
+        std::os::unix::fs::symlink(&internal_wav, project_dir.join("audio").join("link.wav"))
+            .unwrap();
+        let external_wav = root.join("external").join("real.wav");
+        fs::create_dir_all(external_wav.parent().unwrap()).unwrap();
+        fs::write(&external_wav, b"external audio").unwrap();
+        let external_link = project_dir.join("audio").join("external-link.wav");
+        std::os::unix::fs::symlink(&external_wav, &external_link).unwrap();
+
+        // In-project symlink to an in-project target: followed by
+        // content, packaged under the stored (link) filename.
+        let manifest = ProjectArchive::plan(
+            project_dir.join("session.hirari"),
+            &document_for("audio/link.wav"),
+        )
+        .unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(manifest.missing.is_empty(), "missing: {:?}", manifest.missing);
+        assert_eq!(manifest.entries[0].package_path, "Media/link.wav");
+
+        // Absolute stored paths are allowed by design, even when the
+        // (followed) target is outside the project directory.
+        let manifest = ProjectArchive::plan(
+            project_dir.join("session.hirari"),
+            &document_for(&external_link.to_string_lossy()),
+        )
+        .unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(manifest.missing.is_empty(), "missing: {:?}", manifest.missing);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_relative_symlink_is_still_reported_as_missing_at_plan() {
+        let root = fixture_dir("broken");
+        let project_dir = root.join("proj");
+        let link = project_dir.join("audio").join("broken.wav");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.join("external").join("gone.wav"), &link).unwrap();
+
+        let manifest = ProjectArchive::plan(
+            project_dir.join("session.hirari"),
+            &document_for("audio/broken.wav"),
+        )
+        .expect("planning a broken symlink must report missing media, not refuse outright");
+        assert_eq!(manifest.missing.len(), 1, "missing: {:?}", manifest.missing);
+        assert!(
+            manifest.missing[0].contains("broken.wav"),
+            "the missing report must name the asset: {:?}", manifest.missing
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -405,12 +405,14 @@ fn single_file_archive_round_trip_preserves_renamed_relative_media() {
 #[test]
 fn archive_packages_a_final_component_symlink_to_a_regular_file() {
     // (b) at the archive seam: a region whose final component is a
-    // symlink to a real file elsewhere is packaged by content (the
-    // plan follows the link), and the restore holds a regular file
-    // with the target's bytes.
+    // symlink to a real file elsewhere in the project is packaged by
+    // content (the plan follows the link), and the restore holds a
+    // regular file with the target's bytes. (Links escaping the
+    // project dir are refused by the containment check — see the
+    // escape_tests in project_archive_impl.rs.)
     let root = portability_fixture_dir("symlink-media");
     let project_dir = root.join("proj");
-    let real_wav = root.join("external").join("real.wav");
+    let real_wav = project_dir.join("real.wav");
     write_tiny_wav(&real_wav, 512, 4_800);
     let link = project_dir.join("audio").join("link.wav");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
