@@ -285,11 +285,23 @@ impl UndoHistoryState {
         self.trim_undo();
     }
 
-    fn begin_transaction(&mut self, name: String) {
+    /// Opens a transaction, or refuses (`false`, the existing idiom of
+    /// [`Self::end_transaction`]'s inactive case and the FFI wrapper's
+    /// checked-replay case) when one is already active. Replacing the
+    /// active transaction would discard its recorded actions without
+    /// invoking their undo callbacks, making those edits permanent and
+    /// non-undoable; the caller must end or abort it first. The host
+    /// layer (`undo_edit_host`) already aborts an unfinished transaction
+    /// before beginning its replacement, so that path is unaffected.
+    fn begin_transaction(&mut self, name: String) -> bool {
+        if self.transaction.is_some() {
+            return false;
+        }
         self.transaction = Some((
             if name.is_empty() { "transaction".to_owned() } else { name },
             Vec::new(),
         ));
+        true
     }
 
     /// Returns `(ended, entry_id)`. An empty transaction ended successfully but
@@ -779,8 +791,7 @@ pub unsafe extern "C" fn hirari_undo_manager_begin_transaction(
     if state.checked_replay_active {
         return false;
     }
-    state.begin_transaction(name);
-    true
+    state.begin_transaction(name)
 }
 
 #[no_mangle]
@@ -1186,6 +1197,109 @@ mod tests {
             assert!(hirari_undo_manager_apply(history, true));
             assert_eq!(value.load(SeqCst), 3);
             assert_eq!(hirari_undo_manager_top_entry_id(history, false), entry);
+            hirari_undo_manager_destroy(history);
+        }
+    }
+
+    #[test]
+    fn second_begin_refuses_and_first_transaction_actions_survive_to_abort() {
+        // Round-17 P3-5: beginning a transaction while one is active must
+        // refuse instead of replacing it (which discarded the first
+        // transaction's actions without invoking their undo callbacks).
+        unsafe {
+            let state = hirari_undo_manager_create(8, 0);
+            assert!(hirari_undo_manager_begin_transaction(state, b"first".as_ptr(), 5));
+            record(state, "one", 1, 2, 10, false);
+            assert!(
+                !hirari_undo_manager_begin_transaction(state, b"second".as_ptr(), 6),
+                "a second begin must refuse while the first transaction is active"
+            );
+            assert!(hirari_undo_manager_transaction_active(state));
+            // The first transaction's recorded action is intact: aborting
+            // reports exactly its undo callback, nothing from "second".
+            let mut callbacks = [0u64; 1];
+            assert_eq!(hirari_undo_manager_abort_transaction(state, callbacks.as_mut_ptr(), 1), 1);
+            assert_eq!(callbacks, [1]);
+            assert!(!hirari_undo_manager_transaction_active(state));
+            // Normal cycle after the refusal: begin -> record -> commit.
+            assert!(hirari_undo_manager_begin_transaction(state, b"second".as_ptr(), 6));
+            record(state, "two", 3, 4, 11, false);
+            assert!(hirari_undo_manager_end_transaction(state));
+            let listing = hirari_undo_manager_history_listing(state).expect("live manager");
+            assert_eq!(listing.entries.len(), 1);
+            assert_eq!(listing.entries[0].name, "second");
+            hirari_undo_manager_destroy(state);
+        }
+    }
+
+    #[test]
+    fn failed_abort_then_refused_begin_leaves_first_transaction_committable_and_abortable() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+        use std::sync::Arc;
+
+        // Force the abort-failure path of the bug report: a checked undo
+        // callback that refuses leaves the transaction intact, and a begin
+        // attempted in that state must refuse rather than overwrite it.
+        let make_op = |value: Arc<AtomicI32>, delta: i32, allowed: Option<Arc<AtomicBool>>| {
+            move || {
+                if allowed.as_ref().is_some_and(|allowed| !allowed.load(SeqCst)) {
+                    return false;
+                }
+                value.fetch_add(delta, SeqCst);
+                true
+            }
+        };
+
+        // Committable: after the failed abort and the refused begin, the
+        // first transaction still ends as one entry under its own name.
+        unsafe {
+            let history = hirari_undo_manager_create(8, 0);
+            let value = Arc::new(AtomicI32::new(3));
+            let allow_undo = Arc::new(AtomicBool::new(false));
+            assert!(hirari_undo_manager_begin_transaction(history, b"Batch".as_ptr(), 5));
+            assert!(super::record_checked_action(
+                history,
+                "First",
+                make_op(value.clone(), -1, Some(allow_undo.clone())),
+                make_op(value.clone(), 1, None),
+            ));
+            assert!(!super::hirari_undo_manager_abort_and_invoke(history));
+            assert!(hirari_undo_manager_transaction_active(history));
+            assert_eq!(value.load(SeqCst), 3);
+            assert!(
+                !hirari_undo_manager_begin_transaction(history, b"Other".as_ptr(), 5),
+                "begin must refuse while the un-aborted transaction is active"
+            );
+            assert!(hirari_undo_manager_transaction_active(history));
+            assert!(hirari_undo_manager_end_transaction(history));
+            let listing = hirari_undo_manager_history_listing(history).expect("live manager");
+            assert_eq!(listing.entries.len(), 1);
+            assert_eq!(listing.entries[0].name, "Batch");
+            hirari_undo_manager_destroy(history);
+        }
+
+        // Abortable: same refusal, then allowing the undo lets the first
+        // transaction abort and roll back, after which a new begin works.
+        unsafe {
+            let history = hirari_undo_manager_create(8, 0);
+            let value = Arc::new(AtomicI32::new(3));
+            let allow_undo = Arc::new(AtomicBool::new(false));
+            assert!(hirari_undo_manager_begin_transaction(history, b"Batch".as_ptr(), 5));
+            assert!(super::record_checked_action(
+                history,
+                "First",
+                make_op(value.clone(), -1, Some(allow_undo.clone())),
+                make_op(value.clone(), 1, None),
+            ));
+            assert!(!super::hirari_undo_manager_abort_and_invoke(history));
+            assert!(!hirari_undo_manager_begin_transaction(history, b"Other".as_ptr(), 5));
+            assert!(hirari_undo_manager_transaction_active(history));
+            allow_undo.store(true, SeqCst);
+            assert!(super::hirari_undo_manager_abort_and_invoke(history));
+            assert_eq!(value.load(SeqCst), 2);
+            assert!(!hirari_undo_manager_transaction_active(history));
+            assert!(hirari_undo_manager_begin_transaction(history, b"Next".as_ptr(), 4));
+            assert!(hirari_undo_manager_end_transaction(history));
             hirari_undo_manager_destroy(history);
         }
     }
