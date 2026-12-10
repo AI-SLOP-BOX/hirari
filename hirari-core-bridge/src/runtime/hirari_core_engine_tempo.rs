@@ -240,6 +240,45 @@ fn apply_tempo_move(h: EditHandles, from: u64, to: u64, forward: bool) {
     }
 }
 
+/// Undo body of `set_tempo_at`: restore the event that sat at the playhead
+/// (or drop the one the edit added), then put the displayed BPM back --
+/// unconditionally, as the original body did, and sparing position zero on
+/// the removal arm. Replay converts the captured sample and passes the
+/// replay rate, like [`apply_tempo_event`], so an entry recorded before a
+/// sample-rate switch re-applies at the rescaled position and cannot
+/// re-poison the map's recorded rate through the mutator's rate store.
+fn apply_set_tempo_undo(
+    h: EditHandles,
+    sample: u64,
+    before_event: Option<TempoEvent>,
+    before_tempo: f32,
+) {
+    let rate = replay_sample_rate(h);
+    let sample = convert_replay_sample(sample, h.sample_rate, rate);
+    match before_event {
+        Some(event) => unsafe {
+            hirari_tempo_map_add_tempo(h.tempo, sample, event.bpm, rate, event.ramp);
+        },
+        None if sample != 0 => {
+            let _ = unsafe { hirari_tempo_map_remove_tempo(h.tempo, sample, rate) };
+        }
+        None => {}
+    }
+    unsafe { hirari_tempo_map_set_current_bpm(h.tempo, before_tempo) };
+}
+
+/// Redo body of `set_tempo_at`: rewrite the edited event at the playhead and
+/// move the displayed BPM with it, at replay-converted coordinates (see
+/// [`apply_set_tempo_undo`]).
+fn apply_set_tempo_redo(h: EditHandles, sample: u64, bpm: f32) {
+    let rate = replay_sample_rate(h);
+    let sample = convert_replay_sample(sample, h.sample_rate, rate);
+    unsafe {
+        hirari_tempo_map_add_tempo(h.tempo, sample, f64::from(bpm), rate, false);
+        hirari_tempo_map_set_current_bpm(h.tempo, bpm);
+    }
+}
+
 /// Shared body of both halves of a transition's history entry: write the list,
 /// then follow it with the displayed BPM taken from its first event. A refused
 /// write means nothing moves at all.
@@ -502,33 +541,14 @@ fn set_tempo_at(h: EditHandles, playhead: u64, bpm: f32) -> bool {
         hirari_tempo_map_set_current_bpm(h.tempo, bounded);
     }
 
+    // The first application above stays at the captured (live) rate; the
+    // recorded pair replays through the conversion helpers, so undo/redo
+    // after a sample-rate switch land at the rescaled coordinates.
     record_applied_action(
         h,
         "Set Tempo".to_owned(),
-        move || {
-            match before_event {
-                Some(event) => unsafe {
-                    hirari_tempo_map_add_tempo(
-                        h.tempo,
-                        sample,
-                        event.bpm,
-                        h.sample_rate,
-                        event.ramp,
-                    );
-                },
-                None if sample != 0 => {
-                    let _ = unsafe {
-                        hirari_tempo_map_remove_tempo(h.tempo, sample, h.sample_rate)
-                    };
-                }
-                None => {}
-            }
-            unsafe { hirari_tempo_map_set_current_bpm(h.tempo, before_tempo) };
-        },
-        move || unsafe {
-            hirari_tempo_map_add_tempo(h.tempo, sample, f64::from(bounded), h.sample_rate, false);
-            hirari_tempo_map_set_current_bpm(h.tempo, bounded);
-        },
+        move || apply_set_tempo_undo(h, sample, before_event, before_tempo),
+        move || apply_set_tempo_redo(h, sample, bounded),
         false,
     );
     true
@@ -537,3 +557,192 @@ fn set_tempo_at(h: EditHandles, playhead: u64, bpm: f32) -> bool {
 #[path = "hirari_core_engine_tempo_impl.rs"]
 mod impl_;
 pub(crate) use impl_::*;
+
+#[cfg(test)]
+mod set_tempo_at_replay_tests {
+    //! `set_tempo_at` recorded at 44.1 kHz, replayed after the map was
+    //! rescaled to 48 kHz: undo/redo must land at the converted position
+    //! (192000, beat 4) and leave the recorded rate at 48 kHz, so a later
+    //! rescale back to 44.1 kHz round-trips instead of no-oping on a
+    //! re-poisoned rate. Beat 4 at 60 BPM is 4 seconds of audio.
+    use super::{convert_replay_sample, event_at, samples_to_beats, set_tempo_at, EditHandles};
+    use crate::tempo::{
+        hirari_tempo_map_add_tempo, hirari_tempo_map_clear, hirari_tempo_map_create,
+        hirari_tempo_map_destroy, hirari_tempo_map_get_current_bpm,
+        hirari_tempo_map_rescale_for_sample_rate, hirari_tempo_map_set_current_bpm,
+        recorded_sample_rate,
+    };
+    use crate::undo_transaction::{
+        hirari_undo_manager_apply_and_invoke, hirari_undo_manager_create,
+        hirari_undo_manager_destroy,
+    };
+
+    const RATE_44K: f64 = 44_100.0;
+    const RATE_48K: f64 = 48_000.0;
+    const BEAT4_44K: u64 = 176_400;
+    const BEAT4_48K: u64 = 192_000;
+
+    struct Fixture {
+        tempo: *mut std::ffi::c_void,
+        undo: *mut std::ffi::c_void,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tempo = hirari_tempo_map_create();
+            let undo = hirari_undo_manager_create(8, 0);
+            assert!(!tempo.is_null() && !undo.is_null());
+            Self { tempo, undo }
+        }
+
+        fn handles(&self, sample_rate: f64) -> EditHandles {
+            EditHandles {
+                tempo: self.tempo,
+                undo: self.undo,
+                log: std::ptr::null(),
+                sample_rate,
+            }
+        }
+
+        /// The default 60 BPM map at 44.1 kHz, displayed BPM 60.
+        fn seed_default(&self) {
+            unsafe {
+                assert!(hirari_tempo_map_clear(self.tempo, RATE_44K, 60.0));
+                hirari_tempo_map_set_current_bpm(self.tempo, 60.0);
+            }
+        }
+
+        fn seed_event_at_beat4(&self, bpm: f64, ramp: bool) {
+            unsafe {
+                assert!(hirari_tempo_map_add_tempo(
+                    self.tempo,
+                    BEAT4_44K,
+                    bpm,
+                    RATE_44K,
+                    ramp
+                ));
+                hirari_tempo_map_set_current_bpm(self.tempo, bpm as f32);
+            }
+        }
+
+        fn rescale(&self, new_rate: f64) {
+            assert!(unsafe { hirari_tempo_map_rescale_for_sample_rate(self.tempo, new_rate) });
+        }
+
+        fn apply(&self, redo: bool) -> bool {
+            unsafe { hirari_undo_manager_apply_and_invoke(self.undo, redo) }
+        }
+
+        fn summary(&self) -> Vec<(u64, f64, bool)> {
+            super::read_events(self.tempo)
+                .iter()
+                .map(|event| (event.sample_pos, event.bpm, event.ramp))
+                .collect()
+        }
+
+        fn current_bpm(&self) -> f32 {
+            unsafe { hirari_tempo_map_get_current_bpm(self.tempo) }
+        }
+
+        fn recorded_rate(&self) -> Option<f64> {
+            recorded_sample_rate(self.tempo)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe {
+                hirari_undo_manager_destroy(self.undo);
+                hirari_tempo_map_destroy(self.tempo);
+            }
+        }
+    }
+
+    #[test]
+    fn set_tempo_undo_redo_replay_at_converted_position_after_rescale() {
+        let fx = Fixture::new();
+        fx.seed_default();
+        fx.seed_event_at_beat4(90.0, true);
+        assert!(set_tempo_at(fx.handles(RATE_44K), BEAT4_44K, 123.0));
+        // Live first application at the captured coordinates.
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 123.0, false)]);
+        assert_eq!(fx.current_bpm(), 123.0);
+
+        fx.rescale(RATE_48K);
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_48K, 123.0, false)]);
+        assert_eq!(fx.recorded_rate(), Some(RATE_48K));
+
+        // Undo restores the pre-edit event at the CONVERTED position, with
+        // its ramp, and must not re-poison the recorded rate via add_tempo.
+        assert!(fx.apply(false), "undo must apply");
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_48K, 90.0, true)]);
+        assert_eq!(fx.current_bpm(), 90.0);
+        assert_eq!(fx.recorded_rate(), Some(RATE_48K));
+        assert_eq!(samples_to_beats(fx.handles(RATE_48K), BEAT4_48K), 4.0);
+
+        assert!(fx.apply(true), "redo must apply");
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_48K, 123.0, false)]);
+        assert_eq!(fx.current_bpm(), 123.0);
+        assert_eq!(fx.recorded_rate(), Some(RATE_48K));
+        assert_eq!(samples_to_beats(fx.handles(RATE_48K), BEAT4_48K), 4.0);
+
+        // No poisoning: rescaling back to 44.1 kHz actually rescales (a
+        // stale-rate replay would have left the recorded rate at 44.1 kHz,
+        // making this call a no-op at the wrong position).
+        fx.rescale(RATE_44K);
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 123.0, false)]);
+        assert_eq!(fx.recorded_rate(), Some(RATE_44K));
+    }
+
+    #[test]
+    fn set_tempo_undo_none_remove_path_replays_at_converted_position() {
+        let fx = Fixture::new();
+        fx.seed_default();
+        // No event at the playhead: the undo arm is removal.
+        assert!(set_tempo_at(fx.handles(RATE_44K), BEAT4_44K, 123.0));
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 123.0, false)]);
+
+        fx.rescale(RATE_48K);
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_48K, 123.0, false)]);
+
+        // The removal must target the converted 192000, not stale 176400
+        // (which no longer exists), and must keep the recorded rate.
+        assert!(fx.apply(false), "undo must apply");
+        assert_eq!(fx.summary(), vec![(0, 60.0, false)]);
+        assert!(event_at(fx.tempo, BEAT4_48K).is_none());
+        assert_eq!(fx.current_bpm(), 60.0);
+        assert_eq!(fx.recorded_rate(), Some(RATE_48K));
+
+        assert!(fx.apply(true), "redo must apply");
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_48K, 123.0, false)]);
+        assert_eq!(fx.current_bpm(), 123.0);
+        assert_eq!(fx.recorded_rate(), Some(RATE_48K));
+        assert_eq!(samples_to_beats(fx.handles(RATE_48K), BEAT4_48K), 4.0);
+
+        fx.rescale(RATE_44K);
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 123.0, false)]);
+    }
+
+    #[test]
+    fn set_tempo_replay_without_rate_switch_is_identity() {
+        // The conversion guard is the identity when the rates agree (and
+        // for invalid rates), so a same-rate replay re-applies at the
+        // captured coordinates verbatim.
+        assert_eq!(convert_replay_sample(BEAT4_44K, RATE_44K, RATE_44K), BEAT4_44K);
+        assert_eq!(convert_replay_sample(BEAT4_44K, RATE_44K, 0.0), BEAT4_44K);
+        assert_eq!(convert_replay_sample(BEAT4_44K, f64::NAN, RATE_48K), BEAT4_44K);
+        assert_eq!(convert_replay_sample(BEAT4_44K, RATE_44K, RATE_48K), BEAT4_48K);
+
+        let fx = Fixture::new();
+        fx.seed_default();
+        fx.seed_event_at_beat4(90.0, false);
+        assert!(set_tempo_at(fx.handles(RATE_44K), BEAT4_44K, 123.0));
+        assert!(fx.apply(false), "undo must apply");
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 90.0, false)]);
+        assert_eq!(fx.current_bpm(), 90.0);
+        assert_eq!(fx.recorded_rate(), Some(RATE_44K));
+        assert!(fx.apply(true), "redo must apply");
+        assert_eq!(fx.summary(), vec![(0, 60.0, false), (BEAT4_44K, 123.0, false)]);
+        assert_eq!(fx.recorded_rate(), Some(RATE_44K));
+    }
+}
