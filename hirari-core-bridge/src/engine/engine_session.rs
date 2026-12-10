@@ -36,7 +36,7 @@ const DEFAULT_SAMPLE_RATE: f64 = 44_100.0;
 /// is missing or unparsable, and its coalescing window in milliseconds.
 /// The [8, 1024] clamp bounds are mirrored from
 /// `hirari-ui`'s `ui_shared::preferences` (the bridge must not depend
-/// on the UI crate — the same mirror `plugin_catalog_discovery` keeps
+/// on the UI crate — the same mirror `amekit-plugin-catalog` keeps
 /// for the settings-file path): the floor keeps a hand-edited 0/1 from
 /// gutting undo, the ceiling bounds the native callback contexts the
 /// history retains per entry.
@@ -57,7 +57,7 @@ fn clamp_persisted_undo_max_depth(value: Option<u64>) -> usize {
 /// (`ui_shared::preferences`): `$HIRARI_CONFIG_DIR`, then
 /// `$XDG_CONFIG_HOME`, then `$APPDATA`, then `$HOME/.config`, each with
 /// `hirari-ui/project-path.json` appended. Mirrored EXACTLY from
-/// `plugin_catalog_discovery::persisted_scan_paths_file` (which reads
+/// `amekit-plugin-catalog`'s scan-paths persistence (which reads
 /// the same file for `plugin_scan_paths`) because the core bridge must
 /// not depend on the UI crate; read fresh at every engine creation so
 /// a settings edit takes effect on the next engine start.

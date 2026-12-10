@@ -19,8 +19,8 @@ struct Preferences {
     #[serde(default)]
     mixer_show_hidden: bool,
     /// Extra plugin scan folders from the Plugin Manager card. The core
-    /// catalog appends these after its platform defaults and after
-    /// `HIRARI_PLUGIN_PATHS` (`plugin_catalog_discovery::roots`).
+    /// catalog (`amekit-plugin-catalog`) appends these after its
+    /// platform defaults and after `HIRARI_PLUGIN_PATHS`.
     #[serde(default)]
     plugin_scan_paths: Vec<String>,
     /// Undo history depth (entries retained on the undo stack). Kept as

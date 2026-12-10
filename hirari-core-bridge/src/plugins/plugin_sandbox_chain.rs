@@ -1,7 +1,7 @@
 //! Chain-owned isolated plugin nodes (the sandbox bridge).
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
     new_sandbox_host, AraNoteSegmentStaging, SandboxHost, MAX_FRAMES, MAX_MIDI_PAYLOAD_BYTES,
@@ -17,14 +17,91 @@ use crate::plugin_sandbox_status_text::{
 /// generation tuple, so each node starts from a unique bootstrap context.
 static GENERATION_SEED: AtomicU64 = AtomicU64::new(0);
 
+/// Discovery-probe cache state for one node (round-17 P2-3).
+///
+/// The `--params` probe is a bounded-but-slow worker launch
+/// (default 30s, up to 120s via `HIRARI_PLUGIN_PROBE_TIMEOUT_MS`),
+/// so it must never run on the caller thread: paint calls
+/// `discovered_parameters` every frame while the PLUGINS screen is
+/// up. The first caller claims one probe generation here and spawns
+/// a background thread that fills `parameters` when it finishes;
+/// until then readers see the empty (not-yet-known) answer, and
+/// `pending_generation` makes every later paint a cheap cache read
+/// instead of a fresh spawn. A failed/timed-out probe completes
+/// with an empty list — the historical semantics — so a node never
+/// re-spawns per paint; reinserting the plugin builds a new node
+/// with a fresh cache and may probe again.
+struct DiscoveredParametersState {
+    parameters: Option<Vec<crate::plugin_parameters::PluginParameter>>,
+    pending_generation: Option<u64>,
+    next_generation: u64,
+}
+
+impl DiscoveredParametersState {
+    fn new() -> Self {
+        Self {
+            parameters: None,
+            pending_generation: None,
+            next_generation: 0,
+        }
+    }
+
+    fn cached(&self) -> Option<Vec<crate::plugin_parameters::PluginParameter>> {
+        self.parameters.clone()
+    }
+
+    /// Claims the single background probe attempt for this node.
+    /// Returns `None` when a probe already completed (including an
+    /// empty failure answer) or is still running.
+    fn claim_probe(&mut self) -> Option<u64> {
+        if self.parameters.is_some() || self.pending_generation.is_some() {
+            return None;
+        }
+        let generation = self.next_generation.wrapping_add(1);
+        let generation = if generation == 0 { 1 } else { generation };
+        self.next_generation = generation;
+        self.pending_generation = Some(generation);
+        Some(generation)
+    }
+
+    /// Stores a finished probe answer, but only for the generation
+    /// that is still pending — a stale completion can never overwrite
+    /// a newer claim. Returns whether the answer was accepted.
+    fn complete_probe(
+        &mut self,
+        generation: u64,
+        probed: Vec<crate::plugin_parameters::PluginParameter>,
+    ) -> bool {
+        if self.pending_generation != Some(generation) {
+            return false;
+        }
+        self.pending_generation = None;
+        self.parameters = Some(probed);
+        true
+    }
+}
+
+fn lock_discovered_parameters(
+    state: &Mutex<DiscoveredParametersState>,
+) -> MutexGuard<'_, DiscoveredParametersState> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub struct SandboxNode {
-    host: Box<SandboxHost>,
+    /// Shared so the background parameter probe can seed probe
+    /// defaults into the host's value cache when it completes,
+    /// without the caller thread ever waiting on the probe. The
+    /// node still owns the lifecycle: `Drop` stops the worker even
+    /// if a probe thread briefly outlives the node.
+    host: Arc<SandboxHost>,
     /// Control-plane lifecycle serialization. `process` deliberately never
     /// takes it: audio callbacks must not wait for worker control.
     lifecycle: Mutex<()>,
     /// Discovery-probe cache: parameter metadata from the first probe
     /// for this node's plugin, cloned for UI/automation reads.
-    parameters: Mutex<Option<Vec<crate::plugin_parameters::PluginParameter>>>,
+    /// Shared with the background probe thread (see
+    /// `DiscoveredParametersState`).
+    parameters: Arc<Mutex<DiscoveredParametersState>>,
 }
 
 impl Drop for SandboxNode {
@@ -151,13 +228,14 @@ pub(crate) fn copy_staged_aux_plane(
 impl SandboxNode {
     pub fn new(plugin_path: &[u8], sample_rate: f64, max_block_size: u32) -> Box<Self> {
         let path = String::from_utf8_lossy(plugin_path).into_owned();
-        let host = new_sandbox_host(&path, sample_rate, max_block_size, 2, "auto");
+        let host: Arc<SandboxHost> =
+            Arc::from(new_sandbox_host(&path, sample_rate, max_block_size, 2, "auto"));
         let instance = GENERATION_SEED.fetch_add(1, Ordering::Relaxed) + 1;
         host.set_generation_context(1, instance, 1, 1);
         Box::new(Self {
             host,
             lifecycle: Mutex::new(()),
-            parameters: Mutex::new(None),
+            parameters: Arc::new(Mutex::new(DiscoveredParametersState::new())),
         })
     }
 
@@ -285,28 +363,62 @@ impl SandboxNode {
         self.host.latency_samples()
     }
 
+    /// Parameter metadata for this node's plugin, without ever
+    /// probing on the caller thread (round-17 P2-3). Returns the
+    /// cached answer when the background probe has completed;
+    /// otherwise returns empty immediately — the first caller claims
+    /// the node's single probe generation and spawns the background
+    /// probe, later callers (paint) just re-read the cache. A
+    /// failed/timed-out probe caches empty for this node's lifetime,
+    /// exactly as the old synchronous probe cached its empty answer;
+    /// reinserting the plugin creates a new node and re-probes.
     pub(crate) fn discovered_parameters(&self) -> Vec<crate::plugin_parameters::PluginParameter> {
-        if let Some(cached) = self.parameters.lock().ok().and_then(|guard| guard.clone()) {
-            return cached;
-        }
-        let path = self.host.plugin_path();
-        let probed = crate::plugin_catalog::probe_worker_parameters(&path)
-            .map(|json| super::parse_discovered_parameters(&json))
-            .unwrap_or_default();
-        // Seed the value cache with the probe defaults so control-plane
-        // reads answer like a built-in host would, before any edit.
-        for parameter in &probed {
-            if parameter.max > parameter.min {
-                let default = (parameter.default - parameter.min) / (parameter.max - parameter.min);
-                let _ = self
-                    .host
-                    .remember_parameter(parameter.id, default.clamp(0.0, 1.0));
+        let claim = {
+            let mut guard = lock_discovered_parameters(&self.parameters);
+            if let Some(cached) = guard.cached() {
+                return cached;
             }
+            guard.claim_probe()
+        };
+        if let Some(generation) = claim {
+            let path = self.host.plugin_path();
+            self.spawn_parameter_probe(generation, path);
         }
-        if let Ok(mut guard) = self.parameters.lock() {
-            let _ = guard.insert(probed.clone());
+        Vec::new()
+    }
+
+    /// Runs the one-shot `--params` probe on a background thread and
+    /// fills this node's cache on completion. Spawning is the only
+    /// caller-thread work (a thread launch, never the probe itself).
+    /// A thread that cannot start completes the generation with the
+    /// empty failure answer, so paint can never spin respawning.
+    fn spawn_parameter_probe(&self, generation: u64, path: String) {
+        let cache = Arc::clone(&self.parameters);
+        let host = Arc::clone(&self.host);
+        let spawned = std::thread::Builder::new()
+            .name("plugin-parameter-probe".into())
+            .spawn(move || {
+                let probed = crate::plugin_catalog::probe_worker_parameters(&path)
+                    .map(|json| super::parse_discovered_parameters(&json))
+                    .unwrap_or_default();
+                // Seed the value cache with the probe defaults so
+                // control-plane reads answer like a built-in host
+                // would, before any edit. Runs here, at completion,
+                // exactly as the old inline seeding ran before the
+                // synchronous answer was returned.
+                for parameter in &probed {
+                    if parameter.max > parameter.min {
+                        let default =
+                            (parameter.default - parameter.min) / (parameter.max - parameter.min);
+                        let _ =
+                            host.remember_parameter(parameter.id, default.clamp(0.0, 1.0));
+                    }
+                }
+                lock_discovered_parameters(&cache).complete_probe(generation, probed);
+            });
+        if spawned.is_err() {
+            lock_discovered_parameters(&self.parameters).complete_probe(generation, Vec::new());
         }
-        probed
     }
 
     pub fn parameter_count(&self) -> u32 {
@@ -636,5 +748,139 @@ mod staged_aux_plane_tests {
             &mut left,
             &mut right
         ));
+    }
+
+    fn gain_parameter() -> crate::plugin_parameters::PluginParameter {
+        crate::plugin_parameters::PluginParameter {
+            id: 401,
+            name: "Gain".to_owned(),
+            unit: String::new(),
+            min: 0.0,
+            max: 1.0,
+            default: 0.5,
+            automatable: true,
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn parameter_probe_claims_once_and_caches_failure_as_empty() {
+        // Success path: one claim, pending reads refuse a second
+        // claim, a stale generation cannot complete, the current
+        // generation fills the cache, and no new claim is possible.
+        let mut state = DiscoveredParametersState::new();
+        let generation = state.claim_probe().expect("first caller claims");
+        assert_eq!(state.claim_probe(), None, "pending probe is not duplicated");
+        assert!(!state.complete_probe(generation + 1, vec![gain_parameter()]));
+        assert_eq!(state.cached(), None);
+        assert!(state.complete_probe(generation, vec![gain_parameter()]));
+        assert_eq!(state.cached(), Some(vec![gain_parameter()]));
+        assert_eq!(state.claim_probe(), None, "completed cache never re-probes");
+
+        // Failure path (today's semantics): an empty completion is
+        // cached as the answer, so paint never respawns a loop.
+        let mut failed = DiscoveredParametersState::new();
+        let generation = failed.claim_probe().expect("first caller claims");
+        assert!(failed.complete_probe(generation, Vec::new()));
+        assert_eq!(failed.cached(), Some(Vec::new()));
+        assert_eq!(failed.claim_probe(), None);
+    }
+
+    /// Round-17 P2-3: with a fake worker that sleeps on `--params`,
+    /// the paint-path read (`ChainNode::parameter_controls`, the
+    /// callee behind `get_plugin_parameter_controls`) returns at
+    /// once with the not-yet-known empty answer, spawns exactly one
+    /// background probe, and the parameters appear on a later poll
+    /// once the worker answers. The fake worker only answers for
+    /// this test's marker plugin path and delegates every other
+    /// path to the previously configured worker (if any), mirroring
+    /// the catalog probe tests' env seam.
+    #[cfg(unix)]
+    #[test]
+    fn parameter_discovery_never_probes_on_the_caller_thread() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let unique = format!("{}-{nonce}", std::process::id());
+        let script = std::env::temp_dir().join(format!("hirari-async-probe-{unique}.sh"));
+        let counter = std::env::temp_dir().join(format!("hirari-async-probe-count-{unique}"));
+        let previous_worker = std::env::var_os("HIRARI_PLUGIN_HOST_BIN");
+        let delegation = match previous_worker.as_ref() {
+            Some(previous) if !previous.is_empty() => format!(
+                "exec '{}' \"$@\"",
+                previous.to_string_lossy().replace('\'', "'\\''")
+            ),
+            _ => "exit 1".to_owned(),
+        };
+        let template = r##"#!/bin/sh
+case "$2" in
+*hirari-async-probe-fixture*) printf x >> '__COUNTER__'; sleep 1; printf '{"parameters":[{"id":401,"name":"Gain","unit":"","min":0,"max":1,"default":0.5,"flags":0}]}' ;;
+*) __DELEGATION__ ;;
+esac
+"##;
+        std::fs::write(
+            &script,
+            template
+                .replace("__COUNTER__", &counter.display().to_string())
+                .replace("__DELEGATION__", &delegation),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("HIRARI_PLUGIN_HOST_BIN", &script);
+
+        let plugin_path =
+            format!("{}/hirari-async-probe-fixture-{unique}.clap", std::env::temp_dir().display());
+        let node = SandboxNode::new(plugin_path.as_bytes(), 48_000.0, 128);
+        let chain = crate::effect_chain_nodes::ChainNode::sandbox(node);
+
+        let started = Instant::now();
+        let first = chain.parameter_controls(crate::effect_chain_nodes::SANDBOX_KIND);
+        let first_elapsed = started.elapsed();
+
+        // Poll like paint would: the background probe fills the same
+        // cache and the controls appear without any caller wait.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut polled = Vec::new();
+        while Instant::now() < deadline {
+            polled = chain.parameter_controls(crate::effect_chain_nodes::SANDBOX_KIND);
+            if !polled.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Extra paints after completion must not respawn the probe.
+        for _ in 0..3 {
+            let _ = chain.parameter_controls(crate::effect_chain_nodes::SANDBOX_KIND);
+        }
+        let seeded_default = chain.sandbox_node().map(|node| node.parameter(401));
+        let probe_invocations =
+            std::fs::read(&counter).map(|bytes| bytes.len()).unwrap_or(0);
+
+        match previous_worker {
+            Some(previous) => std::env::set_var("HIRARI_PLUGIN_HOST_BIN", previous),
+            None => std::env::remove_var("HIRARI_PLUGIN_HOST_BIN"),
+        }
+        drop(chain);
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&counter);
+
+        assert!(
+            first_elapsed < Duration::from_millis(200),
+            "first paint read took {first_elapsed:?} while the fake worker sleeps 1s"
+        );
+        assert!(first.is_empty(), "pending probe answers empty, never blocks");
+        assert_eq!(probe_invocations, 1, "exactly one background probe spawned");
+        assert_eq!(polled.len(), 1, "parameters appear after poll");
+        assert_eq!(polled[0].id, 401);
+        assert_eq!(polled[0].name, "Gain");
+        assert_eq!(
+            seeded_default,
+            Some(0.5),
+            "background completion seeds the probe default like the old inline probe"
+        );
     }
 }

@@ -485,7 +485,18 @@ fn minimal_clap_fixture_parameter_uses_its_native_range() {
         core.last_sandbox_failure_text(track)
     );
 
-    let controls = core.get_plugin_parameter_controls(track, 0);
+    // Parameter discovery is asynchronous (round-17 P2-3): the first
+    // read may return the still-empty cache while the background
+    // probe runs, so poll with a bounded deadline instead of assuming
+    // synchronous availability.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let controls = loop {
+        let controls = core.get_plugin_parameter_controls(track, 0);
+        if !controls.is_empty() || std::time::Instant::now() >= deadline {
+            break controls;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
     assert_eq!(controls.len(), 1);
     assert_eq!(controls[0].id, 401);
     assert_eq!(controls[0].name, "Gain");
