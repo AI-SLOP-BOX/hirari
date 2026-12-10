@@ -250,3 +250,221 @@ fn unknown_sandbox_paths_are_rejected_with_a_stable_text() {
     );
     unsafe { hirari_effect_chain_destroy(state) };
 }
+
+#[test]
+fn detached_retention_is_bounded_oldest_first() {
+    let state = chain();
+    assert!(unsafe { hirari_effect_chain_add_builtin(state, 2, false, false) });
+    let host_ref = unsafe { host(state) }.expect("live chain");
+    let node = inner_ref(host_ref).entries[0].node.clone();
+    {
+        let mut guard = inner_ref(host_ref);
+        for token in 1..=(MAX_DETACHED_ENTRIES as u32 + 5) {
+            guard.detached.push((
+                token,
+                Entry {
+                    node: node.clone(),
+                    bypassed: false,
+                    parallel: false,
+                    kind: 2,
+                    sandbox_path: Vec::new(),
+                    saved_state: Vec::new(),
+                },
+            ));
+        }
+        prune_detached_locked(&mut guard);
+        assert_eq!(guard.detached.len(), MAX_DETACHED_ENTRIES);
+        assert_eq!(guard.detached.first().map(|(token, _)| *token), Some(6));
+        assert_eq!(
+            guard.detached.last().map(|(token, _)| *token),
+            Some(MAX_DETACHED_ENTRIES as u32 + 5)
+        );
+    }
+    unsafe { hirari_effect_chain_destroy(state) };
+}
+
+/// Pids of this process's `builtin://passthrough` worker children.
+#[cfg(target_os = "linux")]
+fn passthrough_worker_pids() -> Vec<i32> {
+    let parent = std::process::id() as i32;
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[close + 2..].split_whitespace();
+        let _state = fields.next();
+        let ppid = fields.next().and_then(|field| field.parse::<i32>().ok());
+        if ppid != Some(parent) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        if cmdline.contains("hirari-plugin-host-worker")
+            && cmdline.contains("builtin://passthrough")
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Round-17 P2-4: removing a sandbox slot stops its worker at detach
+/// (after saving state), and undo-restore restarts it processing.
+#[cfg(target_os = "linux")]
+#[test]
+fn removing_a_sandbox_slot_stops_its_worker_and_restore_restarts_it() {
+    use crate::audio_buffer_ops::hirari_audio_buffer_storage_channel_pointers;
+
+    let state = chain();
+    assert!(!state.is_null());
+    assert!(unsafe { hirari_effect_chain_set_sample_rate(state, 48_000.0, 256) });
+    let workers_before = passthrough_worker_pids();
+    let path = b"builtin://passthrough";
+    if !unsafe { hirari_effect_chain_add_sandbox(state, path.as_ptr(), path.len()) } {
+        // The sandbox worker binary was not built for this run.
+        unsafe { hirari_effect_chain_destroy(state) };
+        return;
+    }
+    assert_eq!(unsafe { hirari_effect_chain_count(state as *const _) }, 1);
+    let host_ref = unsafe { host(state) }.expect("live chain");
+    let node = inner_ref(host_ref).entries[0].node.clone();
+    let sandbox = node.sandbox_node().expect("sandbox node");
+    assert!(sandbox.is_alive(), "worker must be running after insert");
+    // Identify our worker pid precisely only when no parallel test
+    // spawned a passthrough worker in the same window.
+    let new_worker_pids: Vec<i32> = passthrough_worker_pids()
+        .into_iter()
+        .filter(|pid| !workers_before.contains(pid))
+        .collect();
+
+    let mut state_length = 0_usize;
+    let state_bytes =
+        unsafe { hirari_effect_chain_processor_state(state, 0, &mut state_length) };
+    let saved_before = if state_bytes.is_null() || state_length == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(state_bytes, state_length) }.to_vec()
+    };
+    if !state_bytes.is_null() {
+        unsafe { hirari_effect_chain_buffer_free(state_bytes, state_length) };
+    }
+
+    let mut bypassed = false;
+    let mut parallel = false;
+    let mut kind = 0_u32;
+    let mut token = 0_u32;
+    assert!(unsafe {
+        hirari_effect_chain_remove(
+            state,
+            0,
+            &mut bypassed,
+            &mut parallel,
+            &mut kind,
+            &mut token,
+        )
+    });
+    assert_eq!(kind, SANDBOX_KIND);
+    assert_eq!(unsafe { hirari_effect_chain_count(state as *const _) }, 0);
+    assert!(
+        !sandbox.is_alive(),
+        "detach must stop the sandbox worker, not keep it running"
+    );
+    if new_worker_pids.len() == 1 {
+        let pid = new_worker_pids[0];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "detached worker pid {pid} must be dead and reaped"
+        );
+    }
+
+    assert!(unsafe { hirari_effect_chain_restore(state, 0, token, false, false) });
+    assert_eq!(unsafe { hirari_effect_chain_count(state as *const _) }, 1);
+    assert!(sandbox.is_alive(), "restore must restart the worker");
+    if !saved_before.is_empty() {
+        let mut restored_length = 0_usize;
+        let restored =
+            unsafe { hirari_effect_chain_processor_state(state, 0, &mut restored_length) };
+        assert!(!restored.is_null());
+        let restored_bytes =
+            unsafe { std::slice::from_raw_parts(restored, restored_length) }.to_vec();
+        unsafe { hirari_effect_chain_buffer_free(restored, restored_length) };
+        assert_eq!(
+            restored_bytes, saved_before,
+            "state saved at detach must round-trip through restore"
+        );
+    }
+
+    // The restored node processes blocks again. `builtin://passthrough`
+    // is silent (no plugin instance in the worker), so the observable
+    // is produced-ness: the one-block pipeline only reports a produced
+    // block once the restarted worker has completed one. A stopped
+    // worker never produces.
+    let storage = hirari_audio_buffer_storage_create();
+    assert_eq!(
+        unsafe { hirari_audio_buffer_storage_reserve_buffer(storage, 2, 256) },
+        0
+    );
+    assert!(unsafe { hirari_audio_buffer_storage_resize(storage, 2, 256) });
+    let midi_state = crate::midi_buffer_ops::hirari_midi_buffer_create();
+    let mut produced = false;
+    // Deadline-based wait (2s), not a fixed iteration count: the
+    // worker polls its control fd on a ~1ms tick, so a tight loop —
+    // or one phase-locked to that tick — can spin past many blocks
+    // without ever observing a completion.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let planes = unsafe { hirari_audio_buffer_storage_channel_pointers(storage as *const _) };
+        for plane in 0..2 {
+            let pointer = unsafe { *planes.add(plane) };
+            for frame in 0..256 {
+                unsafe { pointer.add(frame).write(0.5) };
+            }
+        }
+        let audio = crate::effect_chain_nodes::BlockAudio::new(planes, 2, 256);
+        produced = sandbox.process(
+            &audio,
+            &mut crate::midi_buffer_ops::MidiView::new(midi_state),
+        );
+        if produced {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        produced,
+        "restored sandbox node must complete blocks again (alive={}, failure={}, recovery={})",
+        sandbox.is_alive(),
+        sandbox.failure_code(),
+        sandbox.recovery_failed()
+    );
+    // And the full chain traversal still runs the restored node.
+    unsafe {
+        hirari_effect_chain_process(state, storage, midi_state, 120.0, std::ptr::null_mut(), 0);
+    }
+    unsafe {
+        crate::midi_buffer_ops::hirari_midi_buffer_destroy(midi_state);
+        hirari_audio_buffer_storage_destroy(storage);
+        hirari_effect_chain_destroy(state);
+    }
+}

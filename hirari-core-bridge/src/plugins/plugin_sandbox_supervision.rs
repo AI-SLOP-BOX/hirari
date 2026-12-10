@@ -50,7 +50,8 @@ pub(super) fn signal_child_group(child: i32, signal: i32) -> bool {
 }
 
 /// Observe whether the child has exited without reaping it, mirroring
-/// `observe_probe_child` in `plugin_catalog_scan.rs` (including its
+/// `observe_probe_child` in `amekit-plugin-catalog`'s
+/// `plugin_catalog_scan.rs` (including its
 /// Linux/macOS `si_pid` split). `WNOWAIT` keeps the zombie — and therefore
 /// its pid/pgid reservation — in place so a subsequent group signal stays
 /// aimed at our own process group.

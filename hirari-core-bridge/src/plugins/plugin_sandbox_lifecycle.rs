@@ -24,6 +24,102 @@ fn restart_budget_recoverable(attempts: u32, started_at: Instant, now: Instant) 
     attempts > 0 && now.duration_since(started_at) > RESTART_BUDGET_STABLE_FOR
 }
 
+/// Inert control state written back when the live state is transferred
+/// to the drop reaper; owns no fds, mapping or processes.
+#[cfg(unix)]
+fn empty_control() -> Control {
+    let now = Instant::now();
+    Control {
+        plugin_path: String::new(),
+        requested_format: String::new(),
+        sample_rate: 44100.0,
+        max_block_size: 1,
+        channels: 1,
+        pid: -1,
+        control_fd: -1,
+        status_fd: -1,
+        shared_fd: -1,
+        shared_name: String::new(),
+        mapped: std::ptr::null_mut(),
+        mapped_len: std::mem::size_of::<SharedAudioBlock>(),
+        restart_attempts: 0,
+        next_restart_time: None,
+        last_heartbeat: 0,
+        last_completed_sequence: 0,
+        last_heartbeat_time: now,
+        last_progress_time: now,
+        worker_started_at: now,
+        unreaped_pids: Vec::new(),
+        deferred_release: false,
+    }
+}
+
+/// Consumes a transferred control mutex without locking it again (the
+/// copy may still carry the contender's locked bit).
+#[cfg(unix)]
+fn take_transferred_control(transferred: Mutex<Control>) -> Control {
+    let guard = transferred
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: the mutex was consumed, so move the control state out
+    // bitwise and forget the guard instead of unlocking a destroyed
+    // mutex or dropping the moved-from value a second time.
+    let control_ref: &Control = &guard;
+    let control = unsafe { std::ptr::read(control_ref) };
+    std::mem::forget(guard);
+    control
+}
+
+/// Plain (Send) resources the detached drop reaper finishes: the
+/// worker groups were already SIGKILLed by the dropping thread.
+#[cfg(unix)]
+struct DropReaperResources {
+    pids: Vec<i32>,
+    control_fd: i32,
+    status_fd: i32,
+    shared_fd: i32,
+    shared_name: String,
+    mapped: usize,
+    mapped_len: usize,
+}
+
+#[cfg(unix)]
+impl DropReaperResources {
+    fn reap_and_release(self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut remaining = self.pids;
+        while !remaining.is_empty() && Instant::now() < deadline {
+            remaining.retain(|&pid| {
+                !matches!(
+                    wait_for_child(pid),
+                    ChildWait::Exited | ChildWait::Absent | ChildWait::Failed
+                )
+            });
+            if !remaining.is_empty() {
+                usleep(5000);
+            }
+        }
+        close_fd(self.control_fd);
+        close_fd(self.status_fd);
+        if self.mapped != 0 {
+            unsafe {
+                libc::munmap(
+                    self.mapped as *mut c_void,
+                    self.mapped_len,
+                );
+            }
+        }
+        close_fd(self.shared_fd);
+        if !self.shared_name.is_empty() {
+            if let Ok(name) = CString::new(self.shared_name.clone()) {
+                unsafe {
+                    libc::shm_unlink(name.as_ptr());
+                }
+            }
+        }
+    }
+}
+
 impl SandboxHost {
     pub(crate) fn start(&self) -> bool {
         let mut control = lock_control(&self.control);
@@ -376,6 +472,133 @@ impl SandboxHost {
     pub(crate) fn stop(&self) {
         let mut control = lock_control(&self.control);
         self.stop_locked(&mut control);
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn teardown_for_drop(&self) {
+        self.process_alive.store(false, Ordering::SeqCst);
+    }
+
+    /// Drop-path teardown (round-17 P2-2). A host dropped without a
+    /// successful `stop` used to leak its fds, `/dev/shm/hirari_plugin_*`
+    /// object and one zombie per still-unreaped worker, because the
+    /// deferred release only ran from `start`/`poll_health` on a host
+    /// that no longer existed. This finishes the teardown under a
+    /// bounded deadline instead.
+    ///
+    /// Lock strategy: `try_lock`, never a blocking lock. `stop()` (the
+    /// `SandboxNode::drop` path) acquires and releases the control lock
+    /// before the field drop reaches this impl, so the common case
+    /// succeeds inline. If the lock is contended — another thread is
+    /// mid-lifecycle, or defensively the dropping thread itself holds
+    /// it through a raw-pointer path — blocking here could deadlock
+    /// the dropping thread, so ownership of the control state is
+    /// transferred to a detached reaper thread instead (the
+    /// recovery-runtime thread precedent). Every wait below is
+    /// bounded; after the final attempt the fds and shared mapping
+    /// are released unconditionally (the helpers are idempotent).
+    #[cfg(unix)]
+    pub(crate) fn teardown_for_drop(&mut self) {
+        self.process_alive.store(false, Ordering::SeqCst);
+        let mut contended = false;
+        match self.control.try_lock() {
+            Ok(mut control) => self.drop_teardown_locked(&mut control),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let mut control = poisoned.into_inner();
+                self.drop_teardown_locked(&mut control);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => contended = true,
+        }
+        if contended {
+            self.spawn_drop_reaper();
+        }
+    }
+
+    #[cfg(unix)]
+    fn drop_teardown_locked(&self, control: &mut Control) {
+        self.process_alive.store(false, Ordering::SeqCst);
+        // Never stopped: run the normal graceful stop first (bounded
+        // drain/TERM/KILL/reap). It defers on timeout, which the
+        // kill-and-retry block below then finishes.
+        if control.pid > 0 && !control.deferred_release && control.unreaped_pids.is_empty() {
+            self.stop_locked(control);
+        }
+        if control.deferred_release || !control.unreaped_pids.is_empty() || control.pid > 0 {
+            if control.pid > 0 {
+                signal_child_group(control.pid, libc::SIGKILL);
+            }
+            for index in 0..control.unreaped_pids.len() {
+                let pid = control.unreaped_pids[index];
+                signal_child_group(pid, libc::SIGKILL);
+            }
+            // Reuse the deferred machinery (it reaps parked pids, then
+            // closes/releases once audio calls have drained), but bound
+            // the retries by deadline instead of relying on a later
+            // lifecycle tick that will never come.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if self.retry_deferred_locked(control) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                usleep(5000);
+            }
+        }
+        self.close_ipc_fds(control);
+        self.release_shared(control);
+        control.pid = -1;
+        control.deferred_release = false;
+        control.unreaped_pids.clear();
+    }
+
+    /// Contended-lock fallback for `teardown_for_drop`: move the
+    /// control state out of its mutex (leaving an inert dummy the
+    /// current lock holder can safely unlock), SIGKILL the worker
+    /// groups immediately, and hand the plain resources to a detached
+    /// thread that reaps (bounded) and releases them. This is a
+    /// best-effort last resort: in safe Rust `&mut self` in `Drop`
+    /// excludes a live guard on this thread, and Arc/Box ownership
+    /// excludes other-thread guards in practice, so the snapshot can
+    /// only go stale against a holder racing the drop itself.
+    #[cfg(unix)]
+    fn spawn_drop_reaper(&mut self) {
+        self.process_alive.store(false, Ordering::SeqCst);
+        let slot = std::ptr::addr_of_mut!(self.control);
+        // SAFETY: `&mut self` in Drop; the bitwise-moved mutex is
+        // consumed by `into_inner` below and the dummy written back
+        // owns no resources, so nothing is dropped twice.
+        let transferred = unsafe { std::ptr::read(slot) };
+        unsafe { std::ptr::write(slot, Mutex::new(empty_control())) };
+        let mut control = take_transferred_control(transferred);
+        let mut pids = Vec::new();
+        if control.pid > 0 {
+            pids.push(control.pid);
+        }
+        for &pid in &control.unreaped_pids {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        for &pid in &pids {
+            signal_child_group(pid, libc::SIGKILL);
+        }
+        let resources = DropReaperResources {
+            pids,
+            control_fd: control.control_fd,
+            status_fd: control.status_fd,
+            shared_fd: control.shared_fd,
+            shared_name: std::mem::take(&mut control.shared_name),
+            mapped: control.mapped as usize,
+            mapped_len: control.mapped_len,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("hirari-sandbox-drop-reaper".to_owned())
+            .spawn(move || resources.reap_and_release());
+        if spawned.is_err() {
+            debug_log("sandbox drop reaper spawn failed; worker group signalled");
+        }
     }
 
     #[cfg(not(unix))]

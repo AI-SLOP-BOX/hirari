@@ -82,6 +82,10 @@ struct Entry {
     kind: u32,
     /// Worker path kept for the undo slot permutation.
     sandbox_path: Vec<u8>,
+    /// Worker state captured when a sandbox entry was detached (the
+    /// worker is stopped at detach, round-17 P2-4); re-applied on
+    /// restore. Empty for live entries.
+    saved_state: Vec<u8>,
 }
 
 struct HostInner {
@@ -98,6 +102,23 @@ struct HostInner {
 
 // The slot store and the scratch planes are only touched under this mutex.
 unsafe impl Send for HostInner {}
+
+/// Bound on detached (removed-but-undoable) entries retained per chain.
+/// The chain cannot observe live undo entry ids — detach tokens are
+/// chain-local and only the undo callbacks in `plugin_edit_host` know
+/// them — so pruning runs on the next removal (the growth point) and
+/// drops the oldest entries first. Detached sandbox workers are
+/// already stopped, so retention past this bound is heap-only. The cap
+/// is at the maximum persisted undo depth, so entries a live history
+/// can still reference are not evicted in the recorded-edit path.
+const MAX_DETACHED_ENTRIES: usize = 1024;
+
+fn prune_detached_locked(inner: &mut HostInner) {
+    let excess = inner.detached.len().saturating_sub(MAX_DETACHED_ENTRIES);
+    if excess > 0 {
+        inner.detached.drain(0..excess);
+    }
+}
 
 pub struct EffectChainHost {
     runtime: *mut c_void,
@@ -347,6 +368,7 @@ pub unsafe extern "C" fn hirari_effect_chain_add_builtin(
         parallel,
         kind: plugin_type,
         sandbox_path: Vec::new(),
+        saved_state: Vec::new(),
     });
     unsafe {
         publish(host, &guard);
@@ -443,6 +465,7 @@ pub unsafe extern "C" fn hirari_effect_chain_add_sandbox(
         parallel: false,
         kind: SANDBOX_KIND,
         sandbox_path: bytes.to_vec(),
+        saved_state: Vec::new(),
     });
     unsafe {
         hirari_sandbox_slots_push(guard.slots, index, path, path_len);
@@ -454,7 +477,12 @@ pub unsafe extern "C" fn hirari_effect_chain_add_sandbox(
 
 /// Removes one entry and issues a token addressing the detached node. The chain
 /// keeps the node alive until it is re-inserted or the chain is destroyed, so an
-/// undo entry only has to remember the token.
+/// undo entry only has to remember the token. A sandbox worker is stopped at
+/// detach (round-17 P2-4): its state is saved first, following the
+/// get-state/stop lifecycle of a sandbox restart, so a removed slot no longer
+/// leaks a live worker process, its shared-memory object and its IPC fds for
+/// as long as the undo entry survives. Re-insertion restarts the worker and
+/// re-applies the saved state (see `hirari_effect_chain_restore`).
 #[no_mangle]
 pub unsafe extern "C" fn hirari_effect_chain_remove(
     state: *mut c_void,
@@ -467,29 +495,48 @@ pub unsafe extern "C" fn hirari_effect_chain_remove(
     let Some(host) = (unsafe { host(state) }) else {
         return false;
     };
-    let mut guard = inner_ref(host);
-    if index as usize >= guard.entries.len() {
-        return false;
+    let mut entry;
+    let issued;
+    {
+        let mut guard = inner_ref(host);
+        if index as usize >= guard.entries.len() {
+            return false;
+        }
+        entry = guard.entries.remove(index as usize);
+        if !bypassed.is_null() {
+            unsafe { bypassed.write(entry.bypassed) };
+        }
+        if !parallel.is_null() {
+            unsafe { parallel.write(entry.parallel) };
+        }
+        if !kind.is_null() {
+            unsafe { kind.write(entry.kind) };
+        }
+        issued = guard.next_detach_token;
+        guard.next_detach_token = guard.next_detach_token.wrapping_add(1);
+        unsafe {
+            hirari_sandbox_slots_remove(guard.slots, index);
+            publish(host, &guard);
+        }
+        sync_instrument_count(host, &guard);
+        unsafe { reclaim_locked(host, &mut guard) };
     }
-    let entry = guard.entries.remove(index as usize);
-    if !bypassed.is_null() {
-        unsafe { bypassed.write(entry.bypassed) };
+    // The published snapshot no longer references the node, so the
+    // state save and stop run outside the chain lock (the `entry_node`
+    // precedent: worker calls never run under it). Saving first is the
+    // restart lifecycle: `get_state` also refreshes the host-side cache,
+    // so the plugin state survives even if the stop defers.
+    if entry.kind == SANDBOX_KIND {
+        entry.saved_state = entry.node.state();
+        if let Some(sandbox) = entry.node.sandbox_node() {
+            sandbox.stop();
+        }
     }
-    if !parallel.is_null() {
-        unsafe { parallel.write(entry.parallel) };
+    {
+        let mut guard = inner_ref(host);
+        guard.detached.push((issued, entry));
+        prune_detached_locked(&mut guard);
     }
-    if !kind.is_null() {
-        unsafe { kind.write(entry.kind) };
-    }
-    let issued = guard.next_detach_token;
-    guard.next_detach_token = guard.next_detach_token.wrapping_add(1);
-    guard.detached.push((issued, entry));
-    unsafe {
-        hirari_sandbox_slots_remove(guard.slots, index);
-        publish(host, &guard);
-    }
-    sync_instrument_count(host, &guard);
-    unsafe { reclaim_locked(host, &mut guard) };
     if !token.is_null() {
         unsafe { token.write(issued) };
     }
@@ -497,7 +544,11 @@ pub unsafe extern "C" fn hirari_effect_chain_remove(
 }
 
 /// Re-inserts the exact node captured by [`hirari_effect_chain_remove`],
-/// preserving external-plugin state and sandbox identity.
+/// preserving external-plugin state and sandbox identity. A detached
+/// sandbox worker was stopped at removal, so it is restarted here and
+/// the state saved at detach is re-applied (the restore half of the
+/// sandbox restart lifecycle); `prepare` alone does not restart a
+/// stopped worker when the format is unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn hirari_effect_chain_restore(
     state: *mut c_void,
@@ -509,16 +560,40 @@ pub unsafe extern "C" fn hirari_effect_chain_restore(
     let Some(host) = (unsafe { host(state) }) else {
         return false;
     };
-    let mut guard = inner_ref(host);
-    let Some(position) = guard.detached.iter().position(|(id, _)| *id == token) else {
-        return false;
-    };
-    let (_, mut entry) = guard.detached.remove(position);
+    let mut entry;
+    {
+        let mut guard = inner_ref(host);
+        let Some(position) = guard.detached.iter().position(|(id, _)| *id == token) else {
+            return false;
+        };
+        entry = guard.detached.remove(position).1;
+    }
     entry.bypassed = bypassed;
     entry.parallel = parallel;
-    if guard.sample_rate > 0.0 && guard.block_size > 0 {
-        entry.node.prepare(guard.sample_rate, guard.block_size);
+    // Prepare/start/restore outside the chain lock, before the entry
+    // is published again (the `entry_node` precedent).
+    let (sample_rate, block_size) = {
+        let guard = inner_ref(host);
+        (guard.sample_rate, guard.block_size)
+    };
+    if sample_rate > 0.0 && block_size > 0 {
+        entry.node.prepare(sample_rate, block_size);
     }
+    if entry.kind == SANDBOX_KIND {
+        if let Some(sandbox) = entry.node.sandbox_node() {
+            if !sandbox.is_alive() {
+                sandbox.start();
+                if sandbox.is_alive() && !entry.saved_state.is_empty() {
+                    // The host cache also holds this state (refreshed
+                    // by the detach-time save), so a failed re-apply
+                    // here is recoverable by the next restart.
+                    sandbox.restore_state(&entry.saved_state);
+                }
+            }
+        }
+        entry.saved_state.clear();
+    }
+    let mut guard = inner_ref(host);
     let position = (index as usize).min(guard.entries.len());
     let is_sandbox = entry.kind == SANDBOX_KIND;
     let path = entry.sandbox_path.clone();

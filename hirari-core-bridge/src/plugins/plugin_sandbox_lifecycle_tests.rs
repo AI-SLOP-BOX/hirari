@@ -99,6 +99,63 @@ fn poll_health_defers_then_cleans_up_after_audio_calls_drain() {
     assert!(control.mapped.is_null());
 }
 
+#[cfg(unix)]
+#[test]
+fn drop_reaps_an_unreaped_worker_and_releases_shared_memory() {
+    if !std::path::Path::new("/bin/sleep").exists() {
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+
+    let host = new_test_host();
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("/bin/sleep must spawn");
+    let pid = child.id() as i32;
+    // Dropping the std handle must not wait on a child the host reaps.
+    std::mem::forget(child);
+
+    let shared_name = {
+        let mut control = lock_control(&host.control);
+        assert!(host.create_shared_memory(&mut control));
+        let mut descriptors = [-1_i32; 2];
+        assert!(create_cloexec_pipe(&mut descriptors));
+        control.control_fd = descriptors[0];
+        control.status_fd = descriptors[1];
+        // Park the sleep worker exactly like a drain/reap timeout in
+        // `stop_locked` leaves it: pid still recorded, release deferred.
+        control.pid = pid;
+        control.unreaped_pids.push(pid);
+        control.deferred_release = true;
+        // Read the parked pid through the guard already held: calling
+        // a locking accessor here would re-lock the non-reentrant
+        // control mutex on this thread and deadlock (this is exactly
+        // how the first version of this test hung the full suite).
+        assert_eq!(control.pid, pid);
+        control.shared_name.clone()
+    };
+    assert_eq!(host.worker_pid(), pid);
+
+    // No start/poll_health tick will ever run on this host again; the
+    // Drop teardown alone must reap the worker and unlink the shm.
+    drop(host);
+
+    assert_eq!(
+        wait_for_child(pid),
+        ChildWait::Absent,
+        "drop must reap the parked worker pid {pid}"
+    );
+    let name = CString::new(shared_name).expect("shared-memory name must be valid");
+    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0) };
+    assert_eq!(fd, -1, "drop must release the shared-memory object");
+    assert_eq!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
 #[test]
 fn shared_memory_is_mapped_and_marked_close_on_exec() {
     let host = SandboxHost::new("unused.clap".to_owned(), 44_100.0, 64, 2, "CLAP".to_owned());

@@ -416,6 +416,20 @@ impl SandboxHost {
     fn sample_rate(&self) -> f64 {
         f64::from_bits(self.sample_rate_bits.load(Ordering::Acquire))
     }
+
+    pub(crate) fn worker_pid(&self) -> i32 {
+        lock_control(&self.control).pid
+    }
+}
+
+impl Drop for SandboxHost {
+    fn drop(&mut self) {
+        // `SandboxNode::drop` stops the worker first, which releases the
+        // control lock before this runs, so the try-lock in the Unix
+        // teardown normally succeeds inline; a deferred/unreaped worker
+        // is finished there instead of leaking fds, shm and a zombie.
+        self.teardown_for_drop();
+    }
 }
 
 #[cfg(unix)]
