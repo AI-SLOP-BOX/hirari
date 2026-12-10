@@ -194,11 +194,14 @@ impl HirariCore {
             .to_string();
         };
         // The portable identity is derived before the refusal closure so
-        // every refusal can name it. Vendor stays unset on this path:
-        // the placeholder record persists no vendor (see
-        // `portable_identity_for_stored_path_with_vendor`).
-        let portable_identity =
-            portable_identity_for_stored_path(&entry.stored_path, &entry.plugin_id);
+        // every refusal can name it. The placeholder's persisted vendor
+        // (when the save recorded one) discriminates candidates; absent
+        // vendor falls back to name+format exactly as before.
+        let portable_identity = portable_identity_for_stored_path_with_vendor(
+            &entry.stored_path,
+            &entry.plugin_id,
+            entry.vendor.as_deref(),
+        );
         let refuse = |code, matches, candidate_paths, match_kind| {
             serde_json::json!({
                 "ok": false,

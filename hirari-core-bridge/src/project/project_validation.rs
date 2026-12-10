@@ -1769,7 +1769,14 @@ impl ProjectDocument {
             } else {
                 canonical_project_parent.join(asset_path)
             };
-            let metadata = std::fs::symlink_metadata(&resolved).map_err(|error| {
+            // Followed metadata: a final-component symlink to a regular
+            // file is legitimate media (sample-library farms, a cache
+            // relocated by hand), matching the WAV/freeze read gates —
+            // the canonical target is validated just below, and for a
+            // relative stored path it must still stay inside the
+            // project directory. A broken symlink fails here as
+            // missing, naming the resolved asset.
+            let metadata = std::fs::metadata(&resolved).map_err(|error| {
                 anyhow::anyhow!(
                     "region {} asset is missing ({}): {}",
                     region.id,
@@ -1777,9 +1784,9 @@ impl ProjectDocument {
                     error
                 )
             })?;
-            if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            if !metadata.is_file() {
                 bail!(
-                    "region {} asset must be a regular non-symlink file: {}",
+                    "region {} asset must resolve to a regular file: {}",
                     region.id,
                     resolved.display()
                 );

@@ -65,6 +65,30 @@ pub(crate) fn parse_plugin_output_buses(
     buses
 }
 
+/// Parses the descriptor `vendor`/`version` identity out of one
+/// worker `--params` probe document (the probe consumer for the
+/// fields `apply_probe_metadata` copies into catalog records).
+/// Absent, non-string, blank, over-long, or control-carrying values
+/// report unreported — never a guess — mirroring the catalog's
+/// rules, with the contract registry's cleaning as the final gate.
+pub(crate) fn parse_plugin_probe_identity(
+    probe_json: &str,
+) -> crate::project_contracts::PluginProbeIdentity {
+    let text = |document: &serde_json::Value, key: &str| -> Option<String> {
+        document
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::project_contracts::clean_plugin_probe_identity_text)
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(probe_json) else {
+        return crate::project_contracts::PluginProbeIdentity::default();
+    };
+    crate::project_contracts::PluginProbeIdentity {
+        vendor: text(&document, "vendor"),
+        version: text(&document, "version").unwrap_or_default(),
+    }
+}
+
 /// One planned aux binding from [`plan_aux_output_bindings`]:
 /// manifest bus `bus_index` (1..=4) lands on a new aux track named
 /// `name`, or on `existing_destination` when a live binding for that
@@ -376,12 +400,22 @@ impl HirariCore {
     /// probe-consumer surface that populates them.
     pub fn plugin_probe_metadata_diagnostic_json(&self, path: &str) -> String {
         match crate::plugin_catalog::probed_installed_plugin(path) {
-            Ok(plugin) => serde_json::json!({
-                "ok": true,
-                "operation": "plugin_probe_metadata",
-                "plugin": plugin,
-            })
-            .to_string(),
+            Ok(plugin) => {
+                // This diagnostic already paid for the probe; register
+                // the reported identity so the next save stamps it
+                // onto the instance (see `stamp_plugin_probe_identities`).
+                crate::project_contracts::register_plugin_probe_identity(
+                    path,
+                    Some(plugin.vendor.as_str()),
+                    &plugin.version,
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "plugin_probe_metadata",
+                    "plugin": plugin,
+                })
+                .to_string()
+            }
             Err(error) => serde_json::json!({
                 "ok": false,
                 "code": if error.contains("not in the installed catalog") {
@@ -397,18 +431,32 @@ impl HirariCore {
     }
 
     /// Runs the one-shot worker probe for `path`, parses its
-    /// output-bus manifest, and registers it for hydration. Returns
-    /// the manifest (empty when the probe is unavailable or the
-    /// format reports no buses — `[]` is the probe's unknown answer,
-    /// never a fabricated bus list).
-    fn probe_and_register_plugin_output_buses(
+    /// output-bus manifest and descriptor vendor/version identity,
+    /// and registers both for hydration. Returns the manifest
+    /// (empty when the probe is unavailable or the format reports
+    /// no buses — `[]` is the probe's unknown answer, never a
+    /// fabricated bus list). The identity registration merges: a
+    /// probe that omits vendor/version leaves any previously
+    /// reported identity intact.
+    fn probe_and_register_plugin_metadata(
         &self,
         path: &str,
     ) -> Vec<crate::project_contracts::PluginOutputBusContract> {
-        let buses = crate::plugin_catalog::probe_worker_parameters(path)
-            .map(|json| parse_plugin_output_buses(&json))
+        let probe = crate::plugin_catalog::probe_worker_parameters(path);
+        let buses = probe
+            .as_deref()
+            .map(parse_plugin_output_buses)
+            .unwrap_or_default();
+        let identity = probe
+            .as_deref()
+            .map(parse_plugin_probe_identity)
             .unwrap_or_default();
         crate::project_contracts::register_plugin_output_buses(path, buses.clone());
+        crate::project_contracts::register_plugin_probe_identity(
+            path,
+            identity.vendor.as_deref(),
+            &identity.version,
+        );
         buses
     }
 
@@ -442,10 +490,10 @@ impl HirariCore {
             if !registered.is_empty() {
                 (registered, "cache")
             } else {
-                (self.probe_and_register_plugin_output_buses(&path), "probe")
+                (self.probe_and_register_plugin_metadata(&path), "probe")
             }
         } else {
-            (self.probe_and_register_plugin_output_buses(&path), "probe")
+            (self.probe_and_register_plugin_metadata(&path), "probe")
         };
         let bindings = self.aux_output_bindings_readback(track_id, plugin_index);
         let routing = if bindings.is_empty() {
@@ -566,7 +614,7 @@ impl HirariCore {
         };
         let mut manifest = crate::project_contracts::plugin_output_buses_for_path(&path);
         if manifest.is_empty() {
-            manifest = self.probe_and_register_plugin_output_buses(&path);
+            manifest = self.probe_and_register_plugin_metadata(&path);
         }
         if manifest.is_empty() {
             return refusal("output_buses_unknown", Some(path), manifest);
@@ -751,7 +799,7 @@ impl HirariCore {
             // this binary so hydration stamps it onto the instance
             // from the first save. Best-effort — a failed probe
             // leaves the manifest unknown, never guessed.
-            let _ = self.probe_and_register_plugin_output_buses(&plugin.path);
+            let _ = self.probe_and_register_plugin_metadata(&plugin.path);
         }
         serde_json::json!({"plugin":plugin,"result":parsed}).to_string()
     }
@@ -1114,6 +1162,33 @@ mod registry_snapshot_diagnostic_tests {
         assert!(crate::parse_plugin_output_buses(r#"{"output_buses":[]}"#).is_empty());
         assert!(crate::parse_plugin_output_buses("not json").is_empty());
         assert!(crate::parse_plugin_output_buses("").is_empty());
+    }
+
+    #[test]
+    fn probe_identity_parses_vendor_version_and_never_guesses() {
+        let identity =
+            crate::parse_plugin_probe_identity(r#"{"vendor":"Acme Audio","version":"2.4.1"}"#);
+        assert_eq!(identity.vendor.as_deref(), Some("Acme Audio"));
+        assert_eq!(identity.version, "2.4.1");
+        // Absent/empty/malformed/sentinel probes report unreported.
+        for probe in [
+            r#"{"parameters":[]}"#,
+            r#"{"vendor":"","version":""}"#,
+            r#"{"vendor":"unknown","version":"unknown"}"#,
+            r#"{"vendor":7,"version":null}"#,
+            "not json",
+            "",
+        ] {
+            let identity = crate::parse_plugin_probe_identity(probe);
+            assert_eq!(identity.vendor, None, "probe {probe:?} must not report a vendor");
+            assert_eq!(identity.version, "", "probe {probe:?} must not report a version");
+        }
+        // Control-carrying and over-long values are dropped, not kept.
+        let control = crate::parse_plugin_probe_identity("{\"vendor\":\"Acme\\nAudio\"}");
+        assert_eq!(control.vendor, None);
+        let overlong =
+            crate::parse_plugin_probe_identity(&format!(r#"{{"vendor":"{}"}}"#, "x".repeat(257)));
+        assert_eq!(overlong.vendor, None);
     }
 
     #[test]

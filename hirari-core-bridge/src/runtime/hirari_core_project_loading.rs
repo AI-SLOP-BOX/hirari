@@ -259,7 +259,16 @@ impl HirariCore {
             } else {
                 canonical_project_parent.join(path)
             };
-            let metadata = match std::fs::symlink_metadata(&path) {
+            // Followed metadata: a final-component symlink to a regular
+            // file is legitimate media (sample-library farms, media
+            // relocated by hand), matching the WAV/freeze read gates.
+            // The canonical target is validated just below, and for a
+            // relative stored path it must still stay inside the project
+            // directory, so a relative link cannot smuggle in an
+            // external file. A broken symlink fails the followed
+            // metadata lookup here and is reported as missing, naming
+            // the stored asset, instead of blocking or panicking.
+            let metadata = match std::fs::metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(_) => {
                     return Err(anyhow::anyhow!(
@@ -268,13 +277,9 @@ impl HirariCore {
                     ));
                 }
             };
-            // Project hydration must never follow an external symlink.  Apart
-            // from making asset collection non-reproducible, following one
-            // here would let a project read files outside its declared asset
-            // set and would make the native rollback non-deterministic.
-            if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            if !metadata.is_file() {
                 return Err(anyhow::anyhow!(
-                    "project region asset must be a regular non-symlink file: {}",
+                    "project region asset must resolve to a regular file: {}",
                     region.path
                 ));
             }

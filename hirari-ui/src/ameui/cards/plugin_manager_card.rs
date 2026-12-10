@@ -2543,6 +2543,7 @@ mod tests {
                     quarantined: false,
                     binary_hash: spec.binary_hash,
                     capability: "sandbox".to_owned(),
+                    vendor: None,
                     plugin_version: String::new(),
                     architecture: std::env::consts::ARCH.to_owned(),
                     state_schema_version: schema,

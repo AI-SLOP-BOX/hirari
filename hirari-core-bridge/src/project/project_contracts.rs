@@ -124,6 +124,17 @@ pub struct PluginInstanceContract {
     pub binary_hash: String,
     #[serde(default)]
     pub capability: String,
+    /// Descriptor-reported plug-in vendor (the `--params` probe's
+    /// `vendor` field, e.g. the CLAP descriptor's vendor or the VST3
+    /// class-info manufacturer), captured at probe/insert time and
+    /// carried through save/load so the portable cross-OS relink can
+    /// discriminate same-name+format builds from different vendors.
+    /// `None` means unreported (legacy projects, never-probed or
+    /// missing-at-save binaries) and is omitted from JSON, so legacy
+    /// documents resave byte-identically; the relink matcher treats
+    /// `None` exactly like today's name+format-only identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
     #[serde(default)]
     pub plugin_version: String,
     #[serde(default)]
@@ -180,6 +191,148 @@ pub(crate) fn plugin_output_buses_for_path(path: &str) -> Vec<PluginOutputBusCon
         .get(path)
         .cloned()
         .unwrap_or_default()
+}
+
+/// Probe-reported descriptor identity of one plug-in binary: vendor
+/// (when the probe reported one) and version (empty when unreported).
+/// `vendor` is fed to the portable relink matcher, which compares it
+/// only when both sides report one; `version` is persisted for
+/// diagnostics/future use and is deliberately not compared by the
+/// matcher (a different-OS build of the same version still differs
+/// in hash/arch, so requiring version equality would defeat the
+/// portable fallback — see `lib_runtime_sandbox.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PluginProbeIdentity {
+    pub vendor: Option<String>,
+    pub version: String,
+}
+
+/// Cleans one probe-reported identity string, or `None` when it must
+/// be treated as unreported: blank, over the 256-byte contract cap,
+/// carrying any control character, or the registry's `unknown`
+/// sentinel. An invalid vendor is dropped rather than truncated or
+/// sanitized into a guess — a wrong vendor could refuse the right
+/// plug-in, an absent one only loses discrimination.
+pub(crate) fn clean_plugin_probe_identity_text(value: &str) -> Option<String> {
+    let text = value.trim();
+    (!text.is_empty()
+        && text.len() <= 256
+        && !text.chars().any(|character| character.is_control())
+        && !text.eq_ignore_ascii_case("unknown"))
+    .then(|| text.to_owned())
+}
+
+/// Process-wide probe-identity cache keyed by bundle path string,
+/// mirroring [`output_bus_manifest_registry`]: descriptor identity
+/// is a property of the plug-in binary, so one entry serves every
+/// instance of that binary. Entries are populated by the probe
+/// consumer at insert/first display and by project load (from the
+/// stored instance identities), and consumed by the save-time stamp
+/// (`stamp_plugin_probe_identities`) so a save re-emits the identity
+/// the document already carried instead of dropping it to unknown.
+fn plugin_probe_identity_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, PluginProbeIdentity>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, PluginProbeIdentity>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Merges one probe report into the registered identity for `path`
+/// (blank paths are ignored: an unknown binary location must never
+/// alias another plug-in's identity). Fields the report does not
+/// carry leave the registered value untouched — mirroring
+/// `apply_probe_metadata`, a probe that omits vendor (AU) must not
+/// erase a vendor an earlier probe or the loaded document reported.
+pub(crate) fn register_plugin_probe_identity(
+    path: &str,
+    vendor: Option<&str>,
+    version: &str,
+) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let vendor = vendor.and_then(clean_plugin_probe_identity_text);
+    let version = clean_plugin_probe_identity_text(version).unwrap_or_default();
+    if vendor.is_none() && version.is_empty() {
+        return;
+    }
+    let mut registry = plugin_probe_identity_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = registry.entry(path.to_owned()).or_default();
+    if vendor.is_some() {
+        entry.vendor = vendor;
+    }
+    if !version.is_empty() {
+        entry.version = version;
+    }
+}
+
+/// Drops the registered probe identity for `path`. Exists for tests
+/// and teardown symmetry; production registration only merges.
+pub(crate) fn clear_plugin_probe_identity(path: &str) {
+    plugin_probe_identity_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(path);
+}
+
+/// The registered probe identity for `path`, or `None` when the
+/// binary was never probed (or no probe reported identity fields).
+pub(crate) fn plugin_probe_identity_for_path(path: &str) -> Option<PluginProbeIdentity> {
+    plugin_probe_identity_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        .cloned()
+}
+
+/// Stamps probe-reported vendor/version onto freshly derived plugin
+/// instances at save time. Hydration rebuilds `plugin_instances`
+/// from live tracks, so without this the identity captured at
+/// probe/insert (or carried from the loaded document) would drop
+/// to unknown on the first save. Precedence per instance matches
+/// the stored-identity rule hydration already applies to hash/id:
+/// a missing-plugin placeholder record for the slot is
+/// authoritative (it is the stored identity re-emitted verbatim),
+/// then the path-keyed probe registry, then whatever the instance
+/// already carries (a seeded/loaded document). Candidates are
+/// cleaned with [`clean_plugin_probe_identity_text`]; an absent
+/// candidate never overwrites a present value with an unknown.
+pub(crate) fn stamp_plugin_probe_identities(
+    plugins: &mut [PluginInstanceContract],
+    placeholders: &[crate::project::MissingPluginPlaceholder],
+) {
+    for plugin in plugins.iter_mut() {
+        let placeholder = placeholders.iter().find(|entry| {
+            entry.track_id == plugin.track_id
+                && entry.slot == plugin.slot_index
+                && entry.stored_path == plugin.bundle_path
+        });
+        let mut vendor = placeholder
+            .and_then(|entry| entry.vendor.as_deref())
+            .and_then(clean_plugin_probe_identity_text);
+        let mut version = placeholder
+            .and_then(|entry| clean_plugin_probe_identity_text(&entry.plugin_version))
+            .unwrap_or_default();
+        if vendor.is_none() || version.is_empty() {
+            if let Some(identity) = plugin_probe_identity_for_path(&plugin.bundle_path) {
+                if vendor.is_none() {
+                    vendor = identity.vendor;
+                }
+                if version.is_empty() {
+                    version = identity.version;
+                }
+            }
+        }
+        if let Some(vendor) = vendor {
+            plugin.vendor = Some(vendor);
+        }
+        if !version.is_empty() {
+            plugin.plugin_version = version;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

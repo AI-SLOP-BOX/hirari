@@ -118,6 +118,19 @@ impl HirariCore {
         // to sync it. Declared first so it drops last, after every track
         // session is gone.
         let _publish_structure = PublishStructureOnExit(engine);
+        // Carry each stored descriptor identity into the path-keyed
+        // registry so the save-time stamp re-emits it onto the next
+        // hydration instead of dropping it to unknown (the
+        // output-bus manifest carry in the loader, mirrored for
+        // vendor/version). Registration merges, so a stored-empty
+        // identity never erases a probed one.
+        for plugin in &document.plugin_instances {
+            crate::project_contracts::register_plugin_probe_identity(
+                &plugin.bundle_path,
+                plugin.vendor.as_deref(),
+                &plugin.plugin_version,
+            );
+        }
         let mut native_track_ids = std::collections::HashMap::with_capacity(document.tracks.len());
         let mut used_native_track_ids =
             std::collections::HashSet::with_capacity(document.tracks.len());
@@ -235,6 +248,17 @@ impl HirariCore {
                                 crate::plugin_catalog::binary_hash_for_path(path)
                                     .unwrap_or_default()
                             });
+                        // The stored descriptor identity rides the
+                        // placeholder like the hash/id above: a save
+                        // re-emits it verbatim and a cross-OS relink
+                        // discriminates on it. Legacy instances carry
+                        // neither (`None` / empty), which the matcher
+                        // reads as unreported.
+                        let stored_vendor =
+                            instance.and_then(|plugin| plugin.vendor.clone());
+                        let stored_version = instance
+                            .map(|plugin| plugin.plugin_version.clone())
+                            .unwrap_or_default();
                         let placeholder_path = crate::project::register_missing_plugin_placeholder(
                             crate::project::MissingPluginPlaceholder {
                                 engine_host,
@@ -244,6 +268,8 @@ impl HirariCore {
                                 stored_path: path.to_owned(),
                                 plugin_id: stored_plugin_id,
                                 binary_hash: stored_hash,
+                                vendor: stored_vendor,
+                                plugin_version: stored_version,
                                 state_blob: track
                                     .sandbox_plugin_states
                                     .get(sandbox_index as usize)

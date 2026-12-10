@@ -60,8 +60,12 @@ impl ProjectDocument {
             } else {
                 parent.join(authored)
             };
-            let valid = std::fs::symlink_metadata(&candidate)
-                .map(|metadata| metadata.file_type().is_file() && !metadata.file_type().is_symlink())
+            // Followed metadata, matching the load/save gates: a
+            // final-component symlink to a regular file is present
+            // media; a broken symlink (or a link to a non-file) is
+            // missing and can be relinked.
+            let valid = std::fs::metadata(&candidate)
+                .map(|metadata| metadata.is_file())
                 .unwrap_or(false);
             if !valid {
                 missing.push(reference.to_owned());

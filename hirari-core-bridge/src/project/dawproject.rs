@@ -49,7 +49,11 @@ fn resolve_region_path(source_root: &Path, region: &ProjectRegion) -> Result<Pat
         source_root.join(path)
     };
     if !resolved.is_file() {
-        bail!("audio media is missing for region {}", region.id);
+        bail!(
+            "audio media is missing for region {}: {}",
+            region.id,
+            resolved.display()
+        );
     }
     supported_audio_extension(resolved.to_string_lossy().as_ref())
         .context("DAWproject audio format is unsupported")?;
@@ -549,6 +553,99 @@ mod tests {
             fs::read(&archive3).unwrap(),
             "DAWproject export/import must reach a byte-stable fixed point"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_import_round_trip_preserves_a_symlinked_region_asset() {
+        // The DAWproject seam follows a final-component symlink to a
+        // regular file (is_file/File::open): export embeds the target
+        // bytes, import extracts them beside the destination project.
+        let root = std::env::temp_dir().join(format!(
+            "hirari-dawproject-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let real_wav = root.join("external").join("real.wav");
+        fs::create_dir_all(real_wav.parent().unwrap()).unwrap();
+        fs::write(&real_wav, wav_bytes(4_800)).unwrap();
+        let link = root.join("link.wav");
+        std::os::unix::fs::symlink(&real_wav, &link).unwrap();
+
+        let layout = r#"[{"id":7,"name":"Vocal","type":"Audio","regions":[]}]"#;
+        let mut document =
+            ProjectDocument::from_layout_json("Symlink", 120.0, 48_000.0, layout).unwrap();
+        document.regions.push(ProjectRegion {
+            id: 1,
+            track_id: 7,
+            name: "Vox".to_string(),
+            path: link.to_string_lossy().into_owned(),
+            start: 0,
+            length: 4_800,
+            source_length: 4_800,
+            source_sample_rate: 48_000,
+            source_offset: 0,
+            base_source_offset: 0,
+            base_length: 4_800,
+            base_start: Some(0),
+            muted: false,
+            locked: false,
+            clip_gain: 1.0,
+            fade_in_samples: 0,
+            fade_out_samples: 0,
+            fade_in_shape: 0,
+            fade_out_shape: 0,
+            warp_ratio: 1.0,
+            pitch_preserve_warp: false,
+            pitch_semitones: 0.0,
+            reverse: false,
+            loop_count: 1,
+            sync_group: 0,
+            processing_history: Vec::new(),
+            range_edits: Vec::new(),
+            audio_note_segments: Vec::new(),
+        });
+        document.validate().unwrap();
+
+        let archive = root.join("symlink.dawproject");
+        let report = export_dawproject_file(&document, &root.join("song.hirari"), &archive)
+            .expect("export of a symlinked region must succeed");
+        assert_eq!(report.embedded_media_count, 1);
+
+        let destination = root.join("imported.hirari");
+        import_dawproject_file(&archive, &destination, 48_000.0)
+            .expect("the exported archive must import");
+        let loaded = ProjectDocument::load(destination.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.regions.len(), 1);
+        let media_path = root.join(&loaded.regions[0].path);
+        assert_eq!(
+            fs::read(&media_path).unwrap(),
+            fs::read(&real_wav).unwrap(),
+            "imported media must hold the symlink target's bytes"
+        );
+
+        // A broken symlink is refused promptly, naming the asset.
+        let broken_link = root.join("broken.wav");
+        std::os::unix::fs::symlink(root.join("external").join("gone.wav"), &broken_link)
+            .unwrap();
+        document.regions[0].path = broken_link.to_string_lossy().into_owned();
+        let error = export_dawproject_file(
+            &document,
+            &root.join("song.hirari"),
+            &root.join("broken.dawproject"),
+        )
+        .expect_err("export of a broken symlink must refuse");
+        assert!(
+            error.to_string().contains("broken.wav"),
+            "the refusal must name the broken asset: {error}"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

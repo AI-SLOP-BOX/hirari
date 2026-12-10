@@ -784,6 +784,24 @@ impl HirariCore {
             .lock()
             .map_err(|_| anyhow::anyhow!("ARA2 state lock poisoned"))?
             .snapshot();
+        // Probe-reported descriptor identity (vendor/version) rides
+        // the plugin instances, but hydration rebuilds those from
+        // the live layout with neither field. Stamp them from the
+        // missing-placeholder records (stored identity, missing
+        // slots) and the path-keyed probe registry (probed this
+        // session or carried from the loaded document) so an
+        // admitted plug-in saves the vendor its probe reported and
+        // a cross-OS relink can discriminate on it later. Unreported
+        // stays `None`/empty, which serializes identically to legacy.
+        {
+            let placeholders = crate::project::active_missing_plugin_placeholders(
+                crate::audio_engine_delegate_ext::host(engine) as usize,
+            );
+            crate::project_contracts::stamp_plugin_probe_identities(
+                &mut document.plugin_instances,
+                &placeholders,
+            );
+        }
         Ok(document)
     }
 }

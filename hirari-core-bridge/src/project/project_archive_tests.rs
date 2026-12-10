@@ -268,6 +268,243 @@ fn oversized_manifest_is_rejected_before_allocation() {
     let _ = fs::remove_dir_all(root);
 }
 
+fn portability_fixture_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "hirari-archive-portability-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_tiny_wav(path: &Path, sample: i16, frames: u32) {
+    let mut wav = Vec::with_capacity(44 + frames as usize * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(frames * 2).to_le_bytes());
+    for _ in 0..frames {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, &wav).unwrap();
+}
+
+fn layout_with_region(region_path: &str) -> String {
+    format!(
+        r#"[{{"id":7,"name":"Keys","regions":[{{"id":3,"name":"Take","start":0,"len":2048,"path":{}}}]}}]"#,
+        serde_json::Value::String(region_path.to_owned())
+    )
+}
+
+#[test]
+fn renamed_project_directory_still_resolves_relative_media() {
+    // (a) Native project JSON path: media under the project directory is
+    // stored relative at save, so renaming the whole directory keeps
+    // every region pointing at its file.
+    let root = portability_fixture_dir("renamed");
+    let project_dir = root.join("proj-original");
+    let wav_path = project_dir.join("audio").join("take.wav");
+    write_tiny_wav(&wav_path, 256, 4_800);
+    let wav_bytes = fs::read(&wav_path).unwrap();
+    let project_path = project_dir.join("session.hirari");
+    let document = ProjectDocument::from_layout_json_for_project(
+        "Demo",
+        120.0,
+        48_000.0,
+        &layout_with_region(&wav_path.to_string_lossy()),
+        &project_path,
+    )
+    .unwrap();
+    assert_eq!(document.regions[0].path, "audio/take.wav");
+    document
+        .save_atomic(&project_path.to_string_lossy())
+        .unwrap();
+
+    let renamed_dir = root.join("proj-renamed");
+    fs::rename(&project_dir, &renamed_dir).unwrap();
+    let loaded = ProjectDocument::load(&renamed_dir.join("session.hirari").to_string_lossy())
+        .expect("renamed project must load as a document");
+    assert_eq!(loaded.regions[0].path, "audio/take.wav");
+    let resolved =
+        crate::project::resolve_media_path(&loaded.regions[0].path, Some(&renamed_dir));
+    assert_eq!(fs::read(&resolved).unwrap(), wav_bytes);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn single_file_archive_round_trip_preserves_renamed_relative_media() {
+    // (d) The single-file ZIP archive of a relativized project restores
+    // to a differently named directory with its media intact, even
+    // after the original directory is moved away.
+    let root = portability_fixture_dir("zip-roundtrip");
+    let project_dir = root.join("proj-original");
+    let wav_path = project_dir.join("audio").join("take.wav");
+    write_tiny_wav(&wav_path, -256, 4_800);
+    let wav_bytes = fs::read(&wav_path).unwrap();
+    let project_path = project_dir.join("session.hirari");
+    let document = ProjectDocument::from_layout_json_for_project(
+        "Demo",
+        120.0,
+        48_000.0,
+        &layout_with_region(&wav_path.to_string_lossy()),
+        &project_path,
+    )
+    .unwrap();
+    document
+        .save_atomic(&project_path.to_string_lossy())
+        .unwrap();
+    let project_json = fs::read(&project_path).unwrap();
+
+    let package = root.join("bundle.hirari-package");
+    ProjectArchive::create_single_file(&project_path, &project_json, &document, &package)
+        .unwrap();
+    assert!(ProjectArchive::verify_single_file(&package).unwrap().is_empty());
+
+    let moved_away = root.join("proj-moved-away");
+    fs::rename(&project_dir, &moved_away).unwrap();
+    let restored_dir = root.join("restored-renamed");
+    ProjectArchive::restore_single_file(&package, &restored_dir).unwrap();
+
+    let restored_media = restored_dir.join("Media").join("take.wav");
+    assert_eq!(fs::read(&restored_media).unwrap(), wav_bytes);
+    assert!(
+        !fs::symlink_metadata(&restored_media)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "restored media must be a regular file"
+    );
+    let loaded =
+        ProjectDocument::load(&restored_dir.join("project.json").to_string_lossy()).unwrap();
+    assert_eq!(loaded.regions[0].path, "Media/take.wav");
+    let resolved =
+        crate::project::resolve_media_path(&loaded.regions[0].path, Some(&restored_dir));
+    assert_eq!(fs::read(&resolved).unwrap(), wav_bytes);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_packages_a_final_component_symlink_to_a_regular_file() {
+    // (b) at the archive seam: a region whose final component is a
+    // symlink to a real file elsewhere is packaged by content (the
+    // plan follows the link), and the restore holds a regular file
+    // with the target's bytes.
+    let root = portability_fixture_dir("symlink-media");
+    let project_dir = root.join("proj");
+    let real_wav = root.join("external").join("real.wav");
+    write_tiny_wav(&real_wav, 512, 4_800);
+    let link = project_dir.join("audio").join("link.wav");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real_wav, &link).unwrap();
+
+    let document = ProjectDocument::from_layout_json(
+        "Demo",
+        120.0,
+        48_000.0,
+        &layout_with_region("audio/link.wav"),
+    )
+    .unwrap();
+    let project_json = serde_json::to_vec_pretty(&document).unwrap();
+    let package = root.join("symlink.hirari-package");
+    let manifest = ProjectArchive::create_single_file(
+        project_dir.join("session.hirari"),
+        &project_json,
+        &document,
+        &package,
+    )
+    .unwrap();
+    assert_eq!(manifest.entries.len(), 1);
+    assert!(manifest.missing.is_empty());
+
+    let restored_dir = root.join("restored");
+    ProjectArchive::restore_single_file(&package, &restored_dir).unwrap();
+    let restored_media = restored_dir.join("Media").join("link.wav");
+    assert_eq!(fs::read(&restored_media).unwrap(), fs::read(&real_wav).unwrap());
+    assert!(
+        !fs::symlink_metadata(&restored_media)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "archive restore must materialize the link target as a regular file"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_plan_reports_a_broken_symlink_as_missing_media() {
+    // (c) at the archive seam: a broken final-component symlink is
+    // missing media named by the plan, and packaging refuses it,
+    // instead of blocking or packaging the link itself.
+    let root = portability_fixture_dir("broken-symlink");
+    let project_dir = root.join("proj");
+    let link = project_dir.join("audio").join("broken.wav");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(root.join("external").join("gone.wav"), &link).unwrap();
+
+    let document = ProjectDocument::from_layout_json(
+        "Demo",
+        120.0,
+        48_000.0,
+        &layout_with_region("audio/broken.wav"),
+    )
+    .unwrap();
+    let project_file = project_dir.join("session.hirari");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let plan_project_file = project_file.clone();
+    let plan_document = document.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(
+            ProjectArchive::plan(&plan_project_file, &plan_document)
+                .map(|manifest| manifest.missing)
+                .unwrap_or_else(|error| vec![format!("plan error: {error}")] ),
+        );
+    });
+    let missing = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("archive planning a broken symlink must finish promptly");
+    assert_eq!(missing.len(), 1, "broken symlink must be the one missing asset: {missing:?}");
+    assert!(
+        missing[0].contains("broken.wav"),
+        "the missing report must name the asset: {missing:?}"
+    );
+
+    let project_json = serde_json::to_vec_pretty(&document).unwrap();
+    let error = ProjectArchive::create_single_file(
+        &project_file,
+        &project_json,
+        &document,
+        root.join("broken.hirari-package"),
+    )
+    .expect_err("packaging a broken symlink must refuse");
+    assert!(
+        error.to_string().contains("missing media"),
+        "the refusal must name the missing media: {error}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn restores_verified_package_atomically() {
     let root = std::env::temp_dir().join(format!("hirari-restore-{}", std::process::id()));

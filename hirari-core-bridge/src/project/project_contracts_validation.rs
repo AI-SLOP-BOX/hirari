@@ -97,6 +97,22 @@ pub fn validate_contracts(
                 plugin.instance_id
             );
         }
+        // The persisted probe vendor follows the same identity-string
+        // rules as the fields above (trimmed non-empty, length cap),
+        // tightened to any control character: a vendor is only ever
+        // machine-compared by the relink matcher, never displayed as
+        // rich text, so control bytes are corrupt data, not content.
+        if let Some(vendor) = &plugin.vendor {
+            if vendor.trim().is_empty()
+                || vendor.len() > 256
+                || vendor.chars().any(|character| character.is_control())
+            {
+                bail!(
+                    "plugin instance {} has invalid binary identity",
+                    plugin.instance_id
+                );
+            }
+        }
         if plugin.state_schema_version != crate::project::PLUGIN_STATE_SCHEMA_VERSION {
             bail!(
                 "plugin instance {} has unsupported state schema",

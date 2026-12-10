@@ -431,6 +431,8 @@ impl ProjectDocument {
         for track in &tracks {
             let mut sandbox_index = 0usize;
             for (slot_index, plugin_type) in track.plugin_types.iter().copied().enumerate() {
+                let mut vendor: Option<String> = None;
+                let mut plugin_version = String::new();
                 let (mut format, mut bundle_path, mut plugin_id, state_blob, capability, mut binary_hash) =
                     if plugin_type == u32::MAX {
                         let path = track
@@ -492,6 +494,8 @@ impl ProjectDocument {
                     bundle_path = entry.stored_path.clone();
                     plugin_id = entry.plugin_id.clone();
                     binary_hash = entry.binary_hash.clone();
+                    vendor = entry.vendor.clone();
+                    plugin_version = entry.plugin_version.clone();
                 }
                 let output_buses =
                     crate::project_contracts::plugin_output_buses_for_path(&bundle_path);
@@ -528,7 +532,8 @@ impl ProjectDocument {
                     quarantined: false,
                     binary_hash,
                     capability,
-                    plugin_version: String::new(),
+                    vendor,
+                    plugin_version,
                     architecture: std::env::consts::ARCH.to_owned(),
                     state_schema_version: PLUGIN_STATE_SCHEMA_VERSION,
                     state_generation: 0,
@@ -708,6 +713,8 @@ pub(crate) struct MissingPluginPlaceholder {
     pub stored_path: String,
     pub plugin_id: String,
     pub binary_hash: String,
+    pub vendor: Option<String>,
+    pub plugin_version: String,
     pub state_blob: Vec<u8>,
     pub gui_state: Vec<u8>,
     pub parameter_values: Vec<f32>,
