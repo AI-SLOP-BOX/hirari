@@ -109,18 +109,27 @@ impl HirariCore {
         let thread = std::thread::Builder::new()
             .name("hirari-track-freeze".to_owned())
             .spawn(move || {
+                let total = jobs.len();
                 let _project = project_transaction
                     .try_lock()
                     .map_err(|_| anyhow::anyhow!("Project is busy"))?;
                 if worker_progress.cancelled() {
-                    anyhow::bail!("Track freeze cancelled");
+                    anyhow::bail!(
+                        "{}",
+                        crate::track_freeze_host::freeze_cancelled_message(0, total)
+                    );
                 }
                 // SAFETY: the owning Core retains and joins the worker before
                 // shutting down its boxed engine. The format lock and freeze pin
                 // exclude format changes, recording, bounce and device callbacks.
                 let engine = unsafe { &*(host as *const crate::HirariUnifiedEngine) };
                 let _format = crate::track_freeze_host::lock_freeze_format(&engine.freeze_format);
-                anyhow::ensure!(!worker_progress.cancelled(), "Track freeze cancelled");
+                if worker_progress.cancelled() {
+                    anyhow::bail!(
+                        "{}",
+                        crate::track_freeze_host::freeze_cancelled_message(0, total)
+                    );
+                }
                 anyhow::ensure!(
                     !crate::engine_transport::is_playing(engine),
                     "Stop playback before freezing a track"
@@ -136,15 +145,40 @@ impl HirariCore {
                 // `edit_with_freeze_history_at_current_format` records
                 // one undo entry per track. Single-track jobs keep the
                 // historical error strings byte-identical.
-                let total = jobs.len();
                 let mut frozen = 0usize;
                 for (index, (track_id, range)) in jobs.into_iter().enumerate() {
-                    anyhow::ensure!(!worker_progress.cancelled(), "Track freeze cancelled");
+                    if worker_progress.cancelled() {
+                        anyhow::bail!(
+                            "{}",
+                            crate::track_freeze_host::freeze_cancelled_message(frozen, total)
+                        );
+                    }
                     worker_progress.set_segment(index, total);
-                    let directory =
-                        Self::create_render_in_place_directory(project_path.as_deref())?;
+                    // A cancel latched during the previous segment's
+                    // publish (or racing this boundary) stops the batch
+                    // here, before this segment renders; the in-flight
+                    // track was already counted when it completed.
+                    if worker_progress.cancelled() {
+                        anyhow::bail!(
+                            "{}",
+                            crate::track_freeze_host::freeze_cancelled_message(frozen, total)
+                        );
+                    }
+                    let directory = Self::create_render_in_place_directory(
+                        project_path.as_deref(),
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "{}: {error}",
+                            crate::track_freeze_host::freeze_batch_failure_message(
+                                track_id, frozen, total,
+                            )
+                        )
+                    })?;
                     let path = directory.join("Freeze.wav");
-                    let accepted = path.to_str().is_some_and(|path| {
+                    let outcome = path.to_str().map_or(
+                        crate::track_freeze_host::FreezeEditOutcome::Rejected,
+                        |path| {
                         crate::track_freeze_host::edit_with_freeze_history_at_current_format(
                             engine,
                             track_id,
@@ -179,21 +213,43 @@ impl HirariCore {
                             },
                         )
                     });
-                    if !accepted {
-                        let _ = std::fs::remove_dir(&directory);
-                        if worker_progress.cancelled() {
-                            anyhow::bail!("Track freeze cancelled");
+                    match outcome {
+                        crate::track_freeze_host::FreezeEditOutcome::Recorded => {
+                            frozen += 1;
                         }
-                        if total == 1 {
-                            anyhow::bail!("The engine could not freeze this track");
+                        crate::track_freeze_host::FreezeEditOutcome::AppliedUnrecorded => {
+                            // History record and rollback both failed: this
+                            // track was left published/frozen without an undo
+                            // entry (the freeze_history_rejected flag is set
+                            // for the UI poll), so it counts as frozen and
+                            // its artifact directory must stay. The batch
+                            // still stops here rather than piling up further
+                            // unrecorded freezes.
+                            anyhow::bail!(
+                                "{}",
+                                crate::track_freeze_host::freeze_applied_unrecorded_message(
+                                    track_id, frozen, total,
+                                )
+                            );
                         }
-                        anyhow::bail!(
-                            "The engine could not freeze track {track_id} \
-                             ({frozen} of {total} tracks frozen before the failure; \
-                             each frozen track can be unfrozen or undone individually)"
-                        );
+                        crate::track_freeze_host::FreezeEditOutcome::Rejected => {
+                            let _ = std::fs::remove_dir(&directory);
+                            if worker_progress.cancelled() {
+                                anyhow::bail!(
+                                    "{}",
+                                    crate::track_freeze_host::freeze_cancelled_message(
+                                        frozen, total,
+                                    )
+                                );
+                            }
+                            anyhow::bail!(
+                                "{}",
+                                crate::track_freeze_host::freeze_batch_failure_message(
+                                    track_id, frozen, total,
+                                )
+                            );
+                        }
                     }
-                    frozen += 1;
                 }
                 Ok(())
             })?;
@@ -218,6 +274,10 @@ impl HirariCore {
         })
     }
 
+    /// Requests cancellation of the running freeze job. Returns `true`
+    /// when a cancel is in effect — immediately, or latched while a
+    /// segment is publishing (that segment completes and records, then
+    /// the batch stops) — and `false` only when no live worker exists.
     pub fn cancel_track_freeze(&self) -> bool {
         self.freeze_worker
             .lock()

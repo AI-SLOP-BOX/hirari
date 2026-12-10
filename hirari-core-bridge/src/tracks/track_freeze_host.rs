@@ -38,12 +38,29 @@
 //! and the tail after `end` flushes processor decay. Playback past the
 //! snapshot is silence, so outside `[start, end + tail)` a range-frozen track
 //! is silent — the honest v1 for cycle-range freeze without a store offset.
+//!
+//! Sidechain staging: a target whose insert chain reads sidechain
+//! detectors would otherwise capture whatever tap the last live block
+//! published (stale, or silence if the gate was reset). `render_block`
+//! therefore stages every sidechain source feeding the target —
+//! transitively, deepest inbound sources first — over the chunk's window
+//! before the target processes, publishing through the same
+//! `hirari_sidechain_engine_publish_source` the live graph walk uses (see
+//! `FreezePlayback::stage_sidechain_sources`). Sources render exactly as
+//! the live walk renders them (mute, deactivation and a frozen source's
+//! snapshot honoured; the target's own mute bypass is unchanged), from
+//! their own regions/MIDI/inserts: audio routed or sent *into* a source
+//! by other tracks is not accumulated, the same capture model freeze
+//! already applies to the target's own routed-in audio. Sources restart
+//! their offline state at the render start and again at its end, so the
+//! capture is deterministic from playhead zero and no offline tail leaks
+//! into subsequent live playback.
 
 use std::ffi::{c_void, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::audio_buffer_ops::{
@@ -90,6 +107,13 @@ pub(crate) struct FreezeProgress {
     /// default before the worker segments) maps raw percents identity.
     segment_base: AtomicU8,
     segment_span: AtomicU8,
+    /// Cancel requested while a segment was COMMITTING (its publish had
+    /// already won the gate and cannot be un-won): the in-flight publish
+    /// completes and records its undo entry, and this latch stops the
+    /// batch at the next segment boundary. It is never cleared for the
+    /// life of the job — `set_segment` promotes it to CANCELLED instead
+    /// of re-arming the publish gate past it.
+    pending_cancel: AtomicBool,
 }
 
 impl FreezeProgress {
@@ -97,19 +121,32 @@ impl FreezeProgress {
     const CANCELLED: u8 = 1;
     const COMMITTING: u8 = 2;
 
+    /// Requests cancellation and returns `true` whenever a cancel is in
+    /// effect after the call: RUNNING transitions to CANCELLED at once,
+    /// COMMITTING (a publish already in flight) latches `pending_cancel`
+    /// so the worker stops at the next segment boundary after that
+    /// publish completes and records, and an already-cancelled progress
+    /// is idempotent. The latch is stored before the stage CAS so no
+    /// interleaving with `set_segment` resurrects it: `set_segment`
+    /// either observes the latch and promotes it to CANCELLED, or
+    /// re-arms COMMITTING -> RUNNING first and this CAS then wins
+    /// RUNNING -> CANCELLED. Consequently `cancel_track_freeze`
+    /// returning `false` now means only "no live worker", which is what
+    /// the UI's cancel-failed feedback reports.
     pub(crate) fn cancel(&self) -> bool {
-        self.stage
-            .compare_exchange(
-                Self::RUNNING,
-                Self::CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        self.pending_cancel.store(true, Ordering::Release);
+        let _ = self.stage.compare_exchange(
+            Self::RUNNING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        true
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        self.stage.load(Ordering::Acquire) == Self::CANCELLED
+        self.pending_cancel.load(Ordering::Acquire)
+            || self.stage.load(Ordering::Acquire) == Self::CANCELLED
     }
 
     pub(crate) fn percent(&self) -> u8 {
@@ -151,13 +188,40 @@ impl FreezeProgress {
         // progress would reject every later track's snapshot. The CAS
         // only ever resurrects COMMITTING — a cancel that landed
         // between segments (stage CANCELLED) stays cancelled, and the
-        // worker's loop-top check still stops the batch.
-        let _ = self.stage.compare_exchange(
-            Self::COMMITTING,
-            Self::RUNNING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        // worker's boundary checks still stop the batch.
+        //
+        // A cancel latched while the previous segment was COMMITTING
+        // is promoted to CANCELLED here instead of being re-armed past:
+        // the latch itself is never cleared, `cancelled()` observes it
+        // (and the promoted stage), and the in-flight publish that
+        // raced the cancel has already completed and recorded by the
+        // time the worker reaches this boundary.
+        if self.pending_cancel.load(Ordering::Acquire) {
+            if self
+                .stage
+                .compare_exchange(
+                    Self::COMMITTING,
+                    Self::CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                let _ = self.stage.compare_exchange(
+                    Self::RUNNING,
+                    Self::CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        } else {
+            let _ = self.stage.compare_exchange(
+                Self::COMMITTING,
+                Self::RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 
     fn update(&self, percent: u8) -> bool {
@@ -171,7 +235,10 @@ impl FreezeProgress {
     }
 
     fn begin_publish(&self) -> bool {
-        // Only one of cancellation and committing can win.
+        // Only one of cancellation and committing can win. A latched
+        // `pending_cancel` deliberately does not un-win a publish that
+        // takes this CAS: that segment completes and records, and the
+        // latch stops the batch at the next segment boundary instead.
         self.stage
             .compare_exchange(
                 Self::RUNNING,
@@ -181,6 +248,59 @@ impl FreezeProgress {
             )
             .is_ok()
     }
+}
+
+/// Cancellation report for the freeze worker. Single-track jobs keep the
+/// historical bare string byte-identical; a batch carries the frozen
+/// count in the same shape as the failure report, so a mid-batch cancel
+/// names how many tracks were already frozen.
+pub(crate) fn freeze_cancelled_message(frozen: usize, total: usize) -> String {
+    if total <= 1 {
+        return "Track freeze cancelled".to_owned();
+    }
+    format!(
+        "Track freeze cancelled ({frozen} of {total} tracks frozen before the \
+         cancellation; each frozen track can be unfrozen or undone individually)"
+    )
+}
+
+/// Render/edit failure report for one batch segment. `frozen` counts the
+/// tracks completed before this segment; single-track jobs keep the
+/// historical string byte-identical.
+pub(crate) fn freeze_batch_failure_message(track_id: u32, frozen: usize, total: usize) -> String {
+    if total <= 1 {
+        return "The engine could not freeze this track".to_owned();
+    }
+    format!(
+        "The engine could not freeze track {track_id} \
+         ({frozen} of {total} tracks frozen before the failure; \
+         each frozen track can be unfrozen or undone individually)"
+    )
+}
+
+/// Report for a segment whose edit applied but whose history could not
+/// be recorded and rolled back (`FreezeEditOutcome::AppliedUnrecorded`):
+/// the track was left published/frozen without an undo entry, so the
+/// count includes it (`frozen_before + 1`) instead of reporting it as
+/// not frozen. The `freeze_history_rejected` flag is set alongside for
+/// the UI poll.
+pub(crate) fn freeze_applied_unrecorded_message(
+    track_id: u32,
+    frozen_before: usize,
+    total: usize,
+) -> String {
+    let frozen = frozen_before + 1;
+    if total <= 1 {
+        return format!(
+            "Track {track_id} was frozen but its freeze history could not be \
+             recorded; it can be unfrozen individually"
+        );
+    }
+    format!(
+        "Track {track_id} was frozen but its freeze history could not be \
+         recorded ({frozen} of {total} tracks frozen; \
+         each frozen track can be unfrozen or undone individually)"
+    )
 }
 
 /// Pins a track for the duration of one freeze operation. With `wait` set,
@@ -433,6 +553,7 @@ unsafe extern "C" fn reset_offline(context: *mut c_void) -> bool {
     }
     unsafe { hirari_track_runtime_reset_for_offline_render(context.runtime) };
     context.playback.reset_notes();
+    context.playback.reset_sidechain_sources();
     true
 }
 
@@ -470,6 +591,12 @@ unsafe extern "C" fn render_block(
         // block below (see `apply_wet_strip`) and marks the snapshot wet
         // so playback skips the strip.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Stage this window's sidechain taps before the target's chain
+            // reads them (see the module doc): sources render and publish
+            // in dependency order, then the target's own gate is armed so
+            // the sandbox submit copies this chunk's detector signal.
+            runtime.set_sidechain_gate(context.playback.sidechain_gate());
+            context.playback.stage_sidechain_sources(playhead, frames);
             context.playback.stage(context.runtime, playhead, frames);
             runtime.process(block, frames, playhead, true, true, false);
         }))
@@ -556,6 +683,7 @@ fn render_offline(
         )
     };
     context.playback.reset_notes();
+    context.playback.reset_sidechain_sources();
     unsafe { hirari_track_runtime_reset_for_offline_render(runtime) };
     complete.then_some(rendered)
 }
@@ -1207,8 +1335,37 @@ fn apply_freeze_history(
     published
 }
 
+/// Outcome of a freeze edit recorded in undo history. The batch worker
+/// needs the third variant to report honestly: a plain `false` cannot
+/// distinguish "nothing was applied" from "applied, but neither the
+/// history record nor its rollback succeeded".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreezeEditOutcome {
+    /// The edit applied and its history entry was recorded (or the edit
+    /// changed no freeze state, so there was nothing to record).
+    Recorded,
+    /// The edit did not take effect: refused up front, failed, or
+    /// rolled back after the history record failed.
+    Rejected,
+    /// The edit applied but recording its history failed and rolling
+    /// it back failed too: the track is left in its post-edit state
+    /// with no undo entry, and `freeze_history_rejected` is set so the
+    /// UI poll surfaces the divergence.
+    AppliedUnrecorded,
+}
+
+impl FreezeEditOutcome {
+    pub(crate) fn is_recorded(self) -> bool {
+        matches!(self, Self::Recorded)
+    }
+}
+
 /// Record a control-plane freeze edit. Project hydration uses the raw
 /// publication calls, so restoring a saved session adds no history.
+/// The boolean form keeps the historical contract for synchronous
+/// callers: `true` only when the edit is recorded (`AppliedUnrecorded`
+/// reports `false` even though the edit took effect; the rejection
+/// flag surfaces that divergence to the UI poll).
 pub(crate) fn edit_with_freeze_history(
     engine: &crate::HirariUnifiedEngine,
     track_id: u32,
@@ -1218,7 +1375,7 @@ pub(crate) fn edit_with_freeze_history(
     let Some(_format) = engine.freeze_format.try_lock() else {
         return false;
     };
-    edit_with_freeze_history_at_current_format(engine, track_id, freezing, edit)
+    edit_with_freeze_history_at_current_format(engine, track_id, freezing, edit).is_recorded()
 }
 
 /// The background worker already holds the format lock.
@@ -1227,7 +1384,7 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
     track_id: u32,
     freezing: bool,
     edit: impl FnOnce() -> bool,
-) -> bool {
+) -> FreezeEditOutcome {
     let snapshot = || {
         let session = TrackSession::open(engine.host(), track_id)?;
         let render = unsafe { capture_history_render(session.frozen()) };
@@ -1238,16 +1395,16 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
         }))
     };
     let Some(before) = snapshot() else {
-        return false;
+        return FreezeEditOutcome::Rejected;
     };
     if !edit() {
-        return false;
+        return FreezeEditOutcome::Rejected;
     }
     let Some(after) = snapshot() else {
-        return false;
+        return FreezeEditOutcome::Rejected;
     };
     if before.is_none() && after.is_none() {
-        return true;
+        return FreezeEditOutcome::Recorded;
     }
     let host = engine.host() as usize;
     let log = crate::log_buffer::hirari_log_buffer_default_state();
@@ -1288,7 +1445,7 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
         move || replay(undo_render.as_ref()),
         move || replay(after.as_ref()),
     ) {
-        return true;
+        return FreezeEditOutcome::Recorded;
     }
     if !apply_freeze_history(engine, track_id, before.as_ref()) {
         engine
@@ -1298,8 +1455,11 @@ pub(crate) fn edit_with_freeze_history_at_current_format(
             "Could not roll back track freeze after history record failed; \
              freeze state may differ from history"
         );
+        // The post-edit state stands without an undo entry: callers
+        // must not count this track as not frozen.
+        return FreezeEditOutcome::AppliedUnrecorded;
     }
-    false
+    FreezeEditOutcome::Rejected
 }
 
 fn set_cache_path_impl(
@@ -1508,6 +1668,8 @@ mod freeze_format_lock_tests {
 
 #[cfg(test)]
 mod progress_segment_tests {
+    use std::sync::atomic::Ordering;
+
     use super::FreezeProgress;
 
     #[test]
@@ -1570,6 +1732,112 @@ mod progress_segment_tests {
         assert!(cancelled.cancelled());
         assert!(!cancelled.update(10), "updates refuse after cancel");
         assert!(!cancelled.begin_publish(), "cancelled segment cannot publish");
+    }
+
+    #[test]
+    fn cancel_during_committing_latches_and_stops_the_next_segment() {
+        // Segment 1's publish wins the gate (RUNNING -> COMMITTING);
+        // a cancel landing in that window cannot un-win it, so it
+        // latches: the in-flight segment still completes, and the
+        // latch stops the batch at the next segment boundary.
+        let progress = FreezeProgress::default();
+        progress.set_segment(0, 2);
+        assert!(progress.begin_publish(), "first segment is committing");
+        assert!(
+            progress.cancel(),
+            "cancel during COMMITTING is accepted as a latch"
+        );
+        assert!(progress.cancelled(), "latched cancel is observable");
+        assert!(
+            progress.pending_cancel.load(Ordering::Acquire),
+            "the latch itself is set"
+        );
+        // The worker boundary for the next segment: set_segment must
+        // not clear the latch or re-arm the publish gate past it.
+        progress.set_segment(1, 2);
+        assert!(
+            progress.pending_cancel.load(Ordering::Acquire),
+            "set_segment never clears a latched cancel"
+        );
+        assert!(progress.cancelled(), "cancel survives the boundary");
+        assert!(
+            !progress.begin_publish(),
+            "the next segment cannot publish after a latched cancel"
+        );
+        assert!(!progress.update(50), "updates refuse after a latched cancel");
+        // Idempotent: a repeated cancel stays accepted and cancelled.
+        assert!(progress.cancel());
+        assert!(progress.cancelled());
+    }
+
+    #[test]
+    fn cancel_before_any_segment_is_never_resurrected_by_set_segment() {
+        // Cancel requested before the worker's first segment (stage
+        // still RUNNING): immediate, latched, and segment setup keeps
+        // it cancelled.
+        let progress = FreezeProgress::default();
+        assert!(progress.cancel());
+        progress.set_segment(0, 2);
+        assert!(progress.cancelled());
+        assert!(!progress.begin_publish());
+        assert!(!progress.update(10));
+    }
+}
+
+#[cfg(test)]
+mod freeze_message_tests {
+    use super::{
+        freeze_applied_unrecorded_message, freeze_batch_failure_message,
+        freeze_cancelled_message, FreezeEditOutcome,
+    };
+
+    #[test]
+    fn cancel_message_carries_the_frozen_count_for_batches_only() {
+        // Single-track jobs keep the historical bare string.
+        assert_eq!(freeze_cancelled_message(0, 1), "Track freeze cancelled");
+        assert_eq!(
+            freeze_cancelled_message(0, 2),
+            "Track freeze cancelled (0 of 2 tracks frozen before the \
+             cancellation; each frozen track can be unfrozen or undone individually)"
+        );
+        assert_eq!(
+            freeze_cancelled_message(1, 3),
+            "Track freeze cancelled (1 of 3 tracks frozen before the \
+             cancellation; each frozen track can be unfrozen or undone individually)"
+        );
+    }
+
+    #[test]
+    fn failure_message_names_the_track_and_the_frozen_before_count() {
+        assert_eq!(
+            freeze_batch_failure_message(7, 0, 1),
+            "The engine could not freeze this track"
+        );
+        assert_eq!(
+            freeze_batch_failure_message(7, 1, 3),
+            "The engine could not freeze track 7 (1 of 3 tracks frozen before \
+             the failure; each frozen track can be unfrozen or undone individually)"
+        );
+    }
+
+    #[test]
+    fn applied_unrecorded_message_counts_the_published_track_as_frozen() {
+        // History record and rollback both failed: the track stands
+        // frozen, so the count includes it (frozen_before + 1).
+        assert_eq!(
+            freeze_applied_unrecorded_message(7, 1, 3),
+            "Track 7 was frozen but its freeze history could not be recorded \
+             (2 of 3 tracks frozen; each frozen track can be unfrozen or undone \
+             individually)"
+        );
+        assert_eq!(
+            freeze_applied_unrecorded_message(7, 0, 1),
+            "Track 7 was frozen but its freeze history could not be recorded; \
+             it can be unfrozen individually"
+        );
+        assert!(FreezeEditOutcome::Recorded.is_recorded());
+        assert!(!FreezeEditOutcome::Rejected.is_recorded());
+        assert!(!FreezeEditOutcome::AppliedUnrecorded.is_recorded());
     }
 }
 

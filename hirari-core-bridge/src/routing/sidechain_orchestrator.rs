@@ -538,6 +538,63 @@ pub unsafe extern "C" fn hirari_sidechain_engine_refresh_source(
     }
 }
 
+/// One owned gate link feeding a destination track: the source track, the
+/// destination plugin index and the tap point (0 PreFX, 1 PostFX,
+/// 2 PostFader). Offline renders (track freeze) enumerate these to stage
+/// each source's taps for the render window; the sandbox delivery path
+/// reads the same slots through `hirari_sidechain_engine_copy_link`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HirariSidechainDestinationLink {
+    pub source_track: u32,
+    pub plugin_index: u32,
+    pub tap_point: u32,
+}
+
+/// Copies up to `capacity` owned links whose destination is
+/// `destination_track` into `out` and returns the total count, so a caller
+/// can size storage with one call and fill it with the next. Null `state`
+/// or a refused reader gate reports zero. Slot order is registration
+/// order; callers that need a deterministic order sort by plugin index.
+#[no_mangle]
+pub unsafe extern "C" fn hirari_sidechain_engine_destination_links(
+    state: *const c_void,
+    destination_track: u32,
+    out: *mut HirariSidechainDestinationLink,
+    capacity: u32,
+) -> u32 {
+    let Some(engine) = (unsafe { engine_ref(state) }) else {
+        return 0;
+    };
+    if !unsafe { hirari_sidechain_publication_gate_enter_reader(engine.gate) } {
+        return 0;
+    }
+    let mut total = 0u32;
+    if let Some(gate) = unsafe { gate_ref(engine.gate) } {
+        for slot in &gate.slots {
+            let key = slot.key.load(Ordering::Acquire);
+            if key == EMPTY_SIDECHAIN_KEY
+                || (key >> 32) as u32 != destination_track
+                || !slot.owned.load(Ordering::Relaxed)
+            {
+                continue;
+            }
+            if !out.is_null() && total < capacity {
+                unsafe {
+                    *out.add(total as usize) = HirariSidechainDestinationLink {
+                        source_track: slot.source_track.load(Ordering::Relaxed),
+                        plugin_index: key as u32,
+                        tap_point: u32::from(slot.tap_point.load(Ordering::Relaxed)),
+                    };
+                }
+            }
+            total = total.saturating_add(1);
+        }
+    }
+    unsafe { hirari_sidechain_publication_gate_leave_reader(engine.gate) };
+    total
+}
+
 /// `state` must be null or point to a live sidechain engine.
 pub(crate) unsafe fn needs_pre_fx_source(state: *const c_void, track_id: u32) -> bool {
     let Some(engine) = (unsafe { engine_ref(state) }) else {

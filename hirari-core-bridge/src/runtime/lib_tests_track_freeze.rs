@@ -318,6 +318,83 @@ fn freeze_all_freezes_each_target_once_with_per_track_undo_and_persists() {
     std::fs::remove_dir_all(parent).unwrap();
 }
 
+#[test]
+fn freeze_all_cancel_message_carries_the_frozen_count() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let first = core.add_midi_track();
+    let second = core.add_midi_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    core.set_midi_note(first, 69, 100, 0, 4096);
+    core.set_midi_note(second, 72, 100, 0, 4096);
+    let parent = std::env::temp_dir().join(format!("hirari-freeze-all-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    let engine = core.engine_opt().unwrap().get_core();
+    // Hold the format lock so the worker parks before its first segment;
+    // the cancel then lands before any track freezes.
+    let format = engine.freeze_format.lock();
+    core.start_track_freeze_all(vec![first, second], Some(project), 2, false).unwrap();
+    assert!(core.cancel_track_freeze());
+    drop(format);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let error = loop {
+        if let Some(result) = core.poll_track_freeze() {
+            break result.unwrap_err();
+        }
+        assert!(std::time::Instant::now() < deadline, "freeze-all worker did not stop");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(
+        error.to_string(),
+        "Track freeze cancelled (0 of 2 tracks frozen before the cancellation; \
+         each frozen track can be unfrozen or undone individually)"
+    );
+    assert!(!core.is_track_frozen(first));
+    assert!(!core.is_track_frozen(second));
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn freeze_all_names_the_track_when_the_render_directory_cannot_be_created() {
+    let _guard = native_engine_test_guard();
+    let core = crate::HirariCore::new_offline().unwrap();
+    let first = core.add_midi_track();
+    let second = core.add_midi_track();
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    core.set_midi_note(first, 69, 100, 0, 4096);
+    core.set_midi_note(second, 72, 100, 0, 4096);
+    let parent = std::env::temp_dir().join(format!("hirari-freeze-all-dir-fail-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    // A regular file where the Rendered Audio directory must go makes
+    // the per-segment directory creation fail with a raw IO error.
+    std::fs::write(parent.join("Rendered Audio"), b"not a directory").unwrap();
+    let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+    core.start_track_freeze_all(vec![first, second], Some(project), 2, false).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let error = loop {
+        if let Some(result) = core.poll_track_freeze() {
+            break result.unwrap_err();
+        }
+        assert!(std::time::Instant::now() < deadline, "freeze-all worker did not stop");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!("The engine could not freeze track {first}")),
+        "directory failure names the segment's track: {message}"
+    );
+    assert!(
+        message.contains("0 of 2 tracks frozen before the failure"),
+        "directory failure carries the frozen count: {message}"
+    );
+    assert!(!core.is_track_frozen(first));
+    assert!(!core.is_track_frozen(second));
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
 struct TrackFreezeEngine {
     _guard: std::sync::MutexGuard<'static, ()>,
     engine: Box<crate::AudioEngine>,
@@ -434,6 +511,41 @@ impl Drop for TrackFreezeEngine {
 
 fn freeze(host: *mut std::ffi::c_void, track: u32, total: u64, rate: u32) -> bool {
     unsafe { crate::track_freeze_host::hirari_track_freeze(host, track, total, rate) }
+}
+
+/// Writes a stereo-16 PCM WAV holding a constant amplitude inside each
+/// `(start, end, amplitude)` window and silence elsewhere: the
+/// deterministic sidechain-pulse fixture, with no tone phase to track
+/// through the taps.
+fn write_pulse_wav(
+    path: &std::path::Path,
+    sample_rate: u32,
+    frames: u32,
+    windows: &[(u32, u32, f32)],
+) {
+    let mut wav = Vec::with_capacity(44 + frames as usize * 4);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(frames * 4).to_le_bytes());
+    for i in 0..frames {
+        let sample = windows
+            .iter()
+            .find(|(start, end, _)| i >= *start && i < *end)
+            .map_or(0.0, |(_, _, amplitude)| *amplitude);
+        let pcm = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    std::fs::write(path, &wav).expect("fixture wav must be writable");
 }
 
 fn storage(channels: u32, samples: u32) -> *mut std::ffi::c_void {
@@ -720,6 +832,239 @@ fn freezing_a_midi_instrument_renders_its_own_notes_and_release_tail() {
     assert!(peak(start..end) > 0.01);
     assert!(peak(end..end + 1024) > 0.001);
     assert_eq!(peak(fixture.total_samples() - 512..fixture.total_samples()), 0.0);
+}
+
+/// Copies the gate tap the sandbox submit path reads for
+/// `(destination, plugin 0)` — the exact signal a sidechain-driven insert
+/// consumes during the freeze render.
+fn staged_sidechain_tap(gate: *mut std::ffi::c_void, destination: u32) -> Vec<f32> {
+    let mut left = vec![0.0f32; 1024];
+    let mut right = vec![0.0f32; 1024];
+    let mut metadata = [0u64; 6];
+    let copied = unsafe {
+        crate::sidechain_manager::hirari_sidechain_engine_copy_link(
+            gate,
+            destination,
+            0,
+            left.as_mut_ptr(),
+            right.as_mut_ptr(),
+            1024,
+            metadata.as_mut_ptr(),
+        )
+    };
+    assert_eq!(copied, 1024, "one published chunk per freeze block");
+    left
+}
+
+#[test]
+fn freezing_a_sidechain_fed_track_stages_source_taps_over_the_offline_window() {
+    // The offline loop must publish each chunk's source tap before the
+    // target processes it, in timeline order — never the stale tap the
+    // last live block left behind. The gate is poisoned with a loud
+    // constant first: any chunk that reads it instead of staging the
+    // source fails the envelope assertions below.
+    let mut fixture = TrackFreezeEngine::new();
+    let source = fixture.engine().add_track(0);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    // The fixture engine's device rate is process state other tests may
+    // have set; write and freeze at that rate so the pulse windows land
+    // on the asserted chunk boundaries at any rate.
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let pulses = fixture.artifact("sidechain-pulses");
+    write_pulse_wav(
+        &pulses,
+        rate,
+        8192,
+        &[(2048, 4096, 0.9), (6144, 8192, 0.9)],
+    );
+    assert!(fixture.engine().add_region(source, pulses.to_str().unwrap(), 0.0));
+    let program = fixture.artifact("sidechain-program");
+    write_pulse_wav(&program, rate, 8192, &[(0, 8192, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+    assert!(fixture.engine().set_sidechain_link(source, target, 0, 1, true));
+    assert!(fixture.engine().has_sidechain_link(source, target, 0));
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    let poison = vec![0.99f32; 128];
+    assert!(unsafe {
+        crate::sidechain_manager::hirari_sidechain_engine_register_link(
+            gate, target, 0, source,
+            poison.as_ptr(), poison.as_ptr(), 128, rate, 1, 1.0, 1,
+        )
+    });
+
+    // Freeze once per chunk boundary and collect the tap published by the
+    // final chunk: the stitched envelope is the detector signal the
+    // target's chain saw, window by window, in timeline order.
+    let mut envelope = Vec::with_capacity(8192);
+    for end in (1024..=8192u64).step_by(1024) {
+        if fixture.is_frozen() {
+            assert!(unsafe {
+                crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), target)
+            });
+        }
+        assert!(freeze(fixture.host(), target, end, rate), "freeze to {end}");
+        envelope.extend(staged_sidechain_tap(gate, target));
+    }
+    assert_eq!(envelope.len(), 8192);
+    let mean_abs = |window: &[f32]| {
+        window.iter().map(|sample| sample.abs()).sum::<f32>() / window.len() as f32
+    };
+    for chunk in 0..8 {
+        let window = &envelope[chunk * 1024..(chunk + 1) * 1024];
+        if (2..4).contains(&chunk) || (6..8).contains(&chunk) {
+            assert!(
+                mean_abs(window) > 0.8,
+                "pulse chunk {chunk} must stage the source signal, got {}",
+                mean_abs(window)
+            );
+            assert!(
+                window.iter().all(|sample| sample.abs() < 0.95),
+                "pulse chunk {chunk} must not replay the poisoned stale tap"
+            );
+        } else {
+            assert_eq!(
+                mean_abs(window),
+                0.0,
+                "silent chunk {chunk} must stage silence, not a stale tap"
+            );
+        }
+    }
+
+    // Synthetic ducking consumer at the delivery seam: the staged
+    // envelope drives the sidechain compressor kernel the sandbox
+    // adapters feed. Pulse windows duck the constant program; a silent
+    // control sidechain leaves it untouched.
+    let rms = |window: &[f32]| {
+        (window.iter().map(|sample| sample * sample).sum::<f32>() / window.len() as f32).sqrt()
+    };
+    let mut ducked = vec![0.5f32; 8192];
+    let mut ducked_right = vec![0.5f32; 8192];
+    let mut compressor =
+        crate::sidechain_compressor::SidechainCompressorEngine::new(f64::from(rate));
+    compressor.set_params(0.1, 10.0, 0.1, 20.0);
+    compressor.process(&mut ducked, &mut ducked_right, Some((&envelope, &envelope)));
+    assert!(compressor.current_gain < 1.0, "pulses must engage gain reduction");
+    let silent_window = rms(&ducked[1024..2048]);
+    let pulse_window = rms(&ducked[3072..4096]);
+    assert!(
+        pulse_window < silent_window * 0.6,
+        "frozen detector must duck inside pulses: pulse {pulse_window} vs silent {silent_window}"
+    );
+
+    let silence = vec![0.0f32; 8192];
+    let mut control = vec![0.5f32; 8192];
+    let mut control_right = vec![0.5f32; 8192];
+    let mut control_compressor =
+        crate::sidechain_compressor::SidechainCompressorEngine::new(f64::from(rate));
+    control_compressor.set_params(0.1, 10.0, 0.1, 20.0);
+    control_compressor.process(&mut control, &mut control_right, Some((&silence, &silence)));
+    assert!(
+        (rms(&control[3072..4096]) - 0.5).abs() < 1e-4,
+        "a silent sidechain control must not reduce the program"
+    );
+    assert!(
+        pulse_window < rms(&control[3072..4096]) * 0.6,
+        "ducking is measured against the silent control"
+    );
+
+    // The target capture itself is the dry chain output, unchanged by
+    // staging: constant 0.5 program throughout.
+    let peak = (0..8192_u32)
+        .map(|i| fixture.current_sample(0, i).abs())
+        .fold(0.0f32, f32::max);
+    assert!((0.49..=0.51).contains(&peak), "target program peak {peak}");
+}
+
+#[test]
+fn freezing_stages_midi_sidechain_sources() {
+    use crate::midi_note_edit::{hirari_midi_snapshot_store_publish, ScheduledMidiNoteFfi};
+
+    let mut fixture = TrackFreezeEngine::new();
+    let source = fixture.engine().add_track(1);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let program = fixture.artifact("midi-sidechain-program");
+    write_pulse_wav(&program, rate, 4096, &[(0, 4096, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+    let notes = [ScheduledMidiNoteFfi {
+        track_id: source,
+        pitch: 69,
+        velocity: 110,
+        start_sample: 2048,
+        length_samples: 2048,
+        probability: 100,
+        ..Default::default()
+    }];
+    let store = fixture.engine().get_core().midi_snapshot_store() as *mut _;
+    assert!(unsafe { hirari_midi_snapshot_store_publish(store, notes.as_ptr(), notes.len()) });
+    // Pre-FX tap: the tap a link consumer reads before the source's inserts.
+    assert!(fixture.engine().set_sidechain_link(source, target, 0, 0, true));
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    // A freeze ending before the note stages a silent detector chunk.
+    assert!(freeze(fixture.host(), target, 2048, rate));
+    let silent_tap = staged_sidechain_tap(gate, target);
+    assert!(
+        silent_tap.iter().all(|sample| *sample == 0.0),
+        "pre-note chunks stage silence"
+    );
+    assert!(unsafe { crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), target) });
+    // A freeze covering the note stages the built-in instrument's audio.
+    assert!(freeze(fixture.host(), target, 4096, rate));
+    let tap = staged_sidechain_tap(gate, target);
+    let peak = tap.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    assert!(peak > 0.001, "the note window must stage instrument audio (peak {peak})");
+}
+
+#[test]
+fn freeze_without_a_sidechain_link_captures_the_target_unchanged() {
+    let mut fixture = TrackFreezeEngine::new();
+    let source = fixture.engine().add_track(0);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let pulses = fixture.artifact("plain-pulses");
+    write_pulse_wav(&pulses, rate, 4096, &[(0, 4096, 0.9)]);
+    assert!(fixture.engine().add_region(source, pulses.to_str().unwrap(), 0.0));
+    let program = fixture.artifact("plain-program");
+    write_pulse_wav(&program, rate, 4096, &[(0, 4096, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+
+    assert!(freeze(fixture.host(), target, 4096, rate));
+    let without_link: Vec<f32> = (0..4096_u32).map(|i| fixture.current_sample(0, i)).collect();
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    let mut left = [0.0f32; 16];
+    let mut right = [0.0f32; 16];
+    let mut metadata = [0u64; 6];
+    assert_eq!(
+        unsafe {
+            crate::sidechain_manager::hirari_sidechain_engine_copy_link(
+                gate, target, 0,
+                left.as_mut_ptr(), right.as_mut_ptr(), 16, metadata.as_mut_ptr(),
+            )
+        },
+        0,
+        "no link means no staged tap"
+    );
+
+    assert!(unsafe { crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), target) });
+    // With the link staged, the target capture is byte-identical: staging
+    // publishes detector taps, it never alters the target's own signal.
+    assert!(fixture.engine().set_sidechain_link(source, target, 0, 2, true));
+    assert!(freeze(fixture.host(), target, 4096, rate));
+    let with_link: Vec<f32> = (0..4096_u32).map(|i| fixture.current_sample(0, i)).collect();
+    assert_eq!(without_link, with_link);
+    let tap = staged_sidechain_tap(gate, target);
+    let mean_abs = tap.iter().map(|sample| sample.abs()).sum::<f32>() / tap.len() as f32;
+    // PostFader tap: the strip gain shapes the 0.9 pulse, so assert a
+    // clearly staged signal rather than the raw region amplitude.
+    assert!(mean_abs > 0.25, "the linked freeze staged the source tap (mean {mean_abs})");
 }
 
 #[test]

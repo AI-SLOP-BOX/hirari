@@ -526,12 +526,87 @@ impl MidiStage<'_> {
 
 /// Track-local offline MIDI staging. The caller owns the freeze pin, which
 /// keeps the track alive and excludes live processing until staging is done.
+///
+/// The freeze render also stages every sidechain source feeding the target
+/// (transitively, deepest inbound sources first): `stage_sidechain_sources`
+/// renders each source over the current chunk through its work buffer —
+/// the same tap publication the live graph walk performs in
+/// `walk_graph` — so insert chains that read sidechain detectors capture
+/// this window's signal instead of the last live block's stale tap. A
+/// source renders from its own regions, MIDI and inserts only (freeze's
+/// existing capture model for the target): audio routed or sent *into* the
+/// source by other tracks is not accumulated, exactly as the target's own
+/// routed-in audio is not captured by a freeze.
 pub(crate) struct FreezePlayback<'a> {
     state: &'a EngineBlockState,
+    host: *mut c_void,
     track: *mut c_void,
     track_id: u32,
     sample_rate: f64,
     notes: crate::midi_note_edit::PinnedMidiSnapshot<'a>,
+    /// Sidechain source tracks feeding the freeze target, in per-chunk
+    /// render order (a source renders after every source feeding it).
+    sidechain_sources: Vec<u32>,
+}
+
+/// The owned gate links' source tracks for one destination, in slot order.
+fn freeze_destination_sources(gate: *mut c_void, destination: u32) -> Vec<u32> {
+    let total = unsafe {
+        crate::sidechain_manager::hirari_sidechain_engine_destination_links(
+            gate.cast_const(),
+            destination,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut links = vec![
+        crate::sidechain_manager::HirariSidechainDestinationLink::default();
+        total as usize
+    ];
+    let written = unsafe {
+        crate::sidechain_manager::hirari_sidechain_engine_destination_links(
+            gate.cast_const(),
+            destination,
+            links.as_mut_ptr(),
+            total,
+        )
+    };
+    links.truncate((written.min(total)) as usize);
+    links.iter().map(|link| link.source_track).collect()
+}
+
+/// Orders the sidechain closure `discovery` (BFS order from the target)
+/// so every node renders after the sources in `edges` that feed it.
+/// The target counts as already rendered (it is the chunk's final
+/// consumer). Registration rejects cycles, but a gate-only manual link
+/// could form one: a stuck remainder appends in discovery order rather
+/// than dropping a source, matching the live walk's stale-tap fallback
+/// for a cycle member. Pure so the ordering is testable without a graph.
+fn sidechain_render_order(
+    discovery: &[u32],
+    edges: &std::collections::HashMap<u32, Vec<u32>>,
+    target: u32,
+) -> Vec<u32> {
+    let mut done: std::collections::HashSet<u32> = std::collections::HashSet::from([target]);
+    let mut remaining: Vec<u32> = discovery.to_vec();
+    let mut order = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let Some(position) = remaining.iter().position(|node| {
+            edges.get(node).is_none_or(|sources| {
+                sources.iter().all(|source| done.contains(source))
+            })
+        }) else {
+            break;
+        };
+        let node = remaining.remove(position);
+        done.insert(node);
+        order.push(node);
+    }
+    order.extend(remaining);
+    order
 }
 
 impl FreezePlayback<'_> {
@@ -552,13 +627,45 @@ impl FreezePlayback<'_> {
                 .cast::<crate::midi_note_edit::MidiSnapshotStore>()
                 .as_ref()
         }?;
-        Some(Self {
+        let mut playback = Self {
             state,
+            host,
             track,
             track_id,
             sample_rate: f64::from(sample_rate),
             notes: store.pin_snapshot()?,
-        })
+            sidechain_sources: Vec::new(),
+        };
+        playback.resolve_sidechain_sources();
+        Some(playback)
+    }
+
+    /// Collects the transitive sidechain closure feeding the target from
+    /// the gate slots the sandbox delivery path reads, so a link
+    /// registered without its persistent route record still stages.
+    fn resolve_sidechain_sources(&mut self) {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        let mut edges: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut discovery: Vec<u32> = Vec::new();
+        let mut visited: HashSet<u32> = HashSet::from([self.track_id]);
+        let mut queue: VecDeque<u32> = VecDeque::from([self.track_id]);
+        while let Some(destination) = queue.pop_front() {
+            let mut sources = Vec::new();
+            for source in freeze_destination_sources(self.state.sidechain, destination) {
+                if source != 0 && source != destination && !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+            sources.sort_unstable();
+            for &source in &sources {
+                if visited.insert(source) {
+                    discovery.push(source);
+                    queue.push_back(source);
+                }
+            }
+            edges.insert(destination, sources);
+        }
+        self.sidechain_sources = sidechain_render_order(&discovery, &edges, self.track_id);
     }
 
     pub(crate) fn track_end(&self) -> u64 {
@@ -569,20 +676,70 @@ impl FreezePlayback<'_> {
         self.notes.track_is_current(self.track_id)
     }
 
+    /// The engine's sidechain gate handle, for arming a runtime whose
+    /// insert chain reads detector taps (`copy_link` in the sandbox
+    /// submit path). The live walk stamps it per block; the offline loop
+    /// stamps it per chunk instead.
+    pub(crate) fn sidechain_gate(&self) -> *mut c_void {
+        self.state.sidechain
+    }
+
+    fn sidechain_generation(&self) -> u64 {
+        self.state.generation.load(Ordering::Relaxed).max(1)
+    }
+
+    fn bpm_at(&self, playhead: u64) -> f64 {
+        unsafe { crate::tempo::bpm_at_sample(self.state.tempo, playhead) }
+    }
+
+    fn reset_track_notes(&self, track: *mut c_void) {
+        self.state.clear_midi(track);
+        self.state.all_notes_off(track, 0);
+    }
+
     pub(crate) fn reset_notes(&self) {
-        self.state.clear_midi(self.track);
-        self.state.all_notes_off(self.track, 0);
+        self.reset_track_notes(self.track);
+    }
+
+    /// Restarts every staged source's offline state (strip, chain, built-in
+    /// instrument, hints, delay line) and clears its staged MIDI, exactly
+    /// as the target's reset does, so the render is deterministic from
+    /// playhead zero and no offline tail leaks into live playback.
+    pub(crate) fn reset_sidechain_sources(&self) {
+        for &source_id in &self.sidechain_sources {
+            let Some(session) = crate::track_session::TrackSession::open(self.host, source_id)
+            else {
+                continue;
+            };
+            unsafe {
+                crate::track_runtime::hirari_track_runtime_reset_for_offline_render(
+                    session.runtime(),
+                )
+            };
+            self.reset_track_notes(session.track());
+        }
     }
 
     pub(crate) fn stage(&self, runtime: *mut c_void, playhead: u64, frames: u32) {
+        self.stage_track(self.track, runtime, self.track_id, playhead, frames);
+    }
+
+    fn stage_track(
+        &self,
+        track: *mut c_void,
+        runtime: *mut c_void,
+        track_id: u32,
+        playhead: u64,
+        frames: u32,
+    ) {
         if playhead != 0 {
-            self.state.clear_midi(self.track);
+            self.state.clear_midi(track);
         }
-        let bpm = unsafe { crate::tempo::bpm_at_sample(self.state.tempo, playhead) };
+        let bpm = self.bpm_at(playhead);
         unsafe { track_runtime::hirari_track_runtime_set_transport(runtime, bpm, 1) };
         let stage = MidiStage {
             state: self.state,
-            view: View::default(), // Freeze supplies the target track directly.
+            view: View::default(), // Freeze supplies the track directly.
             sample_rate: self.sample_rate,
             playhead,
         };
@@ -592,11 +749,195 @@ impl FreezePlayback<'_> {
             crate::midi_note_edit::MidiChase::None,
             1,
             |note, offset, off| {
-                if note.track_id == self.track_id {
-                    stage.track_note(self.track, note, offset, off);
+                if note.track_id == track_id {
+                    stage.track_note(track, note, offset, off);
                 }
             },
         );
+    }
+
+    /// Renders every sidechain source over `[playhead, playhead + frames)`
+    /// and publishes its taps, in render order, before the target's chain
+    /// runs. A source that cannot be resolved or prepared publishes
+    /// silence for this chunk — deterministic, and never the previous
+    /// block's tap replayed as if it were this window's signal.
+    pub(crate) fn stage_sidechain_sources(&self, playhead: u64, frames: u32) {
+        if frames == 0 {
+            return;
+        }
+        for &source_id in &self.sidechain_sources {
+            self.stage_sidechain_source(source_id, playhead, frames);
+        }
+    }
+
+    fn publish_sidechain_source(
+        &self,
+        source_id: u32,
+        frames: u32,
+        pre_left: &[f32],
+        pre_right: &[f32],
+        post_left: &[f32],
+        post_right: &[f32],
+        fader_left: &[f32],
+        fader_right: &[f32],
+    ) {
+        unsafe {
+            hirari_sidechain_engine_publish_source(
+                self.state.sidechain,
+                source_id,
+                pre_left.as_ptr(),
+                pre_right.as_ptr(),
+                post_left.as_ptr(),
+                post_right.as_ptr(),
+                fader_left.as_ptr(),
+                fader_right.as_ptr(),
+                frames,
+                self.sample_rate as u32,
+                self.sidechain_generation(),
+            )
+        };
+    }
+
+    fn publish_silent_sidechain_source(&self, source_id: u32, frames: u32) {
+        let silent = vec![0.0f32; frames as usize];
+        self.publish_sidechain_source(
+            source_id,
+            frames,
+            &silent,
+            &silent,
+            &silent,
+            &silent,
+            &silent,
+            &silent,
+        );
+    }
+
+    fn stage_sidechain_source(&self, source_id: u32, playhead: u64, frames: u32) {
+        // The gate stores at most 4096 frames per publish; freeze chunks
+        // are 1024 (`RENDER_BLOCK_FRAMES`), far below the cap.
+        const MAX_PUBLISH_FRAMES: u32 = 4096;
+        if frames > MAX_PUBLISH_FRAMES {
+            return;
+        }
+        // The session holds the tracks lock, so the runtime and its taps
+        // cannot be released under this render.
+        let Some(session) = crate::track_session::TrackSession::open(self.host, source_id)
+        else {
+            self.publish_silent_sidechain_source(source_id, frames);
+            return;
+        };
+        let track = session.track();
+        let raw_runtime = session.runtime();
+        let Some(runtime) = track_runtime::runtime(raw_runtime) else {
+            self.publish_silent_sidechain_source(source_id, frames);
+            return;
+        };
+        runtime.set_sidechain_gate(self.state.sidechain);
+        // The work buffer is device-block sized and a freeze chunk can
+        // exceed it, so the source renders in work-capacity sub-chunks —
+        // each staged, cleared and processed exactly as the live walk's
+        // `process_accumulated` step — and its three taps (pre-insert,
+        // pre-fader post-EQ, post-fader work) accumulate into one
+        // chunk-sized publish set.
+        let work_storage = runtime.work_storage();
+        let capacity = if work_storage.is_null() {
+            0
+        } else {
+            unsafe { hirari_audio_buffer_storage_samples(work_storage) }
+        };
+        if capacity == 0 {
+            self.publish_silent_sidechain_source(source_id, frames);
+            return;
+        }
+        let count = frames as usize;
+        let (mut pre_left, mut pre_right) = (vec![0.0f32; count], vec![0.0f32; count]);
+        let (mut post_left, mut post_right) = (vec![0.0f32; count], vec![0.0f32; count]);
+        let (mut fader_left, mut fader_right) = (vec![0.0f32; count], vec![0.0f32; count]);
+        let mut offset = 0u32;
+        while offset < frames {
+            let sub = capacity.min(frames - offset);
+            let sub_playhead = playhead + u64::from(offset);
+            self.stage_track(track, raw_runtime, source_id, sub_playhead, sub);
+            runtime.stage(sub, self.bpm_at(sub_playhead), true);
+            runtime.process_accumulated(sub, sub_playhead, false);
+            let at = offset as usize;
+            let n = sub as usize;
+            unsafe {
+                if let Some(tap) = runtime.pre_insert(sub) {
+                    ptr::copy_nonoverlapping(tap.left, pre_left.as_mut_ptr().add(at), n);
+                    ptr::copy_nonoverlapping(tap.right, pre_right.as_mut_ptr().add(at), n);
+                }
+                if let Some(tap) = runtime.pre_fader(sub) {
+                    ptr::copy_nonoverlapping(tap.left, post_left.as_mut_ptr().add(at), n);
+                    ptr::copy_nonoverlapping(tap.right, post_right.as_mut_ptr().add(at), n);
+                }
+                if let Some(tap) = runtime.work(sub) {
+                    ptr::copy_nonoverlapping(tap.left, fader_left.as_mut_ptr().add(at), n);
+                    ptr::copy_nonoverlapping(tap.right, fader_right.as_mut_ptr().add(at), n);
+                }
+            }
+            offset += sub;
+        }
+        self.publish_sidechain_source(
+            source_id,
+            frames,
+            &pre_left,
+            &pre_right,
+            &post_left,
+            &post_right,
+            &fader_left,
+            &fader_right,
+        );
+    }
+}
+
+#[cfg(test)]
+mod freeze_sidechain_order_tests {
+    use super::sidechain_render_order;
+    use std::collections::HashMap;
+
+    fn edges(pairs: &[(u32, &[u32])]) -> HashMap<u32, Vec<u32>> {
+        pairs
+            .iter()
+            .map(|(dest, sources)| (*dest, sources.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn deepest_sources_render_first() {
+        // target <- a <- b: b must publish before a's chain reads it.
+        let order = sidechain_render_order(
+            &[10, 20],
+            &edges(&[(1, &[10]), (10, &[20]), (20, &[])]),
+            1,
+        );
+        assert_eq!(order, vec![20, 10]);
+    }
+
+    #[test]
+    fn shared_sources_render_once_before_every_consumer() {
+        // Diamond: target <- a, target <- b, a <- c, b <- c.
+        let order = sidechain_render_order(
+            &[10, 20, 30],
+            &edges(&[(1, &[10, 20]), (10, &[30]), (20, &[30]), (30, &[])]),
+            1,
+        );
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[0], 30, "the shared source renders first");
+        assert!(order.contains(&10) && order.contains(&20));
+    }
+
+    #[test]
+    fn cycles_fall_back_to_discovery_order_without_dropping_sources() {
+        // Registration rejects cycles, but a gate-only manual link could
+        // form one: nothing is ready, so both survive in discovery order.
+        let order = sidechain_render_order(&[10, 20], &edges(&[(1, &[10]), (10, &[20]), (20, &[10])]), 1);
+        assert_eq!(order, vec![10, 20]);
+    }
+
+    #[test]
+    fn no_links_render_nothing() {
+        assert!(sidechain_render_order(&[], &edges(&[(1, &[])]), 1).is_empty());
     }
 }
 
