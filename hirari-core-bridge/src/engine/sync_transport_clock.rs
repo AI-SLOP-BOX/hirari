@@ -402,6 +402,15 @@ impl MidiClockFollower {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+    /// Song Position Pointer seek: `beat = sixteenth_notes / 4`.
+    /// This is a pure position seek — it touches nothing else, so
+    /// pulse history, smoothed interval/`bpm`, `locked`, and
+    /// `running` all survive. That is the lock semantics for SPP:
+    /// the master repositioned the song, not the clock, so a locked
+    /// follower stays locked at the new beat (there is no relock
+    /// window for a mid-stream SPP). Callers that also see a
+    /// following Start arm it separately; see
+    /// `ExternalSyncFollower::on_data_byte`.
     pub fn set_song_position_pointer(&mut self, lsb: u8, msb: u8) -> bool {
         if lsb > 0x7f || msb > 0x7f {
             return false;
@@ -554,6 +563,18 @@ pub struct ExternalSyncFollower {
     last_timecode: Option<Timecode>,
     last_timecode_us: Option<u64>,
     mmc_device_id: u8,
+    /// A Song Position Pointer received while the transport was not
+    /// running arms the next Start: masters commonly send SPP
+    /// immediately before Start (or Stop + SPP + Start) to start at
+    /// the located position instead of beat 0 — including this
+    /// crate's own `MidiClockMaster` with `always_send_start`. The
+    /// SPP itself already seeks `clock.beat`; this flag only stops
+    /// the following Start's beat reset from discarding that seek.
+    /// Consumed by Start/Continue/MMC Play, cleared by Stop/MMC
+    /// Stop/timeout/reconfiguration, and never set by an SPP that
+    /// arrives while running (a mid-stream jump, which applies
+    /// immediately and must not resurrect at the next plain Start).
+    spp_arms_next_start: bool,
 }
 
 fn external_sync_lock_engine(
@@ -642,6 +663,7 @@ impl ExternalSyncFollower {
             last_timecode: None,
             last_timecode_us: None,
             mmc_device_id: MMC_BROADCAST_DEVICE_ID,
+            spp_arms_next_start: false,
         }
     }
 
@@ -706,6 +728,7 @@ impl ExternalSyncFollower {
         self.ticks = 0;
         self.last_timecode = None;
         self.last_timecode_us = None;
+        self.spp_arms_next_start = false;
     }
 
     /// [`Self::configure_with_mmc_device_id`] plus replacement of the
@@ -812,6 +835,7 @@ impl ExternalSyncFollower {
                 let timed_out = self.clock.poll_timeout(now_us);
                 if timed_out {
                     self.controller.running = false;
+                    self.spp_arms_next_start = false;
                 }
                 timed_out
             }
@@ -1003,6 +1027,14 @@ impl ExternalSyncFollower {
                     && self.clock.set_song_position_pointer(lsb, byte)
                 {
                     self.controller.beat = self.clock.beat;
+                    // Mid-stream (running): the seek above is the whole
+                    // story — lock/timing preserved, position jumps now.
+                    // While stopped: also arm the next Start so a
+                    // following 0xFA starts at this beat instead of
+                    // resetting to 0 (see `spp_arms_next_start`).
+                    if !self.controller.running {
+                        self.spp_arms_next_start = true;
+                    }
                     events.push(ExternalSyncFeedEvent::SongPosition);
                 }
             }
@@ -1023,9 +1055,20 @@ impl ExternalSyncFollower {
 
     fn on_start(&mut self, events: &mut Vec<ExternalSyncFeedEvent>) {
         if self.controller.protocol == SyncProtocol::MidiClock {
-            self.clock.start();
+            if self.spp_arms_next_start {
+                // SPP immediately before Start: start AT the SPP beat.
+                // `continue_playback` preserves the seeked beat while
+                // resetting timing/lock exactly like a fresh start
+                // (24 pulses to relock; position gated meanwhile) —
+                // the same shape as the Continue a master sends after
+                // SPP when it does not use Start.
+                self.spp_arms_next_start = false;
+                self.clock.continue_playback();
+            } else {
+                self.clock.start();
+            }
             self.ticks = 0;
-            self.controller.beat = 0.0;
+            self.controller.beat = self.clock.beat;
         }
         self.controller.running = true;
         events.push(ExternalSyncFeedEvent::Started);
@@ -1033,6 +1076,9 @@ impl ExternalSyncFollower {
 
     fn on_continue(&mut self, events: &mut Vec<ExternalSyncFeedEvent>) {
         if self.controller.protocol == SyncProtocol::MidiClock {
+            // Continue already preserves the SPP-seeked beat; consume
+            // the arm so a later plain Start still restarts at 0.
+            self.spp_arms_next_start = false;
             self.clock.continue_playback();
             self.controller.beat = self.clock.beat;
         }
@@ -1041,6 +1087,9 @@ impl ExternalSyncFollower {
     }
 
     fn on_stop(&mut self, events: &mut Vec<ExternalSyncFeedEvent>) {
+        // Stop disarms a pending SPP locate: a Start after this Stop
+        // restarts at beat 0 unless a new SPP arrives after the Stop.
+        self.spp_arms_next_start = false;
         self.clock.stop();
         self.controller.running = false;
         events.push(ExternalSyncFeedEvent::Stopped);
@@ -1100,6 +1149,10 @@ impl ExternalSyncFollower {
     }
 
     fn apply_mmc(&mut self, command: MmcCommand, events: &mut Vec<ExternalSyncFeedEvent>) {
+        // Every MMC transport command consumes/disarms a pending SPP
+        // locate: Play continues from the seeked beat, Stop drops it,
+        // and FastForward/Rewind seek ±4 beats over it.
+        self.spp_arms_next_start = false;
         // Mirrors `ExternalSyncController::apply_mmc` on the clock follower.
         match command {
             MmcCommand::Stop | MmcCommand::RecordPunchOut => {
@@ -1414,6 +1467,172 @@ mod external_sync_feed_tests {
         );
         assert_eq!(follower.snapshot().beat, 2.0);
         assert_eq!(follower.snapshot().clock_ticks, 1);
+    }
+
+    #[test]
+    fn spp_while_locked_jumps_position_and_preserves_lock() {
+        let mut follower = clock_follower();
+        follower.feed(&[0xfa], 0);
+        for index in 1..=48u64 {
+            follower.feed(&[0xf8], index * 20_833);
+        }
+        let locked = follower.snapshot();
+        assert!(locked.locked && locked.running);
+        assert!((locked.beat - 2.0).abs() < 1e-9, "beat {}", locked.beat);
+        assert_eq!(
+            follower.transport_position(48_000.0, 120.0).unwrap().samples,
+            48_000
+        );
+        // SPP to beat 8 (32 sixteenth notes) mid-stream: the chase
+        // repositions immediately and timing/lock are preserved (the
+        // clock itself never paused), so position jumps sample-exactly.
+        assert_eq!(
+            follower.feed(&[0xf2, 32, 0], 48 * 20_833 + 1_000),
+            vec![ExternalSyncFeedEvent::SongPosition]
+        );
+        let jumped = follower.snapshot();
+        assert_eq!(jumped.beat, 8.0);
+        assert!(jumped.locked && jumped.running);
+        assert!((jumped.bpm.unwrap() - 120.0).abs() < 0.1);
+        assert_eq!(jumped.clock_ticks, 48);
+        let position = follower.transport_position(48_000.0, 120.0).unwrap();
+        assert_eq!(position.samples, 192_000); // 8.0 beats * 48_000 * 60 / 120
+        assert_eq!(position.beat, Some(8.0));
+        // Clock continues from the new beat, still locked.
+        follower.feed(&[0xf8], 49 * 20_833);
+        let advanced = follower.snapshot();
+        assert!(advanced.locked);
+        assert!((advanced.beat - (8.0 + 1.0 / 24.0)).abs() < 1e-9);
+        let samples = follower
+            .transport_position(48_000.0, 120.0)
+            .unwrap()
+            .samples;
+        assert!((192_000..=193_001).contains(&samples), "samples {samples}");
+    }
+
+    #[test]
+    fn spp_before_start_is_kept_and_position_gated_until_lock() {
+        let mut follower = clock_follower();
+        // SPP to beat 8 before any Start (the common song-start
+        // locate): beat is set, but the follower is neither running
+        // nor locked, so no transport position is published yet.
+        assert_eq!(
+            follower.feed(&[0xf2, 32, 0], 0),
+            vec![ExternalSyncFeedEvent::SongPosition]
+        );
+        let armed = follower.snapshot();
+        assert_eq!(armed.beat, 8.0);
+        assert!(!armed.running && !armed.locked);
+        assert!(follower.transport_position(48_000.0, 120.0).is_none());
+        // Start right after SPP starts AT the SPP beat (not beat 0),
+        // with timing reset like any fresh start: position stays
+        // gated until 24 pulses relock.
+        assert_eq!(
+            follower.feed(&[0xfa], 1_000),
+            vec![ExternalSyncFeedEvent::Started]
+        );
+        let started = follower.snapshot();
+        assert_eq!(started.beat, 8.0);
+        assert!(started.running && !started.locked);
+        assert!(follower.transport_position(48_000.0, 120.0).is_none());
+        for index in 1..=23u64 {
+            follower.feed(&[0xf8], 1_000 + index * 20_833);
+        }
+        let acquiring = follower.snapshot();
+        assert!(!acquiring.locked);
+        assert!((acquiring.beat - (8.0 + 23.0 / 24.0)).abs() < 1e-9);
+        assert!(follower.transport_position(48_000.0, 120.0).is_none());
+        follower.feed(&[0xf8], 1_000 + 24 * 20_833);
+        let locked = follower.snapshot();
+        assert!(locked.locked && locked.running);
+        assert!((locked.beat - 9.0).abs() < 1e-9, "beat {}", locked.beat);
+        let samples = follower
+            .transport_position(48_000.0, 120.0)
+            .unwrap()
+            .samples;
+        assert!((215_999..=216_001).contains(&samples), "samples {samples}");
+    }
+
+    #[test]
+    fn spp_interleaved_with_ticks_while_locked_keeps_lock_and_timing() {
+        let mut follower = clock_follower();
+        follower.feed(&[0xfa], 0);
+        for index in 1..=48u64 {
+            follower.feed(&[0xf8], index * 20_833);
+        }
+        assert!(follower.snapshot().locked);
+        // A realtime tick between the SPP data bytes is legal
+        // interleave: it counts toward timing, then SPP seeks to
+        // exactly beat 8 without disturbing lock or smoothed tempo.
+        let events = follower.feed(&[0xf2, 32, 0xf8, 0], 49 * 20_833);
+        assert_eq!(
+            events,
+            vec![
+                ExternalSyncFeedEvent::ClockTick,
+                ExternalSyncFeedEvent::SongPosition
+            ]
+        );
+        let jumped = follower.snapshot();
+        assert_eq!(jumped.beat, 8.0);
+        assert!(jumped.locked && jumped.running);
+        assert!((jumped.bpm.unwrap() - 120.0).abs() < 0.1);
+        assert_eq!(
+            follower.transport_position(48_000.0, 120.0).unwrap().samples,
+            192_000
+        );
+        for index in 50..=73u64 {
+            follower.feed(&[0xf8], index * 20_833);
+        }
+        let continued = follower.snapshot();
+        assert!(continued.locked && continued.running);
+        assert!((continued.beat - 9.0).abs() < 1e-9, "beat {}", continued.beat);
+        let samples = follower
+            .transport_position(48_000.0, 120.0)
+            .unwrap()
+            .samples;
+        assert!((215_999..=216_001).contains(&samples), "samples {samples}");
+    }
+
+    #[test]
+    fn start_without_spp_after_stop_still_restarts_at_beat_zero() {
+        let mut follower = clock_follower();
+        follower.feed(&[0xfa], 0);
+        for index in 1..=48u64 {
+            follower.feed(&[0xf8], index * 20_833);
+        }
+        assert!(follower.snapshot().locked);
+        // An SPP jump while running applies immediately but does not
+        // arm the next Start: Stop + Start restarts at beat 0.
+        follower.feed(&[0xf2, 32, 0], 49 * 20_833);
+        assert_eq!(follower.snapshot().beat, 8.0);
+        follower.feed(&[0xfc], 50 * 20_833);
+        follower.feed(&[0xfa], 51 * 20_833);
+        let restarted = follower.snapshot();
+        assert_eq!(restarted.beat, 0.0);
+        assert_eq!(restarted.clock_ticks, 0);
+        assert!(restarted.running && !restarted.locked);
+        // SPP while stopped arms the next Start, but an intervening
+        // Stop disarms it: the following Start is again from beat 0
+        // (the beat retained across Stop is not a pending locate).
+        follower.feed(&[0xfc], 52 * 20_833);
+        follower.feed(&[0xf2, 32, 0], 53 * 20_833);
+        assert_eq!(follower.snapshot().beat, 8.0);
+        follower.feed(&[0xfc], 54 * 20_833);
+        follower.feed(&[0xfa], 55 * 20_833);
+        assert_eq!(follower.snapshot().beat, 0.0);
+    }
+
+    #[test]
+    fn spp_in_mtc_mode_does_not_move_clock_beat() {
+        // MTC-mode SPP behavior is unchanged: SPP is a MIDI Clock
+        // locate and never feeds the clock follower/timecode here.
+        let mut follower =
+            ExternalSyncFollower::from_settings(&mtc_settings(30, 1)).unwrap();
+        assert!(follower.feed(&[0xf2, 32, 0], 0).is_empty());
+        let snapshot = follower.snapshot();
+        assert_eq!(snapshot.beat, 0.0);
+        assert_eq!(snapshot.timecode, None);
+        assert!(!snapshot.running && !snapshot.locked);
     }
 
     #[test]
