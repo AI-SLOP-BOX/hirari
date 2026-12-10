@@ -86,6 +86,9 @@ pub(crate) fn parse_plugin_probe_identity(
     crate::project_contracts::PluginProbeIdentity {
         vendor: text(&document, "vendor"),
         version: text(&document, "version").unwrap_or_default(),
+        // The probe document carries no hash of its own binary; the
+        // registration site binds the catalog-computed hash instead.
+        binary_hash: None,
     }
 }
 
@@ -404,10 +407,11 @@ impl HirariCore {
                 // This diagnostic already paid for the probe; register
                 // the reported identity so the next save stamps it
                 // onto the instance (see `stamp_plugin_probe_identities`).
-                crate::project_contracts::register_plugin_probe_identity(
+                crate::project_contracts::register_plugin_probe_identity_with_hash(
                     path,
                     Some(plugin.vendor.as_str()),
                     &plugin.version,
+                    Some(plugin.binary_hash.as_str()),
                 );
                 serde_json::json!({
                     "ok": true,
@@ -452,10 +456,18 @@ impl HirariCore {
             .map(parse_plugin_probe_identity)
             .unwrap_or_default();
         crate::project_contracts::register_plugin_output_buses(path, buses.clone());
-        crate::project_contracts::register_plugin_probe_identity(
+        // The probe JSON carries no hash of its own binary, so bind
+        // the identity to the catalog-computed content hash of the
+        // probed path. This is a probe path (insert / first
+        // display), the one place the hash read is already paid for
+        // in spirit; a missing binary yields `None` (hash-less
+        // entry, legacy merge behavior).
+        let binary_hash = crate::plugin_catalog::binary_hash_for_path(path);
+        crate::project_contracts::register_plugin_probe_identity_with_hash(
             path,
             identity.vendor.as_deref(),
             &identity.version,
+            binary_hash.as_deref(),
         );
         buses
     }

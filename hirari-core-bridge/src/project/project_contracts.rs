@@ -205,6 +205,13 @@ pub(crate) fn plugin_output_buses_for_path(path: &str) -> Vec<PluginOutputBusCon
 pub(crate) struct PluginProbeIdentity {
     pub vendor: Option<String>,
     pub version: String,
+    /// Content hash of the binary this identity was probed/seeded
+    /// from, when the registration site had one (probe paths compute
+    /// it via the catalog's `binary_hash_for_path`, load seeding
+    /// threads the stored instance hash). `None` is a legacy /
+    /// hash-less entry: it carries no binding and stamps any
+    /// candidate (see `plugin_probe_identity_for_path_and_hash`).
+    pub binary_hash: Option<String>,
 }
 
 /// Cleans one probe-reported identity string, or `None` when it must
@@ -222,14 +229,137 @@ pub(crate) fn clean_plugin_probe_identity_text(value: &str) -> Option<String> {
     .then(|| text.to_owned())
 }
 
-/// Process-wide probe-identity cache keyed by bundle path string,
-/// mirroring [`output_bus_manifest_registry`]: descriptor identity
-/// is a property of the plug-in binary, so one entry serves every
+/// Cleans one candidate binary hash for registry binding, or `None`
+/// when it must be treated as absent: blank, over the 256-byte cap,
+/// or carrying any control character. Present hashes are trimmed and
+/// lowercased (catalog hashes are lowercase hex, so case is not
+/// identity). The hash *format* is deliberately not validated here —
+/// equality is exact after this cleaning, mirroring the stored-hash
+/// comparisons elsewhere.
+fn clean_plugin_probe_binary_hash(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| {
+            !text.is_empty()
+                && text.len() <= 256
+                && !text.chars().any(|character| character.is_control())
+        })
+        .map(str::to_ascii_lowercase)
+}
+
+/// Renders a resolved path as a registry key, with no trailing
+/// separator (the root itself keeps its separator).
+fn probe_registry_key_string(path: std::path::PathBuf) -> String {
+    let text = path.to_string_lossy().into_owned();
+    let stripped = text.trim_end_matches(std::path::MAIN_SEPARATOR);
+    if stripped.is_empty() {
+        std::path::MAIN_SEPARATOR.to_string()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+/// Canonical registry key for one bundle path, applied identically
+/// at registration and at lookup so alias spellings of one binary
+/// share one entry: a leading bare `~` expands from `$HOME`/
+/// `%USERPROFILE%` (bare `~user` forms are not expanded); an
+/// existing path is `fs::canonicalize`d (resolving symlinks, `.`/
+/// `..`, and platform aliases such as macOS `/tmp` vs
+/// `/private/tmp`); a non-existent path canonicalizes its nearest
+/// existing ancestor and appends the remainder with lexical
+/// `.`/`..` resolution. Only when no ancestor canonicalizes does
+/// the key fall back to a purely lexical absolute form (relative
+/// paths joined onto the current directory, components normalized
+/// lexically, trailing separators stripped). Blank paths key to
+/// the empty string, which registration never inserts.
+fn normalized_plugin_probe_registry_key(path: &str) -> String {
+    use std::path::Component;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let expanded: std::borrow::Cow<'_, str> =
+        if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .filter(|home| !home.trim().is_empty())
+                .map(|home| {
+                    format!(
+                        "{}{}",
+                        home.trim_end_matches(['/', '\\']),
+                        &trimmed[1..]
+                    )
+                })
+                .map_or(std::borrow::Cow::Borrowed(trimmed), std::borrow::Cow::Owned)
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+    let expanded_path = std::path::Path::new(expanded.as_ref());
+    if let Ok(canonical) = std::fs::canonicalize(expanded_path) {
+        return probe_registry_key_string(canonical);
+    }
+    for ancestor in expanded_path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let Ok(remainder) = expanded_path.strip_prefix(ancestor) else {
+            continue;
+        };
+        let mut resolved = canonical;
+        for component in remainder.components() {
+            match component {
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Normal(part) => resolved.push(part),
+            }
+        }
+        return probe_registry_key_string(resolved);
+    }
+    let absolute = if expanded_path.is_absolute() {
+        expanded_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(expanded_path))
+            .unwrap_or_else(|_| expanded_path.to_path_buf())
+    };
+    let mut resolved = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => resolved.push(part),
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        return expanded.into_owned();
+    }
+    probe_registry_key_string(resolved)
+}
+
+/// Process-wide probe-identity cache keyed by canonical bundle
+/// path (see [`normalized_plugin_probe_registry_key`]), mirroring
+/// [`output_bus_manifest_registry`]: descriptor identity is a
+/// property of the plug-in binary, so one entry serves every
 /// instance of that binary. Entries are populated by the probe
 /// consumer at insert/first display and by project load (from the
 /// stored instance identities), and consumed by the save-time stamp
 /// (`stamp_plugin_probe_identities`) so a save re-emits the identity
 /// the document already carried instead of dropping it to unknown.
+/// An entry may also bind the probed binary's content hash; the
+/// stamp then refuses the entry for a candidate whose hash is
+/// present and differs, so a binary replaced at the same path (or a
+/// foreign instance imported at that path) cannot inherit the
+/// earlier binary's vendor.
 fn plugin_probe_identity_registry(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, PluginProbeIdentity>> {
     static REGISTRY: std::sync::OnceLock<
@@ -244,23 +374,59 @@ fn plugin_probe_identity_registry(
 /// carry leave the registered value untouched — mirroring
 /// `apply_probe_metadata`, a probe that omits vendor (AU) must not
 /// erase a vendor an earlier probe or the loaded document reported.
+/// This legacy form registers no hash binding; hash-aware callers
+/// use [`register_plugin_probe_identity_with_hash`].
 pub(crate) fn register_plugin_probe_identity(
     path: &str,
     vendor: Option<&str>,
     version: &str,
+) {
+    register_plugin_probe_identity_with_hash(path, vendor, version, None);
+}
+
+/// Hash-binding form of [`register_plugin_probe_identity`]: merges
+/// one probe/seed report plus the reporting binary's content hash
+/// (`binary_hash`, cleaned by [`clean_plugin_probe_binary_hash`];
+/// `None` leaves any registered binding untouched, the legacy
+/// behavior). A present hash that differs from the registered one
+/// means the binary at this path was replaced (or a foreign
+/// instance was seeded at it): the previously registered
+/// vendor/version described the old binary, so they are cleared
+/// before this report's fields merge — even when this report
+/// carries no identity fields of its own, leaving a hash-only entry
+/// that stamps nothing. A report with no vendor, no version, and no
+/// hash is a no-op, as before.
+pub(crate) fn register_plugin_probe_identity_with_hash(
+    path: &str,
+    vendor: Option<&str>,
+    version: &str,
+    binary_hash: Option<&str>,
 ) {
     if path.trim().is_empty() {
         return;
     }
     let vendor = vendor.and_then(clean_plugin_probe_identity_text);
     let version = clean_plugin_probe_identity_text(version).unwrap_or_default();
-    if vendor.is_none() && version.is_empty() {
+    let binary_hash = clean_plugin_probe_binary_hash(binary_hash);
+    if vendor.is_none() && version.is_empty() && binary_hash.is_none() {
         return;
     }
+    let key = normalized_plugin_probe_registry_key(path);
     let mut registry = plugin_probe_identity_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = registry.entry(path.to_owned()).or_default();
+    let entry = registry.entry(key).or_default();
+    if let Some(new_hash) = &binary_hash {
+        if entry
+            .binary_hash
+            .as_deref()
+            .is_some_and(|existing| existing != new_hash)
+        {
+            entry.vendor = None;
+            entry.version.clear();
+        }
+        entry.binary_hash = Some(new_hash.clone());
+    }
     if vendor.is_some() {
         entry.vendor = vendor;
     }
@@ -269,23 +435,48 @@ pub(crate) fn register_plugin_probe_identity(
     }
 }
 
-/// Drops the registered probe identity for `path`. Exists for tests
+/// Drops the registered probe identity for `path` (under the same
+/// canonical key registration and lookup use). Exists for tests
 /// and teardown symmetry; production registration only merges.
 pub(crate) fn clear_plugin_probe_identity(path: &str) {
     plugin_probe_identity_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(path);
+        .remove(&normalized_plugin_probe_registry_key(path));
 }
 
 /// The registered probe identity for `path`, or `None` when the
 /// binary was never probed (or no probe reported identity fields).
+/// Hash-blind: it returns the entry even when the entry carries a
+/// hash binding; the save-time stamp uses the hash-aware form.
 pub(crate) fn plugin_probe_identity_for_path(path: &str) -> Option<PluginProbeIdentity> {
-    plugin_probe_identity_registry()
+    plugin_probe_identity_for_path_and_hash(path, None)
+}
+
+/// The registered probe identity for `path` as seen by a candidate
+/// carrying `binary_hash` (the instance's stored/computed hash).
+/// When both the entry and the candidate carry a (cleaned) hash and
+/// they differ, the entry describes a different binary than the
+/// candidate — a replaced binary, or a foreign instance at the same
+/// path — and the lookup is a miss. A hash-less entry (legacy) and
+/// a hash-less candidate both still hit: neither side can be
+/// discriminated, which is exactly the pre-binding behavior.
+pub(crate) fn plugin_probe_identity_for_path_and_hash(
+    path: &str,
+    binary_hash: Option<&str>,
+) -> Option<PluginProbeIdentity> {
+    let entry = plugin_probe_identity_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(path)
-        .cloned()
+        .get(&normalized_plugin_probe_registry_key(path))
+        .cloned()?;
+    let candidate_hash = clean_plugin_probe_binary_hash(binary_hash);
+    if let (Some(registered), Some(candidate)) = (entry.binary_hash.as_deref(), candidate_hash.as_deref()) {
+        if registered != candidate {
+            return None;
+        }
+    }
+    Some(entry)
 }
 
 /// Stamps probe-reported vendor/version onto freshly derived plugin
@@ -300,6 +491,12 @@ pub(crate) fn plugin_probe_identity_for_path(path: &str) -> Option<PluginProbeId
 /// already carries (a seeded/loaded document). Candidates are
 /// cleaned with [`clean_plugin_probe_identity_text`]; an absent
 /// candidate never overwrites a present value with an unknown.
+/// The registry tier is hash-bound: an entry whose registered
+/// binary hash differs from the instance's present `binary_hash`
+/// is a miss (the binary at that path changed, or this instance is
+/// a foreign import at the same path), while the placeholder tier
+/// above it stays authoritative regardless of hash — precedence
+/// itself is unchanged.
 pub(crate) fn stamp_plugin_probe_identities(
     plugins: &mut [PluginInstanceContract],
     placeholders: &[crate::project::MissingPluginPlaceholder],
@@ -317,7 +514,10 @@ pub(crate) fn stamp_plugin_probe_identities(
             .and_then(|entry| clean_plugin_probe_identity_text(&entry.plugin_version))
             .unwrap_or_default();
         if vendor.is_none() || version.is_empty() {
-            if let Some(identity) = plugin_probe_identity_for_path(&plugin.bundle_path) {
+            if let Some(identity) = plugin_probe_identity_for_path_and_hash(
+                &plugin.bundle_path,
+                Some(plugin.binary_hash.as_str()),
+            ) {
                 if vendor.is_none() {
                     vendor = identity.vendor;
                 }
@@ -2222,5 +2422,249 @@ mod aux_route_contract_tests {
         assert!(aux_output_bindings_for_engine(engine_key + 1).is_empty());
         clear_aux_output_bindings_for_engine(engine_key);
         assert!(aux_output_bindings_for_engine(engine_key).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod probe_identity_registry_key_and_hash_tests {
+    use super::*;
+
+    fn unique_path(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        format!(
+            "{}/hirari-probe-{tag}-{}-{nanos}.vst3",
+            std::env::temp_dir().display(),
+            std::process::id(),
+        )
+    }
+
+    fn stamp_candidate(path: &str, binary_hash: &str) -> PluginInstanceContract {
+        let mut plugin = PluginInstanceContract {
+            instance_id: "probe-registry-test".into(),
+            track_id: 1,
+            slot_index: 0,
+            format: PluginFormat::Vst3,
+            bundle_path: path.to_owned(),
+            plugin_id: "VendorCheck".into(),
+            bus_layout: vec![],
+            output_buses: vec![],
+            component_ids: vec![],
+            input_channels: 0,
+            output_channels: 2,
+            sidechain_channels: 0,
+            parameter_ids: vec![],
+            parameter_values: vec![],
+            latency_samples: 0,
+            state_blob: vec![],
+            gui_state: vec![],
+            bypassed: false,
+            offline: false,
+            quarantined: false,
+            binary_hash: binary_hash.to_owned(),
+            capability: "sandbox".into(),
+            vendor: None,
+            plugin_version: String::new(),
+            architecture: String::new(),
+            state_schema_version: 1,
+            state_generation: 0,
+            kind: None,
+        };
+        stamp_plugin_probe_identities(std::slice::from_mut(&mut plugin), &[]);
+        plugin
+    }
+
+    #[test]
+    fn probe_identity_lexical_alias_forms_share_one_key() {
+        // Non-existent paths: lexical normalization only (trailing
+        // separator stripped, `..` resolved against the nearest
+        // existing ancestor, duplicate separators collapsed).
+        let base = unique_path("lexical");
+        let dotted = format!("{}/sub/../", base.trim_end_matches(".vst3"));
+        let alias = format!("{dotted}Plugin.vst3/");
+        let plain = format!("{}/Plugin.vst3", base.trim_end_matches(".vst3"));
+        let doubled = format!("{}//Plugin.vst3", base.trim_end_matches(".vst3"));
+        let hash = "aa".repeat(32);
+        register_plugin_probe_identity_with_hash(
+            &alias,
+            Some("Lexical Vendor"),
+            "3.0",
+            Some(&hash),
+        );
+        for form in [&plain, &doubled] {
+            let identity = plugin_probe_identity_for_path(form)
+                .unwrap_or_else(|| panic!("alias form {form} must hit the registry"));
+            assert_eq!(identity.vendor.as_deref(), Some("Lexical Vendor"));
+            assert_eq!(identity.version, "3.0");
+            assert_eq!(identity.binary_hash.as_deref(), Some(hash.as_str()));
+        }
+        assert_eq!(
+            normalized_plugin_probe_registry_key("hirari-probe-relative/Plugin.vst3/"),
+            normalized_plugin_probe_registry_key("./hirari-probe-relative/Plugin.vst3"),
+            "relative forms normalize to one lexical absolute key"
+        );
+        clear_plugin_probe_identity(&plain);
+        assert_eq!(plugin_probe_identity_for_path(&alias), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_identity_symlink_dir_alias_hits_canonical_path() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "hirari-probe-alias-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = root.join("real");
+        std::fs::create_dir_all(&real_dir).expect("real dir");
+        let real_file = real_dir.join("AliasPlugin.vst3");
+        std::fs::write(&real_file, b"probe").expect("real file");
+        let link_dir = root.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+
+        let hash = "bb".repeat(32);
+        // Register through the symlink dir, with a trailing separator.
+        let via_link = format!("{}/AliasPlugin.vst3/", link_dir.display());
+        register_plugin_probe_identity_with_hash(
+            &via_link,
+            Some("Alias Vendor"),
+            "1.2",
+            Some(&hash),
+        );
+        // Lookup through the canonical real path must hit.
+        let canonical = std::fs::canonicalize(&real_file).expect("canonical real file");
+        let canonical_text = canonical.to_string_lossy().into_owned();
+        let identity = plugin_probe_identity_for_path_and_hash(&canonical_text, Some(&hash))
+            .expect("canonical lookup must hit the symlink-registered entry");
+        assert_eq!(identity.vendor.as_deref(), Some("Alias Vendor"));
+        assert_eq!(identity.version, "1.2");
+        // And the stamp agrees for a matching-hash candidate.
+        let stamped = stamp_candidate(&canonical_text, &hash);
+        assert_eq!(stamped.vendor.as_deref(), Some("Alias Vendor"));
+
+        clear_plugin_probe_identity(&canonical_text);
+        assert_eq!(plugin_probe_identity_for_path(&via_link), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_identity_replaced_binary_hash_change_misses_and_resets() {
+        let path = unique_path("replaced");
+        let old_hash = "aa".repeat(32);
+        let new_hash = "bb".repeat(32);
+        // Registration cleans case: an uppercase stored hash binds
+        // the lowercase candidate hash.
+        register_plugin_probe_identity_with_hash(
+            &path,
+            Some("Old Vendor"),
+            "1.0",
+            Some(&old_hash.to_uppercase()),
+        );
+        let stamped = stamp_candidate(&path, &old_hash);
+        assert_eq!(stamped.vendor.as_deref(), Some("Old Vendor"));
+        assert_eq!(stamped.plugin_version, "1.0");
+
+        // A different-hash candidate at the same path is a miss: the
+        // replaced binary must not stamp the old vendor.
+        let stamped = stamp_candidate(&path, &new_hash);
+        assert_eq!(stamped.vendor, None, "changed hash must not inherit");
+        assert_eq!(stamped.plugin_version, "");
+
+        // A hash-less candidate cannot be discriminated and still
+        // hits (declared legacy-compatible rule).
+        let stamped = stamp_candidate(&path, "");
+        assert_eq!(stamped.vendor.as_deref(), Some("Old Vendor"));
+
+        // Re-probing the replaced binary (new hash, new vendor)
+        // resets the old identity and rebinds.
+        register_plugin_probe_identity_with_hash(
+            &path,
+            Some("New Vendor"),
+            "2.0",
+            Some(&new_hash),
+        );
+        let stamped = stamp_candidate(&path, &new_hash);
+        assert_eq!(stamped.vendor.as_deref(), Some("New Vendor"));
+        assert_eq!(stamped.plugin_version, "2.0");
+        let stamped = stamp_candidate(&path, &old_hash);
+        assert_eq!(stamped.vendor, None, "old hash no longer binds");
+
+        // A hash-only report for yet another binary at this path
+        // clears the identity fields describing the previous one.
+        register_plugin_probe_identity_with_hash(&path, None, "", Some(&old_hash));
+        let identity = plugin_probe_identity_for_path_and_hash(&path, Some(&old_hash))
+            .expect("hash-only entry still resolves for its own hash");
+        assert_eq!(identity.vendor, None);
+        assert_eq!(identity.version, "");
+        assert_eq!(identity.binary_hash.as_deref(), Some(old_hash.as_str()));
+
+        clear_plugin_probe_identity(&path);
+        assert_eq!(plugin_probe_identity_for_path(&path), None);
+    }
+
+    #[test]
+    fn probe_identity_hashless_legacy_entry_still_stamps_any_candidate() {
+        let path = unique_path("legacy");
+        // The legacy 3-arg registration carries no hash binding.
+        register_plugin_probe_identity(&path, Some("Legacy Vendor"), "0.9");
+        let identity = plugin_probe_identity_for_path(&path).expect("legacy entry");
+        assert_eq!(identity.binary_hash, None);
+
+        let any_hash = "cc".repeat(32);
+        let stamped = stamp_candidate(&path, &any_hash);
+        assert_eq!(stamped.vendor.as_deref(), Some("Legacy Vendor"));
+        assert_eq!(stamped.plugin_version, "0.9");
+        let stamped = stamp_candidate(&path, "");
+        assert_eq!(stamped.vendor.as_deref(), Some("Legacy Vendor"));
+
+        clear_plugin_probe_identity(&path);
+        assert_eq!(plugin_probe_identity_for_path(&path), None);
+    }
+
+    #[test]
+    fn probe_identity_dawproject_import_different_hash_does_not_inherit() {
+        // An earlier probe in this process registered the binary
+        // then living at `path`; a DAWproject-imported instance now
+        // sits at the same path carrying a different binary's hash.
+        let path = unique_path("dawproject");
+        let earlier_hash = "dd".repeat(32);
+        let imported_hash = "ee".repeat(32);
+        register_plugin_probe_identity_with_hash(
+            &path,
+            Some("Earlier Binary Vendor"),
+            "5.0",
+            Some(&earlier_hash),
+        );
+        let imported = stamp_candidate(&path, &imported_hash);
+        assert_eq!(
+            imported.vendor, None,
+            "imported instance must not inherit the earlier binary's vendor"
+        );
+        assert_eq!(imported.plugin_version, "");
+
+        // Seeding the imported instance (load path) rebinds the
+        // entry to its hash without resurrecting the earlier vendor,
+        // and a fresh probe of the imported binary then stamps only
+        // candidates carrying its hash.
+        register_plugin_probe_identity_with_hash(&path, None, "", Some(&imported_hash));
+        let imported = stamp_candidate(&path, &imported_hash);
+        assert_eq!(imported.vendor, None);
+        register_plugin_probe_identity_with_hash(
+            &path,
+            Some("Imported Vendor"),
+            "6.0",
+            Some(&imported_hash),
+        );
+        let imported = stamp_candidate(&path, &imported_hash);
+        assert_eq!(imported.vendor.as_deref(), Some("Imported Vendor"));
+        assert_eq!(imported.plugin_version, "6.0");
+        let earlier = stamp_candidate(&path, &earlier_hash);
+        assert_eq!(earlier.vendor, None);
+
+        clear_plugin_probe_identity(&path);
+        assert_eq!(plugin_probe_identity_for_path(&path), None);
     }
 }

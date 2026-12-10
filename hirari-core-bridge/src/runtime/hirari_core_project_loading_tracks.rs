@@ -122,13 +122,20 @@ impl HirariCore {
         // registry so the save-time stamp re-emits it onto the next
         // hydration instead of dropping it to unknown (the
         // output-bus manifest carry in the loader, mirrored for
-        // vendor/version). Registration merges, so a stored-empty
-        // identity never erases a probed one.
+        // vendor/version). Identity fields merge, so a stored-empty
+        // vendor never erases a probed one. The stored instance
+        // hash rides along as the entry's binding (empty stays
+        // hash-less/legacy): a later stamp for a different-hash
+        // instance at the same path then misses instead of
+        // inheriting this document's vendor, and seeding a
+        // different-hash instance invalidates the previous binary's
+        // registered identity at that path.
         for plugin in &document.plugin_instances {
-            crate::project_contracts::register_plugin_probe_identity(
+            crate::project_contracts::register_plugin_probe_identity_with_hash(
                 &plugin.bundle_path,
                 plugin.vendor.as_deref(),
                 &plugin.plugin_version,
+                Some(plugin.binary_hash.as_str()),
             );
         }
         let mut native_track_ids = std::collections::HashMap::with_capacity(document.tracks.len());
