@@ -158,11 +158,11 @@ fn replace_events(h: EditHandles, events: &[TempoEvent]) -> bool {
 /// verbatim would re-apply at stale positions AND re-poison the
 /// recorded rate via the mutators' rate store (round-21 audit).
 /// Falls back to the captured rate when the map reports none.
-fn replay_sample_rate(h: EditHandles) -> f64 {
+pub(crate) fn replay_sample_rate(h: EditHandles) -> f64 {
     crate::tempo::recorded_sample_rate(h.tempo).unwrap_or(h.sample_rate)
 }
 
-fn convert_replay_sample(sample: u64, from_rate: f64, to_rate: f64) -> u64 {
+pub(crate) fn convert_replay_sample(sample: u64, from_rate: f64, to_rate: f64) -> u64 {
     if !from_rate.is_finite()
         || from_rate <= 0.0
         || !to_rate.is_finite()

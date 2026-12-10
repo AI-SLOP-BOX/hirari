@@ -839,6 +839,19 @@ impl HirariCore {
             return false;
         }
         fn apply_signatures(h: EditHandles, signatures: &[SignatureEvent]) {
+            // Replay must pass the map's CURRENT recorded rate, not the
+            // `h.sample_rate` captured at import time: after a sample-rate
+            // switch rescales the map, the captured rate is stale, and the
+            // FFI mutator would convert beats at that stale rate (wrong
+            // anchors) AND store it as the map's rate authority,
+            // re-poisoning every later rescale (round-23 audit, cf. the
+            // tempo-module `apply_signature`). Beats are rate-independent,
+            // so no sample-position conversion is needed here -- the FFI
+            // converts beat -> sample at the passed rate. The initial
+            // application and the abort restore below go through this same
+            // helper, where the replay rate coincides with the live rate
+            // (or the map's recorded authority when one exists).
+            let rate = replay_sample_rate(h);
             unsafe {
                 crate::tempo::hirari_tempo_map_clear_time_signatures(h.tempo);
                 for event in signatures {
@@ -847,7 +860,7 @@ impl HirariCore {
                         event.beat,
                         event.numerator,
                         event.denominator,
-                        h.sample_rate,
+                        rate,
                     );
                 }
             }
@@ -995,6 +1008,28 @@ mod import_tests {
         lead.extend(note_off(480, 60));
         lead.extend(note_on(0, 64, 90));
         lead.extend(note_off(240, 64));
+        lead.extend(meta(0, 0x2f, &[]));
+        let mut out = smf_header(1, 2, 480);
+        out.extend(track_chunk(&conductor));
+        out.extend(track_chunk(&lead));
+        out
+    }
+
+    /// Format-1 SMF: 120 BPM conductor with 3/4 at beat 0 and 6/8 at
+    /// beat 8 (3840 ticks at PPQ 480), plus one Lead note. The beat-8
+    /// signature is what makes a stale-rate replay observable: at 120 BPM
+    /// beat 8 is 4 seconds of audio, i.e. 176,400 samples at 44.1 kHz and
+    /// 192,000 at 48 kHz.
+    fn smf_signatures_at_beat8() -> Vec<u8> {
+        let mut conductor = Vec::new();
+        conductor.extend(meta(0, 0x51, &[0x07, 0xa1, 0x20])); // 500,000 us = 120 BPM
+        conductor.extend(meta(0, 0x58, &[3, 2, 24, 8])); // 3/4 at beat 0
+        conductor.extend(meta(3840, 0x58, &[6, 3, 24, 8])); // 6/8 at beat 8
+        conductor.extend(meta(0, 0x2f, &[]));
+        let mut lead = Vec::new();
+        lead.extend(meta(0, 0x03, b"Lead"));
+        lead.extend(note_on(0, 60, 100));
+        lead.extend(note_off(480, 60));
         lead.extend(meta(0, 0x2f, &[]));
         let mut out = smf_header(1, 2, 480);
         out.extend(track_chunk(&conductor));
@@ -1159,6 +1194,113 @@ mod import_tests {
         let notes_after_redo: serde_json::Value =
             serde_json::from_str(&core.midi_notes_json()).expect("notes JSON after redo");
         assert_eq!(notes_after_redo.as_array().map(Vec::len), Some(2));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Round-23 audit P2#5 regression: the import's signature replay passed
+    /// the sample rate captured at import time to the FFI mutator. After a
+    /// sample-rate switch rescaled the map to 48 kHz, Undo/Redo therefore
+    /// recomputed signature anchors at 44.1 kHz against tempo events in
+    /// 48 kHz units AND stored the stale 44.1 kHz as the map's recorded
+    /// rate, so a later rescale back no-oped at the wrong positions.
+    /// Replay must resolve beats at the map's current recorded rate, like
+    /// the tempo-module replay closures. The prior map carries a 5/4 at
+    /// beat 4 (2 s at the default 120 BPM) so the Undo leg is observable
+    /// too, not just Redo: 88,200 @ 44.1 kHz vs 96,000 @ 48 kHz.
+    #[test]
+    fn midi_import_signature_replay_uses_rescaled_rate_after_rate_switch() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().expect("offline core must initialize");
+        let tempo = core.tempo_state as *mut std::ffi::c_void;
+        let recorded_rate = || crate::tempo::recorded_sample_rate(tempo);
+        let signature = |beat: f64| signature_at(tempo, beat);
+
+        // Prior signature map authored at the offline engine's 44.1 kHz.
+        unsafe {
+            crate::tempo::hirari_tempo_map_clear_time_signatures(tempo);
+            assert!(crate::tempo::hirari_tempo_map_add_time_signature(
+                tempo, 0.0, 4, 4, 44_100.0
+            ));
+            assert!(crate::tempo::hirari_tempo_map_add_time_signature(
+                tempo, 4.0, 5, 4, 44_100.0
+            ));
+        }
+        let prior = signature(4.0).expect("prior 5/4 at beat 4");
+        assert_eq!(
+            (prior.numerator, prior.denominator, prior.sample_pos),
+            (5, 4, 88_200)
+        );
+        assert_eq!(recorded_rate(), Some(44_100.0));
+
+        let path = temp_path("signatures-beat8.mid");
+        std::fs::write(&path, smf_signatures_at_beat8()).expect("fixture must write");
+        let report = core
+            .import_midi_file(path.to_str().unwrap())
+            .expect("MIDI import must succeed");
+        assert_eq!(report.time_signature_events, 2);
+        let imported = signature(8.0).expect("imported 6/8 at beat 8");
+        assert_eq!(
+            (imported.numerator, imported.denominator, imported.sample_pos),
+            (6, 8, 176_400)
+        );
+        assert_eq!(recorded_rate(), Some(44_100.0));
+
+        // Same-rate leg: without a rate switch, replay is the identity.
+        core.undo();
+        let prior = signature(4.0).expect("prior 5/4 restored at beat 4");
+        assert_eq!(
+            (prior.numerator, prior.denominator, prior.sample_pos),
+            (5, 4, 88_200),
+            "same-rate undo restores the prior signature verbatim"
+        );
+        assert_eq!(recorded_rate(), Some(44_100.0));
+        core.redo();
+        let imported = signature(8.0).expect("imported 6/8 replayed at beat 8");
+        assert_eq!(
+            (imported.numerator, imported.denominator, imported.sample_pos),
+            (6, 8, 176_400),
+            "same-rate redo restores the imported signature verbatim"
+        );
+        assert_eq!(recorded_rate(), Some(44_100.0));
+
+        // Rate switch: rescale the map to 48 kHz exactly as
+        // `prepare_to_play` does on a device swap. The undo closures'
+        // captured handle rate stays 44.1 kHz; the map authority is 48 kHz.
+        assert!(unsafe { crate::tempo::hirari_tempo_map_rescale_for_sample_rate(tempo, 48_000.0) });
+        let imported = signature(8.0).expect("imported 6/8 after rescale");
+        assert_eq!(imported.sample_pos, 192_000);
+        assert_eq!(recorded_rate(), Some(48_000.0));
+
+        // Undo after the switch: the prior 5/4 must land beat-exact at its
+        // 48 kHz position (96,000), not recomputed at the captured
+        // 44.1 kHz (88,200), and the recorded rate must stay 48 kHz
+        // instead of being re-poisoned by the replay mutator call.
+        core.undo();
+        let prior = signature(4.0).expect("prior 5/4 restored at beat 4 after switch");
+        assert_eq!(
+            (prior.numerator, prior.denominator, prior.sample_pos),
+            (5, 4, 96_000),
+            "undo replay must convert at the rescaled 48 kHz rate"
+        );
+        assert_eq!(recorded_rate(), Some(48_000.0));
+
+        core.redo();
+        let imported = signature(8.0).expect("imported 6/8 replayed at beat 8 after switch");
+        assert_eq!(
+            (imported.numerator, imported.denominator, imported.sample_pos),
+            (6, 8, 192_000),
+            "redo replay must convert at the rescaled 48 kHz rate"
+        );
+        assert_eq!(recorded_rate(), Some(48_000.0));
+
+        // No poisoning: rescaling back to 44.1 kHz actually rescales. With
+        // a poisoned recorded rate of 44.1 kHz this call would no-op and
+        // leave the beat-8 anchor stranded at 192,000.
+        assert!(unsafe { crate::tempo::hirari_tempo_map_rescale_for_sample_rate(tempo, 44_100.0) });
+        let imported = signature(8.0).expect("imported 6/8 after round-trip rescale");
+        assert_eq!(imported.sample_pos, 176_400);
+        assert_eq!(recorded_rate(), Some(44_100.0));
 
         let _ = std::fs::remove_file(&path);
     }
