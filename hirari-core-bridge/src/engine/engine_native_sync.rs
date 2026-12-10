@@ -47,14 +47,29 @@ fn rescaled_position(samples: u64, old_rate: f64, new_rate: f64) -> u64 {
 ///
 /// Callers must run this inside the quiesced format transaction, after the
 /// callbacks have joined and before the new rate is published: a refused
-/// prepare (invalid format, freeze lock held) never reaches here, so it
-/// leaves every position untouched. The cycle is stored before the
+/// prepare (invalid format, freeze lock held, bounce render active) never
+/// reaches here, so it leaves every position untouched. The cycle is stored before the
 /// playhead so a callback-side loop rewind racing the stores can only land
 /// on a rescaled cycle start, which the playhead store then supersedes.
 ///
 /// The bounce worker's `offline_playhead` is deliberately not rescaled: it
 /// is a private render clock re-seeded from the live playhead at every
-/// bounce handoff, not the user-visible transport position.
+/// bounce handoff, not the user-visible transport position. `prepare_to_play`
+/// refuses while a bounce render owns the graph, so a rate swap can never
+/// strand that clock in the old rate's units mid-render.
+///
+/// The cycle length is scaled directly rather than rescaling both bounds:
+/// point-scaling makes the length depend on the start's fractional
+/// alignment (a 3-frame cycle at frame 3 grows to 4 frames on a
+/// 48 kHz → 44.1 kHz → 48 kHz round trip, and repeated switches keep
+/// re-inflating it), while length scaling round-trips small cycles exactly
+/// and keeps beat-aligned regions exact at the standard rates. The scaled
+/// end can land up to one frame from the point-scaled position — the
+/// accepted trade for length stability. At the saturation corner (scaled
+/// start == `u64::MAX`, where no non-empty cycle can start) the cycle is
+/// cleared to its disabled sentinel instead of being left at its old-rate
+/// bounds, and the prepare still proceeds: this synthetic edge alone never
+/// fails a format change.
 ///
 /// # Safety
 /// `block` must come from `hirari_engine_block_create` and no callback may
@@ -75,14 +90,36 @@ unsafe fn rescale_transport_for_rate(block: *mut c_void, old_rate: f64, new_rate
         let loop_enabled = crate::engine_block_host::hirari_engine_block_loop_enabled(block);
         if cycle_end > cycle_start {
             let start = rescaled_position(cycle_start, old_rate, new_rate);
-            let mut end = rescaled_position(cycle_end, old_rate, new_rate);
-            // A one-frame cycle at a high rate can round onto its own start
-            // at a lower one; keep the region non-empty as `set_cycle`
-            // refuses empty ranges.
-            if end <= start {
-                end = start.saturating_add(1);
+            let adopted = if start == u64::MAX {
+                // Saturation corner: no non-empty cycle can start at
+                // `u64::MAX` (`set_cycle` refuses start >= end and no end
+                // exists past MAX), so the honest representation is no
+                // cycle. The store cannot hold the canonical empty (0, 0)
+                // pair — only its initial state does — so adopt the
+                // smallest disabled range at the origin instead:
+                // `loop_enabled == 0` is the operative off state the block
+                // head gates on, and overwriting both bounds leaves no
+                // stale old-rate pair behind under the new format. The
+                // playhead rescale below still runs; prepare proceeds.
+                log_post(1, 0x1, "Rescale: saturated cycle region cleared at u64::MAX.");
+                crate::engine_block_host::hirari_engine_block_set_cycle(block, 0, 1, 0)
+            } else {
+                // Length scaling with a one-frame floor: a non-empty
+                // original cycle stays non-empty at any lower rate, and
+                // `start < MAX` makes the saturating end strictly greater.
+                let scaled_len =
+                    rescaled_position(cycle_end - cycle_start, old_rate, new_rate).max(1);
+                let end = start.saturating_add(scaled_len);
+                crate::engine_block_host::hirari_engine_block_set_cycle(block, start, end, loop_enabled)
+            };
+            if adopted == 0 {
+                // Unreachable by construction (both branches build a
+                // non-empty range), but never silently keep the stale
+                // old-rate pair if the store ever refuses one: disable
+                // looping, the canonical off state, and say so.
+                crate::engine_block_host::hirari_engine_block_set_loop(block, 0);
+                log_post(1, 0x1, "Rescale: cycle update refused; looping disabled.");
             }
-            crate::engine_block_host::hirari_engine_block_set_cycle(block, start, end, loop_enabled);
         }
         crate::engine_block_host::hirari_engine_block_set_playhead(
             block,
@@ -248,14 +285,29 @@ impl HirariUnifiedEngine {
     /// musical position survives; a refused prepare (invalid format or the
     /// freeze lock held) returns before the swap and touches nothing.
     /// Returns false without the structural rebuild when the format is
-    /// invalid, track preparation fails, or a freeze render currently holds
-    /// the freeze/format lock, so callers report the failure instead of
-    /// running on a graph prepared for a different format.
+    /// invalid, track preparation fails, a freeze render currently holds
+    /// the freeze/format lock, or a bounce render owns the graph, so
+    /// callers report the failure instead of running on a graph prepared
+    /// for a different format.
     pub fn prepare_to_play(&self, sample_rate: f64, block_size: u32) -> bool {
         // A failed device negotiation must not advance the audio configuration
         // generation or partially replace the currently valid preparation
         // state. The rate/block bounds live in Rust (audio_config_rules.rs).
         if !crate::audio_config_rules::hirari_audio_format_valid(sample_rate, block_size) {
+            return false;
+        }
+        // Same fail-closed refusal as the freeze/format try_lock below,
+        // keyed on the existing bounce-ownership flag the block head
+        // already uses to exclude live callbacks: while an offline render
+        // owns the graph, its `offline_playhead` stays in the old rate's
+        // units (deliberately not rescaled), so a format swap here would
+        // strand the render. Refusing before any generation bump or
+        // rescale leaves the valid preparation untouched for a retry once
+        // the render ends.
+        if crate::bounce_driver::hirari_bounce_offline_active(
+            self.handle(crate::engine_session::H_BOUNCE_SESSION),
+        ) != 0
+        {
             return false;
         }
         // Fail closed instead of blocking on the freeze/format lock: a freeze
@@ -417,6 +469,55 @@ mod prepare_to_play_try_lock_tests {
         );
         assert_ne!(generation(core), before);
     }
+
+    #[test]
+    fn prepare_to_play_refuses_while_a_bounce_render_owns_the_graph() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        assert!(core.prepare_to_play(44_100.0, 256));
+        let before = generation(core);
+
+        // Arm the existing offline-ownership flag on its real seam: a
+        // freeze reservation sets `freezing`, which
+        // `hirari_bounce_offline_active` reports exactly as it does for a
+        // bounce render holding `offline_active` between its begin and end.
+        let bounce = core.handle(crate::engine_session::H_BOUNCE_SESSION);
+        let session = crate::bounce_driver::bounce_session(bounce)
+            .expect("the engine owns a bounce session");
+        let reservation = session
+            .reserve_freeze()
+            .expect("a fresh engine accepts the reservation");
+        assert_ne!(
+            crate::bounce_driver::hirari_bounce_offline_active(bounce),
+            0,
+            "the fixture must arm the bounce-active flag prepare reads"
+        );
+
+        assert!(
+            !core.prepare_to_play(48_000.0, 256),
+            "prepare must refuse while an offline render owns the graph"
+        );
+        assert_eq!(
+            generation(core),
+            before,
+            "a refused prepare must not advance the audio configuration generation"
+        );
+        assert_eq!(
+            unsafe {
+                crate::engine_block_host::hirari_engine_block_device_sample_rate(core.block())
+            },
+            44_100.0,
+            "a refused prepare must not publish the new rate"
+        );
+
+        drop(reservation);
+        assert!(
+            core.prepare_to_play(48_000.0, 256),
+            "prepare succeeds once the render releases the graph"
+        );
+        assert_ne!(generation(core), before);
+    }
 }
 
 #[cfg(test)]
@@ -574,5 +675,58 @@ mod prepare_to_play_position_tests {
         assert!(core.prepare_to_play(48_000.0, 256));
         assert_eq!(playhead(core), 192_000);
         assert_eq!(cycle(core), (96_000, 192_000, 1));
+    }
+
+    /// Synthetic saturation corner: upscaling a cycle that ends at
+    /// `u64::MAX` saturates its start to MAX, where no non-empty cycle can
+    /// start. The prepare must still succeed (the playhead rescales) and
+    /// the cycle must be cleared to the disabled sentinel — never left
+    /// holding its stale old-rate bounds under the new format.
+    #[test]
+    fn a_saturated_cycle_is_cleared_instead_of_left_at_the_old_rate() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        assert!(core.prepare_to_play(44_100.0, 256));
+        set_cycle(core, u64::MAX - 1, u64::MAX, 1);
+        set_playhead(core, 44_100);
+
+        assert!(
+            core.prepare_to_play(48_000.0, 256),
+            "the synthetic edge alone must not fail the prepare"
+        );
+        assert_eq!(device_rate(core), 48_000.0);
+        assert_eq!(playhead(core), 48_000, "playhead still rescaled");
+        assert_eq!(
+            cycle(core),
+            (0, 1, 0),
+            "saturated cycle cleared to the disabled sentinel, no stale bounds"
+        );
+    }
+
+    /// Length-based scaling: point-scaling both bounds grows this cycle to
+    /// 4 frames on the first 48 kHz return (end 6 rounds up to 7 there)
+    /// and keeps re-inflating it on repeated switches; scaling the length
+    /// round-trips it — and a 1-frame cycle — exactly at both rates.
+    #[test]
+    fn a_three_frame_cycle_survives_repeated_rate_round_trips() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        assert!(core.prepare_to_play(48_000.0, 256));
+        set_cycle(core, 3, 6, 1);
+
+        for _ in 0..8 {
+            assert!(core.prepare_to_play(44_100.0, 256));
+            assert_eq!(cycle(core), (3, 6, 1), "three frames at 44.1 kHz");
+            assert!(core.prepare_to_play(48_000.0, 256));
+            assert_eq!(cycle(core), (3, 6, 1), "back to three frames at 48 kHz");
+        }
+
+        set_cycle(core, 3, 4, 1);
+        assert!(core.prepare_to_play(44_100.0, 256));
+        assert_eq!(cycle(core), (3, 4, 1), "one frame at 44.1 kHz");
+        assert!(core.prepare_to_play(48_000.0, 256));
+        assert_eq!(cycle(core), (3, 4, 1), "back to one frame at 48 kHz");
     }
 }
