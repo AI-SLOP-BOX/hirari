@@ -24,6 +24,73 @@ fn effective_prepare_status(real_status: u8) -> u8 {
     real_status
 }
 
+/// Rescales one sample-domain position between device rates, rounding to
+/// the nearest frame so beat boundaries that are exact at both rates stay
+/// exact. Saturates instead of wrapping on overflow.
+fn rescaled_position(samples: u64, old_rate: f64, new_rate: f64) -> u64 {
+    let scaled = samples as f64 * (new_rate / old_rate);
+    if !scaled.is_finite() || scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else if scaled <= 0.0 {
+        0
+    } else {
+        scaled.round() as u64
+    }
+}
+
+/// Preserves the musical (beats/seconds) transport position across a device
+/// sample-rate change. The block stores the playhead — and the cycle region,
+/// which is sample-domain too (`cycle_start_sample` end to end) — as frame
+/// counts at the rate the graph was last prepared for, so a bare rate swap
+/// would keep the raw count and drift every beat position. Scaling by
+/// `new_rate / old_rate` keeps the same instant on the timeline.
+///
+/// Callers must run this inside the quiesced format transaction, after the
+/// callbacks have joined and before the new rate is published: a refused
+/// prepare (invalid format, freeze lock held) never reaches here, so it
+/// leaves every position untouched. The cycle is stored before the
+/// playhead so a callback-side loop rewind racing the stores can only land
+/// on a rescaled cycle start, which the playhead store then supersedes.
+///
+/// The bounce worker's `offline_playhead` is deliberately not rescaled: it
+/// is a private render clock re-seeded from the live playhead at every
+/// bounce handoff, not the user-visible transport position.
+///
+/// # Safety
+/// `block` must come from `hirari_engine_block_create` and no callback may
+/// be rendering (the caller joins callbacks first).
+unsafe fn rescale_transport_for_rate(block: *mut c_void, old_rate: f64, new_rate: f64) {
+    if !old_rate.is_finite()
+        || old_rate <= 0.0
+        || !new_rate.is_finite()
+        || new_rate <= 0.0
+        || old_rate == new_rate
+    {
+        return;
+    }
+    unsafe {
+        let playhead = crate::engine_block_host::hirari_engine_block_playhead(block);
+        let cycle_start = crate::engine_block_host::hirari_engine_block_cycle_start(block);
+        let cycle_end = crate::engine_block_host::hirari_engine_block_cycle_end(block);
+        let loop_enabled = crate::engine_block_host::hirari_engine_block_loop_enabled(block);
+        if cycle_end > cycle_start {
+            let start = rescaled_position(cycle_start, old_rate, new_rate);
+            let mut end = rescaled_position(cycle_end, old_rate, new_rate);
+            // A one-frame cycle at a high rate can round onto its own start
+            // at a lower one; keep the region non-empty as `set_cycle`
+            // refuses empty ranges.
+            if end <= start {
+                end = start.saturating_add(1);
+            }
+            crate::engine_block_host::hirari_engine_block_set_cycle(block, start, end, loop_enabled);
+        }
+        crate::engine_block_host::hirari_engine_block_set_playhead(
+            block,
+            rescaled_position(playhead, old_rate, new_rate),
+        );
+    }
+}
+
 #[cfg(test)]
 impl HirariUnifiedEngine {
     /// Arms the fault seam above for the current thread. Pass 0 to disarm.
@@ -175,11 +242,15 @@ impl HirariUnifiedEngine {
     }
 
     /// The whole device format transaction: validity gate, quiesce, format
-    /// swap, graph preparation and the structural rebuild. Returns false
-    /// without the structural rebuild when the format is invalid, track
-    /// preparation fails, or a freeze render currently holds the
-    /// freeze/format lock, so callers report the failure instead of running
-    /// on a graph prepared for a different format.
+    /// swap, graph preparation and the structural rebuild. A sample-rate
+    /// change rescales the sample-domain transport positions (playhead and
+    /// cycle) by `new_rate / old_rate` under the same quiesce, so the
+    /// musical position survives; a refused prepare (invalid format or the
+    /// freeze lock held) returns before the swap and touches nothing.
+    /// Returns false without the structural rebuild when the format is
+    /// invalid, track preparation fails, or a freeze render currently holds
+    /// the freeze/format lock, so callers report the failure instead of
+    /// running on a graph prepared for a different format.
     pub fn prepare_to_play(&self, sample_rate: f64, block_size: u32) -> bool {
         // A failed device negotiation must not advance the audio configuration
         // generation or partially replace the currently valid preparation
@@ -223,6 +294,16 @@ impl HirariUnifiedEngine {
             // still has the previous published snapshot, so transport state is
             // not a reclamation proof.
             unsafe {
+                // Read the outgoing rate before publishing the new one and
+                // rescale the transport positions to match. This rides with
+                // the format swap: if track preparation below fails, the
+                // device rate has still changed, so the positions must
+                // already be in the new rate's units — and a retry at the
+                // same rate then rescales by 1 (no double conversion),
+                // while a retry at the old rate scales exactly back.
+                let old_rate =
+                    crate::engine_block_host::hirari_engine_block_device_sample_rate(block);
+                rescale_transport_for_rate(block, old_rate, sample_rate);
                 crate::engine_block_host::hirari_engine_block_set_device_format(
                     block, sample_rate, block_size,
                 );
@@ -335,5 +416,163 @@ mod prepare_to_play_try_lock_tests {
             "prepare succeeds once the freeze-format lock is released"
         );
         assert_ne!(generation(core), before);
+    }
+}
+
+#[cfg(test)]
+mod prepare_to_play_position_tests {
+    use crate::engine_block_host::{
+        hirari_engine_block_cycle_end, hirari_engine_block_cycle_start,
+        hirari_engine_block_device_sample_rate, hirari_engine_block_generation,
+        hirari_engine_block_loop_enabled, hirari_engine_block_playhead,
+        hirari_engine_block_set_cycle, hirari_engine_block_set_playhead,
+    };
+
+    fn playhead(core: &crate::HirariUnifiedEngine) -> u64 {
+        unsafe { hirari_engine_block_playhead(core.block()) }
+    }
+
+    fn set_playhead(core: &crate::HirariUnifiedEngine, samples: u64) {
+        unsafe { hirari_engine_block_set_playhead(core.block(), samples) }
+    }
+
+    fn cycle(core: &crate::HirariUnifiedEngine) -> (u64, u64, u8) {
+        let block = core.block();
+        unsafe {
+            (
+                hirari_engine_block_cycle_start(block),
+                hirari_engine_block_cycle_end(block),
+                hirari_engine_block_loop_enabled(block),
+            )
+        }
+    }
+
+    fn set_cycle(core: &crate::HirariUnifiedEngine, start: u64, end: u64, enabled: u8) {
+        unsafe {
+            assert_eq!(
+                hirari_engine_block_set_cycle(core.block(), start, end, enabled),
+                1,
+                "fixture cycle must be adopted"
+            );
+        }
+    }
+
+    fn device_rate(core: &crate::HirariUnifiedEngine) -> f64 {
+        unsafe { hirari_engine_block_device_sample_rate(core.block()) }
+    }
+
+    fn generation(core: &crate::HirariUnifiedEngine) -> u64 {
+        unsafe { hirari_engine_block_generation(core.block()) }
+    }
+
+    /// At the default 120 BPM, beat 8 sits at exactly 4 seconds: 176400
+    /// frames at 44.1 kHz, 192000 at 48 kHz, 384000 at 96 kHz. The stopped
+    /// transport must keep both the sample value (rescaled) and the beat
+    /// position (exact) across the full round trip.
+    #[test]
+    fn sample_rate_changes_preserve_the_stopped_playhead_in_beats() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        assert!(core.prepare_to_play(44_100.0, 256));
+        set_playhead(core, 176_400);
+        assert_eq!(engine.samples_to_beats(playhead(core)), 8.0);
+
+        for (rate, expected_samples) in [
+            (48_000.0, 192_000u64),
+            (96_000.0, 384_000),
+            (48_000.0, 192_000),
+            (44_100.0, 176_400),
+        ] {
+            assert!(core.prepare_to_play(rate, 256), "prepare at {rate}");
+            assert_eq!(device_rate(core), rate);
+            assert_eq!(
+                playhead(core),
+                expected_samples,
+                "playhead frames rescaled for {rate}"
+            );
+            assert_eq!(
+                engine.samples_to_beats(playhead(core)),
+                8.0,
+                "beat position preserved exactly at {rate}"
+            );
+        }
+
+        // A same-rate prepare (only the block size moves) rescales by 1.
+        assert!(core.prepare_to_play(44_100.0, 512));
+        assert_eq!(playhead(core), 176_400);
+    }
+
+    /// The cycle region is sample-domain like the playhead, so it rescales
+    /// with it — here while the transport flag is playing, which the
+    /// quiesce inside prepare makes safe (no callback is in flight).
+    #[test]
+    fn sample_rate_changes_preserve_the_playing_playhead_and_cycle() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        assert!(core.prepare_to_play(44_100.0, 256));
+        // Beats 4..8 at 120 BPM / 44.1 kHz, playhead on beat 6.
+        set_cycle(core, 88_200, 176_400, 1);
+        set_playhead(core, 132_300);
+        assert_eq!(engine.samples_to_beats(playhead(core)), 6.0);
+
+        core.set_playing(true);
+        assert!(core.prepare_to_play(48_000.0, 256));
+        assert_eq!(playhead(core), 144_000, "playing playhead rescaled");
+        assert_eq!(
+            engine.samples_to_beats(playhead(core)),
+            6.0,
+            "playing beat position preserved exactly"
+        );
+        assert_eq!(
+            cycle(core),
+            (96_000, 192_000, 1),
+            "cycle region rescaled with the loop flag kept"
+        );
+        assert_eq!(engine.samples_to_beats(cycle(core).0), 4.0);
+        assert_eq!(engine.samples_to_beats(cycle(core).1), 8.0);
+        core.set_playing(false);
+
+        // And back down, transport stopped again.
+        assert!(core.prepare_to_play(44_100.0, 256));
+        assert_eq!(playhead(core), 132_300);
+        assert_eq!(cycle(core), (88_200, 176_400, 1));
+    }
+
+    /// Both refusal gates — the freeze/format try_lock and the format
+    /// validity check — must leave playhead, cycle, generation and the
+    /// published device rate exactly as they were; only a prepare that
+    /// actually swaps the format may rescale.
+    #[test]
+    fn a_refused_prepare_leaves_the_transport_position_untouched() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let engine = crate::new_audio_engine_offline();
+        let core = engine.get_core();
+        assert!(core.prepare_to_play(44_100.0, 256));
+        set_cycle(core, 88_200, 176_400, 1);
+        set_playhead(core, 176_400);
+        let before_generation = generation(core);
+
+        let format = core.freeze_format.lock();
+        assert!(
+            !core.prepare_to_play(48_000.0, 256),
+            "prepare refuses while a freeze holds the format lock"
+        );
+        assert_eq!(playhead(core), 176_400);
+        assert_eq!(cycle(core), (88_200, 176_400, 1));
+        assert_eq!(generation(core), before_generation);
+        assert_eq!(device_rate(core), 44_100.0);
+        drop(format);
+
+        assert!(!core.prepare_to_play(0.0, 256), "invalid format refuses");
+        assert_eq!(playhead(core), 176_400);
+        assert_eq!(cycle(core), (88_200, 176_400, 1));
+        assert_eq!(generation(core), before_generation);
+        assert_eq!(device_rate(core), 44_100.0);
+
+        assert!(core.prepare_to_play(48_000.0, 256));
+        assert_eq!(playhead(core), 192_000);
+        assert_eq!(cycle(core), (96_000, 192_000, 1));
     }
 }
