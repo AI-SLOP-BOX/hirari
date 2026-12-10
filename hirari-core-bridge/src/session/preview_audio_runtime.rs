@@ -68,6 +68,68 @@ struct PreviewScanResult {
     entries: Result<Vec<PreviewAudioIndexEntry>, String>,
 }
 
+/// Bounds preview decode/scan concurrency. Mirrors `MAX_ACTIVE_IMPORTS`
+/// (2, region_jobs.rs) rather than the waveform pending cap (8,
+/// async_snapshots.rs): a decode retains full PCM, so at most two decodes
+/// (and two scans) may run at once per runtime. Work queued beyond the cap
+/// coalesces into a single latest-only pending slot, so rapid preview
+/// clicks cannot spawn unbounded detached threads holding full PCM buffers
+/// for every superseded selection.
+const MAX_PREVIEW_WORK_IN_FLIGHT: usize = 2;
+
+type PreviewDecodeFn = fn(&Path) -> Result<(Vec<f32>, f64), String>;
+type PreviewScanFn = fn(&Path) -> Result<Vec<PreviewAudioIndexEntry>, String>;
+
+/// In-flight/pending accounting for one work kind. Invariant: a pending
+/// item exists only while `in_flight` is at the cap, and it is the newest
+/// queued generation — older pending work is overwritten (superseded)
+/// rather than executed.
+struct WorkGate<T> {
+    in_flight: usize,
+    pending: Option<(u64, T)>,
+}
+
+impl<T> WorkGate<T> {
+    fn new() -> Self {
+        Self {
+            in_flight: 0,
+            pending: None,
+        }
+    }
+
+    /// Claims a slot and returns the work to run, or parks it as the
+    /// (only) pending item, replacing any previously parked work.
+    fn claim(&mut self, generation: u64, work: T) -> Option<T> {
+        if self.in_flight >= MAX_PREVIEW_WORK_IN_FLIGHT {
+            self.pending = Some((generation, work));
+            None
+        } else {
+            self.in_flight += 1;
+            Some(work)
+        }
+    }
+
+    /// Releases one slot and returns the pending item to run next, if it is
+    /// still the current generation. The generation is loaded while the
+    /// caller holds the gate lock, so a superseded pending item is dropped
+    /// here and the slot simply frees up for the next claim.
+    fn release(&mut self, current_generation: &AtomicU64) -> Option<(u64, T)> {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        let (generation, work) = self.pending.take()?;
+        if generation != current_generation.load(Ordering::Acquire) {
+            return None;
+        }
+        self.in_flight += 1;
+        Some((generation, work))
+    }
+}
+
+fn push_bounded<T>(queue: &mut VecDeque<T>) {
+    while queue.len() > 4 {
+        queue.pop_front();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PreviewAudioAsset {
     pub id: u64,
@@ -84,8 +146,10 @@ pub struct PreviewAudioRuntime {
     pads: [Option<u64>; 16],
     preview_results: Arc<Mutex<VecDeque<PreviewDecodeResult>>>,
     preview_generation: Arc<AtomicU64>,
+    preview_gate: Arc<Mutex<WorkGate<PathBuf>>>,
     scan_results: Arc<Mutex<VecDeque<PreviewScanResult>>>,
     scan_generation: Arc<AtomicU64>,
+    scan_gate: Arc<Mutex<WorkGate<PathBuf>>>,
 }
 
 impl Default for PreviewAudioRuntime {
@@ -101,34 +165,60 @@ impl PreviewAudioRuntime {
             pads: [None; 16],
             preview_results: Arc::new(Mutex::new(VecDeque::new())),
             preview_generation: Arc::new(AtomicU64::new(0)),
+            preview_gate: Arc::new(Mutex::new(WorkGate::new())),
             scan_results: Arc::new(Mutex::new(VecDeque::new())),
             scan_generation: Arc::new(AtomicU64::new(0)),
+            scan_gate: Arc::new(Mutex::new(WorkGate::new())),
         }
     }
 
     /// Starts file probing/decoding on a worker thread. The engine itself is
     /// never moved across threads; only immutable decoded PCM crosses back
-    /// through the bounded completion queue.
+    /// through the bounded completion queue. At most
+    /// [`MAX_PREVIEW_WORK_IN_FLIGHT`] decodes run at once; further requests
+    /// coalesce into one pending slot holding only the newest generation,
+    /// and a worker whose generation was superseded skips (or discards)
+    /// its decode instead of retaining PCM nobody will consume.
     pub fn queue_decode(&self, path: PathBuf) -> u64 {
+        self.queue_decode_with(path, decode_audio)
+    }
+
+    fn queue_decode_with(&self, path: PathBuf, decode_fn: PreviewDecodeFn) -> u64 {
         let generation = self.preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let preview_results = self.preview_results.clone();
-        std::thread::spawn(move || {
-            let result = if !path.is_file() {
-                Err("audio file not found".to_owned())
-            } else {
-                decode_audio(&path)
-            };
-            let mut queue = preview_results
+        let claimed = {
+            let mut gate = self
+                .preview_gate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queue.push_back(PreviewDecodeResult {
+            gate.claim(generation, path)
+        };
+        let Some(path) = claimed else {
+            // Parked as the newest pending decode; a finishing worker
+            // drains it. This generation may be superseded (and dropped
+            // from the pending slot) before it ever runs.
+            return generation;
+        };
+        if !spawn_decode_worker(
+            &self.preview_gate,
+            &self.preview_results,
+            &self.preview_generation,
+            decode_fn,
+            generation,
+            path,
+        ) {
+            push_decode_error_if_current(
+                &self.preview_results,
+                &self.preview_generation,
                 generation,
-                samples: result,
-            });
-            while queue.len() > 4 {
-                queue.pop_front();
-            }
-        });
+                "failed to start preview decode",
+            );
+            drain_decode_gate(
+                self.preview_gate.clone(),
+                self.preview_results.clone(),
+                self.preview_generation.clone(),
+                decode_fn,
+            );
+        }
         generation
     }
 
@@ -188,25 +278,42 @@ impl PreviewAudioRuntime {
     /// never moved across threads; only pure index entries cross back through
     /// the bounded completion queue, mirroring [`PreviewAudioRuntime::queue_decode`].
     pub fn queue_scan(&self, root: PathBuf) -> u64 {
+        self.queue_scan_with(root, index_audio_library)
+    }
+
+    fn queue_scan_with(&self, root: PathBuf, scan_fn: PreviewScanFn) -> u64 {
         let generation = self.scan_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let scan_results = self.scan_results.clone();
-        std::thread::spawn(move || {
-            let entries = if root.is_dir() {
-                index_audio_library(&root)
-            } else {
-                Err("audio library is not a directory".to_owned())
-            };
-            let mut queue = scan_results
+        let claimed = {
+            let mut gate = self
+                .scan_gate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queue.push_back(PreviewScanResult {
+            gate.claim(generation, root)
+        };
+        let Some(root) = claimed else {
+            return generation;
+        };
+        if !spawn_scan_worker(
+            &self.scan_gate,
+            &self.scan_results,
+            &self.scan_generation,
+            scan_fn,
+            generation,
+            root,
+        ) {
+            push_scan_error_if_current(
+                &self.scan_results,
+                &self.scan_generation,
                 generation,
-                entries,
-            });
-            while queue.len() > 4 {
-                queue.pop_front();
-            }
-        });
+                "failed to start preview scan",
+            );
+            drain_scan_gate(
+                self.scan_gate.clone(),
+                self.scan_results.clone(),
+                self.scan_generation.clone(),
+                scan_fn,
+            );
+        }
         generation
     }
 
@@ -390,6 +497,165 @@ impl PreviewAudioRuntime {
             .collect();
         entries.sort_by_key(|entry| entry.name.to_lowercase());
         entries
+    }
+}
+
+fn push_decode_error_if_current(
+    results: &Arc<Mutex<VecDeque<PreviewDecodeResult>>>,
+    generation_counter: &Arc<AtomicU64>,
+    generation: u64,
+    message: &str,
+) {
+    if generation != generation_counter.load(Ordering::Acquire) {
+        return;
+    }
+    let mut queue = results.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    queue.push_back(PreviewDecodeResult {
+        generation,
+        samples: Err(message.to_owned()),
+    });
+    push_bounded(&mut queue);
+}
+
+fn spawn_decode_worker(
+    gate: &Arc<Mutex<WorkGate<PathBuf>>>,
+    results: &Arc<Mutex<VecDeque<PreviewDecodeResult>>>,
+    generation_counter: &Arc<AtomicU64>,
+    decode_fn: PreviewDecodeFn,
+    generation: u64,
+    path: PathBuf,
+) -> bool {
+    let gate = gate.clone();
+    let results = results.clone();
+    let generation_counter = generation_counter.clone();
+    std::thread::Builder::new()
+        .name("hirari-preview-decode".to_owned())
+        .spawn(move || {
+            if generation == generation_counter.load(Ordering::Acquire) {
+                let result = if !path.is_file() {
+                    Err("audio file not found".to_owned())
+                } else {
+                    decode_fn(&path)
+                };
+                if generation == generation_counter.load(Ordering::Acquire) {
+                    let mut queue =
+                        results.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push_back(PreviewDecodeResult {
+                        generation,
+                        samples: result,
+                    });
+                    push_bounded(&mut queue);
+                }
+                // Superseded during decode: the PCM is dropped with
+                // `result` instead of being queued for a caller that has
+                // already moved on to a newer selection.
+            }
+            drain_decode_gate(gate, results, generation_counter, decode_fn);
+        })
+        .is_ok()
+}
+
+fn drain_decode_gate(
+    gate: Arc<Mutex<WorkGate<PathBuf>>>,
+    results: Arc<Mutex<VecDeque<PreviewDecodeResult>>>,
+    generation_counter: Arc<AtomicU64>,
+    decode_fn: PreviewDecodeFn,
+) {
+    loop {
+        let next = {
+            let mut gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.release(&generation_counter)
+        };
+        let Some((generation, path)) = next else {
+            break;
+        };
+        if spawn_decode_worker(&gate, &results, &generation_counter, decode_fn, generation, path)
+        {
+            break;
+        }
+        push_decode_error_if_current(
+            &results,
+            &generation_counter,
+            generation,
+            "failed to start preview decode",
+        );
+        // Loop: release the slot transferred to the failed spawn and
+        // drain any pending work that arrived meanwhile.
+    }
+}
+
+fn push_scan_error_if_current(
+    results: &Arc<Mutex<VecDeque<PreviewScanResult>>>,
+    generation_counter: &Arc<AtomicU64>,
+    generation: u64,
+    message: &str,
+) {
+    if generation != generation_counter.load(Ordering::Acquire) {
+        return;
+    }
+    let mut queue = results.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    queue.push_back(PreviewScanResult {
+        generation,
+        entries: Err(message.to_owned()),
+    });
+    push_bounded(&mut queue);
+}
+
+fn spawn_scan_worker(
+    gate: &Arc<Mutex<WorkGate<PathBuf>>>,
+    results: &Arc<Mutex<VecDeque<PreviewScanResult>>>,
+    generation_counter: &Arc<AtomicU64>,
+    scan_fn: PreviewScanFn,
+    generation: u64,
+    root: PathBuf,
+) -> bool {
+    let gate = gate.clone();
+    let results = results.clone();
+    let generation_counter = generation_counter.clone();
+    std::thread::Builder::new()
+        .name("hirari-preview-scan".to_owned())
+        .spawn(move || {
+            if generation == generation_counter.load(Ordering::Acquire) {
+                let entries = if root.is_dir() {
+                    scan_fn(&root)
+                } else {
+                    Err("audio library is not a directory".to_owned())
+                };
+                if generation == generation_counter.load(Ordering::Acquire) {
+                    let mut queue =
+                        results.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push_back(PreviewScanResult { generation, entries });
+                    push_bounded(&mut queue);
+                }
+            }
+            drain_scan_gate(gate, results, generation_counter, scan_fn);
+        })
+        .is_ok()
+}
+
+fn drain_scan_gate(
+    gate: Arc<Mutex<WorkGate<PathBuf>>>,
+    results: Arc<Mutex<VecDeque<PreviewScanResult>>>,
+    generation_counter: Arc<AtomicU64>,
+    scan_fn: PreviewScanFn,
+) {
+    loop {
+        let next = {
+            let mut gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.release(&generation_counter)
+        };
+        let Some((generation, root)) = next else {
+            break;
+        };
+        if spawn_scan_worker(&gate, &results, &generation_counter, scan_fn, generation, root) {
+            break;
+        }
+        push_scan_error_if_current(
+            &results,
+            &generation_counter,
+            generation,
+            "failed to start preview scan",
+        );
     }
 }
 

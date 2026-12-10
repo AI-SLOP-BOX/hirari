@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 type ComputeLayout = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> bool;
@@ -30,13 +30,13 @@ struct LayoutState {
     active: HashMap<u64, ActiveLayout>,
     results: HashMap<u64, (u64, String)>,
     released_owners: HashSet<u64>,
-    /// Requests whose worker has published its final outcome. Owner release
-    /// waits on this so an engine can never be destroyed under a worker that
-    /// still reads it.
-    finished: HashSet<u64>,
+    // No `finished` set: completion is published by removing the request
+    // from `active` and (unless the owner was released) inserting into
+    // `results` under this same lock, which poll/cancel already consult.
+    // A previous insert-only `finished` set and its never-waited-on
+    // completion Condvar grew one id per save/autosave forever (nothing
+    // in production or test code ever read them), so both were dropped.
 }
-
-static LAYOUT_COMPLETION: Condvar = Condvar::new();
 
 #[derive(Default)]
 struct WaveformState {
@@ -192,16 +192,12 @@ pub unsafe extern "C" fn hirari_layout_snapshot_request(
                     state.results.insert(id, (active.owner, result));
                 }
             }
-            state.finished.insert(id);
-            LAYOUT_COMPLETION.notify_all();
         });
     if worker.is_err() {
         let mut state = layouts().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = state.active.remove(&id) {
             unsafe { destroy_context(active.context as *mut c_void) };
         }
-        state.finished.insert(id);
-        LAYOUT_COMPLETION.notify_all();
         return 0;
     }
     id
@@ -394,5 +390,164 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    struct LayoutTestContext {
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+
+    struct LayoutTestResult {
+        before: u64,
+        after: u64,
+        layout: Vec<u8>,
+    }
+
+    unsafe extern "C" fn layout_test_compute(
+        _context: *mut c_void,
+        output: *mut *mut c_void,
+    ) -> bool {
+        if output.is_null() {
+            return false;
+        }
+        let result = Box::new(LayoutTestResult {
+            before: 1,
+            after: 1,
+            layout: b"{}".to_vec(),
+        });
+        unsafe { *output = Box::into_raw(result).cast::<c_void>() };
+        true
+    }
+
+    unsafe extern "C" fn layout_test_read(
+        result: *mut c_void,
+        before: *mut u64,
+        after: *mut u64,
+        data: *mut *const u8,
+        length: *mut usize,
+    ) -> bool {
+        if result.is_null() || before.is_null() || after.is_null() || data.is_null() || length.is_null()
+        {
+            return false;
+        }
+        let recorded = unsafe { &*result.cast::<LayoutTestResult>() };
+        unsafe {
+            *before = recorded.before;
+            *after = recorded.after;
+            *data = recorded.layout.as_ptr();
+            *length = recorded.layout.len();
+        }
+        true
+    }
+
+    unsafe extern "C" fn layout_test_destroy_result(result: *mut c_void) {
+        if !result.is_null() {
+            drop(unsafe { Box::from_raw(result.cast::<LayoutTestResult>()) });
+        }
+    }
+
+    unsafe extern "C" fn layout_test_destroy_context(context: *mut c_void) {
+        if !context.is_null() {
+            drop(unsafe { Box::from_raw(context.cast::<LayoutTestContext>()) });
+        }
+    }
+
+    unsafe extern "C" fn layout_test_set_cancelled(context: *mut c_void) {
+        if !context.is_null() {
+            unsafe {
+                (*context.cast::<LayoutTestContext>())
+                    .cancelled
+                    .store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    unsafe extern "C" fn layout_test_is_cancelled(context: *const c_void) -> bool {
+        !context.is_null()
+            && unsafe {
+                (*context.cast::<LayoutTestContext>())
+                    .cancelled
+                    .load(Ordering::SeqCst)
+            }
+    }
+
+    unsafe extern "C" fn layout_test_visit(context: *mut c_void, bytes: *const u8, length: usize) {
+        let Some(output) = (unsafe { context.cast::<Vec<u8>>().as_mut() }) else {
+            return;
+        };
+        output.clear();
+        if length != 0 {
+            output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, length) });
+        }
+    }
+
+    #[test]
+    fn layout_snapshots_leave_no_residual_state_after_poll() {
+        // The dropped insert-only `finished` set cannot be asserted on
+        // directly (it no longer exists, which is the fix); instead pin
+        // the observable contract it never influenced: after N sequential
+        // request+poll cycles the global layout state holds no active or
+        // completed requests, so nothing can accumulate per save.
+        let owner = hirari_layout_snapshot_owner_create();
+        for _ in 0..25 {
+            let context = Box::into_raw(Box::new(LayoutTestContext {
+                cancelled: std::sync::atomic::AtomicBool::new(false),
+            }))
+            .cast::<c_void>();
+            let id = unsafe {
+                hirari_layout_snapshot_request(
+                    owner,
+                    context,
+                    Some(layout_test_compute),
+                    Some(layout_test_read),
+                    Some(layout_test_destroy_result),
+                    Some(layout_test_destroy_context),
+                    Some(layout_test_set_cancelled),
+                    Some(layout_test_is_cancelled),
+                )
+            };
+            assert_ne!(id, 0, "layout snapshot request must be accepted");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut payload = Vec::new();
+            loop {
+                payload.clear();
+                let status = unsafe {
+                    hirari_layout_snapshot_poll(
+                        id,
+                        owner,
+                        (&mut payload as *mut Vec<u8>).cast::<c_void>(),
+                        Some(layout_test_visit),
+                    )
+                };
+                match status {
+                    1 => break,
+                    0 => {
+                        assert!(Instant::now() < deadline, "layout snapshot must finish");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    other => panic!("unexpected poll status {other}"),
+                }
+            }
+            assert_eq!(String::from_utf8_lossy(&payload), "READY 1\n{}");
+            // Polling consumed the result: a second poll is unknown (2),
+            // not pending, and a cancel finds nothing to remove.
+            let status = unsafe {
+                hirari_layout_snapshot_poll(
+                    id,
+                    owner,
+                    (&mut payload as *mut Vec<u8>).cast::<c_void>(),
+                    Some(layout_test_visit),
+                )
+            };
+            assert_eq!(status, 2);
+            assert!(!unsafe { hirari_layout_snapshot_cancel(id, owner) });
+        }
+
+        let state = layouts().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(state.active.is_empty(), "no layout request may stay active");
+        assert!(
+            state.results.is_empty(),
+            "no completed layout result may linger after poll"
+        );
     }
 }

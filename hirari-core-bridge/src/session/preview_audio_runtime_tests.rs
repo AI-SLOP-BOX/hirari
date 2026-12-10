@@ -396,3 +396,136 @@ fn preview_can_follow_project_tempo_without_mutating_source() {
     assert_eq!(runtime.asset_samples(id).unwrap().len(), 4);
     std::fs::remove_file(path).unwrap();
 }
+
+// Slow gated decode stub (fn-pointer seam for queue_decode_with): records
+// concurrency and blocks until the test releases it, so the number of
+// workers that ever entered decoding while 100 requests are queued is
+// directly observable. Only the two tests below use these statics.
+static DECODE_STUB_CURRENT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DECODE_STUB_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DECODE_STUB_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DECODE_STUB_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn gated_decode_stub(_path: &Path) -> Result<(Vec<f32>, f64), String> {
+    use std::sync::atomic::Ordering;
+    let current = DECODE_STUB_CURRENT.fetch_add(1, Ordering::AcqRel) + 1;
+    DECODE_STUB_MAX.fetch_max(current, Ordering::AcqRel);
+    DECODE_STUB_CALLS.fetch_add(1, Ordering::AcqRel);
+    // Bounded spin: a failed assertion must not hang the suite forever.
+    for _ in 0..10_000 {
+        if DECODE_STUB_RELEASED.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    DECODE_STUB_CURRENT.fetch_sub(1, Ordering::AcqRel);
+    Ok((vec![0.0], 44_100.0))
+}
+
+#[test]
+fn rapid_decode_queue_is_capped_and_only_newest_completes() {
+    use std::sync::atomic::Ordering;
+    for counter in [&DECODE_STUB_CURRENT, &DECODE_STUB_MAX, &DECODE_STUB_CALLS] {
+        counter.store(0, Ordering::SeqCst);
+    }
+    DECODE_STUB_RELEASED.store(false, Ordering::SeqCst);
+
+    let path =
+        std::env::temp_dir().join(format!("hirari-preview-gated-{}.wav", std::process::id()));
+    std::fs::write(&path, b"stub").unwrap();
+    let runtime = PreviewAudioRuntime::new();
+    let mut last = 0;
+    for _ in 0..100 {
+        last = runtime.queue_decode_with(path.clone(), gated_decode_stub);
+    }
+    assert_eq!(last, 100, "generations stay monotonic under coalescing");
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    // Gated workers cannot finish, so the pending newest generation has
+    // not been spawned yet: only the capped in-flight workers may have
+    // entered the decoder.
+    assert!(
+        DECODE_STUB_CURRENT.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT,
+        "concurrent decodes must stay at the cap"
+    );
+    assert!(
+        DECODE_STUB_CALLS.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT,
+        "100 rapid clicks must not spawn 100 decodes"
+    );
+
+    DECODE_STUB_RELEASED.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (generation, result) = loop {
+        if let Some(done) = runtime.take_completed_decode() {
+            break done;
+        }
+        assert!(std::time::Instant::now() < deadline, "decode never completed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(generation, 100, "only the newest generation completes");
+    assert!(result.is_ok());
+    assert!(DECODE_STUB_MAX.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT);
+    // At most the initial capped workers plus the drained newest decode.
+    assert!(DECODE_STUB_CALLS.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT + 1);
+    let _ = std::fs::remove_file(path);
+}
+
+static SCAN_STUB_CURRENT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static SCAN_STUB_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SCAN_STUB_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static SCAN_STUB_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn gated_scan_stub(_root: &Path) -> Result<Vec<PreviewAudioIndexEntry>, String> {
+    use std::sync::atomic::Ordering;
+    let current = SCAN_STUB_CURRENT.fetch_add(1, Ordering::AcqRel) + 1;
+    SCAN_STUB_MAX.fetch_max(current, Ordering::AcqRel);
+    SCAN_STUB_CALLS.fetch_add(1, Ordering::AcqRel);
+    for _ in 0..10_000 {
+        if SCAN_STUB_RELEASED.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    SCAN_STUB_CURRENT.fetch_sub(1, Ordering::AcqRel);
+    Ok(Vec::new())
+}
+
+#[test]
+fn rapid_scan_queue_is_capped_and_only_newest_completes() {
+    use std::sync::atomic::Ordering;
+    for counter in [&SCAN_STUB_CURRENT, &SCAN_STUB_MAX, &SCAN_STUB_CALLS] {
+        counter.store(0, Ordering::SeqCst);
+    }
+    SCAN_STUB_RELEASED.store(false, Ordering::SeqCst);
+
+    let runtime = PreviewAudioRuntime::new();
+    let mut last = 0;
+    for _ in 0..100 {
+        last = runtime.queue_scan_with(std::env::temp_dir(), gated_scan_stub);
+    }
+    assert_eq!(last, 100, "generations stay monotonic under coalescing");
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(SCAN_STUB_CURRENT.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT);
+    assert!(SCAN_STUB_CALLS.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT);
+
+    SCAN_STUB_RELEASED.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (generation, entries) = loop {
+        if let Some(done) = runtime.take_completed_scan() {
+            break done;
+        }
+        assert!(std::time::Instant::now() < deadline, "scan never completed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(generation, 100, "only the newest generation completes");
+    assert!(entries.unwrap().is_empty());
+    assert!(SCAN_STUB_MAX.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT);
+    assert!(SCAN_STUB_CALLS.load(Ordering::SeqCst) <= MAX_PREVIEW_WORK_IN_FLIGHT + 1);
+}
