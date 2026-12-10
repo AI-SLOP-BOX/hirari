@@ -26,6 +26,14 @@ impl HirariAmeApp {
             );
         }
         self.poll_transport_recording(&core);
+        // External-sync chase: applies the host follower's locked
+        // position onto the playhead (no-op unless the follower is
+        // enabled, running, and locked; see
+        // `apply_host_external_sync_poll`). Runs after the recording
+        // transport poll so queued user transport commands settle
+        // first, and before the playing/playhead mirrors below read
+        // this tick's chased position.
+        core.apply_host_external_sync_poll();
         self.poll_render();
         self.poll_moufu();
         self.publish_ara_editor_parent(&core);
@@ -1467,6 +1475,67 @@ mod peak_hold_tests {
         .expect("unknown source still parses");
         assert_eq!(unknown.1, None, "unlisted sources keep the cycler position");
         assert!(parse_external_sync_status(r#"{"ok":false}"#).is_none());
+    }
+
+    #[test]
+    fn locked_host_clock_chases_playhead_on_poll_and_disabled_poll_is_noop() {
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("test app must have a core");
+        let configured: serde_json::Value =
+            serde_json::from_str(&core.configure_external_sync_json("midi_clock", "midi:1", true))
+                .expect("sync configure JSON");
+        assert_eq!(configured["ok"], true, "configure: {configured}");
+        let sample_rate = core.get_sample_rate();
+        let engine_tempo = core.get_tempo();
+        assert!(sample_rate.is_finite() && sample_rate > 0.0);
+        assert!(engine_tempo.is_finite() && engine_tempo > 0.0);
+        core.set_playhead(777);
+        // ~120 BPM master: start + 48 clock pulses = 2 beats; the
+        // follower locks at 24 pulses. The UI poll must chase the
+        // locked position onto the playhead without writing tempo.
+        // Feed timestamps ride the real monotonic epoch (the poll
+        // evaluates timeouts against it), ending ~1s ago.
+        let base = hirari_core_bridge::sync_transport::host_monotonic_now_us()
+            .saturating_sub(2_500_000);
+        hirari_core_bridge::sync_transport::feed_external_sync_from_host(&[0xfa], base);
+        for index in 1..=48u64 {
+            hirari_core_bridge::sync_transport::feed_external_sync_from_host(
+                &[0xf8],
+                base + index * 20_833,
+            );
+        }
+        app.poll_engine();
+        let expected = 2.0 * sample_rate * 60.0 / f64::from(engine_tempo);
+        assert!(
+            (core.get_playhead() as f64 - expected).abs() <= 1.0,
+            "poll must chase the locked clock position: playhead {} expected ~{expected}",
+            core.get_playhead()
+        );
+        assert_eq!(
+            core.get_tempo(),
+            engine_tempo,
+            "engine tempo must not be written"
+        );
+        // Disabled: host bytes are ignored and the poll applies nothing.
+        let disabled: serde_json::Value =
+            serde_json::from_str(&core.configure_external_sync_json("midi_clock", "midi:1", false))
+                .expect("sync configure JSON");
+        assert_eq!(disabled["ok"], true, "disable: {disabled}");
+        core.set_playhead(1_234);
+        hirari_core_bridge::sync_transport::feed_external_sync_from_host(&[0xfa], 0);
+        for index in 1..=48u64 {
+            hirari_core_bridge::sync_transport::feed_external_sync_from_host(
+                &[0xf8],
+                index * 20_833,
+            );
+        }
+        app.poll_engine();
+        assert_eq!(
+            core.get_playhead(),
+            1_234,
+            "disabled sync must not move the playhead"
+        );
     }
 
     #[test]

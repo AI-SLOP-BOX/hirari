@@ -57,6 +57,20 @@ impl TimecodeLockEngine {
         })
     }
 
+    /// Clears lock/acquisition state back to `Idle`, preserving the
+    /// configured preferences. Used on follower reconfiguration so a
+    /// stale `Locked` state, consecutive count, or inhibit window can
+    /// never survive a source/protocol switch.
+    pub fn reset(&mut self) {
+        self.state = SyncLockState::Idle;
+        self.detected_fps = None;
+        self.current = None;
+        self.consecutive_frames = 0;
+        self.missing_frames = 0;
+        self.last_frame_index = None;
+        self.inhibit_until_ms = 0;
+    }
+
     /// Feed one complete MTC frame. Lock is acquired only after the configured
     /// number of consecutive frames; discontinuities restart acquisition.
     pub fn ingest(
@@ -79,7 +93,11 @@ impl TimecodeLockEngine {
         } else {
             self.detected_fps = Some(timecode.fps);
         }
-        let index = timecode.frame_index();
+        // DF-aware continuity: for fps=29 this is the drop-corrected
+        // count, so 00:00:59;29 -> 00:01:00;02 differs by 1 (not the
+        // nominal label jump of 3) and Locked survives the boundary.
+        // A project_fps of 29 now matches decoded DF frames (fps=29).
+        let index = timecode.continuity_index();
         let consecutive = self
             .last_frame_index
             .is_none_or(|previous| index == previous.saturating_add(1));
@@ -121,7 +139,10 @@ impl TimecodeLockEngine {
             return None;
         }
         let timecode = self.current?;
-        let samples = timecode.frame_index() as f64 * sample_rate / f64::from(timecode.fps);
+        // DF-corrected index at the true 29.97 rate for fps=29; the
+        // nominal index at `fps` for every other rate (unchanged).
+        let samples =
+            timecode.frame_index() as f64 * sample_rate / timecode.effective_frame_rate();
         (samples.is_finite() && samples <= u64::MAX as f64).then_some(samples.round() as u64)
     }
 

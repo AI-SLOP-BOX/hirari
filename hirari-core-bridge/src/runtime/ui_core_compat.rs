@@ -1,3 +1,20 @@
+/// Edge state for host-sync chase-start: whether the previous poll
+/// already observed the process-global follower chaseable (enabled +
+/// running + locked + external source). The follower is
+/// process-global, so one process-wide flag is the correct scope:
+/// auto-start fires only on the false→true edge, never repeatedly
+/// against a locally stopped transport.
+static HOST_SYNC_WAS_CHASEABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Monotonic microseconds on the since-boot epoch the MIDI hosts use
+/// for feed timestamps (`CLOCK_MONOTONIC`, mirrored from
+/// `linux_midi_host::monotonic_now_ns`), so
+/// `host_poll_external_sync_timeout` comparisons are meaningful.
+fn host_sync_monotonic_us() -> u64 {
+    crate::sync_transport::host_monotonic_now_us()
+}
+
 impl HirariCore {
     /// File extension for a queued codec's published output. WAV keeps
     /// today's `.wav`; AAC publishes an MP4/m4a container (`.m4a`),
@@ -996,6 +1013,18 @@ impl HirariCore {
         }
         sync.select_source(source);
         sync.configure(protocol, enabled);
+        // Route the validated configuration to the process-global host
+        // follower the device taps feed: enabling arms it with the same
+        // parsed source/protocol enums, disabling resets it to the
+        // disabled default so no stale lock or beat survives.
+        if enabled {
+            crate::sync_transport::configure_host_external_sync(source, protocol, true);
+        } else {
+            crate::sync_transport::reset_host_external_sync();
+        }
+        // A fresh configuration starts a fresh chase edge: the next
+        // locked+running observation may auto-start once.
+        HOST_SYNC_WAS_CHASEABLE.store(false, std::sync::atomic::Ordering::SeqCst);
         serde_json::json!({"ok":true,"enabled":sync.enabled,"protocol":format!("{:?}", sync.protocol),"source":format!("{:?}", sync.source),"running":sync.running}).to_string()
     }
     pub fn external_sync_mmc_json(&self, bytes: &[u8]) -> String {
@@ -1063,6 +1092,82 @@ impl HirariCore {
         }
         serde_json::json!({"ok":true,"operation":"mtc","running":sync.running,"timecode":timecode})
             .to_string()
+    }
+
+    /// Polls the process-global host external-sync follower and chases
+    /// its position onto the engine playhead, mirroring the manual
+    /// MMC/MTC boundaries above. Delegates to the follower's own
+    /// `transport_position` gate/conversion via
+    /// `host_transport_position` (enabled + running + locked, engine
+    /// tempo read-only — never written). Round-19 D-S1 gating:
+    /// first expires a stale lock via `host_poll_external_sync_timeout`
+    /// (master vanished without Stop) and stops chase playback;
+    /// never chases an Internal source; auto-starts playback only on
+    /// the not-chaseable→chaseable edge, so a transport the user
+    /// stopped locally is never fought by later polls. Returns true
+    /// when a position was applied.
+    pub fn apply_host_external_sync_poll(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // Expire stale locks first; feed timestamps and this reading
+        // share the hosts' monotonic since-boot epoch.
+        if crate::sync_transport::host_poll_external_sync_timeout(host_sync_monotonic_us()) {
+            HOST_SYNC_WAS_CHASEABLE.store(false, Ordering::SeqCst);
+            if !self.recording_preview_active() {
+                if let Some(engine) = self.engine_opt() {
+                    if engine.is_playing() {
+                        let _ = crate::engine_transport::try_set_playing(
+                            engine,
+                            engine.get_core(),
+                            false,
+                        );
+                    }
+                }
+            }
+            return false;
+        }
+        if self.recording_preview_active() {
+            return false;
+        }
+        let snapshot = crate::sync_transport::host_external_sync_snapshot();
+        let chaseable = snapshot.enabled
+            && snapshot.running
+            && snapshot.locked
+            && snapshot.source != crate::sync_transport::SyncSource::Internal;
+        let was_chaseable = HOST_SYNC_WAS_CHASEABLE.swap(chaseable, Ordering::SeqCst);
+        if !chaseable {
+            return false;
+        }
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        let Some(position) = crate::sync_transport::host_transport_position(
+            engine.get_sample_rate(),
+            f64::from(engine.get_tempo()),
+        ) else {
+            return false;
+        };
+        if engine.is_playing() {
+            engine.set_playhead(position.samples);
+            return true;
+        }
+        if was_chaseable {
+            // Locked earlier and the user stopped locally since:
+            // never fight a local stop.
+            return false;
+        }
+        // Fresh lock edge: chase-start like the MMC Play boundary,
+        // best effort, gated inside on the audio driver running. The
+        // position is applied regardless of start success (offline /
+        // driverless engines still track the master position; once
+        // playing, the steady-state branch above keeps chasing). A
+        // failed start does not consume the edge: the next poll
+        // retries it instead of reading as a local stop.
+        let _ = crate::engine_transport::try_set_playing(engine, engine.get_core(), true);
+        if !engine.is_playing() {
+            HOST_SYNC_WAS_CHASEABLE.store(false, Ordering::SeqCst);
+        }
+        engine.set_playhead(position.samples);
+        true
     }
     pub fn export_midi_file(&self, path: &str) -> Result<usize, String> {
         let notes = self
@@ -1709,5 +1814,182 @@ mod loudness_range_diagnostic_tests {
             .as_f64()
             .unwrap_or_else(|| panic!("expected a numeric range: {response}"));
         assert!((4.0..12.0).contains(&range), "response: {response}");
+    }
+}
+
+#[cfg(test)]
+mod host_external_sync_activation_tests {
+    use super::*;
+    use crate::sync_transport::{SyncProtocol, SyncSource};
+
+    fn host_snapshot() -> crate::sync_transport::ExternalSyncSnapshot {
+        crate::sync_transport::host_external_sync_snapshot()
+    }
+
+    fn configure(core: &HirariCore, protocol: &str, source: &str, enabled: bool) -> serde_json::Value {
+        serde_json::from_str(&core.configure_external_sync_json(protocol, source, enabled))
+            .expect("sync configuration JSON")
+    }
+
+    #[test]
+    fn configure_json_routes_source_protocol_and_enabled_to_host_follower() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        // JSON protocol aliases and source strings map onto the same
+        // enums the host follower stores (the AUDIO card's cycler
+        // strings are a subset of these).
+        let cases = [
+            ("midi_clock", "midi:2", SyncSource::MidiPort(2), SyncProtocol::MidiClock),
+            ("midi", "network:8000", SyncSource::Network(8000), SyncProtocol::MidiClock),
+            ("mtc", "midi:1", SyncSource::MidiPort(1), SyncProtocol::Mtc),
+            ("ltc", "audio:1", SyncSource::AudioDevice(1), SyncProtocol::Ltc),
+        ];
+        for (protocol, source, expected_source, expected_protocol) in cases {
+            let configured = configure(&core, protocol, source, true);
+            assert_eq!(configured["ok"], true, "configure {protocol}/{source}: {configured}");
+            let snapshot = host_snapshot();
+            assert_eq!(snapshot.source, expected_source, "{protocol}/{source}");
+            assert_eq!(snapshot.protocol, expected_protocol, "{protocol}/{source}");
+            assert!(snapshot.enabled, "{protocol}/{source}");
+        }
+        // A rejected combination (enabled internal + MTC) must not
+        // reroute the host follower: the last accepted routing stands.
+        let rejected = configure(&core, "mtc", "internal", true);
+        assert_eq!(rejected["ok"], false, "rejected: {rejected}");
+        let snapshot = host_snapshot();
+        assert_eq!(snapshot.source, SyncSource::AudioDevice(1));
+        assert_eq!(snapshot.protocol, SyncProtocol::Ltc);
+        assert!(snapshot.enabled);
+        // Disabling resets the host follower to its disabled default.
+        let disabled = configure(&core, "ltc", "audio:1", false);
+        assert_eq!(disabled["ok"], true, "disabled: {disabled}");
+        let snapshot = host_snapshot();
+        assert!(!snapshot.enabled);
+        assert!(!snapshot.running);
+        assert!(!snapshot.locked);
+        assert_eq!(snapshot.source, SyncSource::Internal);
+        assert_eq!(snapshot.protocol, SyncProtocol::MidiClock);
+    }
+
+    #[test]
+    fn locked_clock_poll_chases_playhead_without_touching_engine_tempo() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        assert_eq!(configure(&core, "midi_clock", "midi:1", true)["ok"], true);
+        let sample_rate = core.get_sample_rate();
+        let engine_tempo = core.get_tempo();
+        assert!(sample_rate.is_finite() && sample_rate > 0.0);
+        assert!(engine_tempo.is_finite() && engine_tempo > 0.0);
+        core.set_playhead(777);
+        // Master at ~60 BPM (41_667 us per 24th-note pulse): the
+        // follower locks at 24 pulses with its own ~60 BPM estimate,
+        // while the conversion must use the engine tempo and leave
+        // it untouched. 48 pulses = 2 follower beats.
+        // Feed timestamps ride the real monotonic epoch (the poll
+        // evaluates timeouts against it), ending ~1s ago.
+        let base = host_sync_monotonic_us().saturating_sub(3_500_000);
+        crate::sync_transport::feed_external_sync_from_host(&[0xfa], base);
+        for index in 1..=48u64 {
+            crate::sync_transport::feed_external_sync_from_host(&[0xf8], base + index * 41_667);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.enabled && snapshot.running && snapshot.locked, "{snapshot:?}");
+        let follower_bpm = snapshot.bpm.expect("locked clock estimates a tempo");
+        assert!((follower_bpm - 60.0).abs() < 0.5, "follower bpm {follower_bpm}");
+        assert!(core.apply_host_external_sync_poll());
+        let expected = snapshot.beat * sample_rate * 60.0 / f64::from(engine_tempo);
+        assert!(
+            (core.get_playhead() as f64 - expected).abs() <= 1.0,
+            "playhead {} expected ~{expected}",
+            core.get_playhead()
+        );
+        assert_eq!(core.get_tempo(), engine_tempo, "engine tempo must not be written");
+        // A further beat of pulses advances the chased playhead again.
+        for index in 49..=72u64 {
+            crate::sync_transport::feed_external_sync_from_host(&[0xf8], base + index * 41_667);
+        }
+        let snapshot = host_snapshot();
+        assert!(core.apply_host_external_sync_poll());
+        let expected = snapshot.beat * sample_rate * 60.0 / f64::from(engine_tempo);
+        assert!(
+            (core.get_playhead() as f64 - expected).abs() <= 1.0,
+            "playhead {} expected ~{expected}",
+            core.get_playhead()
+        );
+        assert_eq!(core.get_tempo(), engine_tempo);
+        assert_eq!(configure(&core, "midi_clock", "midi:1", false)["ok"], true);
+    }
+
+    #[test]
+    fn locked_mtc_poll_chases_timecode_position() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        assert_eq!(configure(&core, "mtc", "midi:1", true)["ok"], true);
+        let sample_rate = core.get_sample_rate();
+        assert!(sample_rate.is_finite() && sample_rate > 0.0);
+        core.set_playhead(777);
+        // The host follower's default lock preferences are 30 fps /
+        // 16 consecutive frames: feed frame indexes 30..=45
+        // (00:00:01:00 ..= 00:00:01:15) as quarter frames.
+        let base = host_sync_monotonic_us().saturating_sub(800_000);
+        for index in 30..=45u64 {
+            let timecode = crate::sync_transport::Timecode::from_frame_index(index, 30).unwrap();
+            let frame_start_us = (index - 30) * 33_333;
+            for part in 0..8u8 {
+                let data = timecode.mtc_quarter_frame(part).unwrap();
+                crate::sync_transport::feed_external_sync_from_host(
+                    &[0xf1, data],
+                    base + frame_start_us + u64::from(part) * 1_000,
+                );
+            }
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.enabled && snapshot.running && snapshot.locked, "{snapshot:?}");
+        assert!(core.apply_host_external_sync_poll());
+        let expected = 45.0 * sample_rate / 30.0;
+        assert!(
+            (core.get_playhead() as f64 - expected).abs() <= 1.0,
+            "playhead {} expected ~{expected}",
+            core.get_playhead()
+        );
+        assert_eq!(configure(&core, "mtc", "midi:1", false)["ok"], true);
+    }
+
+    #[test]
+    fn disabled_acquiring_or_stopped_poll_leaves_playhead_untouched() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        core.set_playhead(1_234);
+        // Disabled: host bytes are ignored and the poll applies nothing.
+        assert_eq!(configure(&core, "midi_clock", "midi:1", false)["ok"], true);
+        crate::sync_transport::feed_external_sync_from_host(&[0xfa], 0);
+        for index in 1..=48u64 {
+            crate::sync_transport::feed_external_sync_from_host(&[0xf8], index * 20_833);
+        }
+        assert!(!host_snapshot().enabled);
+        assert!(!core.apply_host_external_sync_poll());
+        assert_eq!(core.get_playhead(), 1_234);
+        // Enabled but still acquiring (below the 24-pulse lock): the
+        // follower tracks position without moving the engine.
+        assert_eq!(configure(&core, "midi_clock", "midi:1", true)["ok"], true);
+        crate::sync_transport::feed_external_sync_from_host(&[0xfa], 0);
+        for index in 1..=5u64 {
+            crate::sync_transport::feed_external_sync_from_host(&[0xf8], index * 20_833);
+        }
+        let snapshot = host_snapshot();
+        assert!(snapshot.enabled && snapshot.running && !snapshot.locked, "{snapshot:?}");
+        assert!(!core.apply_host_external_sync_poll());
+        assert_eq!(core.get_playhead(), 1_234);
+        // Master stopped: running drops, the poll stays a no-op.
+        crate::sync_transport::feed_external_sync_from_host(&[0xfc], 200_000);
+        let snapshot = host_snapshot();
+        assert!(snapshot.enabled && !snapshot.running && !snapshot.locked, "{snapshot:?}");
+        assert!(!core.apply_host_external_sync_poll());
+        assert_eq!(core.get_playhead(), 1_234);
+        assert_eq!(configure(&core, "midi_clock", "midi:1", false)["ok"], true);
     }
 }

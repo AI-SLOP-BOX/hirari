@@ -158,6 +158,13 @@ impl ExternalSyncController {
             self.running = false;
         }
     }
+    /// Clears transport position while keeping source/protocol/enabled.
+    /// Used by reconfiguration so no beat/timecode survives a switch.
+    pub fn reset(&mut self) {
+        self.running = false;
+        self.beat = 0.0;
+        self.timecode = None;
+    }
     pub fn start(&mut self) {
         if self.enabled {
             self.running = true;
@@ -217,21 +224,73 @@ pub struct Timecode {
 }
 
 impl Timecode {
+    /// `fps == 29` denotes SMPTE 29.97 drop-frame: labels count at a
+    /// nominal 30/s (frame numbers 0..=29, with `;00`/`;01` skipped at
+    /// most minute boundaries) while the true rate is 30000/1001.
+    /// `fps == 30` is non-drop 30. No extra flag field is carried, so
+    /// 24/25/30 construction sites and JSON stay byte-identical.
+    pub fn is_drop_frame(&self) -> bool {
+        self.fps == 29
+    }
+
+    /// Labels-per-second used by nominal counting: 30 for drop-frame.
+    fn nominal_fps(&self) -> u8 {
+        if self.fps == 29 {
+            30
+        } else {
+            self.fps
+        }
+    }
+
+    /// True playback rate: 29.97 (30000/1001) for drop-frame, else `fps`.
+    pub fn effective_frame_rate(&self) -> f64 {
+        if self.fps == 29 {
+            30_000.0 / 1_001.0
+        } else {
+            f64::from(self.fps)
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.hours > 23
             || self.minutes > 59
             || self.seconds > 59
             || self.fps == 0
-            || self.frames >= self.fps
+            || self.frames >= self.nominal_fps()
         {
             return Err("invalid timecode");
         }
         Ok(())
     }
-    pub fn frame_index(&self) -> u64 {
+
+    /// Nominal label count (30-based for drop-frame), before any
+    /// dropped-label correction.
+    fn nominal_frame_index(&self) -> u64 {
         (((self.hours as u64 * 60 + self.minutes as u64) * 60 + self.seconds as u64)
-            * self.fps as u64)
+            * u64::from(self.nominal_fps()))
             + self.frames as u64
+    }
+
+    /// Continuous frame count. For drop-frame (`fps == 29`) this is the
+    /// DF-corrected index: nominal 30-based index minus 2 per dropped
+    /// minute, i.e. `2 * (total_minutes - total_minutes / 10)`, so
+    /// `00:00:59;29 -> 00:01:00;02` differs by exactly 1. All other
+    /// rates (including non-drop 30) return the nominal index unchanged.
+    pub fn frame_index(&self) -> u64 {
+        if self.fps == 29 {
+            let total_minutes = self.hours as u64 * 60 + self.minutes as u64;
+            let dropped = 2 * (total_minutes - total_minutes / 10);
+            self.nominal_frame_index().saturating_sub(dropped)
+        } else {
+            self.nominal_frame_index()
+        }
+    }
+
+    /// Index used for lock continuity: DF-corrected for drop-frame,
+    /// nominal otherwise. Equals [`Self::frame_index`] by construction,
+    /// named at call sites so the DF correction is explicit.
+    pub fn continuity_index(&self) -> u64 {
+        self.frame_index()
     }
 
     /// Returns the nominal 30-fps frame count for SMPTE 29.97 drop-frame
@@ -239,26 +298,31 @@ impl Timecode {
     /// excluded; non-29.97 timecodes use the ordinary frame index.
     pub fn drop_frame_index(&self) -> Result<u64, &'static str> {
         self.validate()?;
+        if self.fps == 29 {
+            // frame_index() is already DF-corrected; do not subtract twice.
+            return Ok(self.frame_index());
+        }
         if self.fps != 30 {
             return Ok(self.frame_index());
         }
+        // Legacy fps==30 helper semantics: interpret the labels as DF.
         let total_minutes = self.hours as u64 * 60 + self.minutes as u64;
         let dropped = 2 * (total_minutes - total_minutes / 10);
-        Ok(self.frame_index().saturating_sub(dropped))
+        Ok(self.nominal_frame_index().saturating_sub(dropped))
     }
 
     pub fn from_drop_frame_index(mut index: u64) -> Result<Self, &'static str> {
-        let fps = 30u8;
+        // Drop-frame timecodes carry fps=29 (nominal-30 labels, 29.97 rate).
+        let fps = 29u8;
         let frames_per_ten_minutes = 17_982u64;
         let ten_minute_blocks = index / frames_per_ten_minutes;
         index %= frames_per_ten_minutes;
         let mut minute = 0u64;
         for candidate in 0..10u64 {
-            let capacity = if candidate == 0 || candidate == 9 {
-                1_800
-            } else {
-                1_798
-            };
+            // Minute 0 carries 1800 frames; minutes 1..=9 carry 1798
+            // (their ;00/;01 labels are dropped, including minute 9,
+            // whose successor minute 10 is the next ten-minute block).
+            let capacity = if candidate == 0 { 1_800 } else { 1_798 };
             if index < capacity {
                 minute = candidate;
                 break;
@@ -292,6 +356,10 @@ impl Timecode {
     pub fn from_frame_index(mut index: u64, fps: u8) -> Result<Self, &'static str> {
         if fps == 0 || fps > 120 {
             return Err("invalid timecode frame rate");
+        }
+        if fps == 29 {
+            // Index is the DF-corrected continuous count for 29.97.
+            return Self::from_drop_frame_index(index);
         }
         let frames = (index % fps as u64) as u8;
         index /= fps as u64;
@@ -423,10 +491,13 @@ impl MtcOutputRouter {
 }
 
 fn fps_code(fps: u8) -> u8 {
+    // 29 is SMPTE 29.97 drop-frame (code 3); 30 is non-drop (code 2).
+    // 24/25/30 codes are unchanged, so their bytes are identical.
     match fps {
         24 => 0,
         25 => 1,
-        29 | 30 => 2,
+        30 => 2,
+        29 => 3,
         _ => 3,
     }
 }
@@ -456,10 +527,14 @@ impl MtcDecoder {
         if self.received != 0xff {
             return Ok(None);
         }
+        // Code 3 is no longer folded onto 30: it is 29.97 drop-frame,
+        // carried as fps=29 (see Timecode::is_drop_frame). Codes above
+        // 3 (garbage bit 3) keep the historical pooling onto 30.
         let fps = match self.parts[7] >> 1 {
             0 => 24,
             1 => 25,
             2 => 30,
+            3 => 29,
             _ => 30,
         };
         let timecode = Timecode {
@@ -498,9 +573,11 @@ mod tests {
         assert!(Timecode { frames: 30, ..tc }.validate().is_err());
         let restored = Timecode::from_frame_index(tc.frame_index(), 30).unwrap();
         assert_eq!(restored, tc);
+        // from_drop_frame_index now yields a true DF timecode (fps=29)
+        // with the same labels; fps=30 non-drop above is unchanged.
         assert_eq!(
             Timecode::from_drop_frame_index(tc.drop_frame_index().unwrap()).unwrap(),
-            tc
+            Timecode { fps: 29, ..tc }
         );
         assert_eq!(tc.mtc_quarter_frame(0).unwrap(), 12);
         assert!(tc.mtc_quarter_frame(8).is_err());
@@ -585,5 +662,89 @@ mod tests {
         );
         assert!(router.quarter_frame_messages(timecode, 8).is_err());
         assert!(router.validate());
+    }
+
+    #[test]
+    fn drop_frame_labels_round_trip_and_index_is_continuous() {
+        // 00:00:59;29 -> 00:01:00;02 is one real frame (nominal +3).
+        let before = Timecode {
+            hours: 0,
+            minutes: 0,
+            seconds: 59,
+            frames: 29,
+            fps: 29,
+        };
+        let after = Timecode {
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            frames: 2,
+            fps: 29,
+        };
+        assert!(before.validate().is_ok() && after.validate().is_ok());
+        assert!(before.is_drop_frame() && after.is_drop_frame());
+        assert!(!Timecode { fps: 30, ..after }.is_drop_frame());
+        assert_eq!(before.frame_index(), 1_799);
+        assert_eq!(after.frame_index(), 1_800);
+        assert_eq!(after.continuity_index() - before.continuity_index(), 1);
+        assert_eq!(before.drop_frame_index().unwrap(), before.frame_index());
+        assert_eq!(after.drop_frame_index().unwrap(), after.frame_index());
+        // No drop at the ten-minute boundary: 00:09:59;29 -> 00:10:00;00.
+        let nine = Timecode { minutes: 9, ..before };
+        let ten = Timecode {
+            minutes: 10,
+            seconds: 0,
+            frames: 0,
+            fps: 29,
+            ..before
+        };
+        assert_eq!(ten.frame_index() - nine.frame_index(), 1);
+        assert_eq!(Timecode::from_frame_index(ten.frame_index(), 29).unwrap(), ten);
+        assert_eq!(
+            Timecode::from_drop_frame_index(ten.frame_index()).unwrap(),
+            ten
+        );
+        assert_eq!(
+            Timecode::from_drop_frame_index(after.frame_index()).unwrap(),
+            after
+        );
+        // Effective rate is true 29.97; 25/30 are untouched.
+        assert!((after.effective_frame_rate() - 30_000.0 / 1_001.0).abs() < 1e-12);
+        assert_eq!(Timecode { fps: 30, ..after }.effective_frame_rate(), 30.0);
+        assert_eq!(Timecode { fps: 25, ..after }.effective_frame_rate(), 25.0);
+        // Non-drop 30 keeps its nominal index (byte-identical behaviour).
+        let plain30 = Timecode { fps: 30, ..after };
+        assert_eq!(plain30.frame_index(), 1_802);
+    }
+
+    #[test]
+    fn drop_frame_encoder_round_trips_quarter_and_full_frame() {
+        let tc = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 29,
+        };
+        // Quarter-frame: fps_code(29)=3 in bits 1..2 of part 7
+        // (hours=1 contributes no high bit): 0x70 | (3 << 1).
+        assert_eq!(tc.mtc_quarter_frame(7).unwrap(), 0x76);
+        let mut decoder = MtcDecoder::default();
+        let mut decoded = None;
+        for part in 0..8 {
+            decoded = decoder.push(tc.mtc_quarter_frame(part).unwrap()).unwrap();
+        }
+        assert_eq!(decoded, Some(tc));
+        // Full frame: rate code 3 in bits 5..6 of the hours byte.
+        let full = tc.mtc_full_frame(0x7f).unwrap();
+        assert_eq!((full[5] >> 5) & 0x03, 3);
+        assert_eq!(full[5] & 0x1f, tc.hours);
+        // 25/30 encodings are byte-identical to before the DF fix.
+        let tc30 = Timecode { fps: 30, ..tc };
+        assert_eq!(tc30.mtc_quarter_frame(7).unwrap(), 0x74);
+        assert_eq!((tc30.mtc_full_frame(0x7f).unwrap()[5] >> 5) & 0x03, 2);
+        let tc25 = Timecode { fps: 25, ..tc };
+        assert_eq!(tc25.mtc_quarter_frame(7).unwrap(), 0x72);
+        assert_eq!(tc25.mtc_full_frame(0x7f).unwrap()[5], 0x21);
     }
 }

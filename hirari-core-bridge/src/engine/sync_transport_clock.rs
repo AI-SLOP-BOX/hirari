@@ -391,7 +391,16 @@ impl MidiClockFollower {
     }
     pub fn stop(&mut self) {
         self.running = false;
-        self.locked = false;
+        // Drop timing/lock/pulse history (beat position is retained for
+        // Continue). Previously only `locked` cleared, so a later path
+        // that set `running` directly (MMC FastForward) resurrected the
+        // stale pulse count/smoothed interval and relocked instantly.
+        self.reset_timing();
+    }
+    /// Full reset to the default follower: no beat, tempo, lock, or
+    /// pulse history. Used on follower reconfiguration.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
     pub fn set_song_position_pointer(&mut self, lsb: u8, msb: u8) -> bool {
         if lsb > 0x7f || msb > 0x7f {
@@ -553,10 +562,12 @@ fn decode_mtc_full_frame(bytes: &[u8]) -> Option<Timecode> {
     {
         return None;
     }
+    // Code 3 is 29.97 drop-frame (fps=29), not pooled onto 30.
     let fps = match (bytes[5] >> 5) & 0x03 {
         0 => 24,
         1 => 25,
-        _ => 30,
+        2 => 30,
+        _ => 29,
     };
     let timecode = Timecode {
         hours: bytes[5] & 0x1f,
@@ -629,19 +640,27 @@ impl ExternalSyncFollower {
     }
 
     /// Mirrors `ExternalSyncController::select_source`/`configure`
-    /// semantics; any reconfiguration drops partial message assembly and
-    /// disabling stops the clock follower.
+    /// semantics and performs a FULL follower reset on every call:
+    /// any source/protocol/enabled change (and any re-application of
+    /// the same triple) drops partial message assembly, clock
+    /// timing/lock/pulse history and beat, controller beat/timecode,
+    /// the last assembled timecode, and the timecode lock (back to
+    /// `Idle`, inhibit cleared). Nothing from the previous protocol
+    /// can leak into the new one: relock always needs fresh pulses /
+    /// consecutive frames. Lock preferences are preserved.
     pub fn configure(&mut self, source: SyncSource, protocol: SyncProtocol, enabled: bool) {
         self.controller.select_source(source);
         self.controller.configure(protocol, enabled);
+        self.controller.reset();
+        self.clock.reset();
+        self.timecode_lock.reset();
         self.pending = ExternalSyncPending::None;
         self.sysex.clear();
         self.sysex_overflow = false;
         self.mtc.reset();
-        if !enabled {
-            self.clock.stop();
-            self.ticks = 0;
-        }
+        self.ticks = 0;
+        self.last_timecode = None;
+        self.last_timecode_us = None;
     }
 
     fn is_locked(&self) -> bool {
@@ -700,8 +719,10 @@ impl ExternalSyncFollower {
             }
             SyncProtocol::Mtc | SyncProtocol::Ltc => {
                 let timecode = self.last_timecode.or(self.controller.timecode)?;
-                let samples =
-                    timecode.frame_index() as f64 * sample_rate / f64::from(timecode.fps);
+                // DF-corrected index at the true 29.97 rate for fps=29;
+                // nominal index at `fps` otherwise (unchanged).
+                let samples = timecode.frame_index() as f64 * sample_rate
+                    / timecode.effective_frame_rate();
                 if !samples.is_finite() || samples < 0.0 {
                     return None;
                 }
@@ -975,8 +996,12 @@ impl ExternalSyncFollower {
                 self.controller.running = true;
                 self.controller.beat = (self.controller.beat + 4.0).min(f64::MAX);
                 if self.controller.protocol == SyncProtocol::MidiClock {
+                    // Seek, then enter via continue_playback(): it sets
+                    // running and resets timing/lock/pulses, so stale
+                    // pre-stop timing cannot relock on the next pulse.
+                    // (Setting clock.running directly resurrected it.)
                     self.clock.beat = self.controller.beat;
-                    self.clock.running = true;
+                    self.clock.continue_playback();
                 }
             }
             MmcCommand::Rewind => {
@@ -984,7 +1009,7 @@ impl ExternalSyncFollower {
                 self.controller.beat = (self.controller.beat - 4.0).max(0.0);
                 if self.controller.protocol == SyncProtocol::MidiClock {
                     self.clock.beat = self.controller.beat;
-                    self.clock.running = true;
+                    self.clock.continue_playback();
                 }
             }
         }
@@ -1042,6 +1067,66 @@ pub fn host_external_sync_snapshot() -> ExternalSyncSnapshot {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .snapshot()
+}
+
+/// Host-global [`ExternalSyncFollower::transport_position`]: locked
+/// external position for the engine poll, or `None` until the global
+/// follower is enabled, running, and locked (24 clock pulses, or the
+/// configured consecutive MTC frames). Delegates to the follower
+/// method on the locked global, so conversion math lives in exactly
+/// one place.
+pub fn host_transport_position(
+    sample_rate: f64,
+    current_bpm: f64,
+) -> Option<ExternalSyncTransportPosition> {
+    host_external_sync()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .transport_position(sample_rate, current_bpm)
+}
+
+/// Host-global [`ExternalSyncFollower::poll_timeout`]: expires a
+/// stale clock/timecode lock on the global follower. Returns true
+/// when the timeout dropped a running follower (engine playing
+/// should stop). Delegates to the follower method under the same
+/// lock as the rest of the host seam.
+pub fn host_poll_external_sync_timeout(now_us: u64) -> bool {
+    host_external_sync()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .poll_timeout(now_us)
+}
+
+/// Monotonic microseconds on the since-boot epoch the MIDI hosts use
+/// for feed timestamps (`CLOCK_MONOTONIC`), for timeout comparisons
+/// against `host_poll_external_sync_timeout` callers.
+pub fn host_monotonic_now_us() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut timespec = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut timespec) } == 0
+            && timespec.tv_sec >= 0
+            && timespec.tv_nsec >= 0
+        {
+            return (timespec.tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add((timespec.tv_nsec as u64) / 1_000);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0)
+    }
+    #[cfg(unix)]
+    {
+        0
+    }
 }
 
 pub fn reset_host_external_sync() {
@@ -1350,6 +1435,7 @@ mod external_sync_feed_tests {
 
     #[test]
     fn host_global_seam_feeds_and_resets() {
+        let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
         assert!(!host_external_sync_snapshot().enabled);
         feed_external_sync_from_host(&[0xfa], 0);
@@ -1364,5 +1450,320 @@ mod external_sync_feed_tests {
         assert!((snapshot.beat - 1.0).abs() < 1e-9);
         reset_host_external_sync();
         assert!(!host_external_sync_snapshot().enabled);
+    }
+
+    #[test]
+    fn host_wrappers_match_direct_follower_clock_position_and_timeout() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true);
+        let mut direct = clock_follower();
+        direct.feed(&[0xfa], 0);
+        feed_external_sync_from_host(&[0xfa], 0);
+        // Below the 24-pulse lock both report no position, identically.
+        for index in 1..=23u64 {
+            direct.feed(&[0xf8], index * 20_833);
+            feed_external_sync_from_host(&[0xf8], index * 20_833);
+        }
+        assert_eq!(
+            host_transport_position(48_000.0, 120.0),
+            direct.transport_position(48_000.0, 120.0)
+        );
+        assert!(host_transport_position(48_000.0, 120.0).is_none());
+        assert_eq!(host_external_sync_snapshot(), direct.snapshot());
+        direct.feed(&[0xf8], 24 * 20_833);
+        feed_external_sync_from_host(&[0xf8], 24 * 20_833);
+        for index in 25..=48u64 {
+            direct.feed(&[0xf8], index * 20_833);
+            feed_external_sync_from_host(&[0xf8], index * 20_833);
+        }
+        assert_eq!(
+            host_transport_position(48_000.0, 120.0),
+            direct.transport_position(48_000.0, 120.0)
+        );
+        assert_eq!(
+            host_transport_position(48_000.0, 120.0).unwrap().samples,
+            48_000
+        );
+        assert_eq!(host_external_sync_snapshot(), direct.snapshot());
+        // Invalid rates reject identically through both doors.
+        for (sample_rate, bpm) in [(0.0, 120.0), (48_000.0, 0.0), (f64::NAN, 120.0), (48_000.0, f64::NAN)] {
+            assert_eq!(
+                host_transport_position(sample_rate, bpm),
+                direct.transport_position(sample_rate, bpm),
+                "sample_rate={sample_rate} bpm={bpm}"
+            );
+            assert!(host_transport_position(sample_rate, bpm).is_none());
+        }
+        // Timeout transitions are identical: quiet inside the 2 s
+        // window, drops running/lock past it.
+        let last_us = 48 * 20_833;
+        assert_eq!(
+            host_poll_external_sync_timeout(last_us + 1_000_000),
+            direct.poll_timeout(last_us + 1_000_000)
+        );
+        assert!(!host_poll_external_sync_timeout(last_us + 1_000_000));
+        assert_eq!(
+            host_poll_external_sync_timeout(last_us + 3_000_000),
+            direct.poll_timeout(last_us + 3_000_000)
+        );
+        assert!(host_external_sync_snapshot().enabled);
+        assert!(!host_external_sync_snapshot().running);
+        assert!(!host_external_sync_snapshot().locked);
+        assert_eq!(host_transport_position(48_000.0, 120.0), None);
+        assert_eq!(host_external_sync_snapshot(), direct.snapshot());
+        reset_host_external_sync();
+    }
+
+    #[test]
+    fn host_poll_timeout_unlocks_stale_clock_lock_via_wrapper() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true);
+        feed_external_sync_from_host(&[0xfa], 0);
+        for index in 1..=24u64 {
+            feed_external_sync_from_host(&[0xf8], index * 20_833);
+        }
+        let locked = host_external_sync_snapshot();
+        assert!(locked.enabled && locked.running && locked.locked);
+        assert!(host_transport_position(48_000.0, 120.0).is_some());
+        let last_us = 24 * 20_833;
+        assert!(!host_poll_external_sync_timeout(last_us + 1_000_000));
+        assert!(host_external_sync_snapshot().locked);
+        assert!(host_poll_external_sync_timeout(last_us + 3_000_000));
+        let stale = host_external_sync_snapshot();
+        assert!(stale.enabled && !stale.running && !stale.locked, "{stale:?}");
+        assert_eq!(host_transport_position(48_000.0, 120.0), None);
+        // Already timed out: a second poll is a quiet no-op.
+        assert!(!host_poll_external_sync_timeout(last_us + 4_000_000));
+        reset_host_external_sync();
+    }
+
+    #[test]
+    fn host_wrappers_disabled_report_no_position_and_no_timeout() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        assert!(!host_external_sync_snapshot().enabled);
+        assert_eq!(host_transport_position(48_000.0, 120.0), None);
+        feed_external_sync_from_host(&[0xfa], 0);
+        for index in 1..=24u64 {
+            feed_external_sync_from_host(&[0xf8], index * 20_833);
+        }
+        assert_eq!(host_transport_position(48_000.0, 120.0), None);
+        assert!(!host_poll_external_sync_timeout(24 * 20_833 + 3_000_000));
+        let snapshot = host_external_sync_snapshot();
+        assert!(!snapshot.enabled && !snapshot.running && !snapshot.locked);
+        assert_eq!(snapshot.beat, 0.0);
+    }
+
+    #[test]
+    fn host_wrappers_match_direct_follower_mtc_position_and_timeout() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::Mtc, true);
+        // The host seam configures with default timecode preferences
+        // (30 fps project, 16-frame lock), matching a default direct
+        // follower.
+        let mut direct = ExternalSyncFollower::new(SyncSource::MidiPort(1), SyncProtocol::Mtc, true);
+        let mut last_completed_us = 0u64;
+        for frame in 0..16u8 {
+            let tc = Timecode {
+                hours: 0,
+                minutes: 0,
+                seconds: 0,
+                frames: frame,
+                fps: 30,
+            };
+            let start_us = u64::from(frame) * 33_333;
+            feed_mtc_tc(&mut direct, tc, start_us);
+            for part in 0..8u8 {
+                let data = tc.mtc_quarter_frame(part).unwrap();
+                feed_external_sync_from_host(&[0xf1, data], start_us + u64::from(part) * 1_000);
+            }
+            last_completed_us = start_us + 7_000;
+            assert_eq!(
+                host_transport_position(48_000.0, 120.0),
+                direct.transport_position(48_000.0, 120.0),
+                "frame {frame}"
+            );
+        }
+        let snapshot = host_external_sync_snapshot();
+        assert!(snapshot.enabled && snapshot.running && snapshot.locked, "{snapshot:?}");
+        assert_eq!(snapshot.source, SyncSource::MidiPort(1));
+        assert_eq!(snapshot.protocol, SyncProtocol::Mtc);
+        assert_eq!(snapshot.timecode.unwrap().frames, 15);
+        assert_eq!(snapshot.bpm, None);
+        assert_eq!(
+            host_transport_position(48_000.0, 120.0),
+            direct.transport_position(48_000.0, 120.0)
+        );
+        assert_eq!(host_transport_position(48_000.0, 120.0).unwrap().samples, 24_000);
+        assert_eq!(snapshot, direct.snapshot());
+        // MTC dropout through the wrapper mirrors the direct follower.
+        assert_eq!(
+            host_poll_external_sync_timeout(last_completed_us + 1_000_000),
+            direct.poll_timeout(last_completed_us + 1_000_000)
+        );
+        assert!(!host_poll_external_sync_timeout(last_completed_us + 1_000_000));
+        assert_eq!(
+            host_poll_external_sync_timeout(last_completed_us + 3_000_000),
+            direct.poll_timeout(last_completed_us + 3_000_000)
+        );
+        let dropped = host_external_sync_snapshot();
+        assert!(!dropped.running && !dropped.locked, "{dropped:?}");
+        assert_eq!(host_transport_position(48_000.0, 120.0), None);
+        reset_host_external_sync();
+    }
+
+    #[test]
+    fn protocol_switch_clears_stale_clock_and_timecode_state() {
+        let mut follower = clock_follower();
+        follower.feed(&[0xfa], 0);
+        for index in 1..=48u64 {
+            follower.feed(&[0xf8], index * 20_833);
+        }
+        let locked = follower.snapshot();
+        assert!(locked.locked && locked.running);
+        assert!((locked.beat - 2.0).abs() < 1e-9 && locked.bpm.is_some());
+        assert_eq!(locked.clock_ticks, 48);
+        // MidiClock -> MTC: no stale beat/bpm/lock/timecode survives.
+        follower.configure(SyncSource::MidiPort(1), SyncProtocol::Mtc, true);
+        let switched = follower.snapshot();
+        assert_eq!(switched.protocol, SyncProtocol::Mtc);
+        assert!(switched.enabled && !switched.running && !switched.locked);
+        assert_eq!(switched.beat, 0.0);
+        assert_eq!(switched.bpm, None);
+        assert_eq!(switched.timecode, None);
+        assert_eq!(switched.clock_ticks, 0);
+        assert!(follower.transport_position(48_000.0, 120.0).is_none());
+        // Assemble an MTC timecode, then switch back: it is cleared too.
+        let tc = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 30,
+        };
+        feed_mtc_tc(&mut follower, tc, 2_000_000);
+        assert_eq!(follower.snapshot().timecode, Some(tc));
+        follower.configure(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true);
+        let back = follower.snapshot();
+        assert_eq!(back.timecode, None);
+        assert_eq!(back.beat, 0.0);
+        assert!(!back.running && !back.locked && back.bpm.is_none());
+        // Relock requires 24 fresh pulses at the old tempo, not fewer.
+        follower.feed(&[0xfa], 3_000_000);
+        for index in 1..=23u64 {
+            follower.feed(&[0xf8], 3_000_000 + index * 20_833);
+        }
+        assert!(!follower.snapshot().locked, "23 fresh pulses must not relock");
+        assert!(follower.transport_position(48_000.0, 120.0).is_none());
+        follower.feed(&[0xf8], 3_000_000 + 24 * 20_833);
+        assert!(follower.snapshot().locked);
+        // A source-only switch is a reconfiguration and resets as well.
+        follower.configure(SyncSource::MidiPort(2), SyncProtocol::MidiClock, true);
+        let source_switched = follower.snapshot();
+        assert_eq!(source_switched.source, SyncSource::MidiPort(2));
+        assert!(!source_switched.running && !source_switched.locked);
+        assert_eq!(source_switched.beat, 0.0);
+        assert_eq!(source_switched.bpm, None);
+    }
+
+    #[test]
+    fn mmc_fast_forward_after_stop_does_not_resurrect_stale_timing() {
+        let mut follower = clock_follower();
+        follower.feed(&[0xfa], 0);
+        for index in 1..=48u64 {
+            follower.feed(&[0xf8], index * 20_833);
+        }
+        assert!(follower.snapshot().locked);
+        let last_us = 48 * 20_833;
+        let stop = encode_mmc(0x7f, MmcCommand::Stop).unwrap();
+        follower.feed(&stop, last_us + 20_833);
+        let stopped = follower.snapshot();
+        assert!(!stopped.running && !stopped.locked && stopped.bpm.is_none());
+        // FastForward <2 s after the pre-stop pulses: the old code set
+        // clock.running directly and relocked on the very next pulse.
+        let ff = encode_mmc(0x7f, MmcCommand::FastForward).unwrap();
+        follower.feed(&ff, last_us + 41_666);
+        let forwarded = follower.snapshot();
+        assert!(forwarded.running && !forwarded.locked);
+        assert_eq!(forwarded.bpm, None);
+        assert!((forwarded.beat - 6.0).abs() < 1e-9, "beat {}", forwarded.beat);
+        follower.feed(&[0xf8], last_us + 62_499);
+        assert!(!follower.snapshot().locked, "first post-FF pulse must not relock");
+        for tick in 2..=23u64 {
+            follower.feed(&[0xf8], last_us + 41_666 + tick * 20_833);
+        }
+        assert!(!follower.snapshot().locked, "23 fresh pulses must not relock");
+        follower.feed(&[0xf8], last_us + 41_666 + 24 * 20_833);
+        assert!(follower.snapshot().locked);
+        // MMC Play after Stop likewise goes through continue_playback:
+        // timing resets, so one tick cannot relock either.
+        follower.feed(&stop, last_us + 1_000_000);
+        let play = encode_mmc(0x7f, MmcCommand::Play).unwrap();
+        follower.feed(&play, last_us + 1_020_833);
+        assert!(!follower.snapshot().locked && follower.snapshot().bpm.is_none());
+        follower.feed(&[0xf8], last_us + 1_041_666);
+        assert!(!follower.snapshot().locked);
+    }
+
+    #[test]
+    fn drop_frame_stream_stays_locked_across_minute_boundary() {
+        // project_fps=29 must match decoded DF frames (fps=29).
+        let mut follower = ExternalSyncFollower::from_settings(&mtc_settings(29, 3)).unwrap();
+        let labels: [(u8, u8, u8); 5] = [
+            (0, 59, 27),
+            (0, 59, 28),
+            (0, 59, 29),
+            (1, 0, 2),
+            (1, 0, 3),
+        ];
+        let mut boundary_position: Option<u64> = None;
+        for (index, (minutes, seconds, frames)) in labels.iter().enumerate() {
+            let tc = Timecode {
+                hours: 0,
+                minutes: *minutes,
+                seconds: *seconds,
+                frames: *frames,
+                fps: 29,
+            };
+            feed_mtc_tc(&mut follower, tc, index as u64 * 40_000);
+            let snapshot = follower.snapshot();
+            assert_eq!(snapshot.timecode, Some(tc), "frame {index}");
+            if index >= 2 {
+                assert!(snapshot.locked && snapshot.running, "frame {index}: {snapshot:?}");
+            } else {
+                assert!(!snapshot.locked, "frame {index} below 3-frame lock");
+            }
+            if index == 2 {
+                boundary_position = Some(
+                    follower
+                        .transport_position(48_000.0, 120.0)
+                        .unwrap()
+                        .samples,
+                );
+            }
+            if index == 3 {
+                let after = follower.transport_position(48_000.0, 120.0).unwrap();
+                let delta = after.samples - boundary_position.unwrap();
+                // One real 29.97 frame at 48 kHz = 1601.6 samples, not the
+                // nominal 3-label jump (~4805 samples at 29.97).
+                assert!((1600..=1603).contains(&delta), "position delta {delta}");
+                assert_eq!(after.timecode, Some(tc));
+            }
+        }
+        // Full-frame DF round-trips through the SysEx decoder as fps=29.
+        let tc = Timecode {
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            frames: 2,
+            fps: 29,
+        };
+        assert_eq!(
+            decode_mtc_full_frame(&tc.mtc_full_frame(0x7f).unwrap()),
+            Some(tc)
+        );
     }
 }
