@@ -995,32 +995,69 @@ pub unsafe extern "C" fn hirari_core_midi_send_message(
     send_message_bytes(unique_id, bytes)
 }
 
-#[no_mangle]
-pub extern "C" fn hirari_core_midi_start_input() -> bool {
-    let mut state = lock_input();
+/// Retires the stored event thread when it has already finished (it
+/// exited at once, e.g. `my_client < 0` in `event_thread`, or it
+/// panicked), following the `poll_project_load` precedent of checking
+/// `is_finished` before trusting the stored handle. Joining is safe
+/// under the input lock here: a finished thread no longer touches the
+/// state, so the join returns immediately instead of deadlocking on
+/// `push_event`. Returns true when a finished thread was retired; a
+/// still-running thread is left untouched.
+fn retire_finished_input_thread(state: &mut MidiInputState) -> bool {
+    let finished = state
+        .thread
+        .as_ref()
+        .is_some_and(|thread| thread.is_finished());
+    if !finished {
+        return false;
+    }
+    if let Some(stop) = state.stop.take() {
+        stop.store(true, Ordering::Release);
+    }
+    if let Some(thread) = state.thread.take() {
+        let _ = thread.join();
+    }
+    true
+}
+
+/// The start state machine behind `hirari_core_midi_start_input`, with
+/// the spawn step injected so tests can drive it without ALSA: retire a
+/// finished thread, report success without respawning when one is still
+/// running, otherwise spawn and store the new thread. The queue is
+/// never cleared here (only `stop_input` clears it).
+fn start_input_locked<F>(state: &mut MidiInputState, spawn: F) -> bool
+where
+    F: FnOnce() -> Option<(JoinHandle<()>, Arc<AtomicBool>)>,
+{
+    retire_finished_input_thread(state);
     if state.thread.is_some() {
         return true;
     }
-    let Ok(api) = api() else {
-        return false;
-    };
-    let Some((handle, port)) = open_seq(api) else {
-        return false;
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop.clone();
-    let owned = OwnedSeq { api, handle };
-    match std::thread::Builder::new()
-        .name("hirari-alsa-midi".to_owned())
-        .spawn(move || event_thread(owned, port, thread_stop))
-    {
-        Ok(thread) => {
+    match spawn() {
+        Some((thread, stop)) => {
             state.thread = Some(thread);
             state.stop = Some(stop);
             true
         }
-        Err(_) => false,
+        None => false,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn hirari_core_midi_start_input() -> bool {
+    let mut state = lock_input();
+    start_input_locked(&mut state, || {
+        let api = api().ok()?;
+        let (handle, port) = open_seq(api)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let owned = OwnedSeq { api, handle };
+        std::thread::Builder::new()
+            .name("hirari-alsa-midi".to_owned())
+            .spawn(move || event_thread(owned, port, thread_stop))
+            .ok()
+            .map(|thread| (thread, stop))
+    })
 }
 
 #[no_mangle]
@@ -1480,5 +1517,166 @@ mod tests {
             broadcast,
             &[0xf0, 0x7f, 0x7f, 0x06, 0x02, 0xf7]
         ));
+    }
+
+    fn wait_thread_finished(state: &MidiInputState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !state
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stored thread never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn local_input_state(thread: JoinHandle<()>) -> MidiInputState {
+        MidiInputState {
+            queue: VecDeque::new(),
+            thread: Some(thread),
+            stop: Some(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    /// A stub event thread that runs until `release` is set, so tests can
+    /// keep a "running" thread (or a respawned one) alive deterministically.
+    fn stub_thread(
+        release: Arc<AtomicBool>,
+    ) -> (JoinHandle<()>, Arc<AtomicBool>) {
+        let thread = std::thread::spawn(move || {
+            while !release.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        (thread, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn release_and_join(state: &mut MidiInputState, release: &AtomicBool) {
+        release.store(true, Ordering::Release);
+        if let Some(thread) = state.thread.take() {
+            let _ = thread.join();
+        }
+        state.stop.take();
+    }
+
+    #[test]
+    fn finished_thread_is_retired_and_start_respawns() {
+        let mut state = local_input_state(std::thread::spawn(|| {}));
+        let finished_id = state.thread.as_ref().unwrap().thread().id();
+        push_bounded(
+            &mut state.queue,
+            &AtomicU64::new(0),
+            event(258, 1_000, &[0x90, 0x3c, 0x5a]),
+        );
+        wait_thread_finished(&state);
+
+        let release = Arc::new(AtomicBool::new(false));
+        let release_in_spawn = Arc::clone(&release);
+        let spawns = Arc::new(AtomicU64::new(0));
+        let spawns_in_spawn = Arc::clone(&spawns);
+        assert!(start_input_locked(&mut state, move || {
+            spawns_in_spawn.fetch_add(1, Ordering::SeqCst);
+            Some(stub_thread(release_in_spawn))
+        }));
+
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "start must respawn once");
+        let respawned_id = state.thread.as_ref().unwrap().thread().id();
+        assert_ne!(respawned_id, finished_id, "finished thread was kept");
+        assert!(state.stop.is_some());
+        // Starting never clears the queue (only stop does).
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(
+            poll_json_from_queue(&mut state.queue),
+            "[{\"source_unique_id\":258,\"host_time\":1000,\"data_hex\":\"903c5a\"}]"
+        );
+        release_and_join(&mut state, &release);
+    }
+
+    #[test]
+    fn panicked_thread_is_retired_and_a_failed_respawn_does_not_stick() {
+        let mut state = local_input_state(std::thread::spawn(|| panic!("event thread died")));
+        wait_thread_finished(&state);
+
+        // The respawn attempt fails (no ALSA on this machine, say): the
+        // finished thread must still be gone so the next start retries
+        // instead of reporting the dead thread as running forever.
+        assert!(!start_input_locked(&mut state, || None));
+        assert!(state.thread.is_none());
+        assert!(state.stop.is_none());
+
+        let release = Arc::new(AtomicBool::new(false));
+        let release_in_spawn = Arc::clone(&release);
+        assert!(start_input_locked(&mut state, move || {
+            Some(stub_thread(release_in_spawn))
+        }));
+        assert!(state.thread.is_some());
+        release_and_join(&mut state, &release);
+    }
+
+    #[test]
+    fn running_thread_is_kept_and_start_does_not_respawn() {
+        let release = Arc::new(AtomicBool::new(false));
+        let (thread, stop) = stub_thread(Arc::clone(&release));
+        let running_id = thread.thread().id();
+        let mut state = MidiInputState {
+            queue: VecDeque::new(),
+            thread: Some(thread),
+            stop: Some(stop),
+        };
+
+        let spawns = Arc::new(AtomicU64::new(0));
+        let spawns_in_spawn = Arc::clone(&spawns);
+        assert!(start_input_locked(&mut state, move || {
+            spawns_in_spawn.fetch_add(1, Ordering::SeqCst);
+            None
+        }));
+        assert_eq!(spawns.load(Ordering::SeqCst), 0, "running thread must be kept");
+        assert_eq!(
+            state.thread.as_ref().unwrap().thread().id(),
+            running_id
+        );
+        release_and_join(&mut state, &release);
+    }
+
+    #[test]
+    fn start_input_retires_an_injected_finished_thread() {
+        // The entry-point regression: a stored finished handle must never
+        // make start_input report success with MIDI input dead. With no
+        // sequencer available the start fails, but the stale handle is
+        // cleared so a later start can respawn.
+        let finished = std::thread::spawn(|| {});
+        let finished_id = finished.thread().id();
+        while !finished.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        {
+            let mut state = lock_input();
+            state.queue.clear();
+            state.thread = Some(finished);
+            state.stop = Some(Arc::new(AtomicBool::new(false)));
+        }
+
+        let started = hirari_core_midi_start_input();
+        let stored_id = {
+            let state = lock_input();
+            state.thread.as_ref().map(|thread| thread.thread().id())
+        };
+        if started {
+            assert_ne!(
+                stored_id,
+                Some(finished_id),
+                "start reported success for the already-finished thread"
+            );
+        } else {
+            assert_eq!(
+                stored_id, None,
+                "failed start must clear the finished thread so a retry can respawn"
+            );
+        }
+        hirari_core_midi_stop_input();
     }
 }

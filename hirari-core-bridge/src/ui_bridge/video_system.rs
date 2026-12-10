@@ -6,6 +6,19 @@ pub struct VideoOrchestrator {
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// How long the dispatcher waits for one decode before abandoning it.
+/// AVFoundation's own reply deadline is 2s, so 3s leaves healthy-but-slow
+/// decodes room to publish while a decode wedged inside the framework
+/// (which generation bumps cannot interrupt) stops blocking the preview.
+const DECODE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Poll slice for the dispatcher's timed wait: stopping and generation
+/// bumps are observed at this cadence instead of only at the deadline,
+/// so a reload abandons a stalled decode promptly and `Drop` joining
+/// the dispatcher never waits out the full timeout.
+const DECODE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 use crate::video_native::{AvFoundationSource, FrameSource};
 
@@ -27,6 +40,7 @@ struct VideoRuntimeShared {
     state: Mutex<VideoFrameState>,
     wake: Condvar,
     source: Arc<dyn FrameSource>,
+    decode_timeout: Duration,
 }
 
 /// The frame cache plus the single worker allowed to call the frame source.
@@ -37,6 +51,10 @@ pub struct VideoRuntime {
 
 impl VideoRuntime {
     fn new(source: Arc<dyn FrameSource>) -> Option<Self> {
+        Self::new_with_decode_timeout(source, DECODE_TIMEOUT)
+    }
+
+    fn new_with_decode_timeout(source: Arc<dyn FrameSource>, decode_timeout: Duration) -> Option<Self> {
         let shared = Arc::new(VideoRuntimeShared {
             state: Mutex::new(VideoFrameState {
                 fps: 24.0,
@@ -44,6 +62,7 @@ impl VideoRuntime {
             }),
             wake: Condvar::new(),
             source,
+            decode_timeout,
         });
         let worker_state = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -128,12 +147,24 @@ impl Drop for VideoRuntime {
             state.pending_seconds = None;
         }
         self.shared.wake.notify_one();
+        // Joining the dispatcher is bounded even when a decode is wedged:
+        // it polls `stopping` during its timed wait and abandons the
+        // decode instead of blocking inside it. An abandoned per-decode
+        // thread is detached and may outlive the runtime; its late result
+        // lands in a dropped channel and is discarded.
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
+/// Dispatcher loop: takes the newest pending request (coalescing bursts
+/// the way the single-worker loop did) and runs each decode on a fresh
+/// per-decode thread, mirroring `preview_audio_runtime::queue_decode`.
+/// The dispatcher waits with a timeout and abandons the decode on
+/// timeout, on a generation bump, or on stopping — dropping the receiver
+/// discards the late result — so a decode wedged inside AVFoundation
+/// cannot freeze the preview for every later frame.
 fn video_worker_loop(shared: Arc<VideoRuntimeShared>) {
     loop {
         let (seconds, generation) = {
@@ -145,7 +176,39 @@ fn video_worker_loop(shared: Arc<VideoRuntimeShared>) {
             (state.pending_seconds.take().unwrap(), state.generation)
         };
 
-        let Some(frame) = shared.source.decode(seconds, generation) else { continue };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let decode_source = Arc::clone(&shared.source);
+        let spawned = thread::Builder::new()
+            .name("hirari-video-decode".into())
+            .spawn(move || {
+                let frame = decode_source.decode(seconds, generation);
+                let _ = sender.send(frame);
+            });
+        if spawned.is_err() { continue; }
+
+        // Timed wait in poll slices so stopping / generation bumps are
+        // observed promptly, not only at the deadline. `None` (outer)
+        // means abandoned: timeout, generation change, stopping, or a
+        // disconnected (panicked) decode thread.
+        let deadline = Instant::now() + shared.decode_timeout;
+        let received = loop {
+            {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.stopping || state.generation != generation {
+                    break None;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline { break None; }
+            let slice = (deadline - now).min(DECODE_POLL_INTERVAL);
+            match receiver.recv_timeout(slice) {
+                Ok(frame) => break Some(frame),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        drop(receiver);
+        let Some(Some(frame)) = received else { continue };
 
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopping && state.has_video && state.generation == generation {
@@ -346,8 +409,12 @@ mod tests {
         }
     }
 
-    fn wait_until<F: FnMut() -> bool>(mut predicate: F) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+    fn wait_until<F: FnMut() -> bool>(predicate: F) -> bool {
+        wait_until_within(predicate, Duration::from_secs(2))
+    }
+
+    fn wait_until_within<F: FnMut() -> bool>(mut predicate: F, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         loop {
             if predicate() { return true; }
             if Instant::now() >= deadline { return false; }
@@ -366,6 +433,22 @@ mod tests {
     fn runtime_with(source: &Arc<ScriptedSource>, duration: f64, fps: f64) -> VideoRuntime {
         source.with_metadata(duration, fps);
         let runtime = VideoRuntime::new(Arc::clone(source) as Arc<dyn FrameSource>).unwrap();
+        assert!(runtime.load("clip.mp4"));
+        runtime
+    }
+
+    fn runtime_with_timeout(
+        source: &Arc<ScriptedSource>,
+        duration: f64,
+        fps: f64,
+        decode_timeout: Duration,
+    ) -> VideoRuntime {
+        source.with_metadata(duration, fps);
+        let runtime = VideoRuntime::new_with_decode_timeout(
+            Arc::clone(source) as Arc<dyn FrameSource>,
+            decode_timeout,
+        )
+        .unwrap();
         assert!(runtime.load("clip.mp4"));
         runtime
     }
@@ -427,6 +510,122 @@ mod tests {
         assert!(wait_until(|| source.completed.load(Ordering::SeqCst) == 1));
         assert_eq!(runtime.revision(), 0);
         assert!(runtime.frame_packet().is_empty());
+    }
+
+    #[test]
+    fn stalled_decode_times_out_and_the_next_request_is_dispatched() {
+        let source = Arc::new(ScriptedSource::default());
+        // Short decode timeout so abandonment is observable quickly; the
+        // production runtime uses DECODE_TIMEOUT.
+        let runtime = runtime_with_timeout(
+            &source,
+            10.0,
+            25.0,
+            Duration::from_millis(300),
+        );
+        source.stall.store(true, Ordering::SeqCst);
+
+        assert!(runtime.request_frame(1.0));
+        assert!(source.await_request((1.0, 1)));
+        assert!(runtime.request_frame(2.0));
+
+        // The stall flag is still set, so neither decode can complete:
+        // the second request can only be dispatched once the dispatcher
+        // abandons the wedged first decode at its timeout. (The old
+        // single sequential worker never dispatched it.)
+        assert!(
+            wait_until_within(
+                || source.requests.lock().unwrap().contains(&(2.0, 1)),
+                Duration::from_secs(3),
+            ),
+            "stalled decode was never abandoned"
+        );
+
+        // Both wedged decode threads will pop one identical frame each
+        // once unstalled; only the second decode's receiver is still
+        // attached, so exactly one frame must publish.
+        source.queue(frame(2, 1, 7));
+        source.queue(frame(2, 1, 7));
+        source.stall.store(false, Ordering::SeqCst);
+
+        assert!(wait_until(|| runtime.revision() == 1));
+        let packet = runtime.frame_packet();
+        assert_eq!(&packet[..8], &[2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(packet[8..], vec![7u8; 8]);
+        assert!(wait_until(|| source.completed.load(Ordering::SeqCst) == 2));
+        assert_eq!(runtime.revision(), 1, "abandoned decode must not publish");
+    }
+
+    #[test]
+    fn a_new_generation_completes_after_a_stalled_decode_is_abandoned() {
+        let source = Arc::new(ScriptedSource::default());
+        let runtime = runtime_with_timeout(
+            &source,
+            4.0,
+            24.0,
+            Duration::from_millis(300),
+        );
+        source.stall.store(true, Ordering::SeqCst);
+
+        assert!(runtime.request_frame(1.0));
+        assert!(source.await_request((1.0, 1)));
+
+        // Reload while the first decode is still wedged on the stall
+        // flag: the generation bump plus the timed wait must free the
+        // dispatcher instead of letting the wedged decode block it.
+        source.with_metadata(8.0, 30.0);
+        assert!(runtime.load("other.mp4"));
+        assert!(runtime.request_frame(2.0));
+        assert!(
+            wait_until_within(
+                || source.requests.lock().unwrap().contains(&(2.0, 2)),
+                Duration::from_secs(3),
+            ),
+            "new generation was never dispatched behind the stalled decode"
+        );
+
+        // Identical frames for both decode threads: whichever pops
+        // first, the abandoned generation's frame is discarded and the
+        // new generation's publishes exactly once.
+        source.queue(frame(2, 1, 9));
+        source.queue(frame(2, 1, 9));
+        source.stall.store(false, Ordering::SeqCst);
+
+        assert!(wait_until(|| runtime.revision() == 1));
+        let packet = runtime.frame_packet();
+        assert_eq!(&packet[..8], &[2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(packet[8..], vec![9u8; 8]);
+        assert!(wait_until(|| source.completed.load(Ordering::SeqCst) == 2));
+        assert_eq!(runtime.revision(), 1);
+    }
+
+    #[test]
+    fn drop_does_not_wait_for_a_wedged_decode() {
+        let source = Arc::new(ScriptedSource::default());
+        let runtime = runtime_with_timeout(
+            &source,
+            4.0,
+            24.0,
+            Duration::from_millis(300),
+        );
+        source.stall.store(true, Ordering::SeqCst);
+        assert!(runtime.request_frame(1.0));
+        assert!(source.await_request((1.0, 1)));
+
+        // The decode thread is still wedged on the stall flag when the
+        // runtime is dropped: Drop joins only the dispatcher, which
+        // abandons the decode on its poll slice instead of joining it.
+        let started = Instant::now();
+        drop(runtime);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "drop waited on the wedged decode for {elapsed:?}"
+        );
+
+        // Release the abandoned thread so it exits instead of leaking.
+        source.stall.store(false, Ordering::SeqCst);
+        assert!(wait_until(|| source.completed.load(Ordering::SeqCst) == 1));
     }
 
     #[test]
