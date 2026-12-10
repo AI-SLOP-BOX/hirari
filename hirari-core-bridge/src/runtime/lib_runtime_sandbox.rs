@@ -243,19 +243,30 @@ impl HirariCore {
         let catalog = crate::plugin_catalog::scan();
         let mut hash_candidates: Vec<String> = Vec::new();
         if !entry.binary_hash.is_empty() {
-            hash_candidates = catalog
-                .iter()
-                .filter(|plugin| plugin.binary_hash == entry.binary_hash && !plugin.quarantined)
-                .map(|plugin| plugin.path.clone())
-                .collect();
-            if crate::plugin_catalog::binary_hash_for_path(&entry.stored_path).as_deref()
-                == Some(entry.binary_hash.as_str())
-                && !hash_candidates.contains(&entry.stored_path)
-            {
-                hash_candidates.push(entry.stored_path.clone());
-            }
-            hash_candidates.sort();
-            hash_candidates.dedup();
+            // The stored-path candidate gets the same quarantine gate as a
+            // catalog row (round-19 C-R1): pushing it unchecked when its
+            // current hash matches would resurrect a quarantined binary
+            // that the catalog filter just excluded. The store is keyed by
+            // binary hash, so `is_quarantined_hash` decides by the stored
+            // hash identity even when the stored path is cross-OS or
+            // unscanned; `is_quarantined_path` recomputes the canonical
+            // binary identity from the concrete path as defence in depth
+            // (it returns false for a non-existent path, but then the
+            // hash-match check below is false too, so the candidate is
+            // never pushed from a path that cannot be checked).
+            let stored_path_quarantined =
+                crate::plugin_catalog::is_quarantined_hash(&entry.binary_hash)
+                    || crate::plugin_catalog::is_quarantined_path(&entry.stored_path);
+            let stored_path_hash_matches =
+                crate::plugin_catalog::binary_hash_for_path(&entry.stored_path).as_deref()
+                    == Some(entry.binary_hash.as_str());
+            hash_candidates = hash_relink_candidate_paths(
+                &catalog,
+                &entry.stored_path,
+                &entry.binary_hash,
+                stored_path_hash_matches,
+                stored_path_quarantined,
+            );
         }
         let (candidate, match_kind, candidate_binary_hash) = match hash_candidates.len() {
             1 => (
@@ -318,13 +329,13 @@ impl HirariCore {
         if !self.add_sandboxed_plugin(track_id, &candidate) {
             // Best effort: put the placeholder back where it was so a failed
             // relink never costs the user the slot.
-            let restored = self.add_sandboxed_plugin_silent(track_id, &entry.placeholder_path);
-            if restored {
-                let back_index = plugin_chain_count(host, track_id);
-                if back_index > slot + 1 && self.move_plugin(track_id, back_index - 1, slot) {
-                    let _ = self.set_plugin_bypass(track_id, slot, true);
-                }
-            }
+            let restored = restore_missing_placeholder_at_slot(
+                self,
+                host,
+                track_id,
+                slot,
+                &entry.placeholder_path,
+            );
             return serde_json::json!({
                 "ok": false,
                 "code": "relink_insert_failed",
@@ -334,11 +345,30 @@ impl HirariCore {
                 "new_binary_hash": candidate_binary_hash,
                 "match_kind": match_kind,
                 "placeholder_restored": restored,
+                "placeholder_intact": restored,
             })
             .to_string();
         }
         let new_index = plugin_chain_count(host, track_id).saturating_sub(1);
         if new_index != slot && !self.move_plugin(track_id, new_index, slot) {
+            // The candidate is in (at the end) but could not be moved to
+            // the slot. Leaving it there would mutate the graph, strand
+            // the missing-placeholder registry entry (its slot no longer
+            // holds the placeholder) and contradict "refusals leave the
+            // placeholder intact". Restore instead: remove the candidate
+            // from where it sits, then re-append the placeholder and
+            // move it back to the slot. The registry entry is retained
+            // either way (only a successful relink consumes it), so the
+            // stored identity/state survive; `placeholder_intact` is
+            // false only when this restore also fails.
+            let restored = self.remove_plugin(track_id, new_index)
+                && restore_missing_placeholder_at_slot(
+                    self,
+                    host,
+                    track_id,
+                    slot,
+                    &entry.placeholder_path,
+                );
             return serde_json::json!({
                 "ok": false,
                 "code": "relink_move_failed",
@@ -347,6 +377,8 @@ impl HirariCore {
                 "new_path": candidate,
                 "new_binary_hash": candidate_binary_hash,
                 "match_kind": match_kind,
+                "placeholder_restored": restored,
+                "placeholder_intact": restored,
             })
             .to_string();
         }
@@ -481,24 +513,7 @@ impl HirariCore {
             if succeeded {
                 relinked += 1;
             }
-            let previous_path = value
-                .get("previous_path")
-                .or_else(|| value.get("path"))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            results.push(serde_json::json!({
-                "track_id": track_id,
-                "slot": slot,
-                "ok": succeeded,
-                "code": code,
-                "match_kind": value.get("match_kind").cloned().unwrap_or(serde_json::Value::Null),
-                "previous_path": previous_path,
-                "new_path": value.get("new_path").cloned().unwrap_or(serde_json::Value::Null),
-                "new_binary_hash": value.get("new_binary_hash").cloned().unwrap_or(serde_json::Value::Null),
-                "matches": value.get("matches").cloned().unwrap_or(serde_json::json!(0)),
-                "candidate_paths": value.get("candidate_paths").cloned().unwrap_or(serde_json::json!([])),
-                "state_applied": value.get("state_applied").cloned().unwrap_or(serde_json::Value::Null),
-            }));
+            results.push(relink_all_result_entry(track_id, slot, succeeded, &value));
         }
         let total = results.len();
         let refused = total - relinked;
@@ -827,6 +842,150 @@ impl HirariCore {
 fn plugin_chain_count(host: *mut std::ffi::c_void, track_id: u32) -> u32 {
     crate::track_session::TrackSession::open(host, track_id).map_or(0, |session| unsafe {
         crate::effect_chain_host::hirari_effect_chain_count(session.chain())
+    })
+}
+
+/// Sorted, deduplicated exact-hash relink candidates: every non-quarantined
+/// catalog row whose `binary_hash` equals `stored_hash`, plus the stored
+/// path itself when the binary currently at that path hashes to
+/// `stored_hash` (`stored_path_hash_matches`, computed by the caller via
+/// the shared `binary_hash_for_path`) and is not quarantined
+/// (`stored_path_quarantined` — the caller folds the catalog quarantine
+/// store's hash check and path check into this one flag; see the call
+/// site). The stored path receives exactly the catalog rows' quarantine
+/// gate: a quarantined binary at the stored path is never a candidate,
+/// even though its hash matches (round-19 C-R1). An empty `stored_hash`
+/// yields no candidates (the caller then falls through to the portable
+/// stage), matching the pre-existing guard.
+fn hash_relink_candidate_paths(
+    catalog: &[crate::plugin_catalog::InstalledPlugin],
+    stored_path: &str,
+    stored_hash: &str,
+    stored_path_hash_matches: bool,
+    stored_path_quarantined: bool,
+) -> Vec<String> {
+    if stored_hash.is_empty() {
+        return Vec::new();
+    }
+    let mut paths: Vec<String> = catalog
+        .iter()
+        .filter(|plugin| plugin.binary_hash == stored_hash && !plugin.quarantined)
+        .map(|plugin| plugin.path.clone())
+        .collect();
+    if stored_path_hash_matches
+        && !stored_path_quarantined
+        && !paths.iter().any(|path| path == stored_path)
+    {
+        paths.push(stored_path.to_owned());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// The move that returns a just-appended placeholder to `slot`, or `None`
+/// when no move may (or need) run. `count_after_append` is the chain
+/// length after the append, so the placeholder sits at index
+/// `count_after_append - 1` (append semantics of
+/// `add_sandboxed_plugin_silent`). A move is required exactly when that
+/// index differs from `slot`:
+///
+/// - second-from-last slot: appended index is `slot + 1`, so the move
+///   `(slot + 1, slot)` must run;
+/// - last slot: appended index already equals `slot`, no move runs —
+///   the engine rejects `move_plugin(x, x)` outright
+///   (`hirari_plugin_edit_move` returns false for `from == to`), so a
+///   `count >= slot + 1` guard would attempt that rejected move and
+///   still skip the bypass restore; `appended != slot` is the exact
+///   condition `move_plugin(from, to)` (remove-then-insert) is both
+///   defined and needed for.
+///
+/// Round-19 C-R2: the previous guard compared the *count* with
+/// `> slot + 1` and reported `placeholder_restored: true` on append
+/// success alone. That skipped the bypass restore in the last-slot
+/// case and, worse, reported a restored placeholder when the move
+/// itself failed — leaving the placeholder at the end of the chain,
+/// filtered out of `missing_plugins_json`, and un-retryable
+/// (`relink_placeholder_not_at_slot`).
+fn placeholder_restore_move(count_after_append: u32, slot: u32) -> Option<(u32, u32)> {
+    let appended_index = count_after_append.checked_sub(1)?;
+    (appended_index != slot).then_some((appended_index, slot))
+}
+
+/// Re-appends a missing placeholder (silently, as the loader does) and
+/// returns it to `slot`, re-applying the forced bypass the loader gave
+/// it. Returns `true` only when the placeholder is verified back at the
+/// slot afterwards (same sandbox-slot identity `missing_plugins_json`
+/// and the relink entry check use), so `placeholder_restored` /
+/// `placeholder_intact` never claim a slot the graph does not hold.
+/// The missing-placeholder registry entry is deliberately untouched
+/// here: only a successful relink consumes it, so a failed restore
+/// still retains the stored identity/state for a later retry once the
+/// slot question is resolved.
+fn restore_missing_placeholder_at_slot(
+    core: &HirariCore,
+    host: *mut std::ffi::c_void,
+    track_id: u32,
+    slot: u32,
+    placeholder_path: &str,
+) -> bool {
+    if !core.add_sandboxed_plugin_silent(track_id, placeholder_path) {
+        return false;
+    }
+    let count_after_append = plugin_chain_count(host, track_id);
+    if let Some((from_index, to_index)) = placeholder_restore_move(count_after_append, slot) {
+        if !core.move_plugin(track_id, from_index, to_index) {
+            return false;
+        }
+    }
+    let _ = core.set_plugin_bypass(track_id, slot, true);
+    crate::plugin_sandbox_maintenance::sandbox_slots(host)
+        .iter()
+        .any(|existing| {
+            existing.track_id == track_id
+                && existing.plugin_index == slot
+                && existing.path == placeholder_path
+        })
+}
+
+/// One `relink_all_missing_plugin_json` result row, mirroring the single
+/// relink response shape. Additive round-19 fields: `parameters_applied`
+/// threaded from the per-slot single relink (the single success response
+/// carries the count; refusals, which never applied parameters, carry
+/// `null` here exactly like `state_applied`), and `placeholder_restored`
+/// passthrough so a batch move/insert failure reports the same restore
+/// honesty as the single relink. Existing card consumers read `code` /
+/// `match_kind` / `matches` and ignore unknown fields.
+fn relink_all_result_entry(
+    track_id: u32,
+    slot: u32,
+    succeeded: bool,
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    let code = value
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let previous_path = value
+        .get("previous_path")
+        .or_else(|| value.get("path"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "track_id": track_id,
+        "slot": slot,
+        "ok": succeeded,
+        "code": code,
+        "match_kind": value.get("match_kind").cloned().unwrap_or(serde_json::Value::Null),
+        "previous_path": previous_path,
+        "new_path": value.get("new_path").cloned().unwrap_or(serde_json::Value::Null),
+        "new_binary_hash": value.get("new_binary_hash").cloned().unwrap_or(serde_json::Value::Null),
+        "matches": value.get("matches").cloned().unwrap_or(serde_json::json!(0)),
+        "candidate_paths": value.get("candidate_paths").cloned().unwrap_or(serde_json::json!([])),
+        "state_applied": value.get("state_applied").cloned().unwrap_or(serde_json::Value::Null),
+        "parameters_applied": value.get("parameters_applied").cloned().unwrap_or(serde_json::Value::Null),
+        "placeholder_restored": value.get("placeholder_restored").cloned().unwrap_or(serde_json::Value::Null),
     })
 }
 
@@ -1315,6 +1474,242 @@ mod portable_relink_identity_tests {
         assert_eq!(
             portable_relink_candidate_paths(&stored, &catalog),
             vec!["/usr/lib/vst3/WinFx.vst3".to_owned()]
+        );
+    }
+}
+
+// --- Round-19 relink hardening (C-R1 / C-R2 / move-failure / parameters) ---
+//
+// The engine-touching production paths compose the pure helpers above
+// (`hash_relink_candidate_paths`, `placeholder_restore_move`,
+// `relink_all_result_entry`) with `add_sandboxed_plugin*` /
+// `move_plugin` / `remove_plugin`. There is no move-failure fault seam
+// in the engine (`move_plugin` is only reachable-false via the rejected
+// `from == to` and out-of-range indexes, both excluded before the call
+// site), and the quarantine store is process-global, so the restore /
+// move-failure sequences are exercised here as exact remove-then-insert
+// chain simulations (the engine move's documented semantics) driven by
+// the production helpers, with the production quarantine flags passed
+// in explicitly. Engine-level relink coverage stays in
+// `lib_tests_project_roundtrip.rs` (missing / hash / no-match cases).
+#[cfg(test)]
+mod relink_hardening_tests {
+    use super::*;
+
+    fn candidate(path: &str, binary_hash: &str, quarantined: bool) -> crate::plugin_catalog::InstalledPlugin {
+        crate::plugin_catalog::InstalledPlugin {
+            id: "test.plugin".to_owned(),
+            name: "test".to_owned(),
+            format: "vst3".to_owned(),
+            path: path.to_owned(),
+            installed: true,
+            sandboxed: true,
+            capability: "sandbox-ready".to_owned(),
+            binary_hash: binary_hash.to_owned(),
+            binary_bytes: 42,
+            modified_unix_seconds: 1,
+            quarantined,
+            tags: vec!["vst3".to_owned()],
+            favorite: false,
+            vendor: String::new(),
+            version: String::new(),
+            architecture: String::new(),
+            bitness: 0,
+        }
+    }
+
+    /// Engine `move_plugin` semantics: remove at `from`, insert at `to`.
+    fn apply_move(chain: &mut Vec<&'static str>, from: usize, to: usize) {
+        let moved = chain.remove(from);
+        chain.insert(to, moved);
+    }
+
+    #[test]
+    fn hash_candidates_exclude_a_quarantined_stored_path_even_when_its_hash_matches() {
+        // C-R1 regression: the binary at the stored path hashes to the
+        // stored hash but is quarantined. It must not be a candidate —
+        // not when it is the only match (hash stage then refuses via
+        // the portable/no-match path, placeholder intact), and not as a
+        // second, ambiguity-inflating entry next to a valid moved copy.
+        let hash = "ab".repeat(32);
+        let stored_path = "/opt/plugins/FooSynth.vst3";
+        let quarantined_at_stored = candidate(stored_path, &hash, true);
+
+        assert_eq!(
+            hash_relink_candidate_paths(
+                &[quarantined_at_stored.clone()],
+                stored_path,
+                &hash,
+                true,
+                true,
+            ),
+            Vec::<String>::new(),
+            "a quarantined binary at the stored path is never pushed as a candidate"
+        );
+
+        let moved_valid = candidate("/moved/FooSynth.vst3", &hash, false);
+        assert_eq!(
+            hash_relink_candidate_paths(
+                &[quarantined_at_stored, moved_valid],
+                stored_path,
+                &hash,
+                true,
+                true,
+            ),
+            vec!["/moved/FooSynth.vst3".to_owned()],
+            "excluding the quarantined stored path must not block a valid byte-identical copy elsewhere"
+        );
+    }
+
+    #[test]
+    fn hash_candidates_include_a_clean_stored_path_when_its_hash_matches() {
+        let hash = "cd".repeat(32);
+        let stored_path = "/opt/plugins/FooSynth.vst3";
+        // Not in the catalog at all (unscanned root): the stored path is
+        // still a candidate on hash match, as before.
+        assert_eq!(
+            hash_relink_candidate_paths(&[], stored_path, &hash, true, false),
+            vec![stored_path.to_owned()]
+        );
+        // Hash mismatch at the stored path: never a candidate.
+        assert_eq!(
+            hash_relink_candidate_paths(&[], stored_path, &hash, false, false),
+            Vec::<String>::new()
+        );
+        // Empty stored hash: no hash-stage candidates (portable fallback era).
+        assert_eq!(
+            hash_relink_candidate_paths(&[], stored_path, "", true, false),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn second_last_placeholder_restores_to_its_slot_after_insert_failure() {
+        // Chain [A, B, P(slot 2), C]: remove P, candidate insert fails,
+        // placeholder re-appended at the end (index 3), then the restore
+        // move must run — appended index slot+1 differs from slot.
+        let slot = 2usize;
+        let mut chain = vec!["A", "B", "P", "C"];
+        chain.remove(slot);
+        chain.push("P");
+        assert_eq!(chain, vec!["A", "B", "C", "P"]);
+        let (from, to) = placeholder_restore_move(chain.len() as u32, slot as u32)
+            .expect("second-from-last restore must move the appended placeholder");
+        assert_eq!((from, to), (3, 2));
+        apply_move(&mut chain, from as usize, to as usize);
+        assert_eq!(
+            chain,
+            vec!["A", "B", "P", "C"],
+            "placeholder back at its slot: missing_plugins_json sees it and a retry is accepted"
+        );
+        assert_eq!(chain[slot], "P");
+    }
+
+    #[test]
+    fn placeholder_restore_move_is_exact_for_every_slot() {
+        // Exhaustive: for every chain length and slot, remove + append +
+        // production move decision restores the original order. The last
+        // slot needs no move (appended index == slot; the engine rejects
+        // move(x, x)); every other slot moves exactly once from the end.
+        for count in 1..=6u32 {
+            for slot in 0..count {
+                let mut chain: Vec<&'static str> = if count == 1 {
+                    vec!["P"]
+                } else if slot == 0 {
+                    let mut names = vec!["P"];
+                    names.extend(["A", "B", "C", "D", "E"].into_iter().take((count - 1) as usize));
+                    names
+                } else {
+                    let mut names: Vec<&'static str> =
+                        ["A", "B", "C", "D", "E"].into_iter().take((slot) as usize).collect();
+                    names.push("P");
+                    names.extend(["F", "G", "H", "I", "J"].into_iter().take((count - 1 - slot) as usize));
+                    names
+                };
+                let original = chain.clone();
+                chain.remove(slot as usize);
+                chain.push("P");
+                match placeholder_restore_move(chain.len() as u32, slot) {
+                    Some((from, to)) => {
+                        assert_eq!(to, slot, "count {count} slot {slot}");
+                        assert_eq!(from as usize, chain.len() - 1, "count {count} slot {slot}");
+                        apply_move(&mut chain, from as usize, to as usize);
+                    }
+                    None => {
+                        assert_eq!(
+                            slot,
+                            count - 1,
+                            "only the last slot may skip the move (count {count} slot {slot})"
+                        );
+                    }
+                }
+                assert_eq!(chain, original, "count {count} slot {slot} must round-trip");
+                assert_eq!(chain[slot as usize], "P");
+            }
+        }
+        assert_eq!(placeholder_restore_move(0, 0), None, "empty chain: no move");
+    }
+
+    #[test]
+    fn move_failure_restore_sequence_restores_the_original_chain() {
+        // Candidate appended at the end, move to the slot fails (simulated:
+        // no engine fault seam exists). The production restore sequence —
+        // remove the candidate at its appended index, re-append the
+        // placeholder, apply `placeholder_restore_move` — must reproduce
+        // the original chain, which is what makes
+        // `placeholder_intact: true` honest and a retry possible.
+        let slot = 1usize;
+        let original = vec!["A", "P", "B"];
+        let mut chain = original.clone();
+        chain.remove(slot); // placeholder removed for the swap
+        chain.push("X"); // candidate appended; move(X -> slot) fails: no-op
+        let candidate_index = chain.len() - 1;
+        chain.remove(candidate_index);
+        chain.push("P");
+        let (from, to) = placeholder_restore_move(chain.len() as u32, slot as u32)
+            .expect("move-failure restore must move the placeholder back");
+        apply_move(&mut chain, from as usize, to as usize);
+        assert_eq!(chain, original, "graph restored exactly after a failed move");
+    }
+
+    #[test]
+    fn relink_all_entry_carries_parameters_applied_from_single_relink() {
+        let single_ok = serde_json::json!({
+            "ok": true,
+            "code": "relinked",
+            "track_id": 7,
+            "slot": 2,
+            "previous_path": "/old/Foo.vst3",
+            "new_path": "/new/Foo.vst3",
+            "new_binary_hash": "ef".repeat(32),
+            "match_kind": "binary_hash",
+            "state_applied": true,
+            "parameters_applied": 3,
+        });
+        let entry = relink_all_result_entry(7, 2, true, &single_ok);
+        assert_eq!(entry["parameters_applied"], 3, "per-slot count threaded through: {entry}");
+        assert_eq!(entry["ok"], true);
+        assert_eq!(entry["code"], "relinked");
+
+        // Refusals never applied parameters: null (mirroring state_applied),
+        // never a fabricated 0 that looks like a successful no-param relink.
+        let single_refused = serde_json::json!({
+            "ok": false,
+            "code": "relink_move_failed",
+            "track_id": 7,
+            "slot": 2,
+            "new_path": "/new/Foo.vst3",
+            "match_kind": "binary_hash",
+            "placeholder_restored": true,
+        });
+        let refused_entry = relink_all_result_entry(7, 2, false, &single_refused);
+        assert!(
+            refused_entry["parameters_applied"].is_null(),
+            "absent in the single response stays null: {refused_entry}"
+        );
+        assert_eq!(
+            refused_entry["placeholder_restored"], true,
+            "restore honesty threaded through relink_all: {refused_entry}"
         );
     }
 }
