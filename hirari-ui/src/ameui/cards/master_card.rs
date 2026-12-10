@@ -72,32 +72,68 @@ pub(crate) fn short_term_lufs_from_json(json: &str) -> Option<f32> {
 /// True-peak reading for a preset click, keeping the cases the
 /// ceiling math must distinguish instead of collapsing them:
 ///
-/// * `Silence` — a finite peak at/below the silence threshold: no
-///   programme peaked, so the preset math applies no ceiling cap
-///   (the core gate already refuses silence on integrated loudness);
-/// * `Db` — the louder finite channel converted to dBTP;
-/// * `Invalid` — either channel is non-finite. This must refuse the
+/// * `Silence` — the cumulative peak is present but at/below the
+///   silence threshold (the engine publishes −100 dBTP before any
+///   programme): no programme peaked, so the preset math applies no
+///   ceiling cap (the core gate already refuses silence on
+///   integrated loudness);
+/// * `Db` — the cumulative true peak in dBTP (analysis `stats[3]`,
+///   the maximum sample peak since the last meter reset; it never
+///   decays, unlike the polled per-block peak);
+/// * `Invalid` — the cumulative field is present but non-finite,
+///   out of physical range, or non-numeric. This must refuse the
 ///   apply: folding it into `Silence`/`None` would silently drop
 ///   the ceiling and gain into an unmeasured peak (the core refuses
-///   `Some(non-finite)` for the same reason).
+///   `Some(non-finite)` for the same reason);
+/// * `Missing` — no cumulative field at all: an old payload without
+///   `cumulative_true_peak_dbtp`, a null field, or a non-ok payload.
+///   Declared fallback choice: refuse with feedback. Without the
+///   cumulative peak there is no ceiling guarantee, and the decayed
+///   polled peak must not substitute for it — after a pause it has
+///   decayed (×0.999/block) far below the programme peak, so a
+///   ceiling computed from it overshoots.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MeasuredTruePeak {
     Silence,
     Db(f32),
     Invalid,
+    Missing,
 }
 
-fn measured_true_peak(peak_l: f32, peak_r: f32) -> MeasuredTruePeak {
-    // Check finiteness per channel first: `f32::max` would silently
-    // discard a NaN on one side and report the other channel.
-    if !peak_l.is_finite() || !peak_r.is_finite() {
+/// Extracts the cumulative true peak (`cumulative_true_peak_dbtp`,
+/// analysis `stats[3]`) from a `master_loudness_range_json`
+/// payload. The value is already in dBTP and already covers both
+/// channels (the analysis engine keeps the maximum over left and
+/// right since the last meter reset — the same cumulative epoch
+/// as the integrated loudness it is applied alongside, so the core
+/// epoch correction's single gain ratio applies to it exactly as
+/// it does to integrated). The −100..=60 range is a garbage guard:
+/// −100 is the engine's no-programme floor and +60 dBTP (linear
+/// 1000) is far beyond any master-bus programme.
+pub(crate) fn cumulative_true_peak_from_json(json: &str) -> MeasuredTruePeak {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return MeasuredTruePeak::Missing;
+    };
+    if value.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        return MeasuredTruePeak::Missing;
+    }
+    let Some(raw) = value.get("cumulative_true_peak_dbtp") else {
+        return MeasuredTruePeak::Missing;
+    };
+    if raw.is_null() {
+        return MeasuredTruePeak::Missing;
+    }
+    let Some(peak_db) = raw.as_f64() else {
+        return MeasuredTruePeak::Invalid;
+    };
+    let peak_db = peak_db as f32;
+    if !peak_db.is_finite() || !(-100.0..=60.0).contains(&peak_db) {
         return MeasuredTruePeak::Invalid;
     }
-    let peak = peak_l.abs().max(peak_r.abs());
-    if peak <= 1.0e-8 {
+    if peak_db <= -90.0 {
         MeasuredTruePeak::Silence
     } else {
-        MeasuredTruePeak::Db(20.0 * peak.log10())
+        MeasuredTruePeak::Db(peak_db)
     }
 }
 
@@ -238,9 +274,12 @@ fn usable_correction_ratio(current_gain: f32, epoch_gain: f32) -> bool {
 /// gain slider uses, so the change lands as the single transactional
 /// "Master Gain" undo entry that path already records. Refuses —
 /// without touching the gain or the selected preset — when no
-/// programme loudness has been measured yet, when the true-peak
-/// reading is non-finite, or when the readings' measurement-epoch
-/// gain is unknown.
+/// programme loudness has been measured yet, when the cumulative
+/// true-peak reading is non-finite or missing from the payload, or
+/// when the readings' measurement-epoch gain is unknown. The peak
+/// passed in is the cumulative (never-decaying, same meter epoch
+/// as integrated) reading; the polled decayed peak is display-only
+/// and never used here.
 ///
 /// Epoch handling: the cumulative meter readings were measured at
 /// some gain that is generally not the current one (any gain move
@@ -290,10 +329,23 @@ fn apply_loudness_preset(
                 .to_owned(),
         );
     }
+    if true_peak == MeasuredTruePeak::Missing {
+        // Declared fallback (round-21 P2#2): no cumulative peak in
+        // the payload means no ceiling guarantee. The decayed
+        // polled peak is display-only and is never substituted —
+        // after a pause it reads far below the programme peak and
+        // a ceiling computed from it overshoots.
+        return refuse(
+            "no cumulative true-peak reading — refusing to apply without a measured ceiling"
+                .to_owned(),
+        );
+    }
     let true_peak_db = match true_peak {
         MeasuredTruePeak::Silence => None,
         MeasuredTruePeak::Db(db) => Some(db),
-        MeasuredTruePeak::Invalid => unreachable!("refused above"),
+        MeasuredTruePeak::Invalid | MeasuredTruePeak::Missing => {
+            unreachable!("refused above")
+        }
     };
     let current_gain = core.master_gain();
     let Some(epoch) = hirari_core_bridge::master_edit_host::master_gain_measurement_epoch(core)
@@ -415,8 +467,12 @@ impl HirariAmeApp {
         // target caption under it, so selecting a preset or gaining a
         // measured programme changes slot contents only — never the
         // node census or the card height. A click re-reads the
-        // diagnostic loudness JSON and the live true-peak states, then
+        // diagnostic loudness JSON once (integrated and the
+        // cumulative true peak from the same payload/epoch), then
         // commits through the same master-gain path as the slider.
+        // The polled decayed true-peak states are not read here:
+        // they remain display-only (TP label/meter above) and must
+        // not bound the preset ceiling after a pause decays them.
         let mut preset_buttons: Vec<View> = Vec::new();
         for preset in LoudnessPreset::ALL {
             let (target, ceiling) = preset.limits();
@@ -425,8 +481,6 @@ impl HirariAmeApp {
             let apply_status = self.status.clone();
             let apply_feedback = self.transport_feedback.clone();
             let apply_integrated = self.integrated_lufs.clone();
-            let apply_peak_l = self.true_peak_l.clone();
-            let apply_peak_r = self.true_peak_r.clone();
             let preset_button = ButtonView::new(loudness_preset_button_label(preset))
                 .action_id(format!("loudness_preset.{}", preset.id()))
                 .tooltip(format!(
@@ -438,13 +492,17 @@ impl HirariAmeApp {
                 .secondary()
                 .on_press(move |_| {
                     let Some(core) = &apply_core else { return };
-                    let integrated = integrated_lufs_from_json(&core.master_loudness_range_json())
+                    // One payload snapshot for both readings: the
+                    // cumulative peak and integrated loudness always
+                    // come from the same meter epoch.
+                    let loudness_json = core.master_loudness_range_json();
+                    let integrated = integrated_lufs_from_json(&loudness_json)
                         .filter(|value| *value > -69.9)
                         .or_else(|| {
                             let polled = apply_integrated.get();
                             (polled.is_finite() && polled > -69.9).then_some(polled)
                         });
-                    let true_peak = measured_true_peak(apply_peak_l.get(), apply_peak_r.get());
+                    let true_peak = cumulative_true_peak_from_json(&loudness_json);
                     apply_loudness_preset(
                         core,
                         preset,
@@ -627,24 +685,57 @@ mod loudness_range_label_tests {
             loudness_preset_button_label(LoudnessPreset::JapaneseBroadcast),
             "Japanese Broadcast -24▸-1.0"
         );
-        assert_eq!(measured_true_peak(0.0, 0.0), MeasuredTruePeak::Silence);
-        match measured_true_peak(0.5, 0.25) {
+    }
+
+    #[test]
+    fn cumulative_true_peak_from_json_distinguishes_present_absent_and_invalid() {
+        // Present cumulative peak passes through as dBTP verbatim.
+        match cumulative_true_peak_from_json(r#"{"ok":true,"cumulative_true_peak_dbtp":-2.0}"#) {
             MeasuredTruePeak::Db(peak_db) => {
-                assert!((peak_db - (-6.020_6)).abs() < 1e-3, "got {peak_db}");
+                assert!((peak_db - (-2.0)).abs() < 1e-6, "got {peak_db}");
             }
-            other => panic!("audible peak must convert to dB, got {other:?}"),
+            other => panic!("audible cumulative peak must parse to Db, got {other:?}"),
         }
-        // Non-finite on either channel is Invalid, never Silence: a
-        // NaN on one side must not be discarded by `f32::max`.
-        assert_eq!(measured_true_peak(f32::NAN, 0.5), MeasuredTruePeak::Invalid);
+        // The engine's no-programme floor is present-but-silent,
+        // not missing: the integrated gate refuses programme
+        // silence before any ceiling math applies.
         assert_eq!(
-            measured_true_peak(0.5, f32::INFINITY),
-            MeasuredTruePeak::Invalid
+            cumulative_true_peak_from_json(r#"{"ok":true,"cumulative_true_peak_dbtp":-100.0}"#),
+            MeasuredTruePeak::Silence
         );
         assert_eq!(
-            measured_true_peak(f32::NEG_INFINITY, 0.0),
-            MeasuredTruePeak::Invalid
+            cumulative_true_peak_from_json(r#"{"ok":true,"cumulative_true_peak_dbtp":-95.0}"#),
+            MeasuredTruePeak::Silence
         );
+        // Old JSON without the field, a null field, a non-ok
+        // payload, and malformed JSON are all Missing: the preset
+        // apply refuses rather than substituting the decayed
+        // polled peak (declared fallback).
+        for payload in [
+            r#"{"ok":true,"integrated_lufs":-20.0}"#,
+            r#"{"ok":true,"cumulative_true_peak_dbtp":null}"#,
+            r#"{"ok":false,"code":"engine_unavailable","cumulative_true_peak_dbtp":-2.0}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                cumulative_true_peak_from_json(payload),
+                MeasuredTruePeak::Missing,
+                "payload {payload}"
+            );
+        }
+        // Present but out of physical range or non-numeric is
+        // Invalid, never silently dropped to Silence/None.
+        for payload in [
+            r#"{"ok":true,"cumulative_true_peak_dbtp":999.0}"#,
+            r#"{"ok":true,"cumulative_true_peak_dbtp":-101.0}"#,
+            r#"{"ok":true,"cumulative_true_peak_dbtp":"loud"}"#,
+        ] {
+            assert_eq!(
+                cumulative_true_peak_from_json(payload),
+                MeasuredTruePeak::Invalid,
+                "payload {payload}"
+            );
+        }
     }
 
     #[test]
@@ -917,6 +1008,111 @@ mod loudness_range_label_tests {
                     app.transport_feedback
                         .get()
                         .is_some_and(|m| m.contains("non-finite true-peak")),
+                    "{:?}",
+                    app.transport_feedback.get()
+                );
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_ceiling_uses_cumulative_peak_not_decayed_polled_peak() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.set_master_gain(1.0));
+
+                // Pause-decay scenario (round-21 P2#2): the programme
+                // peaked at -2 dBTP cumulatively, but the polled
+                // decayed peak (×0.999/block) has since fallen to a
+                // linear 0.01 (-40 dBTP). Hand-computed Streaming
+                // (-14 LUFS target, -1 dBTP ceiling) from -20 LUFS at
+                // epoch/current gain 1.0:
+                //   cumulative -2 dBTP → ceiling cap +1 dB →
+                //     gain 10^(1/20) = 1.1220184;
+                //   decayed -40 dBTP → cap +39 dB, so the +6 dB
+                //     loudness delta would apply uncapped → 1.9952623,
+                //     overshooting the ceiling by 5 dB.
+                let decayed_db = 20.0 * 0.01f32.log10();
+                assert!(decayed_db < -39.0, "decayed fixture: {decayed_db}");
+                let payload =
+                    r#"{"ok":true,"integrated_lufs":-20.0,"cumulative_true_peak_dbtp":-2.0}"#;
+                let integrated = integrated_lufs_from_json(payload);
+                let cumulative = cumulative_true_peak_from_json(payload);
+                assert_eq!(integrated, Some(-20.0));
+                match cumulative {
+                    MeasuredTruePeak::Db(peak_db) => {
+                        assert!((peak_db - (-2.0)).abs() < 1e-6, "got {peak_db}");
+                    }
+                    other => panic!("expected cumulative Db(-2), got {other:?}"),
+                }
+                assert!(apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    integrated,
+                    cumulative,
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert!(
+                    (core.master_gain() - 1.122_018_4).abs() < 1e-4,
+                    "ceiling must come from the cumulative -2 dBTP peak, got {}",
+                    core.master_gain()
+                );
+                clear_loudness_preset_selection();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn loudness_preset_refuses_when_cumulative_peak_missing_from_payload() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                clear_loudness_preset_selection();
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                assert!(core.set_master_gain(1.0));
+                let depth_before = core.undo_depth();
+
+                // Old JSON without the cumulative field (declared
+                // fallback): integrated is still readable, but with
+                // no cumulative peak there is no ceiling guarantee,
+                // so the apply refuses without touching the gain —
+                // the decayed polled peak is never substituted.
+                let payload = r#"{"ok":true,"integrated_lufs":-20.0,"short_term_lufs":-19.5}"#;
+                let integrated = integrated_lufs_from_json(payload);
+                let cumulative = cumulative_true_peak_from_json(payload);
+                assert_eq!(integrated, Some(-20.0));
+                assert_eq!(cumulative, MeasuredTruePeak::Missing);
+                assert!(!apply_loudness_preset(
+                    &core,
+                    LoudnessPreset::Streaming,
+                    integrated,
+                    cumulative,
+                    &app.master_gain,
+                    &app.status,
+                    &app.transport_feedback,
+                ));
+                assert_eq!(core.master_gain(), 1.0);
+                assert_eq!(core.undo_depth(), depth_before);
+                assert_eq!(selected_loudness_preset(), None);
+                assert_eq!(app.status.get(), "LOUDNESS PRESET FAILED");
+                assert!(
+                    app.transport_feedback
+                        .get()
+                        .is_some_and(|m| m.contains("no cumulative true-peak")),
                     "{:?}",
                     app.transport_feedback.get()
                 );
