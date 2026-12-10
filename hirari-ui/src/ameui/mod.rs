@@ -917,6 +917,21 @@ pub(crate) struct ArrangeClipClipboard {
     pub(crate) len_beats: f32,
 }
 
+/// Copied channel-strip settings (track-header "Copy Strip Settings"):
+/// the in-memory track-preset JSON captured from the source track
+/// (insert chain plus gain/pan/mute/solo) and the source facts the
+/// paste feedback names. Paste re-validates the JSON through the core
+/// preset machinery, so a stale snapshot fails by code instead of
+/// applying half a chain.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StripSettingsClipboard {
+    pub(crate) source_track_id: u32,
+    pub(crate) source_track_name: String,
+    pub(crate) kind: String,
+    pub(crate) plugin_count: usize,
+    pub(crate) preset_json: String,
+}
+
 pub struct HirariAmeApp {
     core: Option<Rc<HirariCore>>,
     show_genesis: State<bool>,
@@ -1247,6 +1262,9 @@ pub struct HirariAmeApp {
     selected_clips: State<Vec<(u32, i32)>>,
     /// Arrange-clip clipboard snapshot (Ctrl+C/Ctrl+V in the arrangement).
     arrange_clip_clipboard: State<Option<ArrangeClipClipboard>>,
+    /// Copied channel-strip settings ("Copy Strip Settings" in the track
+    /// header menu / mixer strip), pasted by the sibling menu items.
+    strip_settings_clipboard: State<Option<StripSettingsClipboard>>,
     selected_midi_onsets: Cell<Option<(u64, u64)>>,
     /// Decoded peak vectors per clip, keyed by `(track_id, clip_id)`.
     /// Filled asynchronously; see `poll_waveforms`.
@@ -1672,6 +1690,35 @@ pub fn create_app(
             None
         }
     });
+    // Stored external-sync settings restore the same way: an enabled
+    // stored block configures the engine (and the host follower)
+    // once, right after the audio preferences and before the first
+    // poll mirrors it into the AUDIO card. A disabled or absent
+    // block is the legacy default and configures nothing, so the
+    // auto-detect fallback stays the absent-settings behavior.
+    if let Some(core) = &core {
+        if let Some(stored) = crate::settings::load_external_sync() {
+            if stored.enabled {
+                match stored.to_json() {
+                    Ok(json) => {
+                        let response = core.configure_external_sync_from_settings_json(&json);
+                        let accepted: serde_json::Value =
+                            serde_json::from_str(&response).unwrap_or_default();
+                        if !accepted["ok"].as_bool().unwrap_or(false) {
+                            log::warn!(
+                                "stored external sync settings were rejected by the engine; defaults stay active"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "stored external sync settings invalid ({error}); defaults stay active"
+                        );
+                    }
+                }
+            }
+        }
+    }
     // Round-15 P3-12 persisted mirrors: the engine already read the
     // undo depth from the same file at creation; the autosave due
     // instant starts one interval out (immediately past-due when off,
@@ -1866,6 +1913,7 @@ pub fn create_app(
         selected_clip: context.state(None),
         selected_clips: context.state(Vec::new()),
         arrange_clip_clipboard: context.state(None),
+        strip_settings_clipboard: context.state(None),
         selected_midi_onsets: Cell::new(None),
         clip_peaks: context.state(HashMap::new()),
         piano_track: context.state(0u32),

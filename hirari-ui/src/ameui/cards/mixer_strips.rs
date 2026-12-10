@@ -435,6 +435,60 @@ impl HirariAmeApp {
                     ]),
                 ]);
 
+                // Strip-settings clipboard entry points (the track-header
+                // context menu carries the same actions): COPY captures
+                // this strip's chain + gain/pan/mute/solo, PASTE applies
+                // the copied strip to this track as one undo step.
+                let strip_clipboard = self.strip_settings_clipboard.clone();
+                let strip_status = self.status.clone();
+                let strip_feedback = self.transport_feedback.clone();
+                let strip_tracks = self.tracks.clone();
+                let strip_locked = self.arrange_locked.get();
+                let copy_core = mixer_core.clone();
+                let copy_clipboard = strip_clipboard.clone();
+                let copy_status = strip_status.clone();
+                let copy_feedback = strip_feedback.clone();
+                let copy_button = ButtonView::new("COPY STRIP")
+                    .content(View::Text("COPY STRIP".to_owned()).font_size(11))
+                    .action_id(format!("mixer.strip_copy.{track_id}"))
+                    .tooltip("Copy this track's strip settings (chain + gain/pan/mute/solo)")
+                    .secondary()
+                    .on_press(move |_| {
+                        if let Some(core) = &copy_core {
+                            crate::ameui::cards::track_presets_card::copy_strip_settings(
+                                core,
+                                track_id,
+                                &copy_clipboard,
+                                &copy_status,
+                                &copy_feedback,
+                            );
+                        }
+                    });
+                let paste_core = mixer_core.clone();
+                let paste_clipboard = strip_clipboard.clone();
+                let paste_status = strip_status.clone();
+                let paste_feedback = strip_feedback.clone();
+                let paste_button = ButtonView::new("PASTE STRIP")
+                    .content(View::Text("PASTE STRIP".to_owned()).font_size(11))
+                    .action_id(format!("mixer.strip_paste.{track_id}"))
+                    .tooltip("Paste the copied strip settings to this track (one undo step)")
+                    .secondary()
+                    .disabled(strip_clipboard.get().is_none())
+                    .on_press(move |_| {
+                        if let Some(core) = &paste_core {
+                            crate::ameui::cards::track_presets_card::paste_strip_settings(
+                                core,
+                                &paste_clipboard,
+                                &[track_id],
+                                strip_locked,
+                                &strip_tracks,
+                                &paste_status,
+                                &paste_feedback,
+                            );
+                        }
+                    });
+                let strip_clip_row = View::HStack(vec![copy_button.into(), paste_button.into()]);
+
                 View::Card(vec![View::VStack(vec![
                     View::HStack(vec![
                         icon("audio"),
@@ -454,6 +508,7 @@ impl HirariAmeApp {
                         View::Caption(format!("{peak_db} dBFS")),
                     ]),
                     fader_controls,
+                    strip_clip_row,
                 ])])
             })
             .collect::<Vec<_>>();
@@ -645,6 +700,143 @@ mod eq_dock_tests {
         assert!(
             harness.find_button("ø").is_some(),
             "phase button must paint on the mixer strip"
+        );
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+    }
+
+    /// Real-handler mixer-strip clipboard: COPY STRIP on the source
+    /// strip captures its chain + strip, PASTE STRIP on the target
+    /// strip applies it as one undo step.
+    #[test]
+    fn mixer_strip_copy_paste_buttons_apply_through_real_clicks() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let context = ame_ui::app::StateContext::default();
+                let app = crate::ameui::create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let source = core.add_audio_track();
+                assert_ne!(source, 0);
+                assert!(core.set_track_name(source, "Source Vox"));
+                assert!(core.add_plugin(source, 1), "compressor must add");
+                core.set_track_fader(source, 0.42);
+                let target = core.add_audio_track();
+                assert_ne!(target, 0);
+                assert!(core.set_track_name(target, "Target Vox"));
+
+                app.workspace_screen.set("MIXER".to_owned());
+                app.show_native_mixer_controls.set(true);
+                app.show_genesis.set(false);
+                app.viewport_height.set(12000);
+                app.tracks
+                    .set(crate::ameui::HirariAmeApp::read_arrange_tracks(&core));
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 12000,
+                    },
+                )
+                .unwrap();
+                let _ = harness.refresh();
+
+                let copy = harness
+                    .find_button_by_action(&format!("mixer.strip_copy.{source}"))
+                    .expect("COPY STRIP must paint on the source strip");
+                let bounds = harness.button_bounds(copy);
+                assert!(
+                    matches!(harness.click_button(copy), Ok(true)),
+                    "COPY STRIP click must land (bounds={bounds:?})"
+                );
+                assert!(
+                    harness
+                        .app()
+                        .status
+                        .get()
+                        .starts_with("STRIP SETTINGS COPIED"),
+                    "copy must report: {}",
+                    harness.app().status.get()
+                );
+
+                let _ = harness.refresh();
+                let depth_before = core.undo_depth();
+                let paste = harness
+                    .find_button_by_action(&format!("mixer.strip_paste.{target}"))
+                    .expect("PASTE STRIP must paint on the target strip");
+                let bounds = harness.button_bounds(paste);
+                assert!(
+                    matches!(harness.click_button(paste), Ok(true)),
+                    "PASTE STRIP click must land (bounds={bounds:?})"
+                );
+                assert_eq!(
+                    harness.app().status.get(),
+                    "STRIP SETTINGS PASTED · Source Vox → Target Vox"
+                );
+                assert_eq!(harness.app().transport_feedback.get(), None);
+                assert_eq!(
+                    core.undo_depth(),
+                    depth_before + 1,
+                    "the button paste must be one undo step"
+                );
+
+                let document = core
+                    .project_document_snapshot_v2("Strip Button Test", core.get_tempo())
+                    .expect("document snapshot must succeed");
+                let pasted_track = document
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == target)
+                    .expect("target must be in the document snapshot");
+                assert_eq!(pasted_track.plugin_types, vec![1]);
+                assert!(
+                    (pasted_track.volume - 0.42).abs() < 1e-4,
+                    "the copied fader must paste: {}",
+                    pasted_track.volume
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Env-gated PNG: MIXER page with the native strip controls showing
+    /// the COPY STRIP / PASTE STRIP row on each strip.
+    #[test]
+    fn strip_copy_mixer_shot() {
+        let Ok(output) = std::env::var("HIRARI_STRIP_COPY_SHOT") else {
+            return;
+        };
+        let context = ame_ui::app::StateContext::default();
+        let mut app = crate::ameui::create_app(&context, None, None);
+        let core = app.core.clone().expect("headless core must exist");
+        for name in ["Source Vox", "Target Vox", "Keys Inst"] {
+            let track = if name == "Keys Inst" {
+                core.add_instrument_track()
+            } else {
+                core.add_audio_track()
+            };
+            assert_ne!(track, 0);
+            assert!(core.set_track_name(track, name));
+        }
+        app.workspace_screen.set("MIXER".to_owned());
+        app.show_native_mixer_controls.set(true);
+        app.show_genesis.set(false);
+        for _ in 0..12 {
+            app.poll_engine();
+        }
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 900,
+            },
+        )
+        .unwrap();
+        assert!(
+            harness.find_button("COPY STRIP").is_some(),
+            "COPY STRIP buttons must paint on the mixer strips"
         );
         harness
             .render_frame_png(std::path::Path::new(&output))

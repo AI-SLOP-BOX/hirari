@@ -14,6 +14,9 @@
 //! - values are re-validated against the exact sets the engine accepts, so a
 //!   hand-edited or corrupted file cannot poison the audio config
 
+use hirari_core_bridge::sync_transport::{
+    MidiClockPreferences, SyncProjectSettings, SyncProtocol, SyncSource, TimecodeLockPreferences,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -24,6 +27,12 @@ pub const BUFFER_SIZES: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
 
 /// Key inside `project-path.json` holding the audio block.
 const AUDIO_KEY: &str = "audio";
+
+/// Key inside `project-path.json` holding the persisted external-sync
+/// settings block (`SyncProjectSettings` JSON). The block is a
+/// sibling of the audio block, not a field of it, so the whole-block
+/// audio rewrites in the AUDIO card never need to preserve it.
+const SYNC_KEY: &str = "external_sync";
 
 /// Record count-in bars stored before this preference existed; matches
 /// the session default the transport recording start has always used.
@@ -173,6 +182,91 @@ fn save_preroll_bars_at(path: &PathBuf, preroll_bars: u32) -> bool {
     });
     settings.preroll_bars = preroll_bars;
     save_audio_at(path, &settings)
+}
+
+/// The external-sync settings in effect when nothing valid is
+/// stored: internal MIDI clock, disabled, broadcast MMC id, and the
+/// host auto-detect timecode preferences (nominal 30 with wire-rate
+/// adoption) — exactly the values the legacy AUDIO-card route has
+/// always implied, so absent settings keep today's behavior.
+pub fn default_external_sync_settings() -> SyncProjectSettings {
+    SyncProjectSettings {
+        source: SyncSource::Internal,
+        protocol: SyncProtocol::MidiClock,
+        enabled: false,
+        timecode: TimecodeLockPreferences::host_auto_detect(),
+        midi_clock: MidiClockPreferences {
+            follows_project_position: false,
+            always_send_start: false,
+            send_clock_in_stop: false,
+        },
+        midi_destinations: Vec::new(),
+        mmc_device_id: 0x7f,
+    }
+}
+
+/// Loads stored external-sync settings. Any failure (missing file,
+/// missing block, corrupt JSON, values failing the settings' own
+/// validation) yields `None` and logs a warning — callers fall back
+/// to [`default_external_sync_settings`] / the auto-detect route,
+/// never fail because of preferences.
+pub fn load_external_sync() -> Option<SyncProjectSettings> {
+    load_external_sync_at(&settings_path())
+}
+
+fn load_external_sync_at(path: &PathBuf) -> Option<SyncProjectSettings> {
+    let block = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(path).unwrap_or_default(),
+    )
+    .unwrap_or_else(|_| serde_json::json!({}))
+    .get(SYNC_KEY)?
+    .clone();
+    match SyncProjectSettings::from_json(&block.to_string()) {
+        Ok(settings) => Some(settings),
+        Err(error) => {
+            log::warn!("external sync settings corrupt ({error}); using defaults");
+            None
+        }
+    }
+}
+
+/// Persists external-sync settings by merging the `external_sync`
+/// block into the shared config document, preserving every other
+/// key (recents, toggles, the audio block). Invalid settings are
+/// refused (the settings' own `to_json` validation), mirroring
+/// [`save_audio`].
+pub fn save_external_sync(settings: &SyncProjectSettings) -> bool {
+    save_external_sync_at(&settings_path(), settings)
+}
+
+fn save_external_sync_at(path: &PathBuf, settings: &SyncProjectSettings) -> bool {
+    let json = match settings.to_json() {
+        Ok(json) => json,
+        Err(error) => {
+            log::warn!("refusing to persist invalid external sync settings ({error})");
+            return false;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&json) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("external sync settings serialization failed ({error}); not persisted");
+            return false;
+        }
+    };
+    match crate::ui_shared::preferences::merge_key(path, SYNC_KEY, &value) {
+        Ok(()) => {
+            log::info!("external sync settings persisted to {}", path.display());
+            true
+        }
+        Err(error) => {
+            log::warn!(
+                "external sync settings write failed ({}); not persisted",
+                error
+            );
+            false
+        }
+    }
 }
 
 fn save_audio_at(path: &PathBuf, settings: &AudioSettings) -> bool {
@@ -343,6 +437,139 @@ mod tests {
         };
         assert!(!save_audio_at(&path, &bad));
         assert_eq!(load_audio_at(&path).unwrap().preroll_bars, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn stored_sync_settings(project_fps: u8) -> SyncProjectSettings {
+        SyncProjectSettings {
+            source: SyncSource::MidiPort(1),
+            protocol: SyncProtocol::Mtc,
+            enabled: true,
+            timecode: TimecodeLockPreferences {
+                lock_frames: 3,
+                drop_out_frames: 10,
+                inhibit_restart_ms: 500,
+                auto_detect_frame_rate: false,
+                project_fps,
+            },
+            midi_clock: MidiClockPreferences {
+                follows_project_position: false,
+                always_send_start: false,
+                send_clock_in_stop: false,
+            },
+            midi_destinations: Vec::new(),
+            mmc_device_id: 7,
+        }
+    }
+
+    #[test]
+    fn external_sync_settings_round_trip_inside_the_shared_document() {
+        let root = sandbox("sync-round-trip");
+        let path = root.join("hirari-ui").join("project-path.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Absent settings (no file / no block) load as None; callers
+        // fall back to the auto-detect defaults.
+        assert!(load_external_sync_at(&path).is_none());
+        // Sibling keys written first must survive the sync merge.
+        crate::ui_shared::preferences::merge_key(
+            &path,
+            "recent_project_paths",
+            &serde_json::json!(["/projects/a.hirari"]),
+        )
+        .unwrap();
+        assert!(save_audio_at(
+            &path,
+            &AudioSettings {
+                sample_rate: 48_000,
+                buffer_size: 256,
+                device_uid: String::new(),
+                low_latency_mode: false,
+                precount_bars: 1,
+                preroll_bars: 0,
+            }
+        ));
+        assert!(load_external_sync_at(&path).is_none(), "no sync block yet");
+
+        let settings = stored_sync_settings(29);
+        assert!(save_external_sync_at(&path, &settings));
+        assert_eq!(load_external_sync_at(&path), Some(settings.clone()));
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(document["external_sync"]["timecode"]["project_fps"], 29);
+        assert_eq!(
+            document["external_sync"]["timecode"]["auto_detect_frame_rate"],
+            false
+        );
+        assert_eq!(document["external_sync"]["mmc_device_id"], 7);
+        assert_eq!(document["external_sync"]["enabled"], true);
+        assert_eq!(
+            document.get("recent_project_paths"),
+            Some(&serde_json::json!(["/projects/a.hirari"]))
+        );
+        assert_eq!(
+            document["audio"]["sample_rate"], 48_000,
+            "audio block untouched"
+        );
+
+        // Invalid settings refuse to persist and leave the stored
+        // block (and the whole document) untouched.
+        let mut bad = settings.clone();
+        bad.mmc_device_id = 0x80;
+        assert!(!save_external_sync_at(&path, &bad));
+        assert_eq!(load_external_sync_at(&path), Some(settings));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_external_sync_settings_are_rejected_not_applied() {
+        let root = sandbox("sync-corrupt");
+        let path = root.join("hirari-ui").join("project-path.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let valid = stored_sync_settings(29).to_json().unwrap();
+        // Out-of-domain fps, out-of-range MMC id, the invalid
+        // enabled-internal+MTC combination, and wrong shape all
+        // refuse through the settings' own validation.
+        for dot in [("26", "\"project_fps\":29"), ("mmc", "\"mmc_device_id\":7")] {
+            let mutated = match dot {
+                ("26", needle) => valid.replace(needle, "\"project_fps\":26"),
+                _ => valid.replace("\"mmc_device_id\":7", "\"mmc_device_id\":128"),
+            };
+            std::fs::write(
+                &path,
+                serde_json::json!({"external_sync": serde_json::from_str::<serde_json::Value>(&mutated).unwrap()})
+                    .to_string(),
+            )
+            .unwrap();
+            assert!(
+                load_external_sync_at(&path).is_none(),
+                "mutated {mutated} must refuse"
+            );
+        }
+        // Enabled Internal + MTC is an invalid combination even
+        // though every field is individually in-domain (serialized
+        // directly, bypassing the validating `to_json`).
+        let mut invalid_combo = stored_sync_settings(29);
+        invalid_combo.source = SyncSource::Internal;
+        std::fs::write(
+            &path,
+            serde_json::json!({"external_sync": serde_json::to_value(&invalid_combo).unwrap()})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            load_external_sync_at(&path).is_none(),
+            "invalid combo refuses"
+        );
+        std::fs::write(&path, br#"{"external_sync":[1,2,3]}"#).unwrap();
+        assert!(
+            load_external_sync_at(&path).is_none(),
+            "wrong shape refuses"
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(
+            load_external_sync_at(&path).is_none(),
+            "corrupt document refuses"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

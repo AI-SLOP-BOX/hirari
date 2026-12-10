@@ -204,6 +204,231 @@ fn save_track_preset_from_draft(
     }
 }
 
+/// COPY commit for the strip-settings clipboard: captures the track's
+/// chain + strip settings through the core preset machinery
+/// (`capture_track_strip_preset_json`, the in-memory twin of the preset
+/// SAVE above) and stores the preset JSON for a later paste. Read-only,
+/// so the edit lock does not gate it (the note/clipboard-copy precedent).
+pub(crate) fn copy_strip_settings(
+    core: &HirariCore,
+    track_id: u32,
+    clipboard: &State<Option<StripSettingsClipboard>>,
+    status: &State<String>,
+    feedback: &State<Option<String>>,
+) -> bool {
+    if track_id == 0 {
+        status.set("STRIP COPY FAILED".to_owned());
+        feedback.set(Some(
+            "Copy strip settings failed: no track selected".to_owned(),
+        ));
+        return false;
+    }
+    let response = core.capture_track_strip_preset_json(track_id);
+    if !diagnostic_ok(&response) {
+        let message = diagnostic_message(&response)
+            .unwrap_or_else(|| "the engine refused the copy".to_owned());
+        status.set("STRIP COPY FAILED".to_owned());
+        feedback.set(Some(format!("Copy strip settings failed: {message}")));
+        return false;
+    }
+    let value: serde_json::Value = match serde_json::from_str(&response) {
+        Ok(value) => value,
+        Err(_) => {
+            status.set("STRIP COPY FAILED".to_owned());
+            feedback.set(Some(
+                "Copy strip settings failed: the capture response was unreadable".to_owned(),
+            ));
+            return false;
+        }
+    };
+    let Some(preset_json) = value
+        .get("preset_json")
+        .and_then(serde_json::Value::as_str)
+        .filter(|json| !json.trim().is_empty())
+    else {
+        status.set("STRIP COPY FAILED".to_owned());
+        feedback.set(Some(
+            "Copy strip settings failed: the capture returned no preset".to_owned(),
+        ));
+        return false;
+    };
+    let source_track_name = value
+        .get("source_track_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let kind = value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let plugin_count = value
+        .get("plugin_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    clipboard.set(Some(StripSettingsClipboard {
+        source_track_id: track_id,
+        source_track_name: source_track_name.clone(),
+        kind: kind.clone(),
+        plugin_count,
+        preset_json: preset_json.to_owned(),
+    }));
+    status.set(format!(
+        "STRIP SETTINGS COPIED · {source_track_name} ({kind}, {plugin_count} plugin(s))"
+    ));
+    feedback.set(None);
+    true
+}
+
+/// One refused paste target as the core reports it, rendered as one
+/// feedback sentence naming the track and the refusal reason.
+fn strip_paste_skipped_sentence(entry: &serde_json::Value) -> String {
+    let track_id = entry
+        .get("track_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let track_name = entry
+        .get("track_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let label = if track_name.trim().is_empty() {
+        format!("Track {track_id}")
+    } else {
+        track_name.to_owned()
+    };
+    let code = entry
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("refused");
+    match code {
+        "track_preset_kind_mismatch" => {
+            let preset_kind = entry
+                .get("preset_kind")
+                .and_then(serde_json::Value::as_str)
+                .filter(|kind| !kind.trim().is_empty())
+                .unwrap_or("?");
+            let track_kind = entry
+                .get("track_kind")
+                .and_then(serde_json::Value::as_str)
+                .filter(|kind| !kind.trim().is_empty())
+                .unwrap_or("?");
+            format!(
+                "{label} refused: kind mismatch ({preset_kind} settings do not fit a {track_kind} track)"
+            )
+        }
+        "track_not_found" => format!("{label} refused: track not found"),
+        "invalid_track_id" => format!("{label} refused: invalid track id"),
+        other => format!("{label} refused: {other}"),
+    }
+}
+
+/// PASTE commit for the strip-settings clipboard: applies the copied
+/// preset to every target through `paste_track_strip_preset_json`,
+/// which opens ONE undo transaction for the whole paste and refuses
+/// kind mismatches per track before mutating. Applied tracks refresh
+/// the arrangement mirror; skipped tracks are named in the feedback
+/// line (a partial paste is still one undo step). The edit lock gates
+/// the paste, like the clip clipboard paste.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paste_strip_settings(
+    core: &HirariCore,
+    clipboard: &State<Option<StripSettingsClipboard>>,
+    target_track_ids: &[u32],
+    locked: bool,
+    tracks: &State<Vec<ArrangeTrack>>,
+    status: &State<String>,
+    feedback: &State<Option<String>>,
+) -> bool {
+    if locked {
+        feedback.set(Some("Arrange is locked".to_owned()));
+        return false;
+    }
+    let Some(snapshot) = clipboard.get() else {
+        status.set("STRIP PASTE FAILED".to_owned());
+        feedback.set(Some(
+            "Paste strip settings failed: clipboard empty — copy a track's strip settings first"
+                .to_owned(),
+        ));
+        return false;
+    };
+    if target_track_ids.is_empty() {
+        status.set("STRIP PASTE FAILED".to_owned());
+        feedback.set(Some(
+            "Paste strip settings failed: no target tracks".to_owned(),
+        ));
+        return false;
+    }
+    let response = core.paste_track_strip_preset_json(&snapshot.preset_json, target_track_ids);
+    let value: serde_json::Value = match serde_json::from_str(&response) {
+        Ok(value) => value,
+        Err(_) => {
+            status.set("STRIP PASTE FAILED".to_owned());
+            feedback.set(Some(
+                "Paste strip settings failed: the engine response was unreadable".to_owned(),
+            ));
+            return false;
+        }
+    };
+    let applied = value
+        .get("applied")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let skipped = value
+        .get("skipped")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if applied.is_empty() {
+        status.set("STRIP PASTE FAILED".to_owned());
+        if skipped.is_empty() {
+            let message = diagnostic_message(&response)
+                .unwrap_or_else(|| "the engine refused the paste".to_owned());
+            feedback.set(Some(format!("Paste strip settings failed: {message}")));
+        } else {
+            let sentences: Vec<String> = skipped.iter().map(strip_paste_skipped_sentence).collect();
+            feedback.set(Some(sentences.join("; ")));
+        }
+        return false;
+    }
+    tracks.set(HirariAmeApp::read_arrange_tracks(core));
+    if skipped.is_empty() {
+        let names: Vec<String> = applied
+            .iter()
+            .map(|entry| {
+                let track_id = entry
+                    .get("track_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let track_name = entry
+                    .get("track_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if track_name.trim().is_empty() {
+                    format!("Track {track_id}")
+                } else {
+                    track_name.to_owned()
+                }
+            })
+            .collect();
+        status.set(format!(
+            "STRIP SETTINGS PASTED · {} → {}",
+            snapshot.source_track_name,
+            names.join(", ")
+        ));
+        feedback.set(None);
+    } else {
+        status.set(format!(
+            "STRIP SETTINGS PASTED · {} of {} track(s)",
+            applied.len(),
+            applied.len() + skipped.len()
+        ));
+        let sentences: Vec<String> = skipped.iter().map(strip_paste_skipped_sentence).collect();
+        feedback.set(Some(sentences.join("; ")));
+    }
+    true
+}
+
 impl HirariAmeApp {
     pub(crate) fn track_presets_card_view(&self) -> View {
         // TRACK PRESETS card (PLUGINS page, trailing after the plugin

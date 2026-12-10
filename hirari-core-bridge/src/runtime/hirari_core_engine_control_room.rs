@@ -648,6 +648,42 @@ impl HirariCore {
     // target keeps its own name and routing.
     // ------------------------------------------------------------------
 
+    /// Builds the in-memory preset file for one snapshot track: its
+    /// insert chain (types, bypasses, parameters in order) plus strip
+    /// settings, under `preset_name`. Shared by the file save below and
+    /// the strip-settings clipboard capture, so both capture exactly
+    /// the same state.
+    fn track_preset_file_for_track(
+        track: &crate::project::ProjectTrack,
+        preset_name: String,
+    ) -> crate::templates::TrackPresetFile {
+        crate::templates::TrackPresetFile {
+            format: crate::templates::TRACK_PRESET_FORMAT.to_owned(),
+            version: crate::templates::TRACK_PRESET_VERSION,
+            name: preset_name,
+            source_track_name: track.name.clone(),
+            track_kind: crate::templates::normalize_track_preset_kind(&track.track_type),
+            volume: track.volume,
+            pan: track.pan,
+            muted: track.muted,
+            solo: track.solo,
+            plugins: track
+                .plugin_types
+                .iter()
+                .enumerate()
+                .map(|(index, plugin_type)| crate::templates::TrackPresetPlugin {
+                    plugin_type: *plugin_type,
+                    bypassed: track.plugin_bypasses.get(index).copied().unwrap_or(false),
+                    parameters: track
+                        .plugin_parameter_values
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }
+    }
+
     /// Saves the current chain + strip settings of `track_id` as a named
     /// track preset in the default track-presets directory. An empty
     /// `name` defaults to the track's own name.
@@ -701,31 +737,7 @@ impl HirariCore {
             })
             .to_string();
         }
-        let preset = crate::templates::TrackPresetFile {
-            format: crate::templates::TRACK_PRESET_FORMAT.to_owned(),
-            version: crate::templates::TRACK_PRESET_VERSION,
-            name: preset_name,
-            source_track_name: track.name.clone(),
-            track_kind: crate::templates::normalize_track_preset_kind(&track.track_type),
-            volume: track.volume,
-            pan: track.pan,
-            muted: track.muted,
-            solo: track.solo,
-            plugins: track
-                .plugin_types
-                .iter()
-                .enumerate()
-                .map(|(index, plugin_type)| crate::templates::TrackPresetPlugin {
-                    plugin_type: *plugin_type,
-                    bypassed: track.plugin_bypasses.get(index).copied().unwrap_or(false),
-                    parameters: track
-                        .plugin_parameter_values
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_default(),
-                })
-                .collect(),
-        };
+        let preset = Self::track_preset_file_for_track(track, preset_name);
         let kind = preset.track_kind.clone();
         let plugin_count = preset.plugins.len();
         let preset_name = preset.name.clone();
@@ -895,46 +907,7 @@ impl HirariCore {
         // mapping remaps from remove_plugin are not part of the native
         // rollback; they follow the slots the remove actually performed.
         self.begin_undo_transaction("Apply Track Preset");
-        let mut applied = true;
-        for _ in 0..existing_count {
-            if !self.remove_plugin(track_id, 0) {
-                applied = false;
-                break;
-            }
-        }
-        if applied {
-            for (index, plugin) in preset.plugins.iter().enumerate() {
-                let index = index as u32;
-                if !self.add_plugin(track_id, plugin.plugin_type) {
-                    applied = false;
-                    break;
-                }
-                let parameter_ids = self.get_plugin_parameter_ids(track_id, index);
-                for (position, value) in plugin.parameters.iter().enumerate() {
-                    let parameter_id = parameter_ids
-                        .get(position)
-                        .copied()
-                        .unwrap_or(position as u32);
-                    if !self.set_plugin_parameter(track_id, index, parameter_id, *value) {
-                        applied = false;
-                        break;
-                    }
-                }
-                if !applied {
-                    break;
-                }
-                if !self.set_plugin_bypass(track_id, index, plugin.bypassed) {
-                    applied = false;
-                    break;
-                }
-            }
-        }
-        if applied {
-            self.set_track_fader(track_id, preset.volume);
-            self.set_track_pan(track_id, preset.pan);
-            self.set_mute(track_id, preset.muted);
-            self.set_solo(track_id, preset.solo);
-        }
+        let applied = self.apply_track_preset_to_track(&preset, track_id, existing_count);
         if !applied {
             let _ = self.abort_undo_transaction();
             return serde_json::json!({
@@ -964,6 +937,270 @@ impl HirariCore {
             "kind": preset_kind,
             "path": path.to_string_lossy(),
             "plugin_count": plugin_count,
+        })
+        .to_string()
+    }
+
+    /// Replaces one track's chain + strip settings from `preset` WITHOUT
+    /// opening an undo transaction: the caller owns the transaction, so
+    /// the single-track preset apply and the multi-track strip paste
+    /// share this exact mutation sequence (remove the old chain, add
+    /// the preset chain with bypasses + parameters, then fader/pan/
+    /// mute/solo). Returns false at the first refused step; the caller
+    /// aborts its transaction, rolling every track it touched back.
+    fn apply_track_preset_to_track(
+        &self,
+        preset: &crate::templates::TrackPresetFile,
+        track_id: u32,
+        existing_count: usize,
+    ) -> bool {
+        for _ in 0..existing_count {
+            if !self.remove_plugin(track_id, 0) {
+                return false;
+            }
+        }
+        for (index, plugin) in preset.plugins.iter().enumerate() {
+            let index = index as u32;
+            if !self.add_plugin(track_id, plugin.plugin_type) {
+                return false;
+            }
+            let parameter_ids = self.get_plugin_parameter_ids(track_id, index);
+            for (position, value) in plugin.parameters.iter().enumerate() {
+                let parameter_id = parameter_ids
+                    .get(position)
+                    .copied()
+                    .unwrap_or(position as u32);
+                if !self.set_plugin_parameter(track_id, index, parameter_id, *value) {
+                    return false;
+                }
+            }
+            if !self.set_plugin_bypass(track_id, index, plugin.bypassed) {
+                return false;
+            }
+        }
+        self.set_track_fader(track_id, preset.volume);
+        self.set_track_pan(track_id, preset.pan);
+        self.set_mute(track_id, preset.muted);
+        self.set_solo(track_id, preset.solo);
+        true
+    }
+
+    /// Captures `track_id`'s chain + strip settings as an in-memory
+    /// preset JSON (the strip-settings clipboard copy): the same
+    /// document-snapshot capture `save_track_preset_json` writes to a
+    /// file, but returned as `preset_json` for
+    /// [`Self::paste_track_strip_preset_json`] instead of persisted. The
+    /// preset name is the source track's name when that is a valid
+    /// preset name, else a fixed fallback (the clipboard needs a name
+    /// that validates; the source name still rides along separately).
+    pub fn capture_track_strip_preset_json(&self, track_id: u32) -> String {
+        if track_id == 0 {
+            return serde_json::json!({"code":"invalid_track_preset_target","retryable":false})
+                .to_string();
+        }
+        if self.engine_none() {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        }
+        let document =
+            match self.project_document_snapshot_v2("Track Strip Capture", self.get_tempo()) {
+                Ok(document) => document,
+                Err(error) => {
+                    return serde_json::json!({
+                        "code": "track_preset_capture_failed",
+                        "retryable": true,
+                        "message": error.to_string(),
+                    })
+                    .to_string();
+                }
+            };
+        let Some(track) = document.tracks.iter().find(|track| track.id == track_id) else {
+            return serde_json::json!({
+                "code": "track_not_found",
+                "retryable": false,
+                "track_id": track_id,
+            })
+            .to_string();
+        };
+        let preset_name = if crate::templates::track_preset_name_is_valid(&track.name) {
+            track.name.trim().to_owned()
+        } else {
+            "Copied Strip".to_owned()
+        };
+        let preset = Self::track_preset_file_for_track(track, preset_name);
+        let kind = preset.track_kind.clone();
+        let plugin_count = preset.plugins.len();
+        let source_track_name = preset.source_track_name.clone();
+        match preset.to_json() {
+            Ok(preset_json) => serde_json::json!({
+                "ok": true,
+                "operation": "capture_track_strip_preset",
+                "track_id": track_id,
+                "kind": kind,
+                "source_track_name": source_track_name,
+                "plugin_count": plugin_count,
+                "preset_json": preset_json,
+            })
+            .to_string(),
+            Err(error) => serde_json::json!({
+                "code": "track_preset_capture_failed",
+                "retryable": false,
+                "message": error,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Pastes a captured strip-settings preset (`preset_json` from
+    /// [`Self::capture_track_strip_preset_json`]) onto every track in
+    /// `target_track_ids` (deduplicated, order preserved) under ONE
+    /// native undo transaction (`Paste Strip Settings`): one undo
+    /// restores every pasted track. Kind mismatches and unknown ids are
+    /// refused per track BEFORE the transaction opens and reported in
+    /// `skipped` (with both kinds for a mismatch); the matching tracks
+    /// still paste. A refused mutation step aborts the whole
+    /// transaction, so a failed paste changes nothing. When no target
+    /// is applicable no transaction is opened at all.
+    pub fn paste_track_strip_preset_json(&self, preset_json: &str, target_track_ids: &[u32]) -> String {
+        let preset = match crate::templates::TrackPresetFile::from_json(preset_json) {
+            Ok(preset) => preset,
+            Err(error) => {
+                return serde_json::json!({
+                    "code": "track_strip_clipboard_invalid",
+                    "retryable": false,
+                    "message": error,
+                })
+                .to_string();
+            }
+        };
+        if target_track_ids.is_empty() {
+            return serde_json::json!({
+                "code": "track_strip_paste_no_targets",
+                "retryable": false,
+            })
+            .to_string();
+        }
+        if self.engine_none() {
+            return "{\"code\":\"engine_unavailable\",\"retryable\":true}".to_owned();
+        }
+        let document =
+            match self.project_document_snapshot_v2("Track Strip Paste", self.get_tempo()) {
+                Ok(document) => document,
+                Err(error) => {
+                    return serde_json::json!({
+                        "code": "track_preset_capture_failed",
+                        "retryable": true,
+                        "message": error.to_string(),
+                    })
+                    .to_string();
+                }
+            };
+        let preset_kind = crate::templates::normalize_track_preset_kind(&preset.track_kind);
+        let mut planned: Vec<(u32, String, usize)> = Vec::new();
+        let mut skipped: Vec<serde_json::Value> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        for &target_id in target_track_ids {
+            if seen.contains(&target_id) {
+                continue;
+            }
+            seen.push(target_id);
+            if target_id == 0 {
+                skipped.push(serde_json::json!({
+                    "track_id": target_id,
+                    "track_name": "",
+                    "code": "invalid_track_id",
+                }));
+                continue;
+            }
+            let Some(target) = document.tracks.iter().find(|track| track.id == target_id) else {
+                skipped.push(serde_json::json!({
+                    "track_id": target_id,
+                    "track_name": "",
+                    "code": "track_not_found",
+                }));
+                continue;
+            };
+            let track_kind = crate::templates::normalize_track_preset_kind(&target.track_type);
+            if !preset_kind.eq_ignore_ascii_case(&track_kind) {
+                skipped.push(serde_json::json!({
+                    "track_id": target_id,
+                    "track_name": target.name,
+                    "code": "track_preset_kind_mismatch",
+                    "preset_kind": preset_kind,
+                    "track_kind": track_kind,
+                }));
+                continue;
+            }
+            planned.push((target_id, target.name.clone(), target.plugin_types.len()));
+        }
+        if planned.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "code": "track_strip_paste_no_applicable_tracks",
+                "retryable": false,
+                "source_track_name": preset.source_track_name,
+                "kind": preset_kind,
+                "applied": [],
+                "skipped": skipped,
+            })
+            .to_string();
+        }
+        // One transaction around every target: the native manager groups
+        // every recorded op between begin/end into a single
+        // `Paste Strip Settings` step. The per-track apply helper opens
+        // no transaction of its own (a nested begin would roll this one
+        // back), so the whole paste is exactly one undo step.
+        self.begin_undo_transaction("Paste Strip Settings");
+        let mut failed_track_id = 0u32;
+        for (target_id, _, existing_count) in &planned {
+            if !self.apply_track_preset_to_track(&preset, *target_id, *existing_count) {
+                failed_track_id = *target_id;
+                break;
+            }
+        }
+        if failed_track_id != 0 {
+            let _ = self.abort_undo_transaction();
+            return serde_json::json!({
+                "ok": false,
+                "code": "track_strip_paste_failed",
+                "retryable": false,
+                "failed_track_id": failed_track_id,
+                "source_track_name": preset.source_track_name,
+                "kind": preset_kind,
+                "applied": [],
+                "skipped": skipped,
+                "message": "a paste step was refused; the whole paste was rolled back",
+            })
+            .to_string();
+        }
+        if !self.end_undo_transaction() {
+            let _ = self.abort_undo_transaction();
+            return serde_json::json!({
+                "ok": false,
+                "code": "track_strip_paste_failed",
+                "retryable": true,
+                "failed_track_id": planned.first().map(|(track_id, _, _)| *track_id).unwrap_or(0),
+                "source_track_name": preset.source_track_name,
+                "kind": preset_kind,
+                "applied": [],
+                "skipped": skipped,
+                "message": "the paste undo transaction could not be committed; the change was rolled back",
+            })
+            .to_string();
+        }
+        let applied: Vec<serde_json::Value> = planned
+            .iter()
+            .map(|(track_id, track_name, _)| {
+                serde_json::json!({"track_id": track_id, "track_name": track_name})
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "operation": "paste_track_strip_preset",
+            "source_track_name": preset.source_track_name,
+            "kind": preset_kind,
+            "plugin_count": preset.plugins.len(),
+            "applied": applied,
+            "skipped": skipped,
         })
         .to_string()
     }
@@ -1211,5 +1448,146 @@ mod track_preset_tests {
         assert_eq!(empty["presets"].as_array().expect("presets array").len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seeds a source audio track with a two-plugin chain and a
+    /// non-default strip, captures it in memory (no file), and returns
+    /// `(source_id, preset_json)`.
+    fn seed_and_capture_strip(core: &crate::HirariCore) -> (u32, String) {
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.set_track_name(source, "Source Vox"));
+        assert!(core.add_plugin(source, 1), "compressor must add");
+        assert!(core.add_plugin(source, 7), "reverb must add");
+        assert!(core.set_plugin_parameter(source, 0, 0, 0.25));
+        assert!(core.set_plugin_bypass(source, 1, true));
+        core.set_track_fader(source, 0.42);
+        core.set_track_pan(source, -0.3);
+        core.set_mute(source, true);
+
+        let captured = parse(&core.capture_track_strip_preset_json(source));
+        assert_eq!(captured["ok"], true, "capture must succeed: {captured}");
+        assert_eq!(captured["kind"], "Audio");
+        assert_eq!(captured["source_track_name"], "Source Vox");
+        assert_eq!(captured["plugin_count"], 2);
+        let preset_json = captured["preset_json"]
+            .as_str()
+            .expect("capture must carry the preset json")
+            .to_owned();
+        (source, preset_json)
+    }
+
+    #[test]
+    fn strip_paste_applies_to_two_tracks_refuses_mismatch_as_one_undo() {
+        let core = crate::HirariCore::new_offline().expect("offline core");
+        let (_source, preset_json) = seed_and_capture_strip(&core);
+
+        let target_a = core.add_audio_track();
+        assert_ne!(target_a, 0);
+        assert!(core.set_track_name(target_a, "Target A"));
+        assert!(core.add_plugin(target_a, 2), "gate must add as the old chain");
+        let target_b = core.add_audio_track();
+        assert_ne!(target_b, 0);
+        assert!(core.set_track_name(target_b, "Target B"));
+        let instrument = core.add_instrument_track();
+        assert_ne!(instrument, 0);
+        assert!(core.set_track_name(instrument, "Keys Inst"));
+
+        let depth_before = core.undo_depth();
+        let pasted = parse(&core.paste_track_strip_preset_json(
+            &preset_json,
+            &[target_a, target_b, instrument],
+        ));
+        assert_eq!(pasted["ok"], true, "paste must succeed: {pasted}");
+        let applied = pasted["applied"].as_array().expect("applied array");
+        assert_eq!(applied.len(), 2, "both audio targets paste: {pasted}");
+        assert_eq!(applied[0]["track_name"], "Target A");
+        assert_eq!(applied[1]["track_name"], "Target B");
+        let skipped = pasted["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1, "the instrument is refused: {pasted}");
+        assert_eq!(skipped[0]["track_id"], instrument);
+        assert_eq!(skipped[0]["track_name"], "Keys Inst");
+        assert_eq!(skipped[0]["code"], "track_preset_kind_mismatch");
+        assert_eq!(skipped[0]["preset_kind"], "Audio");
+        assert_eq!(skipped[0]["track_kind"], "Instrument");
+
+        for target in [target_a, target_b] {
+            let after = document_track(&core, target);
+            assert_eq!(after.plugin_types, vec![1, 7], "chain must come from the source");
+            assert_eq!(after.plugin_bypasses, vec![false, true]);
+            assert!(
+                (after.volume - 0.42).abs() < 1e-4,
+                "fader must paste: {}",
+                after.volume
+            );
+            assert!((after.pan + 0.3).abs() < 1e-4, "pan must paste: {}", after.pan);
+            assert!(after.muted, "mute is part of the copied strip");
+        }
+        assert!(
+            document_track(&core, instrument).plugin_types.is_empty(),
+            "the refused instrument must stay untouched"
+        );
+
+        // Exactly one undo step covers the whole multi-track paste, and
+        // one undo restores every pasted track.
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "paste must record exactly one undo step"
+        );
+        core.undo();
+        assert_eq!(
+            document_track(&core, target_a).plugin_types,
+            vec![2],
+            "one undo must restore target A's pre-paste chain"
+        );
+        assert!(
+            document_track(&core, target_b).plugin_types.is_empty(),
+            "one undo must restore target B's pre-paste chain"
+        );
+        assert!(
+            (document_track(&core, target_a).volume - 0.42).abs() > 1e-4,
+            "one undo must restore target A's pre-paste fader"
+        );
+    }
+
+    #[test]
+    fn strip_capture_and_paste_refuse_empty_invalid_and_mismatch_only() {
+        let core = crate::HirariCore::new_offline().expect("offline core");
+
+        let zero = parse(&core.capture_track_strip_preset_json(0));
+        assert_eq!(zero["code"], "invalid_track_preset_target", "{zero}");
+        let unknown = parse(&core.capture_track_strip_preset_json(999_999));
+        assert_eq!(unknown["code"], "track_not_found", "{unknown}");
+
+        let (_source, preset_json) = seed_and_capture_strip(&core);
+        let no_targets = parse(&core.paste_track_strip_preset_json(&preset_json, &[]));
+        assert_eq!(no_targets["code"], "track_strip_paste_no_targets", "{no_targets}");
+
+        let invalid = parse(&core.paste_track_strip_preset_json("not a preset", &[1]));
+        assert_eq!(invalid["code"], "track_strip_clipboard_invalid", "{invalid}");
+
+        // Mismatch-only paste: nothing applicable, no undo entry, and the
+        // refusal still names the track and both kinds.
+        let instrument = core.add_instrument_track();
+        assert_ne!(instrument, 0);
+        assert!(core.set_track_name(instrument, "Only Keys"));
+        let depth_before = core.undo_depth();
+        let refused = parse(&core.paste_track_strip_preset_json(&preset_json, &[instrument]));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["code"], "track_strip_paste_no_applicable_tracks", "{refused}");
+        let skipped = refused["skipped"].as_array().expect("skipped array");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["track_name"], "Only Keys");
+        assert_eq!(skipped[0]["code"], "track_preset_kind_mismatch");
+        assert_eq!(
+            core.undo_depth(),
+            depth_before,
+            "a fully refused paste must record no undo entry"
+        );
+        assert!(
+            document_track(&core, instrument).plugin_types.is_empty(),
+            "the refused paste must leave the instrument untouched"
+        );
     }
 }

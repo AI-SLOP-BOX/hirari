@@ -189,6 +189,9 @@ enum CtxMenuAction {
         color: u32,
     },
     TrackHide(u32),
+    TrackStripCopy(u32),
+    TrackStripPaste(u32),
+    TrackStripPasteAll(u32),
 }
 
 fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
@@ -220,6 +223,15 @@ fn parse_ctx_menu_action(action_id: &str) -> Option<CtxMenuAction> {
             })
         }
         ["ctx", "track", "hide", track] => Some(CtxMenuAction::TrackHide(track.parse().ok()?)),
+        ["ctx", "track", "strip_copy", track] => {
+            Some(CtxMenuAction::TrackStripCopy(track.parse().ok()?))
+        }
+        ["ctx", "track", "strip_paste", track] => {
+            Some(CtxMenuAction::TrackStripPaste(track.parse().ok()?))
+        }
+        ["ctx", "track", "strip_paste_all", track] => {
+            Some(CtxMenuAction::TrackStripPasteAll(track.parse().ok()?))
+        }
         _ => None,
     }
 }
@@ -812,6 +824,47 @@ impl HirariAmeApp {
             _ => return,
         }
         self.refresh_arrange_state(core);
+    }
+
+    /// Copies one track's channel-strip settings (insert chain plus
+    /// gain/pan/mute/solo) to the strip clipboard, from the arrange
+    /// header context menu or a mixer strip button. The capture goes
+    /// through the core track-preset machinery; the preset JSON rides
+    /// in `strip_settings_clipboard` until a paste consumes it.
+    pub(in crate::ameui) fn copy_ctx_track_strip_settings(&self, track_id: u32) {
+        let Some(core) = &self.core else {
+            self.status.set("STRIP COPY FAILED".to_owned());
+            self.set_transport_feedback("Copy strip settings failed: engine not ready".to_owned());
+            return;
+        };
+        crate::ameui::cards::track_presets_card::copy_strip_settings(
+            core,
+            track_id,
+            &self.strip_settings_clipboard,
+            &self.status,
+            &self.transport_feedback,
+        );
+    }
+
+    /// Pastes the copied strip settings onto `target_track_ids` as ONE
+    /// core undo transaction, with per-track kind-mismatch refusals
+    /// named in the feedback line. The paste-all menu arm expands to
+    /// every mirrored track except the clipboard's source.
+    pub(in crate::ameui) fn paste_ctx_track_strip_settings(&self, target_track_ids: &[u32]) {
+        let Some(core) = &self.core else {
+            self.status.set("STRIP PASTE FAILED".to_owned());
+            self.set_transport_feedback("Paste strip settings failed: engine not ready".to_owned());
+            return;
+        };
+        crate::ameui::cards::track_presets_card::paste_strip_settings(
+            core,
+            &self.strip_settings_clipboard,
+            target_track_ids,
+            self.arrange_locked.get(),
+            &self.tracks,
+            &self.status,
+            &self.transport_feedback,
+        );
     }
 
     /// Sets one track's custom color from the arrange header context
@@ -3668,6 +3721,29 @@ impl App for HirariAmeApp {
                             CtxMenuAction::TrackArm(track_id) => {
                                 self.toggle_ctx_track_flag("arm", track_id)
                             }
+                            CtxMenuAction::TrackStripCopy(track_id) => {
+                                self.copy_ctx_track_strip_settings(track_id)
+                            }
+                            CtxMenuAction::TrackStripPaste(track_id) => {
+                                self.paste_ctx_track_strip_settings(&[track_id])
+                            }
+                            CtxMenuAction::TrackStripPasteAll(_) => {
+                                // Every mirrored track except the copied
+                                // source; the helper names the empty
+                                // clipboard / no-other-tracks cases.
+                                let source = self
+                                    .strip_settings_clipboard
+                                    .get()
+                                    .map(|snapshot| snapshot.source_track_id);
+                                let targets: Vec<u32> = self.tracks.with(|tracks| {
+                                    tracks
+                                        .iter()
+                                        .map(|track| track.id)
+                                        .filter(|id| Some(*id) != source)
+                                        .collect()
+                                });
+                                self.paste_ctx_track_strip_settings(&targets);
+                            }
                         }
                     }
                 }
@@ -4600,6 +4676,7 @@ impl App for HirariAmeApp {
         let (x, y) = (x as f32, y as f32);
         let tracks = visible_arrange_tracks(self.tracks.get());
         let locked = self.arrange_locked.get();
+        let strip_clipboard_empty = self.strip_settings_clipboard.get().is_none();
         let frozen = |track_id: u32| {
             self.core
                 .as_ref()
@@ -4639,6 +4716,30 @@ impl App for HirariAmeApp {
                         .checked(track.record_armed),
                 );
             }
+            // Strip-settings clipboard: copy is read-only (never locked
+            // out); the pastes apply the copied chain + strip to this
+            // track, or to every track except the copied source, as one
+            // undo step with kind mismatches refused by name. No
+            // Ctrl+C/V binding: those keys already own the clip/note
+            // clipboards in ARRANGE/MIDI.
+            items.push(Item::new(
+                format!("ctx.track.strip_copy.{track_id}"),
+                "Copy Strip Settings",
+            ));
+            items.push(
+                Item::new(
+                    format!("ctx.track.strip_paste.{track_id}"),
+                    "Paste Strip Settings",
+                )
+                .disabled(locked || strip_clipboard_empty),
+            );
+            items.push(
+                Item::new(
+                    format!("ctx.track.strip_paste_all.{track_id}"),
+                    "Paste Strip Settings to All Other Tracks",
+                )
+                .disabled(locked || strip_clipboard_empty),
+            );
             items.push(
                 Item::new(format!("ctx.track.rename.{track_id}"), "Rename track").disabled(locked),
             );
@@ -6311,12 +6412,25 @@ mod menu_table_tests {
             parse_ctx_menu_action("ctx.track.hide.4"),
             Some(CtxMenuAction::TrackHide(4))
         );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.strip_copy.4"),
+            Some(CtxMenuAction::TrackStripCopy(4))
+        );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.strip_paste.4"),
+            Some(CtxMenuAction::TrackStripPaste(4))
+        );
+        assert_eq!(
+            parse_ctx_menu_action("ctx.track.strip_paste_all.4"),
+            Some(CtxMenuAction::TrackStripPasteAll(4))
+        );
         // Above the Core's 0x00RRGGBB ceiling, non-hex, and bad ids refuse.
         assert_eq!(parse_ctx_menu_action("ctx.track.color.4.1000000"), None);
         assert_eq!(parse_ctx_menu_action("ctx.track.color.4.zzzzzz"), None);
         assert_eq!(parse_ctx_menu_action("ctx.track.rename.x"), None);
         assert_eq!(parse_ctx_menu_action("ctx.clip.split.3"), None);
         assert_eq!(parse_ctx_menu_action("ctx.track.mute.x"), None);
+        assert_eq!(parse_ctx_menu_action("ctx.track.strip_copy.x"), None);
         assert_eq!(parse_ctx_menu_action("project.open"), None);
     }
 
@@ -6446,6 +6560,144 @@ mod menu_table_tests {
                 .iter()
                 .any(|item| item.id == track),
             "shown track must return to the arrange lanes"
+        );
+    }
+
+    #[test]
+    fn ctx_strip_copy_paste_all_applies_as_one_undo_and_names_mismatch() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+
+        let source = core.add_audio_track();
+        assert_ne!(source, 0);
+        assert!(core.set_track_name(source, "Source Vox"));
+        assert!(core.add_plugin(source, 1), "compressor must add");
+        assert!(core.set_plugin_parameter(source, 0, 0, 0.25));
+        core.set_track_fader(source, 0.42);
+        core.set_track_pan(source, -0.3);
+        core.set_mute(source, true);
+
+        let target_a = core.add_audio_track();
+        assert_ne!(target_a, 0);
+        assert!(core.set_track_name(target_a, "Target A"));
+        assert!(
+            core.add_plugin(target_a, 2),
+            "gate must add as the old chain"
+        );
+        let target_b = core.add_audio_track();
+        assert_ne!(target_b, 0);
+        assert!(core.set_track_name(target_b, "Target B"));
+        let instrument = core.add_instrument_track();
+        assert_ne!(instrument, 0);
+        assert!(core.set_track_name(instrument, "Keys Inst"));
+
+        app.workspace_screen.set("ARRANGE".to_owned());
+        app.refresh_arrange_state(&core);
+
+        let document_track = |track_id: u32| {
+            let document = core
+                .project_document_snapshot_v2("Strip Clipboard Test", core.get_tempo())
+                .expect("document snapshot must succeed");
+            document
+                .tracks
+                .into_iter()
+                .find(|track| track.id == track_id)
+                .expect("track must be in the document snapshot")
+        };
+
+        // No-source feedback: paste before any copy, and copy with no
+        // track selected, both refuse by name without touching tracks.
+        invoke(&mut app, &format!("ctx.track.strip_paste.{target_a}"));
+        assert_eq!(app.status.get(), "STRIP PASTE FAILED");
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("clipboard empty"),
+            "empty-clipboard paste must say so: {feedback}"
+        );
+        invoke(&mut app, "ctx.track.strip_copy.0");
+        assert_eq!(app.status.get(), "STRIP COPY FAILED");
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("no track selected"),
+            "zero-track copy must say so: {feedback}"
+        );
+        assert_eq!(
+            document_track(target_a).plugin_types,
+            vec![2],
+            "the refused attempts must leave chains untouched"
+        );
+
+        // Copy the source strip, then paste to all other tracks: both
+        // audio targets take chain + strip, the instrument is refused
+        // by name, and the whole paste is one undo step.
+        let depth_before = core.undo_depth();
+        invoke(&mut app, &format!("ctx.track.strip_copy.{source}"));
+        assert_eq!(
+            app.status.get(),
+            "STRIP SETTINGS COPIED · Source Vox (Audio, 1 plugin(s))"
+        );
+        assert_eq!(app.transport_feedback.get(), None);
+        assert_eq!(
+            app.strip_settings_clipboard
+                .get()
+                .map(|snapshot| snapshot.source_track_id),
+            Some(source)
+        );
+
+        invoke(&mut app, &format!("ctx.track.strip_paste_all.{source}"));
+        assert_eq!(app.status.get(), "STRIP SETTINGS PASTED · 2 of 3 track(s)");
+        let feedback = app.transport_feedback.get().unwrap_or_default();
+        assert!(
+            feedback.contains("Keys Inst"),
+            "refusal must name the track: {feedback}"
+        );
+        assert!(
+            feedback.contains("kind mismatch"),
+            "refusal must name the reason: {feedback}"
+        );
+        assert!(feedback.contains("Audio"), "{feedback}");
+        assert!(feedback.contains("Instrument"), "{feedback}");
+
+        for target in [target_a, target_b] {
+            let after = document_track(target);
+            assert_eq!(
+                after.plugin_types,
+                vec![1],
+                "chain must come from the source"
+            );
+            assert!(
+                (after.volume - 0.42).abs() < 1e-4,
+                "fader must paste: {}",
+                after.volume
+            );
+            assert!(
+                (after.pan + 0.3).abs() < 1e-4,
+                "pan must paste: {}",
+                after.pan
+            );
+            assert!(after.muted, "mute is part of the copied strip");
+        }
+        assert!(
+            document_track(instrument).plugin_types.is_empty(),
+            "the refused instrument must stay untouched"
+        );
+
+        assert_eq!(
+            core.undo_depth(),
+            depth_before + 1,
+            "the whole paste must be exactly one undo step"
+        );
+        core.undo();
+        assert_eq!(
+            document_track(target_a).plugin_types,
+            vec![2],
+            "one undo must restore target A's chain"
+        );
+        assert!(
+            document_track(target_b).plugin_types.is_empty(),
+            "one undo must restore target B's chain"
         );
     }
 

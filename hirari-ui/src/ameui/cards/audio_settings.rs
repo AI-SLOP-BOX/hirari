@@ -100,6 +100,111 @@ fn autosave_interval_label(secs: u64) -> String {
     }
 }
 
+/// The persisted external-sync settings shape (the core
+/// `SyncProjectSettings` document stored in the shared UI
+/// preferences file by `crate::settings`).
+type SyncSettings = hirari_core_bridge::sync_transport::SyncProjectSettings;
+
+/// The stored external-sync settings, or the defaults when nothing
+/// valid is stored (absent settings keep the legacy auto-detect
+/// behavior: the default candidate's timecode preferences are the
+/// host auto-detect set).
+fn stored_external_sync_settings() -> SyncSettings {
+    crate::settings::load_external_sync()
+        .unwrap_or_else(crate::settings::default_external_sync_settings)
+}
+
+/// Builds the candidate settings for one cycler action: the stored
+/// settings (timecode prefs incl. `project_fps`, MMC device id,
+/// MIDI-clock prefs/destinations) with protocol/source/enabled
+/// replaced by the cycler positions. The enum mapping mirrors the
+/// `EXT_SYNC_PROTOCOLS`/`EXT_SYNC_SOURCES` tables by index.
+/// `None` when the positions are out of range or the resulting
+/// combination is invalid (e.g. enabled Internal + MTC).
+fn external_sync_candidate(protocol: u32, source: u32, enabled: bool) -> Option<SyncSettings> {
+    use hirari_core_bridge::sync_transport::{SyncProtocol, SyncSource};
+    let mut settings = stored_external_sync_settings();
+    settings.protocol = match protocol {
+        0 => SyncProtocol::MidiClock,
+        1 => SyncProtocol::Mtc,
+        2 => SyncProtocol::Ltc,
+        _ => return None,
+    };
+    settings.source = match source {
+        0 => SyncSource::Internal,
+        1 => SyncSource::MidiPort(1),
+        2 => SyncSource::MidiPort(2),
+        3 => SyncSource::AudioDevice(1),
+        4 => SyncSource::AudioDevice(2),
+        5 => SyncSource::Network(8000),
+        _ => return None,
+    };
+    settings.enabled = enabled;
+    // The settings' own validation is the candidate gate, so an
+    // invalid combination never reaches the engine or the store.
+    settings.to_json().ok()?;
+    Some(settings)
+}
+
+/// Applies one candidate settings document through the prefs-aware
+/// configure route (stored `project_fps`/auto-detect/MMC id thread
+/// to the host follower instead of the legacy auto-detect fallback)
+/// and, on an accepted (`ok:true`) response, persists the candidate
+/// so the next restart restores exactly what was applied. A failed
+/// persist surfaces as feedback but the applied engine state stands
+/// (the next poll mirrors the engine, never the failed write).
+fn apply_external_sync_settings(
+    core: &HirariCore,
+    candidate: &SyncSettings,
+    status: &ame_ui::app::State<String>,
+    feedback: &ame_ui::app::State<Option<String>>,
+) -> bool {
+    use hirari_core_bridge::sync_transport::{SyncProtocol, SyncSource};
+    let protocol_str = match candidate.protocol {
+        SyncProtocol::MidiClock => "midi_clock",
+        SyncProtocol::Mtc => "mtc",
+        SyncProtocol::Ltc => "ltc",
+    };
+    let source_str = match candidate.source {
+        SyncSource::Internal => "internal".to_owned(),
+        SyncSource::MidiPort(id) => format!("midi:{id}"),
+        SyncSource::AudioDevice(id) => format!("audio:{id}"),
+        SyncSource::Network(port) => format!("network:{port}"),
+    };
+    let Ok(preferences_json) = candidate.to_json() else {
+        feedback.set(Some(
+            "External sync rejected: invalid_sync_configuration".to_owned(),
+        ));
+        return false;
+    };
+    let response = core.configure_external_sync_with_prefs_json(
+        protocol_str,
+        &source_str,
+        candidate.enabled,
+        Some(&preferences_json),
+    );
+    let value: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
+    if value["ok"].as_bool().unwrap_or(false) {
+        if crate::settings::save_external_sync(candidate) {
+            set_sync_fps_value(
+                candidate.timecode.project_fps,
+                candidate.timecode.auto_detect_frame_rate,
+            );
+        } else {
+            feedback.set(Some("External sync could not be saved".to_owned()));
+        }
+        status.set(format!(
+            "EXTERNAL SYNC {}",
+            if candidate.enabled { "ON" } else { "OFF" }
+        ));
+        true
+    } else {
+        let code = value["code"].as_str().unwrap_or("rejected");
+        feedback.set(Some(format!("External sync rejected: {code}")));
+        false
+    }
+}
+
 fn apply_external_sync(
     core: &HirariCore,
     protocol: u32,
@@ -108,25 +213,58 @@ fn apply_external_sync(
     status: &ame_ui::app::State<String>,
     feedback: &ame_ui::app::State<Option<String>>,
 ) -> bool {
-    let Some((protocol_str, _)) = EXT_SYNC_PROTOCOLS.get(protocol as usize) else {
-        return false;
-    };
-    let Some((source_str, _)) = EXT_SYNC_SOURCES.get(source as usize) else {
-        return false;
-    };
-    let response = core.configure_external_sync_json(protocol_str, source_str, enabled);
-    let value: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
-    if value["ok"].as_bool().unwrap_or(false) {
-        status.set(format!(
-            "EXTERNAL SYNC {}",
-            if enabled { "ON" } else { "OFF" }
+    let Some(candidate) = external_sync_candidate(protocol, source, enabled) else {
+        feedback.set(Some(
+            "External sync rejected: invalid_sync_configuration".to_owned(),
         ));
-        true
-    } else {
-        let code = value["code"].as_str().unwrap_or("rejected");
-        feedback.set(Some(format!("External sync rejected: {code}")));
-        false
-    }
+        return false;
+    };
+    apply_external_sync_settings(core, &candidate, status, feedback)
+}
+
+// Session copy of the sync project frame rate, mirroring the
+// pre-roll session cell above: it adopts the persisted
+// `project_fps`/`auto_detect_frame_rate` on first use and moves
+// only after a successful persist, so the painted FPS cycler label
+// always matches what a restart would configure.
+thread_local! {
+    static SYNC_FPS_SESSION: std::cell::RefCell<Option<(u8, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The session `(project_fps, auto_detect_frame_rate)`, adopting
+/// the stored settings on first use (defaults when nothing valid
+/// is stored: nominal 30 with auto-detect on).
+fn sync_fps_value() -> (u8, bool) {
+    SYNC_FPS_SESSION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let value = slot.unwrap_or_else(|| {
+            let stored = stored_external_sync_settings();
+            (
+                stored.timecode.project_fps,
+                stored.timecode.auto_detect_frame_rate,
+            )
+        });
+        *slot = Some(value);
+        value
+    })
+}
+
+fn set_sync_fps_value(project_fps: u8, auto_detect: bool) {
+    SYNC_FPS_SESSION.with(|cell| *cell.borrow_mut() = Some((project_fps, auto_detect)));
+}
+
+/// Next FPS cycler preset above `current`, wrapping to the first.
+/// Presets stay inside the timecode domain the lock engine accepts
+/// (24/25/29/30); picking one turns auto-detection off (strict), so
+/// the chosen rate is the rate the follower locks against.
+fn next_sync_fps_preset(current: u8) -> u8 {
+    const PRESETS: [u8; 4] = [24, 25, 29, 30];
+    PRESETS
+        .iter()
+        .copied()
+        .find(|preset| *preset > current)
+        .unwrap_or(PRESETS[0])
 }
 
 impl HirariAmeApp {
@@ -413,10 +551,13 @@ impl HirariAmeApp {
             low_latency_button.secondary()
         };
 
-        // External sync setup: protocol/source cyclers plus the enable
-        // toggle, applied through configure_external_sync_json. All
-        // three labels mirror engine state each poll, so a rejected
-        // combination (e.g. enabled Internal + MTC) never sticks.
+        // External sync setup: protocol/source cyclers, the enable
+        // toggle, and the project-FPS cycler, applied through the
+        // prefs-aware configure route with the persisted sync
+        // settings (and persisted on acceptance, restored at
+        // startup). All labels mirror engine state each poll, so a
+        // rejected combination (e.g. enabled Internal + MTC) never
+        // sticks.
         let sync_protocol_index = self.ext_sync_protocol.get().min(2) as usize;
         let sync_source_index = self.ext_sync_source.get().min(5) as usize;
         let sync_enabled_now = self.ext_sync_enabled.get();
@@ -506,6 +647,57 @@ impl HirariAmeApp {
         } else {
             sync_enable_button.secondary()
         };
+        // Project frame-rate cycler: picking a rate stores it as a
+        // strict (auto-detect off) `project_fps` in the persisted
+        // sync settings and re-applies the current protocol/source/
+        // enabled with it, so the host follower locks against the
+        // real project rate instead of adopting the wire rate. With
+        // nothing stored the label reads AUTO (the legacy default).
+        let (sync_fps_now, sync_fps_auto) = sync_fps_value();
+        let sync_fps_label = if sync_fps_auto {
+            "FPS: AUTO".to_owned()
+        } else {
+            format!("FPS: {sync_fps_now}")
+        };
+        let sync_fps_core = self.core.clone();
+        let sync_fps_protocol = self.ext_sync_protocol.clone();
+        let sync_fps_source = self.ext_sync_source.clone();
+        let sync_fps_enabled = self.ext_sync_enabled.clone();
+        let sync_fps_status = self.status.clone();
+        let sync_fps_feedback = self.transport_feedback.clone();
+        let sync_fps_button = ButtonView::new(sync_fps_label)
+            .action_id("audio.external_sync_fps")
+            .tooltip("Cycle external sync project frame rate (strict; AUTO adopts the wire rate)")
+            .secondary()
+            .on_press(move |_| {
+                let Some(core) = &sync_fps_core else {
+                    return;
+                };
+                let Some(mut candidate) = external_sync_candidate(
+                    sync_fps_protocol.get(),
+                    sync_fps_source.get(),
+                    sync_fps_enabled.get(),
+                ) else {
+                    sync_fps_feedback.set(Some(
+                        "External sync rejected: invalid_sync_configuration".to_owned(),
+                    ));
+                    return;
+                };
+                candidate.timecode.project_fps =
+                    next_sync_fps_preset(candidate.timecode.project_fps);
+                candidate.timecode.auto_detect_frame_rate = false;
+                if apply_external_sync_settings(
+                    core,
+                    &candidate,
+                    &sync_fps_status,
+                    &sync_fps_feedback,
+                ) {
+                    sync_fps_status.set(format!(
+                        "EXTERNAL SYNC FPS {}",
+                        candidate.timecode.project_fps
+                    ));
+                }
+            });
 
         // Undo depth + timed-autosave interval (round-15 P3-12),
         // persist-first like the focus/mixer toggles: the preference
@@ -624,6 +816,14 @@ impl HirariAmeApp {
                 sync_enable_button.into(),
                 View::Caption(self.ext_sync_readout.get()),
             ]),
+            // The FPS cycler gets its own row: appended to the sync
+            // row it paints past the card's clipped edge (no paint
+            // bounds), while the readout caption after the toggle
+            // is harmless when clipped.
+            View::HStack(vec![
+                View::Caption("PROJECT FPS".to_owned()),
+                sync_fps_button.into(),
+            ]),
         ]);
 
         audio_card
@@ -710,5 +910,118 @@ mod tests {
             crate::settings::load_audio().map(|stored| stored.preroll_bars),
             Some(0)
         );
+    }
+
+    #[test]
+    fn sync_fps_preset_cycles_the_wire_rates() {
+        assert_eq!(next_sync_fps_preset(24), 25);
+        assert_eq!(next_sync_fps_preset(25), 29);
+        assert_eq!(next_sync_fps_preset(29), 30);
+        assert_eq!(next_sync_fps_preset(30), 24);
+        // Hand-edited in-between values cycle to the next preset.
+        assert_eq!(next_sync_fps_preset(26), 29);
+    }
+
+    #[test]
+    fn external_sync_restores_stored_fps_and_fps_cycler_persists() {
+        use hirari_core_bridge::sync_transport::{
+            SyncProtocol, SyncSource, TimecodeLockPreferences,
+        };
+        let previous = crate::settings::load_external_sync();
+        // Seed a stored strict-29, enabled MTC configuration: the
+        // next app creation must restore it into the engine (and
+        // the poll mirrors) instead of the legacy defaults.
+        let mut seeded = crate::settings::default_external_sync_settings();
+        seeded.source = SyncSource::MidiPort(1);
+        seeded.protocol = SyncProtocol::Mtc;
+        seeded.enabled = true;
+        seeded.timecode = TimecodeLockPreferences {
+            lock_frames: 3,
+            drop_out_frames: 10,
+            inhibit_restart_ms: 500,
+            auto_detect_frame_rate: false,
+            project_fps: 29,
+        };
+        seeded.mmc_device_id = 7;
+        assert!(crate::settings::save_external_sync(&seeded));
+        set_sync_fps_value(29, false);
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..25 {
+            app.poll_engine();
+        }
+        assert!(
+            app.ext_sync_enabled.get(),
+            "stored enabled sync restores at startup"
+        );
+        assert_eq!(app.ext_sync_protocol.get(), 1);
+        assert_eq!(app.ext_sync_source.get(), 1);
+        assert_eq!(sync_fps_value(), (29, false));
+
+        // Taller viewport than the pre-roll test: the sync row sits
+        // low in the audio card, and the FPS row below it must
+        // paint inside the harness viewport to be clickable.
+        let viewport = ame_ui::app::Viewport {
+            width: 1586,
+            height: 1400,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        let fps_button = harness
+            .find_button("FPS: 29")
+            .expect("FPS cycler paints stored rate");
+        let clicked = harness.click_button(fps_button).unwrap();
+        assert!(
+            clicked,
+            "FPS cycler click must land (bounds {:?}, readout {:?})",
+            harness.button_bounds(fps_button),
+            harness.app().ext_sync_readout.get()
+        );
+        let stored = crate::settings::load_external_sync().expect("FPS cycle persists");
+        assert_eq!(stored.timecode.project_fps, 30);
+        assert!(
+            !stored.timecode.auto_detect_frame_rate,
+            "picked rate is strict"
+        );
+        assert!(stored.enabled, "FPS cycle re-applies current enabled state");
+        assert_eq!(stored.mmc_device_id, 7, "stored MMC id preserved");
+        assert_eq!(sync_fps_value(), (30, false));
+        harness.refresh().unwrap();
+        assert!(
+            harness.find_button("FPS: 30").is_some(),
+            "cycler repaints the picked rate"
+        );
+
+        // Toggling sync off persists disabled with the picked rate.
+        let toggle = harness
+            .find_button("EXTERNAL SYNC")
+            .expect("sync toggle paints");
+        assert!(harness.click_button(toggle).unwrap());
+        let stored = crate::settings::load_external_sync().expect("toggle persists");
+        assert!(!stored.enabled);
+        assert_eq!(stored.timecode.project_fps, 30);
+
+        // Restore the previously stored block (or the disabled
+        // defaults when none was valid) so the shared settings file
+        // returns to its prior behavior for other tests.
+        match &previous {
+            Some(previous) => {
+                assert!(crate::settings::save_external_sync(previous));
+                set_sync_fps_value(
+                    previous.timecode.project_fps,
+                    previous.timecode.auto_detect_frame_rate,
+                );
+            }
+            None => {
+                assert!(crate::settings::save_external_sync(
+                    &crate::settings::default_external_sync_settings()
+                ));
+                set_sync_fps_value(30, true);
+            }
+        }
     }
 }
