@@ -2,11 +2,32 @@
 use super::draw_piano::{
     apply_controller_stroke, begin_piano_controller_drag, controller_stroke_events,
     controller_value_at_lane_y, piano_controller_lane, piano_controller_lane_region,
-    take_piano_controller_drag, velocity_at_lane_y, velocity_bar_x, velocity_note_at,
-    with_piano_controller_drag, PianoControllerDrag, PianoControllerLane,
+    set_piano_controller_lane, take_piano_controller_drag, velocity_at_lane_y, velocity_bar_x,
+    velocity_note_at, with_piano_controller_drag, PianoControllerDrag, PianoControllerLane,
     PianoControllerStrokePoint, PIANO_VELOCITY_LANE,
 };
 use crate::ameui::*;
+
+/// Sorted `(track, pitch, start-beat bits, velocity)` keys for an
+/// order-insensitive velocity comparison between two note lists,
+/// with velocity clamped the way `notes_to_contracts` clamps it on
+/// commit — the velocity-drag release uses it to skip the replace
+/// (and its undo entry) when a drag changed nothing.
+fn velocity_keys(notes: &[PianoNote]) -> Vec<(u32, u8, u32, u8)> {
+    let mut keys: Vec<(u32, u8, u32, u8)> = notes
+        .iter()
+        .map(|note| {
+            (
+                note.track_id,
+                note.pitch,
+                note.start_beat.to_bits(),
+                note.velocity.clamp(1, 127),
+            )
+        })
+        .collect();
+    keys.sort_unstable();
+    keys
+}
 
 /// Inserts (or replaces) one stroke point, keeping the stroke sorted
 /// by pixel column — at most one point per x-pixel column (the
@@ -203,13 +224,18 @@ impl HirariAmeApp {
                     }) else {
                         return false;
                     };
-                    let velocity = velocity_at_lane_y(canvas_height, event.y as f32);
+                    // Note velocities live in 1..=127 (the VEL-
+                    // button clamp and the commit clamp): the lane
+                    // floor maps to raw 0, clamped here so the live
+                    // preview is exactly what release commits.
+                    let velocity = velocity_at_lane_y(canvas_height, event.y as f32).max(1);
                     let mut notes = notes.clone();
                     notes[global_index].velocity = velocity;
                     self.piano_notes.set(notes);
                     self.selected_note.set(Some(global_index));
                     self.selected_notes.set(Vec::new());
                     self.piano_velocity_drag = Some((event.y, event.x));
+                    self.status.set(format!("VELOCITY {velocity}"));
                     return true;
                 }
                 let notes = self.piano_notes.get();
@@ -336,9 +362,9 @@ impl HirariAmeApp {
                     marquee.3 = event.y;
                     return true;
                 }
-                if let Some((_, last_x)) = &mut self.piano_velocity_drag {
+                if let Some((drag_y, last_x)) = &mut self.piano_velocity_drag {
                     let canvas_height = self.piano_canvas_height;
-                    let velocity = velocity_at_lane_y(canvas_height, event.y as f32);
+                    let velocity = velocity_at_lane_y(canvas_height, event.y as f32).max(1);
                     let mut notes = self.piano_notes.get();
                     let (start_x, end_x) = (event.x.min(*last_x), event.x.max(*last_x));
                     for note in notes.iter_mut().filter(|note| {
@@ -352,7 +378,9 @@ impl HirariAmeApp {
                         note.velocity = velocity;
                     }
                     self.piano_notes.set(notes);
+                    *drag_y = event.y;
                     *last_x = event.x;
+                    self.status.set(format!("VELOCITY {velocity}"));
                     return true;
                 }
                 if with_piano_controller_drag(|drag| {
@@ -391,7 +419,20 @@ impl HirariAmeApp {
                 }
                 if let Some((_, _)) = self.piano_velocity_drag.take() {
                     let notes = self.piano_notes.get();
-                    self.replace_notes(notes);
+                    // A press that never changed a velocity (or a
+                    // drag back to the starting values) must not
+                    // mint an empty undo entry: skip the replace
+                    // when the mirror already matches the engine's
+                    // canonical velocities.
+                    let unchanged = self.core.as_ref().is_some_and(|core| {
+                        let engine = parse_midi_notes(&core.midi_notes_json(), |samples| {
+                            core.samples_to_beats(samples)
+                        });
+                        velocity_keys(&engine) == velocity_keys(&notes)
+                    });
+                    if !unchanged {
+                        self.replace_notes(notes);
+                    }
                     return true;
                 }
                 if let Some((x1, y1, x2, y2)) = self.piano_marquee.take() {
@@ -589,5 +630,194 @@ mod tests {
         assert!(crate::ameui::shell::draw_piano::piano_controller_drag_snapshot().is_none());
 
         crate::ameui::shell::draw_piano::set_piano_controller_lane(lane_before);
+    }
+
+    /// App on the piano roll with three notes (beats 1/2/3, velocities
+    /// 90/80/70) at 10px per beat on a 200px canvas (velocity lane
+    /// span y=164..=196), mirroring the controller-lane test setup.
+    fn velocity_test_app() -> (HirariAmeApp, std::rc::Rc<HirariCore>, u32) {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline engine");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        for (pitch, velocity, beat) in [(60u8, 90u8, 1.0), (64, 80, 2.0), (67, 70, 3.0)] {
+            let start = core.beats_to_samples(beat);
+            core.set_midi_note(track, pitch, velocity, start, core.beats_to_samples(0.5));
+        }
+        // Leak the context so the app's states outlive this helper
+        // (the `app_with_notes` precedent in the keyboard tests).
+        std::mem::forget(context);
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        app.piano_geometry = PianoRollGeometry {
+            px_per_beat: 10.0,
+            px_per_pitch: 10.0,
+            top_pitch: 72,
+            bottom_pitch: 60,
+        };
+        app.piano_canvas_height = 200.0;
+        (app, core, track)
+    }
+
+    fn engine_velocities(core: &HirariCore) -> Vec<u8> {
+        parse_midi_notes(&core.midi_notes_json(), |samples| {
+            core.samples_to_beats(samples)
+        })
+        .iter()
+        .map(|note| note.velocity)
+        .collect()
+    }
+
+    fn mirror_velocities(app: &HirariAmeApp) -> Vec<u8> {
+        app.piano_notes
+            .get()
+            .iter()
+            .map(|note| note.velocity)
+            .collect()
+    }
+
+    #[test]
+    fn velocity_lane_drag_paints_live_and_commits_as_one_undo_step() {
+        let (mut app, core, _track) = velocity_test_app();
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        assert_eq!(mirror_velocities(&app), vec![90, 80, 70]);
+
+        // Press the beat-1 bar at y=188 (velocity 32): the mirror
+        // previews live, the engine stays untouched, and the status
+        // names the live value.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, 188.0)));
+        assert_eq!(mirror_velocities(&app), vec![32, 80, 70]);
+        assert_eq!(engine_velocities(&core), vec![90, 80, 70]);
+        assert_eq!(app.status.get(), "VELOCITY 32");
+        assert_eq!(app.selected_note.get(), Some(0));
+
+        // Dragging across to the lane top (y=164, velocity 127)
+        // paints every bar the segment passes, the starting bar
+        // included (the classic key-editor paint); a vertical-only
+        // move then rides the last bar down to velocity 64 at y=180.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 30.0, 164.0)));
+        assert_eq!(mirror_velocities(&app), vec![127, 127, 127]);
+        assert_eq!(app.status.get(), "VELOCITY 127");
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 30.0, 180.0)));
+        assert_eq!(mirror_velocities(&app), vec![127, 127, 64]);
+        assert_eq!(engine_velocities(&core), vec![90, 80, 70]);
+
+        // Release commits the whole paint as one note-list replace:
+        // a single undo restores every velocity, redo replays them.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 30.0, 180.0)));
+        assert!(app.piano_velocity_drag.is_none());
+        assert_eq!(engine_velocities(&core), vec![127, 127, 64]);
+        core.undo();
+        assert_eq!(
+            engine_velocities(&core),
+            vec![90, 80, 70],
+            "one undo must revert the whole velocity paint"
+        );
+        core.redo();
+        assert_eq!(engine_velocities(&core), vec![127, 127, 64]);
+
+        set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn velocity_lane_drag_to_lane_bottom_clamps_to_one() {
+        let (mut app, core, _track) = velocity_test_app();
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+
+        // The lane floor maps to raw 0; note velocities live in
+        // 1..=127 (the VEL- button clamp), so the live preview and
+        // the commit both read 1 instead of the bar vanishing at 0.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, 188.0)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 10.0, 196.0)));
+        assert_eq!(mirror_velocities(&app)[0], 1);
+        assert_eq!(app.status.get(), "VELOCITY 1");
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 10.0, 196.0)));
+        assert_eq!(engine_velocities(&core), vec![1, 80, 70]);
+
+        set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn velocity_lane_click_without_change_mints_no_undo_entry() {
+        let (mut app, core, _track) = velocity_test_app();
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        let top_before = core.undo_top_name();
+
+        // Press the beat-1 bar exactly at its current velocity (90)
+        // and release without moving: nothing changed, so no undo
+        // entry may be minted for the click.
+        let y = f64::from(crate::ameui::shell::draw_piano::lane_y_for_velocity(
+            200.0, 90,
+        ));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, y)));
+        assert_eq!(mirror_velocities(&app), vec![90, 80, 70]);
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Up, 10.0, y)));
+        assert_eq!(engine_velocities(&core), vec![90, 80, 70]);
+        assert_eq!(
+            core.undo_top_name(),
+            top_before,
+            "a no-change velocity click must not push an undo entry"
+        );
+
+        set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn velocity_lane_cancel_discards_preview_and_lock_blocks_the_lane() {
+        let (mut app, core, _track) = velocity_test_app();
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, 188.0)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 20.0, 164.0)));
+        assert_eq!(mirror_velocities(&app), vec![127, 127, 70]);
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Cancelled, 20.0, 164.0)));
+        assert!(app.piano_velocity_drag.is_none());
+        assert_eq!(mirror_velocities(&app), vec![90, 80, 70]);
+        assert_eq!(engine_velocities(&core), vec![90, 80, 70]);
+
+        // The arrange lock holds the lane too: press selects nothing
+        // and arms no drag.
+        app.arrange_locked.set(true);
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, 188.0)));
+        assert!(app.piano_velocity_drag.is_none());
+        assert_eq!(mirror_velocities(&app), vec![90, 80, 70]);
+
+        set_piano_controller_lane(lane_before);
+    }
+
+    #[test]
+    fn previews_velocity_lane_drag() {
+        let Ok(output) = std::env::var("HIRARI_VELOCITY_SHOT") else {
+            return;
+        };
+        let (mut app, _core, _track) = velocity_test_app();
+        let lane_before = piano_controller_lane();
+        set_piano_controller_lane(PianoControllerLane::Velocity);
+        app.workspace_screen.set("MIDI".to_owned());
+
+        // Mid-drag at velocity 127 across the first two bars: the
+        // lane label and status carry the live value while the
+        // painted bars preview in the mirror.
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Down, 10.0, 188.0)));
+        assert!(app.on_piano_pointer(pointer(CanvasPointerPhase::Moved, 20.0, 164.0)));
+        assert_eq!(app.status.get(), "VELOCITY 127");
+        let mut harness = ame_ui::testing::UiTestHarness::new(
+            app,
+            ame_ui::app::Viewport {
+                width: 1240,
+                height: 1400,
+            },
+        )
+        .unwrap();
+        harness
+            .render_frame_png(std::path::Path::new(&output))
+            .unwrap();
+        set_piano_controller_lane(lane_before);
     }
 }

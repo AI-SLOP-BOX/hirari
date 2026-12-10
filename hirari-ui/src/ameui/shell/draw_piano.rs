@@ -47,12 +47,14 @@ pub(in crate::ameui) fn velocity_bar_x(geometry: &PianoRollGeometry, note: &Pian
     geometry.x_for_beat(note.start_beat)
 }
 
-/// Velocity a lane y maps to (0 at the lane bottom, 127 at the top).
+/// Velocity a lane y maps to (0 at the lane bottom, 127 at the top):
+/// the exact inverse of [`lane_y_for_velocity`], whose cap for value
+/// `v` sits at `top + (1 - v/127) * travel`.
 pub(in crate::ameui) fn velocity_at_lane_y(canvas_height: f32, y: f32) -> u8 {
     const PAD: f32 = 4.0;
     let top = canvas_height - PIANO_VELOCITY_LANE + PAD;
     let travel = (PIANO_VELOCITY_LANE - 2.0 * PAD).max(1.0);
-    let value = ((top - y) / travel * 127.0).round();
+    let value = ((top + travel - y) / travel * 127.0).round();
     value.clamp(0.0, 127.0) as u8
 }
 
@@ -87,6 +89,55 @@ pub(in crate::ameui) fn velocity_note_at(
         }
     }
     best.map(|(index, _)| index)
+}
+
+/// Shortest segment a split may leave on either side of the cut, in
+/// beats: the note-contract floor `notes_to_contracts` applies
+/// (`length_beats.max(0.015625)`), so a split never mints a note the
+/// commit would silently stretch.
+pub(in crate::ameui) const PIANO_SPLIT_MIN_BEATS: f32 = 0.015625;
+
+/// Splits every selected note on `track_id` that strictly spans
+/// `split_beat` into two notes at the cut: the first keeps its start
+/// with its length shortened to the cut, the clone starts at the cut
+/// with the remainder. Both halves keep every other field (pitch,
+/// velocity, lyric, curves), like the copy-drag clone in
+/// `commit_piano_edit`. A note whose cut lands within
+/// [`PIANO_SPLIT_MIN_BEATS`] of either edge, on another track, or
+/// outside the selection is carried over unsplit. Returns `None`
+/// when nothing split, so the caller can refuse without minting an
+/// undo entry (the velocity-drag no-change guard precedent).
+pub(in crate::ameui) fn split_notes_at_beat(
+    notes: &[PianoNote],
+    track_id: u32,
+    selected: &[usize],
+    split_beat: f32,
+) -> Option<Vec<PianoNote>> {
+    if !split_beat.is_finite() || track_id == 0 || selected.is_empty() {
+        return None;
+    }
+    let mut split_any = false;
+    let mut out: Vec<PianoNote> = Vec::with_capacity(notes.len() + selected.len());
+    for (index, note) in notes.iter().enumerate() {
+        let end = note.start_beat + note.length_beats;
+        let spans_cut = note.start_beat.is_finite()
+            && note.length_beats.is_finite()
+            && split_beat >= note.start_beat + PIANO_SPLIT_MIN_BEATS
+            && split_beat <= end - PIANO_SPLIT_MIN_BEATS;
+        if note.track_id == track_id && selected.contains(&index) && spans_cut {
+            let mut first = note.clone();
+            first.length_beats = split_beat - note.start_beat;
+            let mut second = note.clone();
+            second.start_beat = split_beat;
+            second.length_beats = end - split_beat;
+            out.push(first);
+            out.push(second);
+            split_any = true;
+        } else {
+            out.push(note.clone());
+        }
+    }
+    split_any.then_some(out)
 }
 
 /// Which controller lane occupies the strip below the roll
@@ -889,17 +940,24 @@ impl HirariAmeApp {
                     &Circle::new((x, top_y), if is_selected { 2.4 } else { 1.8 }),
                 );
             }
+            // During a velocity drag the lane label carries the live
+            // paint value (the drag's current y through the lane
+            // mapping, clamped like the commit), so the number under
+            // the pointer reads at a glance.
+            let lane_label = match self.piano_velocity_drag {
+                Some((drag_y, _)) => format!(
+                    "VEL {} · DRAG",
+                    velocity_at_lane_y(f64::from(bounds.height) as f32, drag_y as f32).max(1)
+                ),
+                None => "VELOCITY".to_owned(),
+            };
             context.draw_text_in_rect(
                 scene,
                 &bounds,
-                if self.piano_velocity_drag.is_some() {
-                    "VEL · DRAG"
-                } else {
-                    "VELOCITY"
-                },
+                &lane_label,
                 x0 + 4.0,
                 y0 + height - 12.0,
-                64.0,
+                104.0,
                 11.0,
                 8.5,
                 context.theme().secondary_text,
@@ -1318,7 +1376,23 @@ mod tests {
                 lane_y_for_velocity(200.0, value),
                 "CC {value} must share the velocity geometry"
             );
+            // The inverse must round-trip: a bar painted at `value`
+            // reads back as `value` at its cap y (the pitch-bend
+            // mapping above pins the same property), for both the
+            // velocity and the CC readers.
+            let y = lane_y_for_velocity(200.0, value);
+            assert_eq!(
+                velocity_at_lane_y(200.0, y),
+                value,
+                "velocity {value} must round-trip through y={y}"
+            );
+            assert_eq!(cc_at_lane_y(200.0, y), i32::from(value));
         }
+        // Lane endpoints and out-of-range clamps.
+        assert_eq!(velocity_at_lane_y(200.0, 164.0), 127);
+        assert_eq!(velocity_at_lane_y(200.0, 196.0), 0);
+        assert_eq!(velocity_at_lane_y(200.0, -50.0), 127);
+        assert_eq!(velocity_at_lane_y(200.0, 500.0), 0);
         for y in [164.0f32, 180.0, 196.0, 170.5] {
             assert_eq!(
                 cc_at_lane_y(200.0, y),
@@ -1467,6 +1541,98 @@ mod tests {
                 .map(|event| (event.sample, event.value))
                 .collect::<Vec<_>>(),
             vec![(0, 11), (2_000, 30)]
+        );
+    }
+
+    #[test]
+    fn split_notes_at_beat_halves_selected_spanning_notes_only() {
+        // Index 0: selected, spans the cut. Index 1: selected but on
+        // another track. Index 2: on track, spans the cut, unselected.
+        let mut first = piano_note(1, 60);
+        first.start_beat = 0.0;
+        first.length_beats = 2.0;
+        first.velocity = 77;
+        first.lyric = "la".to_owned();
+        let mut foreign = piano_note(2, 64);
+        foreign.start_beat = 0.0;
+        foreign.length_beats = 2.0;
+        let mut unselected = piano_note(1, 67);
+        unselected.start_beat = 0.0;
+        unselected.length_beats = 2.0;
+        let notes = vec![first, foreign, unselected];
+
+        let split = split_notes_at_beat(&notes, 1, &[0, 1], 1.0)
+            .expect("the selected spanning note must split");
+        assert_eq!(split.len(), 4);
+        // First half keeps the start; second half starts at the cut.
+        assert_eq!(
+            (split[0].start_beat, split[0].length_beats),
+            (0.0, 1.0),
+            "first half: {split:?}"
+        );
+        assert_eq!((split[1].start_beat, split[1].length_beats), (1.0, 1.0));
+        // Both halves inherit pitch/velocity/lyric like a copy clone.
+        for half in &split[..2] {
+            assert_eq!((half.track_id, half.pitch, half.velocity), (1, 60, 77));
+            assert_eq!(half.lyric, "la");
+        }
+        // Foreign-track and unselected notes pass through unsplit.
+        assert_eq!(split[2], notes[1]);
+        assert_eq!(split[3], notes[2]);
+    }
+
+    #[test]
+    fn split_notes_at_beat_refuses_cuts_outside_or_too_close_to_an_edge() {
+        let mut note = piano_note(1, 60);
+        note.start_beat = 1.0;
+        note.length_beats = 2.0;
+        let notes = vec![note.clone()];
+        // Before, at the start, at the end, and after the note: no cut.
+        for beat in [0.5, 1.0, 3.0, 3.5] {
+            assert_eq!(
+                split_notes_at_beat(&notes, 1, &[0], beat),
+                None,
+                "beat {beat} must not split"
+            );
+        }
+        // Within the contract floor of either edge: no cut (the remnant
+        // would be stretched by `notes_to_contracts` on commit).
+        assert_eq!(
+            split_notes_at_beat(&notes, 1, &[0], 1.0 + PIANO_SPLIT_MIN_BEATS / 2.0),
+            None
+        );
+        assert_eq!(
+            split_notes_at_beat(&notes, 1, &[0], 3.0 - PIANO_SPLIT_MIN_BEATS / 2.0),
+            None
+        );
+        // Exactly at the floor from an edge still cuts.
+        let at_left_floor =
+            split_notes_at_beat(&notes, 1, &[0], 1.0 + PIANO_SPLIT_MIN_BEATS).expect("floor cut");
+        assert_eq!(at_left_floor.len(), 2);
+        // Degenerate guards: empty selection, track 0, non-finite cut,
+        // and a stale selected index that matches nothing.
+        assert_eq!(split_notes_at_beat(&notes, 1, &[], 2.0), None);
+        assert_eq!(split_notes_at_beat(&notes, 0, &[0], 2.0), None);
+        assert_eq!(split_notes_at_beat(&notes, 1, &[0], f32::NAN), None);
+        assert_eq!(split_notes_at_beat(&notes, 1, &[9], 2.0), None);
+        // A multi-selection cut splits every spanning note at once.
+        let mut chord_top = piano_note(1, 64);
+        chord_top.start_beat = 1.0;
+        chord_top.length_beats = 2.0;
+        let chord = vec![note, chord_top];
+        let split = split_notes_at_beat(&chord, 1, &[0, 1], 2.0).expect("both halves split");
+        assert_eq!(split.len(), 4);
+        assert_eq!(
+            split
+                .iter()
+                .map(|note| (note.pitch, note.start_beat, note.length_beats))
+                .collect::<Vec<_>>(),
+            vec![
+                (60, 1.0, 1.0),
+                (60, 2.0, 1.0),
+                (64, 1.0, 1.0),
+                (64, 2.0, 1.0)
+            ]
         );
     }
 }
