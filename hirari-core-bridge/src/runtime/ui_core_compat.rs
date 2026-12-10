@@ -1,11 +1,92 @@
 /// Edge state for host-sync chase-start: whether the previous poll
-/// already observed the process-global follower chaseable (enabled +
-/// running + locked + external source). The follower is
-/// process-global, so one process-wide flag is the correct scope:
-/// auto-start fires only on the false→true edge, never repeatedly
-/// against a locally stopped transport.
+/// already observed (and consumed) the process-global follower
+/// chaseable (enabled + running + locked + external source). The
+/// follower is process-global, so one process-wide flag is the
+/// correct scope: auto-start fires only on the false→true edge,
+/// never repeatedly against a locally stopped transport. Polls
+/// update it only through `host_sync_poll_decision` below, so the
+/// edge is consumed exactly when a poll observes an available
+/// engine+position (or deliberately observes during preview) —
+/// never by a poll that could not act.
 static HOST_SYNC_WAS_CHASEABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Resolved inputs for one host-sync poll. Engine presence and the
+/// transport-position computation are folded into one availability
+/// flag because the poll may consume its chase edge only when both
+/// succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostSyncPollInputs {
+    timed_out: bool,
+    preview: bool,
+    chaseable: bool,
+    engine_and_position_available: bool,
+    playing: bool,
+}
+
+/// What one host-sync poll does, decided purely from
+/// [`HostSyncPollInputs`] plus the previous edge state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostSyncPollAction {
+    /// Stale lock expired outside preview: stop chase playback.
+    StopOnTimeout,
+    /// Playing: steady-state chase applies the position.
+    ApplyPosition,
+    /// Fresh edge: best-effort start, then apply the position once.
+    ChaseStartOnce,
+    /// Edge already consumed (local stop, or a driverless start
+    /// that applied once): never fight the stopped transport.
+    SuppressBeyondEdge,
+    /// Observe only: update (or preserve) the edge, apply nothing.
+    NoOp,
+}
+
+/// Pure poll decision: returns the action and the edge state to
+/// store (`None` preserves the previous value). Round-23 S3
+/// semantics:
+///
+/// - Timeout outside preview clears the edge and stops; timeout
+///   during preview does neither — clearing there would turn a
+///   post-preview relock into a fresh edge and auto-restart
+///   against a local stop pressed during preview.
+/// - Preview polls never apply, but still track the snapshot:
+///   the stored edge becomes the current chaseable value, so a
+///   lock acquired or lost during preview is neither lost nor
+///   invented after preview ends.
+/// - Unavailable engine/position preserves the edge (`None`):
+///   the next poll with both available retries the same edge
+///   instead of having it silently consumed.
+/// - A fresh-edge start that does not take (driverless) still
+///   stores `true` after its single apply: further polls while
+///   stopped suppress rather than re-applying the playhead over
+///   manual scrubbing. Once playing, the playing branch chases.
+fn host_sync_poll_decision(
+    inputs: HostSyncPollInputs,
+    was_chaseable: bool,
+) -> (HostSyncPollAction, Option<bool>) {
+    if inputs.timed_out {
+        if inputs.preview {
+            return (HostSyncPollAction::NoOp, None);
+        }
+        return (HostSyncPollAction::StopOnTimeout, Some(false));
+    }
+    if inputs.preview {
+        return (HostSyncPollAction::NoOp, Some(inputs.chaseable));
+    }
+    if !inputs.chaseable {
+        return (HostSyncPollAction::NoOp, Some(false));
+    }
+    if !inputs.engine_and_position_available {
+        return (HostSyncPollAction::NoOp, None);
+    }
+    if inputs.playing {
+        return (HostSyncPollAction::ApplyPosition, Some(true));
+    }
+    if was_chaseable {
+        return (HostSyncPollAction::SuppressBeyondEdge, Some(true));
+    }
+    (HostSyncPollAction::ChaseStartOnce, Some(true))
+}
 
 /// Monotonic microseconds on the since-boot epoch the MIDI hosts use
 /// for feed timestamps (`CLOCK_MONOTONIC`, mirrored from
@@ -1340,15 +1421,63 @@ impl HirariCore {
     /// (master vanished without Stop) and stops chase playback;
     /// never chases an Internal source; auto-starts playback only on
     /// the not-chaseable→chaseable edge, so a transport the user
-    /// stopped locally is never fought by later polls. Returns true
-    /// when a position was applied.
+    /// stopped locally is never fought by later polls.
+    ///
+    /// Edge-state rules (round-23 S3, decided by
+    /// `host_sync_poll_decision`): the edge is consumed only once
+    /// the engine and a transport position are both available, so
+    /// a momentarily absent engine/position loses nothing; a
+    /// driverless fresh edge applies its position once and then
+    /// suppresses while stopped, so manual scrubbing is not fought
+    /// poll after poll; preview polls apply nothing but still track
+    /// the snapshot chaseable value, and a timeout landing during
+    /// preview neither stops the engine nor clears the edge, so a
+    /// local stop pressed during preview is not auto-restarted
+    /// after preview ends. Returns true when a position was applied.
     pub fn apply_host_external_sync_poll(&self) -> bool {
         use std::sync::atomic::Ordering;
+        let preview = self.recording_preview_active();
         // Expire stale locks first; feed timestamps and this reading
         // share the hosts' monotonic since-boot epoch.
-        if crate::sync_transport::host_poll_external_sync_timeout(host_sync_monotonic_us()) {
-            HOST_SYNC_WAS_CHASEABLE.store(false, Ordering::SeqCst);
-            if !self.recording_preview_active() {
+        let timed_out =
+            crate::sync_transport::host_poll_external_sync_timeout(host_sync_monotonic_us());
+        let snapshot = crate::sync_transport::host_external_sync_snapshot();
+        let chaseable = snapshot.enabled
+            && snapshot.running
+            && snapshot.locked
+            && snapshot.source != crate::sync_transport::SyncSource::Internal;
+        // Resolve engine + position before the decision may consume
+        // the edge: a poll where either is unavailable must leave
+        // the edge untouched for the next poll.
+        let mut resolved: Option<(&crate::AudioEngine, u64)> = None;
+        let mut playing = false;
+        if chaseable && !timed_out && !preview {
+            if let Some(engine) = self.engine_opt() {
+                if let Some(position) = crate::sync_transport::host_transport_position(
+                    engine.get_sample_rate(),
+                    f64::from(engine.get_tempo()),
+                ) {
+                    playing = engine.is_playing();
+                    resolved = Some((engine, position.samples));
+                }
+            }
+        }
+        let was_chaseable = HOST_SYNC_WAS_CHASEABLE.load(Ordering::SeqCst);
+        let (action, new_was) = host_sync_poll_decision(
+            HostSyncPollInputs {
+                timed_out,
+                preview,
+                chaseable,
+                engine_and_position_available: resolved.is_some(),
+                playing,
+            },
+            was_chaseable,
+        );
+        if let Some(was) = new_was {
+            HOST_SYNC_WAS_CHASEABLE.store(was, Ordering::SeqCst);
+        }
+        match action {
+            HostSyncPollAction::StopOnTimeout => {
                 if let Some(engine) = self.engine_opt() {
                     if engine.is_playing() {
                         let _ = crate::engine_transport::try_set_playing(
@@ -1358,52 +1487,36 @@ impl HirariCore {
                         );
                     }
                 }
+                false
             }
-            return false;
+            HostSyncPollAction::ApplyPosition => match resolved {
+                Some((engine, samples)) => {
+                    engine.set_playhead(samples);
+                    true
+                }
+                None => false,
+            },
+            // Fresh lock edge: chase-start like the MMC Play boundary,
+            // best effort, gated inside on the audio driver running.
+            // The position applies once regardless of start success;
+            // the decision already stored the edge, so a failed
+            // (driverless) start suppresses later stopped polls
+            // instead of re-applying over manual scrubbing. Once
+            // playing, the steady-state branch above keeps chasing.
+            HostSyncPollAction::ChaseStartOnce => match resolved {
+                Some((engine, samples)) => {
+                    let _ = crate::engine_transport::try_set_playing(
+                        engine,
+                        engine.get_core(),
+                        true,
+                    );
+                    engine.set_playhead(samples);
+                    true
+                }
+                None => false,
+            },
+            HostSyncPollAction::SuppressBeyondEdge | HostSyncPollAction::NoOp => false,
         }
-        if self.recording_preview_active() {
-            return false;
-        }
-        let snapshot = crate::sync_transport::host_external_sync_snapshot();
-        let chaseable = snapshot.enabled
-            && snapshot.running
-            && snapshot.locked
-            && snapshot.source != crate::sync_transport::SyncSource::Internal;
-        let was_chaseable = HOST_SYNC_WAS_CHASEABLE.swap(chaseable, Ordering::SeqCst);
-        if !chaseable {
-            return false;
-        }
-        let Some(engine) = self.engine_opt() else {
-            return false;
-        };
-        let Some(position) = crate::sync_transport::host_transport_position(
-            engine.get_sample_rate(),
-            f64::from(engine.get_tempo()),
-        ) else {
-            return false;
-        };
-        if engine.is_playing() {
-            engine.set_playhead(position.samples);
-            return true;
-        }
-        if was_chaseable {
-            // Locked earlier and the user stopped locally since:
-            // never fight a local stop.
-            return false;
-        }
-        // Fresh lock edge: chase-start like the MMC Play boundary,
-        // best effort, gated inside on the audio driver running. The
-        // position is applied regardless of start success (offline /
-        // driverless engines still track the master position; once
-        // playing, the steady-state branch above keeps chasing). A
-        // failed start does not consume the edge: the next poll
-        // retries it instead of reading as a local stop.
-        let _ = crate::engine_transport::try_set_playing(engine, engine.get_core(), true);
-        if !engine.is_playing() {
-            HOST_SYNC_WAS_CHASEABLE.store(false, Ordering::SeqCst);
-        }
-        engine.set_playhead(position.samples);
-        true
     }
     pub fn export_midi_file(&self, path: &str) -> Result<usize, String> {
         let notes = self
@@ -2054,12 +2167,17 @@ mod loudness_range_diagnostic_tests {
             .unwrap_or_else(|| panic!("expected a numeric range: {response}"));
         assert!((4.0..12.0).contains(&range), "response: {response}");
         // Cumulative true peak: analysis stats[3] over the fed
-        // programme, whose loudest samples are the 0.5-amplitude
-        // sine peaks: 20*log10(0.5) ~= -6.0206 dBTP.
+        // programme. The loudest SAMPLES are the 0.5-amplitude sine
+        // peaks (20*log10(0.5) ~= -6.0206), but stats[3] is the
+        // FIR-oversampled true peak, which reads higher (-5.9014:
+        // ~+0.12 dB of FIR ripple at 1 kHz).
         let peak = response["cumulative_true_peak_dbtp"]
             .as_f64()
             .unwrap_or_else(|| panic!("expected a numeric cumulative peak: {response}"));
-        assert!((peak - (-6.020_6)).abs() < 0.01, "response: {response}");
+        assert!(
+            peak > -6.0 && (peak - (-5.901_4)).abs() < 0.02,
+            "response: {response}"
+        );
         // The cumulative peak never decays: feeding silence (which
         // decays the polled per-block true peaks ×0.999/block)
         // leaves it unchanged, unlike the preset's old polled peak.
@@ -2219,6 +2337,27 @@ mod host_external_sync_activation_tests {
             core.get_playhead()
         );
         assert_eq!(core.get_tempo(), engine_tempo, "engine tempo must not be written");
+        // Declared semantics change (round-23 S3#2): this offline
+        // core has no running audio driver, so the first poll's
+        // `try_set_playing` failed and `is_playing` stayed false —
+        // the playhead move above was the driverless edge
+        // apply-once, NOT steady-state chase. (The old code reset
+        // the edge on a failed start, so this test's second poll
+        // moved again through that retry path; the retry fought
+        // manual scrubbing while stopped and is removed.) The
+        // further-beat advance below is therefore exercised
+        // through the playing branch: simulate a running transport
+        // at the native block layer (the driver gate lives inside
+        // `try_set_playing`; the poll reads the block flag), the
+        // same simulation `lib_tests_render_verification` uses.
+        assert!(!core.is_playing(), "offline driverless precondition");
+        unsafe {
+            crate::engine_block_host::hirari_engine_block_set_playing(
+                core.engine_opt().unwrap().get_core().block(),
+                1,
+            );
+        }
+        assert!(core.is_playing());
         // A further beat of pulses advances the chased playhead again.
         for index in 49..=72u64 {
             crate::sync_transport::feed_external_sync_from_host(&[0xf8], base + index * 41_667);
@@ -2232,6 +2371,7 @@ mod host_external_sync_activation_tests {
             core.get_playhead()
         );
         assert_eq!(core.get_tempo(), engine_tempo);
+        assert!(core.try_set_playing(false), "cleanup simulated playing");
         assert_eq!(configure(&core, "midi_clock", "midi:1", false)["ok"], true);
     }
 
@@ -2578,5 +2718,178 @@ mod host_external_sync_activation_tests {
         assert_eq!(configured["ok"], true, "flat fragment: {configured}");
         assert_eq!(host_snapshot().mmc_device_id, 9);
         assert_eq!(configure(&core, "mtc", "midi:1", false)["ok"], true);
+    }
+
+    // --- Round-23 S3 edge-state residuals ---
+
+    fn poll_decision(
+        timed_out: bool,
+        preview: bool,
+        chaseable: bool,
+        engine_and_position_available: bool,
+        playing: bool,
+        was_chaseable: bool,
+    ) -> (HostSyncPollAction, Option<bool>) {
+        host_sync_poll_decision(
+            HostSyncPollInputs {
+                timed_out,
+                preview,
+                chaseable,
+                engine_and_position_available,
+                playing,
+            },
+            was_chaseable,
+        )
+    }
+
+    /// S3#1 (decision level): a chaseable poll whose engine or
+    /// position is unavailable must not consume the edge. The
+    /// production `engine_opt` is always present on a live core, so
+    /// the absent-engine half of the availability gate is exercised
+    /// here at the decision seam both halves feed; the next poll
+    /// with engine+position available fires the same edge.
+    #[test]
+    fn unavailable_poll_preserves_chase_edge_for_next_poll() {
+        let (action, new_was) = poll_decision(false, false, true, false, false, false);
+        assert_eq!(action, HostSyncPollAction::NoOp);
+        assert_eq!(new_was, None, "edge preserved: was stays false for the next poll");
+        // Next poll, engine+position now available: the preserved
+        // edge auto-starts exactly once.
+        let (action, new_was) = poll_decision(false, false, true, true, false, false);
+        assert_eq!(action, HostSyncPollAction::ChaseStartOnce);
+        assert_eq!(new_was, Some(true));
+        // Unavailability after the edge was consumed also preserves it.
+        let (action, new_was) = poll_decision(false, false, true, false, false, true);
+        assert_eq!(action, HostSyncPollAction::NoOp);
+        assert_eq!(new_was, None, "consumed edge preserved under unavailability");
+    }
+
+    /// S3#2 (decision level): a failed driverless start applies its
+    /// position once on the edge poll, then suppresses while still
+    /// stopped; playing later resumes steady-state chase.
+    #[test]
+    fn failed_driverless_start_applies_once_then_suppresses_while_stopped() {
+        let (action, new_was) = poll_decision(false, false, true, true, false, false);
+        assert_eq!(action, HostSyncPollAction::ChaseStartOnce);
+        assert_eq!(new_was, Some(true), "failed start must not reset the edge");
+        for _ in 0..2 {
+            assert_eq!(
+                poll_decision(false, false, true, true, false, true),
+                (HostSyncPollAction::SuppressBeyondEdge, Some(true))
+            );
+        }
+        assert_eq!(
+            poll_decision(false, false, true, true, true, true),
+            (HostSyncPollAction::ApplyPosition, Some(true))
+        );
+    }
+
+    /// S3#3 (decision level): preview polls track the snapshot
+    /// chaseable value without applying, and a timeout during
+    /// preview neither clears the edge nor requests a stop.
+    #[test]
+    fn preview_and_timeout_decisions_keep_edge_consistent() {
+        // Timeout during preview: edge preserved, engine not stopped.
+        assert_eq!(
+            poll_decision(true, true, false, false, false, true),
+            (HostSyncPollAction::NoOp, None)
+        );
+        // Timeout outside preview: edge cleared, chase stopped.
+        assert_eq!(
+            poll_decision(true, false, false, false, false, true),
+            (HostSyncPollAction::StopOnTimeout, Some(false))
+        );
+        // Lock acquired during preview is consumed as observed.
+        assert_eq!(
+            poll_decision(false, true, true, false, false, false),
+            (HostSyncPollAction::NoOp, Some(true))
+        );
+        // Lock lost during preview resets the edge.
+        assert_eq!(
+            poll_decision(false, true, false, false, false, true),
+            (HostSyncPollAction::NoOp, Some(false))
+        );
+    }
+
+    fn feed_locked_midi_clock(ending_us_ago: u64) {
+        // 48 pulses (2 beats at ~60 BPM) ending `ending_us_ago`
+        // before now, so polls run before the ~2s follower timeout.
+        let base = host_sync_monotonic_us().saturating_sub(ending_us_ago + 48 * 41_667);
+        crate::sync_transport::feed_external_sync_from_host(&[0xfa], base);
+        for index in 1..=48u64 {
+            crate::sync_transport::feed_external_sync_from_host(&[0xf8], base + index * 41_667);
+        }
+        let snapshot = host_snapshot();
+        assert!(
+            snapshot.enabled && snapshot.running && snapshot.locked,
+            "{snapshot:?}"
+        );
+    }
+
+    /// S3#2 (integration): on a driverless offline core the chase
+    /// edge applies once; repeated polls while stopped must not
+    /// fight a manual scrub (the playhead sentinel survives).
+    #[test]
+    fn driverless_chase_edge_applies_once_and_does_not_fight_manual_scrub() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        assert_eq!(configure(&core, "midi_clock", "midi:1", true)["ok"], true);
+        let sample_rate = core.get_sample_rate();
+        let engine_tempo = core.get_tempo();
+        feed_locked_midi_clock(1_500_000);
+        core.set_playhead(777);
+        assert!(core.apply_host_external_sync_poll(), "edge poll applies once");
+        // Driverless precondition: the edge start could not take.
+        assert!(!core.is_playing(), "offline core must stay stopped (no driver)");
+        let snapshot = host_snapshot();
+        let expected = snapshot.beat * sample_rate * 60.0 / f64::from(engine_tempo);
+        assert!(
+            (core.get_playhead() as f64 - expected).abs() <= 1.0,
+            "playhead {} expected ~{expected}",
+            core.get_playhead()
+        );
+        // Manual scrub while stopped: later polls must leave it alone.
+        core.set_playhead(424_242);
+        assert!(!core.apply_host_external_sync_poll());
+        assert_eq!(core.get_playhead(), 424_242);
+        assert!(!core.apply_host_external_sync_poll());
+        assert_eq!(core.get_playhead(), 424_242);
+        assert_eq!(configure(&core, "midi_clock", "midi:1", false)["ok"], true);
+    }
+
+    /// S3#3 (integration): a lock acquired, observed, and locally
+    /// stopped during recording preview must not be seen as a fresh
+    /// edge (and auto-restarted) after preview ends.
+    #[test]
+    fn local_stop_during_recording_preview_is_not_auto_restarted_after_preview() {
+        let _guard = crate::tests::native_engine_test_guard();
+        crate::sync_transport::reset_host_external_sync();
+        let core = HirariCore::new_offline().unwrap();
+        assert_eq!(configure(&core, "midi_clock", "midi:1", true)["ok"], true);
+        let sample_rate = core.get_sample_rate();
+        core.start_recording_capture(sample_rate as f32, 2, 128, 0)
+            .unwrap();
+        assert!(core.recording_preview_active());
+        // Lock lands while preview suppresses application.
+        feed_locked_midi_clock(800_000);
+        // Local stop pressed during preview.
+        assert!(core.try_set_playing(false));
+        assert!(!core.apply_host_external_sync_poll(), "preview poll applies nothing");
+        let _ = core.stop_recording_preview();
+        assert!(!core.recording_preview_active());
+        // Preview pins the playhead at the capture start, so the
+        // sentinel (the stopped transport's resting position) is
+        // placed here, after preview ends.
+        core.set_playhead(555_555);
+        assert_eq!(core.get_playhead(), 555_555);
+        // Post-preview: no fresh edge, no restart, sentinel survives.
+        assert!(
+            !core.apply_host_external_sync_poll(),
+            "preview-window lock must not auto-restart after preview"
+        );
+        assert_eq!(core.get_playhead(), 555_555);
+        assert!(!core.is_playing());
+        assert_eq!(configure(&core, "midi_clock", "midi:1", false)["ok"], true);
     }
 }

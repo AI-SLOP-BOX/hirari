@@ -26,6 +26,13 @@ struct AnalysisCore {
     st_blocks: std::collections::VecDeque<(f64, u64)>,
     st_energy_sum: f64,
     st_frames: u64,
+    /// 4x FIR oversampler feeding `stats[3]`, the cumulative true
+    /// peak published as `cumulative_true_peak_dbtp`. Shared with the
+    /// master meter's decayed true peak (same coefficients, history
+    /// handling and sanitising) so cumulative and decayed readings
+    /// are the same measurement at different decay/clear lifetimes;
+    /// reset together with `stats` in `reset`.
+    true_peak_oversampler: crate::master_meter::TruePeakOversampler,
 }
 
 impl AnalysisCore {
@@ -46,6 +53,7 @@ impl AnalysisCore {
             st_blocks: std::collections::VecDeque::new(),
             st_energy_sum: 0.0,
             st_frames: 0,
+            true_peak_oversampler: crate::master_meter::TruePeakOversampler::new(),
         }
     }
 
@@ -66,6 +74,7 @@ impl AnalysisCore {
         self.st_blocks.clear();
         self.st_energy_sum = 0.0;
         self.st_frames = 0;
+        self.true_peak_oversampler.reset();
     }
 
     fn update_loudness(&mut self, left: &[f32], right: &[f32], sample_rate: f64) {
@@ -146,19 +155,19 @@ impl AnalysisCore {
             }
         }
 
-        for (&left_sample, &right_sample) in left.iter().zip(right) {
-            let left_peak = left_sample.abs();
-            let right_peak = right_sample.abs();
-            // Match std::max(left_peak, right_peak), including its NaN ordering.
-            let peak = if left_peak < right_peak {
-                right_peak
-            } else {
-                left_peak
-            };
-            let db = 20.0_f32 * (peak + 1.0e-12_f32).log10();
-            if db > self.stats[3] {
-                self.stats[3] = db;
-            }
+        // Cumulative true peak (`stats[3]`): the maximum oversampled
+        // (intersample) peak since reset, in dBTP — not the maximum
+        // original sample. The shared oversampler floors its block
+        // maximum by the sample peak and sanitises non-finite samples
+        // to silence, so silence yields 0.0 here and the -100 dBTP
+        // no-programme floor in `stats[3]` is unchanged. Publishing
+        // range/floor handling stays with the JSON builder.
+        let (block_true_peak_l, block_true_peak_r) =
+            self.true_peak_oversampler.process_block(left, right);
+        let peak = block_true_peak_l.max(block_true_peak_r);
+        let db = 20.0_f32 * (peak + 1.0e-12_f32).log10();
+        if db > self.stats[3] {
+            self.stats[3] = db;
         }
     }
 }
@@ -414,6 +423,113 @@ mod tests {
             handle.stats(),
             [-70.0, -70.0, -70.0, -100.0],
             "reset must restore freshly-created stats"
+        );
+    }
+
+    #[test]
+    fn cumulative_peak_is_oversampled_true_peak_not_sample_peak() {
+        // 12 kHz sine at 48 kHz sampling: samples land every 90
+        // degrees, on a 4-sample period. At a 125-degree phase the
+        // samples miss the continuous peaks (largest |sample| is
+        // sin(125deg) of the sine amplitude), while the intersample
+        // peaks sit between samples. The amplitude is scaled so the
+        // shared FIR oversampler's reading lands at -0.2 dBTP (its
+        // gain at 12 kHz is below unity); the samples themselves
+        // then peak at ~-1.2 dB. Generated in f64 so the 4-sample
+        // period is exact across blocks (512 is a multiple of 4, so
+        // every block - and the meter's decayed reading, which each
+        // block re-raises - peaks identically; a long f32 phase
+        // argument would drift and decorrelate the blocks).
+        let amplitude = 1.0655_f64;
+        let phase = 125.0_f64.to_radians();
+        let samples: Vec<f32> = (0..4096)
+            .map(|i| {
+                (amplitude
+                    * ((2.0 * std::f64::consts::PI * 12_000.0 * i as f64) / 48_000.0 + phase)
+                        .sin()) as f32
+            })
+            .collect();
+        let sample_peak = samples.iter().fold(0.0_f32, |acc, s| acc.max(s.abs()));
+        let sample_peak_db = 20.0_f32 * sample_peak.log10();
+        assert!(
+            (sample_peak_db - (-1.2)).abs() < 0.1,
+            "constructed sample peak must sit ~1 dB below true peak: {sample_peak_db}"
+        );
+
+        let handle = StatsHandle::new();
+        // Silence leaves the -100 dBTP floor untouched.
+        let silence = vec![0.0_f32; 512];
+        unsafe {
+            hirari_analysis_engine_update(handle.0, silence.as_ptr(), silence.as_ptr(), 512, 48_000.0)
+        };
+        assert_eq!(handle.stats()[3], -100.0, "silence must keep the floor");
+
+        // Feed the identical chunking to the standalone engine and
+        // to a master meter (which runs the same oversampler for its
+        // decayed true peak, and its own analysis engine internally).
+        for chunk in samples.chunks(512) {
+            unsafe {
+                hirari_analysis_engine_update(
+                    handle.0,
+                    chunk.as_ptr(),
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    48_000.0,
+                )
+            };
+        }
+        let meter = crate::master_meter::hirari_master_meter_create(48_000.0);
+        assert!(!meter.is_null());
+        for chunk in samples.chunks(512) {
+            unsafe {
+                crate::master_meter::hirari_master_meter_process(
+                    meter,
+                    chunk.as_ptr(),
+                    chunk.as_ptr(),
+                    chunk.len(),
+                )
+            };
+        }
+        let meter_true_peak = unsafe {
+            crate::master_meter::hirari_master_meter_get(meter, 2)
+                .max(crate::master_meter::hirari_master_meter_get(meter, 3))
+        };
+        let mut meter_stats = [0.0_f32; 4];
+        unsafe { crate::master_meter::hirari_master_meter_analysis_stats(meter, meter_stats.as_mut_ptr()) };
+        unsafe { crate::master_meter::hirari_master_meter_destroy(meter) };
+        let meter_true_peak_db = 20.0_f32 * (meter_true_peak + 1.0e-12_f32).log10();
+
+        let cumulative = handle.stats()[3];
+        assert!(
+            (cumulative - meter_true_peak_db).abs() < 0.05,
+            "cumulative {cumulative} must match meter oversampled true peak {meter_true_peak_db} (sample peak {sample_peak_db})"
+        );
+        assert!(
+            (meter_stats[3] - cumulative).abs() < 0.05,
+            "meter-fed cumulative {} must match standalone cumulative {cumulative}",
+            meter_stats[3]
+        );
+        assert!(
+            cumulative > sample_peak_db + 0.5,
+            "cumulative {cumulative} must clear the sample peak {sample_peak_db} by the intersample overshoot"
+        );
+        assert!(
+            (cumulative - (-0.2)).abs() < 0.1,
+            "cumulative {cumulative} must sit near the constructed -0.2 dBTP true peak"
+        );
+
+        // Reset clears the cumulative peak and the oversampler
+        // history: loud samples before the reset must not leak FIR
+        // energy into a post-reset silence block.
+        unsafe { hirari_analysis_engine_reset(handle.0) };
+        assert_eq!(handle.stats(), [-70.0, -70.0, -70.0, -100.0]);
+        unsafe {
+            hirari_analysis_engine_update(handle.0, silence.as_ptr(), silence.as_ptr(), 512, 48_000.0)
+        };
+        assert_eq!(
+            handle.stats()[3],
+            -100.0,
+            "post-reset silence must stay at the floor (history cleared)"
         );
     }
 

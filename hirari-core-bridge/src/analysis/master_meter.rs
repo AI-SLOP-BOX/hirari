@@ -74,62 +74,54 @@ impl LraHistory {
     }
 }
 
-#[derive(Default)]
-struct MeterDspState {
-    sample_rate: f64,
+/// Shared 4x FIR oversampler behind both the meter's decayed
+/// per-block true peak and the analysis engine's cumulative true
+/// peak (`stats[3]`). One implementation so the two readings cannot
+/// drift: same polyphase coefficients, same tap order, same
+/// non-finite-to-silence sanitising, same inclusion of the original
+/// sample peak in the block maximum. Cost is the meter's existing
+/// cost per block — 4 phases x 12 taps per channel per frame — now
+/// paid once per path that consumes a block (the meter-fed path runs
+/// it twice on identical samples: decayed display peak here, and
+/// cumulative peak inside the analysis engine it feeds).
+pub(crate) struct TruePeakOversampler {
     history_l: [f32; 6],
     history_r: [f32; 6],
-    /// Frame-weighted K-energy accumulator for the current LRA window;
-    /// callback-owned, cleared by `reset` with the rest of the DSP state.
-    lra_accum_energy: f64,
-    lra_accum_frames: u64,
 }
 
-struct MeterCore {
-    dsp: UnsafeCell<MeterDspState>,
-    analysis: *mut c_void,
-    goniometer: *mut c_void,
-    peak_l: AtomicU32,
-    peak_r: AtomicU32,
-    true_peak_l: AtomicU32,
-    true_peak_r: AtomicU32,
-    rms_l: AtomicU32,
-    rms_r: AtomicU32,
-    lra_history: Mutex<LraHistory>,
-    /// Cumulative-readings generation: incremented by every
-    /// `hirari_master_meter_reset` (which `prepare` routes through, so
-    /// exactly once per prepare). Readings published at generation N
-    /// accumulated only since the reset that produced N; the
-    /// loudness-preset epoch stamp keys on it to re-base after a
-    /// reset instead of correcting post-reset readings from a
-    /// pre-reset gain. Relaxed: the counter is only compared for
-    /// equality across control-thread reads, never used to order DSP.
-    generation: AtomicU64,
-}
-
-impl MeterDspState {
-    fn new(sample_rate: f64) -> Self {
+impl Default for TruePeakOversampler {
+    fn default() -> Self {
         Self {
-            sample_rate,
-            ..Self::default()
+            history_l: [0.0; 6],
+            history_r: [0.0; 6],
         }
     }
+}
 
-    fn reset(&mut self) {
+impl TruePeakOversampler {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reset(&mut self) {
         self.history_l.fill(0.0);
         self.history_r.fill(0.0);
-        self.lra_accum_energy = 0.0;
-        self.lra_accum_frames = 0;
     }
 
-    fn process(&mut self, left: &[f32], right: &[f32], old: [f32; 6]) -> [f32; 6] {
+    /// Oversampled block maximum (linear, per channel) over this
+    /// block: the largest absolute FIR-interpolated value, floored
+    /// by the largest absolute original sample (non-finite samples
+    /// count as silence). Updates the 6-sample history from the
+    /// block tail. Blocks shorter than 6 frames shift the existing
+    /// history left before appending, so short blocks still see the
+    /// true preceding samples.
+    pub(crate) fn process_block(&mut self, left: &[f32], right: &[f32]) -> (f32, f32) {
         let frames = left.len().min(right.len());
-        if frames == 0 || !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
-            return old;
+        if frames == 0 {
+            return (0.0, 0.0);
         }
-        let [old_peak_l, old_peak_r, old_true_l, old_true_r, old_rms_l, old_rms_r] = old;
-        let mut sum_l = 0.0_f32;
-        let mut sum_r = 0.0_f32;
+        let left = &left[..frames];
+        let right = &right[..frames];
         let mut max_l = 0.0_f32;
         let mut max_r = 0.0_f32;
         let mut true_max_l = 0.0_f32;
@@ -146,8 +138,6 @@ impl MeterDspState {
             } else {
                 0.0
             };
-            sum_l += sample_l * sample_l;
-            sum_r += sample_r * sample_r;
             max_l = max_l.max(sample_l);
             max_r = max_r.max(sample_r);
 
@@ -185,6 +175,116 @@ impl MeterDspState {
         true_max_l = true_max_l.max(max_l);
         true_max_r = true_max_r.max(max_r);
 
+        if frames >= 6 {
+            for index in 0..6 {
+                let source = frames - 6 + index;
+                self.history_l[index] = if left[source].is_finite() {
+                    left[source]
+                } else {
+                    0.0
+                };
+                self.history_r[index] = if right[source].is_finite() {
+                    right[source]
+                } else {
+                    0.0
+                };
+            }
+        } else {
+            self.history_l.copy_within(frames..6, 0);
+            self.history_r.copy_within(frames..6, 0);
+            for index in 0..frames {
+                self.history_l[6 - frames + index] = if left[index].is_finite() {
+                    left[index]
+                } else {
+                    0.0
+                };
+                self.history_r[6 - frames + index] = if right[index].is_finite() {
+                    right[index]
+                } else {
+                    0.0
+                };
+            }
+        }
+        (true_max_l, true_max_r)
+    }
+}
+
+#[derive(Default)]
+struct MeterDspState {
+    sample_rate: f64,
+    oversampler: TruePeakOversampler,
+    /// Frame-weighted K-energy accumulator for the current LRA window;
+    /// callback-owned, cleared by `reset` with the rest of the DSP state.
+    lra_accum_energy: f64,
+    lra_accum_frames: u64,
+}
+
+struct MeterCore {
+    dsp: UnsafeCell<MeterDspState>,
+    analysis: *mut c_void,
+    goniometer: *mut c_void,
+    peak_l: AtomicU32,
+    peak_r: AtomicU32,
+    true_peak_l: AtomicU32,
+    true_peak_r: AtomicU32,
+    rms_l: AtomicU32,
+    rms_r: AtomicU32,
+    lra_history: Mutex<LraHistory>,
+    /// Cumulative-readings generation: incremented by every
+    /// `hirari_master_meter_reset` (which `prepare` routes through, so
+    /// exactly once per prepare). Readings published at generation N
+    /// accumulated only since the reset that produced N; the
+    /// loudness-preset epoch stamp keys on it to re-base after a
+    /// reset instead of correcting post-reset readings from a
+    /// pre-reset gain. Relaxed: the counter is only compared for
+    /// equality across control-thread reads, never used to order DSP.
+    generation: AtomicU64,
+}
+
+impl MeterDspState {
+    fn new(sample_rate: f64) -> Self {
+        Self {
+            sample_rate,
+            ..Self::default()
+        }
+    }
+
+    fn reset(&mut self) {
+        self.oversampler.reset();
+        self.lra_accum_energy = 0.0;
+        self.lra_accum_frames = 0;
+    }
+
+    fn process(&mut self, left: &[f32], right: &[f32], old: [f32; 6]) -> [f32; 6] {
+        let frames = left.len().min(right.len());
+        if frames == 0 || !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return old;
+        }
+        let [old_peak_l, old_peak_r, old_true_l, old_true_r, old_rms_l, old_rms_r] = old;
+        let mut sum_l = 0.0_f32;
+        let mut sum_r = 0.0_f32;
+        let mut max_l = 0.0_f32;
+        let mut max_r = 0.0_f32;
+
+        for frame in 0..frames {
+            let sample_l = if left[frame].is_finite() {
+                left[frame].abs()
+            } else {
+                0.0
+            };
+            let sample_r = if right[frame].is_finite() {
+                right[frame].abs()
+            } else {
+                0.0
+            };
+            sum_l += sample_l * sample_l;
+            sum_r += sample_r * sample_r;
+            max_l = max_l.max(sample_l);
+            max_r = max_r.max(sample_r);
+        }
+        let (true_max_l, true_max_r) =
+            self.oversampler.process_block(&left[..frames], &right[..frames]);
+
         let peak_l = max_l.max(old_peak_l * 0.999);
         let peak_r = max_r.max(old_peak_r * 0.999);
         let true_peak_l = true_max_l.max(old_true_l * 0.999);
@@ -196,20 +296,6 @@ impl MeterDspState {
         let rms_l = old_rms_l + alpha * (rms_block_l - old_rms_l);
         let rms_r = old_rms_r + alpha * (rms_block_r - old_rms_r);
 
-        let history_count = 6.min(frames);
-        for index in 0..history_count {
-            let source = frames - history_count + index;
-            self.history_l[6 - history_count + index] = if left[source].is_finite() {
-                left[source]
-            } else {
-                0.0
-            };
-            self.history_r[6 - history_count + index] = if right[source].is_finite() {
-                right[source]
-            } else {
-                0.0
-            };
-        }
         [peak_l, peak_r, true_peak_l, true_peak_r, rms_l, rms_r]
     }
 }
