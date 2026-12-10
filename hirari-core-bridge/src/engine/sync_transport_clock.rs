@@ -488,6 +488,10 @@ pub struct ExternalSyncSnapshot {
     pub bpm: Option<f64>,
     pub timecode: Option<Timecode>,
     pub clock_ticks: u64,
+    /// Configured MMC device id: `0x7f` (broadcast/any) accepts every
+    /// addressed device; otherwise only matching or broadcast MMC
+    /// commands are applied.
+    pub mmc_device_id: u8,
 }
 
 /// Engine-ready external position, gated on sync lock. The follower never
@@ -516,6 +520,12 @@ enum ExternalSyncPending {
 /// without bound on a host input thread.
 const MAX_EXTERNAL_SYNC_SYSEX_BYTES: usize = 64;
 
+/// MMC broadcast device id. A follower configured with this id accepts
+/// MMC addressed to any device (the `SyncProjectSettings` default and
+/// the host-routing default); a specifically configured follower
+/// additionally accepts broadcast-addressed commands.
+const MMC_BROADCAST_DEVICE_ID: u8 = 0x7f;
+
 /// Byte-stream follower for incoming external sync. Hosts feed raw MIDI
 /// packets (realtime bytes may be interleaved anywhere, including inside
 /// SysEx and between Song Position bytes, per the MIDI spec) plus a
@@ -533,6 +543,7 @@ pub struct ExternalSyncFollower {
     ticks: u64,
     last_timecode: Option<Timecode>,
     last_timecode_us: Option<u64>,
+    mmc_device_id: u8,
 }
 
 fn external_sync_lock_engine(
@@ -620,6 +631,7 @@ impl ExternalSyncFollower {
             ticks: 0,
             last_timecode: None,
             last_timecode_us: None,
+            mmc_device_id: MMC_BROADCAST_DEVICE_ID,
         }
     }
 
@@ -627,12 +639,14 @@ impl ExternalSyncFollower {
         if !settings.validate() {
             return None;
         }
-        Some(Self::with_timecode_preferences(
+        let mut follower = Self::with_timecode_preferences(
             settings.source,
             settings.protocol,
             settings.enabled,
             settings.timecode,
-        ))
+        );
+        follower.mmc_device_id = settings.mmc_device_id;
+        Some(follower)
     }
 
     pub fn controller(&self) -> &ExternalSyncController {
@@ -649,6 +663,27 @@ impl ExternalSyncFollower {
     /// can leak into the new one: relock always needs fresh pulses /
     /// consecutive frames. Lock preferences are preserved.
     pub fn configure(&mut self, source: SyncSource, protocol: SyncProtocol, enabled: bool) {
+        self.configure_with_mmc_device_id(
+            source,
+            protocol,
+            enabled,
+            MMC_BROADCAST_DEVICE_ID,
+        );
+    }
+
+    /// [`Self::configure`] plus the configured MMC device id recorded
+    /// for the addressing filter in `on_sysex` (`0x7f` = broadcast/any;
+    /// see `mmc_device_accepted`). The id is stored verbatim: settings
+    /// validation already bounds it to `<= 0x7f`, and an out-of-range
+    /// id simply matches no addressed device (broadcast still does).
+    pub fn configure_with_mmc_device_id(
+        &mut self,
+        source: SyncSource,
+        protocol: SyncProtocol,
+        enabled: bool,
+        mmc_device_id: u8,
+    ) {
+        self.mmc_device_id = mmc_device_id;
         self.controller.select_source(source);
         self.controller.configure(protocol, enabled);
         self.controller.reset();
@@ -683,6 +718,7 @@ impl ExternalSyncFollower {
             bpm: self.clock.bpm,
             timecode: self.last_timecode.or(self.controller.timecode),
             clock_ticks: self.ticks,
+            mmc_device_id: self.mmc_device_id,
         }
     }
 
@@ -775,19 +811,63 @@ impl ExternalSyncFollower {
     /// to the slice) and returns the sync messages it completed. Never
     /// fails and never touches the note queue: unrecognized bytes are
     /// ignored and a disabled follower returns an empty vec.
+    ///
+    /// Untagged feed: bytes carry no origin port, so the port filter
+    /// never drops them (see [`Self::feed_sourced`]). This is the
+    /// legacy door for tests and non-host callers.
     pub fn feed(
         &mut self,
         bytes: &[u8],
         timestamp_us: u64,
     ) -> Vec<ExternalSyncFeedEvent> {
+        self.feed_sourced(bytes, timestamp_us, None)
+    }
+
+    /// Source-tagged feed: `source_port` is the origin port id in the
+    /// same `MidiPort(u32)` space the follower was configured with
+    /// (hosts pass their endpoint/source id).
+    ///
+    /// Filtering is packet-level: when the configured source is
+    /// `MidiPort(id)` and `source_port` is `Some(origin)` with
+    /// `origin != id`, the whole slice is dropped before any byte
+    /// reaches message assembly (clock, MTC, MMC and Song Position
+    /// alike), so a rejected port can neither lock the follower nor
+    /// disturb a partial message from the configured port. `None`
+    /// (untagged) is always accepted, and when the configured source
+    /// is `Internal`/`Network`/`AudioDevice` every tag is accepted:
+    /// only `MidiPort` filters by port.
+    pub fn feed_sourced(
+        &mut self,
+        bytes: &[u8],
+        timestamp_us: u64,
+        source_port: Option<u32>,
+    ) -> Vec<ExternalSyncFeedEvent> {
         let mut events = Vec::new();
-        if !self.controller.enabled {
+        if !self.controller.enabled || !self.source_port_accepted(source_port) {
             return events;
         }
         for &byte in bytes {
             self.feed_byte(byte, timestamp_us, &mut events);
         }
         events
+    }
+
+    fn source_port_accepted(&self, source_port: Option<u32>) -> bool {
+        match (self.controller.source, source_port) {
+            (SyncSource::MidiPort(configured), Some(origin)) => origin == configured,
+            _ => true,
+        }
+    }
+
+    /// MMC addressing filter: a broadcast-configured follower
+    /// (`0x7f`, the settings/host-routing default) accepts every
+    /// device id; a specifically configured follower accepts its own
+    /// device id and broadcast (`0x7f`) commands, per the MMC spec.
+    /// Applies regardless of port tagging (untagged feeds included).
+    fn mmc_device_accepted(&self, device_id: u8) -> bool {
+        self.mmc_device_id == MMC_BROADCAST_DEVICE_ID
+            || device_id == self.mmc_device_id
+            || device_id == MMC_BROADCAST_DEVICE_ID
     }
 
     fn feed_byte(
@@ -963,15 +1043,24 @@ impl ExternalSyncFollower {
         timestamp_us: u64,
         events: &mut Vec<ExternalSyncFeedEvent>,
     ) {
+        // `decode_mmc` guarantees the 6-byte framing, so `bytes[2]` is
+        // the addressed device id. MMC transport and Locate honor the
+        // configured device filter; the MTC full-frame device byte is
+        // producer addressing and is not device-filtered here (the
+        // packet-level port filter in `feed_sourced` still applies).
         if let Some(command) = decode_mmc(bytes) {
-            self.apply_mmc(command, events);
-        } else if let Some((_, timecode, _subframes)) = decode_mmc_locate(bytes) {
-            // Locate moves the assembled timecode (and, in timecode
-            // modes, restarts lock acquisition at the new position). In
-            // MIDI Clock mode no tempo is known here, so beat is left
-            // to Song Position / clock ticks.
-            self.record_timecode(timecode, timestamp_us);
-            events.push(ExternalSyncFeedEvent::MmcLocate(timecode));
+            if self.mmc_device_accepted(bytes[2]) {
+                self.apply_mmc(command, events);
+            }
+        } else if let Some((device_id, timecode, _subframes)) = decode_mmc_locate(bytes) {
+            if self.mmc_device_accepted(device_id) {
+                // Locate moves the assembled timecode (and, in timecode
+                // modes, restarts lock acquisition at the new position). In
+                // MIDI Clock mode no tempo is known here, so beat is left
+                // to Song Position / clock ticks.
+                self.record_timecode(timecode, timestamp_us);
+                events.push(ExternalSyncFeedEvent::MmcLocate(timecode));
+            }
         } else if let Some(timecode) = decode_mtc_full_frame(bytes) {
             self.on_timecode(timecode, timestamp_us, events);
         }
@@ -1025,7 +1114,10 @@ impl ExternalSyncFollower {
 ///
 /// Wired call sites: macOS `mac_midi_host::midi_read_proc` and Linux
 /// `linux_midi_host::process_event` (inside the `decode_seq_event`
-/// loop, before `push_event`, `host_time / 1_000` µs). Activation via
+/// loop, before `push_event`, `host_time / 1_000` µs). Both taps tag
+/// packets with their endpoint source id via
+/// `feed_external_sync_from_host_sourced`, so a `MidiPort`-configured
+/// follower only chases its configured port. Activation via
 /// `configure_host_external_sync` is routed from the external-sync
 /// settings path (phase 2).
 fn host_external_sync() -> &'static std::sync::Mutex<ExternalSyncFollower> {
@@ -1044,21 +1136,38 @@ pub fn configure_host_external_sync(
     source: SyncSource,
     protocol: SyncProtocol,
     enabled: bool,
+    mmc_device_id: u8,
 ) {
     let mut follower = host_external_sync()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    follower.configure(source, protocol, enabled);
+    follower.configure_with_mmc_device_id(source, protocol, enabled, mmc_device_id);
 }
 
+/// Untagged host feed (legacy): no origin port, so a `MidiPort`
+/// follower accepts these bytes. Kept for tests and any caller that
+/// cannot tag its packets; the device taps use the sourced seam.
 pub fn feed_external_sync_from_host(
     bytes: &[u8],
     timestamp_us: u64,
 ) -> ExternalSyncSnapshot {
+    feed_external_sync_from_host_sourced(bytes, timestamp_us, None)
+}
+
+/// Source-tagged host feed: `source_port` is the origin endpoint id
+/// in the configured `MidiPort(u32)` space (CoreMIDI unique id on
+/// macOS, encoded ALSA `(client << 8) | port` on Linux — the same ids
+/// the send path addresses). See [`ExternalSyncFollower::feed_sourced`]
+/// for the filter semantics.
+pub fn feed_external_sync_from_host_sourced(
+    bytes: &[u8],
+    timestamp_us: u64,
+    source_port: Option<u32>,
+) -> ExternalSyncSnapshot {
     let mut follower = host_external_sync()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = follower.feed(bytes, timestamp_us);
+    let _ = follower.feed_sourced(bytes, timestamp_us, source_port);
     follower.snapshot()
 }
 
@@ -1440,7 +1549,7 @@ mod external_sync_feed_tests {
         assert!(!host_external_sync_snapshot().enabled);
         feed_external_sync_from_host(&[0xfa], 0);
         assert_eq!(host_external_sync_snapshot().beat, 0.0);
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f);
         feed_external_sync_from_host(&[0xfa], 0);
         for index in 1..=24u64 {
             feed_external_sync_from_host(&[0xf8], index * 20_833);
@@ -1456,7 +1565,7 @@ mod external_sync_feed_tests {
     fn host_wrappers_match_direct_follower_clock_position_and_timeout() {
         let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f);
         let mut direct = clock_follower();
         direct.feed(&[0xfa], 0);
         feed_external_sync_from_host(&[0xfa], 0);
@@ -1519,7 +1628,7 @@ mod external_sync_feed_tests {
     fn host_poll_timeout_unlocks_stale_clock_lock_via_wrapper() {
         let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true, 0x7f);
         feed_external_sync_from_host(&[0xfa], 0);
         for index in 1..=24u64 {
             feed_external_sync_from_host(&[0xf8], index * 20_833);
@@ -1560,7 +1669,7 @@ mod external_sync_feed_tests {
     fn host_wrappers_match_direct_follower_mtc_position_and_timeout() {
         let _guard = crate::tests::native_engine_test_guard();
         reset_host_external_sync();
-        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::Mtc, true);
+        configure_host_external_sync(SyncSource::MidiPort(1), SyncProtocol::Mtc, true, 0x7f);
         // The host seam configures with default timecode preferences
         // (30 fps project, 16-frame lock), matching a default direct
         // follower.
@@ -1765,5 +1874,202 @@ mod external_sync_feed_tests {
             decode_mtc_full_frame(&tc.mtc_full_frame(0x7f).unwrap()),
             Some(tc)
         );
+    }
+
+    #[test]
+    fn sourced_feed_port2_ignores_port1_clock_and_locks_on_port2() {
+        let mut follower = ExternalSyncFollower::new(
+            SyncSource::MidiPort(2),
+            SyncProtocol::MidiClock,
+            true,
+        );
+        // Port 1 chatter (a whole start + 48 ticks) never registers.
+        assert!(follower.feed_sourced(&[0xfa], 0, Some(1)).is_empty());
+        for index in 1..=48u64 {
+            assert!(follower
+                .feed_sourced(&[0xf8], index * 20_833, Some(1))
+                .is_empty());
+        }
+        let ignored = follower.snapshot();
+        assert!(!ignored.running && !ignored.locked);
+        assert_eq!(ignored.beat, 0.0);
+        assert_eq!(ignored.clock_ticks, 0);
+        assert!(follower.transport_position(48_000.0, 120.0).is_none());
+        // The configured port 2 locks normally.
+        assert_eq!(
+            follower.feed_sourced(&[0xfa], 0, Some(2)),
+            vec![ExternalSyncFeedEvent::Started]
+        );
+        for index in 1..=24u64 {
+            follower.feed_sourced(&[0xf8], index * 20_833, Some(2));
+        }
+        let locked = follower.snapshot();
+        assert!(locked.running && locked.locked);
+        assert_eq!(locked.clock_ticks, 24);
+        assert!(follower.transport_position(48_000.0, 120.0).is_some());
+    }
+
+    #[test]
+    fn sourced_feed_wrong_port_does_not_assemble_mtc() {
+        // `mtc_settings` configures MidiPort(1); a full timecode from
+        // port 2 must not assemble (packet-level drop, no partials).
+        let mut follower = ExternalSyncFollower::from_settings(&mtc_settings(25, 1)).unwrap();
+        let tc = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 25,
+        };
+        for part in 0..8u8 {
+            let data = tc.mtc_quarter_frame(part).unwrap();
+            assert!(follower
+                .feed_sourced(&[0xf1, data], u64::from(part) * 1_000, Some(2))
+                .is_empty());
+        }
+        assert_eq!(follower.snapshot().timecode, None);
+        let events = {
+            let mut events = Vec::new();
+            for part in 0..8u8 {
+                let data = tc.mtc_quarter_frame(part).unwrap();
+                events.extend(
+                    follower.feed_sourced(&[0xf1, data], u64::from(part) * 1_000, Some(1)),
+                );
+            }
+            events
+        };
+        assert!(events.contains(&ExternalSyncFeedEvent::MtcTimecode(tc)));
+        assert_eq!(follower.snapshot().timecode, Some(tc));
+    }
+
+    #[test]
+    fn sourced_feed_non_midi_port_sources_accept_any_tag() {
+        // Only MidiPort filters by port: Internal/Network/AudioDevice
+        // configurations accept every origin tag.
+        for source in [
+            SyncSource::Internal,
+            SyncSource::Network(8000),
+            SyncSource::AudioDevice(3),
+        ] {
+            let mut follower =
+                ExternalSyncFollower::new(source, SyncProtocol::MidiClock, true);
+            follower.feed_sourced(&[0xfa], 0, Some(999));
+            for index in 1..=24u64 {
+                follower.feed_sourced(&[0xf8], index * 20_833, Some(4242));
+            }
+            let snapshot = follower.snapshot();
+            assert!(snapshot.running && snapshot.locked, "{source:?}: {snapshot:?}");
+        }
+    }
+
+    #[test]
+    fn untagged_feed_is_unchanged_for_midi_port_configuration() {
+        let mut follower = ExternalSyncFollower::new(
+            SyncSource::MidiPort(2),
+            SyncProtocol::MidiClock,
+            true,
+        );
+        follower.feed(&[0xfa], 0);
+        for index in 1..=24u64 {
+            follower.feed(&[0xf8], index * 20_833);
+        }
+        assert!(follower.snapshot().locked);
+    }
+
+    #[test]
+    fn mmc_device_id_filters_other_devices_but_accepts_broadcast_and_matching() {
+        let mut follower = clock_follower();
+        follower.configure_with_mmc_device_id(
+            SyncSource::MidiPort(1),
+            SyncProtocol::MidiClock,
+            true,
+            7,
+        );
+        assert_eq!(follower.snapshot().mmc_device_id, 7);
+        // Addressed to device 8: ignored entirely (no event, no state).
+        let wrong_play = encode_mmc(8, MmcCommand::Play).unwrap();
+        assert!(follower.feed(&wrong_play, 0).is_empty());
+        assert!(!follower.snapshot().running);
+        // Broadcast 0x7F: accepted per MMC spec.
+        let broadcast_play = encode_mmc(0x7f, MmcCommand::Play).unwrap();
+        assert_eq!(
+            follower.feed(&broadcast_play, 1_000),
+            vec![ExternalSyncFeedEvent::Mmc(MmcCommand::Play)]
+        );
+        assert!(follower.snapshot().running);
+        // Wrong-device Stop must not stop us; matching Stop does.
+        let wrong_stop = encode_mmc(8, MmcCommand::Stop).unwrap();
+        assert!(follower.feed(&wrong_stop, 2_000).is_empty());
+        assert!(follower.snapshot().running);
+        let matching_stop = encode_mmc(7, MmcCommand::Stop).unwrap();
+        assert_eq!(
+            follower.feed(&matching_stop, 3_000),
+            vec![ExternalSyncFeedEvent::Mmc(MmcCommand::Stop)]
+        );
+        assert!(!follower.snapshot().running);
+        // Locate honors the same filter.
+        let tc = Timecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 12,
+            fps: 30,
+        };
+        let wrong_locate = encode_mmc_locate(9, tc, 0).unwrap();
+        assert!(follower.feed(&wrong_locate, 4_000).is_empty());
+        assert_eq!(follower.snapshot().timecode, None);
+        let matching_locate = encode_mmc_locate(7, tc, 0).unwrap();
+        assert_eq!(
+            follower.feed(&matching_locate, 5_000),
+            vec![ExternalSyncFeedEvent::MmcLocate(tc)]
+        );
+        assert_eq!(follower.snapshot().timecode, Some(tc));
+        // Broadcast-configured (the default) accepts any addressed
+        // device, preserving the pre-filter behavior for settings
+        // that never named a device.
+        let mut any_device = clock_follower();
+        assert_eq!(any_device.snapshot().mmc_device_id, 0x7f);
+        let addressed_play = encode_mmc(3, MmcCommand::Play).unwrap();
+        assert_eq!(
+            any_device.feed(&addressed_play, 0),
+            vec![ExternalSyncFeedEvent::Mmc(MmcCommand::Play)]
+        );
+        // Plain `configure` is a full reset back to broadcast/any.
+        follower.configure(SyncSource::MidiPort(1), SyncProtocol::MidiClock, true);
+        assert_eq!(follower.snapshot().mmc_device_id, 0x7f);
+        // `from_settings` carries the settings device id through.
+        let mut settings = mtc_settings(30, 1);
+        settings.mmc_device_id = 7;
+        let from_settings = ExternalSyncFollower::from_settings(&settings).unwrap();
+        assert_eq!(from_settings.snapshot().mmc_device_id, 7);
+    }
+
+    #[test]
+    fn host_sourced_seam_filters_wrong_port_and_stores_mmc_device() {
+        let _guard = crate::tests::native_engine_test_guard();
+        reset_host_external_sync();
+        configure_host_external_sync(SyncSource::MidiPort(2), SyncProtocol::MidiClock, true, 7);
+        assert_eq!(host_external_sync_snapshot().mmc_device_id, 7);
+        // Port 1 through the sourced seam: no start, no lock, no ticks.
+        feed_external_sync_from_host_sourced(&[0xfa], 0, Some(1));
+        for index in 1..=24u64 {
+            feed_external_sync_from_host_sourced(&[0xf8], index * 20_833, Some(1));
+        }
+        let ignored = host_external_sync_snapshot();
+        assert!(!ignored.running && !ignored.locked);
+        assert_eq!(ignored.clock_ticks, 0);
+        // Port 2 locks; the device filter applies even untagged.
+        feed_external_sync_from_host_sourced(&[0xfa], 0, Some(2));
+        for index in 1..=24u64 {
+            feed_external_sync_from_host_sourced(&[0xf8], index * 20_833, Some(2));
+        }
+        assert!(host_external_sync_snapshot().locked);
+        let wrong_stop = encode_mmc(8, MmcCommand::Stop).unwrap();
+        feed_external_sync_from_host(&wrong_stop, 600_000);
+        assert!(host_external_sync_snapshot().running);
+        let matching_stop = encode_mmc(7, MmcCommand::Stop).unwrap();
+        feed_external_sync_from_host(&matching_stop, 620_000);
+        assert!(!host_external_sync_snapshot().running);
+        reset_host_external_sync();
     }
 }

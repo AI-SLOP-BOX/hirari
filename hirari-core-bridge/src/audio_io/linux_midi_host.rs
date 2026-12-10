@@ -837,7 +837,14 @@ fn process_event(event: *mut SeqEvent) -> bool {
         // External-sync tap (phase-1 wiring completed at landing): the
         // packet is still queued unchanged below, so note input is
         // unaffected; the follower ignores everything until configured.
-        crate::sync_transport::feed_external_sync_from_host(&packet, host_time / 1_000);
+        // Tagged with the encoded ALSA source address (the same
+        // `source_unique_id` space the send side addresses), so a
+        // MidiPort-configured follower only chases its configured port.
+        crate::sync_transport::feed_external_sync_from_host_sourced(
+            &packet,
+            host_time / 1_000,
+            Some(source as u32),
+        );
         push_event(source, host_time, packet);
     }
     false

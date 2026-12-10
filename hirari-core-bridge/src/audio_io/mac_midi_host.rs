@@ -153,11 +153,20 @@ unsafe extern "C" fn midi_read_proc(
         let current = &*packet;
         if current.length > 0 && current.length as usize <= MAX_PACKET_BYTES {
             // External-sync tap: realtime/MTC/MMC bytes also feed the
-            // (disabled-until-configured) follower. The packet is still
-            // queued unchanged below, so note recording is unaffected.
-            crate::sync_transport::feed_external_sync_from_host(
+            // (disabled-until-configured) follower, tagged with this
+            // endpoint's unique id (the same u32 space
+            // `hirari_core_midi_send_message` addresses endpoints in),
+            // so a MidiPort-configured follower only chases its
+            // configured port. An unresolved endpoint (source 0: no
+            // connection refCon, or the unique-id property failed)
+            // stays untagged and keeps the legacy accept behavior.
+            // The packet is still queued unchanged below, so note
+            // recording is unaffected.
+            let tap_source = (source != 0).then_some(source as u32);
+            crate::sync_transport::feed_external_sync_from_host_sourced(
                 &current.data[..current.length as usize],
                 mach_ticks_to_us(current.timeStamp),
+                tap_source,
             );
             if state.queue.len() < MAX_QUEUED_EVENTS {
                 state.queue.push_back(MidiInputEvent {

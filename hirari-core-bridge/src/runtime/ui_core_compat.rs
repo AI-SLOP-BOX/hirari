@@ -885,6 +885,21 @@ impl HirariCore {
     /// rather than an invented number; the master card leaves its
     /// caption unchanged while it is null. A meter reset/prepare
     /// clears the ring with the rest of the meter state.
+    ///
+    /// `cumulative_true_peak_dbtp` (additive, round-21 P2#2) is the
+    /// analysis engine's cumulative peak (`stats[3]`): the maximum
+    /// sample peak in dBTP since the last meter reset/prepare,
+    /// which resets with the same generation as integrated and
+    /// short-term and never decays. It is deliberately distinct
+    /// from the master meter's decayed per-block true peaks
+    /// (`true_peak_l`/`true_peak_r`, ×0.999/block) behind the polled
+    /// display state: those fall far below the programme peak
+    /// after a pause, so the loudness-preset ceiling must be
+    /// computed from this cumulative value, not from them. The
+    /// value publishes verbatim while finite and in physical range
+    /// (−100 dBTP is the engine's no-programme floor); anything
+    /// else publishes null, and preset consumers refuse on null
+    /// rather than guess a ceiling.
     pub fn master_loudness_range_json(&self) -> String {
         let Some(engine) = self.engine_opt() else {
             return r#"{"ok":false,"code":"engine_unavailable","retryable":true}"#.into();
@@ -901,11 +916,33 @@ impl HirariCore {
             Some(range) => (serde_json::json!(range), "master_meter_live_lra_ring"),
             None => (serde_json::Value::Null, "master_meter_insufficient_history"),
         };
+        // Cumulative peak from the same analysis stats the meter
+        // reads above (`stats[3]`); `master_meter_data` discards
+        // it, so read the stats array here (a null meter state
+        // leaves the freshly-created sentinels, peak at the −100
+        // floor). Published only while finite and in the same
+        // physical range the UI parser accepts; otherwise null.
+        let mut stats = [-70.0f32, -70.0, -70.0, -100.0];
+        unsafe {
+            crate::master_meter::hirari_master_meter_analysis_stats(
+                unified.meter_state() as *const std::ffi::c_void,
+                stats.as_mut_ptr(),
+            )
+        };
+        let cumulative_true_peak_dbtp = stats[3];
+        let cumulative_true_peak_dbtp = if cumulative_true_peak_dbtp.is_finite()
+            && (-100.0..=60.0).contains(&cumulative_true_peak_dbtp)
+        {
+            serde_json::json!(cumulative_true_peak_dbtp)
+        } else {
+            serde_json::Value::Null
+        };
         serde_json::json!({
             "ok": true,
             "integrated_lufs": meter.integrated,
             "short_term_lufs": meter.short_term,
             "loudness_range_lu": loudness_range_lu,
+            "cumulative_true_peak_dbtp": cumulative_true_peak_dbtp,
             "source": source,
         })
         .to_string()
@@ -1018,7 +1055,15 @@ impl HirariCore {
         // parsed source/protocol enums, disabling resets it to the
         // disabled default so no stale lock or beat survives.
         if enabled {
-            crate::sync_transport::configure_host_external_sync(source, protocol, true);
+            // This JSON routing carries no MMC device id (the UI
+            // cyclers pass protocol/source/enabled only), and
+            // `SyncProjectSettings` constructions default
+            // `mmc_device_id` to broadcast `0x7f`, so route the
+            // broadcast/any id: the host follower then accepts
+            // broadcast and any addressed MMC (the pre-filter
+            // behavior) until a device-specific entry point threads
+            // a real id through `configure_host_external_sync`.
+            crate::sync_transport::configure_host_external_sync(source, protocol, true, 0x7f);
         } else {
             crate::sync_transport::reset_host_external_sync();
         }
@@ -1082,8 +1127,16 @@ impl HirariCore {
         if let Some(engine) = self.engine_opt() {
             let rate = engine.get_sample_rate();
             if rate.is_finite() && rate > 0.0 {
-                let samples =
-                    (timecode.frame_index() as f64 * rate / f64::from(timecode.fps)).round();
+                // `frame_index()` is DF-corrected for fps=29, so the
+                // divisor must be the true playback rate
+                // (30000/1001), not the nominal label rate 29 —
+                // dividing by 29 placed the playhead ~+3.3% late
+                // (round-21 P2#4). `effective_frame_rate()` returns
+                // `fps` unchanged for every non-drop rate, matching
+                // the follower paths.
+                let samples = (timecode.frame_index() as f64 * rate
+                    / timecode.effective_frame_rate())
+                    .round();
                 if samples.is_finite() && samples >= 0.0 {
                     engine.set_playhead(samples.min(u64::MAX as f64) as u64);
                 }
@@ -1775,6 +1828,9 @@ mod loudness_range_diagnostic_tests {
         assert_eq!(response["source"], "master_meter_insufficient_history");
         assert!(response["integrated_lufs"].as_f64().is_some());
         assert!(response["short_term_lufs"].as_f64().is_some());
+        // Cumulative peak publishes the engine's no-programme floor
+        // before any audio (present, not absent/null).
+        assert_eq!(response["cumulative_true_peak_dbtp"], -100.0, "response: {response}");
     }
 
     #[test]
@@ -1814,6 +1870,80 @@ mod loudness_range_diagnostic_tests {
             .as_f64()
             .unwrap_or_else(|| panic!("expected a numeric range: {response}"));
         assert!((4.0..12.0).contains(&range), "response: {response}");
+        // Cumulative true peak: analysis stats[3] over the fed
+        // programme, whose loudest samples are the 0.5-amplitude
+        // sine peaks: 20*log10(0.5) ~= -6.0206 dBTP.
+        let peak = response["cumulative_true_peak_dbtp"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("expected a numeric cumulative peak: {response}"));
+        assert!((peak - (-6.020_6)).abs() < 0.01, "response: {response}");
+        // The cumulative peak never decays: feeding silence (which
+        // decays the polled per-block true peaks ×0.999/block)
+        // leaves it unchanged, unlike the preset's old polled peak.
+        let silence: Vec<f32> = vec![0.0; 96_000];
+        for chunk in silence.chunks(512) {
+            unsafe {
+                crate::master_meter::hirari_master_meter_process(
+                    meter_state,
+                    chunk.as_ptr(),
+                    chunk.as_ptr(),
+                    chunk.len(),
+                );
+            }
+        }
+        let after_silence: serde_json::Value =
+            serde_json::from_str(&core.master_loudness_range_json()).unwrap();
+        let peak_after = after_silence["cumulative_true_peak_dbtp"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("expected a numeric cumulative peak: {after_silence}"));
+        assert!(
+            (peak_after - peak).abs() < 1e-6,
+            "cumulative peak must not decay on silence: {peak} -> {peak_after}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod manual_mtc_drop_frame_tests {
+    use super::*;
+
+    #[test]
+    fn manual_mtc_drop_frame_position_uses_effective_2997_rate() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let core = HirariCore::new_offline().unwrap();
+        let sample_rate = core.get_sample_rate();
+        assert!(sample_rate.is_finite() && sample_rate > 0.0);
+        core.set_playhead(777);
+        // 00:01:00;02 drop-frame: nominal 30-based index 1802 minus
+        // the 2 dropped labels at the minute boundary = 1800
+        // continuous frames, played at 30000/1001 fps.
+        let timecode = crate::sync_transport::Timecode {
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            frames: 2,
+            fps: 29,
+        };
+        assert_eq!(timecode.frame_index(), 1_800);
+        assert!((timecode.effective_frame_rate() - 30_000.0 / 1_001.0).abs() < 1e-12);
+        let response: serde_json::Value =
+            serde_json::from_str(&core.external_sync_mtc_json(0, 1, 0, 2, 29)).unwrap();
+        assert_eq!(response["ok"], true, "response: {response}");
+        // Hand-computed: 1800 frames at 29.97 = ~60.06s of samples.
+        // Dividing by the nominal 29 instead (the P2#4 bug) lands
+        // ~3.3% late — over a thousand samples apart at any rate
+        // this engine runs, so the two expectations cannot blur.
+        let expected = (1_800.0 * sample_rate / (30_000.0 / 1_001.0)).round();
+        let nominal_29 = (1_800.0 * sample_rate / 29.0).round();
+        assert!(
+            (expected - nominal_29).abs() > 1_000.0,
+            "fixture rates must separate the expectations: {expected} vs {nominal_29}"
+        );
+        assert!(
+            (core.get_playhead() as f64 - expected).abs() <= 1.0,
+            "playhead {} expected ~{expected} (29.97 DF-corrected)",
+            core.get_playhead()
+        );
     }
 }
 
