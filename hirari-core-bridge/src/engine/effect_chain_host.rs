@@ -255,16 +255,6 @@ unsafe fn reclaim_retired_locked(
     std::mem::take(&mut inner.retired)
 }
 
-/// Backwards-compatible reclaim for the FFI entry point in
-/// `effect_chain_host_ffi.rs`, whose caller holds the chain guard across
-/// this call — the retired nodes therefore still drop under the lock on
-/// that path (declared round-18 P3-5 audit; fixing it needs the FFI file
-/// to drop [`reclaim_retired_locked`]'s result after releasing its guard).
-unsafe fn reclaim_locked(host: &EffectChainHost, inner: &mut HostInner) {
-    let retired = unsafe { reclaim_retired_locked(host, inner) };
-    drop(retired);
-}
-
 #[no_mangle]
 pub extern "C" fn hirari_effect_chain_create() -> *mut c_void {
     let runtime = effect_chain::hirari_effect_chain_runtime_create();

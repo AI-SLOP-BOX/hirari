@@ -300,8 +300,22 @@ pub unsafe extern "C" fn hirari_effect_chain_reclaim(state: *mut c_void) {
     let Some(host) = (unsafe { host(state) }) else {
         return;
     };
-    let mut guard = inner_ref(host);
-    unsafe { reclaim_locked(host, &mut guard) };
+    // `reclaim_retired_locked` performs the reader-drain gate (and the
+    // runtime snapshot reclaim) while the guard is held and transfers
+    // ownership of the retired arcs out of `inner.retired` via
+    // `mem::take`, so no other caller can observe or reclaim them.
+    // Dropping that vec must wait until the guard is released: dropping
+    // the last `Arc<ChainNode>` may run `SandboxNode` teardown
+    // (`host.stop()`, a bounded wait), which must not run under the
+    // chain lock. This does not weaken the drain guarantee — retired
+    // nodes are absent from the published snapshot, so readers entering
+    // after the guard drops never touch them, and readers active at
+    // the gate kept the vec intact.
+    let retired = {
+        let mut guard = inner_ref(host);
+        unsafe { reclaim_retired_locked(host, &mut guard) }
+    };
+    drop(retired);
 }
 
 struct RealtimeContext {
@@ -1050,3 +1064,51 @@ pub unsafe extern "C" fn hirari_effect_chain_process_sandbox_midi_block(
 #[cfg(test)]
 #[path = "effect_chain_host_tests.rs"]
 mod effect_chain_host_tests;
+
+#[cfg(test)]
+mod reclaim_drain_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The FFI reclaim must fully drain retired nodes once audio
+    /// readers have drained, and must keep them alive while a reader
+    /// is active. Lock-freedom of the drop itself is by construction
+    /// (the guard is released before the retired vec drops); this
+    /// asserts the observable drain behaviour through
+    /// `hirari_effect_chain_reclaim`.
+    #[test]
+    fn ffi_reclaim_drains_retired_nodes_only_after_readers_drain() {
+        let state = hirari_effect_chain_create();
+        assert!(!state.is_null());
+        assert!(unsafe { hirari_effect_chain_add_builtin(state, 1, false, false) });
+        let host_ref = unsafe { host(state) }.expect("live chain");
+        let weak_node = {
+            let guard = inner_ref(host_ref);
+            Arc::downgrade(&guard.entries[0].node)
+        };
+        // `clear` moves the entry into `retired` and publishes an empty
+        // snapshot, so the node stays alive solely via the retired arc.
+        unsafe { clear(state) };
+        assert!(
+            weak_node.upgrade().is_some(),
+            "retired node must stay alive until reclaimed"
+        );
+        assert!(unsafe {
+            crate::effect_chain::hirari_effect_chain_runtime_enter_audio(host_ref.runtime)
+        });
+        unsafe { hirari_effect_chain_reclaim(state) };
+        assert!(
+            weak_node.upgrade().is_some(),
+            "reclaim must keep retired nodes while audio readers are active"
+        );
+        unsafe {
+            crate::effect_chain::hirari_effect_chain_runtime_leave_audio(host_ref.runtime)
+        };
+        unsafe { hirari_effect_chain_reclaim(state) };
+        assert!(
+            weak_node.upgrade().is_none(),
+            "reclaim after readers drain must drop the retired nodes"
+        );
+        unsafe { hirari_effect_chain_destroy(state) };
+    }
+}
