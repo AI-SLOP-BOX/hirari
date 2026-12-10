@@ -1,3 +1,79 @@
+/// Header allowance on top of the claimed freeze payload when bounding a
+/// cache file's on-disk size. The freeze writer emits an ~80-byte RIFF/RF64
+/// header (`write_freeze_audio`, stereo float32), so 1 MiB is generous
+/// headroom for container padding while keeping the bound hard.
+const MAX_FREEZE_FILE_HEADER_ALLOWANCE: u64 = 1024 * 1024;
+
+/// Streams one frozen cache file through SHA-256 under a hard byte budget
+/// and returns the same truncated checksum
+/// [`crate::persistence::PersistenceOrchestrator::calculate_checksum`]
+/// derives from the whole bytes, without ever materializing them.
+///
+/// The budget is checked three times: on the claimed length before any
+/// open, on the opened file's metadata, and on the running byte count
+/// while streaming (a file swapped or grown after the metadata check
+/// still stops at the budget). A hostile layout pointing `frozen_path`
+/// at `/dev/zero`, a FIFO, or a huge sparse file therefore fails here
+/// instead of allocating forever or blocking inside `open` on the load
+/// worker — the gates `validate()` applies later to the derived
+/// artifacts (`MAX_FREEZE_SAMPLES`, the aggregate
+/// `MAX_FREEZE_CACHE_BYTES`) run only after this read, which is why
+/// they are mirrored on the claimed metadata before it.
+fn stream_frozen_cache_checksum(
+    path: &str,
+    track_id: u32,
+    byte_budget: u64,
+) -> Result<u64> {
+    use std::io::Read;
+
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
+    if !metadata.file_type().is_file() {
+        bail!(
+            "frozen audio cache is not a regular file for track {track_id}: {path}"
+        );
+    }
+    if metadata.len() > byte_budget {
+        bail!(
+            "frozen audio cache exceeds its size budget for track {track_id}: {path}"
+        );
+    }
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
+    let opened = file
+        .metadata()
+        .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
+    if !opened.is_file() || opened.len() > byte_budget {
+        bail!(
+            "frozen audio cache exceeds its size budget for track {track_id}: {path}"
+        );
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("frozen audio cache is unreadable: {path}"))?;
+        if read == 0 {
+            break;
+        }
+        read_total = read_total
+            .checked_add(read as u64)
+            .ok_or_else(|| anyhow::anyhow!("frozen audio cache size overflows"))?;
+        if read_total > byte_budget {
+            bail!(
+                "frozen audio cache exceeds its size budget for track {track_id}: {path}"
+            );
+        }
+        digest.update(&buffer[..read]);
+    }
+    let digest = digest.finalize();
+    Ok(u64::from_be_bytes(
+        digest[..8].try_into().expect("SHA-256 has 32 bytes"),
+    ))
+}
+
 impl ProjectDocument {
     pub fn from_layout_json(
         name: impl Into<String>,
@@ -46,6 +122,7 @@ impl ProjectDocument {
         let mut warp_markers = Vec::new();
         let mut tracks = Vec::with_capacity(layout_tracks.len());
         let mut freeze_artifacts = Vec::new();
+        let mut total_freeze_claimed_bytes = 0u64;
         let mut sidechain_routes = Vec::new();
         let mut feedback_routes = Vec::new();
         let mut track_ids = HashSet::with_capacity(layout_tracks.len());
@@ -75,13 +152,38 @@ impl ProjectDocument {
                 feedback_routes.push(route.clone());
             }
             if track.frozen && !track.frozen_path.trim().is_empty() {
-                let bytes = std::fs::read(&track.frozen_path)
-                    .with_context(|| format!("frozen audio cache is unreadable: {}", track.frozen_path))?;
                 let total_samples = track.frozen_total_samples;
                 let sample_rate = track.frozen_sample_rate;
                 if total_samples == 0 || sample_rate == 0 {
                     bail!("frozen audio metadata is invalid for track {track_id}");
                 }
+                // Mirror the artifact admission `validate()` applies to
+                // the derived document (per-artifact sample cap and the
+                // aggregate `total_samples * 8` cache budget) on the
+                // *claimed* layout metadata, before the cache file is
+                // touched: `validate()` runs only after this read, so a
+                // hostile claim must not be able to aim the read at an
+                // unbounded or special file first.
+                if total_samples > MAX_FREEZE_SAMPLES {
+                    bail!("frozen audio metadata is invalid for track {track_id}");
+                }
+                let claimed_bytes = total_samples
+                    .checked_mul(8)
+                    .ok_or_else(|| anyhow::anyhow!("freeze artifact size overflows"))?;
+                total_freeze_claimed_bytes = total_freeze_claimed_bytes
+                    .checked_add(claimed_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("freeze artifact size overflows"))?;
+                if total_freeze_claimed_bytes > MAX_FREEZE_CACHE_BYTES {
+                    bail!("freeze cache budget exceeded");
+                }
+                let byte_budget = claimed_bytes
+                    .checked_add(MAX_FREEZE_FILE_HEADER_ALLOWANCE)
+                    .ok_or_else(|| anyhow::anyhow!("freeze artifact size overflows"))?;
+                let content_checksum = stream_frozen_cache_checksum(
+                    &track.frozen_path,
+                    track_id,
+                    byte_budget,
+                )?;
                 freeze_artifacts.push(FreezeArtifactContract {
                     track_id,
                     project_generation: 1,
@@ -89,7 +191,7 @@ impl ProjectDocument {
                     total_samples,
                     sample_rate,
                     path: track.frozen_path.clone(),
-                    content_checksum: crate::persistence::PersistenceOrchestrator::calculate_checksum(&bytes),
+                    content_checksum,
                 });
             }
             tracks.push(ProjectTrack {
@@ -853,6 +955,138 @@ mod canonical_media_path_tests {
         let missing = root.join("gone.wav");
         let missing_text = missing.to_string_lossy().into_owned();
         assert_eq!(canonical_media_path(&missing_text, None), missing_text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn frozen_layout_json(frozen_path: &str, total_samples: u64) -> String {
+        format!(
+            r#"[{{"id":7,"name":"Keys","frozen":true,"frozen_total_samples":{total_samples},"frozen_sample_rate":48000,"frozen_path":{}}}]"#,
+            serde_json::Value::String(frozen_path.to_owned())
+        )
+    }
+
+    /// Runs a hydration attempt on a side thread so a regression that
+    /// blocks inside the cache read fails the `recv_timeout` bound
+    /// instead of hanging the whole test binary.
+    fn hydrate_with_timeout(layout_json: String) -> Result<ProjectDocument> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                ProjectDocument::from_layout_json("Demo", 120.0, 48_000.0, &layout_json)
+                    .map_err(|error| error.to_string()),
+            );
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Ok(document)) => Ok(document),
+            Ok(Err(message)) => Err(anyhow::anyhow!(message)),
+            Err(error) => panic!("frozen hydration did not finish promptly: {error}"),
+        }
+    }
+
+    #[test]
+    fn frozen_path_at_a_device_node_is_refused_before_any_read() {
+        // `/dev/zero` streams forever: the pre-read regular-file gate
+        // must reject it (on platforms without the node the metadata
+        // lookup fails first — either way hydration errors promptly
+        // instead of allocating without bound).
+        let layout = frozen_layout_json("/dev/zero", 48_000);
+        let error = hydrate_with_timeout(layout)
+            .expect_err("a device node must not hydrate as a frozen cache");
+        let message = error.to_string();
+        assert!(
+            message.contains("frozen audio cache"),
+            "refusal must name the frozen cache: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frozen_path_at_a_fifo_is_refused_without_blocking() {
+        let root = fixture_dir("frozen-fifo");
+        let fifo = root.join("frozen.wav");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must run");
+        assert!(status.success(), "mkfifo fixture must be created");
+        let layout = frozen_layout_json(&fifo.to_string_lossy(), 48_000);
+        let error = hydrate_with_timeout(layout)
+            .expect_err("a FIFO must not hydrate as a frozen cache");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "FIFO refusal must come from the regular-file gate: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frozen_path_to_an_oversized_sparse_file_is_refused_from_metadata() {
+        let root = fixture_dir("frozen-oversized");
+        let cache = root.join("frozen.wav");
+        // Claimed payload is 8 samples (64 bytes) + the 1 MiB header
+        // allowance; a sparse file past that bound is refused from its
+        // metadata length without being read.
+        let file = std::fs::File::create(&cache).expect("cache fixture");
+        file.set_len(2 * 1024 * 1024).expect("sparse cache fixture");
+        drop(file);
+        let layout = frozen_layout_json(&cache.to_string_lossy(), 8);
+        let error = hydrate_with_timeout(layout)
+            .expect_err("an oversized frozen cache must be refused");
+        assert!(
+            error.to_string().contains("size budget"),
+            "oversized refusal must come from the byte budget: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frozen_claim_past_the_sample_cap_is_refused_before_the_read() {
+        let root = fixture_dir("frozen-claim");
+        let cache = root.join("frozen.wav");
+        std::fs::write(&cache, b"tiny").expect("cache fixture");
+        let layout =
+            frozen_layout_json(&cache.to_string_lossy(), MAX_FREEZE_SAMPLES + 1);
+        let error = hydrate_with_timeout(layout)
+            .expect_err("an over-cap frozen claim must be refused");
+        assert!(
+            error.to_string().contains("frozen audio metadata is invalid"),
+            "over-cap refusal must name the metadata: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frozen_path_through_a_symlink_is_refused() {
+        let root = fixture_dir("frozen-symlink");
+        let target = root.join("real.wav");
+        std::fs::write(&target, b"freeze-bytes").expect("cache fixture");
+        let link = root.join("frozen.wav");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
+        let layout = frozen_layout_json(&link.to_string_lossy(), 8);
+        let error = hydrate_with_timeout(layout)
+            .expect_err("a symlinked frozen cache must be refused");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "symlink refusal must come from the regular-file gate: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regular_frozen_cache_hydrates_with_the_whole_file_checksum() {
+        let root = fixture_dir("frozen-regular");
+        let cache = root.join("frozen.wav");
+        let content = b"freeze-bytes";
+        std::fs::write(&cache, content).expect("cache fixture");
+        let layout = frozen_layout_json(&cache.to_string_lossy(), 8);
+        let document = hydrate_with_timeout(layout).expect("regular cache must hydrate");
+        assert_eq!(document.freeze_artifacts.len(), 1);
+        assert_eq!(
+            document.freeze_artifacts[0].content_checksum,
+            crate::persistence::PersistenceOrchestrator::calculate_checksum(content),
+            "streamed checksum must match the whole-buffer checksum"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

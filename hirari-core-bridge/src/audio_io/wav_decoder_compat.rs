@@ -14,13 +14,38 @@ pub(crate) struct DecodedWav {
     pub bits_per_sample: u32,
 }
 
+/// Largest WAV/RF64 file the decode boundary admits. Mirrors the fallback
+/// decoder's own "512 MiB decode limit" (`preview_audio_runtime_decode::
+/// decode_wav`) and the post-decode buffer bound below
+/// (`(512 MiB / 4)` f32 samples): no file over this size can produce an
+/// accepted decode, so it is refused from metadata before the native
+/// decoder opens the path.
+const MAX_WAV_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Shared RIFF/RF64 decode boundary used by the AudioBuffer adapter and the
 /// path-based diagnostic. A `None` result owns nothing.
 pub(crate) fn decode_wav_file(path_bytes: &[u8]) -> Option<DecodedWav> {
     if path_bytes.is_empty() || path_bytes.len() > 1024 * 1024 || !supported_wav_path(path_bytes) {
         return None;
     }
-    let c_path = CString::new(path_bytes.split(|byte| *byte == 0).next().unwrap_or_default()).ok()?;
+    let path_slice = path_bytes.split(|byte| *byte == 0).next().unwrap_or_default();
+    // Regular-file gate before the native decoder opens the path: a FIFO
+    // named `*.wav` would block the load worker inside `open`, and a
+    // device path would stream forever. `symlink_metadata` also refuses
+    // symlinks outright — the same policy project loading applies to
+    // region assets — and the length check stops a sparse oversized file
+    // from forcing the decoder's whole-file fallback read.
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    let candidate = std::path::Path::new(std::ffi::OsStr::from_bytes(path_slice));
+    #[cfg(not(unix))]
+    let candidate = std::path::Path::new(std::str::from_utf8(path_slice).ok()?);
+    let metadata = std::fs::symlink_metadata(candidate).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_WAV_FILE_BYTES {
+        return None;
+    }
+    let c_path = CString::new(path_slice).ok()?;
     let decoded: NativeDecodedAudio = unsafe { hirari_decode_audio_file(c_path.as_ptr()) };
     if decoded.status != 0 || decoded.samples.is_null() || decoded.channels == 0
         || decoded.channels > 32 || decoded.sample_count == 0
@@ -525,5 +550,71 @@ mod tests {
         std::fs::write(&corrupt, &bytes).expect("probe file must be writable");
         assert!(decode(&corrupt).is_none());
         let _ = std::fs::remove_file(&corrupt);
+    }
+
+    /// Runs one decode on a side thread behind a timeout, so a regression
+    /// that blocks opening a special file fails instead of hanging the
+    /// test binary (and, in production, the load worker).
+    fn decode_with_timeout(path: &std::path::Path) -> Option<(Vec<f32>, u32, u32)> {
+        let bytes = path_bytes(path);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(decode(&std::path::PathBuf::from(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )));
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(decoded) => decoded,
+            Err(error) => panic!("decode of {} did not finish promptly: {error}", path.display()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decoder_refuses_a_fifo_without_blocking_in_open() {
+        let path = temp_path("fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo must run");
+        assert!(status.success(), "mkfifo fixture must be created");
+        assert!(decode_with_timeout(&path).is_none(), "a FIFO must not decode");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn decoder_refuses_a_sparse_file_past_the_file_cap_from_metadata() {
+        let path = temp_path("oversized-file");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(MAX_WAV_FILE_BYTES + 1).expect("sparse oversized");
+        drop(file);
+        assert!(
+            decode_with_timeout(&path).is_none(),
+            "a file past the decode cap must be refused before the native open"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn decoder_refuses_a_directory_named_like_a_wav() {
+        let path = temp_path("directory");
+        std::fs::create_dir(&path).expect("directory fixture");
+        assert!(decode_with_timeout(&path).is_none());
+        let _ = std::fs::remove_dir(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decoder_refuses_a_symlink_to_a_valid_wav() {
+        let target = temp_path("symlink-target");
+        assert_eq!(write_planes(&target, &[vec![0.5f32]], 48_000, 0), 0);
+        let link = temp_path("symlink");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink fixture");
+        assert!(
+            decode_with_timeout(&link).is_none(),
+            "the regular-file gate refuses symlinks before the native open"
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
     }
 }
