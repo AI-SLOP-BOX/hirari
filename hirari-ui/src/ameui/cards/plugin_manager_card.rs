@@ -577,10 +577,21 @@ fn format_relink_outcome(response: &str) -> RelinkOutcome {
         .get("new_path")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    // A cross-OS portable-identity substitution swapped in a different
+    // OS/arch build of the same plug-in (its binary hash necessarily
+    // differs from the stored one): the status names that honestly
+    // instead of implying the exact stored binary was found.
+    let portable_suffix = if value.get("match_kind").and_then(serde_json::Value::as_str)
+        == Some("portable_identity")
+    {
+        " · portable identity (different OS/arch build)"
+    } else {
+        ""
+    };
     if code == "relinked" {
         let status = match &new_path {
-            Some(path) => format!("PLUGIN RELINKED · {path}"),
-            None => "PLUGIN RELINKED".to_owned(),
+            Some(path) => format!("PLUGIN RELINKED · {path}{portable_suffix}"),
+            None => format!("PLUGIN RELINKED{portable_suffix}"),
         };
         return RelinkOutcome {
             relinked: true,
@@ -592,7 +603,7 @@ fn format_relink_outcome(response: &str) -> RelinkOutcome {
         if let Some(path) = &new_path {
             return RelinkOutcome {
                 relinked: true,
-                status: format!("PLUGIN RELINKED · {path}"),
+                status: format!("PLUGIN RELINKED · {path}{portable_suffix}"),
                 feedback: Some(
                     "Plugin relinked, but its preserved state was rejected \
                      by the new binary"
@@ -616,6 +627,117 @@ fn format_relink_outcome(response: &str) -> RelinkOutcome {
         relinked: false,
         status: "PLUGIN RELINK FAILED".to_owned(),
         feedback: Some(feedback),
+    }
+}
+
+/// The interpreted outcome of one `relink_all_missing_plugin_json`
+/// call: per-plugin results relayed honestly — relinked slots (clean
+/// or state-rejected, hash or portable) counted, refused slots named
+/// with their diagnostic codes in the feedback line, never a single
+/// blanket success when some slots refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RelinkAllOutcome {
+    total: usize,
+    relinked: usize,
+    refused: usize,
+    status: String,
+    feedback: Option<String>,
+}
+
+fn format_relink_all_outcome(response: &str) -> RelinkAllOutcome {
+    let value: serde_json::Value = match serde_json::from_str(response) {
+        Ok(value) => value,
+        Err(_) => {
+            return RelinkAllOutcome {
+                total: 0,
+                relinked: 0,
+                refused: 0,
+                status: "PLUGIN RELINK FAILED".to_owned(),
+                feedback: Some("Plugin relink failed: invalid engine response".to_owned()),
+            }
+        }
+    };
+    let results = value
+        .get("results")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total = value
+        .get("total")
+        .and_then(serde_json::Value::as_u64)
+        .map(|count| count as usize)
+        .unwrap_or(results.len());
+    let mut relinked = 0usize;
+    let mut state_rejected = 0usize;
+    let mut portable = 0usize;
+    let mut refusals: Vec<String> = Vec::new();
+    for entry in &results {
+        let code = entry
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let is_portable = entry.get("match_kind").and_then(serde_json::Value::as_str)
+            == Some("portable_identity");
+        match code {
+            "relinked" => {
+                relinked += 1;
+                if is_portable {
+                    portable += 1;
+                }
+            }
+            "relink_state_rejected" => {
+                relinked += 1;
+                state_rejected += 1;
+                if is_portable {
+                    portable += 1;
+                }
+            }
+            _ => {
+                let track_id = entry.get("track_id").and_then(serde_json::Value::as_u64);
+                let slot = entry.get("slot").and_then(serde_json::Value::as_u64);
+                let mut refusal = match (track_id, slot) {
+                    (Some(track_id), Some(slot)) => {
+                        format!("track {track_id} slot {slot}: {code}")
+                    }
+                    _ => code.to_owned(),
+                };
+                if let Some(matches) = entry.get("matches").and_then(serde_json::Value::as_u64) {
+                    refusal.push_str(&format!(" · {matches} match(es)"));
+                }
+                refusals.push(refusal);
+            }
+        }
+    }
+    let refused = refusals.len();
+    let status = if total == 0 {
+        "NO MISSING PLUGINS".to_owned()
+    } else if relinked == 0 {
+        "PLUGIN RELINK FAILED".to_owned()
+    } else if refused == 0 {
+        format!("PLUGINS RELINKED · {relinked}")
+    } else {
+        format!("PLUGINS RELINKED · {relinked} of {total}")
+    };
+    let mut notes: Vec<String> = Vec::new();
+    if refused > 0 {
+        notes.push(format!("Relink refused: {}", refusals.join("; ")));
+    }
+    if state_rejected > 0 {
+        notes.push(format!(
+            "{state_rejected} relinked plug-in(s) rejected preserved state"
+        ));
+    }
+    if portable > 0 {
+        notes.push(format!(
+            "{portable} relinked by portable identity (different OS/arch build)"
+        ));
+    }
+    RelinkAllOutcome {
+        total,
+        relinked,
+        refused,
+        status,
+        feedback: (!notes.is_empty()).then(|| elide_plugin_label(&notes.join(" · "), 220)),
     }
 }
 
@@ -805,12 +927,13 @@ fn missing_footer(missing: &Option<Vec<MissingPluginRow>>) -> String {
         Some(rows) if rows.is_empty() => "No missing plugins.".to_owned(),
         Some(rows) if rows.len() > MISSING_VISIBLE_ROWS => format!(
             "Showing the first {MISSING_VISIBLE_ROWS} of {} missing plugin(s) — \
-             RELINK searches the installed catalog by stored binary hash.",
+             RELINK searches by stored binary hash, then portable \
+             name+format identity (cross-OS builds).",
             rows.len()
         ),
         Some(rows) => format!(
-            "{} missing plugin(s) — RELINK searches the installed catalog \
-             by stored binary hash.",
+            "{} missing plugin(s) — RELINK searches by stored binary hash, \
+             then portable name+format identity (cross-OS builds).",
             rows.len()
         ),
     }
@@ -1254,8 +1377,10 @@ const PLUGIN_MANAGER_ROW_HEIGHT: u32 = 28;
 impl HirariAmeApp {
     pub(crate) fn plugin_manager_card_view(&self) -> View {
         // PLUGIN MANAGER card (PLUGINS page, trailing after the plugin
-        // strip): missing placeholders with RELINK by stored binary
-        // hash, hash-changed plugins as informational captions (their
+        // strip): missing placeholders with per-slot RELINK (stored
+        // binary hash, then portable name+format identity for
+        // cross-OS builds) plus a RELINK ALL header action,
+        // hash-changed plugins as informational captions (their
         // reset action needs a core API decision first), and the
         // catalog's quarantined plugins with CLEAR. Diagnostics are
         // re-read at paint (the MIDI-learn/history pattern, no mirrored
@@ -1492,7 +1617,40 @@ impl HirariAmeApp {
         }
         rows.push(View::Caption(scan_failures_footer(&scan_failures)));
 
-        rows.push(View::Caption("MISSING PLUGINS".to_owned()));
+        // RELINK ALL paints permanently (like RESCAN above) so the
+        // node census never changes between frames; it is disabled
+        // while nothing is missing instead of appearing/disappearing.
+        let relink_all_core = self.core.clone();
+        let relink_all_tracks = self.tracks.clone();
+        let relink_all_status = self.status.clone();
+        let relink_all_feedback = self.transport_feedback.clone();
+        let mut relink_all_button = ButtonView::new("RELINK ALL")
+            .action_id("plugin_manager.relink_all")
+            .tooltip(
+                "Relink every missing plug-in: stored binary hash first, \
+                 then portable name+format identity for cross-OS builds",
+            )
+            .secondary()
+            .on_press(move |_| {
+                let Some(core) = &relink_all_core else { return };
+                let outcome = format_relink_all_outcome(&core.relink_all_missing_plugin_json());
+                if outcome.relinked > 0 {
+                    relink_all_tracks.set(HirariAmeApp::read_arrange_tracks(core));
+                }
+                relink_all_status.set(outcome.status);
+                relink_all_feedback.set(outcome.feedback);
+            });
+        if missing_count == 0 {
+            relink_all_button = relink_all_button.disabled(true);
+        }
+        rows.push(
+            View::HStack(vec![
+                View::Caption("MISSING PLUGINS".to_owned()),
+                View::Spacer,
+                relink_all_button.into(),
+            ])
+            .frame(None, Some(PLUGIN_MANAGER_ROW_HEIGHT)),
+        );
         let missing_rows: &[MissingPluginRow] = missing.as_deref().unwrap_or(&[]);
         for slot in 0..MISSING_VISIBLE_ROWS {
             match missing_rows.get(slot) {
@@ -1513,7 +1671,8 @@ impl HirariAmeApp {
                     let relink_button = ButtonView::new("RELINK")
                         .action_id(format!("plugin_manager.relink.{track_id}.{plugin_slot}"))
                         .tooltip(format!(
-                            "Relink {tooltip_identity} ({}) by stored binary hash{}",
+                            "Relink {tooltip_identity} ({}) by stored binary hash, \
+                             then portable name+format identity{}",
                             entry.plugin_id,
                             if entry.reason.trim().is_empty() {
                                 String::new()
@@ -2186,6 +2345,120 @@ mod tests {
         assert_eq!(garbage.status, "PLUGIN RELINK FAILED");
     }
 
+    #[test]
+    fn relink_outcome_names_a_portable_substitution_honestly() {
+        let portable = format_relink_outcome(
+            "{\"ok\":true,\"code\":\"relinked\",\"track_id\":1,\"slot\":0,\
+             \"previous_path\":\"/Library/Audio/Plug-Ins/VST3/Foo.vst3\",\
+             \"new_path\":\"/usr/lib/vst3/Foo.vst3\",\"binary_hash\":\"aaaa\",\
+             \"new_binary_hash\":\"bbbb\",\"match_kind\":\"portable_identity\",\
+             \"state_applied\":true}",
+        );
+        assert!(portable.relinked);
+        assert_eq!(
+            portable.status,
+            "PLUGIN RELINKED · /usr/lib/vst3/Foo.vst3 · portable identity (different OS/arch build)",
+            "a portable (cross-OS) substitution must not read as an exact-hash find"
+        );
+
+        // A portable refusal at a stage with several candidates keeps
+        // the generic refusal shape (code + match count).
+        let ambiguous = format_relink_outcome(
+            "{\"ok\":false,\"code\":\"relink_ambiguous\",\"matches\":2,\
+             \"match_kind\":\"portable_identity\",\
+             \"candidate_paths\":[\"/a/Foo.vst3\",\"/b/Foo.vst3\"]}",
+        );
+        assert!(!ambiguous.relinked);
+        assert!(
+            ambiguous
+                .feedback
+                .as_deref()
+                .is_some_and(|feedback| feedback.contains("relink_ambiguous · 2")),
+            "{:?}",
+            ambiguous.feedback
+        );
+    }
+
+    #[test]
+    fn relink_all_outcome_relays_per_plugin_results_honestly() {
+        // Partial: one hash relink, one portable relink, one refusal.
+        let partial = format_relink_all_outcome(
+            "{\"ok\":false,\"code\":\"relink_all_partial\",\"total\":3,\
+             \"relinked\":2,\"refused\":1,\"results\":[\
+             {\"track_id\":1,\"slot\":0,\"ok\":true,\"code\":\"relinked\",\
+             \"match_kind\":\"binary_hash\",\"new_path\":\"/moved/A.clap\",\"matches\":1},\
+             {\"track_id\":1,\"slot\":1,\"ok\":true,\"code\":\"relinked\",\
+             \"match_kind\":\"portable_identity\",\"new_path\":\"/usr/lib/B.vst3\",\"matches\":1},\
+             {\"track_id\":2,\"slot\":0,\"ok\":false,\"code\":\"relink_no_match\",\
+             \"match_kind\":\"portable_identity\",\"matches\":0,\"candidate_paths\":[]}]}",
+        );
+        assert_eq!(
+            (partial.total, partial.relinked, partial.refused),
+            (3, 2, 1)
+        );
+        assert_eq!(partial.status, "PLUGINS RELINKED · 2 of 3");
+        let feedback = partial.feedback.expect("a refusal must be relayed");
+        assert!(
+            feedback.contains("track 2 slot 0: relink_no_match"),
+            "{feedback}"
+        );
+        assert!(feedback.contains("0 match(es)"), "{feedback}");
+        assert!(
+            feedback.contains("1 relinked by portable identity"),
+            "{feedback}"
+        );
+
+        // Complete with a state rejection: still relinked, noted.
+        let complete = format_relink_all_outcome(
+            "{\"ok\":true,\"code\":\"relink_all_complete\",\"total\":2,\
+             \"relinked\":2,\"refused\":0,\"results\":[\
+             {\"track_id\":1,\"slot\":0,\"ok\":true,\"code\":\"relinked\",\
+             \"match_kind\":\"binary_hash\",\"new_path\":\"/a.clap\"},\
+             {\"track_id\":2,\"slot\":0,\"ok\":false,\"code\":\"relink_state_rejected\",\
+             \"match_kind\":\"binary_hash\",\"new_path\":\"/b.clap\",\"state_applied\":false}]}",
+        );
+        assert_eq!(complete.status, "PLUGINS RELINKED · 2");
+        assert!(
+            complete
+                .feedback
+                .as_deref()
+                .is_some_and(|text| text.contains("rejected preserved state")),
+            "{:?}",
+            complete.feedback
+        );
+
+        // Nothing relinked: failed status, refusals still named.
+        let none = format_relink_all_outcome(
+            "{\"ok\":false,\"code\":\"relink_all_partial\",\"total\":1,\
+             \"relinked\":0,\"refused\":1,\"results\":[\
+             {\"track_id\":3,\"slot\":2,\"ok\":false,\"code\":\"relink_ambiguous\",\
+             \"match_kind\":\"portable_identity\",\"matches\":2,\
+             \"candidate_paths\":[\"/a/Foo.vst3\",\"/b/Foo.vst3\"]}]}",
+        );
+        assert_eq!(none.status, "PLUGIN RELINK FAILED");
+        assert!(
+            none.feedback
+                .as_deref()
+                .is_some_and(|text| text.contains("relink_ambiguous · 2 match(es)")),
+            "{:?}",
+            none.feedback
+        );
+
+        // Empty run and malformed response stay distinct and honest.
+        let empty = format_relink_all_outcome(
+            "{\"ok\":true,\"code\":\"relink_all_complete\",\"total\":0,\
+             \"relinked\":0,\"refused\":0,\"results\":[]}",
+        );
+        assert_eq!(empty.status, "NO MISSING PLUGINS");
+        assert_eq!(empty.feedback, None);
+        let garbage = format_relink_all_outcome("not json");
+        assert_eq!(garbage.status, "PLUGIN RELINK FAILED");
+        assert_eq!(
+            garbage.feedback.as_deref(),
+            Some("Plugin relink failed: invalid engine response")
+        );
+    }
+
     struct MissingSlotSpec {
         path: String,
         plugin_id: String,
@@ -2440,6 +2713,108 @@ mod tests {
                 assert!(
                     harness.find_button_by_action(&relink_action).is_some(),
                     "the RELINK row must still paint after the refusal"
+                );
+
+                let _ = std::fs::remove_dir_all(&directory);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// RELINK ALL over a placeholder with no catalog match: the
+    /// header action paints, runs the all-missing relink, relays the
+    /// per-plugin refusal (code named), and leaves the row in place.
+    #[test]
+    fn relink_all_with_no_catalog_match_is_refused_and_the_row_stays() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                if !ensure_plugin_worker_env() {
+                    eprintln!(
+                        "plugin manager relink-all test skipped: no \
+                         hirari-plugin-host-worker (build it via \
+                         scripts/build_plugin_worker.sh or set \
+                         HIRARI_PLUGIN_HOST_BIN)"
+                    );
+                    return;
+                }
+                let context = ame_ui::app::StateContext::default();
+                let app = create_app(&context, None, None);
+                let core = app.core.clone().expect("headless core must exist");
+                let directory = unique_temp_dir("missing-all");
+                let path = directory.join("candidate.hirari");
+                let path_text = path.to_string_lossy().into_owned();
+
+                let audio = core.add_audio_track();
+                assert_ne!(audio, 0);
+                assert!(core.set_track_name(audio, "Plugin Manager Missing Track"));
+                let gone_path = "/nonexistent-hirari/NowherePlugin.clap";
+                let document = document_with_sandbox_slots(
+                    &core,
+                    audio,
+                    vec![MissingSlotSpec {
+                        path: gone_path.to_owned(),
+                        plugin_id: "nowhere-plugin".to_owned(),
+                        binary_hash: "cd".repeat(32),
+                        state_blob: vec![1, 2, 3],
+                        gui_state: Vec::new(),
+                        parameter_values: vec![0.5],
+                        bypassed: true,
+                    }],
+                );
+                document
+                    .save_atomic(&path_text)
+                    .expect("the missing-slot document must save");
+                core.load_project_v2(&path_text)
+                    .expect("a project with a vanished plugin must still load");
+
+                let missing =
+                    parse_missing_plugins(&core.missing_plugins_json()).expect("missing parses");
+                assert_eq!(missing.len(), 1, "one placeholder must list: {missing:?}");
+
+                app.workspace_screen.set("PLUGINS".to_owned());
+                app.show_genesis.set(false);
+                app.tracks.set(HirariAmeApp::read_arrange_tracks(&core));
+                app.transport_feedback.set(None);
+                let mut harness = ame_ui::testing::UiTestHarness::new(
+                    app,
+                    ame_ui::app::Viewport {
+                        width: 1600,
+                        height: 4000,
+                    },
+                )
+                .unwrap();
+                let relink_all = harness
+                    .find_button_by_action("plugin_manager.relink_all")
+                    .expect("RELINK ALL button must paint in the missing section header");
+                let _ = harness.click_button(relink_all);
+
+                assert_eq!(harness.app().status.get(), "PLUGIN RELINK FAILED");
+                let feedback = harness
+                    .app()
+                    .transport_feedback
+                    .get()
+                    .expect("the refusal must surface in feedback");
+                assert!(
+                    feedback.contains("relink_no_match") && feedback.contains("0 match(es)"),
+                    "the per-plugin refusal must be relayed: {feedback}"
+                );
+                let still_missing =
+                    parse_missing_plugins(&core.missing_plugins_json()).expect("missing parses");
+                assert_eq!(
+                    still_missing.len(),
+                    1,
+                    "a refused relink-all must leave the placeholder in place"
+                );
+                assert_eq!(still_missing[0].path, gone_path);
+
+                let _ = harness.refresh();
+                assert!(
+                    harness
+                        .find_button_by_action("plugin_manager.relink_all")
+                        .is_some(),
+                    "RELINK ALL must still paint after the refusal (stable census)"
                 );
 
                 let _ = std::fs::remove_dir_all(&directory);

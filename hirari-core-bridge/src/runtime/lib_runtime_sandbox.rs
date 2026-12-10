@@ -54,31 +54,45 @@ impl HirariCore {
     /// relink matches on, plus the failure `reason`. Empty when the loaded
     /// project has no missing plugins (or no engine).
     pub fn missing_plugins_json(&self) -> String {
-        let missing: Vec<serde_json::Value> =
-            self.engine_opt().map_or_else(Vec::new, |engine| {
-                let host = crate::audio_engine_delegate_ext::host(engine);
-                let slots = crate::plugin_sandbox_maintenance::sandbox_slots(host);
-                crate::project::active_missing_plugin_placeholders(host as usize)
-                    .into_iter()
-                    .filter(|entry| {
-                        slots.iter().any(|slot| {
-                            slot.track_id == entry.track_id
-                                && slot.plugin_index == entry.slot
-                                && slot.path == entry.placeholder_path
-                        })
+        let missing: Vec<serde_json::Value> = self.engine_opt().map_or_else(Vec::new, |engine| {
+            let host = crate::audio_engine_delegate_ext::host(engine);
+            let slots = crate::plugin_sandbox_maintenance::sandbox_slots(host);
+            crate::project::active_missing_plugin_placeholders(host as usize)
+                .into_iter()
+                .filter(|entry| {
+                    slots.iter().any(|slot| {
+                        slot.track_id == entry.track_id
+                            && slot.plugin_index == entry.slot
+                            && slot.path == entry.placeholder_path
                     })
-                    .map(|entry| {
-                        serde_json::json!({
-                            "track_id": entry.track_id,
-                            "slot": entry.slot,
-                            "path": entry.stored_path,
-                            "plugin_id": entry.plugin_id,
-                            "binary_hash": entry.binary_hash,
-                            "reason": entry.reason,
-                        })
+                })
+                .map(|entry| {
+                    let portable =
+                        portable_identity_for_stored_path(&entry.stored_path, &entry.plugin_id);
+                    serde_json::json!({
+                        "track_id": entry.track_id,
+                        "slot": entry.slot,
+                        "path": entry.stored_path,
+                        "plugin_id": entry.plugin_id,
+                        "binary_hash": entry.binary_hash,
+                        "reason": entry.reason,
+                        // The portable (cross-OS) identity a relink
+                        // falls back to when the stored binary hash
+                        // matches nothing on this machine: the bundle
+                        // stem/name and format derived from the stored
+                        // path, empty when neither can be derived.
+                        "portable_name": portable
+                            .as_ref()
+                            .map(|identity| identity.name.as_str())
+                            .unwrap_or_default(),
+                        "portable_format": portable
+                            .as_ref()
+                            .map(|identity| identity.format.as_str())
+                            .unwrap_or_default(),
                     })
-                    .collect()
-            });
+                })
+                .collect()
+        });
         serde_json::json!({ "ok": true, "missing_plugins": missing }).to_string()
     }
 
@@ -114,14 +128,34 @@ impl HirariCore {
         serde_json::json!({ "ok": true, "changed_plugins": changed }).to_string()
     }
 
-    /// Replaces one missing placeholder with the catalog binary whose
-    /// content hash equals the stored `binary_hash`, regardless of where
-    /// the bundle moved or what either side is named. Hash alignment: the
-    /// stored hash and every catalog candidate come from the same identity
-    /// function (`plugin_catalog::binary_identity` via `binary_hash_for_path`
-    /// / catalog scan), so equality means byte-identical bundle content.
-    /// The catalog id fingerprint (path-derived) is deliberately not used.
-    /// Zero or multiple matches refuse and leave the placeholder intact.
+    /// Replaces one missing placeholder with a catalog binary, trying two
+    /// identities in order:
+    ///
+    /// 1. Exact binary hash: the catalog binary whose content hash equals
+    ///    the stored `binary_hash`, regardless of where the bundle moved
+    ///    or what either side is named. Hash alignment: the stored hash
+    ///    and every catalog candidate come from the same identity
+    ///    function (`plugin_catalog::binary_identity` via
+    ///    `binary_hash_for_path` / catalog scan), so equality means
+    ///    byte-identical bundle content. The catalog id fingerprint
+    ///    (path-derived) is deliberately not used.
+    /// 2. Portable identity (cross-OS fallback): when no binary hashes
+    ///    to the stored value — the normal case for a project saved on
+    ///    another OS/arch, whose embedded binary necessarily differs —
+    ///    the normalized bundle name + format derived from the stored
+    ///    path must match exactly one non-quarantined catalog entry
+    ///    (see [`portable_identity_for_stored_path`]). Version and
+    ///    architecture are deliberately not compared: neither is
+    ///    persisted per placeholder, and both differ across OS builds
+    ///    of the same plug-in.
+    ///
+    /// Zero matches at the attempted stage refuse with
+    /// `relink_no_match`; multiple matches refuse with
+    /// `relink_ambiguous` and the candidate paths listed — a relink
+    /// never silently picks one of several. Every refusal leaves the
+    /// placeholder intact. The response names the stage that decided
+    /// (`match_kind`: `binary_hash` / `portable_identity`) so callers
+    /// can report an honest cross-OS substitution.
     pub fn relink_missing_plugin_json(&self, track_id: u32, slot: u32) -> String {
         let Ok(_project_transaction) = self.project_transaction.lock() else {
             return serde_json::json!({
@@ -159,7 +193,13 @@ impl HirariCore {
             })
             .to_string();
         };
-        let refuse = |code: &str, matches: usize, candidate_paths: &[String]| {
+        // The portable identity is derived before the refusal closure so
+        // every refusal can name it. Vendor stays unset on this path:
+        // the placeholder record persists no vendor (see
+        // `portable_identity_for_stored_path_with_vendor`).
+        let portable_identity =
+            portable_identity_for_stored_path(&entry.stored_path, &entry.plugin_id);
+        let refuse = |code, matches, candidate_paths, match_kind| {
             serde_json::json!({
                 "ok": false,
                 "code": code,
@@ -170,46 +210,110 @@ impl HirariCore {
                 "binary_hash": entry.binary_hash,
                 "matches": matches,
                 "candidate_paths": candidate_paths,
+                "match_kind": match_kind,
+                "portable_name": portable_identity
+                    .as_ref()
+                    .map(|identity| identity.name.as_str())
+                    .unwrap_or_default(),
+                "portable_format": portable_identity
+                    .as_ref()
+                    .map(|identity| identity.format.as_str())
+                    .unwrap_or_default(),
                 "project_generation": self.project_generation(),
                 "audio_generation": self.audio_config_generation(),
             })
             .to_string()
         };
-        if entry.binary_hash.is_empty() {
-            return refuse("relink_no_stored_hash", 0, &[]);
-        }
         // The placeholder must still occupy the slot; anything else means
         // the graph moved under the diagnostic and swapping is unsafe.
-        let placeholder_present =
-            crate::plugin_sandbox_maintenance::sandbox_slots(host).iter().any(|existing| {
+        let placeholder_present = crate::plugin_sandbox_maintenance::sandbox_slots(host)
+            .iter()
+            .any(|existing| {
                 existing.track_id == track_id
                     && existing.plugin_index == slot
                     && existing.path == entry.placeholder_path
             });
         if !placeholder_present {
-            return refuse("relink_placeholder_not_at_slot", 0, &[]);
+            return refuse("relink_placeholder_not_at_slot", 0, &Vec::new(), None);
         }
-        let mut candidates: Vec<String> = crate::plugin_catalog::scan()
-            .into_iter()
-            .filter(|plugin| plugin.binary_hash == entry.binary_hash && !plugin.quarantined)
-            .map(|plugin| plugin.path)
-            .collect();
-        if crate::plugin_catalog::binary_hash_for_path(&entry.stored_path).as_deref()
-            == Some(entry.binary_hash.as_str())
-            && !candidates.contains(&entry.stored_path)
-        {
-            candidates.push(entry.stored_path.clone());
+        // One catalog scan serves both stages. The scan walks the
+        // current machine's effective roots (platform defaults, env,
+        // persisted folders), so a stored path from another OS needs
+        // no translation: candidates are whatever this OS installed.
+        let catalog = crate::plugin_catalog::scan();
+        let mut hash_candidates: Vec<String> = Vec::new();
+        if !entry.binary_hash.is_empty() {
+            hash_candidates = catalog
+                .iter()
+                .filter(|plugin| plugin.binary_hash == entry.binary_hash && !plugin.quarantined)
+                .map(|plugin| plugin.path.clone())
+                .collect();
+            if crate::plugin_catalog::binary_hash_for_path(&entry.stored_path).as_deref()
+                == Some(entry.binary_hash.as_str())
+                && !hash_candidates.contains(&entry.stored_path)
+            {
+                hash_candidates.push(entry.stored_path.clone());
+            }
+            hash_candidates.sort();
+            hash_candidates.dedup();
         }
-        candidates.sort();
-        candidates.dedup();
-        match candidates.len() {
-            0 => return refuse("relink_no_match", 0, &candidates),
-            1 => {}
-            count => return refuse("relink_ambiguous", count, &candidates),
-        }
-        let candidate = candidates[0].clone();
+        let (candidate, match_kind, candidate_binary_hash) = match hash_candidates.len() {
+            1 => (
+                hash_candidates[0].clone(),
+                "binary_hash",
+                entry.binary_hash.clone(),
+            ),
+            // Byte-identical candidates at several paths are genuinely
+            // ambiguous; the portable stage must not override that by
+            // picking one of them.
+            count if count > 1 => {
+                return refuse(
+                    "relink_ambiguous",
+                    count,
+                    &hash_candidates,
+                    Some("binary_hash"),
+                );
+            }
+            _ => {
+                // No exact hash (cross-OS binary, changed build, or a
+                // legacy project with no stored hash): fall back to the
+                // portable name+format identity.
+                let Some(identity) = &portable_identity else {
+                    return refuse("relink_no_portable_identity", 0, &Vec::new(), None);
+                };
+                let portable_candidates = portable_relink_candidate_paths(identity, &catalog);
+                match portable_candidates.len() {
+                    1 => {
+                        let chosen = portable_candidates[0].clone();
+                        let chosen_hash = catalog
+                            .iter()
+                            .find(|plugin| plugin.path == chosen)
+                            .map(|plugin| plugin.binary_hash.clone())
+                            .unwrap_or_default();
+                        (chosen, "portable_identity", chosen_hash)
+                    }
+                    0 => {
+                        return refuse(
+                            "relink_no_match",
+                            0,
+                            &portable_candidates,
+                            Some("portable_identity"),
+                        );
+                    }
+                    count => {
+                        return refuse(
+                            "relink_ambiguous",
+                            count,
+                            &portable_candidates,
+                            Some("portable_identity"),
+                        );
+                    }
+                }
+            }
+        };
+        let selected_paths = vec![candidate.clone()];
         if !self.remove_plugin(track_id, slot) {
-            return refuse("relink_remove_failed", 1, &candidates);
+            return refuse("relink_remove_failed", 1, &selected_paths, Some(match_kind));
         }
         if !self.add_sandboxed_plugin(track_id, &candidate) {
             // Best effort: put the placeholder back where it was so a failed
@@ -227,6 +331,8 @@ impl HirariCore {
                 "track_id": track_id,
                 "slot": slot,
                 "new_path": candidate,
+                "new_binary_hash": candidate_binary_hash,
+                "match_kind": match_kind,
                 "placeholder_restored": restored,
             })
             .to_string();
@@ -239,6 +345,8 @@ impl HirariCore {
                 "track_id": track_id,
                 "slot": slot,
                 "new_path": candidate,
+                "new_binary_hash": candidate_binary_hash,
+                "match_kind": match_kind,
             })
             .to_string();
         }
@@ -291,8 +399,116 @@ impl HirariCore {
             "previous_path": entry.stored_path,
             "new_path": candidate,
             "binary_hash": entry.binary_hash,
+            "new_binary_hash": candidate_binary_hash,
+            "match_kind": match_kind,
+            "portable_name": portable_identity
+                .as_ref()
+                .map(|identity| identity.name.as_str())
+                .unwrap_or_default(),
+            "portable_format": portable_identity
+                .as_ref()
+                .map(|identity| identity.format.as_str())
+                .unwrap_or_default(),
             "state_applied": state_applied,
             "parameters_applied": parameters_applied,
+            "project_generation": self.project_generation(),
+            "audio_generation": self.audio_config_generation(),
+        })
+        .to_string()
+    }
+
+    /// Relinks every missing placeholder, one at a time, through
+    /// [`Self::relink_missing_plugin_json`] (exact hash first, portable
+    /// identity second — see its docs). Each outcome is reported
+    /// per-plugin in `results` with the same `code`/`match_kind` the
+    /// single relink produced, so a partial run honestly names which
+    /// slots relinked and which refused (and why); a refusal never
+    /// stops later slots from being attempted. Successful swaps keep
+    /// their slot index, so the snapshot of targets taken here stays
+    /// valid across iterations. This method deliberately does not hold
+    /// the project-transaction lock itself: the per-plugin call takes
+    /// it (the mutex is not reentrant).
+    pub fn relink_all_missing_plugin_json(&self) -> String {
+        let Some(engine) = self.engine_opt() else {
+            return serde_json::json!({
+                "ok": false,
+                "code": "engine_unavailable",
+                "retryable": true,
+                "total": 0,
+                "relinked": 0,
+                "refused": 0,
+                "results": [],
+                "project_generation": self.project_generation(),
+                "audio_generation": self.audio_config_generation(),
+            })
+            .to_string();
+        };
+        let host = crate::audio_engine_delegate_ext::host(engine);
+        let slots = crate::plugin_sandbox_maintenance::sandbox_slots(host);
+        let targets: Vec<(u32, u32)> =
+            crate::project::active_missing_plugin_placeholders(host as usize)
+                .into_iter()
+                .filter(|entry| {
+                    slots.iter().any(|slot| {
+                        slot.track_id == entry.track_id
+                            && slot.plugin_index == entry.slot
+                            && slot.path == entry.placeholder_path
+                    })
+                })
+                .map(|entry| (entry.track_id, entry.slot))
+                .collect();
+        let mut results: Vec<serde_json::Value> = Vec::new();
+        let mut relinked = 0usize;
+        for (track_id, slot) in targets {
+            let raw = self.relink_missing_plugin_json(track_id, slot);
+            let value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
+                serde_json::json!({
+                    "ok": false,
+                    "code": "invalid_engine_response",
+                    "track_id": track_id,
+                    "slot": slot,
+                })
+            });
+            let code = value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            // `relink_state_rejected` swapped the placeholder in with a
+            // refused state blob: relinked, not refused (the single
+            // relink's `ok` is false there by design).
+            let succeeded = matches!(code.as_str(), "relinked" | "relink_state_rejected");
+            if succeeded {
+                relinked += 1;
+            }
+            let previous_path = value
+                .get("previous_path")
+                .or_else(|| value.get("path"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            results.push(serde_json::json!({
+                "track_id": track_id,
+                "slot": slot,
+                "ok": succeeded,
+                "code": code,
+                "match_kind": value.get("match_kind").cloned().unwrap_or(serde_json::Value::Null),
+                "previous_path": previous_path,
+                "new_path": value.get("new_path").cloned().unwrap_or(serde_json::Value::Null),
+                "new_binary_hash": value.get("new_binary_hash").cloned().unwrap_or(serde_json::Value::Null),
+                "matches": value.get("matches").cloned().unwrap_or(serde_json::json!(0)),
+                "candidate_paths": value.get("candidate_paths").cloned().unwrap_or(serde_json::json!([])),
+                "state_applied": value.get("state_applied").cloned().unwrap_or(serde_json::Value::Null),
+            }));
+        }
+        let total = results.len();
+        let refused = total - relinked;
+        serde_json::json!({
+            "ok": refused == 0,
+            "code": if refused == 0 { "relink_all_complete" } else { "relink_all_partial" },
+            "total": total,
+            "relinked": relinked,
+            "refused": refused,
+            "results": results,
             "project_generation": self.project_generation(),
             "audio_generation": self.audio_config_generation(),
         })
@@ -612,4 +828,493 @@ fn plugin_chain_count(host: *mut std::ffi::c_void, track_id: u32) -> u32 {
     crate::track_session::TrackSession::open(host, track_id).map_or(0, |session| unsafe {
         crate::effect_chain_host::hirari_effect_chain_count(session.chain())
     })
+}
+
+// --- Portable (cross-OS) relink identity ---------------------------------
+//
+// A project saved on macOS stores the Mach-O bundle's content hash; the
+// Linux build of the same plug-in (ELF `.so` inside the `.vst3` bundle,
+// or a flat `.clap`) can never hash to it, so the exact-hash relink stage
+// necessarily misses cross-OS. The portable identity below is the subset
+// of catalog metadata that exists on BOTH sides without inventing
+// anything:
+//
+// - name: the catalog derives `InstalledPlugin::name` from the bundle
+//   file stem, and a save derives the stored `plugin_id` the same way,
+//   so the stored path's stem is the same name on either OS. It is
+//   compared under the catalog's own normalization (ASCII alphanumerics
+//   lowercased, everything else dropped — `normalized` in the catalog
+//   crate), so `Foo Bar.vst3` and `FooBar.vst3` agree while genuinely
+//   different stems do not.
+// - format: the extension classification both sides already use
+//   (`vst3` / `clap` / `au` for `.component`), spelled as the catalog
+//   spells it. Cross-format substitution (a saved AU matched to a VST3
+//   build) is refused: the state blob and component identity belong to
+//   the saved format.
+// - vendor: compared only when BOTH sides actually report one. The
+//   placeholder record persists no vendor today (a cross-OS save cannot
+//   know the other OS's descriptor report), and the filesystem-only
+//   catalog scan leaves `vendor` empty (only a worker probe fills it),
+//   so in production relink the vendor component is normally absent on
+//   both sides and simply does not discriminate. Persisting a probed
+//   vendor/version at save time is the follow-up that would enable it;
+//   until then, two same-name+format builds from different vendors are
+//   ambiguous and refused rather than guessed between.
+// - version / architecture / bitness: deliberately absent. None is
+//   persisted per placeholder in a form comparable across OSes (the
+//   saved `architecture` is the saving host's, and a different-OS build
+//   of the same plug-in version still differs), so requiring them
+//   would defeat the fallback's purpose.
+
+/// One side's portable identity: normalized name + format, plus the
+/// vendor key when that side genuinely reports a vendor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PortablePluginIdentity {
+    /// Bundle stem as written (diagnostics only; matching uses `name_key`).
+    name: String,
+    name_key: String,
+    /// Catalog spelling: `clap` / `vst3` / `au`.
+    format: String,
+    vendor_key: Option<String>,
+}
+
+/// The catalog's name normalization, mirrored exactly: ASCII
+/// alphanumerics kept, lowercased, everything else dropped.
+fn portable_name_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Last path segment, splitting on both separators so a Windows-saved
+/// path still reads correctly on a POSIX host (and vice versa).
+fn portable_last_segment(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The bundle stem of `path` (last segment minus its final extension).
+fn portable_path_stem(path: &str) -> &str {
+    let segment = portable_last_segment(path);
+    match segment.rfind('.') {
+        // A leading dot is an extension-only segment (".vst3"): no stem.
+        Some(0) => "",
+        None => segment,
+        Some(index) => &segment[..index],
+    }
+}
+
+/// Format of a stored/candidate path by extension, in catalog spelling.
+/// Manual segment parsing (not `Path::extension`) so a path saved on
+/// another OS still classifies on this host.
+fn portable_format_for_path(path: &str) -> Option<String> {
+    let segment = portable_last_segment(path);
+    let (_, extension) = segment.rsplit_once('.')?;
+    if extension.eq_ignore_ascii_case("vst3") {
+        Some("vst3".to_owned())
+    } else if extension.eq_ignore_ascii_case("clap") {
+        Some("clap".to_owned())
+    } else if extension.eq_ignore_ascii_case("component") {
+        Some("au".to_owned())
+    } else {
+        None
+    }
+}
+
+/// Normalized vendor key, or `None` when the vendor is unreported
+/// (empty/blank) or carries the registry's `unknown` sentinel — an
+/// unreported vendor must never compare equal to (or against) a real one.
+fn portable_vendor_key(vendor: &str) -> Option<String> {
+    let key = portable_name_key(vendor);
+    (!key.is_empty() && key != "unknown").then_some(key)
+}
+
+/// Portable identity of a stored (missing) plug-in from its persisted
+/// path/id. `None` when no format can be derived from the stored path
+/// (the format is never guessed from the id) or the name normalizes to
+/// empty.
+fn portable_identity_for_stored_path(
+    stored_path: &str,
+    plugin_id: &str,
+) -> Option<PortablePluginIdentity> {
+    portable_identity_for_stored_path_with_vendor(stored_path, plugin_id, None)
+}
+
+/// [`portable_identity_for_stored_path`] with a caller-known vendor.
+/// Production relink passes `None` (the placeholder persists none); the
+/// vendor-aware form exists so a future vendor-persisting save format
+/// can discriminate same-name plug-ins, and so the refusal rule is
+/// testable with synthetic identities.
+fn portable_identity_for_stored_path_with_vendor(
+    stored_path: &str,
+    plugin_id: &str,
+    vendor: Option<&str>,
+) -> Option<PortablePluginIdentity> {
+    let format = portable_format_for_path(stored_path)?;
+    let stem = portable_path_stem(stored_path);
+    let name = if stem.trim().is_empty() {
+        plugin_id.trim()
+    } else {
+        stem
+    };
+    let name_key = portable_name_key(name);
+    if name_key.is_empty() {
+        return None;
+    }
+    Some(PortablePluginIdentity {
+        name: name.to_owned(),
+        name_key,
+        format,
+        vendor_key: vendor.and_then(portable_vendor_key),
+    })
+}
+
+/// Portable identity of one catalog candidate. The catalog `name` is
+/// already the bundle stem; a blank name falls back to its path stem.
+/// `None` for formats outside the catalog's set or an empty name key.
+fn portable_identity_for_candidate(
+    plugin: &crate::plugin_catalog::InstalledPlugin,
+) -> Option<PortablePluginIdentity> {
+    let format = plugin.format.trim().to_ascii_lowercase();
+    if !matches!(format.as_str(), "clap" | "vst3" | "au") {
+        return None;
+    }
+    let name = if plugin.name.trim().is_empty() {
+        portable_path_stem(&plugin.path)
+    } else {
+        plugin.name.trim()
+    };
+    let name_key = portable_name_key(name);
+    if name_key.is_empty() {
+        return None;
+    }
+    Some(PortablePluginIdentity {
+        name: name.to_owned(),
+        name_key,
+        format,
+        vendor_key: portable_vendor_key(&plugin.vendor),
+    })
+}
+
+/// Name+format must match exactly; vendor must match when both sides
+/// report one (a one-sided vendor never blocks: it is unreported, not
+/// evidence of a different plug-in).
+fn portable_identity_matches(
+    stored: &PortablePluginIdentity,
+    candidate: &PortablePluginIdentity,
+) -> bool {
+    stored.name_key == candidate.name_key
+        && stored.format == candidate.format
+        && match (&stored.vendor_key, &candidate.vendor_key) {
+            (Some(stored_vendor), Some(candidate_vendor)) => stored_vendor == candidate_vendor,
+            _ => true,
+        }
+}
+
+/// Sorted, deduplicated paths of the non-quarantined catalog entries
+/// whose portable identity matches `stored`. The caller decides:
+/// exactly one path relinks, zero refuses `relink_no_match`, several
+/// refuse `relink_ambiguous` with this list — never a silent pick.
+fn portable_relink_candidate_paths(
+    stored: &PortablePluginIdentity,
+    catalog: &[crate::plugin_catalog::InstalledPlugin],
+) -> Vec<String> {
+    let mut paths: Vec<String> = catalog
+        .iter()
+        .filter(|plugin| !plugin.quarantined)
+        .filter_map(|plugin| {
+            let candidate = portable_identity_for_candidate(plugin)?;
+            portable_identity_matches(stored, &candidate).then(|| plugin.path.clone())
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+#[cfg(test)]
+mod portable_relink_identity_tests {
+    use super::*;
+
+    fn candidate(
+        name: &str,
+        format: &str,
+        path: &str,
+        binary_hash: &str,
+    ) -> crate::plugin_catalog::InstalledPlugin {
+        crate::plugin_catalog::InstalledPlugin {
+            id: format!("{name}.{format}.test"),
+            name: name.to_owned(),
+            format: format.to_owned(),
+            path: path.to_owned(),
+            installed: true,
+            sandboxed: true,
+            capability: "sandbox-ready".to_owned(),
+            binary_hash: binary_hash.to_owned(),
+            binary_bytes: 42,
+            modified_unix_seconds: 1,
+            quarantined: false,
+            tags: vec![format.to_owned()],
+            favorite: false,
+            vendor: String::new(),
+            version: String::new(),
+            architecture: String::new(),
+            bitness: 0,
+        }
+    }
+
+    #[test]
+    fn portable_identity_matches_the_same_plugin_across_os_and_arch() {
+        // Saved on macOS (bundle path, Mach-O hash, arm64 host arch in
+        // the project); installed on Linux as a different-content
+        // bundle. Name+format agree, hash/arch/version do not — the
+        // portable stage must still find exactly this candidate.
+        let stored = portable_identity_for_stored_path(
+            "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
+            "FooSynth",
+        )
+        .expect("a .vst3 stored path yields a portable identity");
+        assert_eq!(stored.name, "FooSynth");
+        assert_eq!(stored.format, "vst3");
+
+        let linux_build = candidate(
+            "FooSynth",
+            "vst3",
+            "/usr/lib/vst3/FooSynth.vst3",
+            &"11".repeat(32),
+        );
+        let mut probed = linux_build.clone();
+        probed.architecture = "x86_64".to_owned();
+        probed.bitness = 64;
+        probed.version = "2.4.1".to_owned();
+        let catalog = vec![probed];
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &catalog),
+            vec!["/usr/lib/vst3/FooSynth.vst3".to_owned()],
+            "different hash/arch/version/bundle location must not block the portable match"
+        );
+    }
+
+    #[test]
+    fn portable_identity_refuses_a_same_name_plugin_from_a_different_vendor() {
+        // Both sides report a vendor and they disagree: the candidate
+        // is a genuinely different plug-in that happens to share the
+        // bundle name, so it must not match.
+        let stored = portable_identity_for_stored_path_with_vendor(
+            "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
+            "FooSynth",
+            Some("Acme Audio"),
+        )
+        .expect("stored identity with vendor");
+        let mut other_vendor = candidate(
+            "FooSynth",
+            "vst3",
+            "/usr/lib/vst3/FooSynth.vst3",
+            &"22".repeat(32),
+        );
+        other_vendor.vendor = "OtherWorks".to_owned();
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &[other_vendor]),
+            Vec::<String>::new(),
+            "a reported vendor mismatch must refuse the candidate"
+        );
+
+        // Same vendor (modulo case/punctuation normalization) matches.
+        let mut same_vendor = candidate(
+            "FooSynth",
+            "vst3",
+            "/home/user/.vst3/FooSynth.vst3",
+            &"33".repeat(32),
+        );
+        same_vendor.vendor = "acme-audio".to_owned();
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &[same_vendor]),
+            vec!["/home/user/.vst3/FooSynth.vst3".to_owned()]
+        );
+    }
+
+    #[test]
+    fn portable_identity_does_not_block_on_a_one_sided_vendor() {
+        // The filesystem scan leaves candidate vendor empty (unreported,
+        // not a different vendor), so a stored vendor alone cannot
+        // refuse the only name+format candidate; the registry's
+        // `unknown` sentinel is likewise unreported.
+        let stored = portable_identity_for_stored_path_with_vendor(
+            "/Library/Audio/Plug-Ins/CLAP/BarFx.clap",
+            "BarFx",
+            Some("Acme Audio"),
+        )
+        .expect("stored identity with vendor");
+        let unreported = candidate(
+            "BarFx",
+            "clap",
+            "/usr/lib/clap/BarFx.clap",
+            &"44".repeat(32),
+        );
+        let mut sentinel = unreported.clone();
+        sentinel.vendor = "unknown".to_owned();
+        sentinel.path = "/home/user/.clap/BarFx.clap".to_owned();
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &[unreported, sentinel]),
+            vec![
+                "/home/user/.clap/BarFx.clap".to_owned(),
+                "/usr/lib/clap/BarFx.clap".to_owned(),
+            ],
+            "unreported vendors match, and two such candidates stay visible as ambiguous"
+        );
+    }
+
+    #[test]
+    fn portable_identity_reports_ambiguity_instead_of_picking() {
+        let stored = portable_identity_for_stored_path(
+            "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
+            "FooSynth",
+        )
+        .expect("stored identity");
+        let catalog = vec![
+            candidate(
+                "FooSynth",
+                "vst3",
+                "/usr/lib/vst3/FooSynth.vst3",
+                &"55".repeat(32),
+            ),
+            candidate(
+                "FooSynth",
+                "vst3",
+                "/opt/plugins/FooSynth.vst3",
+                &"66".repeat(32),
+            ),
+            candidate(
+                "OtherFx",
+                "vst3",
+                "/usr/lib/vst3/OtherFx.vst3",
+                &"77".repeat(32),
+            ),
+        ];
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &catalog),
+            vec![
+                "/opt/plugins/FooSynth.vst3".to_owned(),
+                "/usr/lib/vst3/FooSynth.vst3".to_owned(),
+            ],
+            "every same name+format candidate is reported (sorted) so the caller can refuse ambiguous"
+        );
+    }
+
+    #[test]
+    fn portable_identity_requires_the_same_format() {
+        // A saved AU (.component) must not substitute a VST3/CLAP build
+        // of the same stem, and a saved VST3 must not take the CLAP.
+        let stored_au = portable_identity_for_stored_path(
+            "/Library/Audio/Plug-Ins/Components/FooSynth.component",
+            "FooSynth",
+        )
+        .expect("AU stored identity");
+        assert_eq!(stored_au.format, "au");
+        let catalog = vec![
+            candidate(
+                "FooSynth",
+                "vst3",
+                "/usr/lib/vst3/FooSynth.vst3",
+                &"55".repeat(32),
+            ),
+            candidate(
+                "FooSynth",
+                "clap",
+                "/usr/lib/clap/FooSynth.clap",
+                &"66".repeat(32),
+            ),
+        ];
+        assert_eq!(
+            portable_relink_candidate_paths(&stored_au, &catalog),
+            Vec::<String>::new(),
+            "cross-format builds never portable-match"
+        );
+    }
+
+    #[test]
+    fn portable_identity_uses_catalog_name_normalization() {
+        // Spaces/punctuation/case in the saved bundle stem normalize
+        // exactly like catalog names do.
+        let stored = portable_identity_for_stored_path(
+            "/Library/Audio/Plug-Ins/VST3/Foo Bar (FX).vst3",
+            "Foo Bar (FX)",
+        )
+        .expect("stored identity");
+        let catalog = vec![candidate(
+            "FooBarFX",
+            "vst3",
+            "/usr/lib/vst3/FooBarFX.vst3",
+            &"88".repeat(32),
+        )];
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &catalog),
+            vec!["/usr/lib/vst3/FooBarFX.vst3".to_owned()]
+        );
+        assert_eq!(portable_name_key("Foo Bar (FX)"), "foobarfx");
+    }
+
+    #[test]
+    fn portable_identity_skips_quarantined_candidates() {
+        let stored = portable_identity_for_stored_path(
+            "/Library/Audio/Plug-Ins/VST3/FooSynth.vst3",
+            "FooSynth",
+        )
+        .expect("stored identity");
+        let mut quarantined = candidate(
+            "FooSynth",
+            "vst3",
+            "/usr/lib/vst3/FooSynth.vst3",
+            &"99".repeat(32),
+        );
+        quarantined.quarantined = true;
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &[quarantined]),
+            Vec::<String>::new(),
+            "a quarantined binary is never a relink target"
+        );
+    }
+
+    #[test]
+    fn portable_identity_is_none_without_a_derivable_format_or_name() {
+        assert_eq!(
+            portable_identity_for_stored_path("/opt/plugins/Foo.so", "Foo.so"),
+            None,
+            "an unclassified extension yields no portable identity (never guessed)"
+        );
+        assert_eq!(
+            portable_identity_for_stored_path("", "FooSynth"),
+            None,
+            "no stored path means no derivable format"
+        );
+        assert_eq!(
+            portable_identity_for_stored_path("/Library/Audio/Plug-Ins/VST3/.vst3", ""),
+            None,
+            "an empty normalized name yields no identity"
+        );
+    }
+
+    #[test]
+    fn portable_identity_reads_windows_saved_paths_on_any_host() {
+        // A project saved on Windows carries backslash paths; the stem
+        // and format must still derive when opened elsewhere.
+        let stored = portable_identity_for_stored_path(
+            r"C:\Program Files\Steinberg\VST3\WinFx.vst3",
+            "WinFx",
+        )
+        .expect("windows-saved identity");
+        assert_eq!(stored.name, "WinFx");
+        assert_eq!(stored.format, "vst3");
+        let catalog = vec![candidate(
+            "WinFx",
+            "vst3",
+            "/usr/lib/vst3/WinFx.vst3",
+            &"aa".repeat(32),
+        )];
+        assert_eq!(
+            portable_relink_candidate_paths(&stored, &catalog),
+            vec!["/usr/lib/vst3/WinFx.vst3".to_owned()]
+        );
+    }
 }
