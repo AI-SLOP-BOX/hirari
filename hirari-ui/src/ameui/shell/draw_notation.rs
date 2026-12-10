@@ -330,6 +330,597 @@ fn notation_note_spelling(pitch: u8, signature: KeySignatureContract) -> Notatio
     }
 }
 
+// ---------------------------------------------------------------------------
+// Notation rendering v1 layout: pure geometry over the note durations the
+// model already carries (`PianoNote.length_beats`, parsed from the engine
+// MIDI mirror — durations are real model data here, never derived from
+// onset gaps). Everything in this section is scene-free so the geometry
+// tests below can pin it without a canvas: duration classes, filled/hollow
+// heads, ledger-line steps, stem direction, beam grouping + flat beam
+// quads, flag outlines and tie curves. The painter further down only
+// turns these layouts into vello strokes/fills.
+//
+// Declared v1 cuts (documented at the painter too): no voice field exists
+// in `PianoNote`, so a beam "voice group" is same-track + same-staff +
+// temporally consecutive eighth-or-shorter notes, with chords (several
+// pitches at one onset) left flagged rather than beamed as chord stems;
+// beams are flat (no slant adjustment) and break at barlines; ties join
+// same-pitch notes whose end/start abut within tolerance (both heads
+// inside the window); tuplets, double dots and grace
+// notes are not rendered specially (a length between duration classes
+// takes the shorter class, so triplet-ish lengths read as their floor).
+// ---------------------------------------------------------------------------
+
+/// Painted notehead radius in px (the shipped head size, named now that
+/// stems/beams/ties share it).
+const NOTATION_HEAD_RADIUS: f64 = 4.5;
+/// Nominal stem length in px, as shipped.
+const NOTATION_STEM_LENGTH: f64 = 22.0;
+/// Beam thickness in px.
+const NOTATION_BEAM_THICKNESS: f64 = 4.0;
+/// Secondary (sixteenth) beam offset from the primary beam, toward the
+/// heads, in px.
+const NOTATION_BEAM_SECONDARY_OFFSET: f64 = 7.0;
+/// Width of a secondary-beam stub left by an isolated sixteenth between
+/// eighths, in px.
+const NOTATION_BEAM_STUB_WIDTH: f64 = 8.0;
+/// Along-stem spacing of stacked flags (16th/32nd), in px.
+const NOTATION_FLAG_SPACING: f64 = 7.0;
+/// Onset/end abutment tolerance in beats for beams and ties. MIDI lengths
+/// arrive via a samples<->beats round trip, so exact equality would miss
+/// real adjacencies; 0.01 beat is far below a 32nd (0.125) yet far above
+/// conversion noise.
+const NOTATION_JOIN_TOLERANCE_BEATS: f64 = 0.01;
+
+/// Duration class of a note length, by exact binary thresholds. A length
+/// between classes (a dotted value, or MIDI timing slop) takes the
+/// *shorter* class: 0.75 is a dotted eighth (Eighth), 1.5 a dotted
+/// quarter (Quarter) — the dot is painted separately (see
+/// [`notation_is_dotted`]). Non-finite/non-positive lengths degrade to
+/// Quarter: filled, stemmed, unflagged — a degenerate note still paints
+/// as a head instead of vanishing or flagging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotationDurationClass {
+    Whole,
+    Half,
+    Quarter,
+    Eighth,
+    Sixteenth,
+    ThirtySecond,
+}
+
+fn notation_duration_class(length_beats: f64) -> NotationDurationClass {
+    if !length_beats.is_finite() || length_beats <= 0.0 {
+        return NotationDurationClass::Quarter;
+    }
+    if length_beats >= 4.0 {
+        NotationDurationClass::Whole
+    } else if length_beats >= 2.0 {
+        NotationDurationClass::Half
+    } else if length_beats >= 1.0 {
+        NotationDurationClass::Quarter
+    } else if length_beats >= 0.5 {
+        NotationDurationClass::Eighth
+    } else if length_beats >= 0.25 {
+        NotationDurationClass::Sixteenth
+    } else {
+        NotationDurationClass::ThirtySecond
+    }
+}
+
+/// Filled heads for quarter and shorter, hollow for half and whole. (The
+/// pre-v1 painter filled only `< 1` beat, which hollowed quarters; the
+/// class boundary at half = 2 beats is the standard rule.)
+fn notation_head_filled(length_beats: f64) -> bool {
+    !matches!(
+        notation_duration_class(length_beats),
+        NotationDurationClass::Whole | NotationDurationClass::Half
+    )
+}
+
+/// Flags on an unbeamed stem: eighth 1, sixteenth 2, 32nd 3, longer 0.
+fn notation_flag_count(length_beats: f64) -> u8 {
+    match notation_duration_class(length_beats) {
+        NotationDurationClass::Eighth => 1,
+        NotationDurationClass::Sixteenth => 2,
+        NotationDurationClass::ThirtySecond => 3,
+        _ => 0,
+    }
+}
+
+/// Whether the length is (within conversion tolerance) 1.5x its class
+/// base — a dotted note. Double-dotted (1.75x) lengths are not dotted
+/// under this test and paint as their plain class (declared cut above).
+fn notation_is_dotted(length_beats: f64) -> bool {
+    let base = match notation_duration_class(length_beats) {
+        NotationDurationClass::Whole => 4.0,
+        NotationDurationClass::Half => 2.0,
+        NotationDurationClass::Quarter => 1.0,
+        NotationDurationClass::Eighth => 0.5,
+        NotationDurationClass::Sixteenth => 0.25,
+        NotationDurationClass::ThirtySecond => 0.125,
+    };
+    length_beats.is_finite() && ((length_beats / base) - 1.5).abs() < 0.03
+}
+
+/// Stem direction by the shipped middle-line rule, preserved exactly so
+/// existing scores do not flip: treble (steps >= 2) stems up below the
+/// middle line (step 6, B4) and down on/above it; bass stems up on/above
+/// its middle line (step -6, D3) and down below it. Notes in the gap
+/// resolve through the bass side (steps 0/1 -> up), as painted before.
+fn notation_stem_up_for_steps(steps: i32) -> bool {
+    if steps >= 2 {
+        steps < 6
+    } else {
+        steps >= -6
+    }
+}
+
+/// Middle-line step of the staff a spelled step rides (6 treble, -6 bass).
+fn notation_middle_step(steps: i32) -> i32 {
+    if steps >= 2 {
+        6
+    } else {
+        -6
+    }
+}
+
+/// Ledger-line diatonic steps for a spelled step: the even steps just
+/// beyond each staff, exactly as the shipped painter looped them —
+/// treble: 12, 14, ... up to the note and 0, -2, ... down to it; bass:
+/// 0, 2, ... and -12, -14, ... Staff-internal steps (treble 2..=10,
+/// bass -10..=-2) and the spaces just outside (treble 11, bass -11 is
+/// E2's line... see tests) yield only the lines actually crossed.
+fn notation_ledger_line_steps(steps: i32) -> Vec<i32> {
+    let on_treble = steps >= 2;
+    let mut lines = Vec::new();
+    let mut line_step = if on_treble { 12 } else { 0 };
+    while line_step <= steps {
+        lines.push(line_step);
+        line_step += 2;
+    }
+    let mut line_step = if on_treble { 0 } else { -12 };
+    while line_step >= steps {
+        lines.push(line_step);
+        line_step -= 2;
+    }
+    lines
+}
+
+/// One note as the painter sees it before layout: spelled pitch row,
+/// onset/length from the model, and canvas position from the geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NotationRenderNote {
+    pitch: u8,
+    steps: i32,
+    accidental: Option<&'static str>,
+    start_beat: f64,
+    length_beats: f64,
+    x: f64,
+    y: f64,
+}
+
+/// A render note with its stem assigned: direction (individual or beam
+/// group), the stem-tip y every member of a beam group shares (flat
+/// beam), and whether a beam claims this stem (suppressing its flags).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NotationLayoutNote {
+    pitch: u8,
+    steps: i32,
+    accidental: Option<&'static str>,
+    start_beat: f64,
+    length_beats: f64,
+    x: f64,
+    y: f64,
+    stem_up: bool,
+    stem_x: f64,
+    stem_tip_y: f64,
+    beamed: bool,
+}
+
+impl NotationLayoutNote {
+    fn flag_count(&self) -> u8 {
+        notation_flag_count(self.length_beats)
+    }
+}
+
+fn notation_stem_x(x: f64, stem_up: bool) -> f64 {
+    // Up-stem rides the head's right edge, down-stem the left (shipped
+    // 0.7-radius offset, at the ellipse edge).
+    if stem_up {
+        x + NOTATION_HEAD_RADIUS * 0.7
+    } else {
+        x - NOTATION_HEAD_RADIUS * 0.7
+    }
+}
+
+/// Beam group stem direction: the note farthest from the staff middle
+/// line decides (above -> down, below -> up); a symmetric group or one
+/// parked on the middle line falls back to the individual rule for its
+/// first note — the standard single-voice convention, stated here
+/// because the per-note rule alone cannot beam mixed-direction runs.
+fn notation_beam_group_stem_up(group_steps: &[i32]) -> bool {
+    let Some(&first) = group_steps.first() else {
+        return true;
+    };
+    let middle = notation_middle_step(first);
+    let above = group_steps
+        .iter()
+        .map(|&steps| steps - middle)
+        .filter(|distance| *distance > 0)
+        .max()
+        .unwrap_or(0);
+    let below = group_steps
+        .iter()
+        .map(|&steps| middle - steps)
+        .filter(|distance| *distance > 0)
+        .max()
+        .unwrap_or(0);
+    if above > below {
+        false
+    } else if below > above {
+        true
+    } else {
+        notation_stem_up_for_steps(first)
+    }
+}
+
+/// Consecutive-note abutment within [`NOTATION_JOIN_TOLERANCE_BEATS`]:
+/// `next` starts where `prev` ends. Overlapping/same-onset pairs (chord
+/// tones, unisons) are not abutments.
+fn notation_abuts(prev_start: f64, prev_length: f64, next_start: f64) -> bool {
+    prev_length.is_finite()
+        && prev_length > 0.0
+        && next_start.is_finite()
+        && (next_start - (prev_start + prev_length)).abs() <= NOTATION_JOIN_TOLERANCE_BEATS
+}
+
+/// Beam groups over `notes` (indices into the input slice, in per-staff
+/// onset order). A group is a run of >= 2 notes that are all
+/// eighth-or-shorter (`flag_count > 0`), on one staff, each abutting the
+/// previous, with no barline (`bar_starts`, sorted/deduped here) strictly
+/// inside the join. Runs are built per staff, so a bass note sounding
+/// between treble eighths cannot break the treble run. Chord tones —
+/// any note sharing its onset (within tolerance) with another note on
+/// the same staff — are excluded outright and stay flagged: beaming one
+/// arbitrarily chosen chord tone to the next onset would draw a stem
+/// for the wrong head (declared v1 cut).
+fn notation_beam_groups(notes: &[NotationRenderNote], bar_starts: &[f64]) -> Vec<Vec<usize>> {
+    let mut bars: Vec<f64> = bar_starts
+        .iter()
+        .copied()
+        .filter(|beat| beat.is_finite())
+        .collect();
+    bars.sort_by(f64::total_cmp);
+    bars.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+
+    let eligible = |index: usize| {
+        let note = &notes[index];
+        notation_flag_count(note.length_beats) > 0
+            && !notes.iter().enumerate().any(|(other, candidate)| {
+                other != index
+                    && (candidate.steps >= 2) == (note.steps >= 2)
+                    && (candidate.start_beat - note.start_beat).abs()
+                        <= NOTATION_JOIN_TOLERANCE_BEATS
+            })
+    };
+
+    let mut groups = Vec::new();
+    for on_treble in [true, false] {
+        let mut order: Vec<usize> = (0..notes.len())
+            .filter(|&index| (notes[index].steps >= 2) == on_treble)
+            .collect();
+        order.sort_by(|&a, &b| {
+            notes[a]
+                .start_beat
+                .total_cmp(&notes[b].start_beat)
+                .then_with(|| notes[b].steps.cmp(&notes[a].steps))
+        });
+        let mut current: Vec<usize> = Vec::new();
+        for index in order {
+            if !eligible(index) {
+                if current.len() >= 2 {
+                    groups.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+                continue;
+            }
+            let note = &notes[index];
+            let joins = current.last().is_some_and(|&prev_index| {
+                let prev = &notes[prev_index];
+                notation_abuts(prev.start_beat, prev.length_beats, note.start_beat)
+                    && !bars.iter().any(|&bar| {
+                        bar > prev.start_beat + 1.0e-6 && bar <= note.start_beat + 1.0e-6
+                    })
+            });
+            if !joins && current.len() >= 2 {
+                groups.push(std::mem::take(&mut current));
+            } else if !joins {
+                current.clear();
+            }
+            current.push(index);
+        }
+        if current.len() >= 2 {
+            groups.push(current);
+        }
+    }
+    groups
+}
+
+/// Assign every note its stem: unbeamed notes keep the individual
+/// middle-line rule at nominal length; beamed notes take the group
+/// direction and a shared flat beam-tip y (the farthest head keeps the
+/// full nominal stem, nearer heads get longer stems to reach it).
+fn notation_layout_notes(
+    notes: &[NotationRenderNote],
+    bar_starts: &[f64],
+) -> (Vec<NotationLayoutNote>, Vec<Vec<usize>>) {
+    let groups = notation_beam_groups(notes, bar_starts);
+    let mut layout: Vec<NotationLayoutNote> = notes
+        .iter()
+        .map(|note| {
+            let stem_up = notation_stem_up_for_steps(note.steps);
+            NotationLayoutNote {
+                pitch: note.pitch,
+                steps: note.steps,
+                accidental: note.accidental,
+                start_beat: note.start_beat,
+                length_beats: note.length_beats,
+                x: note.x,
+                y: note.y,
+                stem_up,
+                stem_x: notation_stem_x(note.x, stem_up),
+                stem_tip_y: if stem_up {
+                    note.y - NOTATION_STEM_LENGTH
+                } else {
+                    note.y + NOTATION_STEM_LENGTH
+                },
+                beamed: false,
+            }
+        })
+        .collect();
+    for group in &groups {
+        let group_steps: Vec<i32> = group.iter().map(|&index| notes[index].steps).collect();
+        let stem_up = notation_beam_group_stem_up(&group_steps);
+        let beam_y = if stem_up {
+            group
+                .iter()
+                .map(|&index| notes[index].y)
+                .fold(f64::INFINITY, f64::min)
+                - NOTATION_STEM_LENGTH
+        } else {
+            group
+                .iter()
+                .map(|&index| notes[index].y)
+                .fold(f64::NEG_INFINITY, f64::max)
+                + NOTATION_STEM_LENGTH
+        };
+        for &index in group {
+            layout[index].stem_up = stem_up;
+            layout[index].stem_x = notation_stem_x(layout[index].x, stem_up);
+            layout[index].stem_tip_y = beam_y;
+            layout[index].beamed = true;
+        }
+    }
+    (layout, groups)
+}
+
+/// One filled beam span as a 4-point polygon (flat, axis-aligned).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NotationBeamQuad {
+    points: [(f64, f64); 4],
+}
+
+fn notation_beam_quad(x0: f64, x1: f64, tip_y: f64, stem_up: bool) -> NotationBeamQuad {
+    // The primary beam sits at the stem tips extending toward the heads;
+    // a secondary beam is the same quad shifted toward the heads.
+    let (y0, y1) = if stem_up {
+        (tip_y, tip_y + NOTATION_BEAM_THICKNESS)
+    } else {
+        (tip_y - NOTATION_BEAM_THICKNESS, tip_y)
+    };
+    NotationBeamQuad {
+        points: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+    }
+}
+
+/// Beam polygons for the laid-out groups: one primary beam per group
+/// (first stem to last stem at the shared tip y), plus secondary beams
+/// for sixteenth-and-shorter members — a beam across each run of >= 2
+/// such members, or an 8px stub (toward the next stem, or back toward
+/// the previous for a run-final note) for an isolated one.
+fn notation_beam_quads(
+    layout: &[NotationLayoutNote],
+    groups: &[Vec<usize>],
+) -> Vec<NotationBeamQuad> {
+    let mut quads = Vec::new();
+    for group in groups {
+        let (Some(&first_index), Some(&last_index)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let first = &layout[first_index];
+        let last = &layout[last_index];
+        quads.push(notation_beam_quad(
+            first.stem_x,
+            last.stem_x,
+            first.stem_tip_y,
+            first.stem_up,
+        ));
+        let secondary_tip_y = if first.stem_up {
+            first.stem_tip_y + NOTATION_BEAM_SECONDARY_OFFSET
+        } else {
+            first.stem_tip_y - NOTATION_BEAM_SECONDARY_OFFSET
+        };
+        let mut run_start: Option<usize> = None; // position within group
+        for (position, &index) in group.iter().enumerate() {
+            if layout[index].flag_count() >= 2 {
+                if run_start.is_none() {
+                    run_start = Some(position);
+                }
+            } else if let Some(start_position) = run_start.take() {
+                push_secondary_beam(
+                    &mut quads,
+                    layout,
+                    group,
+                    start_position,
+                    position - 1,
+                    secondary_tip_y,
+                );
+            }
+        }
+        if let Some(start_position) = run_start {
+            push_secondary_beam(
+                &mut quads,
+                layout,
+                group,
+                start_position,
+                group.len() - 1,
+                secondary_tip_y,
+            );
+        }
+    }
+    quads
+}
+
+fn push_secondary_beam(
+    quads: &mut Vec<NotationBeamQuad>,
+    layout: &[NotationLayoutNote],
+    group: &[usize],
+    start_position: usize,
+    end_position: usize,
+    secondary_tip_y: f64,
+) {
+    let start = &layout[group[start_position]];
+    let end = &layout[group[end_position]];
+    if start_position == end_position {
+        // Isolated sixteenth: stub toward the next stem when there is
+        // one, else back toward the previous stem.
+        let (x0, x1) = if end_position + 1 < group.len() {
+            (start.stem_x, start.stem_x + NOTATION_BEAM_STUB_WIDTH)
+        } else {
+            (start.stem_x - NOTATION_BEAM_STUB_WIDTH, start.stem_x)
+        };
+        quads.push(notation_beam_quad(x0, x1, secondary_tip_y, start.stem_up));
+    } else {
+        quads.push(notation_beam_quad(
+            start.stem_x,
+            end.stem_x,
+            secondary_tip_y,
+            start.stem_up,
+        ));
+    }
+}
+
+/// Point on the quadratic Bezier `p0 -> p1 -> p2` at `t` in [0, 1].
+fn notation_quad_point(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), t: f64) -> (f64, f64) {
+    let u = 1.0 - t;
+    (
+        u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0,
+        u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1,
+    )
+}
+
+/// Filled-flag outline for flag `flag_index` (0 = the flag at the stem
+/// tip) as sampled polygon points: an outer quadratic from the stem tip
+/// bulging right and toward the head, then an inner quadratic back to
+/// the stem — a tapered flag. Up-stem flags hang below the tip on the
+/// stem's right; down-stem flags mirror vertically. Stacked flags step
+/// along the stem by [`NOTATION_FLAG_SPACING`].
+fn notation_flag_outline(
+    stem_x: f64,
+    tip_y: f64,
+    stem_up: bool,
+    flag_index: u8,
+) -> Vec<(f64, f64)> {
+    let toward_head = if stem_up { 1.0 } else { -1.0 };
+    let base_y = tip_y + toward_head * f64::from(flag_index) * NOTATION_FLAG_SPACING;
+    let tip = (stem_x, base_y);
+    let outer_control = (stem_x + 9.0, base_y + toward_head * 6.0);
+    let outer_end = (stem_x + 7.5, base_y + toward_head * 17.0);
+    let inner_control = (stem_x + 5.0, base_y + toward_head * 11.0);
+    let stem_point = (stem_x, base_y + toward_head * 6.0);
+    let mut points = Vec::with_capacity(9);
+    for step in 0..=4 {
+        points.push(notation_quad_point(
+            tip,
+            outer_control,
+            outer_end,
+            f64::from(step) / 4.0,
+        ));
+    }
+    for step in 1..=4 {
+        points.push(notation_quad_point(
+            outer_end,
+            inner_control,
+            stem_point,
+            f64::from(step) / 4.0,
+        ));
+    }
+    points
+}
+
+/// One tie curve as a quadratic Bezier (start, control, end) between the
+/// right edge of the first head and the left edge of the next, bowed to
+/// the side opposite the stems by 9px at the control (endpoints offset
+/// 4px toward the bow so the curve clears both heads).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NotationTie {
+    from: usize,
+    to: usize,
+    start: (f64, f64),
+    control: (f64, f64),
+    end: (f64, f64),
+}
+
+/// Ties between abutting same-pitch notes: for each laid-out note, the
+/// earliest later note with the same pitch *and* spelled step whose
+/// onset abuts this note's end (within [`NOTATION_JOIN_TOLERANCE_BEATS`])
+/// ties to it. Same-pitch overlaps (a second onset inside the first
+/// note's span) and gaps do not tie. At extreme zoom-out the head-to-head
+/// span compresses below a head width and the bow shrinks to a short
+/// arc between the heads — still drawn, never backwards (the next head
+/// must sit right of this one).
+fn notation_ties(layout: &[NotationLayoutNote]) -> Vec<NotationTie> {
+    let mut ties = Vec::new();
+    for (from, a) in layout.iter().enumerate() {
+        if !a.length_beats.is_finite() || a.length_beats <= 0.0 {
+            continue;
+        }
+        let mut best: Option<usize> = None;
+        for (to, b) in layout.iter().enumerate() {
+            if to == from
+                || b.pitch != a.pitch
+                || b.steps != a.steps
+                || b.start_beat <= a.start_beat
+            {
+                continue;
+            }
+            if notation_abuts(a.start_beat, a.length_beats, b.start_beat)
+                && best.is_none_or(|best_index| b.start_beat < layout[best_index].start_beat)
+            {
+                best = Some(to);
+            }
+        }
+        let Some(to) = best else { continue };
+        let b = &layout[to];
+        let side = if a.stem_up { 1.0 } else { -1.0 };
+        let start = (a.x + NOTATION_HEAD_RADIUS + 1.0, a.y + side * 4.0);
+        let end = (b.x - NOTATION_HEAD_RADIUS - 1.0, b.y + side * 4.0);
+        if b.x <= a.x {
+            continue;
+        }
+        ties.push(NotationTie {
+            from,
+            to,
+            start,
+            control: ((start.0 + end.0) / 2.0, a.y + side * 9.0),
+            end,
+        });
+    }
+    ties
+}
+
 /// Painted geometry of one notation canvas, shared by the painter and
 /// the pointer hit-test so the two cannot drift. Scene coordinates are
 /// absolute window pixels (offset by the canvas `bounds` origin);
@@ -690,40 +1281,90 @@ fn notation_note_at(
     best.map(|(_, index)| index)
 }
 
-/// Paints one notation notehead (ledger lines, filled/hollow head, stem
-/// by the middle-line rule, and the accidental spelled under
-/// `key_signature` — none for in-key pitches) at the given pitch and
-/// start, exactly as the original inline loop did. `selected` adds the
-/// piano roll's bright selection frame around the head.
+/// Paints the flags of one unbeamed flagged note (see
+/// [`notation_flag_outline`]) in the note color.
+fn paint_notation_flags(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    note: &NotationLayoutNote,
+) {
+    let note_color = themed(context.theme().text, 235);
+    for flag_index in 0..note.flag_count() {
+        let outline = notation_flag_outline(note.stem_x, note.stem_tip_y, note.stem_up, flag_index);
+        let mut path = vello::kurbo::BezPath::new();
+        if let Some(&first) = outline.first() {
+            path.move_to(first);
+            for point in &outline[1..] {
+                path.line_to(*point);
+            }
+            path.close_path();
+        }
+        scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &path);
+    }
+}
+
+/// Paints beam quads (primary + secondary) as filled polygons; the
+/// canvas curve/polygon primitives are `BezPath` line segments filled
+/// exactly like the arrange canvas's diamonds/wedges.
+fn paint_notation_beams(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    quads: &[NotationBeamQuad],
+) {
+    let note_color = themed(context.theme().text, 235);
+    for quad in quads {
+        let mut path = vello::kurbo::BezPath::new();
+        path.move_to(quad.points[0]);
+        for point in &quad.points[1..] {
+            path.line_to(*point);
+        }
+        path.close_path();
+        scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &path);
+    }
+}
+
+/// Paints ties as stroked quadratic Beziers (`BezPath::quad_to` — the
+/// kurbo curve primitive the other canvases reach via `BezPath`).
+fn paint_notation_ties(scene: &mut vello::Scene, context: &CanvasContext, ties: &[NotationTie]) {
+    let note_color = themed(context.theme().text, 235);
+    let tie_stroke = Stroke::new(1.25);
+    for tie in ties {
+        let mut path = vello::kurbo::BezPath::new();
+        path.move_to(tie.start);
+        path.quad_to(tie.control, tie.end);
+        scene.stroke(&tie_stroke, Affine::IDENTITY, note_color, None, &path);
+    }
+}
+
+/// Paints one laid-out note's ledger lines, head (filled/hollow by
+/// duration class, augmentation dot for dotted lengths), stem to its
+/// assigned tip, spelled accidental (none for in-key pitches) and the
+/// selection frame. Flags/beams/ties paint separately afterwards so
+/// they cap the stem tips instead of hiding under later heads.
 #[allow(clippy::too_many_arguments)]
-fn paint_notation_note(
+fn paint_notation_note_model(
     scene: &mut vello::Scene,
     context: &CanvasContext,
     bounds: &CanvasBounds,
     geometry: &NotationGeometry,
-    key_signature: KeySignatureContract,
-    pitch: u8,
-    start_beat: f64,
-    length_beats: f64,
+    note: &NotationLayoutNote,
     selected: bool,
 ) {
     let line_w = geometry.line_w;
-    let treble_top = geometry.treble_top;
-    let bass_top = geometry.bass_top;
-    let x = geometry.x_for_beat(start_beat);
-    let spelling = notation_note_spelling(pitch, key_signature);
-    let steps = spelling.steps;
+    let x = note.x;
+    let y = note.y;
+    let steps = note.steps;
     let on_treble = steps >= 2;
-    let y = geometry.y_for_steps(steps);
     let staff_color = themed(context.theme().surface_border, 200);
-    // Ledger lines on even diatonic steps beyond each staff.
+    // Ledger lines on the even diatonic steps beyond the note's staff
+    // (pure step list from `notation_ledger_line_steps`; the y uses the
+    // note's own staff branch, as the shipped loop did).
     let ledger = Stroke::new(1.25);
-    let mut line_step = if on_treble { 12 } else { 0 };
-    while line_step <= steps {
+    for line_step in notation_ledger_line_steps(steps) {
         let line_y = if on_treble {
-            treble_top + (10.0 - line_step as f64) * (line_w / 2.0)
+            geometry.treble_top + (10.0 - line_step as f64) * (line_w / 2.0)
         } else {
-            bass_top + (-2.0 - line_step as f64) * (line_w / 2.0)
+            geometry.bass_top + (-2.0 - line_step as f64) * (line_w / 2.0)
         };
         scene.stroke(
             &ledger,
@@ -732,35 +1373,20 @@ fn paint_notation_note(
             None,
             &Line::new((x - 6.0, line_y), (x + 6.0, line_y)),
         );
-        line_step += 2;
     }
-    let mut line_step = if on_treble { 0 } else { -12 };
-    while line_step >= steps {
-        let line_y = if on_treble {
-            treble_top + (10.0 - line_step as f64) * (line_w / 2.0)
-        } else {
-            bass_top + (-2.0 - line_step as f64) * (line_w / 2.0)
-        };
-        scene.stroke(
-            &ledger,
-            Affine::IDENTITY,
-            staff_color,
-            None,
-            &Line::new((x - 6.0, line_y), (x + 6.0, line_y)),
-        );
-        line_step -= 2;
-    }
-    // Notehead: filled for < 1 beat, else hollow; whole notes drop the
-    // stem entirely.
-    let whole = length_beats >= 4.0;
-    let filled = length_beats < 1.0;
-    let head_radius = 4.5;
+    // Notehead: filled for quarter-and-shorter, hollow for half/whole;
+    // whole notes drop the stem entirely.
+    let whole = matches!(
+        notation_duration_class(note.length_beats),
+        NotationDurationClass::Whole
+    );
+    let filled = notation_head_filled(note.length_beats);
     let note_color = themed(context.theme().text, 235);
     let staff_background = themed(context.theme().background, 255);
     let note_stroke = Stroke::new(1.0);
     let ellipse = vello::kurbo::Ellipse::new(
         (x, y),
-        vello::kurbo::Vec2::new(head_radius * 0.72, head_radius),
+        vello::kurbo::Vec2::new(NOTATION_HEAD_RADIUS * 0.72, NOTATION_HEAD_RADIUS),
         0.0,
     );
     if filled {
@@ -775,38 +1401,27 @@ fn paint_notation_note(
         );
         scene.stroke(&note_stroke, Affine::IDENTITY, note_color, None, &ellipse);
     }
-    // Stem direction from the middle line down convention.
-    let stem_up = if on_treble { steps < 6 } else { steps >= -6 };
     if !whole {
-        let stem_len = 22.0;
-        if stem_up {
-            scene.stroke(
-                &note_stroke,
-                Affine::IDENTITY,
-                note_color,
-                None,
-                &Line::new(
-                    (x + head_radius * 0.7, y),
-                    (x + head_radius * 0.7, y - stem_len),
-                ),
-            );
-        } else {
-            scene.stroke(
-                &note_stroke,
-                Affine::IDENTITY,
-                note_color,
-                None,
-                &Line::new(
-                    (x - head_radius * 0.7, y),
-                    (x - head_radius * 0.7, y + stem_len),
-                ),
-            );
-        }
+        scene.stroke(
+            &note_stroke,
+            Affine::IDENTITY,
+            note_color,
+            None,
+            &Line::new((note.stem_x, y), (note.stem_x, note.stem_tip_y)),
+        );
+    }
+    // Augmentation dot for dotted lengths, right of the head; on a line
+    // note (even steps on both staves) it lifts into the space above.
+    if notation_is_dotted(note.length_beats) {
+        let dot_y = if steps % 2 == 0 { y - line_w / 2.0 } else { y };
+        let dot =
+            vello::kurbo::Ellipse::new((x + 9.0, dot_y), vello::kurbo::Vec2::new(1.8, 1.8), 0.0);
+        scene.fill(Fill::NonZero, Affine::IDENTITY, note_color, None, &dot);
     }
     // Accidental spelled under the key signature (`#`/`b`/natural, or
     // nothing for an in-key pitch). Display-only: the stored pitch was
     // already chromatic before paint.
-    if let Some(symbol) = spelling.accidental {
+    if let Some(symbol) = note.accidental {
         context.draw_text(
             scene,
             bounds,
@@ -829,13 +1444,47 @@ fn paint_notation_note(
     }
 }
 
+/// Paints one ungrouped notation note (head, stem by the individual
+/// rule, flags when eighth-or-shorter) at the given pitch and start.
+/// Used for the transient single-note paints — the copy-drag ghost and
+/// the add-drag preview — which have no neighbours to beam or tie to.
+#[allow(clippy::too_many_arguments)]
+fn paint_notation_note(
+    scene: &mut vello::Scene,
+    context: &CanvasContext,
+    bounds: &CanvasBounds,
+    geometry: &NotationGeometry,
+    key_signature: KeySignatureContract,
+    pitch: u8,
+    start_beat: f64,
+    length_beats: f64,
+    selected: bool,
+) {
+    let spelling = notation_note_spelling(pitch, key_signature);
+    let render = NotationRenderNote {
+        pitch,
+        steps: spelling.steps,
+        accidental: spelling.accidental,
+        start_beat,
+        length_beats,
+        x: geometry.x_for_beat(start_beat),
+        y: geometry.y_for_steps(spelling.steps),
+    };
+    let (layout, _) = notation_layout_notes(std::slice::from_ref(&render), &[]);
+    let note = &layout[0];
+    paint_notation_note_model(scene, context, bounds, geometry, note, selected);
+    if !note.beamed {
+        paint_notation_flags(scene, context, note);
+    }
+}
+
 impl HirariAmeApp {
     /// Grand-staff renderer for the selected MIDI/Instrument track. Two
     /// staves with 4/4 barlines (from the engine's measure-starts list),
     /// diatonic noteheads with ledger lines and stem direction per rule,
-    /// hollow heads for half+ notes, accidentals spelled under the
-    /// project key signature. Fontless glyphs only — no music font is
-    /// required.
+    /// hollow heads for half+ notes, flags/beams/ties by duration class,
+    /// accidentals spelled under the project key signature. Fontless
+    /// glyphs only — no music font is required.
     /// Scene coordinates are absolute window pixels, offset by `bounds`.
     ///
     /// Editing (round-13 F6 score half, bounded v1): notes are the
@@ -863,8 +1512,18 @@ impl HirariAmeApp {
     /// in pitch and time; clicking empty staff space adds a note at the
     /// snapped beat/pitch. All gestures arm the piano roll's own
     /// `PianoEdit` and commit through `commit_piano_edit` on release —
-    /// one undo step per gesture, locked arrange refuses. Not shipped:
-    /// ties, beams, voices, lyrics/note resizing and marquee selection;
+    /// one undo step per gesture, locked arrange refuses. Rendering v1
+    /// (this pass, geometry in the pure layout section above): filled
+    /// heads for quarter-and-shorter, hollow for half/whole, ledger
+    /// lines, augmentation dots for dotted lengths, stems by the
+    /// middle-line rule (group direction for beamed runs), flags on
+    /// unbeamed eighth-or-shorter notes, flat beams (primary +
+    /// secondary/stub) joining consecutive same-staff eighth/sixteenth
+    /// notes of the single track voice, and quadratic ties between
+    /// abutting same-pitch notes — all keyed on the model's real
+    /// `length_beats`. Still not shipped: voices/chord beaming (no
+    /// voice field exists; chord tones stay flagged), slanted beams,
+    /// tuplets/double dots, lyrics/note resizing and marquee selection;
     /// empty clicks always add the natural pitch of the clicked staff
     /// step.
     ///
@@ -1040,6 +1699,13 @@ impl HirariAmeApp {
         let selected_primary = self.selected_note.get();
         let selected_extras = self.selected_notes.get();
         let notes = self.piano_notes.get();
+        // Collect first, paint after layout: beams and ties need the
+        // laid-out neighbours (shared stem tips, abutting onsets), so
+        // the per-note paint becomes a second phase over the layout.
+        // Copy-drag ghosts still paint inline during collection, under
+        // the laid-out note they shadow, exactly as before.
+        let mut render_notes: Vec<NotationRenderNote> = Vec::new();
+        let mut render_selected: Vec<bool> = Vec::new();
         for (global_index, note) in notes.iter().enumerate() {
             if note.track_id != track_id {
                 continue;
@@ -1108,18 +1774,45 @@ impl HirariAmeApp {
             }
             let selected =
                 selected_primary == Some(global_index) || selected_extras.contains(&global_index);
-            paint_notation_note(
-                scene,
-                context,
-                &bounds,
-                &geometry,
-                key_signature,
+            let spelling = notation_note_spelling(pitch, key_signature);
+            let start = f64::from(start_beat.max(0.0));
+            render_notes.push(NotationRenderNote {
                 pitch,
-                f64::from(start_beat.max(0.0)),
-                f64::from(length_beats),
-                selected,
-            );
+                steps: spelling.steps,
+                accidental: spelling.accidental,
+                start_beat: start,
+                length_beats: f64::from(length_beats),
+                x: geometry.x_for_beat(start),
+                y: geometry.y_for_steps(spelling.steps),
+            });
+            render_selected.push(selected);
         }
+        // Layout (stem direction, flat beam tips, group membership) is
+        // pure geometry; durations are the model's own `length_beats`
+        // (edit-preview adjusted above exactly as the shipped paint),
+        // never inferred from onset gaps. Barlines break beam groups.
+        let bar_starts: Vec<f64> = measure_starts
+            .iter()
+            .map(|measure| f64::from(measure.beat))
+            .collect();
+        let (layout_notes, beam_groups) = notation_layout_notes(&render_notes, &bar_starts);
+        for (note, &selected) in layout_notes.iter().zip(&render_selected) {
+            paint_notation_note_model(scene, context, &bounds, &geometry, note, selected);
+        }
+        // Flags for unbeamed eighth-or-shorter notes, then beams capping
+        // the group stem tips, then ties between abutting same-pitch
+        // notes — in that order so later strokes cap earlier stem ends.
+        for note in &layout_notes {
+            if !note.beamed {
+                paint_notation_flags(scene, context, note);
+            }
+        }
+        paint_notation_beams(
+            scene,
+            context,
+            &notation_beam_quads(&layout_notes, &beam_groups),
+        );
+        paint_notation_ties(scene, context, &notation_ties(&layout_notes));
         // Add-drag preview: the in-flight note the commit will push,
         // snapped and lengthened exactly like `commit_piano_edit`.
         if let Some(edit) = &self.piano_edit {
@@ -2325,5 +3018,283 @@ mod tests {
         notation_view_toggle_follow();
         reset_notation_view();
         store_notation_geometry(test_geometry());
+    }
+
+    fn render_test_note(pitch: u8, start_beat: f64, length_beats: f64) -> NotationRenderNote {
+        let geometry = test_geometry();
+        let spelling = notation_note_spelling(pitch, KeySignatureContract::default());
+        NotationRenderNote {
+            pitch,
+            steps: spelling.steps,
+            accidental: spelling.accidental,
+            start_beat,
+            length_beats,
+            x: geometry.x_for_beat(start_beat),
+            y: geometry.y_for_steps(spelling.steps),
+        }
+    }
+
+    #[test]
+    fn stem_direction_table_follows_the_middle_line_rule() {
+        // Treble staff (steps >= 2): up below the middle line (step 6),
+        // down on/above it — including ledger pitches far above.
+        for steps in [2, 3, 4, 5] {
+            assert!(notation_stem_up_for_steps(steps), "treble step {steps} up");
+        }
+        for steps in [6, 7, 8, 9, 10, 12, 39] {
+            assert!(
+                !notation_stem_up_for_steps(steps),
+                "treble step {steps} down"
+            );
+        }
+        // Bass staff and the inter-staff gap: up on/above the bass
+        // middle line (step -6, the shipped asymmetry), down below it.
+        for steps in [1, 0, -1, -2, -5, -6] {
+            assert!(notation_stem_up_for_steps(steps), "bass step {steps} up");
+        }
+        for steps in [-7, -8, -10, -12, -35] {
+            assert!(!notation_stem_up_for_steps(steps), "bass step {steps} down");
+        }
+        // The middle lines themselves, pinned as shipped: treble B4
+        // (step 6) down, bass D3 (step -6) up.
+        assert!(!notation_stem_up_for_steps(6));
+        assert!(notation_stem_up_for_steps(-6));
+    }
+
+    #[test]
+    fn ledger_line_steps_cover_extreme_pitches_and_staff_interiors() {
+        // MIDI 0 (C-1, step -35): every even line from just below the
+        // bass staff out to the note — 12 lines, -12 through -34.
+        let low = notation_ledger_line_steps(
+            notation_note_spelling(0, KeySignatureContract::default()).steps,
+        );
+        assert_eq!(low.len(), 12);
+        assert_eq!(low.first(), Some(&-12));
+        assert_eq!(low.last(), Some(&-34));
+        assert!(low.iter().all(|step| step % 2 == 0 && *step <= -12));
+        // MIDI 127 (G9, step 39): 12 through 38 above the treble staff.
+        let high = notation_ledger_line_steps(
+            notation_note_spelling(127, KeySignatureContract::default()).steps,
+        );
+        assert_eq!(high.len(), 14);
+        assert_eq!(high.first(), Some(&12));
+        assert_eq!(high.last(), Some(&38));
+        assert!(high.iter().all(|step| step % 2 == 0 && *step >= 12));
+
+        let lines_for = |pitch: u8| {
+            notation_ledger_line_steps(
+                notation_note_spelling(pitch, KeySignatureContract::default()).steps,
+            )
+        };
+        // Staff interiors need none (E4 bottom line, A3 bass top line,
+        // G2 bass bottom line, D3 bass middle line).
+        for pitch in [64u8, 77, 57, 43, 50] {
+            assert!(lines_for(pitch).is_empty(), "pitch {pitch} inside a staff");
+        }
+        // Middle C (60) and the space-notes just past it own its line;
+        // A5 (81) sits on the first treble ledger line, B5 (83) past it.
+        assert_eq!(lines_for(60), vec![0]);
+        assert_eq!(lines_for(62), vec![0]);
+        // B3 sits in the space below the middle-C ledger line: no line
+        // is drawn for a note that only hangs beneath it.
+        assert_eq!(lines_for(59), Vec::<i32>::new());
+        assert_eq!(lines_for(81), vec![12]);
+        assert_eq!(lines_for(83), vec![12]);
+        // E2 (40) is the first line below the bass staff.
+        assert_eq!(lines_for(40), vec![-12]);
+        assert_eq!(lines_for(41), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn duration_classes_drive_fill_flags_and_dots() {
+        // (length, class, filled, flags, dotted)
+        let table: [(f64, NotationDurationClass, bool, u8, bool); 11] = [
+            (4.0, NotationDurationClass::Whole, false, 0, false),
+            (3.0, NotationDurationClass::Half, false, 0, true),
+            (2.0, NotationDurationClass::Half, false, 0, false),
+            (1.5, NotationDurationClass::Quarter, true, 0, true),
+            (1.0, NotationDurationClass::Quarter, true, 0, false),
+            (0.75, NotationDurationClass::Eighth, true, 1, true),
+            (0.5, NotationDurationClass::Eighth, true, 1, false),
+            (0.375, NotationDurationClass::Sixteenth, true, 2, true),
+            (0.25, NotationDurationClass::Sixteenth, true, 2, false),
+            (0.125, NotationDurationClass::ThirtySecond, true, 3, false),
+            (0.0, NotationDurationClass::Quarter, true, 0, false),
+        ];
+        for (length, class, filled, flags, dotted) in table {
+            assert_eq!(notation_duration_class(length), class, "length {length}");
+            assert_eq!(notation_head_filled(length), filled, "length {length}");
+            assert_eq!(notation_flag_count(length), flags, "length {length}");
+            assert_eq!(notation_is_dotted(length), dotted, "length {length}");
+        }
+        assert_eq!(
+            notation_duration_class(f64::NAN),
+            NotationDurationClass::Quarter,
+            "non-finite lengths degrade to a filled, stemmed quarter"
+        );
+    }
+
+    #[test]
+    fn beam_groups_join_consecutive_same_staff_notes_and_break_cleanly() {
+        let notes = vec![
+            render_test_note(64, 0.0, 0.5),   // 0 E4 eighth
+            render_test_note(65, 0.5, 0.5),   // 1 F4 eighth
+            render_test_note(67, 1.0, 0.5),   // 2 G4 eighth -> group [0,1,2]
+            render_test_note(69, 2.0, 1.0),   // 3 A4 quarter breaks the run
+            render_test_note(71, 3.5, 0.5),   // 4 B4 eighth, barline at 4 breaks
+            render_test_note(72, 4.0, 0.25),  // 5 C5 sixteenth after the bar
+            render_test_note(74, 4.25, 0.25), // 6 D5 sixteenth -> group [5,6]
+            render_test_note(76, 5.0, 0.5),   // 7 E5 eighth after a gap: alone
+            render_test_note(72, 8.0, 0.5),   // 8 C5 chord tone (same onset)
+            render_test_note(76, 8.0, 0.5),   // 9 E5 chord tone: both flagged
+            render_test_note(77, 8.5, 0.5),   // 10 F5 eighth after the chord: alone
+            render_test_note(40, 0.0, 0.5),   // 11 E2 bass eighth: own staff
+        ];
+        let groups = notation_beam_groups(&notes, &[0.0, 4.0, 8.0]);
+        assert_eq!(
+            groups,
+            vec![vec![0, 1, 2], vec![5, 6]],
+            "chord tones at beat 8 and the bass eighth stay ungrouped (flagged), \
+             and the bass note at beat 0 does not break the treble run"
+        );
+        // Fractional onset slop from the samples round trip still joins.
+        let sloppy = vec![
+            render_test_note(64, 0.0, 0.499_999),
+            render_test_note(65, 2.0, 0.5),
+        ];
+        assert!(
+            notation_beam_groups(&sloppy, &[]).is_empty(),
+            "a real gap (1.5 beats) must not beam"
+        );
+        let abutting_sloppy = vec![
+            render_test_note(64, 0.0, 0.499_999),
+            render_test_note(65, 0.5, 0.5),
+        ];
+        assert_eq!(
+            notation_beam_groups(&abutting_sloppy, &[]),
+            vec![vec![0, 1]],
+            "sub-tolerance abutment joins"
+        );
+    }
+
+    #[test]
+    fn beam_layout_shares_one_flat_tip_and_emits_secondary_quads() {
+        // Up-stem sixteenths E4-G4-B4: E4 is farthest below the treble
+        // middle line, so the group stems up with one flat tip line.
+        let notes = vec![
+            render_test_note(64, 0.0, 0.25),
+            render_test_note(67, 0.25, 0.25),
+            render_test_note(71, 0.5, 0.25),
+        ];
+        let (layout, groups) = notation_layout_notes(&notes, &[]);
+        assert!(layout.iter().all(|note| note.beamed && note.stem_up));
+        let tip = layout[0].stem_tip_y;
+        assert!(layout.iter().all(|note| note.stem_tip_y == tip));
+        assert!(
+            layout.iter().all(|note| note.stem_x > note.x),
+            "up-stems ride the head's right edge"
+        );
+        let top_head_y = notes
+            .iter()
+            .map(|note| note.y)
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(tip, top_head_y - NOTATION_STEM_LENGTH);
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(quads.len(), 2, "primary + one secondary across the run");
+        assert_eq!(quads[0].points[0], (layout[0].stem_x, tip));
+        assert_eq!(quads[0].points[2].1, tip + NOTATION_BEAM_THICKNESS);
+        assert_eq!(quads[1].points[0].1, tip + NOTATION_BEAM_SECONDARY_OFFSET);
+
+        // Down-stem group above the middle line: tips below the heads.
+        let high = vec![
+            render_test_note(72, 0.0, 0.25),
+            render_test_note(76, 0.25, 0.25),
+            render_test_note(79, 0.5, 0.25),
+        ];
+        let (layout, groups) = notation_layout_notes(&high, &[]);
+        assert!(layout.iter().all(|note| note.beamed && !note.stem_up));
+        assert!(layout.iter().all(|note| note.stem_x < note.x));
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(quads.len(), 2);
+        assert_eq!(
+            quads[0].points[0].1,
+            layout[0].stem_tip_y - NOTATION_BEAM_THICKNESS
+        );
+
+        // Mixed eighth-sixteenth-eighth: the isolated sixteenth leaves
+        // a secondary stub toward the next stem.
+        let mixed = vec![
+            render_test_note(64, 0.0, 0.5),
+            render_test_note(67, 0.5, 0.25),
+            render_test_note(69, 0.75, 0.5),
+        ];
+        let (layout, groups) = notation_layout_notes(&mixed, &[]);
+        let quads = notation_beam_quads(&layout, &groups);
+        assert_eq!(quads.len(), 2, "primary + stub");
+        let stub = quads[1];
+        assert_eq!(stub.points[0].0, layout[1].stem_x);
+        assert!(
+            (stub.points[1].0 - stub.points[0].0 - NOTATION_BEAM_STUB_WIDTH).abs() < 1.0e-9,
+            "stub reaches toward the next stem"
+        );
+    }
+
+    #[test]
+    fn ties_join_only_abutting_same_pitch_notes() {
+        let notes = vec![
+            render_test_note(60, 0.0, 2.0),  // 0 C4 half
+            render_test_note(60, 2.0, 2.0),  // 1 C4 half: ties from 0
+            render_test_note(62, 4.0, 1.0),  // 2 D4 quarter
+            render_test_note(64, 5.0, 1.0),  // 3 E4: abuts 2, different pitch
+            render_test_note(67, 6.0, 1.0),  // 4 G4 quarter
+            render_test_note(67, 8.0, 1.0),  // 5 G4 after a gap: no tie
+            render_test_note(69, 9.0, 2.0),  // 6 A4 half
+            render_test_note(69, 10.0, 1.0), // 7 A4 inside 6's span: overlap
+            render_test_note(72, 12.0, 1.0), // 8 C5 quarter (down-stem)
+            render_test_note(72, 13.0, 1.0), // 9 C5: ties from 8
+        ];
+        let (layout, _) = notation_layout_notes(&notes, &[]);
+        let ties = notation_ties(&layout);
+        assert_eq!(
+            ties.iter()
+                .map(|tie| (tie.from, tie.to))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (8, 9)]
+        );
+        // Stem-up C4 ties bow below the heads; down-stem C5 above.
+        assert!(ties[0].control.1 > layout[0].y, "up-stem tie bows down");
+        assert!(ties[1].control.1 < layout[8].y, "down-stem tie bows up");
+        assert!(ties[0].end.0 > ties[0].start.0);
+        assert_eq!(ties[0].start.0, layout[0].x + NOTATION_HEAD_RADIUS + 1.0);
+        assert_eq!(ties[0].end.0, layout[1].x - NOTATION_HEAD_RADIUS - 1.0);
+    }
+
+    #[test]
+    fn flag_outlines_mirror_by_stem_direction_and_stack_along_stem() {
+        let up = notation_flag_outline(100.0, 200.0, true, 0);
+        assert_eq!(up.len(), 9);
+        assert_eq!(up[0], (100.0, 200.0), "flag anchors at the stem tip");
+        assert_eq!(*up.last().expect("outline"), (100.0, 206.0));
+        assert!(
+            up.iter().all(|&(_, y)| y >= 200.0),
+            "up flag hangs below tip"
+        );
+        assert!(
+            up.iter().map(|&(x, _)| x).fold(f64::MIN, f64::max) > 106.0,
+            "flag bulges right of the stem"
+        );
+
+        let down = notation_flag_outline(100.0, 200.0, false, 0);
+        assert_eq!(down[0], (100.0, 200.0));
+        assert_eq!(*down.last().expect("outline"), (100.0, 194.0));
+        assert!(
+            down.iter().all(|&(_, y)| y <= 200.0),
+            "down flag rises above tip"
+        );
+
+        let second = notation_flag_outline(100.0, 200.0, true, 1);
+        assert_eq!(second[0], (100.0, 200.0 + NOTATION_FLAG_SPACING));
+        let second_down = notation_flag_outline(100.0, 200.0, false, 1);
+        assert_eq!(second_down[0], (100.0, 200.0 - NOTATION_FLAG_SPACING));
     }
 }
