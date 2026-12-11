@@ -2830,6 +2830,148 @@ impl HirariAmeApp {
         self.keyboard_replace_notes(notes);
     }
 
+    /// Alt+Left/Right in the piano roll: shortens/lengthens every
+    /// selected note on the piano track (primary plus Shift extras,
+    /// like DELETE/SPLIT) by one snap step (`direction` is the sign),
+    /// clamped at the note-contract floor `notes_to_contracts`
+    /// applies (`length_beats.max(0.015625)`; the
+    /// `PIANO_SPLIT_MIN_BEATS` constant). This is the keyboard
+    /// sibling of the right-edge resize drag, whose commit clamps at
+    /// one snap step instead of the floor. Selected notes on other
+    /// tracks are skipped and reported, never edited silently. Each
+    /// press is one undo entry, like a transpose press:
+    /// `keyboard_replace_notes` opens a transaction per call. A
+    /// shorten press whose every selected note already sits at the
+    /// floor refuses without a replace, so it mints no empty undo
+    /// entry.
+    fn resize_selected_notes_keyboard(&self, direction: f32) {
+        if self.arrange_locked.get() {
+            self.set_transport_feedback("Arrange is locked".to_owned());
+            return;
+        }
+        if self.core.is_none() {
+            self.set_transport_feedback("MIDI edit FAILED".to_owned());
+            return;
+        }
+        let track_id = self.piano_track.get();
+        let existing = self.piano_notes.get();
+        let valid: Vec<usize> = self
+            .keyboard_effective_selected_notes()
+            .into_iter()
+            .filter(|index| *index < existing.len())
+            .collect();
+        let on_track: Vec<usize> = valid
+            .iter()
+            .copied()
+            .filter(|index| track_id != 0 && existing[*index].track_id == track_id)
+            .collect();
+        let skipped = valid.len() - on_track.len();
+        if on_track.is_empty() {
+            let message = if skipped > 0 {
+                format!(
+                    "No selected note on this track; \
+                     {skipped} selected on other tracks skipped"
+                )
+            } else {
+                "No note selected".to_owned()
+            };
+            self.set_transport_feedback(message);
+            return;
+        }
+        let step = self.clipboard_snap_step();
+        let floor = crate::ameui::shell::draw_piano::PIANO_SPLIT_MIN_BEATS;
+        let mut notes = existing.clone();
+        let mut changed = 0usize;
+        let mut at_minimum = 0usize;
+        // Expected post-edit values for every valid selected note, in
+        // selection order (skipped notes unchanged), so the selection
+        // can be relocated by value after the republish — the
+        // paste/duplicate precedent — instead of trusting pre-edit
+        // indexes into the re-sorted list.
+        let mut expected: Vec<PianoNote> = Vec::with_capacity(valid.len());
+        for index in &valid {
+            let mut expected_note = existing[*index].clone();
+            if on_track.contains(index) {
+                let old_length = expected_note.length_beats;
+                let new_length = (old_length + direction * step).max(floor);
+                if direction < 0.0 && new_length <= floor {
+                    at_minimum += 1;
+                }
+                if new_length != old_length {
+                    changed += 1;
+                    notes[*index].length_beats = new_length;
+                    expected_note.length_beats = new_length;
+                }
+            }
+            expected.push(expected_note);
+        }
+        if changed == 0 {
+            let message = if skipped > 0 {
+                format!(
+                    "Note length at minimum; \
+                     {skipped} selected on other tracks skipped"
+                )
+            } else {
+                "Note length at minimum".to_owned()
+            };
+            self.set_transport_feedback(message);
+            return;
+        }
+        let primary_before = self.selected_note.get();
+        if self.keyboard_replace_notes(notes) {
+            let republished = self.piano_notes.get();
+            let mut claimed = vec![false; republished.len()];
+            let mut found: Vec<Option<usize>> = Vec::with_capacity(expected.len());
+            for expected_note in &expected {
+                let hit = republished.iter().enumerate().find(|(index, note)| {
+                    !claimed[*index]
+                        && note.track_id == expected_note.track_id
+                        && note.pitch == expected_note.pitch
+                        && note.velocity == expected_note.velocity
+                        && note.articulation == expected_note.articulation
+                        && (note.start_beat - expected_note.start_beat).abs() < 0.01
+                        && (note.length_beats - expected_note.length_beats).abs() < 0.01
+                });
+                if let Some((index, _)) = hit {
+                    claimed[index] = true;
+                    found.push(Some(index));
+                } else {
+                    found.push(None);
+                }
+            }
+            let located: Vec<usize> = found.iter().flatten().copied().collect();
+            if !located.is_empty() {
+                let new_primary = primary_before
+                    .and_then(|primary| valid.iter().position(|index| *index == primary))
+                    .and_then(|position| found[position])
+                    .or_else(|| located.first().copied());
+                self.selected_note.set(new_primary);
+                let mut extras = located;
+                extras.sort_unstable();
+                extras.dedup();
+                self.selected_notes.set(extras);
+            }
+            let mut status = if direction < 0.0 && changed == 1 && at_minimum == 1 {
+                format!("NOTE LENGTH AT MINIMUM {floor} BEATS")
+            } else {
+                let verb = if direction > 0.0 {
+                    "LENGTHENED"
+                } else {
+                    "SHORTENED"
+                };
+                let noun = if changed == 1 { "NOTE" } else { "NOTES" };
+                format!("{changed} {noun} {verb} BY {step} BEATS")
+            };
+            if at_minimum > 0 && !(direction < 0.0 && changed == 1 && at_minimum == 1) {
+                status.push_str(&format!("; {at_minimum} AT MINIMUM LENGTH"));
+            }
+            if skipped > 0 {
+                status.push_str(&format!("; {skipped} SELECTED ON OTHER TRACKS SKIPPED"));
+            }
+            self.status.set(status);
+        }
+    }
+
     /// Delete in automation mode: removes the selected automation
     /// points (primary plus Shift-marquee extras, via
     /// `effective_auto_points`) from the active lane in one undo
@@ -3996,6 +4138,29 @@ impl App for HirariAmeApp {
                     _ => {}
                 }
             }
+        }
+        // Alt+Left/Right in the piano roll: shorten/lengthen the
+        // selected notes by one snap step (the keyboard sibling of
+        // the right-edge resize drag). Plain Left/Right keep moving
+        // the playhead below, and Alt+arrows are otherwise unhandled
+        // (the ctrl/alt guard right after this block refuses them),
+        // so no existing binding is stolen; Shift+arrows were
+        // rejected for this because plain Left/Right move the
+        // playhead regardless of Shift. Like Up/Down transpose, a
+        // recording transport swallows the arrows instead of editing.
+        if modifiers.alt
+            && !modifiers.control
+            && !modifiers.super_key
+            && matches!(key, "Named(Left)" | "Named(Right)")
+            && self.workspace_screen.get() == "MIDI"
+            && !self.show_spotlight.get()
+            && !self.close_confirm.get()
+        {
+            if self.recording_active.get() {
+                return true;
+            }
+            self.resize_selected_notes_keyboard(if key == "Named(Right)" { 1.0 } else { -1.0 });
+            return true;
         }
         if modifiers.control || modifiers.alt || modifiers.super_key {
             return false;
@@ -5172,6 +5337,31 @@ mod keyboard_shortcut_tests {
         pitches
     }
 
+    fn alt() -> KeyModifiers {
+        KeyModifiers {
+            alt: true,
+            ..Default::default()
+        }
+    }
+
+    fn engine_length_by_pitch(core: &HirariCore, pitch: u8) -> f32 {
+        parse_midi_notes(&core.midi_notes_json(), |samples| {
+            core.samples_to_beats(samples)
+        })
+        .into_iter()
+        .find(|note| note.pitch == pitch)
+        .expect("seeded note must exist in the engine")
+        .length_beats
+    }
+
+    fn assert_length(core: &HirariCore, pitch: u8, expected: f32) {
+        let actual = engine_length_by_pitch(core, pitch);
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "pitch {pitch} length must be {expected} beats, got {actual}"
+        );
+    }
+
     #[test]
     fn tool_keys_set_arrange_tool_and_auto_mode() {
         let context = StateContext::default();
@@ -5279,6 +5469,176 @@ mod keyboard_shortcut_tests {
             revision_before.wrapping_add(1),
             "the piano scene revision must bump in lockstep"
         );
+    }
+
+    #[test]
+    fn alt_arrows_lengthen_and_shorten_selected_note_by_one_snap_step() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+        // 16th-note snap: one step is exactly 0.25 beats, and the
+        // seeded notes are 0.5 beats long.
+        app.arrange_snap_division.set(16.0);
+        let index = note_index(&app, 60);
+        app.selected_note.set(Some(index));
+        assert_length(&core, 60, 0.5);
+
+        assert!(press(&mut app, "Named(Right)", alt()));
+        assert_length(&core, 60, 0.75);
+        assert_length(&core, 64, 0.5);
+        assert_eq!(app.status.get(), "1 NOTE LENGTHENED BY 0.25 BEATS");
+        // The selection survives the republish on the same note.
+        assert_eq!(
+            app.piano_notes.get()[app.selected_note.get().expect("selection kept")].pitch,
+            60
+        );
+
+        assert!(press(&mut app, "Named(Right)", alt()));
+        assert_length(&core, 60, 1.0);
+
+        // Per-press undo granularity, like transpose: one undo
+        // reverts exactly one press, redo replays it.
+        core.undo();
+        assert_length(&core, 60, 0.75);
+        core.redo();
+        assert_length(&core, 60, 1.0);
+
+        assert!(press(&mut app, "Named(Left)", alt()));
+        assert_length(&core, 60, 0.75);
+        assert_eq!(app.status.get(), "1 NOTE SHORTENED BY 0.25 BEATS");
+        core.undo();
+        assert_length(&core, 60, 1.0);
+    }
+
+    #[test]
+    fn alt_left_clamps_at_contract_floor_then_refuses_without_undo_entry() {
+        let (mut app, core, _track) = app_with_notes(&[60]);
+        app.arrange_snap_division.set(16.0);
+        app.selected_note.set(Some(note_index(&app, 60)));
+
+        assert!(press(&mut app, "Named(Left)", alt()));
+        assert_length(&core, 60, 0.25);
+        assert_eq!(app.status.get(), "1 NOTE SHORTENED BY 0.25 BEATS");
+
+        // 0.25 - 0.25 would be zero: clamped at the contract floor.
+        assert!(press(&mut app, "Named(Left)", alt()));
+        assert_length(&core, 60, 0.015625);
+        assert_eq!(app.status.get(), "NOTE LENGTH AT MINIMUM 0.015625 BEATS");
+
+        // Already at the floor: the press is consumed and refused on
+        // the feedback line, and mints no undo entry — the next undo
+        // still reverts the clamping press.
+        let top_before = core.undo_top_name();
+        assert!(press(&mut app, "Named(Left)", alt()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Note length at minimum")
+        );
+        assert_length(&core, 60, 0.015625);
+        assert_eq!(core.undo_top_name(), top_before);
+        core.undo();
+        assert_length(&core, 60, 0.25);
+        core.redo();
+        assert_length(&core, 60, 0.015625);
+    }
+
+    #[test]
+    fn alt_right_lengthens_effective_selection_in_one_undo_entry() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64, 72]);
+        app.arrange_snap_division.set(16.0);
+        app.selected_note.set(Some(note_index(&app, 60)));
+        app.selected_notes.set(vec![note_index(&app, 72)]);
+
+        assert!(press(&mut app, "Named(Right)", alt()));
+        assert_length(&core, 60, 0.75);
+        assert_length(&core, 64, 0.5);
+        assert_length(&core, 72, 0.75);
+        assert_eq!(app.status.get(), "2 NOTES LENGTHENED BY 0.25 BEATS");
+        // Both selected notes stay selected after the republish.
+        let notes = app.piano_notes.get();
+        let effective_pitches: Vec<u8> = app
+            .selected_note
+            .get()
+            .into_iter()
+            .chain(app.selected_notes.get())
+            .map(|index| notes[index].pitch)
+            .collect();
+        assert!(effective_pitches.contains(&60));
+        assert!(effective_pitches.contains(&72));
+
+        // One press, one undo entry for the whole selection.
+        core.undo();
+        assert_length(&core, 60, 0.5);
+        assert_length(&core, 72, 0.5);
+        core.redo();
+        assert_length(&core, 60, 0.75);
+        assert_length(&core, 72, 0.75);
+    }
+
+    #[test]
+    fn alt_arrows_skip_selected_notes_on_other_tracks() {
+        let (mut app, core, _track) = app_with_notes(&[60, 64]);
+        app.arrange_snap_division.set(16.0);
+        let other = core.add_midi_track();
+        assert_ne!(other, 0);
+        core.set_midi_note(
+            other,
+            72,
+            100,
+            core.beats_to_samples(0.0),
+            core.beats_to_samples(0.5),
+        );
+        app.refresh_arrange_state(&core);
+        app.selected_note.set(Some(note_index(&app, 60)));
+        app.selected_notes.set(vec![note_index(&app, 72)]);
+
+        assert!(press(&mut app, "Named(Right)", alt()));
+        assert_length(&core, 60, 0.75);
+        assert_length(&core, 72, 0.5);
+        assert_eq!(
+            app.status.get(),
+            "1 NOTE LENGTHENED BY 0.25 BEATS; 1 SELECTED ON OTHER TRACKS SKIPPED"
+        );
+        // The skipped note keeps its selection for its own track.
+        let notes = app.piano_notes.get();
+        let effective_pitches: Vec<u8> = app
+            .selected_note
+            .get()
+            .into_iter()
+            .chain(app.selected_notes.get())
+            .map(|index| notes[index].pitch)
+            .collect();
+        assert!(effective_pitches.contains(&72));
+    }
+
+    #[test]
+    fn alt_arrows_refuse_locked_and_without_selection() {
+        let (mut app, core, _track) = app_with_notes(&[60]);
+        app.arrange_snap_division.set(16.0);
+        app.selected_note.set(Some(note_index(&app, 60)));
+
+        app.arrange_locked.set(true);
+        assert!(press(&mut app, "Named(Right)", alt()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("Arrange is locked")
+        );
+        assert_length(&core, 60, 0.5);
+
+        app.arrange_locked.set(false);
+        app.selected_note.set(None);
+        app.selected_notes.set(Vec::new());
+        assert!(press(&mut app, "Named(Right)", alt()));
+        assert_eq!(
+            app.transport_feedback.get().as_deref(),
+            Some("No note selected")
+        );
+        assert_length(&core, 60, 0.5);
+
+        // The binding is piano-roll only: in the arrangement the
+        // Alt+arrow press stays unhandled (plain Left/Right still
+        // move the playhead there).
+        app.workspace_screen.set("ARRANGE".to_owned());
+        assert!(!press(&mut app, "Named(Right)", alt()));
+        assert_length(&core, 60, 0.5);
     }
 
     #[test]
