@@ -477,6 +477,9 @@ fn plugin_editor_open_stamp_and_seed_follow_the_slot_set() {
     // has no attachable editor and the load seed would drop the
     // flag next load (churn). Non-matching entries are pruned
     // from the stash map in place.
+    // Both sides hash-less here (the parsed instances carry no
+    // `binary_hash`): the empty×empty placeholder case, which the
+    // tightened identity rule still matches by plugin id.
     let identity = crate::project_contracts::PluginEditorOpenIdentity {
         plugin_id: "Foo".to_owned(),
         binary_hash: String::new(),
@@ -553,11 +556,44 @@ fn editor_open_stamp_requires_the_seeded_plugin_identity() {
         stamp_one(parse("FooSynthRenamed", "aa", "Vst3"), identity("FooSynth", "aa")),
         (true, true)
     );
-    // Legacy/missing seed carried no hash: plugin id alone
-    // discriminates, the current hash does not contradict it.
+    // Legacy seed carried no hash, current binary hashed at scan:
+    // NO match (round-34 P3-4). This is the audited trigger —
+    // `plugin_id` is derived from the bundle file stem, so a
+    // same-stem replacement binary carries the same id and the id
+    // match proved nothing; same-stem same-binary is
+    // indistinguishable from it without a seeded hash. Declared
+    // trade-off: fail closed and lose the legacy intent once on
+    // the first post-upgrade save (reopening live-unions the
+    // current identity) instead of stamping a replacement open.
     assert_eq!(
         stamp_one(parse("FooSynth", "dd", "Vst3"), identity("FooSynth", "")),
+        (false, false)
+    );
+    // Mirror hole: seeded hash present, current hash empty (binary
+    // present but unhashable/unreadable at derivation). The stem-
+    // derived plugin id must not substitute for the missing hash.
+    assert_eq!(
+        stamp_one(parse("FooSynth", "", "Vst3"), identity("FooSynth", "aa")),
+        (false, false)
+    );
+    // Both hashes empty (missing-binary placeholder: nothing hashed
+    // on either side): the stored plugin id is all there is, and
+    // the intent survives to re-emit verbatim.
+    assert_eq!(
+        stamp_one(parse("FooSynth", "", "Vst3"), identity("FooSynth", "")),
         (true, true)
+    );
+    // Both hashes empty but a different plug-in: the id still
+    // discriminates in the empty×empty case.
+    assert_eq!(
+        stamp_one(parse("BarSynth", "", "Vst3"), identity("FooSynth", "")),
+        (false, false)
+    );
+    // Legacy empty seed against a different plug-in under a new
+    // stem, hashed at scan: no match on either signal.
+    assert_eq!(
+        stamp_one(parse("BarSynth", "dd", "Vst3"), identity("FooSynth", "")),
+        (false, false)
     );
     // A built-in now occupying the slot never stamps open.
     assert_eq!(
@@ -621,6 +657,23 @@ fn editor_open_identity_matches_path_by_file_stem() {
     assert!(identity.matches_path("/Library/Audio/Plug-Ins/VST3/FooSynth.vst3"));
     assert!(identity.matches_path("/elsewhere/FooSynth.clap"));
     assert!(!identity.matches_path("/Library/Audio/Plug-Ins/VST3/BarSynth.vst3"));
+    // Read-time is a stem pre-filter only: the candidate hash is
+    // unknown here, so a hashed seed still publishes on a stem
+    // match (the stamp-time hash rule in `matches_instance` is
+    // authoritative and prunes replacements). A legacy hash-less
+    // seed publishes the same way.
+    let legacy = crate::project_contracts::PluginEditorOpenIdentity {
+        plugin_id: "FooSynth".to_owned(),
+        binary_hash: String::new(),
+    };
+    assert!(legacy.matches_path("/Library/Audio/Plug-Ins/VST3/FooSynth.vst3"));
+    assert!(!legacy.matches_path("/Library/Audio/Plug-Ins/VST3/BarSynth.vst3"));
+    // An empty seeded plugin id matches no stem.
+    let anonymous = crate::project_contracts::PluginEditorOpenIdentity {
+        plugin_id: String::new(),
+        binary_hash: "aa".repeat(32),
+    };
+    assert!(!anonymous.matches_path("/Library/Audio/Plug-Ins/VST3/FooSynth.vst3"));
 }
 
 #[test]

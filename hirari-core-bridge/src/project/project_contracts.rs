@@ -572,20 +572,44 @@ impl PluginEditorOpenIdentity {
 
     /// Whether the plug-in currently identified by
     /// `(plugin_id, binary_hash)` is the one this entry was seeded
-    /// for. A byte-identical binary (both hashes present and
-    /// equal) is the same plug-in even if renamed/moved (portable
-    /// relink); otherwise the plugin id must match and the hashes
-    /// must not contradict (either side empty is
-    /// undiscriminable: legacy or missing-binary identity).
+    /// for.
+    ///
+    /// Both hashes present: equality decides — a byte-identical
+    /// binary is the same plug-in even if renamed/moved (portable
+    /// relink), and differing hashes never match, even on a
+    /// plugin-id match.
+    ///
+    /// Exactly one hash empty: never a match. `plugin_id` cannot
+    /// rescue the comparison: hydration derives it from the bundle
+    /// path's file stem, so a same-stem replacement binary carries
+    /// the very same id. The audited trigger (round-34 P3-4) was a
+    /// legacy document whose seeded hash is empty (pre-hash-field
+    /// documents, or a missing-plugin placeholder with no stored
+    /// hash) stamping open intent onto a different binary now
+    /// occupying the same-stem slot, hashed at scan time; the
+    /// mirror case (seeded hash present, current hash empty
+    /// because the binary could not be hashed) had the same hole.
+    /// Declared trade-off: fail closed. A legitimate legacy intent
+    /// is lost once on the first save after upgrade (the entry is
+    /// pruned and stamps closed; reopening the editor live-unions
+    /// the current identity, which later saves preserve) rather
+    /// than risk auto-opening a replacement on reload. Without a
+    /// seeded hash, same-stem same-binary and same-stem
+    /// replacement are indistinguishable, so no id-based rule can
+    /// keep both.
+    ///
+    /// Both hashes empty: match on a non-empty equal plugin id.
+    /// This is the missing-binary placeholder case (nothing is
+    /// hashed on either side), where the stored identity is all
+    /// there is and the intent must survive to re-emit verbatim.
     pub(crate) fn matches_plugin_identity(&self, plugin_id: &str, binary_hash: &str) -> bool {
-        if !self.binary_hash.is_empty() && self.binary_hash == binary_hash {
-            return true;
+        if !self.binary_hash.is_empty() && !binary_hash.is_empty() {
+            return self.binary_hash == binary_hash;
         }
-        !self.plugin_id.is_empty()
+        self.binary_hash.is_empty()
+            && binary_hash.is_empty()
+            && !self.plugin_id.is_empty()
             && self.plugin_id == plugin_id
-            && (self.binary_hash.is_empty()
-                || binary_hash.is_empty()
-                || self.binary_hash == binary_hash)
     }
 
     /// Whether `instance` is the seeded plug-in. Built-in
@@ -599,11 +623,19 @@ impl PluginEditorOpenIdentity {
     /// Lightweight read-time check for the slots accessor, which
     /// identifies the live plug-in at a sandbox slot by path only:
     /// a missing-plugin placeholder path resolves to its stored
-    /// identity, any other path contributes its file stem (the
-    /// same derivation hydration uses for `plugin_id`) with an
-    /// empty hash. The authoritative hash check runs at stamp
-    /// time; this check only stops a replaced plug-in (different
-    /// stem) from being attach-published in the first place.
+    /// identity (the full hash rule applies — the placeholder
+    /// re-emits the stored hash), while any other path contributes
+    /// only its file stem (the same derivation hydration uses for
+    /// `plugin_id`) and no hash at all. The stamp rule therefore
+    /// cannot run on the live-path branch (a one-sided empty
+    /// candidate hash is exactly what "unknown at read time"
+    /// means, and rejecting it would unpublish every hashed seed);
+    /// stem equality is the read-time discriminator, stopping a
+    /// replaced plug-in under a different stem from being
+    /// attach-published in the first place. The authoritative
+    /// hash check runs at stamp time (`matches_instance`), which
+    /// prunes same-stem replacements whose hash differs — or
+    /// whose seeded hash is empty — closed.
     pub(crate) fn matches_path(&self, path: &str) -> bool {
         if let Some(entry) = crate::project::missing_plugin_placeholder_for_path(path) {
             return self.matches_plugin_identity(&entry.plugin_id, &entry.binary_hash);
@@ -612,7 +644,7 @@ impl PluginEditorOpenIdentity {
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        self.matches_plugin_identity(stem, "")
+        !self.plugin_id.is_empty() && self.plugin_id == stem
     }
 }
 
