@@ -205,22 +205,67 @@ pub fn default_external_sync_settings() -> SyncProjectSettings {
     }
 }
 
-/// Loads stored external-sync settings. Any failure (missing file,
-/// missing block, corrupt JSON, values failing the settings' own
-/// validation) yields `None` and logs a warning — callers fall back
+/// Loads stored external-sync settings. An absent file or an absent
+/// `external_sync` block yields `None` quietly (no settings were ever
+/// stored, so there is nothing to warn about); present-but-unreadable
+/// or corrupt content — an unparseable document, a non-object
+/// document, a corrupt block, or values failing the settings' own
+/// validation — also yields `None` but logs a warning, so a stored
+/// configuration silently vanishing at startup is visible in the log
+/// instead of looking like the user never saved it. Callers fall back
 /// to [`default_external_sync_settings`] / the auto-detect route,
 /// never fail because of preferences.
 pub fn load_external_sync() -> Option<SyncProjectSettings> {
     load_external_sync_at(&settings_path())
 }
 
+/// Classifies a present settings document for the external-sync block:
+/// `Ok(Some(block))` when the block is present, `Ok(None)` when a
+/// valid object document carries no block (quiet absent), and
+/// `Err(reason)` when the present content is corrupt (unparseable or
+/// not an object) and must be warned about. Split out of
+/// [`load_external_sync_at`] so the warn/quiet distinction is testable
+/// without capturing the process-global log.
+fn classify_external_sync_document(text: &str) -> Result<Option<serde_json::Value>, String> {
+    let document: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if !document.is_object() {
+        return Err("document is not an object".to_owned());
+    }
+    Ok(document.get(SYNC_KEY).cloned())
+}
+
+/// Signature of the shared settings file for paint-cache invalidation
+/// (modification time + length; `None` when the file is absent or its
+/// metadata is unavailable). The AUDIO card's FPS paint hint re-reads
+/// the stored settings only when this signature changes, so an
+/// external edit is adopted on the next paint while an unchanged
+/// (including corrupt) file is not re-parsed — or re-warned — every
+/// frame.
+pub(crate) fn external_sync_file_signature() -> Option<(std::time::SystemTime, u64)> {
+    let metadata = std::fs::metadata(settings_path()).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
 fn load_external_sync_at(path: &PathBuf) -> Option<SyncProjectSettings> {
-    let block = serde_json::from_str::<serde_json::Value>(
-        &std::fs::read_to_string(path).unwrap_or_default(),
-    )
-    .unwrap_or_else(|_| serde_json::json!({}))
-    .get(SYNC_KEY)?
-    .clone();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        // Absent file: no settings were ever stored — quiet.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            log::warn!("external sync settings unreadable ({error}); using defaults");
+            return None;
+        }
+    };
+    let block = match classify_external_sync_document(&text) {
+        Ok(Some(block)) => block,
+        // Valid document without the block: absent settings — quiet.
+        Ok(None) => return None,
+        Err(error) => {
+            log::warn!("external sync settings corrupt ({error}); using defaults");
+            return None;
+        }
+    };
     match SyncProjectSettings::from_json(&block.to_string()) {
         Ok(settings) => Some(settings),
         Err(error) => {
@@ -570,6 +615,58 @@ mod tests {
             load_external_sync_at(&path).is_none(),
             "corrupt document refuses"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn absent_external_sync_is_quiet_but_present_corrupt_content_is_flagged() {
+        // `load_external_sync_at` warns on exactly the `Err` arm of
+        // this classifier (and on unreadable files); there is no
+        // log-capture seam in this crate, so the warn/quiet
+        // distinction is pinned here at the classifier and the
+        // loader's `None` is pinned alongside it.
+        let root = sandbox("sync-quiet-vs-corrupt");
+        let path = root.join("hirari-ui").join("project-path.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Absent file: quiet `None`.
+        assert!(
+            load_external_sync_at(&path).is_none(),
+            "absent file refuses"
+        );
+        // Valid document, absent block: quiet `None`.
+        std::fs::write(&path, br#"{"recent_project_paths":["/projects/a.hirari"]}"#).unwrap();
+        assert!(
+            load_external_sync_at(&path).is_none(),
+            "blockless document refuses"
+        );
+        assert_eq!(
+            classify_external_sync_document(&std::fs::read_to_string(&path).unwrap()),
+            Ok(None),
+            "blockless document classifies quiet"
+        );
+        // Present block classifies present.
+        let present = classify_external_sync_document(r#"{"external_sync":{"enabled":true}}"#)
+            .expect("present block classifies");
+        assert_eq!(
+            present.expect("block is present")["enabled"],
+            serde_json::json!(true)
+        );
+
+        // Corrupt present content classifies `Err` (the warn arm) and
+        // still refuses to load: unparseable JSON, an empty document,
+        // and a valid-but-non-object document.
+        for corrupt in ["{ not json", "", "[]", "\"just a string\""] {
+            assert!(
+                classify_external_sync_document(corrupt).is_err(),
+                "{corrupt:?} must classify corrupt"
+            );
+            std::fs::write(&path, corrupt).unwrap();
+            assert!(
+                load_external_sync_at(&path).is_none(),
+                "{corrupt:?} refuses to load"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

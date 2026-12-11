@@ -1187,6 +1187,20 @@ pub struct HirariAmeApp {
     /// nudge it by ~1px to re-fire the command (see
     /// `on_mixer_header_action` in draw_mixer).
     mixer_scroll_offset: State<f64>,
+    /// Preferred mixer strip width percent (persisted, 60..=180,
+    /// default 100 = historical auto-fit). Applied in
+    /// `scrollable_mixer_view` (cards/mixer_strips) as a multiplier on
+    /// the fit scale and published to the paint as an effective scale
+    /// percent, so canvas layout, hit-testing (via
+    /// `mixer_canvas_scale_x`) and CENTER SELECTED scroll math all
+    /// share the same effective scale.
+    mixer_strip_width_percent: State<u32>,
+    /// Gain-link set: track ids whose LK chip is lit. A fader drag on
+    /// a linked track applies its delta to every other linked track
+    /// (Cubase link-groups subset). Transient session state like the
+    /// selection: not persisted, ids of deleted tracks are pruned at
+    /// drag start.
+    mixer_linked_tracks: State<Vec<u32>>,
     /// Compact workspace sizing for shorter viewports.
     compact_layout: State<bool>,
     /// Narrow workspace sizing for transport/master controls.
@@ -1398,6 +1412,11 @@ pub struct HirariAmeApp {
     arrange_geometry: ArrangeCanvasGeometry,
     /// Active mixer gesture keeps a stable engine target throughout drags.
     mixer_gesture: Option<crate::ameui::shell::mixer_pointer::MixerGesture>,
+    /// Gain-link partners captured on fader press ((track id, press
+    /// drag value) per linked track); empty outside a linked drag.
+    /// A plain field, not on the `Copy` gesture enum: toggling links
+    /// mid-drag must not change the running gesture's reach.
+    mixer_active_linked: Vec<(u32, f32)>,
     /// EQ dock: the grabbed band/filter handle and the canvas frame the
     /// pointer gestures hit-test against (painted each frame).
     eq_dock_drag: Option<crate::ameui::shell::draw_eq::EqDockDrag>,
@@ -1422,6 +1441,12 @@ pub struct HirariAmeApp {
     arranger_lane_drag: Option<ArrangerLaneDrag>,
     mixer_canvas_height: f32,
     mixer_canvas_scale_x: f32,
+    /// Effective mixer scale percent (fit x user strip width) the
+    /// last `scrollable_mixer_view` build computed for this app;
+    /// `0` until the mixer view first builds. A plain `Cell` (not a
+    /// `State`): it is written during view build and read by the
+    /// paint as a cap, with no reactivity of its own.
+    mixer_effective_scale_percent: Cell<u32>,
     piano_geometry: PianoRollGeometry,
     piano_edit: Option<PianoEdit>,
     /// Velocity lane drag: (last pointer y, last lane x). Values get
@@ -1851,6 +1876,9 @@ pub fn create_app(
         focus_mode: context.state(crate::ui_shared::preferences::load_focus_mode()),
         mixer_show_hidden: context.state(crate::ui_shared::preferences::load_mixer_show_hidden()),
         mixer_scroll_offset: context.state(0.0f64),
+        mixer_strip_width_percent: context
+            .state(crate::ui_shared::preferences::load_mixer_strip_width_percent()),
+        mixer_linked_tracks: context.state(Vec::new()),
         compact_layout: context.state(false),
         narrow_layout: context.state(false),
         openutau_scoop: context.state(0.35f32),
@@ -1987,6 +2015,7 @@ pub fn create_app(
         show_video: context.state(false),
         arrange_geometry: arrange_canvas_geometry(0.0, 0.0, 128.0, 0, 1.0, 0.0),
         mixer_gesture: None,
+        mixer_active_linked: Vec::new(),
         eq_dock_drag: None,
         eq_dock_bounds: None,
         eq_dock_click: None,
@@ -1996,6 +2025,7 @@ pub fn create_app(
         arranger_lane_drag: None,
         mixer_canvas_height: 0.0,
         mixer_canvas_scale_x: 1.0,
+        mixer_effective_scale_percent: Cell::new(0),
         piano_geometry: piano_roll_geometry(0.0, 0.0, 128.0, &[]),
         piano_edit: None,
         piano_velocity_drag: None,

@@ -18,6 +18,13 @@ struct Preferences {
     /// hidden tracks are excluded from the mixer by default.
     #[serde(default)]
     mixer_show_hidden: bool,
+    /// Preferred mixer strip width as a percent of the scale the
+    /// existing fit system would choose for the panel (100 = the
+    /// historical auto-fit exactly). `Option` so a missing key stays
+    /// distinguishable from a stored value; every read goes through
+    /// [`clamp_mixer_strip_width_percent`] (60..=180, default 100).
+    #[serde(default)]
+    mixer_strip_width_percent: Option<u64>,
     /// Extra plugin scan folders from the Plugin Manager card. The core
     /// catalog (`amekit-plugin-catalog`) appends these after its
     /// platform defaults and after `HIRARI_PLUGIN_PATHS`.
@@ -54,6 +61,7 @@ impl Default for Preferences {
         Self {
             focus_mode: false,
             mixer_show_hidden: false,
+            mixer_strip_width_percent: None,
             plugin_scan_paths: Vec::new(),
             undo_max_depth: None,
             autosave_interval_secs: None,
@@ -102,6 +110,22 @@ pub(crate) const FREEZE_TAIL_INDEX_DEFAULT: u32 = 2;
 
 pub(crate) fn clamp_tail_index(value: Option<u64>, default: u32) -> u32 {
     value.map_or(default, |value| value.min(5) as u32)
+}
+
+/// Mixer strip-width bounds. Default 100 keeps the historical auto-fit
+/// scale exactly; the floor keeps strips tappable at dock fit scales
+/// and the ceiling bounds scrollable content growth.
+pub(crate) const MIXER_STRIP_WIDTH_PERCENT_DEFAULT: u32 = 100;
+pub(crate) const MIXER_STRIP_WIDTH_PERCENT_MIN: u32 = 60;
+pub(crate) const MIXER_STRIP_WIDTH_PERCENT_MAX: u32 = 180;
+
+pub(crate) fn clamp_mixer_strip_width_percent(value: Option<u64>) -> u32 {
+    value.map_or(MIXER_STRIP_WIDTH_PERCENT_DEFAULT, |value| {
+        value.clamp(
+            u64::from(MIXER_STRIP_WIDTH_PERCENT_MIN),
+            u64::from(MIXER_STRIP_WIDTH_PERCENT_MAX),
+        ) as u32
+    })
 }
 
 /// The applied autosave interval seconds for a raw stored value:
@@ -212,6 +236,13 @@ fn store_at(path: &Path, preferences: &Preferences) -> std::io::Result<()> {
     )?;
     merge_key(
         path,
+        "mixer_strip_width_percent",
+        &serde_json::json!(
+            clamp_mixer_strip_width_percent(preferences.mixer_strip_width_percent) as u64
+        ),
+    )?;
+    merge_key(
+        path,
         "plugin_scan_paths",
         &serde_json::json!(normalize_plugin_scan_paths(&preferences.plugin_scan_paths)),
     )?;
@@ -286,6 +317,10 @@ pub(crate) fn load_mixer_show_hidden() -> bool {
     load().mixer_show_hidden
 }
 
+pub(crate) fn load_mixer_strip_width_percent() -> u32 {
+    clamp_mixer_strip_width_percent(load().mixer_strip_width_percent)
+}
+
 /// Persist-first toggles: each store loads the current document first so
 /// writing one key never clobbers the other (the mirror in the app moves
 /// only when the store reports success — see `toggle_focus_mode_action`).
@@ -299,6 +334,16 @@ pub(crate) fn store_mixer_show_hidden(mixer_show_hidden: bool) -> std::io::Resul
     let mut preferences = load();
     preferences.mixer_show_hidden = mixer_show_hidden;
     store(&preferences)
+}
+
+/// Persist-first twin of [`store_undo_max_depth`] for the strip width;
+/// reports the clamped value actually stored.
+pub(crate) fn store_mixer_strip_width_percent(percent: u32) -> std::io::Result<u32> {
+    let clamped = clamp_mixer_strip_width_percent(Some(u64::from(percent)));
+    let mut preferences = load();
+    preferences.mixer_strip_width_percent = Some(u64::from(clamped));
+    store(&preferences)?;
+    Ok(clamped)
 }
 
 pub(crate) fn load_plugin_scan_paths() -> Vec<String> {
@@ -410,6 +455,7 @@ mod tests {
             &Preferences {
                 focus_mode: true,
                 mixer_show_hidden: true,
+                mixer_strip_width_percent: None,
                 plugin_scan_paths: vec!["/extra/plugins".to_owned()],
                 undo_max_depth: None,
                 autosave_interval_secs: None,
@@ -423,6 +469,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["focus_mode"], true);
         assert_eq!(stored["mixer_show_hidden"], true);
+        assert_eq!(stored["mixer_strip_width_percent"], 100);
         assert_eq!(
             stored["plugin_scan_paths"],
             serde_json::json!(["/extra/plugins"])
@@ -456,6 +503,7 @@ mod tests {
             &Preferences {
                 focus_mode: true,
                 mixer_show_hidden: false,
+                mixer_strip_width_percent: None,
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: None,
                 autosave_interval_secs: None,
@@ -481,6 +529,7 @@ mod tests {
             Preferences {
                 focus_mode: false,
                 mixer_show_hidden: false,
+                mixer_strip_width_percent: None,
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: None,
                 autosave_interval_secs: None,
@@ -497,6 +546,7 @@ mod tests {
             &Preferences {
                 focus_mode: true,
                 mixer_show_hidden: false,
+                mixer_strip_width_percent: None,
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: None,
                 autosave_interval_secs: None,
@@ -513,6 +563,7 @@ mod tests {
             Preferences {
                 focus_mode: true,
                 mixer_show_hidden: true,
+                mixer_strip_width_percent: Some(100),
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: Some(128),
                 autosave_interval_secs: Some(300),
@@ -529,6 +580,7 @@ mod tests {
             Preferences {
                 focus_mode: false,
                 mixer_show_hidden: true,
+                mixer_strip_width_percent: Some(100),
                 plugin_scan_paths: Vec::new(),
                 undo_max_depth: Some(128),
                 autosave_interval_secs: Some(300),
@@ -696,6 +748,59 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["undo_max_depth"], 1024);
         assert_eq!(stored["autosave_interval_secs"], 3600);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixer_strip_width_round_trips_clamped_without_clobbering_other_keys() {
+        // Missing key keeps the historical default (100 = auto-fit).
+        assert_eq!(clamp_mixer_strip_width_percent(None), 100);
+        assert_eq!(clamp_mixer_strip_width_percent(Some(0)), 60);
+        assert_eq!(clamp_mixer_strip_width_percent(Some(60)), 60);
+        assert_eq!(clamp_mixer_strip_width_percent(Some(100)), 100);
+        assert_eq!(clamp_mixer_strip_width_percent(Some(180)), 180);
+        assert_eq!(clamp_mixer_strip_width_percent(Some(u64::MAX)), 180);
+
+        let root = test_directory("strip-width");
+        let path = root.join("hirari-ui").join("project-path.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::json!({
+                "focus_mode": true,
+                "recent_project_paths": ["/tmp/example.hirari"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            clamp_mixer_strip_width_percent(load_at(&path).mixer_strip_width_percent),
+            100
+        );
+
+        // Persist-first store of an in-range value preserves unrelated keys.
+        let mut preferences = load_at(&path);
+        preferences.mixer_strip_width_percent = Some(140);
+        store_at(&path, &preferences).unwrap();
+        let loaded = load_at(&path);
+        assert_eq!(loaded.mixer_strip_width_percent, Some(140));
+        assert_eq!(
+            clamp_mixer_strip_width_percent(loaded.mixer_strip_width_percent),
+            140
+        );
+        assert!(loaded.focus_mode);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["recent_project_paths"][0], "/tmp/example.hirari");
+        assert_eq!(stored["mixer_strip_width_percent"], 140);
+
+        // Out-of-range values land back in range in the document.
+        preferences.mixer_strip_width_percent = Some(9_999);
+        store_at(&path, &preferences).unwrap();
+        assert_eq!(load_at(&path).mixer_strip_width_percent, Some(180));
+        preferences.mixer_strip_width_percent = Some(0);
+        store_at(&path, &preferences).unwrap();
+        assert_eq!(load_at(&path).mixer_strip_width_percent, Some(60));
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -122,8 +122,21 @@ fn stored_external_sync_settings() -> SyncSettings {
 /// `None` when the positions are out of range or the resulting
 /// combination is invalid (e.g. enabled Internal + MTC).
 fn external_sync_candidate(protocol: u32, source: u32, enabled: bool) -> Option<SyncSettings> {
+    external_sync_candidate_from(stored_external_sync_settings(), protocol, source, enabled)
+}
+
+/// Applies the cycler positions to one already-read stored-settings
+/// snapshot (see [`external_sync_candidate`]). Split out so the FPS
+/// cycler can advance from the exact file snapshot it just re-read
+/// and adopted as the paint hint, instead of reading the file twice.
+fn external_sync_candidate_from(
+    stored: SyncSettings,
+    protocol: u32,
+    source: u32,
+    enabled: bool,
+) -> Option<SyncSettings> {
     use hirari_core_bridge::sync_transport::{SyncProtocol, SyncSource};
-    let mut settings = stored_external_sync_settings();
+    let mut settings = stored;
     settings.protocol = match protocol {
         0 => SyncProtocol::MidiClock,
         1 => SyncProtocol::Mtc,
@@ -222,49 +235,129 @@ fn apply_external_sync(
     apply_external_sync_settings(core, &candidate, status, feedback)
 }
 
-// Session copy of the sync project frame rate, mirroring the
-// pre-roll session cell above: it adopts the persisted
-// `project_fps`/`auto_detect_frame_rate` on first use and moves
-// only after a successful persist, so the painted FPS cycler label
-// always matches what a restart would configure.
+// Session paint hint for the sync project frame rate, mirroring
+// the pre-roll session cell above with one honesty difference: the
+// hint is refreshed from the settings file whenever the file's
+// signature changes, and the FPS press (below) always re-reads the
+// file and computes its next preset from the FILE value. The cache
+// therefore only ever paints what a restart would configure — an
+// external edit mid-session is adopted on the next paint, and after
+// a failed persist the hint stays at the file's (unchanged) value
+// while the feedback reports the save failure.
+struct SyncFpsSessionCache {
+    value: (u8, bool),
+    signature: Option<(std::time::SystemTime, u64)>,
+}
+
 thread_local! {
-    static SYNC_FPS_SESSION: std::cell::RefCell<Option<(u8, bool)>> =
+    static SYNC_FPS_SESSION: std::cell::RefCell<Option<SyncFpsSessionCache>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The session `(project_fps, auto_detect_frame_rate)`, adopting
-/// the stored settings on first use (defaults when nothing valid
-/// is stored: nominal 30 with auto-detect on).
+fn store_sync_fps_cache(value: (u8, bool), signature: Option<(std::time::SystemTime, u64)>) {
+    SYNC_FPS_SESSION.with(|cell| {
+        *cell.borrow_mut() = Some(SyncFpsSessionCache { value, signature });
+    });
+}
+
+/// The stored-file `(project_fps, auto_detect_frame_rate)` right
+/// now: an unconditional read (defaults when nothing valid is
+/// stored: nominal 30 with auto-detect on).
+fn file_sync_fps_value() -> (u8, bool) {
+    let stored = stored_external_sync_settings();
+    (
+        stored.timecode.project_fps,
+        stored.timecode.auto_detect_frame_rate,
+    )
+}
+
+/// The paint hint `(project_fps, auto_detect_frame_rate)`: returns
+/// the cached value while the settings file's signature is
+/// unchanged, and re-reads the file (adopting the file value as the
+/// new hint) when it has changed — including on first use and
+/// after an external edit. The signature is captured before the
+/// read, so an edit landing mid-read invalidates the hint and the
+/// next paint re-reads again rather than pinning a stale pairing.
 fn sync_fps_value() -> (u8, bool) {
+    let signature = crate::settings::external_sync_file_signature();
     SYNC_FPS_SESSION.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let value = slot.unwrap_or_else(|| {
-            let stored = stored_external_sync_settings();
-            (
-                stored.timecode.project_fps,
-                stored.timecode.auto_detect_frame_rate,
-            )
-        });
-        *slot = Some(value);
+        if let Some(cache) = slot.as_ref() {
+            if cache.signature == signature {
+                return cache.value;
+            }
+        }
+        let value = file_sync_fps_value();
+        *slot = Some(SyncFpsSessionCache { value, signature });
         value
     })
 }
 
+/// Pins the paint hint to a value just persisted by this session
+/// (used after a successful save, where the hint must not fall
+/// behind the file it just wrote). The file signature is captured
+/// now, after the write, so the next paint sees a match and keeps
+/// the hint without re-reading.
 fn set_sync_fps_value(project_fps: u8, auto_detect: bool) {
-    SYNC_FPS_SESSION.with(|cell| *cell.borrow_mut() = Some((project_fps, auto_detect)));
+    let signature = crate::settings::external_sync_file_signature();
+    store_sync_fps_cache((project_fps, auto_detect), signature);
 }
 
-/// Next FPS cycler preset above `current`, wrapping to the first.
-/// Presets stay inside the timecode domain the lock engine accepts
-/// (24/25/29/30); picking one turns auto-detection off (strict), so
-/// the chosen rate is the rate the follower locks against.
-fn next_sync_fps_preset(current: u8) -> u8 {
-    const PRESETS: [u8; 4] = [24, 25, 29, 30];
-    PRESETS
+/// Re-reads the stored external-sync settings and adopts their
+/// frame-rate selection as the paint hint, returning the snapshot
+/// the caller computes from. This is the FPS cycler press path:
+/// the next preset is always computed from the file value just
+/// read, never from the (possibly stale) painted hint, and the
+/// hint is updated on this read so a paint after a failed persist
+/// still mirrors the file. The signature is captured before the
+/// read for the same self-healing reason as [`sync_fps_value`].
+fn reread_stored_external_sync_settings() -> SyncSettings {
+    let signature = crate::settings::external_sync_file_signature();
+    let stored = stored_external_sync_settings();
+    store_sync_fps_cache(
+        (
+            stored.timecode.project_fps,
+            stored.timecode.auto_detect_frame_rate,
+        ),
+        signature,
+    );
+    stored
+}
+
+/// Next FPS cycler selection `(project_fps, auto_detect)`.
+///
+/// Cycle order: 24 strict → 25 strict → 29 strict → 30 strict →
+/// AUTO → 24 strict … Strict picks turn auto-detection off, so the
+/// chosen rate is the rate the follower locks against. AUTO picks
+/// preserve the current `project_fps` as the nominal fallback
+/// label with auto-detection on: per the lock preferences'
+/// host auto-detect semantics the engine ignores the nominal rate
+/// and adopts the first valid wire rate, so cycling back to AUTO
+/// restores wire-rate adoption (the preserved value stays inside
+/// the validated 24/25/29/30 domain; an out-of-domain hand value
+/// falls back to the nominal 30). A hand-edited in-between strict
+/// value cycles to the next strict preset above it; any current
+/// AUTO selection cycles to 24 strict.
+fn next_sync_fps_preset(current_fps: u8, auto_detect: bool) -> (u8, bool) {
+    const STRICT_PRESETS: [u8; 4] = [24, 25, 29, 30];
+    if auto_detect {
+        return (STRICT_PRESETS[0], false);
+    }
+    STRICT_PRESETS
         .iter()
         .copied()
-        .find(|preset| *preset > current)
-        .unwrap_or(PRESETS[0])
+        .find(|preset| *preset > current_fps)
+        .map_or_else(
+            || {
+                let preserved = if STRICT_PRESETS.contains(&current_fps) {
+                    current_fps
+                } else {
+                    STRICT_PRESETS[3]
+                };
+                (preserved, true)
+            },
+            |preset| (preset, false),
+        )
 }
 
 impl HirariAmeApp {
@@ -647,12 +740,18 @@ impl HirariAmeApp {
         } else {
             sync_enable_button.secondary()
         };
-        // Project frame-rate cycler: picking a rate stores it as a
-        // strict (auto-detect off) `project_fps` in the persisted
-        // sync settings and re-applies the current protocol/source/
-        // enabled with it, so the host follower locks against the
-        // real project rate instead of adopting the wire rate. With
-        // nothing stored the label reads AUTO (the legacy default).
+        // Project frame-rate cycler, in the declared cycle order
+        // 24 strict → 25 → 29 → 30 strict → AUTO → 24 …: picking a
+        // strict rate stores it as an auto-detect-off `project_fps`
+        // and re-applies the current protocol/source/enabled with
+        // it, so the host follower locks against the real project
+        // rate; picking AUTO stores auto-detect on with the current
+        // `project_fps` preserved as the nominal (ignored) fallback,
+        // restoring wire-rate adoption. With nothing stored the
+        // label reads AUTO (the legacy default). The press always
+        // re-reads the stored settings and computes the next
+        // selection from that file value (adopting it as the paint
+        // hint on the read), never from the painted hint.
         let (sync_fps_now, sync_fps_auto) = sync_fps_value();
         let sync_fps_label = if sync_fps_auto {
             "FPS: AUTO".to_owned()
@@ -667,13 +766,17 @@ impl HirariAmeApp {
         let sync_fps_feedback = self.transport_feedback.clone();
         let sync_fps_button = ButtonView::new(sync_fps_label)
             .action_id("audio.external_sync_fps")
-            .tooltip("Cycle external sync project frame rate (strict; AUTO adopts the wire rate)")
+            .tooltip(
+                "Cycle external sync project frame rate: 24, 25, 29, 30 strict, then AUTO (adopts the wire rate), then 24",
+            )
             .secondary()
             .on_press(move |_| {
                 let Some(core) = &sync_fps_core else {
                     return;
                 };
-                let Some(mut candidate) = external_sync_candidate(
+                let stored = reread_stored_external_sync_settings();
+                let Some(mut candidate) = external_sync_candidate_from(
+                    stored,
                     sync_fps_protocol.get(),
                     sync_fps_source.get(),
                     sync_fps_enabled.get(),
@@ -683,19 +786,23 @@ impl HirariAmeApp {
                     ));
                     return;
                 };
-                candidate.timecode.project_fps =
-                    next_sync_fps_preset(candidate.timecode.project_fps);
-                candidate.timecode.auto_detect_frame_rate = false;
+                let (next_fps, next_auto) = next_sync_fps_preset(
+                    candidate.timecode.project_fps,
+                    candidate.timecode.auto_detect_frame_rate,
+                );
+                candidate.timecode.project_fps = next_fps;
+                candidate.timecode.auto_detect_frame_rate = next_auto;
                 if apply_external_sync_settings(
                     core,
                     &candidate,
                     &sync_fps_status,
                     &sync_fps_feedback,
                 ) {
-                    sync_fps_status.set(format!(
-                        "EXTERNAL SYNC FPS {}",
-                        candidate.timecode.project_fps
-                    ));
+                    sync_fps_status.set(if next_auto {
+                        "EXTERNAL SYNC FPS AUTO".to_owned()
+                    } else {
+                        format!("EXTERNAL SYNC FPS {next_fps}")
+                    });
                 }
             });
 
@@ -913,13 +1020,23 @@ mod tests {
     }
 
     #[test]
-    fn sync_fps_preset_cycles_the_wire_rates() {
-        assert_eq!(next_sync_fps_preset(24), 25);
-        assert_eq!(next_sync_fps_preset(25), 29);
-        assert_eq!(next_sync_fps_preset(29), 30);
-        assert_eq!(next_sync_fps_preset(30), 24);
-        // Hand-edited in-between values cycle to the next preset.
-        assert_eq!(next_sync_fps_preset(26), 29);
+    fn sync_fps_preset_cycles_the_wire_rates_through_auto() {
+        // Declared cycle order: 24 strict → 25 → 29 → 30 strict →
+        // AUTO → 24 strict … Strict picks carry auto-detect off.
+        assert_eq!(next_sync_fps_preset(24, false), (25, false));
+        assert_eq!(next_sync_fps_preset(25, false), (29, false));
+        assert_eq!(next_sync_fps_preset(29, false), (30, false));
+        // 30 strict → AUTO: auto-detect on, nominal 30 preserved.
+        assert_eq!(next_sync_fps_preset(30, false), (30, true));
+        // AUTO → 24 strict, whatever nominal was preserved.
+        assert_eq!(next_sync_fps_preset(30, true), (24, false));
+        assert_eq!(next_sync_fps_preset(24, true), (24, false));
+        // Hand-edited in-between strict values cycle to the next
+        // strict preset above them.
+        assert_eq!(next_sync_fps_preset(26, false), (29, false));
+        // An out-of-domain strict value still lands on AUTO with the
+        // nominal fallback (validation would refuse the raw value).
+        assert_eq!(next_sync_fps_preset(31, false), (30, true));
     }
 
     #[test]
@@ -1005,9 +1122,205 @@ mod tests {
         assert!(!stored.enabled);
         assert_eq!(stored.timecode.project_fps, 30);
 
+        // External-edit + AUTO steps: re-enable sync, pin a stale
+        // paint hint, then write strict-29 to the shared file behind
+        // the session's back (what a hand edit or another surface
+        // would do). The paint hint must refresh from the file, and
+        // the next FPS press must compute from the file value
+        // (29 → 30), not from the stale hint (24 → 25).
+        harness.refresh().unwrap();
+        let toggle = harness
+            .find_button("EXTERNAL SYNC")
+            .expect("sync toggle paints");
+        assert!(harness.click_button(toggle).unwrap());
+        let stored = crate::settings::load_external_sync().expect("re-enable persists");
+        assert!(stored.enabled);
+        assert_eq!(stored.timecode.project_fps, 30);
+
+        set_sync_fps_value(24, false);
+        assert_eq!(
+            sync_fps_value(),
+            (24, false),
+            "pinned hint paints until the file changes"
+        );
+        assert!(crate::settings::save_external_sync(&seeded));
+        assert_eq!(
+            sync_fps_value(),
+            (29, false),
+            "paint hint refreshes from the file after an external edit"
+        );
+        harness.refresh().unwrap();
+        let fps_button = harness
+            .find_button("FPS: 29")
+            .expect("cycler repaints the externally edited rate");
+        assert!(harness.click_button(fps_button).unwrap());
+        let stored = crate::settings::load_external_sync().expect("FPS cycle persists");
+        assert_eq!(
+            stored.timecode.project_fps, 30,
+            "press computed next from the file value 29, not the stale hint 24"
+        );
+        assert!(
+            !stored.timecode.auto_detect_frame_rate,
+            "picked rate is strict"
+        );
+        assert_eq!(sync_fps_value(), (30, false));
+
+        // 30 strict → AUTO: persists auto-detect with the nominal
+        // rate preserved, paints AUTO, and cycles on to 24 strict.
+        harness.refresh().unwrap();
+        let fps_button = harness
+            .find_button("FPS: 30")
+            .expect("cycler paints strict 30");
+        assert!(harness.click_button(fps_button).unwrap());
+        let stored = crate::settings::load_external_sync().expect("AUTO cycle persists");
+        assert!(
+            stored.timecode.auto_detect_frame_rate,
+            "AUTO selection persists auto-detect on"
+        );
+        assert_eq!(
+            stored.timecode.project_fps, 30,
+            "AUTO preserves the nominal rate (ignored by the lock engine)"
+        );
+        assert!(
+            stored.enabled,
+            "AUTO cycle re-applies current enabled state"
+        );
+        assert_eq!(sync_fps_value(), (30, true));
+        harness.refresh().unwrap();
+        let fps_button = harness
+            .find_button("FPS: AUTO")
+            .expect("cycler paints AUTO");
+        assert!(harness.click_button(fps_button).unwrap());
+        let stored = crate::settings::load_external_sync().expect("post-AUTO cycle persists");
+        assert_eq!(
+            stored.timecode.project_fps, 24,
+            "AUTO cycles on to 24 strict"
+        );
+        assert!(
+            !stored.timecode.auto_detect_frame_rate,
+            "post-AUTO pick is strict again"
+        );
+        assert_eq!(sync_fps_value(), (24, false));
+        harness.refresh().unwrap();
+        assert!(
+            harness.find_button("FPS: 24").is_some(),
+            "cycler repaints the post-AUTO rate"
+        );
+
         // Restore the previously stored block (or the disabled
         // defaults when none was valid) so the shared settings file
         // returns to its prior behavior for other tests.
+        match &previous {
+            Some(previous) => {
+                assert!(crate::settings::save_external_sync(previous));
+                set_sync_fps_value(
+                    previous.timecode.project_fps,
+                    previous.timecode.auto_detect_frame_rate,
+                );
+            }
+            None => {
+                assert!(crate::settings::save_external_sync(
+                    &crate::settings::default_external_sync_settings()
+                ));
+                set_sync_fps_value(30, true);
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_stored_external_sync_restores_paint_and_first_press_preserves() {
+        use hirari_core_bridge::sync_transport::{
+            SyncProtocol, SyncSource, TimecodeLockPreferences,
+        };
+        let previous = crate::settings::load_external_sync();
+        // Seed a disabled stored block (MTC on MIDI port 2, strict
+        // 25 fps): startup must still route it through the engine
+        // so the poll mirrors the stored protocol/source into the
+        // painted cyclers — the first press must not overwrite the
+        // stored choices with the engine defaults.
+        let mut seeded = crate::settings::default_external_sync_settings();
+        seeded.source = SyncSource::MidiPort(2);
+        seeded.protocol = SyncProtocol::Mtc;
+        seeded.enabled = false;
+        seeded.timecode = TimecodeLockPreferences {
+            lock_frames: 3,
+            drop_out_frames: 10,
+            inhibit_restart_ms: 500,
+            auto_detect_frame_rate: false,
+            project_fps: 25,
+        };
+        seeded.mmc_device_id = 9;
+        assert!(crate::settings::save_external_sync(&seeded));
+        set_sync_fps_value(25, false);
+
+        let context = ame_ui::app::StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.workspace_screen.set("PROJECT".to_owned());
+        app.show_genesis.set(false);
+        for _ in 0..25 {
+            app.poll_engine();
+        }
+        assert!(
+            !app.ext_sync_enabled.get(),
+            "stored disabled sync stays disabled at startup"
+        );
+        assert_eq!(
+            app.ext_sync_protocol.get(),
+            1,
+            "stored MTC paints after restart even while disabled"
+        );
+        assert_eq!(
+            app.ext_sync_source.get(),
+            2,
+            "stored MIDI 2 source paints after restart even while disabled"
+        );
+        assert_eq!(sync_fps_value(), (25, false));
+
+        let viewport = ame_ui::app::Viewport {
+            width: 1586,
+            height: 1400,
+        };
+        let mut harness = ame_ui::testing::UiTestHarness::new(app, viewport).unwrap();
+        harness.set_full_bleed(true).unwrap();
+        harness.resize(viewport).unwrap();
+        assert!(
+            harness.find_button("SYNC: MTC").is_some(),
+            "protocol cycler paints the stored MTC choice"
+        );
+        assert!(
+            harness.find_button("SRC: MIDI 2").is_some(),
+            "source cycler paints the stored MIDI 2 choice"
+        );
+        assert!(
+            harness.find_button("FPS: 25").is_some(),
+            "FPS cycler paints the stored strict rate"
+        );
+
+        // First press (enable): the stored protocol/source/fps/MMC
+        // id must survive, only `enabled` flips.
+        let toggle = harness
+            .find_button("EXTERNAL SYNC")
+            .expect("sync toggle paints");
+        assert!(harness.click_button(toggle).unwrap());
+        let stored = crate::settings::load_external_sync().expect("enable persists");
+        assert!(stored.enabled, "first press enables sync");
+        assert_eq!(
+            stored.protocol,
+            SyncProtocol::Mtc,
+            "first press preserves the stored protocol"
+        );
+        assert_eq!(
+            stored.source,
+            SyncSource::MidiPort(2),
+            "first press preserves the stored source"
+        );
+        assert_eq!(stored.timecode.project_fps, 25);
+        assert!(!stored.timecode.auto_detect_frame_rate);
+        assert_eq!(stored.mmc_device_id, 9, "stored MMC id preserved");
+
+        // Restore the previously stored block (or the disabled
+        // defaults when none was valid), mirroring the enabled
+        // restore test above.
         match &previous {
             Some(previous) => {
                 assert!(crate::settings::save_external_sync(previous));
