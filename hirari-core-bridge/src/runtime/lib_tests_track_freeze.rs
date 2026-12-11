@@ -1118,6 +1118,115 @@ fn freezing_a_sidechain_source_fed_by_a_send_stages_the_routed_content() {
 }
 
 #[test]
+fn freezing_a_send_fed_sidechain_source_applies_the_live_send_pdc_delay() {
+    // Feeder -(pre-fader send, live PDC delay D)-> S(bus, silent own signal)
+    // -(detector)-> T. Live, the send tap reaches S delayed by D, so the
+    // staged detector envelope must lag the feeder's pulses by exactly D.
+    // The freeze-local kernel seeded from the live link reproduces that
+    // shift against a zero-delay control freeze, and the live kernel state
+    // stays byte-identical across both freezes (freeze never advances it).
+    let mut fixture = TrackFreezeEngine::new();
+    let feeder = fixture.engine().add_track(0);
+    let source = fixture.engine().add_track(3);
+    fixture.track = fixture.engine().add_track(0);
+    let target = fixture.track;
+    let rate = fixture.engine().get_sample_rate() as u32;
+    assert!(rate > 0);
+    let pulses = fixture.artifact("pdc-send-pulses");
+    write_pulse_wav(&pulses, rate, 8192, &[(2048, 4096, 0.9)]);
+    assert!(fixture.engine().add_region(feeder, pulses.to_str().unwrap(), 0.0));
+    let program = fixture.artifact("pdc-send-program");
+    write_pulse_wav(&program, rate, 8192, &[(0, 8192, 0.5)]);
+    assert!(fixture.engine().add_region(target, program.to_str().unwrap(), 0.0));
+    assert!(
+        fixture.engine().set_send_route(feeder, source, 1.0, true, true),
+        "pre-fader send into the bus source"
+    );
+    assert!(fixture.engine().set_sidechain_link(source, target, 0, 1, true));
+    assert!(fixture.engine().has_sidechain_link(source, target, 0));
+
+    let gate = fixture.engine().get_core().handle(crate::engine_session::H_SIDECHAIN_ENGINE);
+    let routing = fixture.engine().get_core().handle(crate::engine_session::H_ROUTING);
+    const DELAY: usize = 300;
+    assert!(unsafe {
+        crate::routing_engine_core::hirari_routing_engine_set_send_pdc(
+            routing,
+            feeder,
+            source,
+            DELAY as u32,
+        )
+    });
+    let live_before = unsafe {
+        crate::routing_engine_core::hirari_routing_engine_send_pdc_snapshot(
+            routing, feeder, source,
+        )
+    }
+    .expect("live send kernel slot");
+    assert_eq!(live_before.requested, DELAY as u32);
+
+    let collect_envelope = |fixture: &TrackFreezeEngine| -> Vec<f32> {
+        let mut envelope = Vec::with_capacity(8192);
+        for end in (1024..=8192u64).step_by(1024) {
+            if fixture.is_frozen() {
+                assert!(unsafe {
+                    crate::track_freeze_host::hirari_track_unfreeze(fixture.host(), target)
+                });
+            }
+            assert!(freeze(fixture.host(), target, end, rate), "freeze to {end}");
+            envelope.extend(staged_sidechain_tap(gate, target));
+        }
+        assert_eq!(envelope.len(), 8192);
+        envelope
+    };
+
+    let delayed = collect_envelope(&fixture);
+    let live_after = unsafe {
+        crate::routing_engine_core::hirari_routing_engine_send_pdc_snapshot(
+            routing, feeder, source,
+        )
+    }
+    .expect("live send kernel slot");
+    assert_eq!(
+        live_before, live_after,
+        "freeze must not advance or mutate the live send-PDC history"
+    );
+
+    // Zero-delay control: same graph, PDC request zeroed (slot retained).
+    assert!(unsafe {
+        crate::routing_engine_core::hirari_routing_engine_set_send_pdc(
+            routing, feeder, source, 0,
+        )
+    });
+    let control = collect_envelope(&fixture);
+
+    // The delayed envelope is the control envelope shifted by exactly D:
+    // silence through the pulse start plus D, then sample-equal content.
+    assert!(
+        delayed[..2048 + DELAY].iter().all(|sample| *sample == 0.0),
+        "no staged signal may arrive before the compensated delay"
+    );
+    assert!(
+        control[..2048].iter().all(|sample| *sample == 0.0),
+        "control stages the pulse at its undelayed position"
+    );
+    for t in DELAY..8192 {
+        assert!(
+            (delayed[t] - control[t - DELAY]).abs() <= 1.0e-6,
+            "envelope at {t} must equal the control shifted by {DELAY}: {} vs {}",
+            delayed[t],
+            control[t - DELAY]
+        );
+    }
+    let mean_abs = |window: &[f32]| {
+        window.iter().map(|sample| sample.abs()).sum::<f32>() / window.len() as f32
+    };
+    assert!(
+        mean_abs(&delayed[2048 + DELAY..4096 + DELAY]) > 0.5,
+        "the compensated pulse must stage inside its shifted window"
+    );
+}
+
+#[test]
 fn freezing_a_sidechain_source_fed_by_a_route_stages_the_routed_content() {
     // A -(normal route)-> S(silent own signal) -(detector)-> T: the route
     // contribution (A's post-fader work at the route gain) is accumulated

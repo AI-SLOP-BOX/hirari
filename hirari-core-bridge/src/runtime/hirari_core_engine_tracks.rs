@@ -1,3 +1,54 @@
+/// Runs one synchronous freeze edit under the same non-blocking format
+/// exclusion the boolean `edit_with_freeze_history` wrapper used, but
+/// returns the honest outcome: a busy format lock means the edit never
+/// applied (`Rejected`), while `AppliedUnrecorded` (history record and
+/// rollback both failed) must not be collapsed into a plain failure by
+/// synchronous callers — the track stands in its post-edit state.
+fn edit_with_freeze_history_sync(
+    engine: &crate::HirariUnifiedEngine,
+    track_id: u32,
+    freezing: bool,
+    edit: impl FnOnce() -> bool,
+) -> crate::track_freeze_host::FreezeEditOutcome {
+    let Some(_format) = engine.freeze_format.try_lock() else {
+        return crate::track_freeze_host::FreezeEditOutcome::Rejected;
+    };
+    crate::track_freeze_host::edit_with_freeze_history_at_current_format(
+        engine, track_id, freezing, edit,
+    )
+}
+
+/// Routes a synchronous cache freeze outcome to its caller result. Only
+/// `Rejected` (nothing applied) removes the artifact directory and
+/// bails; `AppliedUnrecorded` is a success with a warning — the freeze
+/// stands published without an undo entry and the artifact in
+/// `directory` IS the freeze, so it is retained (removing it would
+/// silently fail on the non-empty directory anyway) and the caller
+/// never hears that a frozen track failed to freeze. The host has
+/// already set `freeze_history_rejected` for the UI poll; the warning
+/// log carries the same message the batch worker reports.
+fn finish_freeze_with_cache(
+    outcome: crate::track_freeze_host::FreezeEditOutcome,
+    track_id: u32,
+    directory: &std::path::Path,
+) -> anyhow::Result<()> {
+    use crate::track_freeze_host::FreezeEditOutcome;
+    match outcome {
+        FreezeEditOutcome::Recorded => Ok(()),
+        FreezeEditOutcome::AppliedUnrecorded => {
+            log::warn!(
+                "{}",
+                crate::track_freeze_host::freeze_applied_unrecorded_message(track_id, 0, 1)
+            );
+            Ok(())
+        }
+        FreezeEditOutcome::Rejected => {
+            let _ = std::fs::remove_dir(directory);
+            anyhow::bail!("The engine could not freeze this track");
+        }
+    }
+}
+
 /// Named diagnostic for a track add refused at the publication cap
 /// (`MAX_ACTIVE_TRACKS`): tracks beyond the cap exist in the graph but
 /// publication never reaches them, so they would never sound. Pure in
@@ -290,11 +341,26 @@ impl HirariCore {
     }
 
     pub fn unfreeze_track(&self, track_id: u32) -> bool {
-        self.engine_opt().is_some_and(|engine| {
-            crate::track_freeze_host::edit_with_freeze_history(engine.get_core(), track_id, false, || {
-                engine.unfreeze_track(track_id)
-            })
-        })
+        let Some(engine) = self.engine_opt() else {
+            return false;
+        };
+        match edit_with_freeze_history_sync(engine.get_core(), track_id, false, || {
+            engine.unfreeze_track(track_id)
+        }) {
+            // The edit stands unfrozen without an undo entry (the host
+            // has set `freeze_history_rejected` for the UI poll):
+            // reporting failure here would claim the track is still
+            // frozen when it is not.
+            crate::track_freeze_host::FreezeEditOutcome::AppliedUnrecorded => {
+                log::warn!(
+                    "Track {track_id} was unfrozen but its unfreeze history could not be \
+                     recorded; it can be frozen individually"
+                );
+                true
+            }
+            crate::track_freeze_host::FreezeEditOutcome::Recorded => true,
+            crate::track_freeze_host::FreezeEditOutcome::Rejected => false,
+        }
     }
 
     pub fn is_track_frozen(&self, track_id: u32) -> bool {
@@ -314,24 +380,23 @@ impl HirariCore {
             .ok_or_else(|| anyhow::anyhow!("Audio engine is unavailable"))?;
         let directory = Self::create_render_in_place_directory(project_path)?;
         let path = directory.join("Freeze.wav");
-        let accepted = path.to_str().is_some_and(|path| {
-            crate::track_freeze_host::edit_with_freeze_history(engine.get_core(), track_id, true, || unsafe {
-                crate::track_freeze_host::freeze_project_end_to_file(
-                    engine.get_core().host(),
-                    track_id,
-                    engine.get_sample_rate().round() as u32,
-                    crate::track_freeze_host::FREEZE_TAIL_SECONDS,
-                    path,
-                    false,
-                    None,
-                )
-            })
-        });
-        if !accepted {
-            let _ = std::fs::remove_dir(&directory);
-            anyhow::bail!("The engine could not freeze this track");
-        }
-        Ok(())
+        let outcome = path.to_str().map_or(
+            crate::track_freeze_host::FreezeEditOutcome::Rejected,
+            |path| {
+                edit_with_freeze_history_sync(engine.get_core(), track_id, true, || unsafe {
+                    crate::track_freeze_host::freeze_project_end_to_file(
+                        engine.get_core().host(),
+                        track_id,
+                        engine.get_sample_rate().round() as u32,
+                        crate::track_freeze_host::FREEZE_TAIL_SECONDS,
+                        path,
+                        false,
+                        None,
+                    )
+                })
+            },
+        );
+        finish_freeze_with_cache(outcome, track_id, &directory)
     }
 
     pub fn freeze_track_to_file_diagnostic_json(
@@ -347,11 +412,11 @@ impl HirariCore {
         if path.trim().is_empty() || total_samples == 0 || sample_rate == 0 {
             return serde_json::json!({"ok": false, "code": "invalid_freeze_request", "retryable": false}).to_string();
         }
-        if crate::track_freeze_host::edit_with_freeze_history(engine.get_core(), track_id, true, || {
+        match edit_with_freeze_history_sync(engine.get_core(), track_id, true, || {
             engine.get_sample_rate().round() as u32 == sample_rate
                 && engine.freeze_track_to_file(track_id, path, total_samples, sample_rate)
         }) {
-            return serde_json::json!({
+            crate::track_freeze_host::FreezeEditOutcome::Recorded => serde_json::json!({
                 "ok": true,
                 "operation": "freeze_track",
                 "track_id": track_id,
@@ -361,9 +426,30 @@ impl HirariCore {
                 "audio_generation": engine.get_audio_config_generation(),
                 "frozen": true,
             })
-            .to_string();
+            .to_string(),
+            // The freeze stands published without an undo entry (the
+            // host has set `freeze_history_rejected` for the UI poll):
+            // success, but flagged so callers do not assume undoable.
+            crate::track_freeze_host::FreezeEditOutcome::AppliedUnrecorded => {
+                log::warn!(
+                    "{}",
+                    crate::track_freeze_host::freeze_applied_unrecorded_message(track_id, 0, 1)
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "freeze_track",
+                    "track_id": track_id,
+                    "path": path,
+                    "total_samples": total_samples,
+                    "sample_rate": sample_rate,
+                    "audio_generation": engine.get_audio_config_generation(),
+                    "frozen": true,
+                    "freeze_history_recorded": false,
+                })
+                .to_string()
+            }
+            crate::track_freeze_host::FreezeEditOutcome::Rejected => serde_json::json!({"ok": false, "code": "freeze_track_file_rejected", "track_id": track_id, "retryable": true}).to_string(),
         }
-        serde_json::json!({"ok": false, "code": "freeze_track_file_rejected", "track_id": track_id, "retryable": true}).to_string()
     }
 
     pub fn unfreeze_track_diagnostic_json(&self, track_id: u32) -> String {
@@ -925,6 +1011,16 @@ impl HirariCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         redo.clear();
         let mut history = self
+            .marker_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        history.clear();
+        let mut redo = self
+            .marker_redo_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        redo.clear();
+        let mut history = self
             .comping_history
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1295,5 +1391,202 @@ mod new_project_poison_recovery_tests {
                 .session(3, 4),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod sync_freeze_outcome_tests {
+    use super::finish_freeze_with_cache;
+    use crate::track_freeze_host::FreezeEditOutcome;
+
+    fn unique_parent(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let parent = std::env::temp_dir().join(format!(
+            "hirari-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&parent).expect("test parent must be creatable");
+        parent
+    }
+
+    fn freeze_artifacts(parent: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let rendered = parent.join("Rendered Audio");
+        let Ok(entries) = std::fs::read_dir(&rendered) else {
+            return Vec::new();
+        };
+        let mut artifacts = Vec::new();
+        for entry in entries.flatten() {
+            let artifact = entry.path().join("Freeze.wav");
+            if artifact.is_file() {
+                artifacts.push(artifact);
+            }
+        }
+        artifacts.sort();
+        artifacts
+    }
+
+    fn seeded_core() -> (crate::HirariCore, u32, std::path::PathBuf) {
+        let core = crate::HirariCore::new_offline().expect("offline core must initialize");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        core.set_midi_note(track, 69, 100, 0, 4096);
+        let parent = unique_parent("sync-freeze-outcome");
+        (core, track, parent)
+    }
+
+    #[test]
+    fn freeze_with_cache_applied_unrecorded_is_ok_and_keeps_artifact() {
+        // A checked undo replay is the only in-process record-failure
+        // seam (`checked_replay_active`), and replay holds the MIDI
+        // edit gate that freeze publication must lock — staging a
+        // freeze inside replay deadlocks on the same thread, and on
+        // another thread the flag clears before the gate releases, so
+        // the freeze records normally. The unfreeze mirror below
+        // stages the same double failure end-to-end (unfreeze needs
+        // no gate); this pins the freeze-side routing branch itself:
+        // AppliedUnrecorded is Ok with the artifact retained, never
+        // the old remove-dir-and-bail applied to a frozen track.
+        let parent = unique_parent("freeze-outcome-routing");
+        let seeded_dir = |name: &str| {
+            let directory = parent.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("Freeze.wav"), b"frozen").unwrap();
+            directory
+        };
+
+        let applied = seeded_dir("applied-unrecorded");
+        finish_freeze_with_cache(FreezeEditOutcome::AppliedUnrecorded, 7, &applied)
+            .expect("applied-unrecorded freeze must report success, not bail");
+        assert!(
+            applied.join("Freeze.wav").is_file(),
+            "the artifact directory IS the freeze and must be retained"
+        );
+
+        let recorded = seeded_dir("recorded");
+        finish_freeze_with_cache(FreezeEditOutcome::Recorded, 7, &recorded)
+            .expect("recorded freeze must succeed");
+        assert!(recorded.join("Freeze.wav").is_file());
+
+        // A rejected freeze owns an empty directory (the freeze host
+        // removes its artifact file on failure), which is exactly
+        // what the best-effort remove_dir can clean up.
+        let rejected = parent.join("rejected");
+        std::fs::create_dir_all(&rejected).unwrap();
+        let error = finish_freeze_with_cache(FreezeEditOutcome::Rejected, 7, &rejected)
+            .expect_err("rejected freeze must bail");
+        assert_eq!(error.to_string(), "The engine could not freeze this track");
+        assert!(
+            !rejected.exists(),
+            "only a rejected freeze removes its empty artifact directory"
+        );
+
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn sync_freeze_with_cache_recorded_and_rejected_paths_unchanged() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let (core, track, parent) = seeded_core();
+        let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+        let depth = core.undo_depth();
+
+        core.freeze_track_with_cache(track, Some(&project))
+            .expect("recorded sync freeze must succeed");
+        assert!(core.is_track_frozen(track));
+        assert!(!core.take_freeze_history_rejection());
+        assert_eq!(core.undo_depth(), depth + 1, "one Freeze Track entry");
+        let artifacts = freeze_artifacts(&parent);
+        assert_eq!(artifacts.len(), 1, "exactly one cache artifact");
+        assert!(
+            std::fs::metadata(&artifacts[0]).unwrap().len() > 0,
+            "the freeze artifact must be a real render"
+        );
+
+        // Rejected (unknown track surfaces before any edit applies):
+        // the historical bail, and the just-created empty directory is
+        // removed instead of stranding a render-* folder per failure.
+        let error = core
+            .freeze_track_with_cache(9_999, Some(&project))
+            .expect_err("unknown track must bail");
+        assert_eq!(error.to_string(), "The engine could not freeze this track");
+        assert_eq!(
+            freeze_artifacts(&parent).len(),
+            1,
+            "rejected freeze leaves no new artifact behind"
+        );
+
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn sync_unfreeze_applied_unrecorded_reports_success_and_sets_rejection_flag() {
+        let _guard = crate::tests::native_engine_test_guard();
+        let (core, track, parent) = seeded_core();
+        let project = parent.join("Session.hirari").to_string_lossy().into_owned();
+        core.freeze_track_with_cache(track, Some(&project))
+            .expect("recorded sync freeze must succeed");
+        assert!(core.is_track_frozen(track));
+        assert!(!core.take_freeze_history_rejection(), "clear baseline flag");
+
+        // Rollback-failure seam: with the cache file gone, restoring
+        // the pre-unfreeze state fails its cache-current check.
+        let artifacts = freeze_artifacts(&parent);
+        assert_eq!(artifacts.len(), 1);
+        std::fs::remove_file(&artifacts[0]).unwrap();
+
+        // Record-failure seam: a checked undo replay owns
+        // `checked_replay_active`, so history recording refuses while
+        // the probe callback below performs the nested sync unfreeze.
+        // Unfreeze publication needs no MIDI gate, so — unlike a
+        // freeze — it can run inside the replay without deadlocking.
+        let nested = std::sync::Arc::new(std::sync::Mutex::new(None::<bool>));
+        let probe_result = std::sync::Arc::clone(&nested);
+        let core_addr = &core as *const crate::HirariCore as usize;
+        let depth_before_probe = core.undo_depth();
+        let registered = {
+            let engine = core.engine_opt().unwrap().get_core();
+            let undo_state = engine.handle(crate::engine_session::H_UNDO);
+            crate::undo_transaction::record_checked_action(
+                undo_state,
+                "Sync unfreeze outcome probe",
+                move || {
+                    // SAFETY: the probe runs synchronously inside
+                    // `core.undo()` below, while `core` is alive and
+                    // unmoved in this scope; only its address crosses.
+                    let core_ref =
+                        unsafe { &*(core_addr as *const crate::HirariCore) };
+                    let unfrozen = core_ref.unfreeze_track(track);
+                    *probe_result.lock().unwrap() = Some(unfrozen);
+                    unfrozen
+                },
+                || true,
+            )
+        };
+        assert!(registered, "probe entry must record outside replay");
+        assert_eq!(core.undo_depth(), depth_before_probe + 1);
+
+        core.undo();
+
+        assert_eq!(
+            *nested.lock().unwrap(),
+            Some(true),
+            "applied-unrecorded unfreeze must report success, not failure"
+        );
+        assert!(!core.is_track_frozen(track), "the track stands unfrozen");
+        assert!(
+            core.take_freeze_history_rejection(),
+            "rejection flag surfaces the divergence to the UI poll"
+        );
+        assert!(!core.take_freeze_history_rejection());
+        assert_eq!(
+            core.undo_depth(),
+            depth_before_probe,
+            "the nested unfreeze recorded no undo entry"
+        );
+
+        std::fs::remove_dir_all(&parent).unwrap();
     }
 }

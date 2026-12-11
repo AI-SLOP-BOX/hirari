@@ -659,6 +659,30 @@ pub unsafe extern "C" fn hirari_routing_engine_set_send_pdc(
     }
 }
 
+/// Point-in-time copy of one send link's PDC kernel, or `None` when the
+/// link has no slot (live fanout falls back uncompensated). The freeze
+/// render reads `requested` from this to seed its freeze-local kernels;
+/// tests compare snapshots around a freeze to prove live histories are
+/// byte-identical afterwards.
+///
+/// # Safety
+/// `state` must be a live routing engine. The copy is quiescent only when
+/// the caller excludes live processing (the freeze pin drains the callback).
+pub(crate) unsafe fn hirari_routing_engine_send_pdc_snapshot(
+    state: *mut c_void,
+    source: u32,
+    destination: u32,
+) -> Option<crate::routing_graph_pdc::SendPdcKernelSnapshot> {
+    let core = (unsafe { engine(state) })?;
+    unsafe {
+        crate::send_pdc_manager::hirari_send_pdc_manager_snapshot(
+            core.send_pdc,
+            source,
+            destination,
+        )
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hirari_routing_engine_enter_send_pdc_read(state: *mut c_void) {
     if let Some(core) = unsafe { engine(state) } {

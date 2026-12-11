@@ -104,6 +104,322 @@ pub(in crate::ameui) fn toggle_ghost_notes() -> bool {
     })
 }
 
+/// Default piano-roll window span in beats when follow/manual engages
+/// a window (the notation default span in `draw_notation.rs`).
+pub(in crate::ameui) const PIANO_WINDOW_BEATS: f64 = 64.0;
+
+/// Selectable piano window spans, in beats (the notation spans): the
+/// header ZOOM cycler steps 32 -> 64 -> 128 -> 32. The effective span
+/// is the selected span clamped to the timeline length, so a timeline
+/// shorter than the span still fits entirely (window start 0).
+const PIANO_WINDOW_SPANS: [f64; 3] = [32.0, 64.0, 128.0];
+
+/// The nearest selectable span to `beats` (ties keep the smaller span;
+/// non-finite falls back to the 64-beat default). Mirrors
+/// `sanitize_notation_window_beats`.
+fn sanitize_piano_window_beats(beats: f64) -> f64 {
+    if !beats.is_finite() {
+        return PIANO_WINDOW_BEATS;
+    }
+    let mut best = PIANO_WINDOW_SPANS[0];
+    for span in &PIANO_WINDOW_SPANS[1..] {
+        if (span - beats).abs() < (best - beats).abs() {
+            best = *span;
+        }
+    }
+    best
+}
+
+/// Next selectable span after `current` (sanitized first), wrapping
+/// 128 back to 32 (the header zoom cycler's step).
+fn cycle_piano_window_beats(current: f64) -> f64 {
+    let current = sanitize_piano_window_beats(current);
+    let index = PIANO_WINDOW_SPANS
+        .iter()
+        .position(|span| *span == current)
+        .unwrap_or(1);
+    PIANO_WINDOW_SPANS[(index + 1) % PIANO_WINDOW_SPANS.len()]
+}
+
+/// A window start sanitized to a finite, non-negative beat, falling
+/// back to `fallback` (itself sanitized, then 0.0) when `start` is not
+/// finite. Mirrors `sanitize_notation_start`.
+fn sanitize_piano_start(start: f64, fallback: f64) -> f64 {
+    if start.is_finite() {
+        start.max(0.0)
+    } else if fallback.is_finite() {
+        fallback.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Bar start at-or-before `playhead`, from the meter-aware
+/// `measure_starts` the barlines already paint from, extrapolating the
+/// last supplied bar length (4/4 when unknown) past the list. Mirrors
+/// `bar_start_at_or_before` in `draw_notation.rs` (kept piano-local
+/// here so the notation painter stays untouched).
+fn piano_bar_start_at_or_before(playhead: f64, measure_starts: &[MeasureStart]) -> f64 {
+    let playhead = playhead.max(0.0);
+    let mut beats: Vec<f64> = measure_starts
+        .iter()
+        .map(|measure| f64::from(measure.beat))
+        .filter(|beat| beat.is_finite() && *beat >= 0.0)
+        .collect();
+    beats.sort_by(f64::total_cmp);
+    beats.dedup_by(|a, b| (*a - *b).abs() < 1.0e-6);
+    if beats.is_empty() {
+        return (playhead / 4.0).floor() * 4.0;
+    }
+    match beats.iter().rposition(|beat| *beat <= playhead + 1.0e-6) {
+        None => 0.0,
+        Some(index) if index + 1 < beats.len() => beats[index],
+        Some(index) => {
+            let start = beats[index];
+            if playhead < start {
+                return start;
+            }
+            let bar_len = if index > 0 {
+                start - beats[index - 1]
+            } else {
+                4.0
+            };
+            if !(bar_len > 0.0) || !bar_len.is_finite() {
+                return start;
+            }
+            start + ((playhead - start) / bar_len).floor() * bar_len
+        }
+    }
+}
+
+/// Session piano-roll window state, mirroring `NotationViewState` in
+/// `draw_notation.rs` (thread-local beside the ghost-notes toggle above:
+/// the header press closures in `view.rs` cannot borrow the app, so the
+/// state they drive is reached through the free functions below; the
+/// paint and the scene-revision query read it back on the UI thread).
+/// No prefs persistence, exactly like the notation view: a relaunch
+/// starts fit-to-timeline with follow off again.
+///
+/// One deliberate default differs from notation: notation defaults to
+/// follow ON because its windowed span was always its only mode, while
+/// the piano roll's only historical mode is fit-to-entire-timeline —
+/// so piano defaults to follow OFF with no manual override, which
+/// resolves to that same fit-all view (start 0, span = timeline)
+/// byte-identically. Toggling FOLLOW on engages the windowed mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::ameui) struct PianoViewState {
+    /// Follow-playhead is on: the paint resolves the window through
+    /// the hysteresis even if a stale manual override is stashed.
+    pub(in crate::ameui) follow: bool,
+    /// Explicit window-start override set by a manual scroll (or by
+    /// switching follow off, which freezes the then-current window).
+    /// Cleared when follow is re-engaged.
+    pub(in crate::ameui) manual_start: Option<f64>,
+    /// Selected window span in beats (see [`PIANO_WINDOW_SPANS`]).
+    pub(in crate::ameui) window_beats: f64,
+    /// Last painted window start (the hysteresis base a resumed follow
+    /// starts from, and what a follow-off toggle freezes). Updated by
+    /// the paint's resolve on every frame.
+    pub(in crate::ameui) last_start: f64,
+}
+
+impl Default for PianoViewState {
+    fn default() -> Self {
+        Self {
+            follow: false,
+            manual_start: None,
+            window_beats: PIANO_WINDOW_BEATS,
+            last_start: 0.0,
+        }
+    }
+}
+
+thread_local! {
+    static PIANO_VIEW: std::cell::RefCell<PianoViewState> = const {
+        std::cell::RefCell::new(PianoViewState {
+            follow: false,
+            manual_start: None,
+            window_beats: PIANO_WINDOW_BEATS,
+            last_start: 0.0,
+        })
+    };
+}
+
+/// Snapshot of the session piano view state (the header row reads it
+/// to label its FOLLOW/zoom controls; the paint resolves through it
+/// every frame).
+pub(in crate::ameui) fn piano_view_snapshot() -> PianoViewState {
+    PIANO_VIEW.with(|cell| *cell.borrow())
+}
+
+/// The window the paint shows for `view`: `(start, span)` in beats.
+/// Resolution mirrors `resolve_notation_window_start`:
+///
+/// * follow off and a manual override stashed: the manual window wins
+///   wherever the playhead sits (inspecting a distant section while
+///   playback sits elsewhere is the point);
+/// * follow off and no override (the initial state): fit-to-timeline,
+///   start 0 with the whole timeline as the span — the historical
+///   piano view, so follow-off-by-default changes nothing;
+/// * follow on: hysteresis — while the playhead is inside
+///   `[last_start, last_start + span)` the start is returned unchanged
+///   (no jitter under playback), and only when the playhead leaves
+///   the window on either side does it snap to the bar start
+///   at-or-before the playhead. This is the notation page-flip (full
+///   exit, not an 80% trigger and not continuous smooth scroll), and
+///   it runs whether or not transport is playing, again like
+///   notation: seeking while paused follows too, and a manual scroll
+///   is the way to park the view away from the playhead.
+///
+/// The effective span is the selected span clamped to a non-empty
+/// timeline, so a timeline at or under the selected span always fits
+/// (start 0) and the playhead can never be paged past the end.
+fn resolve_piano_window(
+    playhead: f64,
+    measure_starts: &[MeasureStart],
+    timeline_end_beats: f64,
+    view: PianoViewState,
+) -> (f64, f64) {
+    let timeline = if timeline_end_beats.is_finite() {
+        timeline_end_beats.max(1.0)
+    } else {
+        1.0
+    };
+    if !view.follow && view.manual_start.is_none() {
+        return (0.0, timeline);
+    }
+    let span = sanitize_piano_window_beats(view.window_beats).min(timeline);
+    if span >= timeline {
+        return (0.0, timeline);
+    }
+    if !view.follow {
+        if let Some(manual_start) = view.manual_start {
+            let start = sanitize_piano_start(manual_start, view.last_start);
+            return (start, span);
+        }
+        return (0.0, timeline);
+    }
+    let current_start = sanitize_piano_start(view.last_start, 0.0);
+    if !playhead.is_finite() {
+        return (current_start, span);
+    }
+    let playhead = playhead.max(0.0);
+    if playhead >= current_start && playhead < current_start + span {
+        return (current_start, span);
+    }
+    (piano_bar_start_at_or_before(playhead, measure_starts), span)
+}
+
+/// Resolve the window for this paint and remember its start as the
+/// hysteresis base (`last_start`) for the next frame / a follow-off
+/// freeze. The paint is the only caller (and writer of `last_start`).
+fn piano_resolve_and_remember(
+    playhead: f64,
+    measure_starts: &[MeasureStart],
+    timeline_end_beats: f64,
+) -> (f64, f64) {
+    let view = piano_view_snapshot();
+    let (start, span) = resolve_piano_window(playhead, measure_starts, timeline_end_beats, view);
+    PIANO_VIEW.with(|cell| cell.borrow_mut().last_start = start);
+    (start, span)
+}
+
+/// The window start currently in effect: the manual override while
+/// follow is off, else the last painted window start. The header uses
+/// it to disable scroll-left at beat 0.
+pub(in crate::ameui) fn piano_resolved_window_start() -> f64 {
+    let view = piano_view_snapshot();
+    if !view.follow {
+        if let Some(manual_start) = view.manual_start {
+            return sanitize_piano_start(manual_start, view.last_start);
+        }
+    }
+    sanitize_piano_start(view.last_start, 0.0)
+}
+
+/// Re-engage or break follow-playhead. Turning follow on clears the
+/// manual override (the next paint hysteresis-resolves from the last
+/// painted window, so a playhead still inside the manual window keeps
+/// it); turning it off freezes the currently painted window as the
+/// override, so the view does not jump at the moment of the toggle.
+/// Mirrors `notation_view_set_follow`; returns the new state.
+pub(in crate::ameui) fn piano_view_set_follow(follow: bool) -> PianoViewState {
+    let frozen_start = piano_resolved_window_start();
+    PIANO_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        if follow {
+            view.follow = true;
+            view.manual_start = None;
+        } else {
+            if view.follow {
+                view.manual_start = Some(sanitize_piano_start(frozen_start, 0.0));
+            }
+            view.follow = false;
+        }
+        *view
+    })
+}
+
+/// Toggle follow-playhead (the header FOLLOW button); returns the new
+/// follow value.
+pub(in crate::ameui) fn piano_view_toggle_follow() -> bool {
+    let follow = !piano_view_snapshot().follow;
+    piano_view_set_follow(follow).follow
+}
+
+/// Scroll the window by `delta_beats` (the header ◀ ▶ buttons pass
+/// ∓16): sets an explicit manual override from the currently resolved
+/// start and breaks follow — mirroring notation, a manual scroll does
+/// not merely pause follow until the playhead exits; follow stays
+/// broken until FOLLOW is toggled back on. The result clamps at beat
+/// 0 and there is no upper clamp (scrolling past the end shows empty
+/// roll until FOLLOW is re-engaged). Returns the new window start.
+pub(in crate::ameui) fn piano_view_scroll_by(delta_beats: f64) -> f64 {
+    let base = piano_resolved_window_start();
+    let new_start = if delta_beats.is_finite() {
+        sanitize_piano_start(base + delta_beats, base)
+    } else {
+        sanitize_piano_start(base, 0.0)
+    };
+    PIANO_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        view.follow = false;
+        view.manual_start = Some(new_start);
+    });
+    new_start
+}
+
+/// Cycle the window span 32 -> 64 -> 128 -> 32 (the header zoom
+/// button); follow/manual state is untouched. Returns the new span.
+pub(in crate::ameui) fn piano_view_cycle_zoom() -> f64 {
+    PIANO_VIEW.with(|cell| {
+        let mut view = cell.borrow_mut();
+        view.window_beats = cycle_piano_window_beats(view.window_beats);
+        view.window_beats
+    })
+}
+
+/// The piano canvas scene revision: the base piano revision folded
+/// with the resolved window start, span and follow flag (the
+/// `notation_scene_revision` fold in `draw_notation.rs`). A header
+/// scroll/zoom/follow press changes no engine or selection state the
+/// poll snapshot diffs — and while paused the playhead does not move
+/// either — so without this fold the canvas would stay stale until
+/// playback next bumped the base revision. The fold is pure (reads
+/// the thread-local, consumes nothing), as `canvas_scene_revision`
+/// requires.
+pub(in crate::ameui) fn piano_scene_revision(piano_revision: u64) -> u64 {
+    let view = piano_view_snapshot();
+    let start_milli = (piano_resolved_window_start() * 1000.0) as u64;
+    let span_milli = (sanitize_piano_window_beats(view.window_beats) * 1000.0) as u64;
+    let follow_bit = u64::from(view.follow);
+    piano_revision
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(span_milli)
+        .wrapping_add(start_milli.wrapping_mul(31))
+        .wrapping_add(follow_bit)
+}
+
 /// Whether `note` draws as a ghost: another track's note, inside the
 /// active track's fitted pitch window (the roll geometry fits the
 /// edited track only, so out-of-window ghosts would paint off-grid),
@@ -807,33 +1123,14 @@ impl HirariAmeApp {
             .collect();
         let timeline_end = self.timeline_end_beats.get();
         self.piano_canvas_height = bounds.height;
-        // The velocity lane owns the bottom strip; note rows fit above it so
-        // the grid and the hit test share one geometry. The lane rect is
-        // the single source of truth: the divider painted below, the
-        // value mappings, and the pointer gate all derive from it.
-        let lane_rect = piano_lane_rect(bounds.height);
-        let geometry = piano_roll_geometry(
-            bounds.width,
-            bounds.height - lane_rect.lane_height,
-            timeline_end,
-            &visible,
-        );
-        self.piano_geometry = geometry;
-        let grid = Stroke::new(1.0);
-        let x_for_beat = |beat: f32| x0 + f64::from(geometry.x_for_beat(beat));
-
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            themed(context.theme().background, 255),
-            None,
-            &Rect::new(x0, y0, x0 + width, y0 + height),
-        );
-        // Bar starts for the in-roll bar ruler below. The refresh cadence
-        // already publishes meter-aware measure starts (numerator/
-        // denominator honoured, numbering continuous); recompute from the
-        // engine's raw signature events only on the first frames before
-        // that state lands, falling back to the arrangement default 4/4.
+        // Bar starts for the in-roll bar ruler below — resolved before
+        // the geometry because the follow window's page-flip snaps to
+        // a bar start (the notation hysteresis in `draw_notation.rs`).
+        // The refresh cadence already publishes meter-aware measure
+        // starts (numerator/denominator honoured, numbering
+        // continuous); recompute from the engine's raw signature
+        // events only on the first frames before that state lands,
+        // falling back to the arrangement default 4/4.
         let bar_starts: Vec<MeasureStart> = {
             let stored = self.measure_starts.get();
             if stored.is_empty() {
@@ -847,18 +1144,58 @@ impl HirariAmeApp {
                 stored
             }
         };
+        // Windowed follow (session view state in `PIANO_VIEW` above):
+        // the resolved `(start, span)` replaces the historical
+        // fit-to-entire-timeline span when follow is on or a manual
+        // override is stashed, and is exactly `(0, timeline)` while
+        // follow is off with no override. The geometry is fitted to
+        // the span, then the shared window-start offset is set so the
+        // pointer handler's hit tests (same stashed geometry) see the
+        // same window the paint shows. `piano_roll_geometry` resets
+        // the offset to 0 on construction, so this order matters.
+        let playhead_beats = self.playhead_beats.get();
+        let (window_start, window_span) =
+            piano_resolve_and_remember(playhead_beats, &bar_starts, f64::from(timeline_end));
+        let window_end = window_start + window_span;
+        // The velocity lane owns the bottom strip; note rows fit above it so
+        // the grid and the hit test share one geometry. The lane rect is
+        // the single source of truth: the divider painted below, the
+        // value mappings, and the pointer gate all derive from it.
+        let lane_rect = piano_lane_rect(bounds.height);
+        let geometry = piano_roll_geometry(
+            bounds.width,
+            bounds.height - lane_rect.lane_height,
+            window_span as f32,
+            &visible,
+        );
+        crate::ui_shared::arrange_model::set_piano_roll_window_start(window_start as f32);
+        self.piano_geometry = geometry;
+        let grid = Stroke::new(1.0);
+        let x_for_beat = |beat: f32| x0 + f64::from(geometry.x_for_beat(beat));
+
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            themed(context.theme().background, 255),
+            None,
+            &Rect::new(x0, y0, x0 + width, y0 + height),
+        );
         let step = arrange_canvas_geometry(bounds.width, bounds.height, timeline_end, 1, 1.0, 0.0)
             .beat_step;
-        let steps = (f64::from(timeline_end) / f64::from(step)).ceil() as u32;
-        for index in 0..=steps {
-            let x = x_for_beat(index as f32 * step);
-            scene.stroke(
-                &grid,
-                Affine::IDENTITY,
-                themed(context.theme().surface_border, 45),
-                None,
-                &Line::new((x, y0), (x, y0 + height)),
-            );
+        let step = f64::from(step);
+        if step > 0.0 {
+            let first_index = (window_start / step).ceil().max(0.0) as u32;
+            let last_index = (window_end / step).ceil().max(0.0) as u32;
+            for index in first_index..=last_index {
+                let x = x_for_beat((index as f64 * step) as f32);
+                scene.stroke(
+                    &grid,
+                    Affine::IDENTITY,
+                    themed(context.theme().surface_border, 45),
+                    None,
+                    &Line::new((x, y0), (x, y0 + height)),
+                );
+            }
         }
         // Bar lines sit above the faint per-beat grid (alpha 45) so the
         // measure structure reads without zooming; the numbers themselves
@@ -915,6 +1252,9 @@ impl HirariAmeApp {
                 let x = x_for_beat(note.start_beat);
                 let note_width =
                     (f64::from(note.length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
+                if x + note_width < x0 || x > x0 + width {
+                    continue;
+                }
                 let y = y0 + f64::from(geometry.y_for_pitch(note.pitch));
                 let row_height = f64::from(geometry.px_per_pitch);
                 scene.fill(
@@ -939,6 +1279,9 @@ impl HirariAmeApp {
         let mut draw_note = |pitch: u8, start_beat: f32, length_beats: f32, velocity: u8| {
             let x = x_for_beat(start_beat);
             let note_width = (f64::from(length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
+            if x + note_width < x0 || x > x0 + width {
+                return;
+            }
             let y = y0 + f64::from(geometry.y_for_pitch(pitch));
             let row_height = f64::from(geometry.px_per_pitch);
             let mut alpha = 90.0 + f64::from(velocity) * 80.0 / 127.0;
@@ -1038,6 +1381,9 @@ impl HirariAmeApp {
             let x = x_for_beat(note.start_beat);
             let note_width =
                 (f64::from(note.length_beats) * f64::from(geometry.px_per_beat)).max(2.0);
+            if x + note_width < x0 || x > x0 + width {
+                continue;
+            }
             let y = y0 + f64::from(geometry.y_for_pitch(note.pitch));
             let row_height = f64::from(geometry.px_per_pitch);
             scene.stroke(
@@ -1093,6 +1439,9 @@ impl HirariAmeApp {
         // either label; the bar gridline still marks the boundary.
         let mut last_bar_right: Option<f64> = None;
         for (beat, number) in piano_bar_labels(&bar_starts, timeline_end, geometry.px_per_beat) {
+            if f64::from(beat) < window_start || f64::from(beat) >= window_end {
+                continue;
+            }
             let text = number.to_string();
             let x = x_for_beat(beat) + 2.0;
             let (text_width, _) = context.measure_text(&text, PIANO_LABEL_FONT_SIZE, &bounds, None);
@@ -1439,7 +1788,11 @@ impl HirariAmeApp {
             );
         }
         let playhead = self.playhead_beats.get();
-        if (0.0..=f64::from(timeline_end)).contains(&playhead) {
+        if playhead.is_finite()
+            && playhead >= window_start
+            && playhead <= window_end
+            && (0.0..=f64::from(timeline_end)).contains(&playhead)
+        {
             let x = x_for_beat(playhead as f32);
             scene.stroke(
                 &Stroke::new(2.0),
@@ -2243,5 +2596,350 @@ mod tests {
             ),
             vec![Some(1)]
         );
+    }
+
+    /// Reset the session piano view thread-local (and the shared
+    /// geometry window offset) so a follow test cannot leak manual
+    /// state into a later test reusing this pool thread.
+    fn reset_piano_view() {
+        PIANO_VIEW.with(|cell| *cell.borrow_mut() = PianoViewState::default());
+        crate::ui_shared::arrange_model::set_piano_roll_window_start(0.0);
+    }
+
+    fn piano_four_four_starts(end: f64) -> Vec<MeasureStart> {
+        (0..)
+            .map(|bar| MeasureStart {
+                beat: (bar as f64 * 4.0) as f32,
+                number: bar + 1,
+            })
+            .take_while(|measure| f64::from(measure.beat) <= end)
+            .collect()
+    }
+
+    fn piano_pointer(phase: CanvasPointerPhase, x: f64, y: f64) -> CanvasPointerEvent {
+        CanvasPointerEvent {
+            phase,
+            kind: ame_ui::app::CanvasPointerKind::Mouse,
+            pointer_id: None,
+            x,
+            y,
+            button: Some(ame_ui::event::PointerButton::Primary),
+            pressure: None,
+            tilt: None,
+            coalesced_samples: Vec::new(),
+            modifiers: Default::default(),
+            click_count: 1,
+            space_pressed: false,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn piano_view_default_is_fit_all_and_static() {
+        reset_piano_view();
+        let view = PianoViewState::default();
+        assert!(
+            !view.follow,
+            "piano defaults to the historical fit-all view"
+        );
+        assert_eq!(view.manual_start, None);
+        assert_eq!(view.window_beats, PIANO_WINDOW_BEATS);
+        // Toggle off = static: with no override the whole timeline is
+        // the window whatever the playhead does, including past the
+        // selected span or back at the start.
+        let starts = piano_four_four_starts(256.0);
+        for playhead in [0.0, 10.0, 63.9, 64.0, 70.0, 200.0, 255.9] {
+            assert_eq!(
+                resolve_piano_window(playhead, &starts, 256.0, view),
+                (0.0, 256.0),
+                "fit-all must not page at playhead {playhead}"
+            );
+        }
+        reset_piano_view();
+    }
+
+    #[test]
+    fn piano_follow_hysteresis_pages_only_when_playhead_exits() {
+        let starts = piano_four_four_starts(256.0);
+        let following = |last_start: f64| PianoViewState {
+            follow: true,
+            manual_start: None,
+            window_beats: 64.0,
+            last_start,
+        };
+        // Inside [start, start + span): unchanged, edges included —
+        // no jitter or re-snap under playback.
+        assert_eq!(
+            resolve_piano_window(10.0, &starts, 256.0, following(0.0)),
+            (0.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(63.9, &starts, 256.0, following(0.0)),
+            (0.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(64.0, &starts, 256.0, following(64.0)),
+            (64.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(127.9, &starts, 256.0, following(64.0)),
+            (64.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(10.0, &starts, 256.0, following(6.0)),
+            (6.0, 64.0)
+        );
+        // Exiting right at the span end pages to the playhead's bar.
+        assert_eq!(
+            resolve_piano_window(64.0, &starts, 256.0, following(0.0)),
+            (64.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(70.0, &starts, 256.0, following(0.0)),
+            (68.0, 64.0)
+        );
+        // Seeking back before the window snaps back the same way.
+        assert_eq!(
+            resolve_piano_window(10.0, &starts, 256.0, following(64.0)),
+            (8.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(0.0, &starts, 256.0, following(64.0)),
+            (0.0, 64.0)
+        );
+        // A non-finite playhead keeps the current window.
+        assert_eq!(
+            resolve_piano_window(f64::NAN, &starts, 256.0, following(64.0)),
+            (64.0, 64.0)
+        );
+        // Past the last supplied bar the snap extrapolates by bar length.
+        assert_eq!(
+            resolve_piano_window(300.0, &starts, 1024.0, following(0.0)),
+            (300.0, 64.0)
+        );
+    }
+
+    #[test]
+    fn piano_follow_short_timeline_always_fits() {
+        let starts = piano_four_four_starts(64.0);
+        // Timeline at/under the selected span: effective span is the
+        // timeline itself, start 0, even at the exact end beat.
+        let following = PianoViewState {
+            follow: true,
+            manual_start: None,
+            window_beats: 64.0,
+            last_start: 0.0,
+        };
+        for playhead in [0.0, 16.0, 31.9, 32.0] {
+            assert_eq!(
+                resolve_piano_window(playhead, &starts, 32.0, following),
+                (0.0, 32.0),
+                "short timeline must fit at playhead {playhead}"
+            );
+        }
+    }
+
+    #[test]
+    fn piano_manual_override_wins_and_follow_reengages() {
+        let starts = piano_four_four_starts(256.0);
+        // Pure resolution: manual wins wherever the playhead sits, a
+        // stashed override is ignored while follow is on, and a
+        // non-finite override falls back to the last painted start.
+        let manual = PianoViewState {
+            follow: false,
+            manual_start: Some(128.0),
+            window_beats: 64.0,
+            last_start: 0.0,
+        };
+        assert_eq!(
+            resolve_piano_window(10.0, &starts, 256.0, manual),
+            (128.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(200.0, &starts, 256.0, manual),
+            (128.0, 64.0)
+        );
+        assert_eq!(
+            resolve_piano_window(f64::NAN, &starts, 256.0, manual),
+            (128.0, 64.0)
+        );
+        let following = PianoViewState {
+            follow: true,
+            last_start: 128.0,
+            ..manual
+        };
+        assert_eq!(
+            resolve_piano_window(10.0, &starts, 256.0, following),
+            (8.0, 64.0),
+            "follow ignores the stale override and snaps to the playhead bar"
+        );
+        let bogus = PianoViewState {
+            manual_start: Some(f64::NAN),
+            ..manual
+        };
+        assert_eq!(
+            resolve_piano_window(10.0, &starts, 256.0, bogus),
+            (0.0, 64.0)
+        );
+
+        // Thread-local ops (exactly what the header closures call): a
+        // manual scroll breaks follow at the scrolled start, FOLLOW
+        // re-engages and clears the override, and breaking follow
+        // freezes the last painted window.
+        reset_piano_view();
+        PIANO_VIEW.with(|cell| cell.borrow_mut().last_start = 64.0);
+        assert_eq!(piano_view_scroll_by(16.0), 80.0);
+        let view = piano_view_snapshot();
+        assert!(!view.follow, "a manual scroll breaks follow");
+        assert_eq!(view.manual_start, Some(80.0));
+        assert_eq!(piano_resolved_window_start(), 80.0);
+        assert!(piano_view_toggle_follow(), "FOLLOW re-engages");
+        let view = piano_view_snapshot();
+        assert!(view.follow);
+        assert_eq!(view.manual_start, None, "follow clears the override");
+        assert!(!piano_view_toggle_follow(), "toggling off breaks follow");
+        assert_eq!(
+            piano_view_snapshot().manual_start,
+            Some(64.0),
+            "breaking follow freezes the last painted window"
+        );
+        reset_piano_view();
+    }
+
+    #[test]
+    fn piano_scroll_clamps_at_zero_and_tolerates_non_finite_deltas() {
+        reset_piano_view();
+        PIANO_VIEW.with(|cell| cell.borrow_mut().last_start = 8.0);
+        assert_eq!(piano_view_scroll_by(-16.0), 0.0, "scroll clamps at beat 0");
+        assert_eq!(
+            piano_view_scroll_by(f64::NAN),
+            0.0,
+            "a non-finite delta keeps the current start"
+        );
+        assert_eq!(piano_view_scroll_by(16.0), 16.0);
+        reset_piano_view();
+    }
+
+    #[test]
+    fn piano_zoom_spans_sanitize_and_cycle() {
+        for span in PIANO_WINDOW_SPANS {
+            assert_eq!(sanitize_piano_window_beats(span), span);
+        }
+        assert_eq!(sanitize_piano_window_beats(f64::NAN), 64.0);
+        assert_eq!(sanitize_piano_window_beats(0.0), 32.0);
+        assert_eq!(sanitize_piano_window_beats(999.0), 128.0);
+        assert_eq!(
+            sanitize_piano_window_beats(48.0),
+            32.0,
+            "ties keep the smaller span"
+        );
+        assert_eq!(cycle_piano_window_beats(32.0), 64.0);
+        assert_eq!(cycle_piano_window_beats(64.0), 128.0);
+        assert_eq!(
+            cycle_piano_window_beats(128.0),
+            32.0,
+            "zoom wraps to the closest span"
+        );
+        assert_eq!(cycle_piano_window_beats(f64::NAN), 128.0);
+
+        // The thread-local cycler only lands on selectable spans and
+        // leaves follow/manual alone.
+        reset_piano_view();
+        assert_eq!(piano_view_cycle_zoom(), 128.0);
+        assert_eq!(piano_view_cycle_zoom(), 32.0);
+        let view = piano_view_snapshot();
+        assert!(!view.follow);
+        assert_eq!(view.manual_start, None);
+        reset_piano_view();
+    }
+
+    #[test]
+    fn piano_window_offset_drives_geometry_and_pointer_add() {
+        reset_piano_view();
+        // 640px over a 32-beat window = 20px/beat. Construction resets
+        // the shared window offset to the historical fit mapping.
+        let notes = piano_notes_at(&[(67u8, 84.0)]);
+        let geometry = piano_roll_geometry(640.0, 160.0, 32.0, &notes);
+        assert_eq!(geometry.px_per_beat, 20.0);
+        assert_eq!(geometry.x_for_beat(84.0), 1680.0);
+        // Window [80, 112): beat 84 paints 80px in and hits back at 84.
+        crate::ui_shared::arrange_model::set_piano_roll_window_start(80.0);
+        assert_eq!(geometry.x_for_beat(80.0), 0.0);
+        assert_eq!(geometry.x_for_beat(84.0), 80.0);
+        assert_eq!(geometry.beat_at_x(80.0), 84.0);
+        assert_eq!(geometry.beat_at_x(160.0), 88.0);
+        // A fresh construction resets the offset again.
+        let refit = piano_roll_geometry(640.0, 160.0, 32.0, &notes);
+        assert_eq!(refit.x_for_beat(84.0), 1680.0);
+
+        // End to end through the real pointer handler: with the
+        // manual window stashed exactly as the paint leaves it, an
+        // empty click at the windowed position for beat 88 adds there,
+        // not at the fit-to-timeline beat.
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        app.show_genesis.set(false);
+        let core = app.core.clone().expect("offline core must exist");
+        let track = core.add_midi_track();
+        assert_ne!(track, 0);
+        let start84 = core.beats_to_samples(84.0);
+        core.set_midi_note(track, 67, 100, start84, core.beats_to_samples(1.0));
+        app.piano_track.set(track);
+        app.refresh_arrange_state(&core);
+        assert_eq!(app.piano_notes.get().len(), 1);
+        std::mem::forget(context);
+
+        let geometry = piano_roll_geometry(640.0, 160.0, 32.0, &app.piano_notes.get());
+        crate::ui_shared::arrange_model::set_piano_roll_window_start(80.0);
+        app.piano_geometry = geometry;
+        app.piano_canvas_height = 200.0;
+        let click_x = f64::from(geometry.x_for_beat(88.0));
+        let click_y = f64::from(geometry.y_for_pitch(67)) + 2.0;
+        assert!(app.on_piano_pointer(piano_pointer(CanvasPointerPhase::Down, click_x, click_y)));
+        assert!(app.on_piano_pointer(piano_pointer(CanvasPointerPhase::Up, click_x, click_y)));
+        let added = parse_midi_notes(&core.midi_notes_json(), |samples| {
+            core.samples_to_beats(samples)
+        })
+        .into_iter()
+        .filter(|note| note.track_id == track && note.pitch == 67)
+        .find(|note| (note.start_beat - 88.0).abs() < 0.001)
+        .expect("windowed click must add the note at beat 88");
+        assert!(
+            (added.start_beat - 88.0).abs() < 0.001,
+            "added note: {added:?}"
+        );
+        reset_piano_view();
+    }
+
+    fn piano_notes_at(specs: &[(u8, f32)]) -> Vec<PianoNote> {
+        specs
+            .iter()
+            .map(|&(pitch, start_beat)| {
+                let mut note = piano_note(1, pitch);
+                note.start_beat = start_beat;
+                note
+            })
+            .collect()
+    }
+
+    #[test]
+    fn piano_scene_revision_folds_the_view_state() {
+        reset_piano_view();
+        PIANO_VIEW.with(|cell| cell.borrow_mut().last_start = 64.0);
+        let followed = piano_scene_revision(7);
+        // Same base revision, zoomed: the revision must move so a
+        // paused canvas repaints.
+        assert_eq!(piano_view_cycle_zoom(), 128.0);
+        assert_ne!(piano_scene_revision(7), followed);
+        // Manual scroll on top: moves again.
+        piano_view_scroll_by(16.0);
+        let manual = piano_scene_revision(7);
+        assert_ne!(manual, followed);
+        // Re-engaging follow moves it once more (follow bit).
+        piano_view_toggle_follow();
+        assert_ne!(piano_scene_revision(7), manual);
+        reset_piano_view();
     }
 }

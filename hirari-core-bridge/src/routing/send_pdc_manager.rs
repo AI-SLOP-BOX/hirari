@@ -232,6 +232,40 @@ pub unsafe extern "C" fn hirari_send_pdc_manager_process(
     }
 }
 
+/// Point-in-time copy of one link's kernel state, or `None` when the link
+/// has no slot (the live fanout then falls back to the uncompensated tap,
+/// and a freeze seeds no freeze-local kernel for it either).
+///
+/// The reader gate is held across the copy so a concurrent retire cannot
+/// reclaim the kernel mid-copy; callers needing a quiescent snapshot (the
+/// freeze render, which runs under the callback-draining pin) get one no
+/// live block can mutate either.
+///
+/// # Safety
+/// `handle` must be a live manager from
+/// [`hirari_send_pdc_manager_create`].
+pub(crate) unsafe fn hirari_send_pdc_manager_snapshot(
+    handle: *mut c_void,
+    source: u32,
+    destination: u32,
+) -> Option<crate::routing_graph_pdc::SendPdcKernelSnapshot> {
+    let manager = (unsafe { manager(handle) })?;
+    if source >= MAX_NODES as u32 || destination >= MAX_NODES as u32 {
+        return None;
+    }
+    manager.readers.fetch_add(1, Ordering::SeqCst);
+    let slot = manager.slots[source as usize][destination as usize].load(Ordering::SeqCst);
+    let snapshot = if slot.is_null() {
+        None
+    } else {
+        unsafe {
+            crate::routing_graph_pdc::send_pdc_kernel_snapshot((*slot).handle as *mut c_void)
+        }
+    };
+    manager.readers.fetch_sub(1, Ordering::SeqCst);
+    snapshot
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +318,54 @@ mod tests {
                 1.0,
             )
         });
+    }
+
+    #[test]
+    fn snapshot_reports_link_params_and_none_without_a_slot() {
+        let state = SendPdcManager::new();
+        let handle = (&state as *const SendPdcManager)
+            .cast_mut()
+            .cast::<c_void>();
+        // No slot yet: the live fanout (and freeze seeding) treat the link
+        // as uncompensated.
+        assert!(unsafe { hirari_send_pdc_manager_snapshot(handle, 3, 7) }.is_none());
+        assert!(unsafe { hirari_send_pdc_manager_snapshot(handle, 3, 128) }.is_none());
+
+        unsafe { hirari_send_pdc_manager_set_delay(handle, 3, 7, 16) };
+        let input_left = [0.25_f32; 4];
+        let input_right = [-0.25_f32; 4];
+        let mut output_left = [0.0_f32; 4];
+        let mut output_right = [0.0_f32; 4];
+        // Additional (manual track) delay 2 rides on top of the requested 16.
+        assert!(unsafe {
+            hirari_send_pdc_manager_process(
+                handle,
+                3,
+                7,
+                input_left.as_ptr(),
+                input_right.as_ptr(),
+                output_left.as_mut_ptr(),
+                output_right.as_mut_ptr(),
+                4,
+                2,
+                1.0,
+            )
+        });
+        let snapshot =
+            unsafe { hirari_send_pdc_manager_snapshot(handle, 3, 7) }.expect("seeded link");
+        assert_eq!(snapshot.requested, 16);
+        assert_eq!(snapshot.active, 18);
+        assert_eq!(snapshot.previous, 0);
+        assert_eq!(snapshot.transition_remaining, 60);
+        assert_eq!(snapshot.write, 4);
+        assert_eq!(snapshot.valid_samples, 4);
+        assert_eq!(&snapshot.left[..4], &input_left);
+        assert_eq!(&snapshot.right[..4], &input_right);
+
+        // Zeroing the request keeps the slot (live process still runs and
+        // transitions to the manual delay alone); snapshot tracks it.
+        unsafe { hirari_send_pdc_manager_set_delay(handle, 3, 7, 0) };
+        let zeroed = unsafe { hirari_send_pdc_manager_snapshot(handle, 3, 7) }.expect("slot kept");
+        assert_eq!(zeroed.requested, 0);
     }
 }

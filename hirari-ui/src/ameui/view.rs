@@ -1508,8 +1508,89 @@ impl HirariAmeApp {
             ]),
             View::canvas("waveform").frame(None, Some(100)),
         ])]);
+        // Piano window controls (notation precedent in `draw_notation.rs`):
+        // manual scroll by 16 beats (breaks FOLLOW), the FOLLOW toggle
+        // and the 32/64/128-beat span cycler. The view state lives in
+        // draw_piano's thread-local stash (the press closures below
+        // cannot borrow the app, so they drive it through those free
+        // functions and capture only the status State for feedback; the
+        // repaint rides `piano_scene_revision`). The row lives here in
+        // the piano card assembly rather than inside the selector card
+        // so the selector stays untouched. Default is fit-to-timeline
+        // (FOLLOW OFF, the historical view); FOLLOW ON pages the
+        // window with the playhead (hysteresis, bar-snapped) exactly
+        // like the notation window below.
+        let piano_window_header = {
+            use crate::ameui::shell::draw_piano::{
+                piano_resolved_window_start, piano_view_cycle_zoom, piano_view_scroll_by,
+                piano_view_snapshot, piano_view_toggle_follow,
+            };
+            let piano_view = piano_view_snapshot();
+            let scroll_left_status = self.status.clone();
+            let scroll_left = ButtonView::new("<")
+                .small()
+                .ghost()
+                .disabled(piano_resolved_window_start() <= 0.0)
+                .tooltip("Scroll piano window left 16 beats (breaks FOLLOW)")
+                .action_id("piano.scroll_left")
+                .on_press(move |_| {
+                    let start = piano_view_scroll_by(-16.0);
+                    scroll_left_status.set(format!("PIANO WINDOW FROM {start:.0} BEATS"));
+                });
+            let scroll_right_status = self.status.clone();
+            let scroll_right = ButtonView::new(">")
+                .small()
+                .ghost()
+                .tooltip("Scroll piano window right 16 beats (breaks FOLLOW)")
+                .action_id("piano.scroll_right")
+                .on_press(move |_| {
+                    let start = piano_view_scroll_by(16.0);
+                    scroll_right_status.set(format!("PIANO WINDOW FROM {start:.0} BEATS"));
+                });
+            let follow_status = self.status.clone();
+            let follow_button = ButtonView::new(if piano_view.follow {
+                "FOLLOW ON"
+            } else {
+                "FOLLOW OFF"
+            })
+            .small()
+            .tooltip("Piano roll window follows the playhead")
+            .action_id("piano.follow_toggle")
+            .on_press(move |_| {
+                let follow = piano_view_toggle_follow();
+                follow_status.set(if follow {
+                    "PIANO FOLLOW ON".to_owned()
+                } else {
+                    "PIANO FOLLOW OFF".to_owned()
+                });
+            });
+            let follow_button: View = if piano_view.follow {
+                follow_button.primary().into()
+            } else {
+                follow_button.secondary().into()
+            };
+            let zoom_status = self.status.clone();
+            let zoom_button = ButtonView::new(format!("ZOOM {:.0}", piano_view.window_beats))
+                .small()
+                .ghost()
+                .tooltip("Piano window span (click to cycle 32 / 64 / 128 beats)")
+                .action_id("piano.zoom_cycle")
+                .on_press(move |_| {
+                    let beats = piano_view_cycle_zoom();
+                    zoom_status.set(format!("PIANO WINDOW {beats:.0} BEATS"));
+                });
+            View::HStack(vec![
+                View::Text("WINDOW".to_owned()),
+                scroll_left.into(),
+                scroll_right.into(),
+                follow_button,
+                zoom_button.into(),
+                View::Spacer,
+            ])
+        };
         let piano_card = View::Card(vec![View::VStack(vec![
             piano_selector,
+            piano_window_header,
             View::canvas("piano").frame(
                 None,
                 Some(if self.compact_layout.get() { 260 } else { 420 }),
@@ -3307,6 +3388,10 @@ impl HirariAmeApp {
         if self.arranger_lane_drag.take().is_some() {
             cancelled = true;
         }
+        if self.marker_chip_drag().is_some() {
+            cancelled = true;
+            self.clear_marker_chip_drag();
+        }
         if self.arrange_marquee.take().is_some() {
             cancelled = true;
         }
@@ -4616,7 +4701,10 @@ impl App for HirariAmeApp {
     /// and its notes (no playhead), so it shares the piano revision —
     /// folded with the notation window state (see
     /// `notation_scene_revision`) so a header scroll/zoom repaints
-    /// even while paused, when no snapshot diff would bump it.
+    /// even while paused, when no snapshot diff would bump it. The
+    /// piano canvas folds its own window state the same way (see
+    /// `piano_scene_revision` in `draw_piano.rs`) so its header
+    /// scroll/zoom/follow presses repaint while paused too.
     /// During a project transition
     /// there is no settled revision (`None` → the dirty fallback).
     fn canvas_scene_revision(&self, canvas_id: &str) -> Option<u64> {
@@ -4626,7 +4714,9 @@ impl App for HirariAmeApp {
         match canvas_id {
             "waveform" | "spectrum" => Some(self.plots.snapshot().revision),
             "arrange" => Some(self.arrange_scene_revision.get()),
-            "piano" => Some(self.piano_scene_revision.get()),
+            "piano" => Some(crate::ameui::shell::draw_piano::piano_scene_revision(
+                self.piano_scene_revision.get(),
+            )),
             "notation" => Some(crate::ameui::shell::draw_notation::notation_scene_revision(
                 self.piano_scene_revision.get(),
             )),

@@ -49,8 +49,10 @@
 //! `hirari_sidechain_engine_publish_source` the live graph walk uses (see
 //! `FreezePlayback::stage_sidechain_sources` for the accumulation model:
 //! one bounded walk per chunk in sub-chunk cadence, contributors and
-//! detector sources rendering before the nodes they feed, route/send
-//! fanout summed statelessly into later participants, cycle back-edges
+//! detector sources rendering before the nodes they feed, route fanout
+//! summed statelessly and send fanout into buses advanced through
+//! freeze-local send-PDC kernels seeded from the live links (live delay
+//! histories untouched) into later participants, cycle back-edges
 //! contributing nothing). Participants render exactly as the live walk
 //! renders them (mute, deactivation and a frozen snapshot honoured; the
 //! target's own mute bypass is unchanged). The target's own routed-in
@@ -1357,31 +1359,11 @@ pub(crate) enum FreezeEditOutcome {
     AppliedUnrecorded,
 }
 
-impl FreezeEditOutcome {
-    pub(crate) fn is_recorded(self) -> bool {
-        matches!(self, Self::Recorded)
-    }
-}
-
 /// Record a control-plane freeze edit. Project hydration uses the raw
 /// publication calls, so restoring a saved session adds no history.
-/// The boolean form keeps the historical contract for synchronous
-/// callers: `true` only when the edit is recorded (`AppliedUnrecorded`
-/// reports `false` even though the edit took effect; the rejection
-/// flag surfaces that divergence to the UI poll).
-pub(crate) fn edit_with_freeze_history(
-    engine: &crate::HirariUnifiedEngine,
-    track_id: u32,
-    freezing: bool,
-    edit: impl FnOnce() -> bool,
-) -> bool {
-    let Some(_format) = engine.freeze_format.try_lock() else {
-        return false;
-    };
-    edit_with_freeze_history_at_current_format(engine, track_id, freezing, edit).is_recorded()
-}
-
-/// The background worker already holds the format lock.
+/// Callers provide the freeze-format exclusion: the background worker
+/// holds the format lock, and the synchronous helper try-locks it
+/// (reporting `Rejected` when busy) before delegating here.
 pub(crate) fn edit_with_freeze_history_at_current_format(
     engine: &crate::HirariUnifiedEngine,
     track_id: u32,
@@ -1791,7 +1773,7 @@ mod progress_segment_tests {
 mod freeze_message_tests {
     use super::{
         freeze_applied_unrecorded_message, freeze_batch_failure_message,
-        freeze_cancelled_message, FreezeEditOutcome,
+        freeze_cancelled_message,
     };
 
     #[test]
@@ -1838,9 +1820,6 @@ mod freeze_message_tests {
             "Track 7 was frozen but its freeze history could not be recorded; \
              it can be unfrozen individually"
         );
-        assert!(FreezeEditOutcome::Recorded.is_recorded());
-        assert!(!FreezeEditOutcome::Rejected.is_recorded());
-        assert!(!FreezeEditOutcome::AppliedUnrecorded.is_recorded());
     }
 }
 

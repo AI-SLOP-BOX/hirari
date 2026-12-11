@@ -139,6 +139,16 @@ impl HirariCore {
                         }
                     }
                 }
+                if let Ok(mut history) = self.marker_history.lock() {
+                    if let Some(entry) = history.pop() {
+                        if let Ok(mut markers) = self.markers.lock() {
+                            *markers = entry.before.clone();
+                        }
+                        if let Ok(mut redo) = self.marker_redo_history.lock() {
+                            redo.push(entry);
+                        }
+                    }
+                }
                 if let Ok(mut history) = self.comping_history.lock() {
                     if history
                         .last()
@@ -176,6 +186,16 @@ impl HirariCore {
                 {
                     if let Ok(mut chords) = self.chord_track.lock() {
                         *chords = entry.before.clone();
+                    }
+                }
+            }
+            if let Ok(history) = self.marker_history.lock() {
+                if let Some(entry) = history
+                    .iter()
+                    .find(|entry| entry.depth_after == depth_before)
+                {
+                    if let Ok(mut markers) = self.markers.lock() {
+                        *markers = entry.before.clone();
                     }
                 }
             }
@@ -437,6 +457,17 @@ impl HirariCore {
                     return serde_json::json!({"ok": true, "operation": "undo", "domain": "chord_track"}).to_string();
                 }
             }
+            if let Ok(mut history) = self.marker_history.lock() {
+                if let Some(entry) = history.pop() {
+                    if let Ok(mut markers) = self.markers.lock() {
+                        *markers = entry.before.clone();
+                    }
+                    if let Ok(mut redo) = self.marker_redo_history.lock() {
+                        redo.push(entry);
+                    }
+                    return serde_json::json!({"ok": true, "operation": "undo", "domain": "markers"}).to_string();
+                }
+            }
             if let Ok(mut history) = self.comping_history.lock() {
                 if history
                     .last()
@@ -497,6 +528,13 @@ impl HirariCore {
                 }
             }
         }
+        if let Ok(history) = self.marker_history.lock() {
+            if let Some(entry) = history.iter().find(|entry| entry.depth_after == before) {
+                if let Ok(mut markers) = self.markers.lock() {
+                    *markers = entry.before.clone();
+                }
+            }
+        }
         if !authoring_synced {
             return serde_json::json!({
                 "ok": false,
@@ -518,6 +556,16 @@ impl HirariCore {
                             *chords = entry.after.clone();
                         }
                         if let Ok(mut history) = self.chord_history.lock() {
+                            history.push(entry);
+                        }
+                    }
+                }
+                if let Ok(mut redo) = self.marker_redo_history.lock() {
+                    if let Some(entry) = redo.pop() {
+                        if let Ok(mut markers) = self.markers.lock() {
+                            *markers = entry.after.clone();
+                        }
+                        if let Ok(mut history) = self.marker_history.lock() {
                             history.push(entry);
                         }
                     }
@@ -559,6 +607,16 @@ impl HirariCore {
                     }
                 }
             }
+            if let Ok(history) = self.marker_history.lock() {
+                if let Some(entry) = history
+                    .iter()
+                    .find(|entry| entry.depth_after == depth_after)
+                {
+                    if let Ok(mut markers) = self.markers.lock() {
+                        *markers = entry.after.clone();
+                    }
+                }
+            }
         }
     }
 
@@ -577,6 +635,17 @@ impl HirariCore {
                         history.push(entry);
                     }
                     return serde_json::json!({"ok": true, "operation": "redo", "domain": "chord_track"}).to_string();
+                }
+            }
+            if let Ok(mut redo) = self.marker_redo_history.lock() {
+                if let Some(entry) = redo.pop() {
+                    if let Ok(mut markers) = self.markers.lock() {
+                        *markers = entry.after.clone();
+                    }
+                    if let Ok(mut history) = self.marker_history.lock() {
+                        history.push(entry);
+                    }
+                    return serde_json::json!({"ok": true, "operation": "redo", "domain": "markers"}).to_string();
                 }
             }
             if let Ok(mut redo) = self.comping_redo_history.lock() {
@@ -641,6 +710,17 @@ impl HirariCore {
             {
                 if let Ok(mut chords) = self.chord_track.lock() {
                     *chords = entry.after.clone();
+                }
+            }
+        }
+        if let Ok(history) = self.marker_history.lock() {
+            let depth_after = engine.get_undo_count();
+            if let Some(entry) = history
+                .iter()
+                .find(|entry| entry.depth_after == depth_after)
+            {
+                if let Ok(mut markers) = self.markers.lock() {
+                    *markers = entry.after.clone();
                 }
             }
         }

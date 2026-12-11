@@ -90,7 +90,8 @@ use crate::routing_engine_core::{
     hirari_routing_engine_capture_feedback, hirari_routing_engine_enter_send_pdc_read,
     hirari_routing_engine_inject_feedback, hirari_routing_engine_leave_send_pdc_read,
     hirari_routing_engine_process_track_fanout, hirari_routing_engine_resolve_process_order,
-    hirari_routing_engine_should_process, hirari_routing_engine_solo_eligible,
+    hirari_routing_engine_send_pdc_snapshot, hirari_routing_engine_should_process,
+    hirari_routing_engine_solo_eligible,
 };
 use crate::routing_fanout::{BusPreFxAdd, RoutingTrackDestination};
 use crate::sidechain_manager::{
@@ -536,9 +537,11 @@ impl MidiStage<'_> {
 ///
 /// Routed-in accumulation: audio routed or sent *into* a source by other
 /// tracks is accumulated exactly as the live walk accumulates it (see
-/// `stage_sidechain_sources` for the model). The target's own routed-in
-/// audio remains outside the capture, freeze's existing model for the
-/// target itself: the target never renders as its own contributor.
+/// `stage_sidechain_sources` for the model), including send-PDC delay
+/// compensation through freeze-local kernels seeded from the live links —
+/// live delay histories are never advanced by a freeze. The target's own
+/// routed-in audio remains outside the capture, freeze's existing model
+/// for the target itself: the target never renders as its own contributor.
 pub(crate) struct FreezePlayback<'a> {
     state: &'a EngineBlockState,
     host: *mut c_void,
@@ -556,6 +559,26 @@ pub(crate) struct FreezePlayback<'a> {
     /// Snapshotted routed/sent edges out of each participant, applied as
     /// fanout after that participant processes a sub-chunk.
     outbound: std::collections::HashMap<u32, Vec<FreezeRoutedEdge>>,
+    /// Freeze-local send-PDC kernels keyed by `(source, destination)`,
+    /// seeded settled from the live links' requested delays when the
+    /// playback is built and advanced only by the offline fanout. A link
+    /// with no live kernel slot has no entry (direct-sum fallback, exactly
+    /// as the live fanout treats it). Discarded with the playback; live
+    /// delay histories are never touched.
+    send_pdc_kernels: std::collections::HashMap<(u32, u32), FreezeSendPdcKernel>,
+}
+
+/// One freeze-local send-PDC kernel (a real `SendPdcDelayState` handle,
+/// owned exclusively by this freeze render). Created fresh per freeze and
+/// destroyed on drop, so no offline audio can leak into live alignment.
+struct FreezeSendPdcKernel {
+    handle: *mut c_void,
+}
+
+impl Drop for FreezeSendPdcKernel {
+    fn drop(&mut self) {
+        unsafe { crate::routing_graph_pdc::hirari_send_pdc_destroy(self.handle) };
+    }
 }
 
 /// One routed or sent edge into a staged participant, snapshotted when the
@@ -603,6 +626,11 @@ struct NodePlanes {
     send_pre_right: Vec<f32>,
     send_post_left: Vec<f32>,
     send_post_right: Vec<f32>,
+    /// The source runtime's manual track delay after it processed this
+    /// sub-chunk (automation may have moved it). The freeze-local send
+    /// kernels receive it as their additional delay, exactly as the live
+    /// fanout passes `runtime.delay_samples()` per block.
+    source_delay_samples: u32,
 }
 
 impl NodePlanes {
@@ -614,6 +642,7 @@ impl NodePlanes {
             send_pre_right: vec![0.0; frames],
             send_post_left: vec![0.0; frames],
             send_post_right: vec![0.0; frames],
+            source_delay_samples: 0,
         }
     }
 }
@@ -715,6 +744,7 @@ impl FreezePlayback<'_> {
             sidechain_sources: Vec::new(),
             participants: Vec::new(),
             outbound: std::collections::HashMap::new(),
+            send_pdc_kernels: std::collections::HashMap::new(),
         };
         playback.resolve_participants();
         Some(playback)
@@ -876,6 +906,72 @@ impl FreezePlayback<'_> {
             });
         }
         self.outbound = outbound;
+        self.seed_freeze_send_pdc_kernels();
+    }
+
+    /// The source track's manual delay at freeze-build time (0 when the
+    /// source cannot be opened; it then renders nothing anyway). Automation
+    /// may move this during the render — the fanout passes the post-process
+    /// value per sub-chunk, so only the settled seed total uses this read.
+    fn source_track_delay(&self, source: u32) -> u32 {
+        let Some(session) = crate::track_session::TrackSession::open(self.host, source) else {
+            return 0;
+        };
+        track_runtime::runtime(session.runtime()).map_or(0, |runtime| runtime.delay_samples())
+    }
+
+    /// Seeds one freeze-local send-PDC kernel per outbound send link that
+    /// has a live kernel slot, settled at the live link's total delay
+    /// (`requested` PDC + the source's manual track delay at build time).
+    /// Links without a live slot get no kernel: the live fanout sums their
+    /// taps uncompensated (manual delay included), and the freeze fanout
+    /// keeps that fallback byte-for-byte.
+    ///
+    /// Seeding settles instead of cloning ring contents, deliberately: the
+    /// live rings hold audio from whatever the transport played before the
+    /// freeze pin, at timeline positions unrelated to the capture window.
+    /// Cloning them would replay that stale audio into the snapshot's first
+    /// `delay` samples — the stale-tap class this render exists to avoid —
+    /// and tie the capture to pre-freeze playback history. Zero-history
+    /// settled kernels match the freeze-from-playhead-zero reset every
+    /// participant already gets. The one behavioural approximation: a live
+    /// kernel caught mid-64-sample-transition at pin time is seeded at its
+    /// target delay, skipping the remainder of that crossfade (bounded to
+    /// the ≤64 samples of that link); delay changes during the render
+    /// still transition in the freeze-local kernel exactly as live.
+    fn seed_freeze_send_pdc_kernels(&mut self) {
+        let mut send_links: Vec<(u32, u32)> = Vec::new();
+        for (source, edges) in &self.outbound {
+            for edge in edges {
+                if edge.send_pre_fader.is_some()
+                    && !send_links.contains(&(*source, edge.destination))
+                {
+                    send_links.push((*source, edge.destination));
+                }
+            }
+        }
+        let mut kernels: std::collections::HashMap<(u32, u32), FreezeSendPdcKernel> =
+            std::collections::HashMap::new();
+        for (source, destination) in send_links {
+            let Some(snapshot) =
+                (unsafe { hirari_routing_engine_send_pdc_snapshot(self.state.routing, source, destination) })
+            else {
+                continue;
+            };
+            let handle = crate::routing_graph_pdc::hirari_send_pdc_create();
+            if handle.is_null() {
+                continue;
+            }
+            unsafe {
+                crate::routing_graph_pdc::send_pdc_seed_settled(
+                    handle,
+                    snapshot.requested,
+                    self.source_track_delay(source),
+                )
+            };
+            kernels.insert((source, destination), FreezeSendPdcKernel { handle });
+        }
+        self.send_pdc_kernels = kernels;
     }
 
     pub(crate) fn track_end(&self) -> u64 {
@@ -1009,13 +1105,17 @@ impl FreezePlayback<'_> {
     ///   work buffer for routes, and nowhere for a send into a non-bus
     ///   destination (the live kernel drops those too). Non-finite
     ///   contribution samples sum as silence.
-    /// - The fanout is a stateless gain/tap sum, not the routing kernel:
-    ///   calling the kernel would advance its send-PDC delay histories
-    ///   with freeze audio and leak it into later live sends. Send-PDC
-    ///   compensation is therefore not applied; feedback edges, plugin
-    ///   aux outputs and monitor input are likewise outside this walk
-    ///   (declared exclusions — the live walk's one-block-delayed and
-    ///   device-input paths have no offline counterpart here).
+    /// - Routes fan out as a stateless gain/tap sum. Sends into a bus run
+    ///   through freeze-local send-PDC kernels (`seed_freeze_send_pdc_kernels`):
+    ///   real kernel instances seeded settled from the live links at build
+    ///   time, advanced only by this walk and discarded at render end, so
+    ///   live delay histories stay byte-identical and no freeze audio leaks
+    ///   into later live sends. Links without a live kernel slot keep the
+    ///   direct uncompensated sum, mirroring the live fanout fallback.
+    ///   Feedback edges, plugin aux outputs and monitor input remain
+    ///   outside this walk (declared exclusions — the live walk's
+    ///   one-block-delayed and device-input paths have no offline
+    ///   counterpart here).
     /// - At chunk end every detector source's accumulated taps are
     ///   re-published at chunk length, preserving the gate state the
     ///   pre-walk staging published.
@@ -1125,6 +1225,7 @@ impl FreezePlayback<'_> {
                             }
                         }
                         runtime.process_accumulated(sub, sub_playhead, false);
+                        planes.source_delay_samples = runtime.delay_samples();
                         if !bus.is_null() {
                             if let Some(work) = runtime.work(sub) {
                                 unsafe {
@@ -1250,16 +1351,57 @@ impl FreezePlayback<'_> {
             if !bus.is_null() {
                 // Bus destinations accumulate into the pre-FX stage the
                 // destination step reads over its work buffer — routes
-                // and sends alike, as the live fanout does.
-                unsafe {
-                    hirari_bus_audio_accumulate(
-                        bus,
-                        source_left.as_ptr(),
-                        source_right.as_ptr(),
-                        frames,
-                        edge.gain,
-                    )
+                // and sends alike, as the live fanout does. Sends with a
+                // freeze-local kernel first run through it (delayed tap
+                // at unity gain, gain already applied inside the kernel,
+                // exactly as the live fanout's scratch path); a kernel
+                // that refuses the block falls back to the direct sum.
+                let compensated = if edge.send_pre_fader.is_some() {
+                    self.send_pdc_kernels
+                        .get(&(source_id, edge.destination))
+                        .and_then(|kernel| {
+                            let count = frames as usize;
+                            let mut delayed_left = vec![0.0; count];
+                            let mut delayed_right = vec![0.0; count];
+                            let processed = unsafe {
+                                crate::routing_graph_pdc::hirari_send_pdc_process(
+                                    kernel.handle,
+                                    source_left.as_ptr(),
+                                    source_right.as_ptr(),
+                                    delayed_left.as_mut_ptr(),
+                                    delayed_right.as_mut_ptr(),
+                                    frames,
+                                    planes.source_delay_samples,
+                                    edge.gain,
+                                )
+                            };
+                            processed.then(|| {
+                                unsafe {
+                                    hirari_bus_audio_accumulate(
+                                        bus,
+                                        delayed_left.as_ptr(),
+                                        delayed_right.as_ptr(),
+                                        frames,
+                                        1.0,
+                                    )
+                                }
+                            })
+                        })
+                        .is_some()
+                } else {
+                    false
                 };
+                if !compensated {
+                    unsafe {
+                        hirari_bus_audio_accumulate(
+                            bus,
+                            source_left.as_ptr(),
+                            source_right.as_ptr(),
+                            frames,
+                            edge.gain,
+                        )
+                    };
+                }
             } else if edge.send_pre_fader.is_none() {
                 // A route into a non-bus destination sums into the work
                 // buffer its step is about to render (regions add on

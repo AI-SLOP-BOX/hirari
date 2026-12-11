@@ -253,6 +253,8 @@ pub struct HirariCore {
     midi_lyric_history: std::sync::Mutex<Vec<MidiLyricHistoryEntry>>,
     chord_history: std::sync::Mutex<Vec<ChordHistoryEntry>>,
     chord_redo_history: std::sync::Mutex<Vec<ChordHistoryEntry>>,
+    marker_history: std::sync::Mutex<Vec<MarkerHistoryEntry>>,
+    marker_redo_history: std::sync::Mutex<Vec<MarkerHistoryEntry>>,
     comping_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     comping_redo_history: std::sync::Mutex<Vec<CompingHistoryEntry>>,
     plugin_parameter_events: std::sync::Mutex<Vec<PluginParameterEvent>>,
@@ -390,6 +392,13 @@ pub(crate) struct ChordHistoryEntry {
     pub depth_after: u32,
     pub before: Vec<crate::harmonic::ChordEvent>,
     pub after: Vec<crate::harmonic::ChordEvent>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MarkerHistoryEntry {
+    pub depth_after: u32,
+    pub before: Vec<MarkerContract>,
+    pub after: Vec<MarkerContract>,
 }
 
 #[derive(Clone)]

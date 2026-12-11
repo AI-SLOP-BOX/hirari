@@ -514,9 +514,45 @@ pub fn note_at(notes: &[PianoNote], geometry: &PianoRollGeometry, x: f32, y: f32
     })
 }
 
+/// Left edge (in beats) of the window the piano-roll paint resolved
+/// for the current frame (see `set_piano_roll_window_start`). The
+/// window offset lives beside the geometry — not in a struct field —
+/// so the paint (`draw_piano`) and the pointer handler, which share
+/// this geometry through the app's stashed `piano_geometry`, cannot
+/// drift apart, and existing geometry literals keep their historical
+/// zero-offset meaning. The default 0.0 is the fit-to-width mapping
+/// every pre-window caller relies on; `piano_roll_geometry` resets it
+/// to 0.0 on construction and the paint sets the resolved start
+/// immediately after constructing its geometry each frame.
+thread_local! {
+    static PIANO_ROLL_WINDOW_START: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// The piano-roll window start currently in effect (0.0 = fit-to-width
+/// from beat 0, the historical mapping).
+pub fn piano_roll_window_start() -> f32 {
+    PIANO_ROLL_WINDOW_START.with(|cell| cell.get())
+}
+
+/// Set the piano-roll window start for the geometry mappings below.
+/// Non-finite or negative starts sanitize to 0.0 (fit-to-width), so a
+/// stale scroll value can never poison the canvas origin.
+pub fn set_piano_roll_window_start(start: f32) {
+    let start = if start.is_finite() && start > 0.0 {
+        start
+    } else {
+        0.0
+    };
+    PIANO_ROLL_WINDOW_START.with(|cell| cell.set(start));
+}
+
 /// Pixel layout of one piano-roll canvas, fit-to-width like the arrange
 /// canvas. The pitch window fits the visible notes (expanded by two
 /// semitones, clamped to 0..127); an empty roll shows a default octave.
+/// The beat window the paint shows is the span the caller fitted
+/// (`timeline_end_beats` argument of [`piano_roll_geometry`]) shifted
+/// by the window start from [`set_piano_roll_window_start`] (0.0 when
+/// fitting the whole timeline, as before windowed follow existed).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PianoRollGeometry {
     pub px_per_beat: f32,
@@ -527,7 +563,7 @@ pub struct PianoRollGeometry {
 
 impl PianoRollGeometry {
     pub fn x_for_beat(&self, beat: f32) -> f32 {
-        beat.max(0.0) * self.px_per_beat
+        (beat.max(0.0) - piano_roll_window_start()) * self.px_per_beat
     }
 
     pub fn y_for_pitch(&self, pitch: u8) -> f32 {
@@ -537,7 +573,7 @@ impl PianoRollGeometry {
     /// Beat at a canvas x (inverse of [`Self::x_for_beat`]).
     pub fn beat_at_x(&self, x: f32) -> f32 {
         if self.px_per_beat > 0.0 && x.is_finite() {
-            (x / self.px_per_beat).max(0.0)
+            (x / self.px_per_beat + piano_roll_window_start()).max(0.0)
         } else {
             0.0
         }
@@ -561,6 +597,12 @@ pub fn piano_roll_geometry(
     timeline_end_beats: f32,
     notes: &[PianoNote],
 ) -> PianoRollGeometry {
+    // A freshly constructed geometry starts fit-to-its-span: reset any
+    // window start a previous paint on this thread resolved, so the
+    // constructor's callers (tests, the app's initial geometry) keep
+    // the historical beat-0 mapping. The piano paint sets the resolved
+    // window start right after constructing its geometry.
+    set_piano_roll_window_start(0.0);
     let width = if width.is_finite() {
         width.max(0.0)
     } else {

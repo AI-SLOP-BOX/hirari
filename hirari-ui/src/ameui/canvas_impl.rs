@@ -40,6 +40,74 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// In-flight marker-chip gesture on the arrange canvas: a press on a
+/// section chip arms a pending drag; a sub-threshold release (`<= 4px`,
+/// the ruler/comp click precedent) keeps the landed cycle-arm tap, and
+/// crossing the threshold latches `crossed` so the release retimes the
+/// marker instead. `edge` is 0 = move (anchored at `grab_offset`),
+/// 1 = resize the start of a ranged marker, 2 = resize its explicit
+/// end. `current_*` is the live snapped preview (core untouched until
+/// release); a `Cancelled` phase discards the drag with no core write.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ameui) struct MarkerChipDrag {
+    pub id: u32,
+    pub label: String,
+    pub orig_beat: f64,
+    pub orig_end_beat: Option<f64>,
+    /// The chip's drawn right edge at press: the explicit end when
+    /// ranged, otherwise the next marker's beat (or the timeline end).
+    pub orig_effective_end: f64,
+    pub edge: u8,
+    pub grab_offset: f64,
+    pub down_x: f64,
+    pub down_y: f64,
+    pub crossed: bool,
+    pub current_beat: f64,
+    pub current_end_beat: Option<f64>,
+}
+
+/// The one live marker-chip drag; same thread-local rationale as
+/// `COMP_LANE_DRAG` above (no new app field), cleared on every
+/// release/cancel/Escape.
+thread_local! {
+    static MARKER_CHIP_DRAG: std::cell::RefCell<Option<MarkerChipDrag>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Snapped retime target for a marker-chip drag: move shifts the start
+/// (and an explicit end by the same delta, preserving length) anchored
+/// at the grab offset; the resize edges move only their own end and
+/// keep a positive span of at least one snap step. The live preview
+/// and the release commit both go through this helper, so the beat
+/// the preview names is exactly the beat the release writes.
+pub(in crate::ameui) fn marker_chip_target(
+    orig_beat: f64,
+    orig_end_beat: Option<f64>,
+    edge: u8,
+    grab_offset: f64,
+    cursor_beat: f32,
+    step: f32,
+) -> (f64, Option<f64>) {
+    let step = f64::from(step.max(0.0));
+    match (edge, orig_end_beat) {
+        (1, Some(end)) => {
+            let beat =
+                f64::from(snap_beats(cursor_beat, step as f32)).clamp(0.0, (end - step).max(0.0));
+            (beat, orig_end_beat)
+        }
+        (2, Some(_)) => {
+            let end = f64::from(snap_beats(cursor_beat, step as f32)).max(orig_beat + step);
+            (orig_beat, Some(end))
+        }
+        _ => {
+            let beat =
+                f64::from(snap_beats(cursor_beat - grab_offset as f32, step as f32)).max(0.0);
+            let end = orig_end_beat.map(|end| beat + (end - orig_beat));
+            (beat, end)
+        }
+    }
+}
+
 /// A comp-take row under a canvas point (hit-test result for a press).
 struct CompLaneHit {
     track_id: u32,
@@ -180,6 +248,129 @@ impl HirariAmeApp {
 }
 
 impl HirariAmeApp {
+    pub(in crate::ameui) fn marker_chip_drag(&self) -> Option<MarkerChipDrag> {
+        MARKER_CHIP_DRAG.with(|cell| cell.borrow().clone())
+    }
+
+    fn set_marker_chip_drag(&mut self, drag: MarkerChipDrag) {
+        MARKER_CHIP_DRAG.with(|cell| *cell.borrow_mut() = Some(drag));
+    }
+
+    /// Escape-cancel entry point (view layer): dropping the pending
+    /// drag cancels it, since the preview never wrote to the core.
+    pub(in crate::ameui) fn clear_marker_chip_drag(&mut self) {
+        MARKER_CHIP_DRAG.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    fn take_marker_chip_drag(&mut self) -> Option<MarkerChipDrag> {
+        MARKER_CHIP_DRAG.with(|cell| cell.borrow_mut().take())
+    }
+
+    /// Live preview while a chip drag moves: crossing the 4px click
+    /// threshold latches the drag (a release back inside the threshold
+    /// still retimes, mirroring the ruler pan latch), and the snapped
+    /// target is read out in the status line. The core marker table is
+    /// untouched until release.
+    fn update_marker_chip_drag(&mut self, event: &CanvasPointerEvent) {
+        let Some(mut drag) = self.marker_chip_drag() else {
+            return;
+        };
+        if (event.x - drag.down_x).hypot(event.y - drag.down_y) > 4.0 {
+            drag.crossed = true;
+        }
+        if drag.crossed {
+            let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+            let cursor = self.arrange_geometry.beat_for_x(event.x as f32);
+            let (beat, end) = marker_chip_target(
+                drag.orig_beat,
+                drag.orig_end_beat,
+                drag.edge,
+                drag.grab_offset,
+                cursor,
+                step,
+            );
+            if beat != drag.current_beat || end != drag.current_end_beat {
+                drag.current_beat = beat;
+                drag.current_end_beat = end;
+                self.status.set(match end {
+                    Some(end) => format!("MARKER {} {:.2}..{:.2}", drag.label, beat, end),
+                    None => format!("MARKER {} @ {:.2}", drag.label, beat),
+                });
+            }
+        }
+        self.set_marker_chip_drag(drag);
+    }
+
+    /// Release for a marker-chip press. A sub-threshold release is the
+    /// landed tap: arm the cycle brace to the next marker's beat
+    /// (unchanged semantics — point sections span to the next marker).
+    /// A crossed drag commits exactly one `move_marker` (one marker
+    /// history entry) at the same snapped target the preview showed;
+    /// an arrange lock or an unchanged target commits nothing.
+    pub(in crate::ameui) fn commit_marker_chip_drag(
+        &mut self,
+        drag: MarkerChipDrag,
+        event: &CanvasPointerEvent,
+    ) {
+        let distance = (event.x - drag.down_x).hypot(event.y - drag.down_y);
+        if !drag.crossed && distance <= 4.0 {
+            let start = drag.orig_beat;
+            let end = self
+                .markers
+                .get()
+                .iter()
+                .map(|marker| marker.beat)
+                .filter(|next| *next > start)
+                .fold(f64::INFINITY, f64::min);
+            if end.is_finite() {
+                if let Some(core) = &self.core {
+                    let start_sample = core.beats_to_samples(start);
+                    let end_sample = core.beats_to_samples(end);
+                    if end_sample > start_sample
+                        && core.set_cycle_range(start_sample, end_sample, true)
+                    {
+                        self.cycle_start_beats.set(start as f32);
+                        self.cycle_end_beats.set(end as f32);
+                        self.loop_enabled.set(true);
+                        self.status.set(format!("SECTION {start}..{end:.1} ARMED"));
+                    }
+                }
+            }
+            return;
+        }
+        if self.arrange_locked.get() {
+            self.status.set("MARKER: ARRANGE LOCKED".to_owned());
+            return;
+        }
+        let step = 4.0 / self.arrange_snap_division.get().max(1.0);
+        let cursor = self.arrange_geometry.beat_for_x(event.x as f32);
+        let (beat, end) = marker_chip_target(
+            drag.orig_beat,
+            drag.orig_end_beat,
+            drag.edge,
+            drag.grab_offset,
+            cursor,
+            step,
+        );
+        if beat == drag.orig_beat && end == drag.orig_end_beat {
+            return;
+        }
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        if engine_checked(core.move_marker(drag.id, beat, end), "Move marker", |msg| {
+            self.status.set(msg)
+        }) {
+            self.status.set(match end {
+                Some(end) => format!("MARKER {} {:.2}..{:.2}", drag.label, beat, end),
+                None => format!("MARKER {} @ {:.2}", drag.label, beat),
+            });
+            self.refresh_arrange_state(&core);
+        }
+    }
+}
+
+impl HirariAmeApp {
     /// Applies a finished Shift-drag marquee in AUTO mode: every point
     /// of the active lane on the press track whose pixel position lies
     /// in the rect joins the selection (piano-marquee geometry: add to
@@ -263,6 +454,30 @@ impl HirariAmeApp {
 }
 
 impl HirariAmeApp {
+    /// True while any gesture-scoped arrange-canvas state is armed:
+    /// ruler pan/seek (`panning`/`seeking`, including every clip-drag
+    /// sub-state hung off `seeking`), the Shift marquee, automation
+    /// and arranger-lane drags, the warp/hitpoint working set, and
+    /// the thread-local comp-lane swipe and marker-chip drag.
+    /// Instantaneous Downs (tool clicks, header toggles) arm none of
+    /// these. Used to expire a stale gesture-owner claim (round-28
+    /// P3-5) once the gesture it guarded is gone.
+    fn arrange_gesture_active(&self) -> bool {
+        self.seeking
+            || self.panning
+            || self.arrange_marquee.is_some()
+            || self.auto_edit.is_some()
+            || self.arranger_lane_drag.is_some()
+            || self.marker_chip_drag().is_some()
+            || self.comp_lane_drag().is_some()
+            || self.warp_working.is_some()
+            || self.move_clip.is_some()
+            || self.trim_clip.is_some()
+            || self.slip_clip.is_some()
+            || self.clip_fade_drag.is_some()
+            || self.clip_gain_drag.is_some()
+    }
+
     pub(in crate::ameui) fn canvas_pointer_event_impl(
         &mut self,
         canvas_id: &str,
@@ -312,9 +527,30 @@ impl HirariAmeApp {
             if event.button == Some(ame_ui::event::PointerButton::Secondary) {
                 return false;
             }
+            // Gesture ownership (round-28 P3-5): the first Down claims
+            // the gesture for its `pointer_id`; while that claim stands
+            // and a gesture is still armed, events from any other
+            // tracked pointer are ignored wholesale — a second touch
+            // Down must not overwrite `down_x`/`pan_last_x` or reset
+            // `panning_crossed`, its Up must not seek/release the
+            // owner's pan, and its chip Down must not arm a cycle
+            // under a live pan. `pointer_id: None` (mouse) always
+            // passes as the legacy single-pointer owner. A claim whose
+            // gesture is no longer armed (instantaneous tool click,
+            // shift-click toggle, Escape-cancel in the view layer)
+            // expires here so it can never wedge a later pointer.
+            if self.arrange_active_pointer_id.is_some() && !self.arrange_gesture_active() {
+                self.arrange_active_pointer_id = None;
+            }
+            if let Some(active) = self.arrange_active_pointer_id {
+                if matches!(event.pointer_id, Some(id) if active != Some(id)) {
+                    return false;
+                }
+            }
             match event.phase {
                 CanvasPointerPhase::Enter | CanvasPointerPhase::Leave => false,
                 CanvasPointerPhase::Down => {
+                    self.arrange_active_pointer_id = Some(event.pointer_id);
                     let tool = self.arrange_tool.get();
                     if tool == 8
                         && (event.y as f32) >= self.arrange_geometry.ruler_height
@@ -739,52 +975,66 @@ impl HirariAmeApp {
                         return true;
                     }
                     if (event.y as f32) < self.arrange_geometry.ruler_height {
-                        // The section chips sit in the ruler band; a press
-                        // on one arms the cycle brace to that section so
-                        // the SEC tools and loop transport act on it. A
-                        // press between chips still pans (slice 4).
+                        // The section chips sit in the ruler band. A tap
+                        // on one keeps the landed behavior (the release
+                        // arms the cycle brace to that section so the SEC
+                        // tools and loop transport act on it); crossing
+                        // the 4px click threshold turns the press into a
+                        // chip drag that retimes (interior) or resizes
+                        // (explicit edges of a ranged marker) on release.
+                        // A press between chips still pans (slice 4). The
+                        // hit spans mirror the drawn chips: an explicit
+                        // end when ranged, otherwise to the next marker.
                         let beat = self.arrange_geometry.beat_for_x(event.x as f32);
-                        let marker_hit = self
-                            .markers
-                            .get()
-                            .iter()
-                            .filter(|marker| marker.beat >= 0.0)
-                            .find(|marker| {
-                                let start = f64::from(marker.beat);
-                                let end = self
-                                    .markers
-                                    .get()
-                                    .iter()
-                                    .map(|next| next.beat)
-                                    .filter(|next| *next > start)
-                                    .fold(f64::INFINITY, f64::min);
-                                let b = f64::from(beat);
-                                b >= start && b < end
-                            })
-                            .map(|marker| marker.beat as f32);
-                        if let Some(start) = marker_hit {
-                            if let Some(core) = &self.core {
-                                let end = self
-                                    .markers
-                                    .get()
-                                    .iter()
-                                    .map(|next| next.beat)
-                                    .filter(|next| *next > f64::from(start))
-                                    .fold(f64::INFINITY, f64::min);
-                                if end.is_finite() {
-                                    let start_sample = core.beats_to_samples(f64::from(start));
-                                    let end_sample = core.beats_to_samples(end);
-                                    if end_sample > start_sample
-                                        && core.set_cycle_range(start_sample, end_sample, true)
-                                    {
-                                        self.cycle_start_beats.set(start);
-                                        self.cycle_end_beats.set(end as f32);
-                                        self.loop_enabled.set(true);
-                                        self.status
-                                            .set(format!("SECTION {}..{:.1} ARMED", start, end));
-                                    }
+                        let mut chip_markers = self.markers.get();
+                        chip_markers.sort_by(|a, b| {
+                            a.beat
+                                .partial_cmp(&b.beat)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        let timeline_end = f64::from(self.timeline_end_beats.get());
+                        let chip_hit =
+                            chip_markers.iter().enumerate().find_map(|(index, marker)| {
+                                if marker.beat < 0.0 {
+                                    return None;
                                 }
-                            }
+                                let end = marker.end_beat.unwrap_or_else(|| {
+                                    chip_markers
+                                        .get(index + 1)
+                                        .map(|next| next.beat)
+                                        .unwrap_or(timeline_end)
+                                });
+                                (f64::from(beat) >= marker.beat && f64::from(beat) < end)
+                                    .then(|| (marker.clone(), end))
+                            });
+                        if let Some((marker, effective_end)) = chip_hit {
+                            let edge_beats =
+                                3.0 / f64::from(self.arrange_geometry.px_per_beat.max(1.0));
+                            let press = f64::from(beat);
+                            let edge =
+                                if marker.end_beat.is_some() && press - marker.beat <= edge_beats {
+                                    1u8
+                                } else if marker.end_beat.is_some()
+                                    && effective_end - press <= edge_beats
+                                {
+                                    2u8
+                                } else {
+                                    0u8
+                                };
+                            self.set_marker_chip_drag(MarkerChipDrag {
+                                id: marker.id,
+                                label: marker.label.clone(),
+                                orig_beat: marker.beat,
+                                orig_end_beat: marker.end_beat,
+                                orig_effective_end: effective_end,
+                                edge,
+                                grab_offset: press - marker.beat,
+                                down_x: event.x,
+                                down_y: event.y,
+                                crossed: false,
+                                current_beat: marker.beat,
+                                current_end_beat: marker.end_beat,
+                            });
                             return true;
                         }
                         // Ruler click seeks; ruler drag pans (slice 4).
@@ -1355,6 +1605,10 @@ impl HirariAmeApp {
                         self.update_comp_lane_drag(beat);
                         return true;
                     }
+                    if self.marker_chip_drag().is_some() {
+                        self.update_marker_chip_drag(&event);
+                        return true;
+                    }
                     if self.panning {
                         // A ruler press still within the click threshold
                         // has not panned yet: it may release as a seek
@@ -1371,8 +1625,7 @@ impl HirariAmeApp {
                                 self.down_x
                             };
                             self.panning_crossed = true;
-                            let delta_beats =
-                                ((event.x - from_x) / f64::from(px_per_beat)) as f32;
+                            let delta_beats = ((event.x - from_x) / f64::from(px_per_beat)) as f32;
                             self.arrange_scroll_beats
                                 .set((self.arrange_scroll_beats.get() - delta_beats).max(0.0));
                         }
@@ -1453,6 +1706,11 @@ impl HirariAmeApp {
                     }
                 }
                 CanvasPointerPhase::Up | CanvasPointerPhase::Cancelled => {
+                    // Owner release (round-28 P3-5): clear the claim
+                    // before dispatch so the early returns below
+                    // (marquee / auto-edit) cannot leak it. Intruder
+                    // releases never reach here (gated above).
+                    self.arrange_active_pointer_id = None;
                     // Comp-lane swipe commit: exactly one core swipe on a
                     // live release; a Cancelled press (or an Escape that
                     // cleared `seeking`) discards with no core write. The
@@ -1462,6 +1720,16 @@ impl HirariAmeApp {
                         if event.phase == CanvasPointerPhase::Up && self.seeking {
                             self.commit_comp_lane_drag(drag, &event);
                         }
+                    }
+                    // Marker-chip release: a tap arms the cycle section,
+                    // a crossed drag retimes in one marker-history step.
+                    // A Cancelled press discards the preview-only drag
+                    // with no core write and no cycle arm.
+                    if let Some(drag) = self.take_marker_chip_drag() {
+                        if event.phase == CanvasPointerPhase::Up {
+                            self.commit_marker_chip_drag(drag, &event);
+                        }
+                        return true;
                     }
                     if event.phase == CanvasPointerPhase::Up && self.panning {
                         // Ruler click (the press never crossed the pan
@@ -1954,6 +2222,54 @@ mod auto_group_gesture_tests {
         let mut event = pointer(phase, x, y);
         event.modifiers.shift = true;
         event
+    }
+
+    /// Snap/target math shared by the chip preview and its release
+    /// commit (the chord-retime precedent): move preserves an explicit
+    /// range's length, edges resize only their own end with a minimum
+    /// one-step span, and an edge grab on a point marker falls back to
+    /// a move of the point itself.
+    #[test]
+    fn marker_chip_target_snaps_moves_and_resizes() {
+        assert_eq!(
+            marker_chip_target(8.0, Some(24.0), 0, 4.0, 16.1, 0.25),
+            (12.0, Some(28.0)),
+            "move shifts the range by the snapped delta"
+        );
+        assert_eq!(
+            marker_chip_target(8.0, None, 0, 1.0, 11.1, 0.25),
+            (10.0, None),
+        );
+        assert_eq!(
+            marker_chip_target(8.0, None, 0, 4.0, 1.0, 0.25),
+            (0.0, None),
+            "move clamps at beat zero"
+        );
+        assert_eq!(
+            marker_chip_target(8.0, Some(24.0), 1, 0.0, 10.1, 0.25),
+            (10.0, Some(24.0)),
+            "start resize keeps the end"
+        );
+        assert_eq!(
+            marker_chip_target(8.0, Some(24.0), 1, 0.0, 30.0, 0.25),
+            (23.75, Some(24.0)),
+            "start resize keeps at least one snap step of span"
+        );
+        assert_eq!(
+            marker_chip_target(8.0, Some(24.0), 2, 0.0, 30.1, 0.25),
+            (8.0, Some(30.0)),
+            "end resize keeps the start"
+        );
+        assert_eq!(
+            marker_chip_target(8.0, Some(24.0), 2, 0.0, 2.0, 0.25),
+            (8.0, Some(8.25)),
+            "end resize keeps at least one snap step of span"
+        );
+        assert_eq!(
+            marker_chip_target(8.0, None, 2, 0.0, 12.0, 0.25),
+            (12.0, None),
+            "an edge grab on a point marker moves the point"
+        );
     }
 
     /// An app in AUTO mode (volume lane) over one audio track carrying

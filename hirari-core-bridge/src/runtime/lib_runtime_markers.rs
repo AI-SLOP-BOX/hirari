@@ -263,6 +263,68 @@ impl HirariCore {
         .to_string()
     }
 
+    /// Moves (or resizes) the marker `id` to `beat` with the explicit
+    /// range end `end_beat`, preserving its label and color, as one
+    /// marker-history entry (one undo step). This mirrors the chord
+    /// track's snapshot pattern (`move_chord_event` /
+    /// `record_chord_snapshot`): the whole marker table is captured
+    /// before/after and `undo()`/`redo()` replay it when the native
+    /// undo stack is empty. Returns false — without touching the table
+    /// or history — for an unknown id or an invalid candidate; moving
+    /// to the current beat/end is a true no-op that records nothing.
+    /// Callers that shift a ranged marker pass the shifted end
+    /// themselves; `None` keeps (or makes) it a point marker.
+    pub fn move_marker(&self, id: u32, beat: f64, end_beat: Option<f64>) -> bool {
+        let Ok(mut markers) = self.markers.lock() else {
+            return false;
+        };
+        let before = markers.clone();
+        let Some(existing) = markers.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        let mut candidate = existing.clone();
+        candidate.beat = beat;
+        candidate.end_beat = end_beat;
+        if candidate.validate().is_err() {
+            return false;
+        }
+        *existing = candidate;
+        markers.sort_by(|a, b| a.beat.total_cmp(&b.beat).then_with(|| a.id.cmp(&b.id)));
+        let after = markers.clone();
+        drop(markers);
+        self.record_marker_snapshot(before, after);
+        self.publish_production_event(crate::production_events::ProductionEvent::MarkerChanged {
+            marker_id: id,
+        });
+        true
+    }
+
+    fn record_marker_snapshot(
+        &self,
+        before: Vec<MarkerContract>,
+        after: Vec<MarkerContract>,
+    ) {
+        if before == after {
+            return;
+        }
+        // depth_after is the native undo depth at record time so the
+        // find-by-depth restore in arrangement_history can match this
+        // entry when unwinding to exactly that depth. Hardcoding 0
+        // strands the entry whenever any native edit exists (the
+        // pop-at-depth-0 path never runs and find(>0) never matches).
+        let depth_after = self.engine_opt().map_or(0, |e| e.get_undo_count());
+        if let Ok(mut history) = self.marker_history.lock() {
+            history.push(crate::MarkerHistoryEntry {
+                depth_after,
+                before,
+                after,
+            });
+        }
+        if let Ok(mut redo) = self.marker_redo_history.lock() {
+            redo.clear();
+        }
+    }
+
     /// Engages the transport cycle over a ranged marker's span. Returns
     /// false when the marker is unknown, is a point marker, or the engine
     /// refuses the converted cycle range.
