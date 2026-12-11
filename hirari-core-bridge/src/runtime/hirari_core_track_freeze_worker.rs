@@ -284,11 +284,23 @@ impl HirariCore {
     /// only when the slot is empty — no job was started, or the
     /// finished job was already taken by `poll_track_freeze`.
     pub fn cancel_track_freeze(&self) -> bool {
-        self.freeze_worker
+        // Slot-present semantics (round-25 H1): true whenever a job
+        // occupies the slot — running, publishing, or finished but
+        // not yet polled (the next poll surfaces the real result
+        // instead of a spurious FAILED). The progress latch is
+        // always applied first (a no-op state-wise on an exited
+        // worker); false only when no job exists.
+        let slot = self
+            .freeze_worker
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .is_some_and(|job| job.progress.cancel())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some(job) => {
+                job.progress.cancel();
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn poll_track_freeze(&self) -> Option<anyhow::Result<()>> {
