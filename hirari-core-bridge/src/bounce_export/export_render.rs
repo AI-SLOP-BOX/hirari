@@ -75,19 +75,29 @@ pub fn integrated_lufs_for_export(samples: &[f32], channels: u16, sample_rate: u
 }
 
 /// Cumulative true peak (dBTP) of a mono/stereo interleaved offline
-/// export buffer: the maximum of the analyzer's per-block Catmull-Rom
-/// inter-sample estimates over the whole buffer (the analyzer's
-/// `latest_metrics` are per-block, so the caller-owned cumulative max
-/// is taken here — the same cumulative-stats discipline the master
-/// meter's preset math uses). Same `None` conditions as
-/// [`integrated_lufs_for_export`].
+/// export buffer: the shared 4× FIR oversampler's maximum over the
+/// whole buffer, from an independent oversampler instance (the same
+/// estimator as the master meter's cumulative peak and the
+/// unmeasurable fallback below, sample-peak floored). The gated
+/// analyzer's per-block Catmull-Rom estimate is deliberately not
+/// used here: the two estimators disagree by tenths of a dB (more
+/// at high frequencies), and a bounce ceiling judged by one
+/// estimator must not publish over a ceiling stated in the other.
+/// Same `None` conditions as [`integrated_lufs_for_export`].
 pub fn true_peak_for_export(samples: &[f32], channels: u16, sample_rate: u32) -> Option<f32> {
     measure_export_loudness(samples, channels, sample_rate).map(|(_integrated, true_peak_db)| true_peak_db)
 }
 
 /// One analyzer pass returning `(integrated LUFS, cumulative true peak
-/// dBTP)`. Mono is measured as dual-mono, exactly as the integrated
-/// measurement has always done.
+/// dBTP)`. The integrated value is the analyzer's gated loudness,
+/// bit-identical to measuring loudness alone (the analyzer is fed
+/// the same 4096-frame blocks in the same order); the true peak is
+/// one extra FIR pass per measured export over the same
+/// deinterleaved planes, fed whole-buffer to a fresh
+/// [`TruePeakOversampler`] (no 4096-boundary lookahead truncation,
+/// and for mono the duplicated right lane cannot change the
+/// maximum). Mono is measured as dual-mono for loudness, exactly
+/// as the integrated measurement has always done.
 fn measure_export_loudness(
     samples: &[f32],
     channels: u16,
@@ -117,11 +127,15 @@ fn measure_export_loudness(
         }
     }
     let mut analyzer = LoudnessAnalyzerEngine::new(f64::from(sample_rate));
-    let mut true_peak_db = f32::NEG_INFINITY;
     for (left_block, right_block) in left.chunks(4096).zip(right.chunks(4096)) {
-        let metrics = analyzer.process(left_block, right_block);
-        true_peak_db = true_peak_db.max(metrics.true_peak_db);
+        // Per-block Catmull-Rom true peak in these metrics is
+        // intentionally dropped: the bounce ceiling is judged by
+        // the FIR oversampler below (see `true_peak_for_export`).
+        let _ = analyzer.process(left_block, right_block);
     }
+    let mut oversampler = TruePeakOversampler::new();
+    let (block_peak_l, block_peak_r) = oversampler.process_block(&left, &right);
+    let true_peak_db = 20.0_f32 * (block_peak_l.max(block_peak_r) + 1.0e-12_f32).log10();
     if !true_peak_db.is_finite() {
         return None;
     }
@@ -177,14 +191,19 @@ fn oversampled_true_peak_linear(samples: &[f32], channels: u16) -> f32 {
 pub const EXPORT_LOUDNESS_CEILING_DBTP: f32 = -1.0;
 
 /// Rounding/dither guard subtracted from the ceiling when capping the
-/// normalization gain. The gain is computed from the measured
-/// (cumulative, inter-sample) true peak — by the gated analyzer on
-/// the measurable path, by the shared FIR oversampler on the
-/// unmeasurable fallback — so in float the post-gain true peak lands
-/// exactly at the applied cap; PCM quantization (≤½ LSB) and optional
-/// dither noise (≈1 LSB) can only move it by a small fraction of this
-/// guard at any programme level that reaches the ceiling, keeping the
-/// published true peak at or below the preset ceiling by construction.
+/// normalization gain. The gain is computed from the cumulative true
+/// peak of the shared FIR oversampler on both the measurable and
+/// the unmeasurable-fallback paths (the same estimator as the
+/// master meter's cumulative peak), so in float the post-gain true
+/// peak lands exactly at the applied cap; PCM quantization (≤½ LSB)
+/// and optional dither noise (≈1 LSB) can only move it by a small
+/// fraction of this guard at any programme level that reaches the
+/// ceiling, keeping the published true peak at or below the preset
+/// ceiling by construction. Declared residual: this guard does not
+/// cover any theoretical delta between the 4× FIR estimator and an
+/// external true-peak meter — both bounce paths now judge the
+/// ceiling with the one estimator, so no internal estimator
+/// disagreement remains for it to cover.
 pub const EXPORT_LOUDNESS_GUARD_DB: f32 = 0.05;
 
 /// Ceiling for a loudness target with no preset attached: the
@@ -216,7 +235,7 @@ pub fn loudness_ceiling_for_target(target_lufs: f32) -> f32 {
 
 /// Applies broadcast loudness normalization for an offline export buffer:
 /// the rendered buffer is measured (BS.1770 gated integrated plus
-/// cumulative inter-sample true peak), then a single whole-file gain —
+/// cumulative FIR-oversampled true peak), then a single whole-file gain —
 /// the loudness delta (`target − integrated`) capped by the
 /// [`EXPORT_LOUDNESS_GUARD_DB`]-guarded ceiling headroom
 /// (`ceiling − true peak`) — is multiplied into a copy. This is
@@ -499,7 +518,7 @@ fn prepare_loudness_normalized_export_buffer_inner(
 /// returns the [`LoudnessNormalizeOutcome`] (applied gain, achieved
 /// loudness when measurable, ceiling-capped and unmeasured-fallback
 /// flags): decode → measure (gated integrated
-/// + cumulative true peak) → ceiling-capped whole-file gain → atomic
+/// + cumulative FIR true peak) → ceiling-capped whole-file gain → atomic
 /// rewrite at the decoded bit depth (16/24/32). This is the settle
 /// step for bounce paths that publish a WAV first (single Mix/Cycle,
 /// WAV queue jobs): the project render is already on disk, so the

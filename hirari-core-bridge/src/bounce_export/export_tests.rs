@@ -631,6 +631,132 @@ mod tests {
     }
 
     #[test]
+    fn measurable_bounce_true_peak_uses_fir_not_analyzer_catmull() {
+        // Quiet 1 kHz body carrying a 5 ms 12 kHz (sr/4) sine burst
+        // at a 125° phase (generated in f64, as in the analysis
+        // engine's cumulative-peak test): the samples miss the
+        // waveform peaks, and the two estimators read the burst
+        // differently — the analyzer's per-block Catmull-Rom sits at
+        // the sample peak (≈−2.65 dBTP at amplitude 0.9) while the
+        // shared 4× FIR oversampler reads ≈0.98 dB higher. The
+        // bounce ceiling must be judged by the FIR reading: capping
+        // by Catmull would apply ≈0.98 dB more gain and publish the
+        // FIR true peak over the −1 dBTP ceiling. The burst is short
+        // enough that the gated integrated loudness stays dominated
+        // by the body, so only the ceiling can stop the gain-up to
+        // the −14 LUFS target.
+        let mut source = sine_programme(0.05);
+        for (index, frame) in (48_000..48_240usize).enumerate() {
+            let sample = (0.9_f64
+                * (125.0_f64.to_radians() + std::f64::consts::FRAC_PI_2 * index as f64).sin())
+                as f32;
+            source[frame * 2] = sample;
+            source[frame * 2 + 1] = sample;
+        }
+        // Pre-change estimator, replicated directly: cumulative max
+        // of the analyzer's per-block Catmull-Rom true peak over the
+        // same 4096-frame deinterleaved blocks the bounce measure
+        // fed before this change.
+        let left: Vec<f32> = source.chunks_exact(2).map(|frame| frame[0]).collect();
+        let right: Vec<f32> = source.chunks_exact(2).map(|frame| frame[1]).collect();
+        let mut analyzer = crate::loudness_analyzer::LoudnessAnalyzerEngine::new(48_000.0);
+        let mut catmull_db = f32::NEG_INFINITY;
+        for (left_block, right_block) in left.chunks(4096).zip(right.chunks(4096)) {
+            catmull_db = catmull_db.max(analyzer.process(left_block, right_block).true_peak_db);
+        }
+        let direct_integrated = analyzer.integrated_lufs();
+        let fir_db = oversampled_true_peak_db_for_test(&source, 2);
+        assert!(
+            fir_db > catmull_db + 0.5,
+            "precondition: FIR true peak {fir_db} must clear the Catmull-Rom \
+             estimate {catmull_db} by over 0.5 dB (guard is only 0.05 dB)"
+        );
+        // Integrated loudness is the analyzer's gated value and must
+        // not move when only the true-peak estimator changes: equal
+        // to a direct analyzer run bit-for-bit, and pinned to the
+        // pre-change reading for this programme.
+        let integrated_before = integrated_lufs_for_export(&source, 2, 48_000).unwrap();
+        assert_eq!(
+            integrated_before, direct_integrated,
+            "integrated loudness must stay the analyzer's gated value exactly"
+        );
+        const PINNED_INTEGRATED_LUFS: f32 = -17.198484;
+        assert!(
+            (integrated_before - PINNED_INTEGRATED_LUFS).abs() < 1e-3,
+            "pinned integrated {PINNED_INTEGRATED_LUFS} LUFS (pre-change value), \
+             got {integrated_before}"
+        );
+        // The production measure now reports the FIR estimator.
+        let measured_true_peak = true_peak_for_export(&source, 2, 48_000).unwrap();
+        assert!(
+            (measured_true_peak - fir_db).abs() < 0.01,
+            "bounce true peak {measured_true_peak} must match the independent \
+             FIR oversampler {fir_db} (Catmull-Rom reads {catmull_db})"
+        );
+        let ceiling = -1.0_f32;
+        let target = -14.0_f32;
+        let headroom_db = ceiling - EXPORT_LOUDNESS_GUARD_DB - fir_db;
+        assert!(
+            target - integrated_before > headroom_db,
+            "precondition: requested delta {} must exceed FIR headroom {headroom_db} \
+             so the ceiling binds (integrated {integrated_before})",
+            target - integrated_before
+        );
+        assert!(
+            fir_db + (ceiling - EXPORT_LOUDNESS_GUARD_DB - catmull_db) > ceiling,
+            "precondition: a Catmull-Rom-capped gain would publish the FIR peak \
+             over the ceiling (FIR {fir_db}, Catmull-Rom {catmull_db})"
+        );
+        let (normalized, outcome) =
+            prepare_loudness_normalized_export_buffer_with_ceiling_and_outcome(
+                &source, 24, 48_000, 2, target, ceiling, false,
+            )
+            .unwrap();
+        assert!(outcome.ceiling_capped, "outcome: {outcome:?}");
+        assert!(!outcome.peak_normalized_fallback, "outcome: {outcome:?}");
+        assert_eq!(outcome.ceiling_dbtp, ceiling);
+        assert!(
+            (outcome.applied_db - headroom_db).abs() < 1e-4,
+            "applied {} must be the FIR headroom {headroom_db}",
+            outcome.applied_db
+        );
+        let achieved = outcome
+            .achieved_lufs
+            .expect("measurable programme must report achieved loudness");
+        assert!(
+            (achieved - (integrated_before + outcome.applied_db)).abs() < 1e-4,
+            "estimate-form achieved {achieved} = integrated {integrated_before} \
+             + applied {} must be unchanged by the estimator switch",
+            outcome.applied_db
+        );
+        // Independent FIR remeasure of the published buffer: lands
+        // at the guarded ceiling, at or under ceiling − guard.
+        let published_fir_db = oversampled_true_peak_db_for_test(&normalized, 2);
+        assert!(
+            published_fir_db <= ceiling - EXPORT_LOUDNESS_GUARD_DB + 0.01,
+            "published FIR true peak {published_fir_db} over ceiling − guard {}",
+            ceiling - EXPORT_LOUDNESS_GUARD_DB
+        );
+        assert!(
+            (published_fir_db - (ceiling - EXPORT_LOUDNESS_GUARD_DB)).abs() < 0.05,
+            "published FIR true peak {published_fir_db} must land at the guarded \
+             ceiling {} (cap engaged, not loudness-bound)",
+            ceiling - EXPORT_LOUDNESS_GUARD_DB
+        );
+        let published_true_peak = true_peak_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            (published_true_peak - published_fir_db).abs() < 0.01,
+            "bounce true peak of published buffer {published_true_peak} must \
+             match independent FIR {published_fir_db}"
+        );
+        let after = integrated_lufs_for_export(&normalized, 2, 48_000).unwrap();
+        assert!(
+            (after - achieved).abs() < 0.1,
+            "remeasured {after} vs estimate-form achieved {achieved}"
+        );
+    }
+
+    #[test]
     fn loudness_normalization_respects_the_atsc_ceiling_at_the_same_target() {
         // Peaky programme normalized to −24 LUFS: the preset table
         // names two ceilings there (ATSC −2, Japanese −1) and the
