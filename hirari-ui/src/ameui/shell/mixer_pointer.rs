@@ -31,6 +31,20 @@ pub(in crate::ameui) enum MixerGesture {
     },
 }
 
+/// Core `load_generation` from the editor-open-slots envelope — the
+/// public envelope the diagnostics poll already parses. It bumps only
+/// at project-commit points (load finalize, legacy load, backup
+/// restore, new project, completed rollbacks), never on in-project
+/// edits, so it scopes the link set to one project without touching
+/// within-project link semantics (round-34 P2-7). No new core API:
+/// the counter itself is `pub(crate)` core-side.
+fn mixer_link_load_generation(core: &HirariCore) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(&core.plugin_editor_open_slots_json())
+        .ok()?
+        .get("load_generation")?
+        .as_u64()
+}
+
 impl HirariAmeApp {
     fn preview_mixer_value(&self, target: MixerDragTarget, value: f32) {
         let Some(applied) = self
@@ -59,6 +73,26 @@ impl HirariAmeApp {
         });
     }
 
+    /// The link set scoped to the current project: when the core
+    /// load generation has moved past the stamped one, the set was
+    /// built in a previous project (whose track ids restart here),
+    /// so it is cleared and the stamp advances. Called at every
+    /// partner capture and at the LK toggle; a missing core or an
+    /// unparseable envelope keeps the set untouched.
+    fn mixer_linked_scoped(&self) -> Vec<u32> {
+        if let Some(generation) = self
+            .core
+            .as_ref()
+            .and_then(|core| mixer_link_load_generation(core))
+        {
+            if generation != self.mixer_linked_generation.get() {
+                self.mixer_linked_generation.set(generation);
+                self.mixer_linked_tracks.set(Vec::new());
+            }
+        }
+        self.mixer_linked_tracks.get()
+    }
+
     /// Linked partners for a drag on `primary`: every other id in
     /// the session link set that still exists, with the drag value
     /// it held on press (`target` selects the fader or pan control,
@@ -74,7 +108,7 @@ impl HirariAmeApp {
         let Some(core) = &self.core else {
             return Vec::new();
         };
-        let linked = self.mixer_linked_tracks.get();
+        let linked = self.mixer_linked_scoped();
         if !linked.contains(&primary) {
             return Vec::new();
         }
@@ -118,7 +152,7 @@ impl HirariAmeApp {
     /// chip refuses them), so a return id reaching the set can
     /// never receive or carry a linked toggle either.
     fn mixer_linked_toggle_partners(&self, primary: u32) -> Vec<u32> {
-        let linked = self.mixer_linked_tracks.get();
+        let linked = self.mixer_linked_scoped();
         if !linked.contains(&primary) {
             return Vec::new();
         }
@@ -600,7 +634,9 @@ impl HirariAmeApp {
         // lower corner in the dock layout) and never on returns or
         // the master strip. Membership alone moves nothing; it takes
         // effect on the next gain or pan drag — or mute/solo toggle —
-        // on any linked strip.
+        // on any linked strip. A set left over from a previous
+        // project is reconciled (cleared) first, so this press links
+        // in the current project instead of toggling stale ids.
         if column < master_column
             && !is_mixer_return(columns[column].1)
             && (MIXER_LINK_CHIP_LEFT..=MIXER_LINK_CHIP_RIGHT).contains(&local_x)
@@ -608,7 +644,7 @@ impl HirariAmeApp {
                 .contains(&event.y)
         {
             let track = columns[column].1;
-            let mut linked = self.mixer_linked_tracks.get();
+            let mut linked = self.mixer_linked_scoped();
             let now_linked = if let Some(position) = linked.iter().position(|id| *id == track.id) {
                 linked.remove(position);
                 false
@@ -1964,5 +2000,238 @@ mod tests {
             [Some(false), Some(true), Some(true), Some(true)]
         );
         assert_eq!(core.undo_depth(), depth + 1);
+    }
+
+    #[test]
+    fn linked_set_does_not_survive_project_load_but_relinks_in_new_project() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let column_of = |app: &HirariAmeApp, id: u32| {
+            mixer_columns(&app.tracks.get())
+                .iter()
+                .position(|(_, track)| track.id == id)
+                .expect("track has a column")
+        };
+        let scale = 1.6_f64;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let link_chip = |app: &HirariAmeApp, id: u32| {
+            let column = column_of(app, id) as f64;
+            (
+                2.0 + (column * 63.0 + (MIXER_LINK_CHIP_LEFT + MIXER_LINK_CHIP_RIGHT) / 2.0)
+                    * scale,
+                mixer_link_chip_top(true) + MIXER_LINK_CHIP_HEIGHT / 2.0,
+            )
+        };
+        let fader_x =
+            |app: &HirariAmeApp, id: u32| 2.0 + (column_of(app, id) as f64 * 63.0 + 28.0) * scale;
+        let pan_x = |app: &HirariAmeApp, id: u32, local: f64| {
+            2.0 + (column_of(app, id) as f64 * 63.0 + local) * scale
+        };
+        let gain = |id: u32| {
+            core.mixer_drag_value(MixerDragTarget::TrackFader(id))
+                .unwrap()
+        };
+        let pan = |id: u32| {
+            core.mixer_drag_value(MixerDragTarget::TrackPan(id))
+                .unwrap()
+        };
+        // Project A: four tracks at known volumes/pans, middle two linked.
+        let mut added = Vec::new();
+        for (volume, pan_value) in [(0.5, 0.0), (0.8, 0.25), (0.3, -0.5), (0.6, 0.1)] {
+            let id = core.add_audio_track();
+            assert_ne!(id, 0);
+            assert!(core.set_volume(id, volume));
+            core.set_track_pan(id, pan_value);
+            added.push(id);
+        }
+        app.refresh_arrange_state(&core);
+        let tracks_snapshot = app.tracks.get();
+        let columns = mixer_columns(&tracks_snapshot);
+        let map_ids = |columns: &[(usize, &crate::ui_shared::arrange_model::ArrangeTrack)],
+                       added: &[u32]| {
+            added
+                .iter()
+                .map(|id| {
+                    columns
+                        .iter()
+                        .find(|(_, track)| *id == track.id)
+                        .map(|(_, track)| track.id)
+                        .expect("added track is a mixer column")
+                })
+                .collect::<Vec<u32>>()
+        };
+        let a_ids = map_ids(&columns, &added);
+        // Link the middle two: after a load the allocator restarts
+        // low (past the bootstrap id), so B reuses these ids.
+        let (a, b) = (a_ids[1], a_ids[2]);
+        for id in [a, b] {
+            let (x, y) = link_chip(&app, id);
+            assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, y)));
+        }
+        assert_eq!(app.mixer_linked_tracks.get(), vec![a, b]);
+        let generation_a = mixer_link_load_generation(&core).expect("envelope generation");
+
+        // Load project B through the same commit point the UI's New
+        // transition drives (`new_project` bumps the core load
+        // generation and restarts the track-id allocator, so B's
+        // tracks reuse A's ids).
+        core.new_project();
+        let generation_b = mixer_link_load_generation(&core).expect("envelope generation");
+        assert!(generation_b > generation_a);
+        let mut added = Vec::new();
+        for (volume, pan_value) in [(0.5, 0.0), (0.8, 0.25), (0.3, -0.5), (0.6, 0.1)] {
+            let id = core.add_audio_track();
+            assert_ne!(id, 0);
+            assert!(core.set_volume(id, volume));
+            core.set_track_pan(id, pan_value);
+            added.push(id);
+        }
+        app.refresh_arrange_state(&core);
+        let tracks_snapshot = app.tracks.get();
+        let columns = mixer_columns(&tracks_snapshot);
+        let b_ids = map_ids(&columns, &added);
+        // Track ids restart per project: B carries strips with A's
+        // linked ids — the stale-set collision this test guards.
+        let find_id = |want: u32| {
+            b_ids
+                .iter()
+                .copied()
+                .find(|id| *id == want)
+                .expect("B reuses A's linked track id")
+        };
+        let (ba, bb) = (find_id(a), find_id(b));
+        let bc = b_ids
+            .iter()
+            .copied()
+            .find(|id| *id != ba && *id != bb)
+            .expect("B has a bystander track");
+
+        // The stale press: a pan drag on B's same-id strip moves only
+        // itself, and capturing clears the stale set.
+        let before_pan = [pan(ba), pan(bb), pan(bc)];
+        let depth = core.undo_depth();
+        assert!(app.on_mixer_pointer(pointer(
+            CanvasPointerPhase::Down,
+            pan_x(&app, ba, 39.0),
+            57.0
+        )));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, pan_x(&app, ba, 50.0), 57.0)));
+        assert_ne!(pan(ba), before_pan[0], "the pressed strip itself moves");
+        assert_eq!(
+            pan(bb),
+            before_pan[1],
+            "stale-linked B strip must not follow"
+        );
+        assert_eq!(pan(bc), before_pan[2]);
+        assert_eq!(core.undo_depth(), depth + 1);
+        assert_eq!(
+            app.mixer_linked_tracks.get(),
+            Vec::<u32>::new(),
+            "the stale-generation set is cleared at capture"
+        );
+        core.undo();
+        assert_eq!(pan(ba), before_pan[0]);
+
+        // Within project B the chips link again and mirror normally.
+        for id in [ba, bb] {
+            let (x, y) = link_chip(&app, id);
+            assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, y)));
+        }
+        assert_eq!(app.mixer_linked_tracks.get(), vec![ba, bb]);
+        let before = [gain(ba), gain(bb), gain(bc)];
+        let depth = core.undo_depth();
+        let x = fader_x(&app, ba);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, 300.0)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, x, 380.0)));
+        let after = [gain(ba), gain(bb), gain(bc)];
+        assert!(
+            after[0] != before[0],
+            "the drag must actually move the primary"
+        );
+        assert!(
+            ((after[1] - before[1]) - (after[0] - before[0])).abs() < 0.0001,
+            "relinked B partner follows: {:?} -> {:?}",
+            before,
+            after
+        );
+        assert_eq!(after[2], before[2], "unlinked C must be untouched");
+        assert_eq!(core.undo_depth(), depth + 1);
+        core.undo();
+        assert_eq!([gain(ba), gain(bb), gain(bc)], before);
+    }
+
+    #[test]
+    fn deleted_linked_partner_is_ignored_at_capture() {
+        let context = StateContext::default();
+        let mut app = create_app(&context, None, None);
+        let core = app.core.clone().unwrap();
+        let column_of = |app: &HirariAmeApp, id: u32| {
+            mixer_columns(&app.tracks.get())
+                .iter()
+                .position(|(_, track)| track.id == id)
+                .expect("track has a column")
+        };
+        let scale = 1.6_f64;
+        app.mixer_canvas_scale_x = scale as f32;
+        app.mixer_canvas_height = 700.0;
+        let link_chip = |app: &HirariAmeApp, id: u32| {
+            let column = column_of(app, id) as f64;
+            (
+                2.0 + (column * 63.0 + (MIXER_LINK_CHIP_LEFT + MIXER_LINK_CHIP_RIGHT) / 2.0)
+                    * scale,
+                mixer_link_chip_top(true) + MIXER_LINK_CHIP_HEIGHT / 2.0,
+            )
+        };
+        let fader_x =
+            |app: &HirariAmeApp, id: u32| 2.0 + (column_of(app, id) as f64 * 63.0 + 28.0) * scale;
+        let gain = |id: u32| {
+            core.mixer_drag_value(MixerDragTarget::TrackFader(id))
+                .unwrap()
+        };
+        let mut added = Vec::new();
+        for volume in [0.5, 0.8, 0.3] {
+            let id = core.add_audio_track();
+            assert_ne!(id, 0);
+            assert!(core.set_volume(id, volume));
+            added.push(id);
+        }
+        app.refresh_arrange_state(&core);
+        let tracks_snapshot = app.tracks.get();
+        let columns = mixer_columns(&tracks_snapshot);
+        let ids: Vec<u32> = added
+            .iter()
+            .map(|id| {
+                columns
+                    .iter()
+                    .find(|(_, track)| *id == track.id)
+                    .map(|(_, track)| track.id)
+                    .expect("added track is a mixer column")
+            })
+            .collect();
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        for id in [a, b] {
+            let (x, y) = link_chip(&app, id);
+            assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, y)));
+        }
+        assert_eq!(app.mixer_linked_tracks.get(), vec![a, b]);
+
+        // Delete the linked partner mid-session (the UI delete path
+        // prunes selection but not the link set): the next press on
+        // A must ignore the dead id and move A alone.
+        assert!(core.remove_track(b));
+        app.refresh_arrange_state(&core);
+        assert!(app.tracks.get().iter().all(|track| track.id != b));
+        let before = [gain(a), gain(c)];
+        let depth = core.undo_depth();
+        let x = fader_x(&app, a);
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Down, x, 300.0)));
+        assert!(app.on_mixer_pointer(pointer(CanvasPointerPhase::Up, x, 380.0)));
+        assert_ne!(gain(a), before[0], "the pressed strip itself moves");
+        assert_eq!(gain(c), before[1], "unlinked C must be untouched");
+        assert_eq!(core.undo_depth(), depth + 1);
+        core.undo();
+        assert_eq!(gain(a), before[0]);
     }
 }

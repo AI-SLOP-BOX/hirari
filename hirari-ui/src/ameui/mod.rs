@@ -1198,9 +1198,19 @@ pub struct HirariAmeApp {
     /// Gain-link set: track ids whose LK chip is lit. A fader drag on
     /// a linked track applies its delta to every other linked track
     /// (Cubase link-groups subset). Transient session state like the
-    /// selection: not persisted, ids of deleted tracks are pruned at
-    /// drag start.
+    /// selection: not persisted, ids of deleted tracks are ignored
+    /// (existence-filtered) at drag start.
     mixer_linked_tracks: State<Vec<u32>>,
+    /// Core `load_generation` the link set above belongs to, stamped
+    /// by the capture/toggle reconcile in `mixer_pointer` (round-34
+    /// P2-7): track ids restart per project, so a set built in
+    /// project A must never drive project B's same-id strips. The
+    /// generation bumps only at project-commit points (load, new
+    /// project, backup restore, rollback), never on in-project edits,
+    /// so within-project links are unaffected. A stale-generation set
+    /// is cleared at the next capture or LK toggle; until then the
+    /// paint may still light the chips (the paint reads the raw set).
+    mixer_linked_generation: Cell<u64>,
     /// Compact workspace sizing for shorter viewports.
     compact_layout: State<bool>,
     /// Narrow workspace sizing for transport/master controls.
@@ -1889,6 +1899,7 @@ pub fn create_app(
         mixer_strip_width_percent: context
             .state(crate::ui_shared::preferences::load_mixer_strip_width_percent()),
         mixer_linked_tracks: context.state(Vec::new()),
+        mixer_linked_generation: Cell::new(0),
         compact_layout: context.state(false),
         narrow_layout: context.state(false),
         openutau_scoop: context.state(0.35f32),
